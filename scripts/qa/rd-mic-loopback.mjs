@@ -28,6 +28,7 @@ const { values: args } = parseArgs({
     cli: { type: "string", default: "ferryx-cli" },
     "same-graph": { type: "boolean", default: false },
     "netem-dev": { type: "string" },
+    chirps: { type: "string", default: "60" },
   },
 });
 if (!args.host || !args.json) {
@@ -36,7 +37,7 @@ if (!args.host || !args.json) {
 }
 
 // One per second. A minute of them shows whether the latency grows over the run.
-const CHIRPS = 60;
+const CHIRPS = Number(args.chirps);
 const IMPAIRED_CHIRPS = 30;
 const STEP_TIMEOUT_MS = 30_000;
 const SPEECH = "The quick brown fox jumps over the lazy dog. Please confirm that you can hear me clearly. One, two, three, four, five.";
@@ -188,6 +189,8 @@ async function record(work, name, sources) {
   return async () => {
     child.kill("SIGINT");
     await bounded(exited, `recorder ${name} to stop`);
+    // The recordings stay beside the report: a pass is judged from them.
+    await copyFile(file, path.join(path.dirname(args.json), `${name}.f32`));
     return readFloats(await readFile(file), sources.length);
   };
 }
@@ -247,7 +250,7 @@ function hostShell() {
 
 /** The viewer: a probe with the microphone on, stopped by closing its stdin. */
 function startViewer(env) {
-  const child = spawn(args.ferryx, ["rd-probe", args.host, "--mic", "--stop-on-eof", "--seconds", "600"], {
+  const child = spawn(args.ferryx, ["rd-probe", args.host, "--mic", "--stop-on-eof", "--seconds", String(600 + CHIRPS)], {
     env,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -320,7 +323,14 @@ async function main() {
     await graphReaches("Ferryx Microphone", async () => (await ports("-o")).some((port) => micPort.test(port)));
   }
   const viewerPorts = [/^rdmic_mic:capture_/, /^rdmic_out:monitor_FL/];
-  const sources = args["same-graph"] ? [...viewerPorts, micPort] : viewerPorts;
+  // The testbed's own share: the same input through one plain PipeWire virtual source, no Ferryx.
+  if (args["same-graph"]) {
+    const bypass = spawn("pw-loopback", ["--capture-props={ node.name=rdmic_bypass_in node.target=rdmic_mic node.dont-fallback=true }",
+      "--playback-props={ node.name=rdmic_bypass media.class=Audio/Source }"], { stdio: "ignore" });
+    cleanups.push(async () => bypass.kill("SIGINT"));
+    await graphReaches("the bypass source", async () => (await ports("-o")).some((port) => /^rdmic_bypass:/.test(port)));
+  }
+  const sources = args["same-graph"] ? [...viewerPorts, micPort, /^rdmic_bypass:/] : viewerPorts;
 
   // A later pass that fails must not cost the measurements before it.
   const failures = [];
@@ -343,10 +353,8 @@ async function main() {
     const until = Date.now();
     const channels = await stop();
     log(`${name} levels dB: ${channels.map((samples) => db(rms(samples)).toFixed(1)).join(" ")}`);
-    const [sent, returned, direct] = channels;
-    // The recordings stay beside the report: a pass with missing chirps is judged from them.
-    await copyFile(path.join(work, `${name}.f32`), path.join(path.dirname(args.json), `${name}.f32`));
-    return { name, count, from, until, sent, returned, direct };
+    const [sent, returned, direct, bypass] = channels;
+    return { name, count, from, until, sent, returned, direct, bypass };
   };
   const stopLoopback = host.start(host.commands.loopback);
   if (args["same-graph"]) {
@@ -410,7 +418,7 @@ async function main() {
 
   const report = await viewer.finish();
   /** What one chirp pass measured, next to what the host reported meanwhile. */
-  const measure = ({ name, count, from, until, sent, returned, direct }) => {
+  const measure = ({ name, count, from, until, sent, returned, direct, bypass }) => {
     const during = (samples) => samples.filter(([at]) => at >= from && at <= until);
     const median = (values) => percentile(values, 0.5);
     const stats = during(report.mic.latency);
@@ -443,6 +451,7 @@ async function main() {
       },
       latency_drift_ms: edge ? round(median(uplink.slice(-edge)) - median(uplink.slice(0, edge))) : null,
       uplink_series_ms: uplink.map(round),
+      testbed_bypass_ms: bypass ? round(median(delaysMs(sent, bypass, count))) : null,
       round_trip: { chirps: roundTrip.length, p50: round(median(roundTrip)), p95: round(percentile(roundTrip, 0.95)) },
       downstream_ms: round(downstreamMs),
       derived_uplink_ms: round(median(derived)),

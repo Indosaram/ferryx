@@ -7,15 +7,38 @@ permissions:
   contents: read
   actions: read
 jobs:
+  visual:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          set -e
+          source scripts/farm-test/lib.sh; ensure_bun
+          bun install --cwd ui --frozen-lockfile >/dev/null
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb imagemagick >/dev/null
+          OUT="$PWD/qa-out"; mkdir -p "$OUT"
+          (cd ui && FERRYX_DEV_PORT=43921 exec bun --bun vite >"$OUT/vite.log" 2>&1) & VITE=$!
+          curl -sf -o /dev/null --retry 120 --retry-delay 1 --retry-connrefused http://127.0.0.1:43921/remote-desktop-qa.html
+          CHROME_PATH=$(command -v google-chrome) xvfb-run -a -s "-screen 0 1280x1000x24" bun scripts/qa/rd-mic-visual.mjs --out "$OUT"
+          kill $VITE
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual
+          path: qa-out
+          retention-days: 7
   measure:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct, relay, impaired]
-        attempt: [1, 2, 3, 4, 5]
+        scenario: [direct, relay, long-direct, long-relay]
+        attempt: [1, 2, 3]
     name: measure (${{ matrix.scenario }} ${{ matrix.attempt }})
     runs-on: ubuntu-latest
-    timeout-minutes: 32
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,19 +76,19 @@ jobs:
           rc=0; ns timeout 20 "$B/ferryx" rd-probe > load.txt 2>&1 || rc=$?
           tail -3 load.txt; echo "ferryx rd-probe usage exit=$rc"; [ "$rc" = 1 ]
       - name: Measure
-        timeout-minutes: 15
+        timeout-minutes: 30
         env:
           S: ${{ matrix.scenario }}
         run: |
           set +e -uo pipefail
-          flags=""; case $S in nogrant) flags="--grant off";; relay) flags="--relay-only";; impaired) flags="--impair";; esac
+          flags=""; case $S in nogrant) flags="--grant off";; relay) flags="--relay-only";; impaired) flags="--impair";; long-direct) flags="--chirps 600";; long-relay) flags="--relay-only --chirps 600";; esac
           o="$PWD/out/$S"; mkdir -p "$o"; B="$PWD/qa-bin/bin"
           echo "SCENARIO $S nproc=$(nproc) load=$(cat /proc/loadavg) caps=CPUQuota300%,MemoryMax9G"
           ( while sleep 10; do echo "SAMPLE $(date -u +%T) load=$(cat /proc/loadavg) availMB=$(free -m | awk '/Mem:/{print $7}')"; done ) & s=$!
           rc=0
           sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=9G -p MemorySwapMax=1G -p CPUQuota=300% \
             env PATH="$PATH" HOME="$HOME" USER="$USER" \
-            timeout 600 "$BUN" scripts/qa/rd-mic-testbed.mjs --ferryx "$B/ferryx" --cli "$B/ferryx-cli" --relay-bin "$B/ferryx-relay" --out "$o" $flags 2>&1 | tee "$o/console.log" || rc=$?
+            timeout 1500 "$BUN" scripts/qa/rd-mic-testbed.mjs --ferryx "$B/ferryx" --cli "$B/ferryx-cli" --relay-bin "$B/ferryx-relay" --out "$o" $flags 2>&1 | tee "$o/console.log" || rc=$?
           kill $s
           echo "SCENARIO $S end load=$(cat /proc/loadavg) EXIT=$rc"
           if [ -f "$o/harness.json" ]; then echo "JSON-BEGIN $S"; cat "$o/harness.json"; echo; echo "JSON-END $S"; fi

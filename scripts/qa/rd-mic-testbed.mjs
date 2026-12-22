@@ -38,6 +38,7 @@ const { values: args } = parseArgs({
     "relay-bin": { type: "string" },
     grant: { type: "string", default: "on" },
     "relay-only": { type: "boolean", default: false },
+    chirps: { type: "string", default: "60" },
     impair: { type: "boolean", default: false },
     forward: { type: "string" },
   },
@@ -257,7 +258,7 @@ async function main() {
       "sudo",
       inNs(viewerNs, { ...viewerEnv, TMPDIR: root }, [
         process.execPath, path.join(import.meta.dir, "rd-mic-loopback.mjs"),
-        "--host", hostId, "--json", json, "--ferryx", args.ferryx, "--cli", args.cli, "--same-graph",
+        "--host", hostId, "--json", json, "--ferryx", args.ferryx, "--cli", args.cli, "--same-graph", "--chirps", args.chirps,
         ...(args.impair ? ["--netem-dev", `rdmv${id}`] : []),
       ]),
       { stdio: "inherit" },
