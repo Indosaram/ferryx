@@ -2,7 +2,7 @@ import type { TerminalActivity } from "./activity";
 import { backendSessionIdOf, groupOf, isDemandLive, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
 import type { TriageState } from "./scopedContracts";
 import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked } from "./sessionStatusStore";
-import type { FleetSession, PanelSnapshot } from "./supervisorPanel/contract";
+import type { PanelSnapshot } from "./supervisorPanel/contract";
 import { buildPanelView, type DecisionView } from "./supervisorPanel/model";
 
 /** Structured interactive prompt metadata mirroring Rust `agent_control::events::PromptAction`. */
