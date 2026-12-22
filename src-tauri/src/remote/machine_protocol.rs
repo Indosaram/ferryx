@@ -28,6 +28,11 @@ pub enum DecodeError {
     InvalidRequest(#[from] serde_json::Error),
 }
 
+fn is_safe_model_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '.' | '_' | '/' | ':' | '@' | '+' | ',' | '=' | '[' | ']' | '-')
+}
+
 /// Create-session startup objects. Unknown keys, including any client argv, are refused.
 /// Provider sessions on this boundary name an id, never a transcript path or a client command.
 pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static str> {
@@ -89,6 +94,11 @@ pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static
                     || value.len() > 256
                     || value.chars().any(char::is_control)
                     || trimmed.starts_with('-')
+                {
+                    return Err("INVALID_REQUEST");
+                }
+                if field == "model"
+                    && (!value.chars().all(is_safe_model_char) || trimmed.contains(".."))
                 {
                     return Err("INVALID_REQUEST");
                 }
@@ -1422,6 +1432,58 @@ mod agent_launch_tests {
                 validate_create_startup(&bad),
                 Err("INVALID_REQUEST"),
                 "malformed startup {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_create_startup_rejects_model_injection_and_allows_real_model_ids() {
+        for model in [
+            "anthropic/claude-opus-4-6",
+            "gpt-5.4-mini",
+            "claude-opus-4-8[context=1m,effort=high,fast=false]",
+            "provider/model:xhigh",
+            "model@2026+1_a",
+        ] {
+            let valid = serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+                "model": model,
+            });
+            assert_eq!(
+                validate_create_startup(&valid),
+                Ok(()),
+                "valid model {model} must be accepted"
+            );
+        }
+
+        for model in [
+            "foo\"&calc.exe",
+            "foo&calc.exe",
+            "a b",
+            " opus",
+            "../evil",
+            "foo/../bar",
+            "foo|bar",
+            "%COMSPEC%",
+            "foo^bar",
+            "foo<bar",
+            "foo>bar",
+            "foo;bar",
+            "$HOME",
+            "foo`id`",
+            "foo(bar)",
+            "foo\\bar",
+        ] {
+            let bad = serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+                "model": model,
+            });
+            assert_eq!(
+                validate_create_startup(&bad),
+                Err("INVALID_REQUEST"),
+                "unsafe model {model} must be rejected"
             );
         }
     }

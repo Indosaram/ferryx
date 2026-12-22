@@ -60,7 +60,9 @@ export function ComposerSessionOptions({
   additionalDirsControl,
   queueModeControl,
 }: ComposerSessionOptionsProps) {
-  const dc = chatDensityClasses(useChatDensity());
+  const density = useChatDensity();
+  const dc = chatDensityClasses(density);
+  const popoverAlign = density === "desktop" ? "end" : undefined;
   const models = composerCapabilities?.models ?? null;
   const modelChoices = models?.choices ?? [];
   const selectedModel = modelChoices.find((choice) => choice.id === models?.current) ?? null;
@@ -183,16 +185,17 @@ export function ComposerSessionOptions({
   return (
     <div data-testid="composer-session-options" className={cn("flex items-center", dc.sessionOptionsWrap)}>
       {modelSections.length > 0 && (
-        <ComposerControlPill testId="composer-model-pill" label="Model" sections={modelSections} />
+        <ComposerControlPill testId="composer-model-pill" label="Model" sections={modelSections} align={popoverAlign} />
       )}
       {modeSections.length > 0 && (
-        <ComposerControlPill testId="composer-mode-pill" label="Mode and permission" sections={modeSections} />
+        <ComposerControlPill testId="composer-mode-pill" label="Mode and permission" sections={modeSections} align={popoverAlign} />
       )}
       {hasTune && (
         <ComposerControlPill
           testId="composer-tune-pill"
           label="Session options"
           sections={tuneSections}
+          align={popoverAlign}
           icon={<SlidersHorizontal aria-hidden="true" className="size-3.5 shrink-0" />}
           badge={fastModeControl?.enabled === true || (additionalDirsControl?.dirs.length ?? 0) > 0}
         >

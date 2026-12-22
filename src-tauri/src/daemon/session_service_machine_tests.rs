@@ -2851,7 +2851,9 @@ async fn spawn_machine_agent_launch_covers_checkouts_replay_and_refusals() {
         ])
         .env("AGENT_LAUNCH_TEST_ROOT", root.path())
         .env("HOME", root.path())
-        .env("SHELL", "/bin/sh")
+        // Empty SHELL disables login_shell_path() so macOS path_helper cannot append
+        // /usr/local/bin or /opt/homebrew/bin into the isolated PATH.
+        .env("SHELL", "")
         .env(
             "PATH",
             std::env::join_paths([

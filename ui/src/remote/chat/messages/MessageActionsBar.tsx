@@ -14,8 +14,7 @@ export const MessageActionsBar: React.FC<{
   copyText: string;
   formattedTime: string | null;
 }> = ({ copyText, formattedTime }) => {
-  const density = useChatDensity();
-  const dc = chatDensityClasses(density);
+  const dc = chatDensityClasses(useChatDensity());
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -47,7 +46,7 @@ export const MessageActionsBar: React.FC<{
       className={cn(
         "flex items-center gap-1",
         dc.messageActionsBar,
-        density === "desktop" && (copied || copyFailed) && "opacity-100",
+        (copied || copyFailed) && dc.messageActionsPinned,
       )}
     >
       {formattedTime && (

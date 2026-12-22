@@ -6528,6 +6528,7 @@ fn gateway_capability_names(
             capabilities.push("terminalStreamV1");
             capabilities.push(super::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY);
             capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
+            capabilities.push(super::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY);
             capabilities.push(super::machine_protocol::SHELL_PREFERENCE_CAPABILITY);
             capabilities.extend(reference_chat_control_capabilities());
         }
@@ -6691,6 +6692,7 @@ mod gateway_capability_name_tests {
         let names = gateway_capability_names(true, true, true, true, false, false);
         assert!(names.contains(&"directoryBrowseV1"));
         assert!(names.contains(&"terminalContinueV1"));
+        assert!(names.contains(&"sessionAgentLaunchV1"));
         assert!(names.contains(&REFERENCE_HISTORY_DELTA_V1));
         assert_eq!(
             names

@@ -2,8 +2,11 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ChatDensityProvider, chatDensityClasses, type ChatDensity } from "./ChatDensityContext";
+import { DockedDecisionShelf, type DecisionShelfItem } from "./DockedDecisionShelf";
+import { ToolCallCard } from "./MobileChatComponents";
 import { MobileChatComposer } from "./MobileChatComposer";
 import { MobileChatWorkspace } from "./MobileChatWorkspace";
+import { ComposerPrimaryControls } from "./composer/ComposerPrimaryControls";
 import { assertChatThemeHooks } from "./chatThemeHookAudit";
 import type { ReferenceComposerCapabilities } from "./referenceTypes";
 
@@ -45,11 +48,14 @@ describe("chat design contract", () => {
     }
   });
 
-  it("opens desktop pill popovers that leave the native terminal drawing", () => {
+  it("opens right-aligned desktop pill popovers that leave the native terminal drawing", () => {
     everyControl("desktop");
     for (const pill of ["composer-model-pill", "composer-mode-pill", "composer-tune-pill"]) {
       fireEvent.click(screen.getByTestId(pill));
-      expect(screen.getByTestId(`${pill}-popover`)).toHaveAttribute("data-native-terminal-yield", "off");
+      const popover = screen.getByTestId(`${pill}-popover`);
+      expect(popover).toHaveAttribute("data-native-terminal-yield", "off");
+      expect(popover).toHaveClass("right-0");
+      expect(popover).not.toHaveClass("left-0");
       fireEvent.click(screen.getByTestId(pill));
     }
   });
@@ -127,10 +133,13 @@ describe("chat design contract", () => {
     expect(
       subtitle.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+    expect(subtitle).toHaveClass("min-w-0", "shrink", "truncate");
+    expect(title).toHaveClass("min-w-10", "flex-1", "truncate");
     expect(screen.getByTestId("open-terminal-button").parentElement).toHaveClass("h-7", "text-xs");
     const usage = screen.getByTestId("chat-token-usage");
     expect(usage).toHaveTextContent("1.6k tok");
     expect(usage).toHaveAttribute("title", "opus · 1200 in · 400 out");
+    expect(usage).toHaveClass("h-7", "px-1.5", "text-xs");
     cleanup();
 
     render(
@@ -150,9 +159,104 @@ describe("chat design contract", () => {
     expect(screen.queryByTestId("chat-token-usage")).not.toBeInTheDocument();
   });
 
+  it("keeps ToolCallCard expanded panels flat indented on desktop and bordered on mobile", () => {
+    render(
+      <ChatDensityProvider value="desktop">
+        <ToolCallCard toolName="bash" command="cargo test" output="ok" />
+      </ChatDensityProvider>,
+    );
+    fireEvent.click(screen.getByTestId("work-row"));
+    const desktopPanel = screen.getByTestId("work-row-output").parentElement;
+    expect(desktopPanel).toHaveClass("border-l-2", "border-chat-border", "pl-3");
+    expect(desktopPanel).not.toHaveClass("rounded-lg");
+    expect(desktopPanel).not.toHaveClass("border");
+    expect(desktopPanel).not.toHaveClass("bg-chat-surface");
+    cleanup();
+
+    render(<ToolCallCard toolName="bash" command="cargo test" output="ok" />);
+    fireEvent.click(screen.getByTestId("work-row"));
+    const mobilePanel = screen.getByTestId("work-row-output").parentElement;
+    expect(mobilePanel).toHaveClass("rounded-lg", "border", "border-chat-border", "bg-chat-surface", "px-3", "py-2");
+    expect(mobilePanel).not.toHaveClass("border-l-2");
+  });
+
+  it("uses compact desktop sizing on DockedDecisionShelf while preserving mobile touch targets", () => {
+    const items: readonly DecisionShelfItem[] = [
+      { id: "a", label: "Allow command?", content: <button type="button">Allow</button> },
+      { id: "b", label: "Pick a plan", content: <button type="button">Plan A</button> },
+    ];
+
+    render(
+      <ChatDensityProvider value="desktop">
+        <DockedDecisionShelf items={items} />
+      </ChatDensityProvider>,
+    );
+    expect(screen.getByTestId("decision-shelf")).toHaveClass("max-w-[46rem]");
+    expect(screen.getByTestId("decision-shelf")).not.toHaveClass("max-w-[780px]");
+    expect(screen.getByTestId("decision-shelf-prev")).toHaveClass("size-7");
+    expect(screen.getByTestId("decision-shelf-next")).toHaveClass("size-7");
+    expect(screen.getByTestId("decision-shelf-later")).toHaveClass("h-7", "text-xs");
+    expect(screen.getByTestId("decision-shelf-later")).not.toHaveClass("min-h-11");
+    fireEvent.click(screen.getByTestId("decision-shelf-later"));
+    expect(screen.getByTestId("decision-shelf-folded")).toHaveClass("min-h-9", "px-3", "text-xs");
+    expect(screen.getByTestId("decision-shelf-show")).toHaveClass("h-7", "text-xs");
+    expect(screen.getByTestId("decision-shelf-show")).not.toHaveClass("min-h-11");
+    cleanup();
+
+    render(<DockedDecisionShelf items={items} />);
+    expect(screen.getByTestId("decision-shelf")).toHaveClass("max-w-[780px]");
+    expect(screen.getByTestId("decision-shelf")).not.toHaveClass("max-w-[46rem]");
+    expect(screen.getByTestId("decision-shelf-prev")).toHaveClass("size-10");
+    expect(screen.getByTestId("decision-shelf-next")).toHaveClass("size-10");
+    expect(screen.getByTestId("decision-shelf-later")).toHaveClass("min-h-11");
+    fireEvent.click(screen.getByTestId("decision-shelf-later"));
+    expect(screen.getByTestId("decision-shelf-folded")).toHaveClass("min-h-10", "px-3.5", "text-[13px]");
+    expect(screen.getByTestId("decision-shelf-show")).toHaveClass("min-h-11");
+  });
+
+  it("sizes scheduled-send menu items compactly on desktop and keeps 44px rows on mobile", () => {
+    const baseProps = {
+      disabled: false,
+      canSubmit: true,
+      answersWaitingPrompt: false,
+      showsSend: true,
+      showsInterrupt: false,
+      offersQueue: false,
+      offersSteer: false,
+      primaryFollowUp: null as const,
+      stopInPrimarySlot: false,
+      stopButton: null,
+      handleSend: vi.fn(),
+      handleQueue: vi.fn(),
+      handleSteer: vi.fn(),
+      scheduledSend: true,
+      scheduledSendMinutes: 5,
+      onScheduledChoice: vi.fn(),
+      dictationAvailable: false,
+      dictating: false,
+      dictationSuspended: false,
+      toggleDictation: vi.fn(),
+      showDictionaryHints: false,
+      onOpenHints: vi.fn(),
+      onOpenVoiceSheet: vi.fn(),
+    };
+
+    render(<ComposerPrimaryControls {...baseProps} density="desktop" />);
+    fireEvent.click(screen.getByTestId("send-mode-menu"));
+    expect(screen.getByTestId("send-mode-interrupt")).toHaveClass("min-h-8", "text-xs");
+    expect(screen.getByTestId("send-mode-interrupt")).not.toHaveClass("min-h-11");
+    cleanup();
+
+    render(<ComposerPrimaryControls {...baseProps} density="mobile" />);
+    fireEvent.click(screen.getByTestId("send-mode-menu"));
+    expect(screen.getByTestId("send-mode-interrupt")).toHaveClass("min-h-11", "text-sm");
+  });
+
   it("exports single-source density classes with desktop parity and mobile guard values", () => {
     const desktop = chatDensityClasses("desktop");
     const mobile = chatDensityClasses("mobile");
+    expect("gutter" in desktop).toBe(false);
+    expect("gutter" in mobile).toBe(false);
     expect(desktop.columnWidth).toBe("max-w-[46rem]");
     expect(desktop.prose).toBe("text-sm leading-relaxed");
     expect(desktop.userRow).toBe("max-w-[80%]");
@@ -160,6 +264,12 @@ describe("chat design contract", () => {
     expect(desktop.userBubble).toContain("rounded-2xl");
     expect(desktop.userBubble).toContain("text-sm");
     expect(desktop.header).toBe("h-11 px-3");
+    expect(desktop.headerTokenUsage).toBe("h-7 px-1.5 text-xs");
+    expect(desktop.messageActionsPinned).toBe("opacity-100");
+    expect(desktop.toolCallBody).toBe("border-l-2 border-chat-border pl-3");
+    expect(desktop.decisionShelfAction).toBe("h-7 text-xs");
+    expect(desktop.decisionShelfPagerButton).toBe("size-7");
+    expect(desktop.suggestionRow).toBe("min-h-8 text-xs");
 
     expect(mobile.columnWidth).toBe("max-w-[780px]");
     expect(mobile.prose).toBe("text-base leading-[1.6]");
@@ -167,6 +277,12 @@ describe("chat design contract", () => {
     expect(mobile.userBubble).toContain("border-chat-border/50");
     expect(mobile.userBubble).toContain("text-base");
     expect(mobile.input).toContain("text-base");
+    expect(mobile.headerTokenUsage).toBe("");
+    expect(mobile.messageActionsPinned).toBe("");
+    expect(mobile.toolCallBody).toBe("rounded-lg border border-chat-border bg-chat-surface px-3 py-2");
+    expect(mobile.decisionShelfAction).toBe("min-h-11");
+    expect(mobile.decisionShelfPagerButton).toBe("size-10");
+    expect(mobile.suggestionRow).toBe("min-h-11 text-sm");
   });
 
   it("carries every chat theme hook a t3code theme targets", () => {

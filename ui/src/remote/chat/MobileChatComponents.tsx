@@ -323,6 +323,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   className,
   workKey: _workKey,
 }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const [expanded, setExpanded] = useState(false);
   const canExpand = Boolean(command || output);
   const isError = status === "error";
@@ -346,7 +347,12 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   );
 
   const expandedPanel = (
-    <div className="ml-[1.375rem] mt-1 mb-1.5 max-h-72 space-y-1.5 overflow-y-auto rounded-lg border border-chat-border bg-chat-surface px-3 py-2 scrollbar-sleek">
+    <div
+      className={cn(
+        "ml-[1.375rem] mt-1 mb-1.5 max-h-72 space-y-1.5 overflow-y-auto scrollbar-sleek",
+        dc.toolCallBody,
+      )}
+    >
       {command && (
         <pre
           data-testid="tool-call-input"

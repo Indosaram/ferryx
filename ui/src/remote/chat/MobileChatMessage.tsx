@@ -82,17 +82,6 @@ export interface MobileChatMessageProps {
   /** Tool calls in chat (t3code Settings -> Chat). Absent shows everything. */
   toolCallVisibility?: ToolCallVisibility;
   /**
-   * The `seq` this user turn was written at, for a lane that can rewind to it. Absent on every
-   * surface that cannot (the reference chat, a legacy turn), which is what keeps the affordance
-   * from appearing where nothing would happen.
-   */
-  editFromSeq?: number;
-  /**
-   * "Edit from here" (t3code composer.md:191-193): rewind the conversation to before this
-   * message and put its text back in the composer. Only a user turn that names its `seq` gets it.
-   */
-  onEditFrom?: (seq: number) => void;
-  /**
    * Zen: true for the reply that closes the turn; in-between replies stay hidden. The
    * transcript marks its own final reply (`phase: "finalAnswer"`), so this is only needed
    * for a turn whose parts carry no phase; the part's own mark always wins.
@@ -178,8 +167,6 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   referenceMeta,
   toolCallVisibility = "all",
   isTurnFinalReply: isTurnFinalReplyProp = false,
-  editFromSeq,
-  onEditFrom,
   onOpenFile,
   onOpenExternal,
   onSaveImage,
@@ -409,19 +396,6 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               )}
             </div>
             {metaRow}
-            {isUser && editFromSeq !== undefined && onEditFrom !== undefined ? (
-              <button
-                type="button"
-                data-testid="message-edit-from-here"
-                data-seq={editFromSeq}
-                aria-label="Edit from here"
-                title="Edit from here"
-                onClick={() => onEditFrom(editFromSeq)}
-                className="flex min-h-11 items-center gap-1 rounded px-2.5 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                Edit from here
-              </button>
-            ) : null}
             <ReferenceTurnSkills parts={richParts} />
           </article>
           {announcementNode}

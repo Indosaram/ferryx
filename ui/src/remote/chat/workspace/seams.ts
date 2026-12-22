@@ -75,11 +75,6 @@ export interface MessageSeams {
   /** Save/copy image bytes; without these the lightbox falls back to a download anchor. */
   readonly onSaveImage?: (src: string, name?: string) => void;
   readonly onCopyImage?: (src: string) => void;
-  /**
-   * "Edit from here" (t3code composer.md:191-193). The message carries its own `editFromSeq`; a
-   * transcript whose lane cannot rewind supplies no callback, so no turn draws the affordance.
-   */
-  readonly onEditFrom?: (seq: number) => void;
 }
 
 /** Only the seams a caller actually supplied: an explicit `undefined` would beat a child default. */

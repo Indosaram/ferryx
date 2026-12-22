@@ -77,6 +77,8 @@ export interface ChatDensityClasses {
   readonly composerStopIcon: string;
   /** Message actions bar visibility (hover/focus reveal on desktop; always visible on mobile). */
   readonly messageActionsBar: string;
+  /** Message actions bar pinned visibility while showing copied/failed feedback. */
+  readonly messageActionsPinned: string;
   /** Message copy button size and hover chrome. */
   readonly messageCopyButton: string;
   /** Code block header bar height. */
@@ -93,6 +95,8 @@ export interface ChatDensityClasses {
   readonly workGroupBody: string;
   /** Worked-for disclosure toggle sizing and text. */
   readonly workedForToggle: string;
+  /** Legacy tool call expanded panel chrome (flat indented log on desktop; bordered surface on mobile). */
+  readonly toolCallBody: string;
   /** Background task result container (flat on desktop; bordered card on mobile). */
   readonly taskResultCard: string;
   /** Background task result summary row padding, height, and text size. */
@@ -109,6 +113,12 @@ export interface ChatDensityClasses {
   readonly trayActionButton: string;
   /** Decision dock wrapper padding and alignment. */
   readonly decisionDock: string;
+  /** Decision shelf header and folded bar sizing and typography. */
+  readonly decisionShelfHeader: string;
+  /** Decision shelf Show/Later action button sizing. */
+  readonly decisionShelfAction: string;
+  /** Decision shelf prev/next pager button sizing. */
+  readonly decisionShelfPagerButton: string;
   /** Continuation strip wrapper padding and alignment. */
   readonly continuationStrip: string;
   /** Continuation button height and text size. */
@@ -121,12 +131,12 @@ export interface ChatDensityClasses {
   readonly headerTitle: string;
   /** Header subtitle / breadcrumb context typography. */
   readonly headerSubtitle: string;
+  /** Header token-usage badge sizing and typography. */
+  readonly headerTokenUsage: string;
   /** Header Chat/Terminal view switch sizing. */
   readonly headerViewSwitch: string;
   /** Scroll-to-latest floating pill button sizing. */
   readonly scrollPill: string;
-  /** Horizontal padding of the reading column. */
-  readonly gutter: string;
 }
 
 const DESKTOP: ChatDensityClasses = {
@@ -157,6 +167,7 @@ const DESKTOP: ChatDensityClasses = {
   composerStopIcon: "size-3",
   messageActionsBar:
     "opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/message:opacity-100 motion-reduce:transition-none",
+  messageActionsPinned: "opacity-100",
   messageCopyButton: "size-7 hover:bg-chat-surface-hover",
   codeBlockHeader: "h-9",
   row: "min-h-6 py-0.5",
@@ -165,6 +176,7 @@ const DESKTOP: ChatDensityClasses = {
   workGroupToggle: "min-h-6 py-0.5 text-sm leading-relaxed",
   workGroupBody: "gap-0.5 pl-4",
   workedForToggle: "min-h-6 px-1 text-sm leading-relaxed",
+  toolCallBody: "border-l-2 border-chat-border pl-3",
   taskResultCard: "",
   taskResultSummary: "min-h-6 rounded-md px-0.5 py-0.5 text-sm leading-relaxed",
   taskResultBody: "ml-5 mt-1 mb-1.5 border-l-2 border-chat-border pl-3",
@@ -173,15 +185,18 @@ const DESKTOP: ChatDensityClasses = {
   trayIconButton: "size-7",
   trayActionButton: "min-h-7 text-xs",
   decisionDock: "mx-auto w-full max-w-[46rem]",
+  decisionShelfHeader: "min-h-9 px-3 text-xs",
+  decisionShelfAction: "h-7 text-xs",
+  decisionShelfPagerButton: "size-7",
   continuationStrip: "mx-auto w-full max-w-[46rem] pt-2",
   continuationButton: "h-7 px-2.5 text-xs",
   header: "h-11 px-3",
-  headerTitleGroup: "items-center gap-1.5",
+  headerTitleGroup: "flex-1 items-center gap-1.5",
   headerTitle: "text-sm font-medium",
   headerSubtitle: "text-sm text-chat-foreground-secondary",
+  headerTokenUsage: "h-7 px-1.5 text-xs",
   headerViewSwitch: "h-7 text-xs",
   scrollPill: "min-h-8 px-3 text-xs",
-  gutter: "px-5",
 };
 
 const MOBILE: ChatDensityClasses = {
@@ -212,6 +227,7 @@ const MOBILE: ChatDensityClasses = {
   composerIcon: "size-5",
   composerStopIcon: "size-3.5",
   messageActionsBar: "",
+  messageActionsPinned: "",
   messageCopyButton: "-my-2.5 size-11",
   codeBlockHeader: "h-11",
   row: "min-h-11 py-1",
@@ -220,6 +236,7 @@ const MOBILE: ChatDensityClasses = {
   workGroupToggle: "min-h-11 py-1 text-sm",
   workGroupBody: "gap-1",
   workedForToggle: "min-h-11 pr-3 text-sm",
+  toolCallBody: "rounded-lg border border-chat-border bg-chat-surface px-3 py-2",
   taskResultCard: "rounded-lg border border-chat-border bg-chat-surface",
   taskResultSummary: "min-h-11 rounded-lg px-2.5 py-1.5 text-sm",
   taskResultBody: "border-t border-chat-border px-2.5 py-2",
@@ -228,15 +245,18 @@ const MOBILE: ChatDensityClasses = {
   trayIconButton: "size-11",
   trayActionButton: "min-h-11 text-sm",
   decisionDock: "px-3 sm:px-5",
+  decisionShelfHeader: "min-h-10 px-3.5 text-[13px]",
+  decisionShelfAction: "min-h-11",
+  decisionShelfPagerButton: "size-10",
   continuationStrip: "px-3 pt-2",
   continuationButton: "h-11 px-3 text-sm",
   header: "px-1 py-1",
   headerTitleGroup: "flex-col",
   headerTitle: "text-sm font-semibold",
   headerSubtitle: "font-mono text-xs text-chat-foreground-secondary",
+  headerTokenUsage: "",
   headerViewSwitch: "h-11 text-[13px]",
   scrollPill: "min-h-11 px-4 text-sm",
-  gutter: "px-3.5",
 };
 
 export function chatDensityClasses(density: ChatDensity): ChatDensityClasses {

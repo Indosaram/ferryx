@@ -451,11 +451,13 @@ export function selectionErrorMessage(error: unknown, machineName?: string | nul
     return `Update Ferryx on ${name || "your computer"} to start a chat`;
   }
   if (error instanceof SelectionFailure) {
+    const detail = error.detail?.trim();
     if (
       (error.code === "AGENT_NOT_INSTALLED" || error.code === "AGENT_LAUNCH_UNSUPPORTED") &&
-      error.detail?.trim()
+      detail &&
+      detail !== error.code
     ) {
-      return error.detail.trim();
+      return detail;
     }
     return SELECTION_FAILURE_COPY[error.code];
   }
@@ -2178,6 +2180,13 @@ export const RemoteHostConnection: React.FC<{
   const modelRef = useRef(model);
   /** The session opened on this phone, including continuation, kept over desktop refreshes. */
   const localSessionRef = useRef<{ workspaceId: string; tabId: string; terminal: RemoteTerminalItem } | null>(null);
+  /** Direct-mode freshly launched pane kept over early /workspace/state refreshes before desktop adoption. */
+  const pendingDirectLaunchRef = useRef<{
+    workspaceId: string;
+    tab: RemoteTerminalTabInfo;
+    terminal: RemoteTerminalItem;
+    startedAt: number;
+  } | null>(null);
   const modelMachineIdRef = useRef<string | null>(null);
   // Set by every user-driven selection that names a session or tab: the read-only
   // desktop-context sync must never replace an independently chosen session.
@@ -2255,6 +2264,7 @@ export const RemoteHostConnection: React.FC<{
   const followUpIdleDeliveredTurnRef = useRef<string | null>(null);
   const launchPendingSessionsRef = useRef<Set<string>>(new Set());
   const pendingLaunchDeliveryRef = useRef<{ readonly sessionId: string; readonly text: string } | null>(null);
+  const preserveLaunchFailureOnceRef = useRef(false);
   const chatFollowUpQueueRef = useRef(false);
   const chatActivityRef = useRef<string | null>(null);
   const chatPromptRef = useRef<ReferencePrompt | null>(null);
@@ -2548,6 +2558,8 @@ export const RemoteHostConnection: React.FC<{
     optimisticSocketSessionIdRef.current = null;
     optimisticSocketClosedRef.current = false;
     pendingSelectionRef.current = null;
+    localSessionRef.current = null;
+    pendingDirectLaunchRef.current = null;
     lateSelectionRef.current = null;
     selectionRequestAcceptedRef.current = false;
     selectionEventReceivedRef.current = false;
@@ -3321,7 +3333,9 @@ export const RemoteHostConnection: React.FC<{
     if (!next || workspaceRefreshVersionRef.current !== refreshVersion) return null;
     // A session opened on this phone stays on screen while it is listed:
     // a desktop refresh updates the mirror around it, never takes it back.
+    const DIRECT_LAUNCH_ADOPTION_GRACE_MS = 15_000;
     const local = localSessionRef.current;
+    const pendingLaunch = pendingDirectLaunchRef.current;
     const localTab = local && next.context.workspaceId === local.workspaceId
       ? next.context.terminalTabs?.find(
           (tab) =>
@@ -3329,7 +3343,23 @@ export const RemoteHostConnection: React.FC<{
             tab.sessionId === local.terminal.sessionId,
         )
       : undefined;
-    if (local && !localTab) localSessionRef.current = null;
+    if (localTab && pendingLaunch && localTab.sessionId === pendingLaunch.terminal.sessionId) {
+      pendingDirectLaunchRef.current = null;
+    }
+    const preservePendingLaunch = Boolean(
+      local &&
+      !localTab &&
+      pendingLaunch &&
+      pendingLaunch.terminal.sessionId === local.terminal.sessionId &&
+      next.context.workspaceId === pendingLaunch.workspaceId &&
+      Date.now() - pendingLaunch.startedAt < DIRECT_LAUNCH_ADOPTION_GRACE_MS,
+    );
+    if (local && !localTab && !preservePendingLaunch) {
+      localSessionRef.current = null;
+      if (pendingLaunch && pendingLaunch.terminal.sessionId === local.terminal.sessionId) {
+        pendingDirectLaunchRef.current = null;
+      }
+    }
     const shown = localTab && local
       ? {
           ...next,
@@ -3342,7 +3372,20 @@ export const RemoteHostConnection: React.FC<{
             },
           },
         }
-      : next;
+      : preservePendingLaunch && pendingLaunch
+        ? {
+            ...next,
+            context: {
+              ...next.context,
+              activeTabId: pendingLaunch.tab.id,
+              activeTerminal: pendingLaunch.terminal,
+              terminalTabs: [
+                ...(next.context.terminalTabs ?? []).filter((tab) => tab.id !== pendingLaunch.tab.id),
+                pendingLaunch.tab,
+              ],
+            },
+          }
+        : next;
     setModel(shown);
     return shown;
   }, [loadWorkspace]);
@@ -3851,6 +3894,7 @@ export const RemoteHostConnection: React.FC<{
     // the read-only desktop-context sync must never replace it afterwards.
     independentSessionRef.current = Boolean(requestedOption.sessionId || requestedOption.tabId || startup.kind === "agentLaunch");
     localSessionRef.current = null;
+    pendingDirectLaunchRef.current = null;
     // A picker can reuse an option object; each attempt needs its own identity.
     const option = { ...requestedOption };
     lateSelectionRef.current = null;
@@ -4054,12 +4098,23 @@ export const RemoteHostConnection: React.FC<{
           if (option.workspaceId.startsWith("ssh:")) {
             throw new SelectionFailure("SSH_NO_TERMINAL");
           }
-          if (
-            startup.kind === "agentLaunch" &&
-            chatGatewayRef.current !== null &&
-            !chatGatewayRef.current.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)
-          ) {
-            throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
+          if (startup.kind === "agentLaunch") {
+            let gateway = chatGatewayRef.current;
+            if (gateway === null) {
+              gateway = await readChatGatewayIdentity({
+                baseUrl: chatBaseUrlRef.current,
+                token,
+                transport: activeTunnelConnection.transport,
+              });
+              if (!attemptIsCurrent()) return false;
+              if (gateway !== null) {
+                chatGatewayRef.current = gateway;
+                setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
+              }
+            }
+            if (!gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
+              throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
+            }
           }
           if (!isComplete) {
             throw new SelectionFailure("INVENTORY_INCOMPLETE");
@@ -4237,10 +4292,20 @@ export const RemoteHostConnection: React.FC<{
         if (option.workspaceId.startsWith("ssh:")) {
           throw new SelectionFailure("SSH_NO_TERMINAL");
         }
-        if (
-          chatGatewayRef.current !== null &&
-          !chatGatewayRef.current.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)
-        ) {
+        let gateway = chatGatewayRef.current;
+        if (gateway === null) {
+          gateway = await readChatGatewayIdentity({
+            baseUrl: transportBaseUrl,
+            token,
+            signal: selectionAbortRef.current.signal,
+          });
+          if (!attemptIsCurrent()) return false;
+          if (gateway !== null) {
+            chatGatewayRef.current = gateway;
+            setChatGatewayAnswer({ scope: chatGatewayScope(token, transportBaseUrl), identity: gateway });
+          }
+        }
+        if (!gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
           throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
         }
         if (
@@ -4324,6 +4389,12 @@ export const RemoteHostConnection: React.FC<{
           ...(directWorktreePath ? { worktreePath: directWorktreePath } : {}),
           ...(epoch !== null ? { daemonEpoch: epoch } : {}),
         };
+        pendingDirectLaunchRef.current = {
+          workspaceId: option.workspaceId,
+          tab: nextTab,
+          terminal: active,
+          startedAt: Date.now(),
+        };
         const terminalTabs = existingTabs.some((tab) => tab.sessionId === created.sessionId)
           ? existingTabs.map((tab) => (tab.sessionId === created.sessionId ? { ...tab, ...nextTab } : tab))
           : [...existingTabs, nextTab];
@@ -4373,6 +4444,24 @@ export const RemoteHostConnection: React.FC<{
     } catch (error) {
       if (!attemptIsCurrent()) return false;
       console.warn("Selection failed", error);
+      if (startup.kind === "agentLaunch" && initialAccountTargetRef.current) {
+        if (!modelRef.current.context.workspaceId) {
+          const contextLabel = option.worktreeLabel ?? option.worktreeSlug ?? "main";
+          const fallbackContext = {
+            workspaceId: option.workspaceId,
+            worktreeSlug: option.worktreeSlug ?? null,
+            worktreeLabel: contextLabel,
+            ...(option.worktreePath ? { worktreePath: option.worktreePath } : {}),
+            activeTerminal: null,
+            activeTabId: null,
+            terminalTabs: [],
+          };
+          modelRef.current = { ...modelRef.current, context: fallbackContext };
+          setModel((prev) => ({ ...prev, context: fallbackContext }));
+        }
+        preserveLaunchFailureOnceRef.current = true;
+        setInitialAccountTarget(null);
+      }
       launchOptions?.onFailure?.(error);
       // Only a pick the person made gets the inline error; an automatic restore or desktop follow
       // that misses (its session closed meanwhile) must not leave a banner on the home screen.
@@ -4422,11 +4511,11 @@ export const RemoteHostConnection: React.FC<{
     const paneNavigation = Boolean(requestedOption.tabId)
       && (current.terminalTabs ?? []).some((tab) => tab.id === requestedOption.tabId);
     const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication, launchOptions);
-    if (!ok || source === "restore") return ok;
     if (launchOptions?.startup?.kind === "agentLaunch") {
       if (viewModeRef.current !== "chat") setViewMode("chat");
       return ok;
     }
+    if (!ok || source === "restore") return ok;
     // The desktop moving its focus within this worktree is not an open; another worktree is.
     if (source === "follow" && sameWorktree) return ok;
     const nextView = viewModeAfterOpen(viewModeRef.current, {
@@ -4483,10 +4572,16 @@ export const RemoteHostConnection: React.FC<{
       ...(target.attachOnly ? { attachOnly: true } : {}),
       ...(target.preferTerminal ? { preferTerminal: true } : {}),
     }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication, target.launchOptions).then((confirmed) => {
-      // A refused switch beside an open session keeps that session and says why above it. The
-      // phone opens from its own screen, where the refusal offers Try again instead.
-      if (!confirmed && desktopSidebar && target.continuitySource === "explicit" &&
-        generation === accountSelectionGenerationRef.current && modelRef.current.context.activeTerminal) {
+      // A refused switch beside an open session keeps that session and says why above it. A
+      // failed agent launch on mobile also returns to the chat view so the failure banner, Retry,
+      // and View terminal replace the connecting spinner.
+      const isAgentLaunch = target.launchOptions?.startup?.kind === "agentLaunch";
+      if (
+        !confirmed &&
+        generation === accountSelectionGenerationRef.current &&
+        (isAgentLaunch ||
+          (desktopSidebar && target.continuitySource === "explicit" && modelRef.current.context.activeTerminal))
+      ) {
         setInitialAccountTarget(null);
       }
       if (target.continuitySource !== "restore" || generation !== accountSelectionGenerationRef.current ||
@@ -5159,12 +5254,15 @@ export const RemoteHostConnection: React.FC<{
     ?? null;
   const chatActivity = activeObservedTab?.activityState ?? null;
   // The gateway's own capabilities answer is the exact value the route compares a target
-  // against, so it wins; the session row is the fallback for a host that publishes it there.
+  // against, so it wins for existing sessions; a freshly launched session prefers the epoch
+  // returned by POST /api/v1/sessions so a lagging gateway cache never drops its first message.
+  const sessionDaemonEpoch = effectiveSessionId
+    ? sessionEpochs[effectiveSessionId] ?? sessionEpochsRef.current.get(effectiveSessionId) ?? null
+    : null;
   const chatDaemonEpoch =
-    chatGateway?.daemonEpoch ??
-    (effectiveSessionId
-      ? sessionEpochs[effectiveSessionId] ?? sessionEpochsRef.current.get(effectiveSessionId) ?? null
-      : null);
+    (effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)
+      ? sessionDaemonEpoch ?? chatGateway?.daemonEpoch
+      : chatGateway?.daemonEpoch ?? sessionDaemonEpoch) ?? null;
   const chatAgentIsNative = referenceNativeKindIsNative(
     referenceNativeKindFromRegistryId(chatAgentType ?? ""),
   );
@@ -6832,8 +6930,14 @@ export const RemoteHostConnection: React.FC<{
     const target = chatTargetRef.current;
     const trimmed = text.trim();
     if (!target || !trimmed) return;
+    const existing = referenceFollowUps.read(target).find((row) => row.id === id);
+    if (!existing) return;
     if (!referenceFollowUps.cancel(target, id)) return;
-    referenceFollowUps.admit(target, trimmed);
+    referenceFollowUps.admit(
+      target,
+      trimmed,
+      existing.requireExplicitIdle ? { requireExplicitIdle: true } : undefined,
+    );
     setChatQueued([...referenceFollowUps.read(target)]);
   }, []);
 
@@ -6894,9 +6998,19 @@ export const RemoteHostConnection: React.FC<{
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
 
   const chatLaunchContextKey = `${effectiveSessionId ?? ""}\u0000${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
+  const prevChatLaunchContextKeyRef = useRef(chatLaunchContextKey);
   useEffect(() => {
+    if (prevChatLaunchContextKeyRef.current === chatLaunchContextKey) return;
+    prevChatLaunchContextKeyRef.current = chatLaunchContextKey;
+    if (preserveLaunchFailureOnceRef.current) {
+      preserveLaunchFailureOnceRef.current = false;
+      return;
+    }
     setChatLaunchFailure(null);
   }, [chatLaunchContextKey]);
+  useEffect(() => {
+    preserveLaunchFailureOnceRef.current = false;
+  }, [chatLaunchFailure]);
 
   const normalizedChatProvider = (chatAgentType ?? "").trim().toLowerCase();
   const hostSupportsAgentLaunch = chatGateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY) === true;
@@ -7231,6 +7345,7 @@ export const RemoteHostConnection: React.FC<{
         };
         independentSessionRef.current = true;
         localSessionRef.current = { workspaceId, tabId, terminal: active };
+        pendingDirectLaunchRef.current = null;
         const apply = (prev: RemoteWorkspaceModel): RemoteWorkspaceModel => {
           if (prev.context.workspaceId !== workspaceId) return prev;
           const tabs = prev.context.terminalTabs ?? [];
@@ -8383,9 +8498,19 @@ export const RemoteHostConnection: React.FC<{
     : checkoutName ?? contextName(model.context);
   const mobileAgentType = activeTerminalTab?.agentType ?? null;
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
-  const launchAgentChat = async (providerOverride?: HarnessId, initialPrompt?: string): Promise<boolean> => {
-    const { workspaceId, worktreeSlug, worktreeLabel, worktreePath } = model.context;
-    if (chatLaunchingRef.current || !token || !workspaceId) return false;
+  const launchAgentChat = async (
+    providerOverride?: HarnessId,
+    initialPrompt?: string,
+    targetOverride?: RemoteContextOption,
+  ): Promise<boolean> => {
+    const accountOverride = targetOverride && (targetOverride as Partial<AccountWorktreeOption>).machineId
+      ? (targetOverride as AccountWorktreeOption)
+      : null;
+    const workspaceId = targetOverride ? targetOverride.workspaceId : model.context.workspaceId;
+    const worktreeSlug = targetOverride ? targetOverride.worktreeSlug : model.context.worktreeSlug;
+    const worktreeLabel = targetOverride ? targetOverride.worktreeLabel : model.context.worktreeLabel;
+    const worktreePath = targetOverride ? (targetOverride.worktreePath ?? null) : (model.context.worktreePath ?? null);
+    if (chatLaunchingRef.current || !workspaceId || (!accountOverride && !token)) return false;
     const agentType = harnessDescriptor(providerOverride ?? preferredNewChatProvider).id;
     const startup = buildSessionAgentLaunchStartup({
       agentType,
@@ -8409,11 +8534,13 @@ export const RemoteHostConnection: React.FC<{
       return false;
     }
 
-    const owned = isAccountMode && activeMachineId && workspaceId.startsWith("ssh:")
+    const owned = !accountOverride && isAccountMode && activeMachineId && workspaceId.startsWith("ssh:")
       ? sshOwnerTarget(sidebarSections, activeMachineId, workspaceId, worktreeSlug, worktreePath)
       : null;
+    const targetMachineName = accountOverride?.machineDisplayName?.trim() || chatHostDisplayName;
+    const routingToAccountTarget = Boolean(accountOverride || owned);
 
-    if (!owned) {
+    if (!routingToAccountTarget && token) {
       let gateway = chatGatewayRef.current;
       if (gateway === null) {
         gateway = await readChatGatewayIdentity({
@@ -8422,6 +8549,7 @@ export const RemoteHostConnection: React.FC<{
           transport: activeTunnelConnection?.transport,
         });
         if (gateway !== null) {
+          chatGatewayRef.current = gateway;
           setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
         }
       }
@@ -8429,7 +8557,7 @@ export const RemoteHostConnection: React.FC<{
         setChatLaunchFailure({
           agentType,
           prompt: trimmedPrompt,
-          message: `Update Ferryx on ${chatHostDisplayName} to start a chat`,
+          message: `Update Ferryx on ${targetMachineName} to start a chat`,
           unknownOutcome: false,
         });
         return false;
@@ -8450,10 +8578,30 @@ export const RemoteHostConnection: React.FC<{
       requestId,
       onCreatedSession: (created) => {
         launchPendingSessionsRef.current.add(created.sessionId);
+        if (created.daemonEpoch) {
+          sessionEpochsRef.current.set(created.sessionId, created.daemonEpoch);
+          setSessionEpochs((prev) =>
+            prev[created.sessionId] === created.daemonEpoch
+              ? prev
+              : { ...prev, [created.sessionId]: created.daemonEpoch as string },
+          );
+          const currentToken = chatTokenRef.current;
+          if (currentToken) {
+            const scope = chatGatewayScope(currentToken, chatBaseUrlRef.current);
+            if (chatGatewayRef.current && chatGatewayRef.current.daemonEpoch !== created.daemonEpoch) {
+              chatGatewayRef.current = { ...chatGatewayRef.current, daemonEpoch: created.daemonEpoch };
+            }
+            setChatGatewayAnswer((prev) =>
+              prev && prev.scope === scope && prev.identity.daemonEpoch !== created.daemonEpoch
+                ? { scope, identity: { ...prev.identity, daemonEpoch: created.daemonEpoch as string } }
+                : prev,
+            );
+          }
+        }
         if (trimmedPrompt !== null) {
           const gw = chatGatewayRef.current;
           const resolvedEpoch = created.daemonEpoch ?? gw?.daemonEpoch ?? null;
-          if (gw?.referenceOwnerId && resolvedEpoch && !owned) {
+          if (gw?.referenceOwnerId && resolvedEpoch && !routingToAccountTarget) {
             const newTarget: ReferenceTargetRef = {
               target: {
                 hostId: gw.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
@@ -8481,12 +8629,18 @@ export const RemoteHostConnection: React.FC<{
         setChatLaunchFailure({
           agentType,
           prompt: trimmedPrompt,
-          message: selectionErrorMessage(error, chatHostDisplayName),
+          message: selectionErrorMessage(error, targetMachineName),
           unknownOutcome,
         });
       },
       onSettled: finishLaunch,
     };
+
+    if (accountOverride) {
+      setViewMode("chat");
+      openPhoneSession(accountOverride, true, launchOptions);
+      return true;
+    }
 
     if (owned) {
       const option = sidebarRowOption(effectiveModel, owned);
@@ -8499,6 +8653,7 @@ export const RemoteHostConnection: React.FC<{
         );
         if (!handedOff) {
           finishLaunch();
+          setCreationError(null);
           setChatLaunchFailure({
             agentType,
             prompt: trimmedPrompt,
@@ -8550,8 +8705,15 @@ export const RemoteHostConnection: React.FC<{
      the worktree picker uses, then pushes the Session screen once the selection is under way. */
   const showPhoneHome = phoneHome
     && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
-  const openPhoneSession = (option: AccountWorktreeOption, createTerminal = false) => {
-    if (phoneOpening !== null) return;
+  const openPhoneSession = (
+    option: AccountWorktreeOption,
+    createTerminal = false,
+    launchOptions?: SelectContextLaunchOptions,
+  ) => {
+    if (phoneOpening !== null) {
+      launchOptions?.onSettled?.();
+      return;
+    }
     let resolvedOption = option;
     // When opening a worktree from phone Home without an explicit sessionId, attach directly
     // to an existing running agent session in that worktree (waiting > working > idle agent)
@@ -8578,10 +8740,11 @@ export const RemoteHostConnection: React.FC<{
     setPhoneOpening(resolvedOption.worktreeLabel ?? resolvedOption.worktreeSlug ?? resolvedOption.machineDisplayName ?? "your worktree");
     phoneNav.openSession();
     const generationBefore = accountSelectionGenerationRef.current;
-    const attempt = selectAccountOption(resolvedOption, "explicit", createTerminal);
+    const attempt = selectAccountOption(resolvedOption, "explicit", createTerminal, launchOptions);
     const generation = accountSelectionGenerationRef.current;
     void attempt.then((ok) => {
       setPhoneOpening(null);
+      if (!ok) launchOptions?.onSettled?.();
       // A refused start leaves no target, so phoneSessionLost returns the screen to home.
       if (generation === generationBefore) return;
       if (!ok && accountSelectionGenerationRef.current === generation) {
@@ -8814,10 +8977,11 @@ export const RemoteHostConnection: React.FC<{
             ? (option as AccountWorktreeOption)
             : null;
           if (accountOpt) {
-            openPhoneSession(accountOpt, true);
+            void launchAgentChat(preferredNewChatProvider, undefined, accountOpt);
             return;
           }
-          void selectContext(option, true).then((ok) => {
+          setViewMode("chat");
+          void launchAgentChat(preferredNewChatProvider, undefined, option).then((ok) => {
             if (ok) phoneNav.openSession();
           });
         }}
@@ -9034,7 +9198,7 @@ export const RemoteHostConnection: React.FC<{
           canSwitchSessions={phoneHome && sessionSheetTabs.length >= 1}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
-          onNewChat={phoneHome ? handleMobileNewChat : undefined}
+          onNewChat={phoneHome || (!desktopSidebar && hostSupportsAgentLaunch) ? handleMobileNewChat : undefined}
           newChatDisabled={chatLaunchingAgent !== null || pending !== null || !model.context.workspaceId}
           menuOpen={menuOpen}
           onOpenMenu={() => setMenuOpen(true)}
@@ -9403,8 +9567,7 @@ export const RemoteHostConnection: React.FC<{
                   if (
                     !desktopSidebar &&
                     !normalizedChatProvider &&
-                    model.context.workspaceId &&
-                    (hostSupportsAgentLaunch || !effectiveSessionId)
+                    model.context.workspaceId
                   ) {
                     const trimmed = text.trim();
                     if (!trimmed || chatLaunchingAgent !== null) return false;
@@ -9634,7 +9797,7 @@ export const RemoteHostConnection: React.FC<{
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
-        onNewChat={phoneHome ? handleMobileNewChat : undefined}
+        onNewChat={phoneHome || (!desktopSidebar && hostSupportsAgentLaunch) ? handleMobileNewChat : undefined}
         onNewTerminal={createTerminalHere}
       />
 
@@ -9714,6 +9877,9 @@ export const RemoteHostConnection: React.FC<{
         liveHarnessId={normalizedChatProvider ? harnessDescriptor(normalizedChatProvider).id : null}
         loadingModels={false}
         onSelectHarness={(nextHarness) => {
+          if (nextHarness !== preferredNewChatProvider) {
+            setPreferredModelId(null);
+          }
           setPreferredNewChatProvider(nextHarness);
           try {
             localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);

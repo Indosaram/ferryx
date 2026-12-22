@@ -37,6 +37,19 @@ fn validate_option_value(raw: &str) -> Result<&str, &'static str> {
     Ok(trimmed)
 }
 
+fn is_safe_model_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '.' | '_' | '/' | ':' | '@' | '+' | ',' | '=' | '[' | ']' | '-')
+}
+
+fn validate_model_value(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = validate_option_value(raw)?;
+    if !raw.chars().all(is_safe_model_char) || trimmed.contains("..") {
+        return Err(AGENT_LAUNCH_UNSUPPORTED);
+    }
+    Ok(trimmed)
+}
+
 /// Resolves a structured `agentLaunch` startup into a host-built `(command, args)` plan.
 ///
 /// Unknown agents and unconfirmed option flags or values always fail closed with
@@ -55,7 +68,7 @@ pub fn resolve_agent_launch_plan(
         .filter(|name| !name.is_empty())
         .ok_or(AGENT_LAUNCH_UNSUPPORTED)?;
 
-    let model = model.map(validate_option_value).transpose()?;
+    let model = model.map(validate_model_value).transpose()?;
     let effort = effort.map(validate_option_value).transpose()?;
     let permission_mode = permission_mode.map(validate_option_value).transpose()?;
 
@@ -578,6 +591,46 @@ mod tests {
             resolve_agent_launch_plan("claude", Some("  "), None, None),
             Err(AGENT_LAUNCH_UNSUPPORTED)
         );
+    }
+
+    #[test]
+    fn model_validation_rejects_injection_payloads_and_allows_real_model_ids() {
+        for model in [
+            "anthropic/claude-opus-4-6",
+            "gpt-5.4-mini",
+            "claude-opus-4-8[context=1m,effort=high,fast=false]",
+            "provider/model:xhigh",
+            "model@2026+1_a",
+        ] {
+            let plan = resolve_agent_launch_plan("claude", Some(model), None, None)
+                .unwrap_or_else(|err| panic!("valid model {model} failed: {err}"));
+            assert_eq!(plan.args, vec!["--model", model]);
+        }
+
+        for model in [
+            "foo\"&calc.exe",
+            "foo&calc.exe",
+            "a b",
+            " opus",
+            "../evil",
+            "foo/../bar",
+            "foo|bar",
+            "%COMSPEC%",
+            "foo^bar",
+            "foo<bar",
+            "foo>bar",
+            "foo;bar",
+            "$HOME",
+            "foo`id`",
+            "foo(bar)",
+            "foo\\bar",
+        ] {
+            assert_eq!(
+                resolve_agent_launch_plan("claude", Some(model), None, None),
+                Err(AGENT_LAUNCH_UNSUPPORTED),
+                "unsafe model {model} must be rejected"
+            );
+        }
     }
 
     #[test]

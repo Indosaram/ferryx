@@ -252,6 +252,22 @@ export function resolveLaunchPermissionMode(
   return spec.supportedPermissionModes.includes(permissionMode) ? permissionMode : null;
 }
 
+const MAX_LAUNCH_MODEL_BYTES = 256;
+const SAFE_LAUNCH_MODEL_RE = /^[A-Za-z0-9._/:@+,=[\]-]+$/;
+
+export function resolveLaunchModel(
+  agentType: string | null | undefined,
+  model: string | null | undefined,
+): string | null {
+  const spec = getChatAgentLaunchCapabilities(agentType);
+  if (!spec || !spec.supportsModel) return null;
+  const trimmed = (model ?? "").trim();
+  if (!trimmed || trimmed.length > MAX_LAUNCH_MODEL_BYTES) return null;
+  if (trimmed.startsWith("-") || trimmed.includes("..")) return null;
+  if (!SAFE_LAUNCH_MODEL_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
 export function buildSessionAgentLaunchStartup(input: {
   readonly agentType: string;
   readonly model?: string | null;
@@ -260,13 +276,13 @@ export function buildSessionAgentLaunchStartup(input: {
 }): SessionAgentLaunchStartup | null {
   const spec = getChatAgentLaunchCapabilities(input.agentType);
   if (!spec) return null;
-  const trimmedModel = spec.supportsModel ? (input.model ?? "").trim() : "";
+  const resolvedModel = resolveLaunchModel(spec.id, input.model);
   const resolvedEffort = resolveLaunchEffort(spec.id, input.effort);
   const resolvedPermissionMode = resolveLaunchPermissionMode(spec.id, input.permissionMode);
   return {
     kind: "agentLaunch",
     agentType: spec.id,
-    ...(trimmedModel ? { model: trimmedModel } : {}),
+    ...(resolvedModel ? { model: resolvedModel } : {}),
     ...(resolvedEffort ? { effort: resolvedEffort } : {}),
     ...(resolvedPermissionMode ? { permissionMode: resolvedPermissionMode } : {}),
   };

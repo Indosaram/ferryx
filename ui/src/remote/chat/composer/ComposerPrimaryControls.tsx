@@ -309,7 +309,10 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                           role="menuitem"
                           data-testid={`send-mode-${choice.id}`}
                           onClick={() => handleScheduledSend(choice.id)}
-                          className="flex min-h-11 items-center rounded-lg px-3 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                          className={cn(
+                            "flex items-center rounded-lg px-3 text-left text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                            dc.suggestionRow,
+                          )}
                         >
                           {choice.id === "inMinutes" ? `In ${scheduledSendMinutes} min` : choice.label}
                         </button>

@@ -221,10 +221,6 @@ export interface MobileChatWorkspaceProps {
   readonly onCopyImage?: (src: string) => void;
   readonly onOpenFile?: (path: string, line?: number) => void;
   readonly onOpenExternal?: (url: string) => void;
-  /** "Edit from here" (t3code composer.md:191-193); absent leaves the affordance off every turn. */
-  readonly onEditFrom?: (seq: number) => void;
-  /** Extra controls for this lane, drawn directly above the message box. Absent draws nothing. */
-  readonly composerToolbar?: React.ReactNode;
   /**
    * Whether this pane is the one the user is looking at. A hidden pane (a background tab) is not,
    * and neither is the other leaf of a split until the user points at it. Window-scoped shortcuts
@@ -540,11 +536,9 @@ const MobileChatWorkspaceBody: React.FC<
   onCiteSelection,
   onOpenFile,
   onOpenExternal,
-  onEditFrom,
   announceLevel,
   onSaveImage,
   onCopyImage,
-  composerToolbar,
   emptyStateActions,
   paneClaim,
 }) => {
@@ -786,7 +780,6 @@ const MobileChatWorkspaceBody: React.FC<
     onCopyImage,
     onOpenFile,
     onOpenExternal,
-    onEditFrom,
   });
 
   // The project name t3code's draft hero headings carry: the pane's worktree, else the workspace.
@@ -842,7 +835,7 @@ const MobileChatWorkspaceBody: React.FC<
           dc.header,
         )}
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {onBack && (
             <button
               type="button"
@@ -870,7 +863,7 @@ const MobileChatWorkspaceBody: React.FC<
                   <>
                     <span
                       data-testid="chat-header-subtitle"
-                      className={cn("min-w-0 truncate", dc.headerSubtitle)}
+                      className={cn("min-w-0 shrink truncate", dc.headerSubtitle)}
                     >
                       {resolvedHeaderSubtitle}
                     </span>
@@ -879,7 +872,7 @@ const MobileChatWorkspaceBody: React.FC<
                     </span>
                   </>
                 ) : null}
-                <span className={cn("truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
+                <span className={cn("min-w-10 flex-1 truncate tracking-tight text-chat-foreground", dc.headerTitle)}>
                   {headerTitle ?? "Chat"}
                 </span>
               </>
@@ -911,7 +904,10 @@ const MobileChatWorkspaceBody: React.FC<
               data-testid="chat-token-usage"
               title={tokenUsage.detailLabel}
               aria-label={tokenUsage.detailLabel}
-              className="inline-flex h-7 shrink-0 items-center px-1.5 font-mono text-xs tabular-nums text-chat-foreground-tertiary"
+              className={cn(
+                "inline-flex shrink-0 items-center font-mono tabular-nums text-chat-foreground-tertiary",
+                dc.headerTokenUsage,
+              )}
             >
               {tokenUsage.compactLabel}
             </span>
@@ -1095,7 +1091,6 @@ const MobileChatWorkspaceBody: React.FC<
                   referenceMeta={msg.referenceMeta}
                   referenceContext={referenceContext}
                   isTurnFinalReply={msg.isTurnFinalReply ?? finalIds.has(msg.id)}
-                  editFromSeq={msg.editFromSeq}
                   {...messageParity}
                 />
               </div>
@@ -1153,7 +1148,6 @@ const MobileChatWorkspaceBody: React.FC<
               <DockedDecisionShelf items={decisionItems} />
             </div>
           ) : null}
-          {composerToolbar}
           <MobileChatComposer
             ref={bindComposer}
             value={activeDraft}
