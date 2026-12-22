@@ -775,7 +775,11 @@ describe("App paired recovery boundary", () => {
     expect(native.spawnTerminal).not.toHaveBeenCalled();
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
-  it("adopts a replaced proxy for a pane of an SSH project", async () => {
+  it.each([
+    ["a replaced proxy", "inc-after-update", { targetEpoch: "epoch-target" }, "epoch-target"],
+    ["a matching proxy under a stale local epoch", "inc-before-update", { targetEpoch: "epoch-target" }, "epoch-target"],
+    ["a replaced proxy of an older daemon", "inc-after-update", {}, "epoch-before-update"],
+  ])("adopts %s for a pane of an SSH project", async (_label, incarnation, epochs, daemonEpoch) => {
     const workspaceId = `ssh:${"b".repeat(64)}`;
     const backendSessionId = `daemon-session:${"c".repeat(64)}`;
     const target = { kind: "ssh", hostId: "ssh-host-a" } as const;
@@ -800,7 +804,7 @@ describe("App paired recovery boundary", () => {
       },
     } satisfies PersistedWorkspaceSession);
     native.describeTerminal.mockResolvedValue({ sessionId: backendSessionId, cols: 80, rows: 24, running: true,
-      isPairedProxy: true, daemonEpoch: "epoch-after-update", incarnation: "inc-after-update" });
+      isPairedProxy: true, incarnation, ...epochs });
     await renderRestoredApp();
     const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
     const settled = nextFixtureEvent("ssh-admission-settled");
@@ -817,7 +821,7 @@ describe("App paired recovery boundary", () => {
     }
     expect(outcomes.map(outcome => outcome.kind)).toEqual(["pending", "rebound"]);
     expect(storeObservation.state?.sessions["ssh-session"]).toMatchObject({
-      backendSessionId, daemonEpoch: "epoch-after-update", incarnation: "inc-after-update",
+      backendSessionId, daemonEpoch, incarnation,
     });
     expect(native.spawnTerminal).not.toHaveBeenCalled();
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();

@@ -133,6 +133,21 @@ describe("SSH same-process reattachment", () => {
     expect(gone.layout).toBe(state.layout);
   });
 
+  it.each([
+    ["a paired proxy keeps its machine's epoch", "daemon-session:proxy", "target", "12"],
+    ["an SSH session takes the serving daemon's epoch", "active-backend", "serving", null],
+  ])("SESSION_REMOTE_STATUS: %s", (_label, backendSessionId, daemonEpoch, lastOutputSequence) => {
+    const state: WorkspaceState = {
+      workspaceId: "ssh:host-one:project", worktrees: [], activeWorktreePath: "/srv/project",
+      sessions: { pane: { id: "pane", workspaceId: "ssh:host-one:project", cwd: "/srv/project", worktree: null,
+        backendSessionId, lifecycle: "working", daemonEpoch: "target", lastOutputSequence: "12" } },
+      layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {},
+    };
+    const next = workspaceReducer(state, { type: "SESSION_REMOTE_STATUS", daemonEpoch: "serving",
+      status: { sessionId: backendSessionId, state: "connected", generation: 3, failure: null, replayGap: null } });
+    expect(next.sessions.pane).toMatchObject({ remoteConnectionState: "connected", daemonEpoch, lastOutputSequence });
+  });
+
   it("keeps the state identity when SESSION_REMOTE_STATUS repeats the published status", () => {
     const state: WorkspaceState = {
       workspaceId: "ssh:host-one:project", worktrees: [], activeWorktreePath: "/srv/project",

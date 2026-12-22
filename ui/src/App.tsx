@@ -699,14 +699,21 @@ export function secondaryWindowBootstrap(
 }
 
 /**
- * The live proxy that took over a pane's proxy id, or null when nothing was replaced. The id hashes
- * the exact host, machine, epoch and session, while its incarnation is minted again whenever the
- * local daemon is replaced (an app update), so a live proxy under the same id is the same session.
+ * The binding a pane must take over from the live proxy under its proxy id, or null when it already
+ * matches or no proxy is live. The id hashes the exact host, machine, epoch and session, so the
+ * proxy is the same session; only a binding an older build saved can differ, by a random
+ * incarnation or by the local daemon's epoch in place of the paired machine's.
  */
-async function replacedProxy(captured: { backendSessionId: string; incarnation?: string | null }) {
+async function movedProxyBinding(captured: {
+  backendSessionId: string;
+  daemonEpoch?: string | null;
+  incarnation?: string | null;
+}) {
   const details = await tauriApi.describeTerminal(captured.backendSessionId);
-  return details?.sessionId === captured.backendSessionId && details.isPairedProxy &&
-    details.incarnation && details.incarnation !== captured.incarnation ? details : null;
+  if (details?.sessionId !== captured.backendSessionId || !details.isPairedProxy || !details.incarnation) return null;
+  const daemonEpoch = details.targetEpoch ?? captured.daemonEpoch;
+  return details.incarnation !== captured.incarnation || daemonEpoch !== captured.daemonEpoch
+    ? { daemonEpoch, incarnation: details.incarnation } : null;
 }
 
 /** A paired host key is `<relay origin>/host/<machineId>`; a descriptor's target names the bare machine id. */
@@ -3576,9 +3583,9 @@ function WorkspaceApp({
         }).then((outcome) => {
           if (!outcome || !live || settled || !checkCurrent()) return;
           if (outcome.staleTuple) {
-            return replacedProxy(captured).then((details) => {
+            return movedProxyBinding(captured).then((binding) => {
               if (!live || settled || !checkCurrent()) return;
-              if (!details) {
+              if (!binding) {
                 settle({ kind: "blocked", reason: "identity_conflict" });
                 return;
               }
@@ -3586,8 +3593,7 @@ function WorkspaceApp({
                 type: "REBIND_SESSION_BACKEND",
                 sessionId,
                 backendSessionId: captured.backendSessionId,
-                daemonEpoch: captured.daemonEpoch,
-                incarnation: details.incarnation,
+                ...binding,
               });
               settle({ kind: "rebound" });
             });
@@ -3651,11 +3657,11 @@ function WorkspaceApp({
             ? current : null;
         };
         // An SSH project's pane can still run through a paired proxy. The SSH retry carries no
-        // identity, so a replaced proxy has to be recognized before it, or attach keeps refusing.
-        const replaced = isPairedProxySessionId(captured.backendSessionId)
-          ? replacedProxy(captured) : Promise.resolve(null);
-        void replaced.then(async (details) => {
-          const status = details ? null : await operation.promise;
+        // identity, so a stale binding has to be recognized before it, or attach keeps refusing.
+        const moved = isPairedProxySessionId(captured.backendSessionId)
+          ? movedProxyBinding(captured) : Promise.resolve(null);
+        void moved.then(async (binding) => {
+          const status = binding ? null : await operation.promise;
           if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
           const current = currentOwner();
           if (!current) {
@@ -3667,9 +3673,7 @@ function WorkspaceApp({
               type: "REBIND_SESSION_BACKEND",
               sessionId,
               backendSessionId: captured.backendSessionId,
-              // These panes are fenced on the serving daemon's epoch, which moved with the proxy.
-              daemonEpoch: details?.daemonEpoch ?? captured.daemonEpoch,
-              incarnation: details?.incarnation,
+              ...binding,
             });
             onResult({ kind: "rebound" });
             return;
@@ -6428,6 +6432,7 @@ function WorkspaceApp({
             cwd,
             workspaceId,
             incarnation: described?.incarnation ?? null,
+            targetEpoch: described?.targetEpoch ?? null,
             worktree: described?.worktree ?? null,
           },
           { frontendSessionId: `session:${safeRandomUUID()}`, newLeafId: `pane:${safeRandomUUID()}` },

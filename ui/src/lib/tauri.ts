@@ -273,6 +273,8 @@ export type TerminalDescribeResult = {
   /** Affirmative process exit or recovery authority evidence (INV-2, INV-4). */
   recoveryAuthority?: RecoveryAuthorityEvidence | null;
   daemonEpoch?: string | null;
+  /** The paired machine's daemon epoch, which a proxy pane is bound to. Absent for other sessions. */
+  targetEpoch?: string | null;
   /** Whether this describes a paired proxy actor whose running=false is connection loss (INV-4). */
   isPairedProxy?: boolean | null;
 };

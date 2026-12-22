@@ -12,6 +12,7 @@ import {
 import { getBrowserScroll, type BrowserScrollPosition } from "./browserHistory";
 import { normalizeSessionId, providerSessionKeyForAgent } from "./agentResume";
 import { isAbsoluteTerminalCwd } from "./terminalCwd";
+import { isPairedProxySessionId } from "./remoteProject";
 import type { RecoveryAuthorityEvidence } from "./tauri";
 import {
   createStandbyBackendSessionId,
@@ -742,8 +743,12 @@ export function deserializeWorkspaceState(
       // SSH backend IDs identify persisted remote targets across daemon epochs.
       // List absence/running=false cannot establish remote process death; status can.
       backendSessionId = persistedBackendSessionId;
-      daemonEpoch = liveSessionMap.get(persistedBackendSessionId)?.daemonEpoch ?? persistedEpoch;
-      lastOutputSequence = daemonEpoch === persistedEpoch ? persistedSequence : null;
+      // A proxy pane keeps the paired machine's epoch; the live list names the serving daemon, which
+      // may have been replaced since, so the saved cursor cannot be trusted either.
+      const isProxy = isPairedProxySessionId(persistedBackendSessionId);
+      daemonEpoch = isProxy ? persistedEpoch
+        : liveSessionMap.get(persistedBackendSessionId)?.daemonEpoch ?? persistedEpoch;
+      lastOutputSequence = !isProxy && daemonEpoch === persistedEpoch ? persistedSequence : null;
       lifecycle = "working";
       processState = "running";
     } else if (isPreBootLocal) {

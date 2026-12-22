@@ -238,6 +238,8 @@ export type TerminalSessionSummary = {
   incarnation?: string | null;
   worktreePath: string | null;
   daemonEpoch?: string | null;
+  /** The paired machine's daemon epoch, which a proxy pane is bound to. Absent for other sessions. */
+  targetEpoch?: string | null;
   running?: boolean;
   processState?: SessionProcessState;
 };
