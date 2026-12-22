@@ -75,6 +75,12 @@ pub(super) async fn control_reply(
         };
         return format!("{reply}\n");
     }
+    // Claiming chat tokens needs only the relay session, so a parked hub stays parked.
+    if let Ok(ferryx_hub::control::ControlOp::TelegramTokenClaim { sha256 }) = &parsed {
+        let remote = slot_get(&HUB_INPUTS).map(|inputs| Arc::clone(inputs.server.remote_state()));
+        let reply = chat_tokens::save_reply(remote, sha256.clone()).await;
+        return format!("{reply}\n");
+    }
     if hub_parked() {
         match &parsed {
             Ok(ferryx_hub::control::ControlOp::Stop) => {
@@ -159,7 +165,8 @@ pub(super) async fn control_reply(
             return format!("{reply}\n");
         }
         // Answered before the parked check above.
-        Ok(ferryx_hub::control::ControlOp::CronModel { .. }) => CONTROL_USAGE,
+        Ok(ferryx_hub::control::ControlOp::CronModel { .. })
+        | Ok(ferryx_hub::control::ControlOp::TelegramTokenClaim { .. }) => CONTROL_USAGE,
         Ok(op @ (ferryx_hub::control::ControlOp::ReportAdopt(_)
         | ferryx_hub::control::ControlOp::ReportMutate(_)
         | ferryx_hub::control::ControlOp::Report(_))) => {

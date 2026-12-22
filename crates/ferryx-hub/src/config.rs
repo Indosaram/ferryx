@@ -310,10 +310,28 @@ pub fn normalize_channel_home(raw: &str) -> Option<String> {
     (!channel.is_empty()).then_some(channel)
 }
 
+/// [`configured_secret`], except that a chat token of a platform the [`crate::chat_gate`]
+/// withholds is not handed out.
+pub fn secret_from_env(name: &str) -> Option<String> {
+    gated_secret(crate::chat_gate::gate(), name, configured_secret)
+}
+
+pub(crate) fn gated_secret(
+    gate: &crate::chat_gate::ChatGate,
+    name: &str,
+    read: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let platform = crate::chat_gate::platform_of(name);
+    if platform.is_some_and(|platform| gate.withheld(platform).is_some()) {
+        return None;
+    }
+    read(name)
+}
+
 /// Token from `NAME_FILE`, then `NAME`, then `secrets/<file>` in the active bot's home for the
 /// known gateway files. Only `default` reads daemon process env and `~/.ferryx/hub/env`; every
 /// other bot reads only its own `env` and `secrets/` directory (D5).
-pub fn secret_from_env(name: &str) -> Option<String> {
+pub fn configured_secret(name: &str) -> Option<String> {
     let bot = crate::hub_env::active_bot();
     if bot.is_default() {
         let home = secret_home();

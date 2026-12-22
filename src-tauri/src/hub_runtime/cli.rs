@@ -725,6 +725,19 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
         eprintln!("neither HOME nor USERPROFILE is set");
         return 1;
     };
+    // The token and the owner settings belong to the bot this machine hosts.
+    let bot = match read_hosted_bot_in(ferryx_hub::hub_env::home_dir().as_deref()) {
+        HostedBot::Bot(bot) => bot,
+        HostedBot::Unhosted => {
+            eprintln!("this machine hosts no supervisor bot (SUPERVISOR_NOT_HOSTED)");
+            return 1;
+        }
+        HostedBot::Unreadable(code) => {
+            eprintln!("cannot read ~/.ferryx/supervisors.json ({code})");
+            return 1;
+        }
+    };
+    ferryx_hub::hub_env::set_active_bot(bot.clone());
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["set-token"] => {
@@ -737,7 +750,18 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
                 eprintln!("stdin: {error}");
                 return 1;
             }
-            match store_telegram_token(&line, &home) {
+            let token = match check_telegram_token(&line) {
+                Ok(token) => token,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return 2;
+                }
+            };
+            if let Some(refusal) = claim_telegram_token(Some(ferryx_hub::usage::sha256_hex(token))) {
+                eprintln!("{refusal}; nothing was stored");
+                return 2;
+            }
+            match store_telegram_token(token, &home, &bot) {
                 Ok(path) => {
                     println!("stored the Telegram bot token in {}", path.display());
                     println!("{TELEGRAM_RESTART_NOTE}");
@@ -750,9 +774,14 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
             }
         }
         ["clear-token"] => {
-            match ferryx_hub::config::remove_secret_at(ferryx_hub::chat::telegram::TOKEN_KEY, &home)
-            {
+            match ferryx_hub::config::remove_secret_for(
+                ferryx_hub::chat::telegram::TOKEN_KEY,
+                &home,
+                &bot,
+            ) {
                 Ok(removed) => {
+                    // Frees the removed token for another bot.
+                    claim_telegram_token(None);
                     println!(
                         "{}",
                         if removed {
@@ -818,7 +847,70 @@ pub(super) const TELEGRAM_RESTART_NOTE: &str = "apply it with `ferryx hub stop` 
 pub(super) fn store_telegram_token(
     raw: &str,
     home: &std::path::Path,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
 ) -> Result<std::path::PathBuf, String> {
+    let token = check_telegram_token(raw)?;
+    ferryx_hub::config::store_secret_for(ferryx_hub::chat::telegram::TOKEN_KEY, token, home, bot)
+        .map_err(|error| error.to_string())
+}
+
+/// Asks the daemon to claim the hosted bot's tokens (`sha256`: the Telegram token about to be
+/// stored). `Some` is the refusal of a token another bot uses; an unanswered check is only
+/// warned about, because the hub checks again when it starts.
+fn claim_telegram_token(sha256: Option<String>) -> Option<String> {
+    let reply = control_request(ferryx_hub::control::ControlOp::TelegramTokenClaim { sha256 });
+    match telegram_claim_refusal(reply.as_deref()) {
+        Ok(refusal) => refusal,
+        Err(()) => {
+            eprintln!(
+                "warning {}: the token was not checked against the other bots; the hub checks it when it starts",
+                ferryx_hub::chat_gate::CHAT_TOKEN_UNCONFIRMED
+            );
+            None
+        }
+    }
+}
+
+/// `Err` when the daemon did not confirm the claim either way.
+pub(super) fn telegram_claim_refusal(reply: Option<&str>) -> Result<Option<String>, ()> {
+    let reply: serde_json::Value = reply
+        .and_then(|reply| serde_json::from_str(reply.trim()).ok())
+        .ok_or(())?;
+    match reply["status"].as_str() {
+        Some("ok") => Ok(None),
+        Some("failed") if reply["code"] == ferryx_hub::chat_gate::CHAT_TOKEN_IN_USE => Ok(Some(
+            reply["error"]
+                .as_str()
+                .unwrap_or(ferryx_hub::chat_gate::CHAT_TOKEN_IN_USE)
+                .to_owned(),
+        )),
+        _ => Err(()),
+    }
+}
+
+/// The daemon's reply to one control op, `None` when no daemon answered.
+fn control_request(op: ferryx_hub::control::ControlOp) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+        let path = ferryx_hub::control::control_socket(&home);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime
+            .block_on(ferryx_hub::control::send_control(&path, op))
+            .ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = op;
+        None
+    }
+}
+
+/// The trimmed token when it has a bot token's shape. The error never quotes the value.
+fn check_telegram_token(raw: &str) -> Result<&str, String> {
     let token = raw.trim();
     if token.is_empty() {
         return Err("no token on stdin; nothing was stored".to_owned());
@@ -826,8 +918,7 @@ pub(super) fn store_telegram_token(
     if !ferryx_hub::chat::telegram::plausible_token(token) {
         return Err("that is not a Telegram bot token (<bot id>:<secret> from @BotFather); nothing was stored".to_owned());
     }
-    ferryx_hub::config::store_secret_at(ferryx_hub::chat::telegram::TOKEN_KEY, token, home)
-        .map_err(|error| error.to_string())
+    Ok(token)
 }
 
 /// The hub env entries `set-owner` writes: the owner's numeric id, and with `home` the home

@@ -27,6 +27,12 @@ pub enum ControlOp {
         job: String,
         model: Option<String>,
     },
+    /// `ferryx hub telegram set-token` / `clear-token`: the daemon, which holds the relay
+    /// session, claims the hosted bot's chat tokens. `sha256` is the hash of the token about
+    /// to be stored, `None` after a removal. The token itself is never sent.
+    TelegramTokenClaim {
+        sha256: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -100,6 +106,12 @@ pub fn parse_control(line: &str) -> Result<ControlOp> {
                 model,
             })
         }
+        Some("telegram_token_claim") => Ok(ControlOp::TelegramTokenClaim {
+            sha256: value
+                .get("sha256")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }),
         Some("report_adopt") => {
             let mut payload = value.clone();
             if let Some(object) = payload.as_object_mut() { object.remove("op"); }
@@ -233,6 +245,12 @@ pub fn control_line(op: ControlOp) -> String {
             format!(
                 "{}\n",
                 json!({"op": "cron_model", "job": job, "model": model})
+            )
+        }
+        ControlOp::TelegramTokenClaim { sha256 } => {
+            format!(
+                "{}\n",
+                json!({"op": "telegram_token_claim", "sha256": sha256})
             )
         }
         ControlOp::ReportAdopt(request) => {
@@ -637,6 +655,12 @@ pub async fn status_report_with(
     {
         problems.push(format!("lease unavailable: {}", reason.message));
     }
+    problems.extend(
+        crate::chat_gate::gate()
+            .all()
+            .into_iter()
+            .map(|withheld| withheld.message),
+    );
     if live.running && !live.http_bound {
         problems.push(format!("http {} is not bound", live.http_addr));
     }
