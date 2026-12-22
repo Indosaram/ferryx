@@ -85,7 +85,9 @@ async function main() {
       XDG_CONFIG_HOME: path.join(root, "config"),
       XDG_STATE_HOME: path.join(root, "state"),
       DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(root, "xdg/bus")}`,
+      // Test instances only: the harness LAN is a veth pair inside two namespaces.
       FERRYX_ALLOW_INSECURE_RELAY: "1",
+      FERRYX_ALLOW_INSECURE_DIRECT: "1",
       FERRYX_RD_STUN_SERVERS: "",
       FERRYX_MACHINE_TOKEN: "rd-mic-testbed-token",
       FERRYX_DEPLOYMENT_MODE: "selfhost",
@@ -147,11 +149,14 @@ async function main() {
       "wireplumber.profiles = { main = { monitor.alsa = disabled, monitor.alsa-midi = disabled, monitor.bluez = disabled, monitor.bluez-midi = disabled, monitor.v4l2 = disabled, monitor.libcamera = disabled } }\n",
     );
     await start("dbus", hostNs, hostEnv, ["dbus-daemon", "--session", "--nofork", "--print-address=1", `--address=${shared.DBUS_SESSION_BUS_ADDRESS}`], /unix:/);
-    for (const [name, argv] of [["pipewire", ["pipewire"]], ["wireplumber", ["wireplumber"]], ["pipewire-pulse", ["pipewire-pulse"]]]) {
-      start(name, hostNs, hostEnv, argv);
-    }
-    await retryUntil("the private PipeWire server", () => tool(["pactl", "info"]));
+    // The session manager and the Pulse server exit if the PipeWire socket is not there yet.
+    start("pipewire", hostNs, hostEnv, ["pipewire"]);
+    await retryUntil("the private PipeWire server", () => tool(["pw-cli", "info", "0"]));
+    start("wireplumber", hostNs, hostEnv, ["wireplumber"]);
+    start("pipewire-pulse", hostNs, hostEnv, ["pipewire-pulse"]);
+    await retryUntil("the private Pulse server", () => tool(["pactl", "info"]));
     await tool(["pactl", "load-module", "module-null-sink", "sink_name=host_out", "rate=48000"]);
+    await retryUntil("the host_out sink", () => tool(["sh", "-c", "pactl list short sinks | grep -q host_out"]));
     // Default sinks live in the session manager's metadata, which may not be up yet.
     await retryUntil("the session manager's default sink", () => tool(["pactl", "set-default-sink", "host_out"]));
     const display = await start("xvfb", hostNs, hostEnv, ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x720x24", "-nolisten", "tcp"], /^(\d+)$/m);
@@ -164,8 +169,6 @@ async function main() {
     }
     await start("host-daemon", hostNs, { ...hostEnv, ...(args["relay-bin"] ? { FERRYX_RELAY_URL: `http://127.0.0.1:${RELAY_PORT}` } : {}) }, [args.ferryx, "--daemon"], /FERRYX_DAEMON_READY/);
     await start("viewer-daemon", viewerNs, viewerEnv, [args.ferryx, "--daemon"], /FERRYX_DAEMON_READY/);
-    await start("forward", viewerNs, viewerEnv, [process.execPath, path.resolve(import.meta.path), "--forward", String(port)], /FORWARDING/);
-
     const hostRpc = await daemon(hostEnv);
     await hostRpc({
       type: "remoteConfigure",
@@ -183,10 +186,15 @@ async function main() {
     console.log(`host grant: allowMicrophone=${state.state.allowMicrophone}`);
     const gateway = await hostRpc({ type: "remoteGetStatus" });
     console.log(`host gateway: ${JSON.stringify({ mode: gateway.status?.mode, port: gateway.status?.port, running: gateway.status?.isRunning, bound: gateway.status?.boundAddress, gate: gateway.status?.gateReason, relay: gateway.status?.relayConnected })}`);
+    // The gateway may listen on another port than the one asked for: forward the one it reports.
+    if (!args["relay-bin"]) port = gateway.status.port;
+    await start("forward", viewerNs, viewerEnv, [process.execPath, path.resolve(import.meta.path), "--forward", String(port)], /FORWARDING/);
+    await sudo("ip", "netns", "exec", hostNs, "ss", "-ltnp");
     // In relay mode the daemon's relay connection is still being established here.
     const code = await retryUntil("a pairing code", () => hostRpc({ type: "remoteCreateMachinePairingCode" }));
     // Both the LAN gateway and the relay take the bare origin; the relay routes by the PIN.
     const relayOrigin = `http://127.0.0.1:${port}`;
+    console.log(`pairing against ${relayOrigin} (viewer loopback, forwarded to ${HOST_IP}:${port})`);
     const viewerRpc = await daemon(viewerEnv);
     const paired = await viewerRpc({
       type: "pairedHostPair",
