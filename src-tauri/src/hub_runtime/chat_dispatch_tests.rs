@@ -721,7 +721,10 @@ async fn holder_unreachable_is_refused_without_queuing_in_outbox() {
 #[tokio::test]
 async fn a_delivery_pass_bound_to_another_bot_sends_nothing() {
     let fixture = Fixture::standby(Link::Down);
-    fixture.send("thr-1", Some("req-bound")).await.expect("queued");
+    fixture
+        .send("thr-1", Some("req-bound"))
+        .await
+        .expect("queued");
     let sent_before = fixture.sent();
     let other = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
 

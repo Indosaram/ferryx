@@ -1866,10 +1866,7 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
             host_id: None,
             request: crate::agent_control::AgentControlOp::Answer {
                 session_id: "s1".into(),
-                prompt_id: format!(
-                    "{}1",
-                    ferryx_hub::supervisor::recovery::CARD_PREFIX
-                ),
+                prompt_id: format!("{}1", ferryx_hub::supervisor::recovery::CARD_PREFIX),
                 screen_revision: "r".into(),
                 answer: Default::default(),
                 request_id: None,

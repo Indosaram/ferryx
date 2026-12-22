@@ -1145,9 +1145,8 @@ pub(super) async fn spawn_generation(
             let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
                 return;
             };
-            let marker =
-                ferryx_hub::supervisor_home::supervisor_home_in(&home, &marker_bot)
-                    .join("fda-dm-marker");
+            let marker = ferryx_hub::supervisor_home::supervisor_home_in(&home, &marker_bot)
+                .join("fda-dm-marker");
             if let Err(error) = ferryx_hub::owner_alert::alert_missing_full_disk_access(
                 &pool, &owner, denied, &marker, &identity,
             )

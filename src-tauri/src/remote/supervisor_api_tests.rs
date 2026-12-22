@@ -2102,10 +2102,7 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
             "/api/v1/supervisor/converse",
             r#"{"text":"hi","mentions":[],"requestId":"r1","supervisorId":"ops"}"#,
         ),
-        (
-            "/api/v1/supervisor/observe?supervisorId=ops",
-            r#"{}"#,
-        ),
+        ("/api/v1/supervisor/observe?supervisorId=ops", r#"{}"#),
         (
             "/api/v1/supervisor/lane-lifecycle?supervisorId=ops",
             r#"{"operation":"read"}"#,
@@ -2136,7 +2133,10 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
 
     // An explicit null and two different ids are refused outright.
     for (path, body) in [
-        ("/api/v1/supervisor/pause", r#"{"paused":true,"supervisorId":null}"#),
+        (
+            "/api/v1/supervisor/pause",
+            r#"{"paused":true,"supervisorId":null}"#,
+        ),
         (
             "/api/v1/supervisor/pause?supervisorId=work",
             r#"{"paused":true,"supervisorId":"ops"}"#,
@@ -2184,4 +2184,3 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
     crate::hub_runtime::set_hosted_state_for_test(prev);
     gateway.stop().await;
 }
-
