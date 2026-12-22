@@ -1051,6 +1051,8 @@ where
     let lease = bound.as_ref().map(|(gate, _)| Arc::clone(gate));
     set_lease_gate(lease.clone());
     let standby = lease.as_ref().is_some_and(|lease| !lease.allows_hub());
+    // Before anything sends: the self-check line, cron and the boot flush use chat tokens.
+    chat_tokens::start(Arc::clone(launch.server.remote_state())).await;
     // Before the boot generation's flush, so a line an earlier outcome left queued is
     // cancelled rather than posted late.
     launch.effects.self_check(&launch).await;
@@ -1116,7 +1118,7 @@ pub(super) fn live_hub(
             .unwrap_or_else(|| "127.0.0.1:9119".into()),
         http_bound: running && HTTP_BOUND.load(std::sync::atomic::Ordering::SeqCst),
         #[cfg(feature = "hub-slack")]
-        slack_configured: ferryx_hub::chat::slack::app_token().is_some(),
+        slack_configured: ferryx_hub::config::configured_secret("SLACK_APP_TOKEN").is_some(),
         #[cfg(feature = "hub-slack")]
         slack: Some(ferryx_hub::chat::slack::socket_mode_status()),
         #[cfg(not(feature = "hub-slack"))]
@@ -1124,7 +1126,10 @@ pub(super) fn live_hub(
         #[cfg(not(feature = "hub-slack"))]
         slack: None,
         #[cfg(feature = "hub-discord")]
-        discord_configured: ferryx_hub::chat::discord::active_bot_token().is_some(),
+        discord_configured: ferryx_hub::chat::discord::enabled()
+            && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN")
+                .or_else(|| ferryx_hub::config::configured_secret("DISCORD_TOKEN"))
+                .is_some(),
         #[cfg(not(feature = "hub-discord"))]
         discord_configured: false,
         telegram_configured: cfg!(feature = "hub-telegram") && telegram_setup.token,

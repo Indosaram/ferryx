@@ -1848,6 +1848,16 @@ fn supervisor_bot_step(
                 &claim.fingerprints,
                 now,
             )?;
+            if claim.replace {
+                bots::release_other_tokens(
+                    conn,
+                    &user_id,
+                    &claim.supervisor_id,
+                    &claim.fingerprints,
+                    machine_id,
+                    now,
+                )?;
+            }
             ok
         }
     })

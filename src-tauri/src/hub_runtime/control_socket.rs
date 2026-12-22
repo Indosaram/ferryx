@@ -75,12 +75,6 @@ pub(super) async fn control_reply(
         };
         return format!("{reply}\n");
     }
-    // Claiming chat tokens needs only the relay session, so a parked hub stays parked.
-    if let Ok(ferryx_hub::control::ControlOp::TelegramTokenClaim { sha256 }) = &parsed {
-        let remote = slot_get(&HUB_INPUTS).map(|inputs| Arc::clone(inputs.server.remote_state()));
-        let reply = chat_tokens::save_reply(remote, sha256.clone()).await;
-        return format!("{reply}\n");
-    }
     if hub_parked() {
         match &parsed {
             Ok(ferryx_hub::control::ControlOp::Stop) => {
@@ -136,7 +130,14 @@ pub(super) async fn control_reply(
             "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
         }
         Ok(ferryx_hub::control::ControlOp::Start) => match start_generation(&running, &launch).await {
-            Ok(_) => "{\"status\":\"ok\",\"op\":\"start\"}\n",
+            Ok(_) => {
+                let warnings = chat_tokens::start_warnings().await;
+                let mut reply = json!({"status": "ok", "op": "start"});
+                if !warnings.is_empty() {
+                    reply["warnings"] = json!(warnings);
+                }
+                return format!("{reply}\n");
+            }
             Err(HubStartError::HandedOver) => {
                 "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
             }
@@ -165,8 +166,7 @@ pub(super) async fn control_reply(
             return format!("{reply}\n");
         }
         // Answered before the parked check above.
-        Ok(ferryx_hub::control::ControlOp::CronModel { .. })
-        | Ok(ferryx_hub::control::ControlOp::TelegramTokenClaim { .. }) => CONTROL_USAGE,
+        Ok(ferryx_hub::control::ControlOp::CronModel { .. }) => CONTROL_USAGE,
         Ok(op @ (ferryx_hub::control::ControlOp::ReportAdopt(_)
         | ferryx_hub::control::ControlOp::ReportMutate(_)
         | ferryx_hub::control::ControlOp::Report(_))) => {

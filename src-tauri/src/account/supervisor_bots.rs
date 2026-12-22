@@ -571,9 +571,9 @@ fn keyed_fingerprint(key: &[u8], sha256: &str) -> String {
         .collect()
 }
 
-/// Claims `fingerprints` for the bot: refused with [`BotError::TokenInUse`] (naming the other
-/// bot) when another bot of the account claimed one of them; otherwise the set replaces the
-/// bot's previous claim. Claiming the same set again succeeds and changes nothing.
+/// Adds `fingerprints` to the bot's claims: refused with [`BotError::TokenInUse`] (naming the
+/// other bot), changing nothing, when another bot of the account claimed one of them. Claiming
+/// the same token again succeeds. Only [`release_other_tokens`] frees a claim.
 pub fn claim_tokens(
     conn: &Connection,
     user_id: &str,
@@ -619,11 +619,6 @@ pub fn claim_tokens(
             }));
         }
     }
-    conn.execute(
-        "DELETE FROM supervisor_token_fingerprints WHERE user_id = ?1 AND supervisor_id = ?2",
-        params![user_id, supervisor_id],
-    )
-    .map_err(sql_error("Failed to replace the bot's token claims"))?;
     for (fingerprint, platform) in &claims {
         conn.execute(
             "INSERT INTO supervisor_token_fingerprints (user_id, supervisor_id, fingerprint, \
@@ -631,6 +626,47 @@ pub fn claim_tokens(
             params![user_id, supervisor_id, fingerprint, platform],
         )
         .map_err(sql_error("Failed to record a token claim"))?;
+    }
+    Ok(())
+}
+
+/// Frees every claim of the bot that is not in `keep`, when `machine_id` holds the bot's
+/// lease; anyone else's view may be partial or stale, so nothing is freed.
+pub fn release_other_tokens(
+    conn: &Connection,
+    user_id: &str,
+    supervisor_id: &str,
+    keep: &[SupervisorTokenFingerprint],
+    machine_id: &str,
+    now: u64,
+) -> Result<(), BotError> {
+    let holds = lease::current(conn, user_id, supervisor_id)?
+        .is_some_and(|row| !row.released && row.holder_machine_id == machine_id);
+    if !holds {
+        return Ok(());
+    }
+    let key = token_key(conn, user_id, now)?;
+    let keep: Vec<String> = keep
+        .iter()
+        .map(|claim| keyed_fingerprint(&key, &claim.sha256))
+        .collect();
+    let claimed: Vec<String> = conn
+        .prepare(
+            "SELECT fingerprint FROM supervisor_token_fingerprints \
+             WHERE user_id = ?1 AND supervisor_id = ?2",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![user_id, supervisor_id], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(sql_error("Failed to read the bot's token claims"))?;
+    for fingerprint in claimed.iter().filter(|claimed| !keep.contains(claimed)) {
+        conn.execute(
+            "DELETE FROM supervisor_token_fingerprints WHERE user_id = ?1 AND fingerprint = ?2",
+            params![user_id, fingerprint],
+        )
+        .map_err(sql_error("Failed to release a token claim"))?;
     }
     Ok(())
 }
@@ -966,9 +1002,22 @@ mod tests {
         assert_eq!(store.supervisor_token_keys[USER].hmac_key.len(), 32);
         assert!(!format!("{:?}", store.supervisor_token_keys[USER]).contains("hmac_key: ["));
 
-        // Dropping the claim (empty set) frees the token for the other bot.
+        // Only the lease holder's release frees a claim; an empty claim adds nothing.
         tx(dir.path(), |c| {
             claim_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], T0)
+        })
+        .unwrap();
+        tx(dir.path(), |c| {
+            lease::acquire(c, USER, DEFAULT_SUPERVISOR_ID, A, T0, None, false).unwrap();
+            release_other_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], "mach-standby", T0)
+        })
+        .unwrap();
+        assert!(matches!(
+            tx(dir.path(), |c| claim_tokens(c, USER, "work", &[slack.clone()], T0)),
+            Err(BotError::TokenInUse(_))
+        ));
+        tx(dir.path(), |c| {
+            release_other_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], A, T0)
         })
         .unwrap();
         tx(dir.path(), |c| {
@@ -1098,9 +1147,11 @@ mod tests {
         let stale = AccountStore::load(dir.path()).unwrap();
         assert_eq!(stale.supervisor_token_fingerprints[USER].len(), 2);
 
-        // `work` replaces its claim set, `lab` is deleted (dropping its claim).
+        // `work`'s holder replaces its claim set, `lab` is deleted (dropping its claim).
         tx(dir.path(), |c| {
-            claim_tokens(c, USER, "work", &[claim("slack", sha('c'))], T0)
+            lease::acquire(c, USER, "work", A, T0, None, false).unwrap();
+            claim_tokens(c, USER, "work", &[claim("slack", sha('c'))], T0)?;
+            release_other_tokens(c, USER, "work", &[claim("slack", sha('c'))], A, T0)
         })
         .unwrap();
         tx(dir.path(), |c| delete(c, USER, "lab", T0)).unwrap();

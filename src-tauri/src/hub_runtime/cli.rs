@@ -738,6 +738,7 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
         }
     };
     ferryx_hub::hub_env::set_active_bot(bot.clone());
+    chat_tokens::install_enrollment();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["set-token"] => {
@@ -757,14 +758,25 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            if let Some(refusal) = claim_telegram_token(Some(ferryx_hub::usage::sha256_hex(token)))
-            {
-                eprintln!("{refusal}; nothing was stored");
-                return 2;
-            }
-            match store_telegram_token(token, &home, &bot) {
-                Ok(path) => {
+            let checked = ferryx_hub::chat_gate::needs_check(&bot);
+            let ask = |sha256| match chat_token_daemon_request(Some(sha256)) {
+                Some(reply) => chat_tokens::claim_refusal(&reply),
+                None => Err(()),
+            };
+            match chat_tokens::save_telegram(token, &home, &bot, checked, ask) {
+                Ok(saved) => {
+                    let path = match &saved {
+                        chat_tokens::Saved::Active(path) | chat_tokens::Saved::Inactive(path) => {
+                            path
+                        }
+                    };
                     println!("stored the Telegram bot token in {}", path.display());
+                    if matches!(saved, chat_tokens::Saved::Inactive(_)) {
+                        eprintln!(
+                            "warning {}: the token is inactive; the hub uses it by itself once the relay confirms that no other bot does",
+                            ferryx_hub::chat_gate::CHAT_TOKEN_UNCONFIRMED
+                        );
+                    }
                     println!("{TELEGRAM_RESTART_NOTE}");
                     0
                 }
@@ -781,8 +793,8 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
                 &bot,
             ) {
                 Ok(removed) => {
-                    // Frees the removed token for another bot.
-                    claim_telegram_token(None);
+                    // The holder frees the removed token for another bot.
+                    chat_token_daemon_request(None);
                     println!(
                         "{}",
                         if removed {
@@ -843,75 +855,22 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
 
 pub(super) const TELEGRAM_RESTART_NOTE: &str = "apply it with `ferryx hub stop` and `ferryx hub start` (terminals keep running), then check `ferryx hub status`; a home platform change (--home) applies when the Ferryx daemon next starts";
 
-/// Checks a pasted bot token's shape and stores it as the hub secret. The error never quotes
-/// the value.
-pub(super) fn store_telegram_token(
-    raw: &str,
-    home: &std::path::Path,
-    bot: &ferryx_hub::supervisor_home::SupervisorId,
-) -> Result<std::path::PathBuf, String> {
-    let token = check_telegram_token(raw)?;
-    ferryx_hub::config::store_secret_for(ferryx_hub::chat::telegram::TOKEN_KEY, token, home, bot)
-        .map_err(|error| error.to_string())
-}
-
-/// Asks the daemon to claim the hosted bot's tokens (`sha256`: the Telegram token about to be
-/// stored). `Some` is the refusal of a token another bot uses; an unanswered check is only
-/// warned about, because the hub checks again when it starts.
-fn claim_telegram_token(sha256: Option<String>) -> Option<String> {
-    let reply = control_request(ferryx_hub::control::ControlOp::TelegramTokenClaim { sha256 });
-    match telegram_claim_refusal(reply.as_deref()) {
-        Ok(refusal) => refusal,
-        Err(()) => {
-            eprintln!(
-                "warning {}: the token was not checked against the other bots; the hub checks it when it starts",
-                ferryx_hub::chat_gate::CHAT_TOKEN_UNCONFIRMED
-            );
-            None
-        }
-    }
-}
-
-/// `Err` when the daemon did not confirm the claim either way.
-pub(super) fn telegram_claim_refusal(reply: Option<&str>) -> Result<Option<String>, ()> {
-    let reply: serde_json::Value = reply
-        .and_then(|reply| serde_json::from_str(reply.trim()).ok())
-        .ok_or(())?;
-    match reply["status"].as_str() {
-        Some("ok") => Ok(None),
-        Some("failed") if reply["code"] == ferryx_hub::chat_gate::CHAT_TOKEN_IN_USE => Ok(Some(
-            reply["error"]
-                .as_str()
-                .unwrap_or(ferryx_hub::chat_gate::CHAT_TOKEN_IN_USE)
-                .to_owned(),
-        )),
-        _ => Err(()),
-    }
-}
-
-/// The daemon's reply to one control op, `None` when no daemon answered.
-fn control_request(op: ferryx_hub::control::ControlOp) -> Option<String> {
-    #[cfg(unix)]
-    {
-        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
-        let path = ferryx_hub::control::control_socket(&home);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()?;
-        runtime
-            .block_on(ferryx_hub::control::send_control(&path, op))
-            .ok()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = op;
-        None
+/// The daemon's answer to `SupervisorChatToken`, `None` when no daemon answered. The daemon
+/// request channel exists on every platform.
+fn chat_token_daemon_request(sha256: Option<String>) -> Option<serde_json::Value> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let request = DaemonRequest::SupervisorChatToken { sha256 };
+    match runtime.block_on(DaemonClient::new().send_request(request)) {
+        Ok(DaemonResponse::SupervisorChatTokenOk { value }) => Some(value),
+        _ => None,
     }
 }
 
 /// The trimmed token when it has a bot token's shape. The error never quotes the value.
-fn check_telegram_token(raw: &str) -> Result<&str, String> {
+pub(super) fn check_telegram_token(raw: &str) -> Result<&str, String> {
     let token = raw.trim();
     if token.is_empty() {
         return Err("no token on stdin; nothing was stored".to_owned());

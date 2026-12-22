@@ -1855,6 +1855,13 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supervisor_id: Option<String>,
     },
+    /// The hosted bot's chat token changes: `sha256` is the hash of a token about to be saved
+    /// (the daemon claims it at the relay), `None` says one was removed. Never the token.
+    #[serde(rename_all = "camelCase")]
+    SupervisorChatToken {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
     /// Move the supervisor to this machine (`ferryx hub move-here`, the desktop move button).
     /// `force` takes over from an unreachable holder whose last checkpoint this machine lacks.
     /// `replace_local` (the owner's `--replace-local`) archives and replaces a local
@@ -3215,6 +3222,10 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     SupervisorEngineOk {
         snapshot: serde_json::Value,
+    },
+    /// `{status, code?, error?}` of a `SupervisorChatToken`.
+    SupervisorChatTokenOk {
+        value: serde_json::Value,
     },
     /// Whether `SupervisorMoveHere` moved the supervisor here (false: it already ran here).
     SupervisorMoveHereOk {

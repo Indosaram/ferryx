@@ -1,21 +1,33 @@
-//! Which chat platforms this hub may not use because their tokens are not confirmed as this
-//! bot's own (D4). The daemon checks the tokens with the relay and sets the gate; while a
-//! platform is withheld, [`crate::config::secret_from_env`] hands out none of its tokens and
-//! its connector does not run.
+//! Which chat tokens this process may use (D4). A token is handed out only when its hash is in
+//! the confirmed-claims file of the bot whose secrets it came from, so every process and path
+//! (daemon, `ferryx-cli mcp`, cron on a standby, reconnects) gets the same answer. Only the
+//! daemon asks the relay and writes what it confirmed; a rejected read asks it to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+
+use crate::supervisor_home::SupervisorId;
+use crate::usage::sha256_hex;
 
 /// Another bot of the account uses the token.
 pub const CHAT_TOKEN_IN_USE: &str = "CHAT_TOKEN_IN_USE";
-/// The relay could not confirm that no other bot uses the token.
+/// The relay has not confirmed that no other bot uses the token.
 pub const CHAT_TOKEN_UNCONFIRMED: &str = "CHAT_TOKEN_UNCONFIRMED";
 
 pub const SLACK: &str = "slack";
 pub const DISCORD: &str = "discord";
 pub const TELEGRAM: &str = "telegram";
+
+const CLAIMS_FILE: &str = "token-claims.json";
+const LOCK_FILE: &str = "token-claims.lock";
+/// How long a running connector goes without re-reading its token.
+const RECHECK: Duration = Duration::from_secs(5);
 
 /// The platform whose chat token the secret `name` is, `None` for any other secret.
 pub fn platform_of(name: &str) -> Option<&'static str> {
@@ -27,6 +39,86 @@ pub fn platform_of(name: &str) -> Option<&'static str> {
     }
 }
 
+/// One token, as its platform and the SHA-256 of the raw value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Claim {
+    pub platform: String,
+    pub sha256: String,
+}
+
+impl Claim {
+    pub fn new(platform: &str, sha256: String) -> Self {
+        Self {
+            platform: platform.to_owned(),
+            sha256,
+        }
+    }
+}
+
+/// What the relay last confirmed for one bot (`token-claims.json` in the bot's home).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claims {
+    /// The relay has no bot registry, so `default` is the only bot and its tokens are not
+    /// compared with any.
+    #[serde(default)]
+    pub unchecked: bool,
+    #[serde(default)]
+    pub tokens: Vec<Claim>,
+}
+
+/// A missing or unreadable file confirms nothing.
+pub fn load_claims(bot_home: &Path) -> Claims {
+    std::fs::read(bot_home.join(CLAIMS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub fn store_claims(bot_home: &Path, claims: &Claims) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(bot_home)?;
+    let path: PathBuf = bot_home.join(CLAIMS_FILE);
+    let staged = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(&staged)?
+        .write_all(&serde_json::to_vec(claims)?)?;
+    std::fs::rename(&staged, path)
+}
+
+/// Held by whoever changes a bot's tokens or claims (the daemon's claim round and a save), so
+/// a round never releases a token a save is about to store. Blocking; released on drop.
+pub fn lock_claims(bot_home: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(bot_home)?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(bot_home.join(LOCK_FILE))?;
+    file.lock()?;
+    Ok(file)
+}
+
+static ENROLLED: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// How this process learns whether the machine is enrolled in an account. Every binary that
+/// serves the hub installs it before it reads a token.
+pub fn install_enrollment(enrolled: fn() -> bool) {
+    let _ = ENROLLED.set(enrolled);
+}
+
+/// Whether `bot`'s tokens must be confirmed: always for a bot other than `default`, and for
+/// `default` on an enrolled machine.
+pub fn needs_check(bot: &SupervisorId) -> bool {
+    !bot.is_default() || ENROLLED.get().is_some_and(|enrolled| enrolled())
+}
+
 /// Why one platform is withheld. `message` starts with `code` and never quotes a token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Withheld {
@@ -35,50 +127,169 @@ pub struct Withheld {
 }
 
 pub struct ChatGate {
-    withheld: watch::Sender<BTreeMap<&'static str, Withheld>>,
+    reasons: Mutex<BTreeMap<&'static str, Withheld>>,
+    /// Rejected tokens, with whether a claim round has taken them.
+    wanted: Mutex<BTreeMap<(SupervisorId, Claim), bool>>,
+    /// Bumped to ask the daemon for a claim round.
+    wake: watch::Sender<u64>,
+    /// Bumped after every claim round.
+    rounds: watch::Sender<u64>,
+    /// Hashes of the tokens running connectors hold.
+    running: watch::Sender<Vec<String>>,
 }
 
 impl Default for ChatGate {
     fn default() -> Self {
         Self {
-            withheld: watch::channel(BTreeMap::new()).0,
+            reasons: Mutex::default(),
+            wanted: Mutex::default(),
+            wake: watch::channel(0).0,
+            rounds: watch::channel(0).0,
+            running: watch::channel(Vec::new()).0,
         }
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Running<'a>(&'a ChatGate, String);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.running.send_modify(|held| {
+            if let Some(at) = held.iter().position(|mark| *mark == self.1) {
+                held.remove(at);
+            }
+        });
     }
 }
 
 impl ChatGate {
-    /// Replaces the withheld platforms; platforms not named are open.
-    pub fn set(&self, withheld: BTreeMap<&'static str, Withheld>) {
-        self.withheld.send_replace(withheld);
+    /// `token` when `bot` may use it, else `None` after asking for a claim.
+    pub fn admit(
+        &self,
+        platform: &str,
+        token: String,
+        bot_home: &Path,
+        bot: &SupervisorId,
+        checked: bool,
+    ) -> Option<String> {
+        if !checked {
+            return Some(token);
+        }
+        let claim = Claim::new(platform, sha256_hex(&token));
+        let claims = load_claims(bot_home);
+        if (claims.unchecked && bot.is_default()) || claims.tokens.contains(&claim) {
+            return Some(token);
+        }
+        let key = (bot.clone(), claim);
+        let mut wanted = locked(&self.wanted);
+        if !wanted.contains_key(&key) {
+            wanted.insert(key, false);
+            drop(wanted);
+            self.wake();
+        }
+        None
+    }
+
+    /// The rejected tokens of `bot` no round has taken yet.
+    pub fn take_wanted(&self, bot: &SupervisorId) -> Vec<Claim> {
+        locked(&self.wanted)
+            .iter_mut()
+            .filter(|((owner, _), taken)| owner == bot && !**taken)
+            .map(|((_, claim), taken)| {
+                *taken = true;
+                claim.clone()
+            })
+            .collect()
+    }
+
+    /// Lets every rejected token ask again.
+    pub fn forget_wanted(&self) {
+        locked(&self.wanted).clear();
+    }
+
+    pub fn wake(&self) {
+        self.wake.send_modify(|n| *n += 1);
+    }
+
+    pub fn subscribe_wake(&self) -> watch::Receiver<u64> {
+        self.wake.subscribe()
+    }
+
+    pub fn subscribe_rounds(&self) -> watch::Receiver<u64> {
+        self.rounds.subscribe()
+    }
+
+    /// Ends a claim round with the platforms it withheld.
+    pub fn publish(&self, reasons: BTreeMap<&'static str, Withheld>) {
+        *locked(&self.reasons) = reasons;
+        self.rounds.send_modify(|n| *n += 1);
     }
 
     pub fn withheld(&self, platform: &str) -> Option<Withheld> {
-        self.withheld.borrow().get(platform).cloned()
+        locked(&self.reasons).get(platform).cloned()
     }
 
     pub fn all(&self) -> Vec<Withheld> {
-        self.withheld.borrow().values().cloned().collect()
+        locked(&self.reasons).values().cloned().collect()
     }
 
-    /// Waits until `platform` is open, then runs `connector` until it ends or the platform is
-    /// withheld again.
-    pub async fn run_while_open(&self, platform: &str, connector: impl Future<Output = ()>) {
-        let mut changes = self.withheld.subscribe();
-        if changes
-            .wait_for(|withheld| !withheld.contains_key(platform))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        tokio::select! {
-            () = connector => {}
-            _ = changes.wait_for(|withheld| withheld.contains_key(platform)) => {}
+    /// Waits until no connector holds a token outside `keep`.
+    pub async fn stopped_using(&self, keep: &[Claim]) {
+        let mut running = self.running.subscribe();
+        let _ = running
+            .wait_for(|held| held.iter().all(|mark| keep.iter().any(|c| c.sha256 == *mark)))
+            .await;
+    }
+
+    /// Runs a connector while `current` answers the token it started with, and starts it again
+    /// whenever a token is handed out. Returns when the connector ends by itself.
+    pub async fn supervise<F: Future<Output = ()>>(
+        &self,
+        current: impl Fn() -> Vec<Option<String>>,
+        mut run: impl FnMut() -> F,
+    ) {
+        let mut rounds = self.rounds.subscribe();
+        loop {
+            rounds.borrow_and_update();
+            let tokens = current();
+            if tokens.iter().any(Option::is_none) {
+                tokio::select! {
+                    _ = rounds.changed() => {}
+                    () = tokio::time::sleep(RECHECK) => {}
+                }
+                continue;
+            }
+            let held: Vec<Running<'_>> = tokens
+                .iter()
+                .flatten()
+                .map(|token| {
+                    let mark = sha256_hex(token);
+                    self.running.send_modify(|held| held.push(mark.clone()));
+                    Running(self, mark)
+                })
+                .collect();
+            let connector = run();
+            tokio::pin!(connector);
+            loop {
+                tokio::select! {
+                    () = &mut connector => return,
+                    _ = rounds.changed() => {}
+                    () = tokio::time::sleep(RECHECK) => {}
+                }
+                if current() != tokens {
+                    break;
+                }
+            }
+            drop(held);
         }
     }
 }
 
-/// This process's gate. Everything is open until the daemon's hub says otherwise.
+/// This process's gate.
 pub fn gate() -> &'static ChatGate {
     static GATE: std::sync::LazyLock<ChatGate> = std::sync::LazyLock::new(ChatGate::default);
     &GATE
@@ -88,56 +299,81 @@ pub fn gate() -> &'static ChatGate {
 mod tests {
     use super::*;
 
-    fn in_use(platform: &'static str) -> BTreeMap<&'static str, Withheld> {
-        BTreeMap::from([(
-            platform,
-            Withheld {
-                code: CHAT_TOKEN_IN_USE,
-                message: CHAT_TOKEN_IN_USE.into(),
-            },
-        )])
+    const BOUND: Duration = Duration::from_secs(10);
+
+    fn confirm(home: &Path, token: &str) {
+        let claims = Claims {
+            unchecked: false,
+            tokens: vec![Claim::new(SLACK, sha256_hex(token))],
+        };
+        store_claims(home, &claims).unwrap();
     }
 
     #[test]
-    fn a_withheld_platform_hands_out_no_token_and_the_others_still_do() {
+    fn a_token_is_handed_out_only_when_confirmed_for_its_bot() {
         let gate = ChatGate::default();
-        gate.set(in_use(SLACK));
-        let read = |name: &str| {
-            crate::config::gated_secret(&gate, name, |_| Some("configured".to_owned()))
+        let work = SupervisorId::parse("work").unwrap();
+        let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        confirm(home.path(), "xoxb-one");
+        let admit = |dir: &Path, token: &str| {
+            gate.admit(SLACK, token.to_owned(), dir, &work, true)
         };
-        assert_eq!(read("SLACK_BOT_TOKEN"), None);
-        assert_eq!(read("SLACK_APP_TOKEN"), None);
-        assert_eq!(
-            read("FERRYX_HUB_TELEGRAM_TOKEN").as_deref(),
-            Some("configured")
-        );
-        assert_eq!(read("OPENAI_API_KEY").as_deref(), Some("configured"));
+        assert!(admit(home.path(), "xoxb-one").is_some());
+        // Replaced while running, or read from another bot's home.
+        assert_eq!(admit(home.path(), "xoxb-two"), None);
+        assert_eq!(admit(other.path(), "xoxb-one"), None);
+        assert_eq!(gate.take_wanted(&work).len(), 2);
+        assert!(gate.take_wanted(&work).is_empty());
+        assert!(gate
+            .admit(SLACK, "xoxb-two".into(), home.path(), &work, false)
+            .is_some());
+    }
+
+    #[test]
+    fn an_older_relay_opens_default_only() {
+        let gate = ChatGate::default();
+        let home = tempfile::tempdir().unwrap();
+        let claims = Claims {
+            unchecked: true,
+            tokens: Vec::new(),
+        };
+        store_claims(home.path(), &claims).unwrap();
+        let admit = |bot: &SupervisorId| {
+            gate.admit(SLACK, "xoxb".into(), home.path(), bot, true)
+        };
+        assert!(admit(&SupervisorId::default()).is_some());
+        assert!(admit(&SupervisorId::parse("work").unwrap()).is_none());
     }
 
     #[tokio::test]
-    async fn a_connector_runs_only_while_its_platform_is_open() {
+    async fn a_connector_stops_on_a_token_change_and_starts_again_when_confirmed() {
         let gate = std::sync::Arc::new(ChatGate::default());
-        gate.set(in_use(SLACK));
-        let (started, mut running) = tokio::sync::mpsc::channel::<()>(1);
+        let token = std::sync::Arc::new(Mutex::new(Some("one".to_owned())));
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn({
-            let gate = gate.clone();
+            let (gate, token) = (gate.clone(), token.clone());
             async move {
-                gate.run_while_open(SLACK, async move {
-                    started.send(()).await.unwrap();
-                    std::future::pending::<()>().await;
-                })
+                gate.supervise(
+                    || vec![locked(&token).clone()],
+                    || {
+                        started.send(locked(&token).clone()).unwrap();
+                        std::future::pending::<()>()
+                    },
+                )
                 .await;
             }
         });
-        tokio::task::yield_now().await;
-        assert!(running.try_recv().is_err(), "ran while withheld");
-        gate.set(BTreeMap::new());
-        let bound = std::time::Duration::from_secs(5);
-        tokio::time::timeout(bound, running.recv())
+        let next = tokio::time::timeout(BOUND, starts.recv()).await.unwrap();
+        assert_eq!(next, Some(Some("one".to_owned())));
+        *locked(&token) = None;
+        gate.publish(BTreeMap::new());
+        tokio::time::timeout(BOUND, gate.stopped_using(&[]))
             .await
-            .unwrap()
-            .unwrap();
-        gate.set(in_use(SLACK));
-        tokio::time::timeout(bound, task).await.unwrap().unwrap();
+            .expect("the connector let go of the old token");
+        *locked(&token) = Some("two".to_owned());
+        gate.publish(BTreeMap::new());
+        let next = tokio::time::timeout(BOUND, starts.recv()).await.unwrap();
+        assert_eq!(next, Some(Some("two".to_owned())));
+        task.abort();
     }
 }

@@ -1,15 +1,14 @@
-//! Chat token uniqueness per bot (D4). The relay keeps one claim per token across the bots of
-//! the account and decides a claim atomically; only SHA-256 hashes of the tokens are sent. A
-//! claim replaces the bot's previous set, so a changed or removed token frees its old claim.
-//! What the relay last confirmed is kept in the bot's `token-claims.json`, the only tokens a
-//! hub uses while the relay cannot be asked.
+//! Chat token uniqueness per bot (D4). This is the only writer of the relay claims and of the
+//! bot's confirmed-claims file, which [`ferryx_hub::chat_gate`] reads at every token use. Only
+//! SHA-256 hashes are sent. Claims are additive; the relay frees the others only for the
+//! machine holding the bot's lease, after its connectors stopped using them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferryx_hub::chat_gate::{self, ChatGate, Withheld};
+use ferryx_hub::chat_gate::{self, ChatGate, Claim, Claims, Withheld};
 use ferryx_hub::supervisor_home::SupervisorId;
 use ferryx_hub::usage::sha256_hex;
 use serde_json::{json, Value};
@@ -22,83 +21,88 @@ use crate::remote::protocol::{
 use crate::remote::relay_client::LeaseCallError;
 use crate::remote::state::RemoteGatewayState;
 
-const CACHE_FILE: &str = "token-claims.json";
-/// How long an unanswered claim waits for a relay change before it is sent again.
-const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// How often the daemon claims again without being asked: it notices a removed token, an
+/// answer that was missed and a token another bot has freed.
+const RECLAIM_EVERY: Duration = Duration::from_secs(30);
+/// How long a send waits for the first answer about its token.
+const SEND_WAIT: Duration = Duration::from_secs(20);
+/// How long `hub start` waits to report a refusal (the control reply has 5 s).
+const START_WAIT: Duration = Duration::from_secs(3);
 
-type Fingerprints = Vec<SupervisorTokenFingerprint>;
 type Transport = Option<Arc<dyn LeaseTransport>>;
+type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-fn fingerprint(platform: &str, sha256: String) -> SupervisorTokenFingerprint {
-    SupervisorTokenFingerprint {
-        platform: platform.to_owned(),
-        sha256,
-    }
+const SECRETS: [(&str, &[&str]); 3] = [
+    (chat_gate::SLACK, &["SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"]),
+    (chat_gate::DISCORD, &["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"]),
+    (chat_gate::TELEGRAM, &["FERRYX_HUB_TELEGRAM_TOKEN"]),
+];
+
+/// The hashes of the chat tokens `lookup` resolves, as the connectors would read them,
+/// grouped by platform: a platform's tokens are claimed together.
+fn configured(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<Vec<Claim>> {
+    SECRETS
+        .iter()
+        .filter_map(|(platform, names)| {
+            let mut tokens: Vec<Option<String>> = names.iter().map(|name| lookup(name)).collect();
+            if *platform == chat_gate::DISCORD {
+                // The second name is only an alias of the first.
+                tokens = vec![tokens.into_iter().flatten().next()];
+            }
+            let claims: Vec<Claim> = tokens
+                .into_iter()
+                .flatten()
+                .map(|token| Claim::new(platform, sha256_hex(&token)))
+                .collect();
+            (!claims.is_empty()).then_some(claims)
+        })
+        .collect()
 }
 
-/// The hashes of the chat tokens `lookup` resolves, as the connectors would read them.
-fn configured_fingerprints(lookup: impl Fn(&str) -> Option<String>) -> Fingerprints {
-    [
-        (chat_gate::SLACK, lookup("SLACK_APP_TOKEN")),
-        (chat_gate::SLACK, lookup("SLACK_BOT_TOKEN")),
-        (
-            chat_gate::DISCORD,
-            lookup("DISCORD_BOT_TOKEN").or_else(|| lookup("DISCORD_TOKEN")),
-        ),
-        (chat_gate::TELEGRAM, lookup("FERRYX_HUB_TELEGRAM_TOKEN")),
-    ]
-    .into_iter()
-    .filter_map(|(platform, token)| Some(fingerprint(platform, sha256_hex(&token?))))
-    .collect()
-}
-
-#[derive(Debug)]
-enum Claim {
-    /// The relay recorded `kept`; `refused` are other bots' tokens.
-    Confirmed {
-        kept: Fingerprints,
-        refused: Vec<SupervisorTokenConflict>,
-    },
+enum Answer {
+    Ok,
+    InUse(SupervisorTokenConflict),
     /// The relay has no bot registry, so the account has no bot but `default`.
     NoRegistry,
     Unreachable,
 }
 
-/// Claims `tokens` for `bot`. A platform whose token another bot uses is left out and the
-/// rest is claimed again.
-async fn claim(transport: &Transport, bot: &SupervisorId, tokens: &Fingerprints) -> Claim {
+async fn claim(
+    transport: &Transport,
+    bot: &SupervisorId,
+    tokens: &[Claim],
+    replace: bool,
+) -> Answer {
     let Some(transport) = transport else {
-        return Claim::Unreachable;
+        return Answer::Unreachable;
     };
-    let mut kept = tokens.clone();
-    let mut refused = Vec::new();
-    loop {
-        let request_id = format!("chat-tokens-{}", uuid::Uuid::new_v4());
-        let request = SupervisorBotRequest::SupervisorTokenClaim(SupervisorTokenClaim {
-            request_id: request_id.clone(),
-            supervisor_id: bot.as_str().to_owned(),
-            fingerprints: kept.clone(),
-        });
-        let ack = match transport.bot_call(request).await {
-            Ok(ack) if ack.request_id == request_id => ack,
-            Err(LeaseCallError::Unsupported) => return Claim::NoRegistry,
-            Ok(_) | Err(_) => return Claim::Unreachable,
-        };
-        match (ack.outcome, ack.conflict) {
-            (SupervisorBotOutcome::Ok, _) => return Claim::Confirmed { kept, refused },
-            (SupervisorBotOutcome::Refused, Some(conflict))
-                if kept.iter().any(|token| token.platform == conflict.platform) =>
-            {
-                kept.retain(|token| token.platform != conflict.platform);
-                refused.push(conflict);
-            }
-            _ => {
-                tracing::warn!(
-                    code = ack.reason_code.as_deref().unwrap_or("unknown"),
-                    "the relay did not take the chat token claim"
-                );
-                return Claim::Unreachable;
-            }
+    let request_id = format!("chat-tokens-{}", uuid::Uuid::new_v4());
+    let request = SupervisorBotRequest::SupervisorTokenClaim(SupervisorTokenClaim {
+        request_id: request_id.clone(),
+        supervisor_id: bot.as_str().to_owned(),
+        fingerprints: tokens
+            .iter()
+            .map(|token| SupervisorTokenFingerprint {
+                platform: token.platform.clone(),
+                sha256: token.sha256.clone(),
+            })
+            .collect(),
+        replace,
+    });
+    let ack = match transport.bot_call(request).await {
+        Ok(ack) if ack.request_id == request_id => ack,
+        Err(LeaseCallError::Unsupported) => return Answer::NoRegistry,
+        Ok(_) | Err(_) => return Answer::Unreachable,
+    };
+    match (ack.outcome, ack.conflict) {
+        (SupervisorBotOutcome::Ok, _) => Answer::Ok,
+        (SupervisorBotOutcome::Refused, Some(conflict)) => Answer::InUse(conflict),
+        _ => {
+            tracing::warn!(
+                code = ack.reason_code.as_deref().unwrap_or("unknown"),
+                "the relay did not take the chat token claim"
+            );
+            Answer::Unreachable
         }
     }
 }
@@ -113,169 +117,181 @@ fn in_use(conflict: &SupervisorTokenConflict) -> String {
     )
 }
 
-/// The platforms `bot`'s hub must not use after `claim`.
-fn withheld(
-    bot: &SupervisorId,
-    tokens: &Fingerprints,
-    claim: &Claim,
-    confirmed: &Fingerprints,
-) -> BTreeMap<&'static str, Withheld> {
-    let mut withheld = BTreeMap::new();
-    for token in tokens {
-        let Some(platform) = [chat_gate::SLACK, chat_gate::DISCORD, chat_gate::TELEGRAM]
-            .into_iter()
-            .find(|platform| *platform == token.platform)
-        else {
-            continue;
-        };
-        let unconfirmed = match claim {
-            Claim::Confirmed { refused, .. } => {
-                if let Some(conflict) = refused.iter().find(|c| c.platform == platform) {
-                    withheld.insert(
-                        platform,
-                        Withheld {
-                            code: chat_gate::CHAT_TOKEN_IN_USE,
-                            message: in_use(conflict),
-                        },
-                    );
-                }
-                false
-            }
-            Claim::NoRegistry => !bot.is_default(),
-            Claim::Unreachable => !confirmed.contains(token),
-        };
-        if unconfirmed {
-            withheld.insert(
-                platform,
-                Withheld {
-                    code: chat_gate::CHAT_TOKEN_UNCONFIRMED,
-                    message: format!(
-                        "{}: the relay has not confirmed that no other bot uses the {platform} token of bot '{bot}'; {platform} chat stays off until it does",
-                        chat_gate::CHAT_TOKEN_UNCONFIRMED
-                    ),
-                },
-            );
-        }
-    }
-    withheld
+fn unconfirmed(platform: &str, bot: &SupervisorId) -> String {
+    format!(
+        "{}: the relay has not confirmed that no other bot uses the {platform} token of bot '{bot}'; it is not used until it does",
+        chat_gate::CHAT_TOKEN_UNCONFIRMED
+    )
 }
 
-fn read_cache(path: &Path) -> Fingerprints {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+fn platform_name(platform: &str) -> Option<&'static str> {
+    SECRETS
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| *name == platform)
 }
 
-fn write_cache(path: &Path, tokens: &Fingerprints) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let staged = path.with_extension(format!("tmp-{}", std::process::id()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-        .open(&staged)?
-        .write_all(&serde_json::to_vec(tokens)?)?;
-    std::fs::rename(&staged, path)
-}
-
+/// One bot's tokens and its home.
 #[derive(Clone)]
 struct Check {
     bot: SupervisorId,
-    tokens: Fingerprints,
-    cache: PathBuf,
+    home: PathBuf,
+    lookup: Lookup,
 }
 
-impl Check {
-    async fn cached(&self) -> Fingerprints {
-        let path = self.cache.clone();
-        tokio::task::spawn_blocking(move || read_cache(&path))
-            .await
-            .unwrap_or_default()
-    }
+async fn lock(home: PathBuf) -> Option<std::fs::File> {
+    tokio::task::spawn_blocking(move || chat_gate::lock_claims(&home))
+        .await
+        .ok()?
+        .map_err(|error| tracing::warn!(%error, "the chat token claims were not locked"))
+        .ok()
+}
 
-    /// Records what the relay said as the last confirmed set.
-    async fn remember(&self, claim: &Claim) {
-        let confirmed = match claim {
-            Claim::Confirmed { kept, .. } => kept.clone(),
-            Claim::NoRegistry if self.bot.is_default() => self.tokens.clone(),
-            Claim::NoRegistry | Claim::Unreachable => return,
+fn store(home: &Path, claims: &Claims) {
+    if let Err(error) = chat_gate::store_claims(home, claims) {
+        tracing::warn!(%error, "the confirmed chat token claims were not saved");
+    }
+}
+
+/// Claims the bot's configured and rejected tokens and records what the relay confirmed. The
+/// tokens are read under the claims lock, so an older view never overwrites a newer save.
+async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
+    let Some(_lock) = lock(check.home.clone()).await else {
+        return;
+    };
+    let mut groups = configured(&*check.lookup);
+    for wanted in gate.take_wanted(&check.bot) {
+        if !groups.iter().flatten().any(|token| *token == wanted) {
+            groups.push(vec![wanted]);
+        }
+    }
+    let confirmed = chat_gate::load_claims(&check.home);
+    let mut kept = Vec::new();
+    let mut reasons = BTreeMap::new();
+    let mut no_registry = false;
+    let mut unreachable = false;
+    for group in &groups {
+        let Some(platform) = group.first().and_then(|t| platform_name(&t.platform)) else {
+            continue;
         };
-        let path = self.cache.clone();
-        let written = tokio::task::spawn_blocking(move || write_cache(&path, &confirmed)).await;
-        if !matches!(written, Ok(Ok(()))) {
-            tracing::warn!("the confirmed chat token claims were not saved");
+        let answer = claim(transport, &check.bot, group, false).await;
+        let withheld = match answer {
+            Answer::Ok => {
+                kept.extend(group.iter().cloned());
+                None
+            }
+            Answer::InUse(conflict) => Some(Withheld {
+                code: chat_gate::CHAT_TOKEN_IN_USE,
+                message: in_use(&conflict),
+            }),
+            Answer::NoRegistry => {
+                no_registry = true;
+                (!check.bot.is_default()).then(|| Withheld {
+                    code: chat_gate::CHAT_TOKEN_UNCONFIRMED,
+                    message: unconfirmed(platform, &check.bot),
+                })
+            }
+            Answer::Unreachable => {
+                unreachable = true;
+                group
+                    .iter()
+                    .any(|token| !confirmed.tokens.contains(token))
+                    .then(|| Withheld {
+                        code: chat_gate::CHAT_TOKEN_UNCONFIRMED,
+                        message: unconfirmed(platform, &check.bot),
+                    })
+            }
+        };
+        if let Some(withheld) = withheld {
+            reasons.insert(platform, withheld);
         }
     }
+    if no_registry && check.bot.is_default() {
+        store(
+            &check.home,
+            &Claims {
+                unchecked: true,
+                tokens: confirmed.tokens,
+            },
+        );
+    }
+    if no_registry || unreachable {
+        gate.publish(reasons);
+        return;
+    }
+    store(
+        &check.home,
+        &Claims {
+            unchecked: false,
+            tokens: kept.clone(),
+        },
+    );
+    gate.publish(reasons);
+    // The holder's other claims are freed only once nothing here uses them any more.
+    if tokio::time::timeout(SEND_WAIT, gate.stopped_using(&kept))
+        .await
+        .is_ok()
+    {
+        claim(transport, &check.bot, &kept, true).await;
+    }
+}
 
-    /// Claims until the relay answers, keeping `gate` on the latest answer.
-    async fn enforce(
-        self,
-        gate: &ChatGate,
-        transport: impl Fn() -> Transport,
-        mut published: tokio::sync::watch::Receiver<u64>,
-    ) {
-        loop {
-            let current = transport();
-            // Subscribed before the claim, so a session that opens meanwhile is not missed.
-            let mut session = current.as_ref().map(|t| t.subscribe_capability());
-            let answer = claim(&current, &self.bot, &self.tokens).await;
-            self.remember(&answer).await;
-            let state = withheld(&self.bot, &self.tokens, &answer, &self.cached().await);
-            for platform in state.values() {
-                tracing::warn!(reason = %platform.message, "chat platform withheld");
-            }
-            gate.set(state);
-            let settled = match answer {
-                Claim::Confirmed { .. } => true,
-                Claim::NoRegistry => self.bot.is_default(),
-                Claim::Unreachable => false,
-            };
-            if settled {
-                return;
-            }
-            let session_changed = async {
-                if let Some(session) = session.as_mut() {
-                    if session.changed().await.is_ok() {
-                        return;
-                    }
+/// Claims whenever a token is rejected, the relay session changes or [`RECLAIM_EVERY`] passes.
+async fn follow(
+    check: impl Fn() -> Option<Check>,
+    gate: &ChatGate,
+    transport: impl Fn() -> Transport,
+    mut published: tokio::sync::watch::Receiver<u64>,
+) {
+    let mut wake = gate.subscribe_wake();
+    loop {
+        wake.borrow_and_update();
+        let current = transport();
+        // Subscribed before the claim, so a session that opens meanwhile is not missed.
+        let mut session = current.as_ref().map(|t| t.subscribe_capability());
+        match check() {
+            Some(check) => round(&check, gate, &current).await,
+            None => gate.publish(BTreeMap::new()),
+        }
+        let session_changed = async {
+            if let Some(session) = session.as_mut() {
+                if session.changed().await.is_ok() {
+                    return;
                 }
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                () = session_changed => {}
-                Ok(()) = published.changed() => {}
-                () = tokio::time::sleep(RETRY_AFTER) => {}
             }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = wake.changed() => {}
+            () = session_changed => {}
+            Ok(()) = published.changed() => {}
+            () = tokio::time::sleep(RECLAIM_EVERY) => gate.forget_wanted(),
         }
     }
 }
 
-/// The check of the hosted bot's configured tokens, `None` when there is nothing to compare
-/// with: `default` on a machine that is not enrolled in an account.
-async fn hosted_check() -> Option<Check> {
-    let bot = super::hosted_bot_or_default();
-    let is_default = bot.is_default();
-    tokio::task::spawn_blocking(move || {
-        if is_default && crate::account::enroll_client::load_enrollment_record().is_none() {
-            return None;
-        }
-        let home = ferryx_hub::hub_env::home_dir()?;
-        Some(Check {
-            tokens: configured_fingerprints(ferryx_hub::config::configured_secret),
-            cache: ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot).join(CACHE_FILE),
-            bot,
-        })
+/// Tells [`ferryx_hub::chat_gate`] how to tell an enrolled machine; every entry point that
+/// serves the hub calls it. Unit tests never read the machine's real enrollment.
+pub(super) fn install_enrollment() {
+    if !cfg!(test) {
+        chat_gate::install_enrollment(|| {
+            crate::account::enroll_client::load_enrollment_record().is_some()
+        });
+    }
+}
+
+/// The hosted bot's check, `None` when its tokens need no confirmation.
+fn hosted_check() -> Option<Check> {
+    let bot = super::hosted_bot()?;
+    if !chat_gate::needs_check(&bot) {
+        return None;
+    }
+    let home = ferryx_hub::config::secret_home()?;
+    Some(Check {
+        home: ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot),
+        lookup: Arc::new(ferryx_hub::config::configured_secret),
+        bot,
     })
-    .await
-    .unwrap_or_default()
 }
 
 fn relay_transport(remote: &RemoteGatewayState) -> Transport {
@@ -283,72 +299,187 @@ fn relay_transport(remote: &RemoteGatewayState) -> Transport {
     Some(Arc::new(client))
 }
 
-/// Run at every generation start, before any chat connector: opens only the platforms whose
-/// tokens were confirmed last time, then asks the relay in the returned task.
-pub(super) async fn arm(
-    remote: Arc<RemoteGatewayState>,
-    published: tokio::sync::watch::Receiver<u64>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let gate = chat_gate::gate();
-    let Some(check) = hosted_check().await else {
-        gate.set(BTreeMap::new());
-        return None;
-    };
-    let cached = check.cached().await;
-    gate.set(withheld(
-        &check.bot,
-        &check.tokens,
-        &Claim::Unreachable,
-        &cached,
-    ));
-    Some(tokio::spawn(async move {
-        check
-            .enforce(gate, move || relay_transport(&remote), published)
+/// Before the hub's first send: one claim round, then [`follow`] on every lease role (a
+/// standby sends cron deliveries too).
+pub(super) async fn start(remote: Arc<RemoteGatewayState>) {
+    static TASK: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>> =
+        parking_lot::Mutex::new(None);
+    install_enrollment();
+    let published = super::RELAY_PUBLISHED.subscribe();
+    if let Some(check) = hosted_check() {
+        let first = relay_transport(&remote);
+        let _ = tokio::time::timeout(SEND_WAIT, round(&check, chat_gate::gate(), &first)).await;
+    }
+    let mut task = TASK.lock();
+    if task.as_ref().map_or(true, |task| task.is_finished()) {
+        let spawned = tokio::spawn(async move {
+            follow(
+                hosted_check,
+                chat_gate::gate(),
+                move || relay_transport(&remote),
+                published,
+            )
             .await;
-    }))
+        });
+        super::HUB_TASKS.track(&spawned);
+        *task = Some(spawned);
+    }
 }
 
-/// Claims the bot's tokens with the Telegram one replaced by `sha256` (unchanged when `None`,
-/// after a removal), and answers the CLI.
-async fn save(check: Check, transport: Transport, sha256: Option<String>) -> Value {
-    let mut check = check;
-    if let Some(sha256) = sha256 {
-        check.tokens.retain(|t| t.platform != chat_gate::TELEGRAM);
-        check.tokens.push(fingerprint(chat_gate::TELEGRAM, sha256));
-    }
-    let answer = claim(&transport, &check.bot, &check.tokens).await;
-    check.remember(&answer).await;
-    let unconfirmed = json!({
-        "status": "unconfirmed",
-        "code": chat_gate::CHAT_TOKEN_UNCONFIRMED,
-    });
-    match &answer {
-        Claim::Confirmed { refused, .. } => {
-            match refused.iter().find(|c| c.platform == chat_gate::TELEGRAM) {
-                Some(conflict) => json!({
-                    "status": "failed",
-                    "code": chat_gate::CHAT_TOKEN_IN_USE,
-                    "error": in_use(conflict),
-                }),
-                None => json!({"status": "ok"}),
+/// Why a send on `platform` cannot go out, after waiting while its token is only unanswered.
+async fn settle_with(
+    gate: &ChatGate,
+    platform: &str,
+    withheld_now: impl Fn() -> bool,
+    bot: &SupervisorId,
+    bound: Duration,
+) -> Option<String> {
+    let mut rounds = gate.subscribe_rounds();
+    let answered = async {
+        loop {
+            rounds.borrow_and_update();
+            if !withheld_now() {
+                return None;
+            }
+            if let Some(reason) = gate.withheld(platform) {
+                if reason.code == chat_gate::CHAT_TOKEN_IN_USE {
+                    return Some(reason.message);
+                }
+            }
+            if rounds.changed().await.is_err() {
+                return Some(unconfirmed(platform, bot));
             }
         }
-        Claim::NoRegistry if check.bot.is_default() => json!({"status": "ok"}),
-        Claim::NoRegistry | Claim::Unreachable => unconfirmed,
+    };
+    tokio::time::timeout(bound, answered)
+        .await
+        .unwrap_or_else(|_| Some(unconfirmed(platform, bot)))
+}
+
+pub(super) async fn settle(platform: &'static str) -> Option<String> {
+    let names = SECRETS.iter().find(|(name, _)| *name == platform)?.1;
+    settle_with(
+        chat_gate::gate(),
+        platform,
+        || {
+            names.iter().any(|name| {
+                ferryx_hub::config::configured_secret(name).is_some()
+                    && ferryx_hub::secret_from_env(name).is_none()
+            })
+        },
+        &super::hosted_bot_or_default(),
+        SEND_WAIT,
+    )
+    .await
+}
+
+/// The refusals one fresh claim round leaves, for a command that has to report them.
+async fn reasons_after_round(gate: &ChatGate, bound: Duration) -> Vec<String> {
+    let mut rounds = gate.subscribe_rounds();
+    rounds.borrow_and_update();
+    gate.wake();
+    let _ = tokio::time::timeout(bound, rounds.changed()).await;
+    gate.all().into_iter().map(|w| w.message).collect()
+}
+
+pub(super) async fn start_warnings() -> Vec<String> {
+    if hosted_check().is_none() {
+        return Vec::new();
+    }
+    reasons_after_round(chat_gate::gate(), START_WAIT).await
+}
+
+/// Claims the Telegram token about to be saved. It adds only that claim, so a refusal changes
+/// nothing; the saving command records the confirmation itself, under its claims lock.
+async fn claim_saved(bot: &SupervisorId, transport: &Transport, sha256: String) -> Value {
+    let token = Claim::new(chat_gate::TELEGRAM, sha256);
+    match claim(transport, bot, &[token], false).await {
+        Answer::Ok => json!({"status": "ok"}),
+        Answer::InUse(conflict) => json!({
+            "status": "failed",
+            "code": chat_gate::CHAT_TOKEN_IN_USE,
+            "error": in_use(&conflict),
+        }),
+        Answer::NoRegistry if bot.is_default() => json!({"status": "ok"}),
+        Answer::NoRegistry | Answer::Unreachable => json!({
+            "status": "unconfirmed",
+            "code": chat_gate::CHAT_TOKEN_UNCONFIRMED,
+        }),
     }
 }
 
-/// The control.sock answer to `telegram_token_claim`.
-pub(super) async fn save_reply(
-    remote: Option<Arc<RemoteGatewayState>>,
+/// The daemon's answer to `SupervisorChatToken`: `sha256` is the token about to be saved,
+/// `None` says one was removed.
+pub(crate) async fn chat_token_request(
+    remote: &RemoteGatewayState,
     sha256: Option<String>,
 ) -> Value {
-    match hosted_check().await {
-        Some(check) => {
-            let transport = remote.as_deref().and_then(relay_transport);
-            save(check, transport, sha256).await
+    match (sha256, hosted_check()) {
+        (Some(sha256), Some(check)) => {
+            claim_saved(&check.bot, &relay_transport(remote), sha256).await
         }
-        None => json!({"status": "ok"}),
+        _ => {
+            chat_gate::gate().wake();
+            json!({"status": "ok"})
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Saved {
+    Active(PathBuf),
+    /// Stored, and used only once the relay confirms it.
+    Inactive(PathBuf),
+}
+
+/// Saves a Telegram token for `bot`. `ask` claims its hash: `Ok(Some)` is a refusal, which
+/// changes nothing; `Err` means nobody could answer.
+pub(super) fn save_telegram(
+    token: &str,
+    home: &Path,
+    bot: &SupervisorId,
+    checked: bool,
+    ask: impl FnOnce(String) -> Result<Option<String>, ()>,
+) -> Result<Saved, String> {
+    let write = || {
+        ferryx_hub::config::store_secret_for(
+            ferryx_hub::chat::telegram::TOKEN_KEY,
+            token,
+            home,
+            bot,
+        )
+        .map_err(|error| error.to_string())
+    };
+    if !checked {
+        return write().map(Saved::Active);
+    }
+    let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, bot);
+    // Held until the file is written, so no claim round releases the claim in between.
+    let _lock = chat_gate::lock_claims(&bot_home).map_err(|error| error.to_string())?;
+    let sha256 = sha256_hex(token);
+    match ask(sha256.clone()) {
+        Ok(Some(refusal)) => Err(format!("{refusal}; nothing was stored")),
+        Ok(None) => {
+            let mut claims = chat_gate::load_claims(&bot_home);
+            claims.tokens.push(Claim::new(chat_gate::TELEGRAM, sha256));
+            chat_gate::store_claims(&bot_home, &claims).map_err(|error| error.to_string())?;
+            write().map(Saved::Active)
+        }
+        Err(()) => write().map(Saved::Inactive),
+    }
+}
+
+/// `Err` when the daemon did not confirm the claim either way.
+pub(super) fn claim_refusal(reply: &Value) -> Result<Option<String>, ()> {
+    match reply["status"].as_str() {
+        Some("ok") => Ok(None),
+        Some("failed") if reply["code"] == chat_gate::CHAT_TOKEN_IN_USE => Ok(Some(
+            reply["error"]
+                .as_str()
+                .unwrap_or(chat_gate::CHAT_TOKEN_IN_USE)
+                .to_owned(),
+        )),
+        _ => Err(()),
     }
 }
 

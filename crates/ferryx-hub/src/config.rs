@@ -310,22 +310,19 @@ pub fn normalize_channel_home(raw: &str) -> Option<String> {
     (!channel.is_empty()).then_some(channel)
 }
 
-/// [`configured_secret`], except that a chat token of a platform the [`crate::chat_gate`]
-/// withholds is not handed out.
+/// [`configured_secret`], except that a chat token is handed out only as
+/// [`crate::chat_gate`] confirms it for the bot it came from.
 pub fn secret_from_env(name: &str) -> Option<String> {
-    gated_secret(crate::chat_gate::gate(), name, configured_secret)
-}
-
-pub(crate) fn gated_secret(
-    gate: &crate::chat_gate::ChatGate,
-    name: &str,
-    read: impl FnOnce(&str) -> Option<String>,
-) -> Option<String> {
-    let platform = crate::chat_gate::platform_of(name);
-    if platform.is_some_and(|platform| gate.withheld(platform).is_some()) {
-        return None;
+    let value = configured_secret(name)?;
+    let Some(platform) = crate::chat_gate::platform_of(name) else {
+        return Some(value);
+    };
+    let bot = crate::hub_env::active_bot();
+    if !crate::chat_gate::needs_check(&bot) {
+        return Some(value);
     }
-    read(name)
+    let bot_home = crate::supervisor_home::supervisor_home_in(&secret_home()?, &bot);
+    crate::chat_gate::gate().admit(platform, value, &bot_home, &bot, true)
 }
 
 /// Token from `NAME_FILE`, then `NAME`, then `secrets/<file>` in the active bot's home for the

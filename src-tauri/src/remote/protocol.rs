@@ -342,8 +342,8 @@ pub struct SupervisorTokenFingerprint {
     pub sha256: String,
 }
 
-/// Claims the bot's chat tokens: the set replaces the bot's previous claim, and a token
-/// another bot of the account claimed is refused with `CHAT_TOKEN_IN_USE`.
+/// Adds chat tokens to the bot's claims; a token another bot of the account claimed is refused
+/// with `CHAT_TOKEN_IN_USE` and nothing changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorTokenClaim {
@@ -352,6 +352,10 @@ pub struct SupervisorTokenClaim {
     pub supervisor_id: String,
     #[serde(default)]
     pub fingerprints: Vec<SupervisorTokenFingerprint>,
+    /// Also release the bot's other claims. Honoured only for the machine that holds the
+    /// bot's lease; from any other machine the claim stays additive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
 }
 
 /// Daemon-to-relay supervisor bot registry frames (`supervisorLeaseV2`), tagged like the lease

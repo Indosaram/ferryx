@@ -580,14 +580,6 @@ pub(super) async fn spawn_generation(
         .tracker_addr
         .clone()
         .unwrap_or_else(|| "127.0.0.1:9119".into());
-    // Before any chat connector: it decides which platforms may use their tokens.
-    tasks.extend(
-        chat_tokens::arm(
-            Arc::clone(launch.server.remote_state()),
-            RELAY_PUBLISHED.subscribe(),
-        )
-        .await,
-    );
     let memory = chat_runtime_on_generation_open(launch, &bot, &supervisor, &mut tasks).await;
     let router = ferryx_hub::http::router(
         launch.hub.pool.clone(),
@@ -654,9 +646,14 @@ pub(super) async fn spawn_generation(
                 let pool = launch.hub.pool.clone();
                 tasks.push(spawn_after_takeover(async move {
                     ferryx_hub::chat_gate::gate()
-                        .run_while_open(
-                            ferryx_hub::chat_gate::SLACK,
-                            ferryx_hub::chat::slack_backfill::run_forever(config, pool),
+                        .supervise(
+                            || vec![ferryx_hub::secret_from_env("SLACK_BOT_TOKEN")],
+                            || {
+                                ferryx_hub::chat::slack_backfill::run_forever(
+                                    config.clone(),
+                                    pool.clone(),
+                                )
+                            },
                         )
                         .await;
                 }));
@@ -829,7 +826,11 @@ pub(super) async fn spawn_generation(
         let slack_pool = launch.hub.pool.clone();
         // Two sockets never overlap: a new holder opens Slack only after the previous holder's
         // lease deadline (+5s) passed on this machine's monotonic clock.
-        let socket = async move {
+        let socket = move || {
+            let (slack_bridge, slack_profiles) = (slack_bridge.clone(), slack_profiles.clone());
+            let (slack_meta, slack_pool) = (slack_meta.clone(), slack_pool.clone());
+            let owner = owner.clone();
+            async move {
             let owner_for_frames = owner.clone();
             if let Err(error) = ferryx_hub::chat::slack::connect_socket_mode(move |text| {
                 let bridge = slack_bridge.clone();
@@ -859,11 +860,16 @@ pub(super) async fn spawn_generation(
             {
                 tracing::warn!(%error, "slack socket mode stopped");
             }
+            }
         };
         tasks.push(spawn_after_takeover(async move {
-            ferryx_hub::chat_gate::gate()
-                .run_while_open(ferryx_hub::chat_gate::SLACK, socket)
-                .await;
+            let tokens = || {
+                vec![
+                    ferryx_hub::secret_from_env("SLACK_APP_TOKEN"),
+                    ferryx_hub::secret_from_env("SLACK_BOT_TOKEN"),
+                ]
+            };
+            ferryx_hub::chat_gate::gate().supervise(tokens, socket).await;
         }));
     }
     #[cfg(feature = "hub-discord")]
@@ -885,7 +891,12 @@ pub(super) async fn spawn_generation(
         let discord_profiles = launch.profiles.clone();
         let discord_meta = launch.meta_session_id.clone();
         let discord_pool = launch.hub.pool.clone();
-        let gateway = async move {
+        let gateway = move || {
+            let (discord_bridge, discord_profiles) =
+                (discord_bridge.clone(), discord_profiles.clone());
+            let (discord_meta, discord_pool) = (discord_meta.clone(), discord_pool.clone());
+            let discord_owner = discord_owner.clone();
+            async move {
             if let Err(error) = ferryx_hub::chat::discord::connect_gateway(move |frame| {
                 let bridge = discord_bridge.clone();
                 let profiles = discord_profiles.clone();
@@ -911,23 +922,33 @@ pub(super) async fn spawn_generation(
             {
                 tracing::warn!(%error, "discord gateway stopped");
             }
+            }
         };
         tasks.push(spawn_discord_gateway(async move {
-            ferryx_hub::chat_gate::gate()
-                .run_while_open(ferryx_hub::chat_gate::DISCORD, gateway)
-                .await;
+            let tokens = || vec![ferryx_hub::chat::discord::bot_token()];
+            ferryx_hub::chat_gate::gate().supervise(tokens, gateway).await;
         }));
     }
     #[cfg(feature = "hub-telegram")]
-    if let Some(telegram) = telegram_connector(
-        launch,
-        &telegram_setup(launch.config.owner_telegram_id.clone()).await,
-    ) {
-        tasks.push(spawn_telegram_poller(async move {
-            ferryx_hub::chat_gate::gate()
-                .run_while_open(ferryx_hub::chat_gate::TELEGRAM, telegram.serve())
-                .await;
-        }));
+    {
+        let setup = telegram_setup(launch.config.owner_telegram_id.clone()).await;
+        if telegram_connector(launch, &setup).is_some() {
+            let armed = Arc::new((launch.clone(), setup));
+            tasks.push(spawn_telegram_poller(async move {
+                let tokens = || vec![ferryx_hub::chat::telegram::bot_token()];
+                let connector = || {
+                    let armed = Arc::clone(&armed);
+                    async move {
+                        if let Some(telegram) = telegram_connector(&armed.0, &armed.1) {
+                            telegram.serve().await;
+                        }
+                    }
+                };
+                ferryx_hub::chat_gate::gate()
+                    .supervise(tokens, connector)
+                    .await;
+            }));
+        }
     }
     if ferryx_hub::inbox_watch::inbox_enabled() {
         // The inbox reads mail from this daemon's mail backend.
@@ -1230,6 +1251,18 @@ async fn assistant_owner_home() -> Option<String> {
 pub(super) async fn post_cron_delivery(item: &ferryx_hub::schedule::DueDelivery) -> Option<String> {
     let mut errors = Vec::new();
     for target in &item.targets {
+        let platform = match target.platform.as_str() {
+            "slack" => Some(ferryx_hub::chat_gate::SLACK),
+            "discord" => Some(ferryx_hub::chat_gate::DISCORD),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            // A token nobody answered about yet is waited for, not reported as unconfigured.
+            if let Some(reason) = chat_tokens::settle(platform).await {
+                errors.push(reason);
+                continue;
+            }
+        }
         let posted = match target.platform.as_str() {
             "slack" => {
                 post_slack_delivery(&target.chat_id, target.thread_id.as_deref(), &item.text).await

@@ -18,6 +18,7 @@ pub(crate) mod chat_outbox;
 pub(crate) mod chat_push;
 pub(crate) mod chat_seams;
 mod chat_tokens;
+pub(crate) use chat_tokens::chat_token_request;
 pub(crate) mod memory_sync;
 
 /// Daemon start, every lease role: opens this machine's memory store and starts the chat outbox
