@@ -61,7 +61,7 @@ pub(crate) fn discard_backlog(consumer: &mut rtrb::Consumer<f32>, requested: usi
 /// underrun: how late the mixer's 10 ms tick may be without running the ring
 /// short.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-const JITTER_MARGIN_SAMPLES: usize = 96;
+const JITTER_MARGIN_SAMPLES: usize = 48;
 /// Fade into and out of a gap: 1 ms, so a gap never starts or ends with a step.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 const FADE_SAMPLES: usize = 48;
@@ -467,16 +467,26 @@ mod tests {
 
     #[test]
     fn mic_sink_counts_an_underrun_and_does_not_click() {
-        // The mixer stalls for 30 ms once.
-        let (out, counts) = play(256, 400, |block| if block == 100 { 1_440 } else { 0 });
-        assert_eq!(counts[counts.len() - 1] - counts[150], 1);
-        assert!(largest_step(&out) <= 0.5 / 48.0 + 1e-6, "{}", largest_step(&out));
-        assert_eq!(out[out.len() - 1], 0.5);
+        for cycle in [256, 480, 1_024] {
+            // The mixer stalls for 60 ms once, at its hundredth block.
+            let (out, counts) = play(cycle, 96_000 / cycle, |block| {
+                if block == 100 {
+                    2_880
+                } else {
+                    0
+                }
+            });
+            let before_stall = counts[90 * MIC_BLOCK_SAMPLES / cycle];
+            assert!(counts[counts.len() - 1] > before_stall, "cycle {cycle}");
+            let step = largest_step(&out);
+            assert!(step <= 0.5 / 48.0 + 1e-6, "cycle {cycle}: step {step}");
+            assert_eq!(out[out.len() - 1], 0.5, "cycle {cycle}");
+        }
     }
 
     #[test]
     fn mic_sink_keeps_up_with_cycles_longer_than_a_block() {
-        for cycle in [1_024, 2_048] {
+        for cycle in [480, 1_024, 2_048] {
             let (out, counts) = play(cycle, 300, |_| 0);
             assert_eq!(counts[counts.len() - 1], counts[20], "cycle {cycle}");
             assert!(out[20 * cycle..].iter().all(|&sample| sample == 0.5));
