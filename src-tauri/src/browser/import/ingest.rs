@@ -102,6 +102,36 @@ fn partial_pid(name: &str) -> Option<u32> {
         .ok()
 }
 
+/// Returns `true` when `pid` may still be running.
+///
+/// Only definite absence (`ESRCH`, or a value outside Unix's positive `pid_t` range)
+/// returns `false`, so a live peer process's in-progress `.partial` file is never shredded.
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks whether the process exists and is signalable.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => false,
+        Some(libc::EPERM) => true,
+        _ => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_process_alive(_pid: u32) -> bool {
+    // Without a cheap synchronous OS liveness probe, leave peer `.partial` files alone
+    // rather than risk shredding an active writer.
+    true
+}
+
 fn wipe(path: &Path) -> std::io::Result<()> {
     let len = std::fs::metadata(path)?.len();
     let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
@@ -328,7 +358,8 @@ pub fn ingest_pending(
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        if partial_pid(&name).is_some_and(|pid| pid != std::process::id()) {
+        if partial_pid(&name).is_some_and(|pid| pid != std::process::id() && !is_process_alive(pid))
+        {
             if let Err(error) = shred(&path) {
                 tracing::warn!(path = %path.display(), %error, "could not delete a stale staging file");
             }
