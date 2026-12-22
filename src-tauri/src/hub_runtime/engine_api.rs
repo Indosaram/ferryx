@@ -205,7 +205,10 @@ pub async fn supervisor_engine(
     let control = supervisor_view().map(|(hub, _)| Arc::clone(&hub.control));
     let hub_open = pool.is_some();
     // Both judgments record a `judge_calls` row; `Status` only reads.
-    let records = !matches!(action, crate::daemon::protocol::SupervisorEngineAction::Status);
+    let records = !matches!(
+        action,
+        crate::daemon::protocol::SupervisorEngineAction::Status
+    );
     // engine_view refuses first (MHC_NOT_RUNNING) when no engine is installed, so the identity
     // rows are read only for a view that is returned.
     let mut view = engine_view(
