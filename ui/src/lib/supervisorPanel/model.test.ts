@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import type { ActionEntry, Escalation, FleetSession, PanelEvent, PanelSnapshot, SessionHealth } from "./contract";
 import { panelSnapshotFixture } from "./fixtures";
+import { selectUnifiedAttentionCounts, selectUnifiedInboxItems } from "../attentionProjection";
+import { buildAllSessionsList } from "./allSessions";
 import {
   applyPanelEvent,
   buildPanelView,
@@ -14,6 +16,7 @@ import {
   holdItemsOf,
   inboxAnswerRequest,
   isReplyUnverified,
+  needsYouCount,
   nextSnoozeWakeMs,
   parseMentions,
   parseMutationFailedEvent,
@@ -538,7 +541,11 @@ describe("supervisor panel events", () => {
   it("upserts a session by ref", () => {
     const next = applyPanelEvent(panelSnapshotFixture, {
       type: "panel.session",
-      session: fleetSession({ sessionRef: "mac:wtlist", state: "working" }),
+      session: fleetSession({
+        sessionRef: "mac:wtlist",
+        state: "working",
+        updatedAtMs: panelSnapshotFixture.sessions.find((s) => s.sessionRef === "mac:wtlist")!.updatedAtMs + 1,
+      }),
     });
 
     expect(next.sessions.filter((s) => s.sessionRef === "mac:wtlist")).toHaveLength(1);
@@ -665,6 +672,57 @@ describe("blocker summary", () => {
     const decisionLines = view.blockers.filter((b) => b.kind === "decision");
     expect(decisionLines.map((b) => b.text)).toEqual(view.decisions.map((d) => d.question));
     expect(buildPanelView(withSessions([fleetSession({ state: "working" })]), options).blockers).toEqual([]);
+  });
+});
+
+describe("needs-you count agrees with the Dock, Inbox and rail", () => {
+  const [card] = panelSnapshotFixture.decisions;
+  const decisionFor = (sessionRef: string): Escalation => ({ ...card!, sessionRef });
+  const blocked = (overrides: Partial<FleetSession>) =>
+    fleetSession({ state: "blocked", sessionRef: "local:one", hostId: "local", ...overrides });
+  const pairedStale = blocked({ sessionRef: "mac:one", hostId: "mac", stale: true });
+  const leaseStale = blocked({ leaseExpiresAtMs: NOW - 1 });
+
+  const counts = (snapshot: PanelSnapshot) => {
+    const view = buildPanelView(snapshot, options);
+    const surfaces = selectUnifiedAttentionCounts(
+      selectUnifiedInboxItems({ snapshot, nowMs: NOW, isAcknowledged: () => false }),
+    );
+    return {
+      view,
+      all: [needsYouCount(view), surfaces.dockBadge, surfaces.inboxCount, surfaces.worktreesBadge],
+    };
+  };
+
+  it.each([
+    ["C3a paired-stale needsYou", pairedStale, false],
+    ["C3b lease-stale local needsYou", leaseStale, false],
+    ["C3c decision on a paired-stale session", pairedStale, true],
+    ["C3c decision on a lease-stale session", leaseStale, true],
+  ])("%s counts nowhere and stays visible as a row", (_name, session, decided) => {
+    const snapshot = { ...withSessions([session]), decisions: decided ? [decisionFor(session.sessionRef)] : [] };
+    const { view, all } = counts(snapshot);
+
+    expect(all).toEqual([0, 0, 0, 0]);
+    expect(view.decisions).toEqual([]);
+    expect(view.blockers).toEqual([]);
+    expect(view.sessions).toMatchObject([{ sessionRef: session.sessionRef, waiting: false }]);
+    expect(buildAllSessionsList(snapshot, view, NOW)).toMatchObject([{ sessionRef: session.sessionRef, bucket: "finished" }]);
+  });
+
+  it("C3d a decision whose session left the fleet counts nowhere", () => {
+    const { view, all } = counts({ ...withSessions([]), decisions: [decisionFor("local:gone")] });
+
+    expect(all).toEqual([0, 0, 0, 0]);
+    expect(view.decisions).toEqual([]);
+  });
+
+  it("counts a live decision once everywhere", () => {
+    const session = blocked({});
+    const { view, all } = counts({ ...withSessions([session]), decisions: [decisionFor(session.sessionRef)] });
+
+    expect(all).toEqual([1, 1, 1, 1]);
+    expect(view.decisions).toHaveLength(1);
   });
 });
 

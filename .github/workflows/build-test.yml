@@ -639,6 +639,10 @@ jobs:
       #                                    on a clean hosted image.
       - name: Cargo Test (host-dependent suites excluded)
         if: matrix.os_name == 'linux'
+        # The trace_export_* tests in this run write NDJSON traces of the real daemon
+        # decisions; the verify-tla-specs job checks them against the TLA+ trace specs.
+        env:
+          FERRYX_TRACE_OUT_DIR: ${{ runner.temp }}/ferryx-traces
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml \
             --target ${{ matrix.target }} \
@@ -681,12 +685,24 @@ jobs:
         if: matrix.os_name == 'linux'
         run: bun run --cwd ui src/remote/gridFrameSeam.check.ts
 
+      - name: Upload src-tauri NDJSON traces
+        if: matrix.os_name == 'linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: src-tauri-traces
+          path: ${{ runner.temp }}/ferryx-traces/*.ndjson
+          if-no-files-found: error
+          retention-days: 7
+
   # =========================================================================
   # 3. TLA+ MODEL CHECKING & TRACE VALIDATION
   # =========================================================================
   verify-tla-specs:
     name: Verify TLA+ Specs & Traces
     runs-on: ubuntu-latest
+    # src-tauri traces need the Ghostty submodule, Zig and the FFmpeg SDK, which only the
+    # Linux rust-check leg sets up; it exports them and this job validates them.
+    needs: rust-check
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -708,7 +724,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: './crates/ferryx-core -> target'
+          workspaces: |
+            ./crates/ferryx-core -> target
+            ./crates/ferryx-hub -> target
 
       - name: Run TLC runner self-tests
         run: bun test specs/tests/run-tlc.test.mjs
@@ -716,36 +734,101 @@ jobs:
       - name: Check all TLA+ model specs
         run: bun scripts/run-tlc.mjs --all
 
+      - name: Download src-tauri NDJSON traces
+        uses: actions/download-artifact@v4
+        with:
+          name: src-tauri-traces
+          path: /tmp/ferryx-traces
+
       - name: Export Rust NDJSON traces
         env:
           FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
-        run: cargo test --manifest-path crates/ferryx-core/Cargo.toml -- trace_export
+        run: |
+          cargo test --manifest-path crates/ferryx-core/Cargo.toml -- trace_export
+          cargo test --manifest-path crates/ferryx-hub/Cargo.toml --lib -- trace_export_attention_group
+
+      - name: Export UI NDJSON traces
+        env:
+          FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run test src/lib/attentionGroup.trace src/lib/attentionProjection.trace
+
+      - name: Check spec mutants are caught by their named property
+        run: bun specs/tests/agent-state-mutants.mjs
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
         run: |
-          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace /tmp/ferryx-traces/handover_happy_commit.ndjson
-          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace /tmp/ferryx-traces/handover_rollback.ndjson
-          bun scripts/run-tlc.mjs --trace SessionReplayGapTrace /tmp/ferryx-traces/session_replay_gap.valid.ndjson
-          bun scripts/run-tlc.mjs --trace AgentStateTrace /tmp/ferryx-traces/agent_state.valid.ndjson
-          bun scripts/run-tlc.mjs --trace RemoteDesktopLockTrace /tmp/ferryx-traces/remote_desktop_lock.valid.ndjson
+          set -eu
+          T=/tmp/ferryx-traces
+          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace $T/handover_happy_commit.ndjson
+          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace $T/handover_rollback.ndjson
+          bun scripts/run-tlc.mjs --trace SessionReplayGapTrace $T/session_replay_gap.valid.ndjson
+          bun scripts/run-tlc.mjs --trace RemoteDesktopLockTrace $T/remote_desktop_lock.valid.ndjson
+          for t in agent_state.valid agent_state.hub agent_state.ingress; do
+            bun scripts/run-tlc.mjs --trace AgentStateTrace "$T/$t.ndjson"
+          done
+          bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.rust.valid.ndjson
+          bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.ui.valid.ndjson
+          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_count.valid.ndjson
+          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_order.valid.ndjson
 
+      # Each mutated trace must be rejected as an invariant violation (TLC exit 12), and on
+      # the invariant it was written to break; "-" accepts any violated invariant.
       - name: Verify negative NDJSON traces are rejected
         run: |
           set -u
-          for pair in \
-            "DaemonHandoverTrace:/tmp/ferryx-traces/invalid_active_to_retired.ndjson" \
-            "SessionReplayGapTrace:/tmp/ferryx-traces/session_replay_gap.negative.ndjson" \
-            "AgentStateTrace:/tmp/ferryx-traces/agent_state.negative.ndjson" \
-            "RemoteDesktopLockTrace:/tmp/ferryx-traces/remote_desktop_lock.negative.ndjson"; do
-            spec="${pair%%:*}"
-            trace="${pair#*:}"
-            echo "Expecting rejection: ${spec} <- ${trace}"
-            if bun scripts/run-tlc.mjs --trace "$spec" "$trace"; then
-              echo "ERROR: negative trace unexpectedly passed: ${spec} <- ${trace}" >&2
-              exit 1
+          T=/tmp/ferryx-traces
+          fail=0
+          while read -r spec trace invariant; do
+            [ -z "$spec" ] && continue
+            echo "Expecting rejection: $spec <- $trace ($invariant)"
+            out="$(bun scripts/run-tlc.mjs --trace "$spec" "$T/$trace" 2>&1)"
+            code=$?
+            if [ "$code" -ne 12 ]; then
+              echo "$out" | tail -20
+              echo "ERROR: expected TLC exit 12 (violation), got $code: $spec <- $trace" >&2
+              fail=1
+            elif [ "$invariant" != "-" ] && ! printf '%s\n' "$out" | grep -q "Invariant $invariant is violated"; then
+              echo "$out" | grep -i violated
+              echo "ERROR: $trace was not rejected by $invariant" >&2
+              fail=1
             fi
-          done
-          echo "All 4 negative traces rejected as expected."
+          done <<'PAIRS'
+          DaemonHandoverTrace invalid_active_to_retired.ndjson -
+          SessionReplayGapTrace session_replay_gap.negative.ndjson -
+          RemoteDesktopLockTrace remote_desktop_lock.negative.ndjson -
+          AgentStateTrace agent_state.negative.ndjson ProtocolNeverOverridesAgent
+          AgentStateTrace agent_state.negative_discovery.ndjson NoClobberAuthoritative
+          AgentStateTrace agent_state.negative_sanitize.ndjson PresentedWhitelist
+          AgentStateTrace agent_state.negative_release_error.ndjson MidTurnReleaseIsError
+          AgentStateTrace agent_state.negative_discovery_live.ndjson DiscoveryKeepsLiveIdentity
+          AgentStateTrace agent_state.negative_other_sighting.ndjson OtherSightingKeepsLiveReport
+          AgentStateTrace agent_state.negative_report_after_reset.ndjson ReportAlwaysApplies
+          AgentStateTrace agent_state.hub.negative.ndjson ProtocolNeverOverridesAgent
+          AgentStateTrace agent_state.hub.negative_manual_reset.ndjson ManualResetReleases
+          AttentionGroupTrace attention_group.rust.negative.DemandWakes.ndjson DemandWakes
+          AttentionGroupTrace attention_group.rust.negative.JudgmentsMatchModel.ndjson JudgmentsMatchModel
+          AttentionGroupTrace attention_group.rust.negative.NeedsYouLeavesOnlyByResolution.ndjson NeedsYouLeavesOnlyByResolution
+          AttentionGroupTrace attention_group.rust.negative.RunningTurnIsWorking.ndjson RunningTurnIsWorking
+          AttentionGroupTrace attention_group.rust.negative.SupervisorOwnedNeverNeedsYou.ndjson SupervisorOwnedNeverNeedsYou
+          AttentionGroupTrace attention_group.rust.negative.TriageHidesOnlyUnread.ndjson TriageHidesOnlyUnread
+          AttentionGroupTrace attention_group.ui.negative.ExpiredLeaseNotWorking.ndjson ExpiredLeaseNotWorking
+          AttentionGroupTrace attention_group.ui.negative.JudgmentsMatchModel.ndjson JudgmentsMatchModel
+          AttentionGroupTrace attention_group.ui.negative.LocalWorkBeatsOldSeen.ndjson LocalWorkBeatsOldSeen
+          AttentionGroupTrace attention_group.ui.negative.NoResurrectedSeen.ndjson NoResurrectedSeen
+          AttentionGroupTrace attention_group.ui.negative.NoStaleFrameAccepted.ndjson NoStaleFrameAccepted
+          AttentionGroupTrace attention_group.ui.negative.StaleNeverLive.ndjson StaleNeverLive
+          AttentionGroupTrace attention_group.ui.negative.SummaryMatchesModel.ndjson SummaryMatchesModel
+          BadgeConsistencyTrace badge_count.stale_counted.negative.ndjson ProjectionMatchesDefinition
+          BadgeConsistencyTrace badge_count.stale_decision.negative.ndjson DecisionCountMatchesDefinition
+          BadgeConsistencyTrace badge_order.stale_shown.negative.ndjson NonNewerWriteDropped
+          BadgeConsistencyTrace badge_order.recorded_as_shown.negative.ndjson WriteDecisionsMatch
+          BadgeConsistencyTrace badge_order.follower_on_dock.negative.ndjson DockShowsLeaderCount
+          PAIRS
+          [ "$fail" -eq 0 ] || exit 1
+          echo "All negative traces rejected as expected."
 
   # =========================================================================
   # 4. KANI BOUNDED MODEL CHECKING (ferryx-core)

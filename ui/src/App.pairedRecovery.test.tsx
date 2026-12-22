@@ -730,6 +730,51 @@ describe("App paired recovery boundary", () => {
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
     expect(storeObservation.ensure).not.toHaveBeenCalled();
   });
+  it.each([
+    ["a replaced proxy actor", { isPairedProxy: true, incarnation: "inc-after-update" }, "rebound", "inc-after-update"],
+    ["the same incarnation", { isPairedProxy: true, incarnation: "inc-paired" }, "blocked", "inc-paired"],
+    ["a session that is not a paired proxy", { isPairedProxy: false, incarnation: "inc-other" }, "blocked", "inc-paired"],
+  ] as const)("settles a stale tuple against %s", async (_label, described, expected, incarnation) => {
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+    native.loadSession.mockResolvedValue({
+      version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
+      workspaces: {
+        [pairedProject.workspaceId]: {
+          activeWorktreePath: pairedProject.repoRoot, workspaceId: pairedProject.workspaceId,
+          repoRoot: pairedProject.repoRoot, target: pairedProject.target, remoteWorkspaceId: "remote-project",
+          worktrees: [{ path: pairedProject.repoRoot, branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+          terminalSessions: {
+            "paired-session": { localSessionId: "paired-session", backendSessionId: "paired-proxy-123",
+              worktreePath: pairedProject.repoRoot, cwd: pairedProject.repoRoot, createdAt: Date.now(),
+              daemonEpoch: "epoch-paired", incarnation: "inc-paired" },
+          },
+          layout: { splitMode: "none", primaryTabId: "tab-1", secondaryTabId: null, activeTabId: "tab-1",
+            tabs: [{ id: "tab-1", label: "paired terminal", sessionId: "paired-session", kind: "terminal" }] },
+        },
+      },
+    } satisfies PersistedWorkspaceSession);
+    native.describeTerminal.mockResolvedValue({ sessionId: "paired-proxy-123", cols: 80, rows: 24, running: true, ...described });
+    native.retryPairedSession.mockResolvedValue({ admitted: false, ownerUnavailable: false, staleTuple: true, blocked: false, affirmativeExit: false });
+    await renderRestoredApp();
+    const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+    const settled = nextFixtureEvent("admission-settled");
+    try {
+      await requestPairedAdmission(result => {
+        outcomes.push(result);
+        if (result.kind !== "pending") fixtureEvents.dispatchEvent(new Event("admission-settled"));
+      });
+      await act(async () => { await settled.promise; });
+    } finally {
+      settled.dispose();
+    }
+    expect(outcomes.at(-1)?.kind).toBe(expected);
+    expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+      backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation,
+    });
+    expect(native.spawnTerminal).not.toHaveBeenCalled();
+    expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
+  });
   it("rejects a connected runtime status with a mismatched identity tuple", async () => {
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);

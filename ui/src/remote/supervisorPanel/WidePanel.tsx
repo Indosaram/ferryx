@@ -8,6 +8,7 @@ import { PanelSurface } from "../../components/supervisorPanel/PanelSurface";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneChatPanel";
+import { panelErrorText } from "./PhoneSupervisorHome";
 import type { PanelState } from "./usePhonePanel";
 
 export type WidePanelProps = {
@@ -34,7 +35,7 @@ export function WidePanel({ state, now, actions, computerLabel, transcript, leas
       </>
     ) : (
       <p data-testid="wide-panel-status" role={state.kind === "error" ? "alert" : "status"} className="text-muted-foreground">
-        {state.kind === "error" ? state.message : "Checking your computers…"}
+        {state.kind === "error" ? panelErrorText(state) : "Checking your computers…"}
       </p>
     );
   if (!lease) return body;

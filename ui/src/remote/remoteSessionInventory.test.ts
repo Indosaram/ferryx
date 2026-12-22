@@ -110,6 +110,23 @@ describe("parseSessionsPayload", () => {
     expect(entry?.running).toBe(true);
   });
 
+  it("carries a host's thread title and foreground program, and leaves them out for an older host", () => {
+    const payload = boundaryPayload();
+    Object.assign(payload.sessions[0]!, { threadTitle: "  fix the uploader  ", foreground: { name: "bun dev", shell: false } });
+    Object.assign(payload.sessions[1]!, { foreground: { name: "zsh", shell: true } });
+    Object.assign(payload.sessions[3]!, { threadTitle: "", foreground: { name: " " } });
+    const result = parseSessionsPayload(MACHINE, payload);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const byId = new Map(result.inventory.entries.map((entry) => [entry.sessionId, entry]));
+    expect(byId.get("s-1a-working")).toMatchObject({ threadTitle: "fix the uploader", foreground: { name: "bun dev", shell: false } });
+    expect(byId.get("s-1b-waiting")?.foreground).toEqual({ name: "zsh", shell: true });
+    expect(byId.get("s-1b-waiting")).not.toHaveProperty("threadTitle");
+    expect(byId.get("s-docs-working")).not.toHaveProperty("threadTitle");
+    expect(byId.get("s-docs-working")).not.toHaveProperty("foreground");
+    expect(byId.get("s-root-done")).not.toHaveProperty("foreground");
+  });
+
   it("reports an invalid payload instead of treating it as an empty machine", () => {
     expect(parseSessionsPayload(MACHINE, { sessions: "nope" })).toEqual({
       ok: false,

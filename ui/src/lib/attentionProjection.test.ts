@@ -20,7 +20,10 @@ describe("unified attention projection", () => {
   });
 
   it("retains prompt dismissal watermarks across repeated frames but admits a new prompt", () => {
-    const snapshot = { ...panelSnapshotFixture, sessions: [], decisions: [panelSnapshotFixture.decisions[0]!] };
+    const decision = panelSnapshotFixture.decisions[0]!;
+    // A decision counts only while its session is in the fleet.
+    const sessions = panelSnapshotFixture.sessions.filter((session) => session.sessionRef === decision.sessionRef);
+    const snapshot = { ...panelSnapshotFixture, sessions, decisions: [decision] };
     const first = selectUnifiedInboxItems({ snapshot })[0]!;
     recordOptimisticAck(first.sessionRef!, first.episodeId, first.promptId);
     expect(selectUnifiedInboxItems({ snapshot })).toEqual([]);

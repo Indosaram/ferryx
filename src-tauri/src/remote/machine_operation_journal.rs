@@ -1666,6 +1666,8 @@ mod agent_stamp_tests {
                 start_sequence: Epoch(0),
                 end_sequence: Epoch(0),
                 pid: None,
+                thread_title: None,
+                foreground: None,
             },
             exit: None,
             agent_stamps: None,

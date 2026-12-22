@@ -33,6 +33,7 @@ import {
 } from "../lib/directPathUpgrade";
 import { getMigratedItem, getOrCreateInstallationId } from "../lib/storageKeys";
 import { suggestDeviceName } from "./deviceIdentity";
+import { HOST_UNKNOWN, isHostUnknownError } from "./userFacingError";
 import {
   clearRemoteAuthToken,
   getRemoteAuthToken,
@@ -264,6 +265,26 @@ function errorDetails(data: unknown): unknown {
   return data && typeof data === "object" && "details" in data
     ? (data as { details?: unknown }).details
     : undefined;
+}
+
+/**
+ * The `{code, message, details}` a refused per-machine request carries. A relay that answers a
+ * computer it no longer knows with a plain-text body (`unknown host`) reads as HOST_UNKNOWN.
+ */
+async function machineRefusal(res: Response): Promise<{ code?: string; message?: string; details?: unknown }> {
+  let text = "";
+  try {
+    text = await res.text();
+    const data: unknown = JSON.parse(text);
+    const record = data && typeof data === "object" ? data as Record<string, unknown> : {};
+    const code = typeof record.code === "string" ? record.code.trim() : "";
+    const message = typeof record.message === "string" ? record.message.trim() : "";
+    return { ...(code ? { code } : {}), ...(message ? { message } : {}), details: errorDetails(record) };
+  } catch {
+    return isHostUnknownError({ status: res.status, message: text })
+      ? { code: HOST_UNKNOWN, message: "The relay no longer knows this computer." }
+      : {};
+  }
 }
 
 function planText(value: unknown): string | undefined {
@@ -1002,17 +1023,9 @@ export async function requestGrant(
       code = "ACCOUNT_ENROLLMENT_EPOCH_MISMATCH";
       message = "Machine re-enrolled since machine view was fetched.";
     }
-    let details: unknown;
-    try {
-      const data = await res.json();
-      if (typeof data?.code === "string" && data.code.trim().length > 0) {
-        code = data.code.trim();
-      }
-      if (typeof data?.message === "string" && data.message.trim().length > 0) {
-        message = data.message.trim();
-      }
-      details = errorDetails(data);
-    } catch {}
+    const { code: refusedCode, message: refusedMessage, details } = await machineRefusal(res);
+    if (refusedCode) code = refusedCode;
+    if (refusedMessage) message = refusedMessage;
     if (code === "UNAUTHORIZED" && res.status !== 401) {
       code = "GRANT_FAILED";
     }
@@ -1056,18 +1069,14 @@ export async function allocateSession(
       code = "ALLOCATE_SESSION_NOT_FOUND";
       message = "Attach session allocation endpoint not found (HTTP 404). Backend relay update may be pending.";
     }
-    let details: unknown;
-    try {
-      const data = await res.json();
-      if (data?.code === "MACHINE_OFFLINE") {
-        code = "MACHINE_OFFLINE";
-        message = data.message || "Target machine is offline.";
-      } else if (typeof data?.code === "string" && data.code.trim().length > 0) {
-        code = data.code.trim();
-        if (typeof data.message === "string" && data.message.trim().length > 0) message = data.message.trim();
-      }
-      details = errorDetails(data);
-    } catch {}
+    const { code: refusedCode, message: refusedMessage, details } = await machineRefusal(res);
+    if (refusedCode === "MACHINE_OFFLINE") {
+      code = "MACHINE_OFFLINE";
+      message = refusedMessage ?? "Target machine is offline.";
+    } else if (refusedCode) {
+      code = refusedCode;
+      if (refusedMessage) message = refusedMessage;
+    }
     if (code === "UNAUTHORIZED" && res.status !== 401) {
       code = "ALLOCATE_SESSION_FAILED";
     }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { backendSessionIdOf, groupOf, sessionLeaseExpiresAtMs } from "./attentionGroup";
+import { backendSessionIdOf, groupOf, isSessionLeaseStale, sessionLeaseExpiresAtMs } from "./attentionGroup";
 import { subscribePairedHostReachability } from "./pairedHostReachability";
 import * as tauri from "./tauri";
 import type { AttentionGroup, Escalation, FleetSession, PanelEvent, PanelSnapshot } from "./supervisorPanel/contract";
@@ -18,11 +18,6 @@ export interface SessionStatusSnapshot extends PanelSnapshot {
   decisionsBySessionRef: ReadonlyMap<string, Escalation>;
   version: number;
   baseline: boolean;
-}
-
-export function isSessionLeaseStale(session: FleetSession, nowMs = Date.now()): boolean {
-  const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
-  return leaseExpiresAtMs != null && nowMs > leaseExpiresAtMs;
 }
 
 export function effectiveSessionAttentionGroup(session: FleetSession, nowMs = Date.now()): AttentionGroup {
@@ -75,7 +70,11 @@ function createStore(source: SessionStatusSource = {}) {
       const acked = effectiveGroup !== "working"
         && isAcked(session.sessionRef, session.episodeId, session.pendingPrompt?.promptId);
       const group = acked ? "seen" : effectiveGroup;
-      if (group === groupOf(session)) return session;
+      // An acknowledged completion is marked seen even when the group was already seen (the
+      // supervisor handles it), so a later turn on the pane cannot draw it as unread again.
+      const ackedCompletion = acked && session.completedAtMs != null
+        && (session.lastSeenAtMs ?? 0) < session.completedAtMs;
+      if (group === groupOf(session) && !ackedCompletion) return session;
       return {
         ...session,
         ...(acked && session.completedAtMs != null
@@ -169,7 +168,7 @@ function createStore(source: SessionStatusSource = {}) {
     if (event.type === "panel.sessionRemoved") removedTombstones.set(event.sessionRef, sequence);
     if (event.type === "panel.session") {
       const current = raw.sessions.find((row) => row.sessionRef === event.session.sessionRef);
-      if (current && current.updatedAtMs > event.session.updatedAtMs) return;
+      if (current && current.updatedAtMs >= event.session.updatedAtMs) return;
       const liveWorking = effectiveSessionAttentionGroup(event.session) === "working";
       if (!liveWorking
         && isAcked(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId)

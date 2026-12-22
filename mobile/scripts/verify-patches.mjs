@@ -101,8 +101,8 @@ function verifyAndroid() {
 
   // 2. AndroidManifest.xml + idempotency
   const baseManifest = `<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <application\n        android:icon="@mipmap/ic_launcher">\n    </application>\n</manifest>\n`;
-  const m1 = patchManifestExtensions(patchManifestNetworkSecurity(baseManifest));
-  const m2 = patchManifestExtensions(patchManifestNetworkSecurity(m1));
+  const m1 = patchManifestExtensions(patchManifestNetworkSecurity(baseManifest), { fcm: true });
+  const m2 = patchManifestExtensions(patchManifestNetworkSecurity(m1), { fcm: true });
   assert.equal(m2, m1, "AndroidManifest.xml patch must be idempotent on 2nd run");
   assert.ok(m1.includes(POST_PROMOTED_NOTIFICATIONS_PERMISSION), "Manifest missing POST_PROMOTED_NOTIFICATIONS");
   assert.ok(m1.includes('android:name="firebase_messaging_auto_init_enabled"'), "Manifest missing firebase_messaging_auto_init_enabled");
@@ -111,13 +111,15 @@ function verifyAndroid() {
   assert.ok(m1.includes('android:name=".ShareReceiveActivity"'), "Manifest missing ShareReceiveActivity");
   assert.ok(m1.includes('android.intent.action.SEND'), "Manifest missing ACTION_SEND");
   assert.ok(m1.includes('android.intent.action.SEND_MULTIPLE'), "Manifest missing ACTION_SEND_MULTIPLE");
+  const noFcm = patchManifestExtensions(patchManifestNetworkSecurity(baseManifest), { fcm: false });
+  assert.ok(!noFcm.includes("firebase") && !noFcm.includes(".FerryxMessagingService"), "Manifest without google-services.json must not reference Firebase");
 
   // 3. Template install smoke test into synthetic temp gen root (including preserved HapticsBridge.kt)
   const tmpGen = mkdtempSync(path.join(tmpdir(), "ferryx-verify-android-"));
   try {
     const hapticsPath = installHapticsBridge(mobileRoot, tmpGen);
     assert.ok(readFileSync(hapticsPath, "utf8").includes("object HapticsBridge"), "HapticsBridge.kt must be preserved");
-    const installed = installAndroidExtensions(mobileRoot, tmpGen);
+    const installed = installAndroidExtensions(mobileRoot, tmpGen, { fcm: true });
     assert.equal(installed.length, 5, "expected 5 Android extension Kotlin files installed");
   } finally {
     rmSync(tmpGen, { recursive: true, force: true });

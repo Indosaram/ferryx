@@ -132,7 +132,9 @@ describe("InboxPopover", () => {
 
   it("follows a panel decision frame without reading the hub again", async () => {
     const channel = feed();
-    const load = vi.fn(async () => ({ ...panelSnapshotFixture, decisions: [], sessions: [] }));
+    // A decision only counts while its session is live in the fleet.
+    const liveSession = { ...panelSnapshotFixture.sessions[0]!, state: "idle" as const, pendingPrompt: null };
+    const load = vi.fn(async () => ({ ...panelSnapshotFixture, decisions: [], sessions: [liveSession] }));
     render(
       <InboxPopover
         onClose={vi.fn()}

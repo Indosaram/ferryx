@@ -347,6 +347,23 @@ describe("RemoteBrowserNewTab", () => {
     expect(alert.textContent).toContain("Update Ferryx");
     expect(screen.getByTestId("remote-browser-new-tab-btn")).toBeTruthy();
   });
+
+  it("tells a computer the relay no longer knows in one plain sentence, with no raw relay text", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const host = fakeHost();
+      renderNewTab(host);
+      const open = await submitAddress(host, "example.com", 0);
+      await answer(open, new Response("unknown host: foo", { status: 400 }));
+      const alert = await screen.findByTestId("remote-browser-new-tab-error");
+      expect(alert.textContent).toContain("This computer is no longer connected to your account.");
+      expect(alert.textContent).not.toMatch(/HTTP|unknown host/i);
+      expect(screen.getByTestId("remote-browser-new-tab").textContent).not.toMatch(/HTTP|unknown host/i);
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe("RemoteBrowserNoTab", () => {

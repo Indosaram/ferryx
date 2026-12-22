@@ -63,18 +63,27 @@ export function groupOf(source: GroupSource): AttentionGroup {
   if (daemon?.group === "needsYou" || daemon?.group === "unread") return daemon.group;
   if (daemon?.group === "working" && (daemon.leaseExpiresAtMs == null || daemon.leaseExpiresAtMs > Date.now())) return "working";
   const hasLocalEvidence = source.source === "screen" || source.source === "title" || source.seen !== undefined;
-  const episodeMatchedRead = daemon?.read === true && daemon.episodeId != null && daemon.episodeId === source.episodeId;
+  // A read the daemon recorded covers the pane's episode when it names the same episode, or (local
+  // entries carry no episode id) when it was made after the pane's attention episode began: the
+  // owner answered or opened it on another device. Rust `attention_group`: a read demand is seen.
+  const episodeMatchedRead = daemon?.read === true && (
+    (daemon.episodeId != null && daemon.episodeId === source.episodeId)
+    || (source.episodeId == null && source.state === "waiting" && source.episodeAtMs != null && daemon.lastSeenAtMs != null
+      && daemon.lastSeenAtMs >= source.episodeAtMs));
   const daemonSeen = Boolean(daemon?.axes ? (daemon.group === "seen" || daemon.axes.read === "read") : daemon?.read === true);
   const daemonAcknowledged = !hasLocalEvidence && source.state !== "working" && daemonSeen;
   const acknowledged = Boolean(source.seen) || episodeMatchedRead || daemonAcknowledged;
+  // Fresh local work outranks an older seen judgment, including its stale failure or error.
+  const liveLocal = (source.source === "screen" || source.source === "title")
+    && (source.state === "working" || source.state === "waiting") && !source.seen;
+  if (daemon?.group === "seen" && liveLocal && !episodeMatchedRead && !daemon.exited) {
+    return source.state === "working" ? "working" : "needsYou";
+  }
   if (!acknowledged && (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error")) return "needsYou";
   if (daemon) {
-    const liveLocal = (source.source === "screen" || source.source === "title")
-      && (source.state === "working" || source.state === "waiting") && !source.seen;
-    if (daemon.group === "seen" && liveLocal && !episodeMatchedRead && !daemon.exited) {
-      return source.state === "working" ? "working" : "needsYou";
-    }
-    if (daemon.group === "seen" && (daemonAcknowledged || episodeMatchedRead)) return "seen";
+    // A judgment that carries its axes already weighed the completion against the read. One without
+    // them (an older daemon) is checked by the timestamps below unless the daemon recorded the read.
+    if (daemon.group === "seen" && (daemon.axes ? acknowledged : daemonAcknowledged || episodeMatchedRead)) return "seen";
     const completedAtMs = daemon.completedAtMs ?? source.completedAtMs;
     const lastSeenAtMs = daemon.lastSeenAtMs ?? source.lastSeenAtMs;
     if (completedAtMs != null) {
@@ -158,6 +167,22 @@ export function isPairedSessionStale(session: Pick<FleetSession, "hostId" | "sta
   return !isLocalHostId(session.hostId) && session.stale;
 }
 
+/** A working or needs-you claim whose local lease ran out. */
+export function isSessionLeaseStale(session: FleetSession, nowMs = Date.now()): boolean {
+  const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
+  return leaseExpiresAtMs != null && nowMs > leaseExpiresAtMs;
+}
+
+/**
+ * Whether a fleet session's demand counts on any attention surface (Dock, Inbox, Worktrees rail,
+ * Supervisor screen): the session is still in the fleet, its local working lease has not
+ * expired and its paired host is reachable. A needsYou session or a decision that fails this
+ * counts nowhere; a reported completion (unread) still counts.
+ */
+export function isDemandLive(session: FleetSession | undefined, nowMs: number): session is FleetSession {
+  return session !== undefined && !isSessionLeaseStale(session, nowMs) && !isPairedSessionStale(session);
+}
+
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
 export function attentionBySessionIdOf(sessions: readonly FleetSession[]): AttentionBySessionId {
   const result: Record<string, SessionAttention> = {};
@@ -167,6 +192,7 @@ export function attentionBySessionIdOf(sessions: readonly FleetSession[]): Atten
       const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
       result[backendSessionIdOf(session.sessionRef)] = {
         group: session.attention.group,
+        axes: session.attention.axes,
         episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
         ...(session.health?.type === "failed" ? { failed: true } : {}),
         ...(isPairedSessionStale(session) ? { stale: true } : {}),

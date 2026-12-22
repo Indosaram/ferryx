@@ -19,7 +19,6 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { GIT_ACTION_LABEL, type GitLandingAction } from "../../lib/gitWriteTypes";
-import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 import { formatMailUnread, remoteMailLabels } from "../RemoteMailSurface";
 
@@ -44,6 +43,8 @@ export interface MobileOverflowSheetProps {
   onOpenSwitcher?: () => void;
   onOpenChat?: () => void;
   onOpenTerminal?: () => void;
+  /** Receives the element the open terminal draws its own options into; absent outside the terminal. */
+  terminalOptionsRef?: (element: HTMLDivElement | null) => void;
   onNewTerminal?: () => void;
   onNewWorktree?: () => void;
   onOpenMachines?: () => void;
@@ -76,6 +77,7 @@ export function MobileOverflowSheet({
   onOpenSwitcher,
   onOpenChat,
   onOpenTerminal,
+  terminalOptionsRef,
   onNewTerminal,
   onNewWorktree,
   onOpenMachines,
@@ -100,7 +102,6 @@ export function MobileOverflowSheet({
     if (!next) setConfirmingSignOut(false);
     onOpenChange(next);
   };
-  useOverlayHistory(open, () => changeOpen(false));
   const mailLabels = remoteMailLabels();
 
   return (
@@ -158,6 +159,8 @@ export function MobileOverflowSheet({
           testId="overflow-action-open-terminal"
         />
       ) : null}
+
+      {terminalOptionsRef ? <div ref={terminalOptionsRef} data-testid="overflow-terminal-options" /> : null}
 
       {onNewTerminal ? (
         <MobileSheetItem

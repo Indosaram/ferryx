@@ -48,6 +48,7 @@ import {
   paneSelectionOption,
   RemoteWorkspaceMirror,
   sidebarRowOption,
+  sidebarSessionOption,
   sshOwnerTarget,
   useRemoteDesktopSidebar,
   workspaceDisplayLabel,
@@ -76,13 +77,14 @@ import {
 } from "../lib/structuredChatTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
+import { sessionLabel } from "./sessionLabel";
 import { agentDisplayNameForType } from "../lib/agentTitle";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
 import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
 import { RemoteFileViewerSheet, WORKTREE_FILE_READ_ROUTE, type FileViewerTarget } from "./RemoteFileViewerSheet";
-import type { RemoteSidebarTarget } from "./RemoteSidebar";
+import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
@@ -344,6 +346,7 @@ import {
 import { directSidebarInventory } from "./directSidebarInventory";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
 import { AccountButton } from "./home/AccountButton";
+import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
 import { PhoneHomeView } from "./home/PhoneHomeView";
 import { SupervisorSessionStrip } from "./home/SupervisorSessionStrip";
@@ -397,6 +400,7 @@ import {
   REPAIR_REQUIRED,
 } from "./relayE2E";
 import { userFacingError } from "./userFacingError";
+import { collapseAgentFailures, collapseAgentFailureTurns } from "./chat/agentFailure";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import { createRemoteMailTransport } from "./remoteMailTransport";
@@ -419,6 +423,9 @@ type SelectionFailureCode =
 
 /** Host capability: git writes may target the repository root checkout (no slug). */
 export const GIT_ROOT_CHECKOUT_CAPABILITY = "gitRootCheckout";
+
+/** Restore outcomes the phone home answers by itself (the list is the choice), so no notice is shown. */
+const SILENT_RESTORE_OUTCOMES: ReadonlySet<string> = new Set(["session-gone", "worktree-gone", "machine-unknown"]);
 
 /** A selection refusal with its cause as a code; the status stays for diagnostics only. */
 export class SelectionFailure extends Error {
@@ -641,8 +648,6 @@ const ROUTE_LABEL: Record<CandidateEndpointType, string> = {
   tailscale: "Tailscale direct",
   relay: "Relay",
 };
-/** The key a shell overlay's history entry carries; the phone screens use their own key. */
-const OVERLAY_HISTORY_KEY = "ferryxOverlay";
 /** How long a tapped phone alert waits for its session before it is reported as gone. */
 const ALERT_TAP_TIMEOUT_MS = 10000;
 
@@ -1350,6 +1355,8 @@ export async function fetchChatSessionRows(args: {
 }
 
 const CHAT_REFRESH_WARNING = "Couldn't refresh the chat. Showing the last messages received.";
+/** The same failure while there is nothing on screen yet; the read repeats every few seconds. */
+const CHAT_LOAD_WARNING = "Couldn't load this chat yet. Trying again.";
 const CHAT_UNAVAILABLE_WARNING = "This session's chat can't be shown on this phone.";
 const CHAT_NO_READER_WARNING =
   "No agent is running in this terminal, so there is no chat to show. Open the terminal to see its output.";
@@ -1430,6 +1437,9 @@ function chatTurnDuration(startedAt?: string | null, endedAt?: string | null): s
   const start = Date.parse(startedAt);
   const end = Date.parse(endedAt);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  // A turn stamped with the same start and end (still streaming, or a record without timing)
+  // has no measured work time; "Worked for 0ms" would be a false claim.
+  if (end - start < 1000) return undefined;
   return formatReferenceDuration(end - start);
 }
 
@@ -1473,7 +1483,9 @@ function chatSlideJoin(previous: readonly MobileChatMessageProps[], next: readon
 function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[] {
   return page.turns.map((turn) => {
     const seed = chatTurnSeed(turn);
-    const text = turn.parts
+    // The agent's own failed requests arrive as `Error: ...` text; they are notices, not prose.
+    const parts = turn.role === "assistant" ? collapseAgentFailures(turn.parts) : turn.parts;
+    const text = parts
       .map((part) =>
         part.kind === "text" || part.kind === "thinking" || part.kind === "compact" ? part.text : null,
       )
@@ -1484,7 +1496,7 @@ function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[]
       role: turn.role,
       content: text,
       timestamp: turn.startedAt ?? undefined,
-      referenceParts: turn.parts,
+      referenceParts: parts,
       referenceSource: turn.source ?? null,
       referenceAbandoned: turn.abandoned ?? null,
       referenceMeta: turn.meta ?? null,
@@ -2044,8 +2056,9 @@ export function sameRemoteWorktree(a: RemoteWorktreeRef, b: RemoteWorktreeRef): 
  */
 export function viewModeAfterOpen(
   current: RemoteViewMode,
-  opened: { readonly sameWorktree: boolean; readonly createTerminal: boolean },
+  opened: { readonly sameWorktree: boolean; readonly createTerminal: boolean; readonly preferTerminal?: boolean },
 ): RemoteViewMode {
+  if (opened.preferTerminal) return "terminal";
   if (opened.sameWorktree && (current === "chat" || current === "terminal")) return current;
   return opened.createTerminal ? "terminal" : "chat";
 }
@@ -2077,7 +2090,7 @@ export function machineTabsFromInventory(
     }
     return [{
       id: entry.sessionId,
-      label: entry.title ?? "Terminal",
+      label: sessionLabel(entry, worktreeLabel),
       sessionId: entry.sessionId,
       ...(worktreeSlug ? { worktreeSlug } : {}),
       ...(worktreeLabel ? { worktreeLabel } : {}),
@@ -2154,6 +2167,8 @@ export const RemoteHostConnection: React.FC<{
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  /** Where the open Actions sheet shows the terminal's own options. */
+  const [terminalOptionsSlot, setTerminalOptionsSlot] = useState<HTMLDivElement | null>(null);
   const [phoneAlertsOpen, setPhoneAlertsOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [chatPreferencesOpen, setChatPreferencesOpen] = useState(false);
@@ -2334,6 +2349,7 @@ export const RemoteHostConnection: React.FC<{
     /** Ephemeral like sessionId: a published Inbox row opens only what already runs. */
     attachOnly?: boolean;
     createTerminal?: boolean;
+    preferTerminal?: boolean;
     continuitySource?: "explicit" | "restore" | "follow";
     continuityPublication?: PhoneContinuityPublication | null;
   } | null>(null);
@@ -2704,7 +2720,8 @@ export const RemoteHostConnection: React.FC<{
     if (!continuityLoaded || restoreAttemptedForTokenRef.current === accountSessionToken) return;
     const result = resolveAccountContinuity(continuityPointer, accountDiscovery);
     if (result.kind !== "session-alive") {
-      if (result.kind !== "absent") setContinuityNotice(continuityRestoreMessages[result.kind]);
+      // A last session that is simply gone needs no notice: the home list is the choice.
+      if (result.kind !== "absent" && !SILENT_RESTORE_OUTCOMES.has(result.kind)) setContinuityNotice(continuityRestoreMessages[result.kind]);
       /* Only a pointer that names a target this account can no longer reach justifies spending
          the attempt on the device-local target. A listing that is still in flight, a partial
          listing, or a transport error says nothing about the target being gone: falling back
@@ -3771,7 +3788,8 @@ export const RemoteHostConnection: React.FC<{
       if (pendingSelectionRef.current !== option) return;
       if (creationSessionsRef.current) {
         setCreationError("Your computer didn't confirm the new terminal. Check it before trying again.");
-      } else if (initialAccountTargetRef.current) {
+      } else if (initialAccountTargetRef.current && initialAccountTargetRef.current.continuitySource !== "restore") {
+        // An automatic restore that the computer never confirms is not the person's failed pick.
         setCreationError("Your computer didn't confirm this worktree. It may be asleep. Try again or go back.");
       }
       clearPendingSelection();
@@ -4165,11 +4183,15 @@ export const RemoteHostConnection: React.FC<{
     } catch (error) {
       if (!attemptIsCurrent()) return false;
       console.warn("Selection failed", error);
-      setCreationError(selectionErrorMessage(error, activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null));
+      // Only a pick the person made gets the inline error; an automatic restore or desktop follow
+      // that misses (its session closed meanwhile) must not leave a banner on the home screen.
+      if (source === "explicit") {
+        setCreationError(selectionErrorMessage(error, activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null));
+      }
       clearPendingSelection();
       if (source === "restore") {
         const failure = continuityRestoreFailureFor(error instanceof SelectionFailure ? error : null);
-        setContinuityNotice(continuityRestoreMessages[failure]);
+        if (!SILENT_RESTORE_OUTCOMES.has(failure)) setContinuityNotice(continuityRestoreMessages[failure]);
         // Only "the session this machine no longer lists" revokes the connection; a transient
         // refusal leaves it in place so the released marker can retry on the next change.
         if (failure === "session-gone") {
@@ -4210,7 +4232,11 @@ export const RemoteHostConnection: React.FC<{
     if (!ok || source === "restore") return ok;
     // The desktop moving its focus within this worktree is not an open; another worktree is.
     if (source === "follow" && sameWorktree) return ok;
-    const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree: sameWorktree || paneNavigation, createTerminal });
+    const nextView = viewModeAfterOpen(viewModeRef.current, {
+      sameWorktree: sameWorktree || paneNavigation,
+      createTerminal,
+      preferTerminal: Boolean(requestedOption.preferTerminal),
+    });
     if (nextView !== viewModeRef.current) setViewMode(nextView);
     return ok;
   }, [model.context, selectContextOnce, setViewMode]);
@@ -4258,7 +4284,14 @@ export const RemoteHostConnection: React.FC<{
       ...(target.sessionId ? { sessionId: target.sessionId } : {}),
       ...(target.daemonEpoch ? { daemonEpoch: target.daemonEpoch } : {}),
       ...(target.attachOnly ? { attachOnly: true } : {}),
+      ...(target.preferTerminal ? { preferTerminal: true } : {}),
     }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication).then((confirmed) => {
+      // A refused switch beside an open session keeps that session and says why above it. The
+      // phone opens from its own screen, where the refusal offers Try again instead.
+      if (!confirmed && desktopSidebar && target.continuitySource === "explicit" &&
+        generation === accountSelectionGenerationRef.current && modelRef.current.context.activeTerminal) {
+        setInitialAccountTarget(null);
+      }
       if (target.continuitySource !== "restore" || generation !== accountSelectionGenerationRef.current ||
         account !== accountSessionTokenRef.current) return;
       restoreAttemptInFlightRef.current = false;
@@ -4275,7 +4308,7 @@ export const RemoteHostConnection: React.FC<{
         setContinuityNotice(null);
       }
     });
-  }, [token, activeTunnelConnection, initialAccountTarget, selectContext, initialRetry, releaseExactContinuityRestore]);
+  }, [token, activeTunnelConnection, desktopSidebar, initialAccountTarget, selectContext, initialRetry, releaseExactContinuityRestore]);
 
   /* Always-follow (account route): the machine's published desktop focus is the view.
      After a connection is established and whenever the desktop publishes a focus change,
@@ -4550,6 +4583,16 @@ export const RemoteHostConnection: React.FC<{
   const panelLease = phoneHome ? null : supervisorLeaseCards(phoneSupervisor, false);
   const [decisionGoneAtMs, setDecisionGoneAtMs] = useState<number | null>(null);
   const phoneLeaseNotices = phoneHome ? supervisorLeaseNotices(phoneSupervisor) : [];
+  // Lease news replaces the setup card, but archived goals alone do not say why there is nobody
+  // to talk to: without this line the screen has no message box and no reason for it.
+  if (panelState.kind === "ready" && panelHostId === null && setupHost.kind === "none" &&
+    phoneLeaseNotices.length > 0 && !phoneLeaseNotices.some((notice) => notice.tone === "warning")) {
+    phoneLeaseNotices.push({
+      key: "no-supervisor-host",
+      tone: "warning",
+      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{NO_HUB_HOST_MESSAGE}</p>,
+    });
+  }
   if (phoneHome && decisionGoneAtMs !== null) {
     phoneLeaseNotices.push({
       key: `decision-gone:${decisionGoneAtMs}`,
@@ -4779,42 +4822,13 @@ export const RemoteHostConnection: React.FC<{
     }
   };
   const phoneBack = phoneNav.back;
-  // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
-  // show, so the screen returns to the home it came from.
-  /* Platform back closes the topmost shell overlay before it walks the phone screens: an open
-     sheet, drawer or picker owns one history entry, and a popstate while it is open closes it.
-     Closing it any other way pops that entry so back never revisits a closed overlay. */
-  /* The worktree drawer, host drawer, Account sheet, overflow sheet, and session switcher all own
-     their entries through useOverlayHistory; counting them here too would push twice and pop an
-     incoming sheet (such as Actions -> Search) on the next tick. */
-  const overlayOpen = !desktopSidebar && phoneAlertsOpen;
-  const overlayEntryRef = useRef(false);
-  useEffect(() => {
-    if (!overlayOpen) {
-      if (overlayEntryRef.current) {
-        overlayEntryRef.current = false;
-        if (window.history.state?.[OVERLAY_HISTORY_KEY]) window.history.back();
-      }
-      return;
-    }
-    if (!overlayEntryRef.current) {
-      overlayEntryRef.current = true;
-      const base = window.history.state && typeof window.history.state === "object" ? window.history.state : {};
-      window.history.pushState({ ...base, [OVERLAY_HISTORY_KEY]: true }, "");
-    }
-    const onPop = (event: PopStateEvent) => {
-      if ((event.state as Record<string, unknown> | null)?.[OVERLAY_HISTORY_KEY]) return;
-      overlayEntryRef.current = false;
-      setPhoneAlertsOpen(false);
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, [overlayOpen]);
   /** The worktree a phone tap is opening while its tunnel is acquired; shown at once on the Session screen. */
   const [phoneOpening, setPhoneOpening] = useState<string | null>(null);
   const openPhoneSessionRef = useRef<(option: AccountWorktreeOption) => void>(() => {});
   const openPanelSessionRef = useRef<(sessionRef: string) => void>(() => {});
   const phoneSessionLost = phoneHome && phoneNav.screen.kind === "session" && !token && !initialAccountTarget && phoneOpening === null;
+  // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
+  // show, so the screen returns to the home it came from.
   useEffect(() => {
     if (phoneSessionLost) phoneBack();
   }, [phoneBack, phoneSessionLost]);
@@ -6908,12 +6922,14 @@ export const RemoteHostConnection: React.FC<{
           await transport({ op: "turn", sessionId: created.data.sessionId, body: { text: initialPrompt.trim() } }, controller.signal);
         }
       } else {
-        setChatStructuredError(created.message);
+        console.warn("[remote] structured chat could not start", created);
+        setChatStructuredError(userFacingError(created, { action: "start the chat" }));
         setChatStructuredMode(false);
       }
     } catch (reason: unknown) {
       if (!isStillCurrent()) return;
-      setChatStructuredError(reason instanceof Error ? reason.message : String(reason));
+      console.warn("[remote] structured chat could not start", reason);
+      setChatStructuredError(userFacingError(reason, { action: "start the chat" }));
       setChatStructuredMode(false);
     } finally {
       if (structuredChatOpenAbortRef.current === controller) {
@@ -7405,7 +7421,9 @@ export const RemoteHostConnection: React.FC<{
   /** Older pages first, then the newest page and the user's own pending echoes. */
   const chatTranscript = useMemo(
     () => {
-      const all = chatOlderMessages.length === 0 ? chatMessages : [...chatOlderMessages, ...chatMessages];
+      const all = collapseAgentFailureTurns(
+        chatOlderMessages.length === 0 ? chatMessages : [...chatOlderMessages, ...chatMessages],
+      );
       // A turn id is its content, so a repeated turn repeats it: each repeat gets its own key.
       const seen = new Map<string, number>();
       return all.map((message) => {
@@ -7492,6 +7510,11 @@ export const RemoteHostConnection: React.FC<{
     machineDisplayName?: string;
   } | null>(null);
   const newWorktreeSlug = worktreeSlugFrom(newWorktreeName);
+  const newWorktreeProject = workspaceDisplayLabel(newWorktreeTarget?.workspaceId ?? null);
+  const newWorktreeTargetLabel = [
+    newWorktreeProject ? `In ${newWorktreeProject}` : null,
+    newWorktreeTarget?.machineDisplayName ? `on ${newWorktreeTarget.machineDisplayName}` : null,
+  ].filter(Boolean).join(" ");
   const openWorktreeDialogFor = useCallback((target: { machineId: string | null; workspaceId: string; machineDisplayName?: string } | null) => {
     if (!target?.workspaceId || target.workspaceId.startsWith("ssh:")) return;
     setNewWorktreeTarget(target);
@@ -8092,6 +8115,9 @@ export const RemoteHostConnection: React.FC<{
   const accountStatuses = Object.values(accountDiscovery.machineStatuses);
   const accountInventoryLoading =
     accountDiscovery.loading || accountStatuses.some((status) => status.status === "tunneling");
+  // Once any worktree is listed, a computer still connecting is shown in its own section;
+  // a page-level skeleton or "taking longer" banner above a full list is noise.
+  const accountInventoryBlocking = accountInventoryLoading && accountDiscovery.accountOptions.length === 0;
   const failedStatuses = accountStatuses.filter((status) => status.status === "error");
   const failedMachineIds = failedStatuses.map((status) => status.machine.machineId);
   // Machines already rendered as their own sidebar section show a single per-machine status card
@@ -8122,7 +8148,7 @@ export const RemoteHostConnection: React.FC<{
         : null;
   const accountPickerStatus =
     isAccountMode &&
-    (accountInventoryLoading || accountDiscovery.error || unlistedFailedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
+    (accountInventoryBlocking || accountDiscovery.error || unlistedFailedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
     <div data-testid="remote-account-inventory-status" className="space-y-1 pb-1">
       {continuityNotice || !continuityLoaded ? (
         <div className="mx-3 mt-1 mb-2 space-y-2 rounded-xl border border-chat-border bg-chat-surface-raised/60 px-3.5 py-2.5">
@@ -8139,14 +8165,14 @@ export const RemoteHostConnection: React.FC<{
           ) : null}
         </div>
       ) : null}
-      {accountInventoryLoading && accountInventoryRead !== "stalled" ? (
+      {accountInventoryBlocking && accountInventoryRead !== "stalled" ? (
         <div role="status" aria-label="Loading worktrees" className="space-y-1.5 px-2 py-1">
           {[0, 1, 2].map((row) => (
             <div key={row} aria-hidden="true" className="h-11 rounded-lg bg-chat-surface-raised animate-pulse motion-reduce:animate-none" />
           ))}
         </div>
       ) : null}
-      {accountInventoryLoading && accountInventoryRead === "stalled" ? (
+      {accountInventoryBlocking && accountInventoryRead === "stalled" ? (
         <div data-testid="remote-account-inventory-stalled" className="space-y-1 px-2 py-1 text-sm text-chat-foreground">
           <p role="status">Loading worktrees from your computers is taking longer than expected.</p>
           <div className="flex flex-wrap gap-2">
@@ -8230,6 +8256,7 @@ export const RemoteHostConnection: React.FC<{
       sessionId: accountOpt.sessionId ?? null,
       daemonEpoch: (accountOpt as { daemonEpoch?: string | null }).daemonEpoch ?? inventoryEpoch,
       ...(accountOpt.attachOnly ? { attachOnly: true } : {}),
+      ...(accountOpt.preferTerminal ? { preferTerminal: true } : {}),
       ...(createTerminal ? { createTerminal: true } : {}),
     };
     setCreationError(null);
@@ -8271,6 +8298,11 @@ export const RemoteHostConnection: React.FC<{
     }
 
     if (!conn) {
+      if (source === "restore") {
+        // The last session's computer is not answering: say so in the status line, not as an error banner.
+        setContinuityNotice(continuityRestoreMessages["machine-offline"]);
+        return false;
+      }
       setCreationError(`Couldn't reach ${accountOpt.machineDisplayName || "your computer"}. Check that Ferryx is running on it, then try again.`);
       return false;
     }
@@ -8352,9 +8384,7 @@ export const RemoteHostConnection: React.FC<{
 
   const terminalTabs =
     effectiveModel.context.terminalTabs ?? model.context.terminalTabs ?? [];
-  // The Sessions sheet lists exactly what the terminal tab strip lists - every desktop pane plus
-  // the running sessions of this worktree no pane shows - so the phone can hide the strip in Chat
-  // without losing a session, and a pick resolves to the same option either way.
+  // Every desktop pane plus the running sessions of this worktree no pane shows.
   const sessionStripTabs = stripTabs(mirrorInventory(effectiveModel, activeMachineId), model.context.activeTabId ?? null, {
     workspaceId: model.context.workspaceId,
     worktreeSlug: model.context.worktreeSlug,
@@ -8362,15 +8392,37 @@ export const RemoteHostConnection: React.FC<{
     activeMachineId,
     activeSessionId: effectiveSessionId,
   });
-  const sessionSheetTabs: RemoteTerminalTabInfo[] = sessionStripTabs.map((tab) => tab.pane ?? {
+  // The phone's Sessions sheet lists what its home counts under this worktree: the home places a
+  // session by its folder, so the strip alone misses shells another workspace id reported.
+  const listedSessions = phoneHome
+    ? listedWorktreeSessions(sidebarSections.find((section) => section.machineId === activeMachineId), model.context)
+    : null;
+  const sheetStripTabs = listedSessions
+    ? sessionStripTabs.filter((tab) =>
+        tab.pane
+          ? tab.active || !tab.sessionId || !listedSessions.elsewhere.has(tab.sessionId)
+          : tab.active && !listedSessions.sessions.some((session) => session.sessionId === tab.sessionId))
+    : sessionStripTabs;
+  const sheetOnlySessions = listedSessions
+    ? listedSessions.sessions.filter((session) => !sheetStripTabs.some((tab) => tab.sessionId === session.sessionId))
+    : [];
+  const sessionSheetTabs: RemoteTerminalTabInfo[] = [...sheetStripTabs.map((tab) => tab.pane ?? {
     id: tab.key,
     label: tab.label,
     ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
     ...(tab.agentType ? { agentType: tab.agentType } : {}),
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
-  });
-  const activeSessionSheetTab = sessionStripTabs.find((tab) => tab.active);
-  const activeSessionSheetId = activeSessionSheetTab ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key) : null;
+  }), ...sheetOnlySessions.map((session) => ({
+    id: `session:${session.sessionId}`,
+    label: sessionLabel(session, model.context.worktreeLabel),
+    sessionId: session.sessionId,
+    ...(session.agentType ? { agentType: session.agentType } : {}),
+    ...(session.activityState ? { activityState: session.activityState } : {}),
+  }))];
+  const activeSessionSheetTab = sheetStripTabs.find((tab) => tab.active);
+  const activeSessionSheetId = activeSessionSheetTab
+    ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key)
+    : sessionSheetTabs.find((tab) => tab.sessionId && tab.sessionId === effectiveSessionId)?.id ?? null;
   /** New terminal in the open worktree. An SSH project's checkout is started on the paired
       machine that hosts it when that machine is online here (the computer reaching it over SSH
       cannot spawn there); otherwise the refusal names the computer. */
@@ -8425,7 +8477,10 @@ export const RemoteHostConnection: React.FC<{
     chatStructuredMode
       ? (agentDisplayNameForType(activeStructuredProvider) ?? activeStructuredProvider)
       : checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
-  const mobileContextLabel = checkoutName ?? contextName(model.context);
+  // Under the checkout the phone names its project: "main" alone is the same in every one.
+  const mobileContextLabel = phoneHome
+    ? workspaceDisplayLabel(model.context.workspaceId) ?? ""
+    : checkoutName ?? contextName(model.context);
   const mobileAgentType = chatStructuredMode ? activeStructuredProvider : (activeTerminalTab?.agentType ?? null);
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
   const handleMobileNewChat = () => {
@@ -8662,7 +8717,7 @@ export const RemoteHostConnection: React.FC<{
   const phoneWorktrees = (
     <WorktreesHome
       headerAction={
-        <div className="flex items-center gap-0.5">
+        <>
           <WorktreesFilterButton
             open={worktreeFilterOpen}
             hasActiveFilter={hasWorktreeFilter}
@@ -8674,14 +8729,13 @@ export const RemoteHostConnection: React.FC<{
             title="New worktree"
             disabled={pending !== null || !phoneWorktreeTarget}
             onClick={() => openWorktreeDialogFor(phoneWorktreeTarget)}
-            className="grid size-10 shrink-0 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+            className={HOME_HEADER_ICON}
           >
-            <Plus aria-hidden="true" className="size-5" />
+            <Plus aria-hidden="true" className="size-[21px]" />
           </button>
           <AccountButton onOpen={() => setAccountSheetOpen(true)} />
-        </div>
+        </>
       }
-      contextTitle={model.context.workspaceId && contextWorktreeListed ? contextName(model.context) : null}
       loading={isAccountMode && accountInventoryLoading}
     >
       <WorktreesFilterPopover
@@ -9176,9 +9230,8 @@ export const RemoteHostConnection: React.FC<{
         onCreateWorktree={createWorktree}
         // No terminal to mirror: the mirror draws its own empty state with these actions.
         onBackToChat={() => setViewMode("chat")}
-        // The phone switches panes from the top bar's session switcher; the strip stays only
-        // beside the terminal, where a tab bar is the terminal's own.
-        showTabStrip={desktopSidebar || viewMode === "terminal"}
+        // The phone switches sessions from the top bar's Sessions sheet only.
+        showTabStrip={desktopSidebar}
         creationError={initialAccountTarget || accountPreselection ? null : creationError}
       >
         {planLimitNotice ? (
@@ -9348,7 +9401,7 @@ export const RemoteHostConnection: React.FC<{
                   (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
                     ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
-                    : chatWarnings
+                    : chatWarnings.map((warning) => warning === CHAT_REFRESH_WARNING ? CHAT_LOAD_WARNING : warning)
                 }
                 isRunning={
                   !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
@@ -9553,6 +9606,8 @@ export const RemoteHostConnection: React.FC<{
                 ? { ...current, takeoverSessionId: null } : current)}
               onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
               connectionNoticeShown={Boolean(connectionStripModel && token)}
+              optionsContainer={desktopSidebar ? undefined : terminalOptionsSlot}
+              onOptionsClose={() => setMenuOpen(false)}
             />
           ) : null}
       </RemoteWorkspaceMirror>
@@ -9580,7 +9635,12 @@ export const RemoteHostConnection: React.FC<{
         disabled={pending !== null || !model.context.workspaceId}
         onSelectTab={(picked) => {
           const tab = sessionStripTabs.find((candidate) => (candidate.pane?.id ?? candidate.key) === picked.id);
-          const option = tab ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option) : null;
+          const session = sheetOnlySessions.find((candidate) => `session:${candidate.sessionId}` === picked.id);
+          const option = tab
+            ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option)
+            : session && listedSessions
+              ? sidebarSessionOption(effectiveModel, sidebarSections, { ...listedSessions.target, session })
+              : null;
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
@@ -9592,9 +9652,9 @@ export const RemoteHostConnection: React.FC<{
         open={menuOpen}
         onOpenChange={setMenuOpen}
         onOpenSearch={historySearchAvailable ? () => setSearchOpen(true) : undefined}
-        onOpenSwitcher={phoneHome && sessionSheetTabs.length >= 1 ? () => setSwitcherOpen(true) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
+        terminalOptionsRef={!desktopSidebar && viewMode === "terminal" ? setTerminalOptionsSlot : undefined}
         onNewTerminal={phoneHome ? undefined : createTerminalHere}
         onNewWorktree={phoneHome ? undefined : createWorktree}
         onOpenMachines={phoneHome || isAccountMode ? undefined : () => setHostDrawerOpen(true)}
@@ -9785,6 +9845,9 @@ export const RemoteHostConnection: React.FC<{
               void submitNewWorktree();
             }}
           >
+            {newWorktreeTargetLabel ? (
+              <p data-testid="new-worktree-target" className="text-sm text-chat-foreground-secondary">{newWorktreeTargetLabel}</p>
+            ) : null}
             <label htmlFor="new-worktree-name" className="block text-sm font-medium text-chat-foreground">
               Worktree name
             </label>
@@ -9812,7 +9875,7 @@ export const RemoteHostConnection: React.FC<{
               disabled={newWorktreeBusy || !newWorktreeSlug}
               className="flex h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
             >
-              {newWorktreeBusy ? "Creating..." : "Create worktree"}
+              {newWorktreeBusy ? "Creating…" : "Create worktree"}
             </button>
           </form>
         )}

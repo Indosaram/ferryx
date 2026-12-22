@@ -358,29 +358,61 @@ export function orderSidebarRows(
   return applyLaneOrder(local, workspaceId, order.laneOrder, order.scope);
 }
 
-/** The sidebar as the desktop renders it: groups, order, labels, rows and static states. */
-export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
+export type SidebarModelWithRows = {
+  readonly model: SidebarModel;
+  readonly worktreeByKey: Map<string, Worktree>;
+};
+
+/**
+ * Builds the sidebar model alongside the exact `Worktree` payload each rendered node key selects,
+ * so `Sidebar` click handling, `ShortcutHints`, and `Cmd+1..9` share one row table.
+ */
+export function buildSidebarModelWithRows(input: SidebarModelInput): SidebarModelWithRows {
   const dedupedProjects = deduplicateSidebarProjects(input.projects, input.hosts, input.remoteState, input.protectedWorkspaceIds);
   const groups = groupProjects(dedupedProjects);
   const rowsByProject = applyWorktreeOrder(groupWorktreesByProject({ ...input, projects: dedupedProjects }), input.worktreeOrder);
   const ownerOf = laneOwnerLookup(input.laneOwners);
+  const worktreeByKey = new Map<string, Worktree>();
   const projects = groups.map((group) => {
     const workspaceId = group.primaryProject.workspaceId;
-    const rows = rowsByProject.get(workspaceId) ?? [];
-    return projectNode(group, applyLaneOrder(rows, workspaceId, input.laneOrder, laneOrderScope(group, ownerOf)), input, ownerOf);
+    const orderedRows = applyLaneOrder(rowsByProject.get(workspaceId) ?? [], workspaceId, input.laneOrder, laneOrderScope(group, ownerOf));
+    const node = projectNode(group, orderedRows, input, ownerOf);
+    if (isStandaloneRemoteGroup(group)) {
+      const standaloneNode = node.worktrees[0];
+      if (standaloneNode) {
+        const root = orderedRows.find((row) =>
+          row.path === group.primaryProject.repoRoot
+          && (row.workspaceId ?? workspaceId) === workspaceId)
+          ?? projectRootWorktree(group.primaryProject, node.hostLabel ?? undefined);
+        worktreeByKey.set(standaloneNode.key, root.workspaceId === workspaceId ? root : { ...root, workspaceId });
+      }
+    } else {
+      for (const row of orderedRows) {
+        worktreeByKey.set(worktreeSortableId(group.groupId, row.path, row.workspaceId), row);
+      }
+    }
+    return node;
   });
   return {
-    schemaVersion: 1,
-    revision: input.revision ?? 0,
-    generatedAt: input.generatedAt,
-    source: input.source,
-    projects,
-    collapsedGroupIds: projects.map((node) => node.groupId).filter((id) => input.collapsedGroupIds.has(id)),
-    advancedFeatures: input.advancedFeatures,
-    showWorktrees: input.showWorktrees ?? true,
-    emptyState: input.projects.length === 0 ? "noProjects" : null,
-    ...(input.syncStatus ? { syncStatus: input.syncStatus } : {}),
+    model: {
+      schemaVersion: 1,
+      revision: input.revision ?? 0,
+      generatedAt: input.generatedAt,
+      source: input.source,
+      projects,
+      collapsedGroupIds: projects.map((node) => node.groupId).filter((id) => input.collapsedGroupIds.has(id)),
+      advancedFeatures: input.advancedFeatures,
+      showWorktrees: input.showWorktrees ?? true,
+      emptyState: input.projects.length === 0 ? "noProjects" : null,
+      ...(input.syncStatus ? { syncStatus: input.syncStatus } : {}),
+    },
+    worktreeByKey,
   };
+}
+
+/** The sidebar as the desktop renders it: groups, order, labels, rows and static states. */
+export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
+  return buildSidebarModelWithRows(input).model;
 }
 
 /** Active rows; a search can still find hidden (settled, snoozed, archived) rows to reopen them. */
@@ -437,6 +469,81 @@ export function sidebarMachineBlocks(
       hidden: machineRows.filter((node) => !visible(node)),
     };
   });
+}
+
+export function sidebarMachineToggleId(groupId: string, machineKey: string): string {
+  return `${groupId}\0${machineKey}`;
+}
+
+export type SidebarVisibleMachineBlock = SidebarMachineBlock & {
+  readonly toggleId: string;
+  readonly open: boolean;
+  readonly visible: readonly SidebarWorktreeNode[];
+};
+
+export type SidebarVisibleProjectSection = {
+  readonly project: SidebarProjectNode;
+  readonly rows: readonly SidebarWorktreeNode[];
+  readonly expanded: boolean;
+  readonly blocks: readonly SidebarVisibleMachineBlock[];
+};
+
+export type SidebarVisibilityOptions = {
+  readonly filterQuery?: string;
+  readonly openMachines?: ReadonlySet<string>;
+  readonly isRowActive?: (node: SidebarWorktreeNode, project: SidebarProjectNode) => boolean;
+};
+
+/**
+ * Resolves each visible project section and machine block using the exact rules `SidebarView`
+ * paints on screen: lifecycle hiding (`settled`/`snoozed`/`archived` outside search), filter query
+ * matching + `forceExpanded`, collapsed project groups, and per-machine `> N worktrees` toggles.
+ */
+export function resolveVisibleSidebarSections(
+  model: SidebarModel,
+  options: SidebarVisibilityOptions = {},
+): SidebarVisibleProjectSection[] {
+  const filterQuery = options.filterQuery ?? "";
+  const searching = filterQuery.trim() !== "";
+  const listAll = model.showWorktrees !== false;
+  const collapsed = new Set(model.collapsedGroupIds);
+  const entries = filterSidebarModel(model, filterQuery);
+  return entries.map(({ group: project, rows, forceExpanded }) => {
+    const expanded = forceExpanded || !collapsed.has(project.groupId);
+    const blocks = sidebarMachineBlocks(
+      rows,
+      (node) =>
+        listAll
+        || searching
+        || options.isRowActive?.(node, project) === true
+        || node.lifecycle === "pinned",
+    ).map((block) => {
+      const toggleId = sidebarMachineToggleId(project.groupId, block.machineKey);
+      const open = options.openMachines?.has(toggleId) === true;
+      return {
+        ...block,
+        toggleId,
+        open,
+        visible: open ? block.rows : block.shown,
+      };
+    });
+    return { project, rows, expanded, blocks };
+  });
+}
+
+/** Every worktree node currently exposed in the sidebar tree, top to bottom. */
+export function listVisibleSidebarNodes(
+  model: SidebarModel,
+  options: SidebarVisibilityOptions = {},
+): SidebarWorktreeNode[] {
+  const visible: SidebarWorktreeNode[] = [];
+  for (const section of resolveVisibleSidebarSections(model, options)) {
+    if (!section.expanded) continue;
+    for (const block of section.blocks) {
+      visible.push(...block.visible);
+    }
+  }
+  return visible;
 }
 
 export type SidebarLiveSignals = {

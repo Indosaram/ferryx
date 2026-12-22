@@ -7053,9 +7053,7 @@ impl DaemonServer {
 
     /// Rejects states the UI cannot render and drops a provider session the agent cannot resume.
     fn admit_agent_state_report(report: AgentStateReport) -> Option<AgentStateIngressReport> {
-        if !matches!(report.state.as_str(), "working" | "blocked" | "idle") {
-            return None;
-        }
+        ferryx_core::protocol_kernels::AgentStateWord::admit(&report.state)?;
         let provider_session = report.provider_session.filter(|provider| {
             report.agent.as_deref().is_some_and(|agent| {
                 crate::terminal::shell::resolve_agent_resume_plan(agent, provider).is_ok()
@@ -19820,6 +19818,68 @@ mod tests {
         assert_eq!(snapshot["sessionId"], session_id);
         assert_eq!(snapshot["state"], "working");
         assert_eq!(snapshot["isSnapshot"], true);
+    }
+
+    /// Agent reports through the real ingress (`ingest_agent_state_report`, which resolves them
+    /// with `resolve_agent_state_report` and publishes them on the hub) mixed with the daemon's own
+    /// releases and sightings. The records are the hub's own decisions, for
+    /// `specs/AgentStateTrace.tla`.
+    #[tokio::test]
+    async fn trace_export_agent_state_ingress() {
+        const ID: &str = "trace-ingress";
+        let server = Arc::new(DaemonServer::new());
+        let states = Arc::clone(&server.agent_states);
+        let sessions = server.session_service.clone();
+        let epoch = crate::scoped_contracts::Epoch(server.epoch);
+        let mut lines: Vec<String> = Vec::new();
+        let step = |lines: &mut Vec<String>| {
+            let records = states.take_trace_records(lines.len() as u64 + 1);
+            assert_eq!(records.len(), 1, "one kernel decision per publication");
+            lines.extend(records);
+        };
+
+        assert_eq!(
+            DaemonServer::parse_agent_state_report(&format!(
+                r#"{{"type":"agentState","sessionId":"{ID}","state":"Working","agent":"omo"}}"#
+            )),
+            None,
+            "a state word outside the whitelist is never admitted"
+        );
+        for (word, release) in [("working", true), ("blocked", false), ("idle", false)] {
+            let report = DaemonServer::parse_agent_state_report(&format!(
+                r#"{{"type":"agentState","sessionId":"{ID}","state":"{word}","agent":"omo"}}"#
+            ))
+            .expect("an admitted report");
+            server
+                .ingest_agent_state_report(&states, &sessions, epoch, report, None)
+                .await;
+            step(&mut lines);
+            assert_eq!(
+                states.current(ID).map(|state| state.state),
+                Some(word.to_string())
+            );
+            if release {
+                states.release_foreground(ID);
+                step(&mut lines);
+                states.observe_foreground_agent(ID, Some("omo"), false);
+                step(&mut lines);
+            }
+        }
+        states.release_manual(ID);
+        step(&mut lines);
+
+        let current = states.current(ID).expect("retained state");
+        assert_eq!(
+            current.origin,
+            crate::daemon::protocol::AgentStateOrigin::ManualReset
+        );
+        let dir = std::env::var_os("FERRYX_TRACE_OUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ferryx-t5-traces"));
+        std::fs::create_dir_all(&dir).expect("create trace output dir");
+        let mut content = lines.join("\n");
+        content.push('\n');
+        std::fs::write(dir.join("agent_state.ingress.ndjson"), content).expect("write trace");
     }
 
     #[test]

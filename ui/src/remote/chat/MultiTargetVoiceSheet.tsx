@@ -4,7 +4,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { cn } from "../../lib/cn";
 import { DESKTOP_CHAT_SEND_CHOICES, desktopChatSendMode, type DesktopChatSendChoice } from "../../lib/desktopChat";
 import { deliveryPill } from "../../lib/supervisorPanel/model";
-import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { MobileSheet } from "./MobileSheet";
 import {
   DICTIONARY_HINT_MAX_LENGTH,
@@ -368,7 +367,6 @@ function VoiceSheetBody({
  * anything was written can be retried.
  */
 export function MultiTargetVoiceSheet({ open, onOpenChange, ...body }: MultiTargetVoiceSheetProps) {
-  useOverlayHistory(open, () => onOpenChange(false));
   return (
     <MobileSheet
       open={open}

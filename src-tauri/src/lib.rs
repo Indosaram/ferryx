@@ -2186,6 +2186,19 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         );
     }
 
+    // A reloaded page restarts its badge write sequence.
+    let builder = builder.on_page_load(|webview, payload| {
+        if payload.event() == tauri::webview::PageLoadEvent::Started
+            && window_registry::is_app_window_label(webview.label())
+        {
+            crate::ipc::notifications::observe_badge_window_event(
+                webview.app_handle(),
+                webview.label(),
+                crate::ipc::notifications::BadgeWindowEvent::Reloaded,
+            );
+        }
+    });
+
     let builder = builder.on_window_event(|window, event| {
         match event {
             tauri::WindowEvent::Destroyed => {
@@ -2222,6 +2235,25 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 end_macos_dialog_sheets(window);
             }
             _ => {}
+        }
+        // The backend decides the badge leader from native focus, so two windows never both lead.
+        if window_registry::is_app_window_label(window.label()) {
+            let badge_event = match event {
+                tauri::WindowEvent::Focused(focused) => Some(
+                    crate::ipc::notifications::BadgeWindowEvent::Focused(*focused),
+                ),
+                tauri::WindowEvent::Destroyed => {
+                    Some(crate::ipc::notifications::BadgeWindowEvent::Closed)
+                }
+                _ => None,
+            };
+            if let Some(badge_event) = badge_event {
+                crate::ipc::notifications::observe_badge_window_event(
+                    window.app_handle(),
+                    window.label(),
+                    badge_event,
+                );
+            }
         }
         // The GUI watchdog paces its heartbeat by window visibility and focus.
         if window_registry::is_app_window_label(window.label())

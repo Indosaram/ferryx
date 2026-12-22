@@ -1042,7 +1042,7 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
 
   it("Item C: a listing that confirms the exact session is gone disconnects", async () => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const { connectionClose, armStatus, disposeStatusWatch, closeWithin, sessionsFetches } = await mountContinuityRestore(
+    const { connectionClose, disposeStatusWatch, closeWithin, sessionsFetches } = await mountContinuityRestore(
       () => ({
         status: 200,
         headers: { "content-type": "application/json" },
@@ -1061,12 +1061,11 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
     expect(sessionsFetches()).toBe(2);
     expect(warning).toHaveBeenCalledWith("Selection failed", expect.anything());
 
-    const goneNotice = armStatus(continuityRestoreMessages["session-gone"]);
+    // A gone session needs no notice: the phone home list is the choice.
     try {
       await openWorkspacePicker();
-      expect(await goneNotice).toBe(continuityRestoreMessages["session-gone"]);
-      expect(screen.getByTestId("remote-account-inventory-status").textContent)
-        .toBe(continuityRestoreMessages["session-gone"]);
+      expect(screen.queryByTestId("remote-account-inventory-status")?.textContent ?? "")
+        .not.toContain(continuityRestoreMessages["session-gone"]);
     } finally {
       disposeStatusWatch();
     }

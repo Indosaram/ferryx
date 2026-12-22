@@ -359,6 +359,23 @@ pub struct Session {
     /// hosts). A remote pid: it never names a process on the reading machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<crate::ssh::bridge::RemotePid>,
+    /// The agent conversation's thread title: the first prompt typed into it, one line. Read
+    /// live when the inventory is listed and never journaled; absent from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_title: Option<String>,
+    /// The program holding the pane's foreground when it is not an agent (absent from older
+    /// hosts and for an agent pane). Read live when the inventory is listed, never journaled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<ForegroundProgram>,
+}
+/// A pane's foreground program as the inventory labels it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForegroundProgram {
+    /// A short display name: the executable, plus a runner's task (`bun dev`, `cargo test`).
+    pub name: String,
+    /// The pane's own shell is at its prompt, so the cwd says more than the name does.
+    pub shell: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

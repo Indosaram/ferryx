@@ -345,6 +345,16 @@ describe("useRemoteSidebarModel", () => {
     expect(result.current[0]?.model?.revision).toBe(1);
   });
 
+  it("reports a machine the relay answers 'unknown host' for as offline, keeping no raw text", async () => {
+    const m = fakeMachine(() => ({}));
+    m.fetchLike.mockImplementation(() => Promise.reject(new Error("HTTP 400: unknown host")));
+    const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));
+
+    await waitFor(() => expect(result.current[0]?.state).toBe("offline"));
+    expect(result.current[0]?.error?.code).toBe("HOST_UNKNOWN");
+    expect(result.current[0]?.error?.message).not.toMatch(/HTTP|unknown host/i);
+  });
+
   it("derives live row state from the machine's session inventory", async () => {
     const inventory: RemoteSessionInventory = {
       machineId: "m1", revision: "1", completeness: "complete", unavailableWorkspaceIds: [], fetchedAt: 0,

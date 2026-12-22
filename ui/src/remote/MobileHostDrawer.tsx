@@ -3,7 +3,6 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 
 import { cn } from "../lib/cn";
 import { MobileSheet } from "./chat/MobileSheet";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
 import {
   remoteHostStore,
   selectHostList,
@@ -166,7 +165,6 @@ export function MobileHostDrawer({ open, onOpenChange, onDisconnect, onSignOut, 
     if (!open) setConfirmDisconnect(false);
   }, [open]);
 
-  useOverlayHistory(open, () => onOpenChange(false));
 
   const selectHost = (hostId: string | null) => {
     remoteHostStore.setActiveHost(hostId);

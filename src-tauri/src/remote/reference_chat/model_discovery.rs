@@ -2,7 +2,8 @@
 //!
 //! This module is intentionally not declared from `mod.rs`; the integration owner wires
 //! `pub mod model_discovery` later. Nothing here spawns a process or reads a PTY. Each
-//! function refuses stdout larger than [`DISCOVERY_STDOUT_LIMIT`] and returns
+//! function refuses stdout larger than [`DISCOVERY_STDOUT_LIMIT`] (or
+//! [`TABLE_DISCOVERY_STDOUT_LIMIT`] for tabular listings) and returns
 //! [`DiscoveryError`] instead of panicking on input.
 //!
 //! Field names were read from Orca @ `b1b97e742fadd6c615192b26dd0678f59ec456eb`, not guessed:
@@ -22,6 +23,9 @@ use serde_json::Value;
 
 /// 256 KiB. Larger probe stdout is refused before it is parsed.
 pub const DISCOVERY_STDOUT_LIMIT: usize = 256 * 1024;
+/// 1 MiB. Upper bound for table-style model listings (`mhc --list-models`, `opencode models`)
+/// whose full catalogs exceed 256 KiB.
+pub const TABLE_DISCOVERY_STDOUT_LIMIT: usize = 1024 * 1024;
 
 /// How long a short-lived discovery probe may run before it is killed.
 ///
@@ -144,8 +148,9 @@ pub enum DiscoveryError {
     /// The CLI answered the probe by rejecting the method or control subtype.
     #[error("discovery CLI does not support this probe")]
     UnsupportedVersion,
-    /// Stdout was larger than [`DISCOVERY_STDOUT_LIMIT`].
-    #[error("discovery output exceeds 256 KiB")]
+    /// Stdout was larger than the probe's stdout limit ([`DISCOVERY_STDOUT_LIMIT`] or
+    /// [`TABLE_DISCOVERY_STDOUT_LIMIT`]).
+    #[error("discovery output exceeds limit")]
     Oversized,
     /// Grok stdout had no `Available models:` header (`src/shared/grok-model-list-probe.ts`).
     #[error("discovery output is missing the required header")]
@@ -858,7 +863,7 @@ fn label_part(part: &str) -> String {
 }
 
 pub fn parse_maho_list_models(stdout: &str) -> Result<DiscoveredModels, DiscoveryError> {
-    if stdout.len() > DISCOVERY_STDOUT_LIMIT {
+    if stdout.len() > TABLE_DISCOVERY_STDOUT_LIMIT {
         return Err(DiscoveryError::Oversized);
     }
     let thinking = vec![
@@ -913,7 +918,7 @@ pub fn parse_maho_list_models(stdout: &str) -> Result<DiscoveredModels, Discover
 }
 
 pub fn parse_opencode_models(stdout: &str) -> Result<DiscoveredModels, DiscoveryError> {
-    if stdout.len() > DISCOVERY_STDOUT_LIMIT {
+    if stdout.len() > TABLE_DISCOVERY_STDOUT_LIMIT {
         return Err(DiscoveryError::Oversized);
     }
     let mut models = Vec::new();
@@ -1219,6 +1224,10 @@ mod tests {
         assert!(grok.slash_commands.is_empty());
     }
 
+    fn table_oversized() -> String {
+        "x".repeat(TABLE_DISCOVERY_STDOUT_LIMIT + 1)
+    }
+
     #[test]
     fn maho_and_opencode_model_parsers_handle_real_output_and_limits() {
         let maho_out = "provider   model\n---\nmahoquot   claude-opus-5-5\nopenai/gpt-5\n";
@@ -1233,8 +1242,23 @@ mod tests {
         );
         assert_eq!(parse_maho_list_models(""), Err(DiscoveryError::Empty));
         assert_eq!(
-            parse_maho_list_models(&oversized()),
+            parse_maho_list_models(&table_oversized()),
             Err(DiscoveryError::Oversized)
+        );
+
+        let mut large_maho = String::from("provider                    model                                                           context  max-out  thinking  images\n");
+        for i in 0..2200 {
+            large_maho.push_str(&format!(
+                "alibaba-token-plan          model-catalog-entry-{i:04}-long-name-for-size-check               1M       131.1K   yes       yes   \n"
+            ));
+        }
+        assert!(large_maho.len() > DISCOVERY_STDOUT_LIMIT);
+        assert!(large_maho.len() <= TABLE_DISCOVERY_STDOUT_LIMIT);
+        let parsed_large_maho = parse_maho_list_models(&large_maho).expect("large maho catalog");
+        assert_eq!(parsed_large_maho.models.len(), 2200);
+        assert_eq!(
+            parsed_large_maho.models[2199].id,
+            "alibaba-token-plan/model-catalog-entry-2199-long-name-for-size-check"
         );
 
         let oc_out = "anthropic/claude-sonnet-4\nopenai/gpt-5\nnot-a-model-header\n";
@@ -1244,8 +1268,19 @@ mod tests {
         assert_eq!(oc.models[1].id, "openai/gpt-5");
         assert_eq!(parse_opencode_models(""), Err(DiscoveryError::Empty));
         assert_eq!(
-            parse_opencode_models(&oversized()),
+            parse_opencode_models(&table_oversized()),
             Err(DiscoveryError::Oversized)
         );
+
+        let mut large_oc = String::new();
+        for i in 0..4500 {
+            large_oc.push_str(&format!(
+                "provider/opencode-catalog-entry-{i:04}-padded-identifier-name\n"
+            ));
+        }
+        assert!(large_oc.len() > DISCOVERY_STDOUT_LIMIT);
+        assert!(large_oc.len() <= TABLE_DISCOVERY_STDOUT_LIMIT);
+        let parsed_large_oc = parse_opencode_models(&large_oc).expect("large opencode catalog");
+        assert_eq!(parsed_large_oc.models.len(), 4500);
     }
 }

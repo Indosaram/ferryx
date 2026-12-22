@@ -1,4 +1,4 @@
-import { groupOf } from "../attentionGroup";
+import { groupOf, isDemandLive } from "../attentionGroup";
 import type { FleetSession, PanelSnapshot, SessionRef } from "./contract";
 import type { PanelView } from "./model";
 import { elapsedSince } from "./timeFormat";
@@ -48,7 +48,7 @@ export function buildAllSessionsList(
     const age = shortAge(session.stateSinceMs, nowMs);
     const pathTail = shortPathTail(session.cwd);
 
-    if (hasDecision || session.health?.type === "failed" || viewRow?.glyph === "needsYou" || viewRow?.glyph === "failed") {
+    if (hasDecision || (session.health?.type === "failed" && isDemandLive(session, nowMs)) || viewRow?.waiting) {
       const failed = session.health?.type === "failed" || viewRow?.glyph === "failed";
       return {
         sessionRef: session.sessionRef,

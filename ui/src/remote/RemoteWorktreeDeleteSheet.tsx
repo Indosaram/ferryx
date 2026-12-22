@@ -3,7 +3,6 @@
 import { useEffect, useRef, useState } from "react";
 
 import { MobileSheet } from "./chat/MobileSheet";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { userFacingError } from "./userFacingError";
 
 export const WORKTREES_ROUTE = "/api/v1/workspace/worktrees";
@@ -103,9 +102,6 @@ export function RemoteWorktreeDeleteSheet({ target, send, onClose, onDeleted, on
   const [error, setError] = useState<string | null>(null);
   const sendRef = useRef(send);
   sendRef.current = send;
-  useOverlayHistory(target !== null, () => {
-    if (!busy) onClose();
-  });
 
   useEffect(() => {
     setDeleteBranch(false);

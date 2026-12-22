@@ -2,6 +2,22 @@
 
 This directory holds TLA+ specifications and trace-validation harnesses verified with official **TLC** and **CommunityModules** via `scripts/run-tlc.mjs`.
 
+## What Each Spec Covers
+
+| Spec | Production code it mirrors | Traces come from |
+| --- | --- | --- |
+| `DaemonHandover` | daemon rolling handover (`ferryx-core::handover`) | `crates/ferryx-core/tests/trace_export_handover.rs` |
+| `SessionReplayGap` | output ring eviction and `ReplayGap` (`ferryx-core::ring_buffer`) | `crates/ferryx-core/tests/trace_export_protocols.rs` |
+| `RemoteDesktopLock` | active desktop session lock | `crates/ferryx-core/tests/trace_export_protocols.rs` |
+| `AgentState` | agent activity precedence: origins, state words, outcome, whitelist (`ferryx-core::protocol_kernels`, called by `src-tauri/src/daemon/agent_state.rs`) | ferryx-core kernel tests, plus the daemon hub and ingress paths in src-tauri |
+| `AttentionGroup` | daemon attention judgment (`ferryx-hub` `panel_contract.rs`) and the UI fusion (`ui/src/lib/attentionGroup.ts`, `activity.ts`) | ferryx-hub lib test and `ui/src/lib/attentionGroup.trace.test.ts` |
+| `NotificationDelivery` | notification edges, settle timer, bell suppression, window leadership and withdrawals (`ui/src/lib/notificationCoordinator.ts`) plus the backend order fence (`src-tauri/src/notification/service.rs`) | `ui/src/lib/notificationCoordinator.trace.test.ts` and the service test module |
+| `BadgeConsistency` | Dock badge count, per-window write order and backend-owned leader (`ui/src/lib/attentionProjection.ts`, `src-tauri/src/notification/badge.rs`, `src-tauri/src/ipc/notifications.rs`) | `ui/src/lib/attentionProjection.trace.test.ts` and the `ipc::notifications` tests |
+
+Not covered: whether the OS actually shows a banner (Focus modes are invisible to Ferryx), mail notification triggers, and Windows taskbar overlay drawing.
+
+Every trace spec has at least one mutated trace that TLC must reject; CI checks that each one fails on the invariant it names.
+
 ## Requirements
 
 - **Java 17+** (`java` on `PATH`; verified automatically by `scripts/run-tlc.mjs`)

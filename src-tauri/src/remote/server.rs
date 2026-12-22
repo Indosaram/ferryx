@@ -686,10 +686,10 @@ pub(crate) struct WorkspaceSnapshotCache {
 }
 
 fn activity_rank(state: &str) -> u8 {
-    match state {
-        "waiting" | "blocked" => 3,
-        "done" => 2,
-        "working" => 1,
+    match ferryx_core::protocol_kernels::sanitize_activity_state(state) {
+        Some("waiting") => 3,
+        Some("done") => 2,
+        Some("working") => 1,
         _ => 0,
     }
 }
@@ -777,6 +777,11 @@ mod attention_inventory_tests {
             compute_attention_rollup(["working", "done"]).as_deref(),
             Some("done")
         );
+        assert_eq!(
+            compute_attention_rollup(["working", " Blocked ", "done"]).as_deref(),
+            Some("waiting")
+        );
+        assert_eq!(compute_attention_rollup(["idle", "unknown"]), None);
     }
 }
 
@@ -2982,6 +2987,11 @@ async fn machine_terminal_upgrade(
             .attach_machine_output(&target.session_id, query.after_sequence.map(|s| s.0))
             .ok_or("SESSION_NOT_FOUND")?
             .map_err(|_| "CAPACITY_EXCEEDED")?;
+        let attachment = if render_grid {
+            attachment.without_history()
+        } else {
+            attachment
+        };
         services.sessions.validate_machine_target(&target).await?;
         let (mut controllers, _geometry) = loop {
             let controllers = services.sessions.machine_controllers.lock().await;
@@ -3462,10 +3472,8 @@ async fn handle_machine_terminal_socket(
         snapshot: charged_snapshot,
         receiver: mut output,
         history_ranges,
-        deferred,
+        mut deferred,
     } = attachment;
-    // A grid viewer is sent screens, never history; only a byte-stream viewer can use it.
-    let mut deferred = deferred.filter(|_| !render_grid);
     let deferred_offered = deferred.is_some();
     let mut termination = output.termination();
     let snapshot = &charged_snapshot.value;
@@ -10653,12 +10661,8 @@ fn reference_chat_agent_status(
     if !report.self_reported {
         return None;
     }
-    match report.state.trim().to_ascii_lowercase().as_str() {
-        "blocked" | "waiting" => Some("blocked".to_string()),
-        "working" => Some("working".to_string()),
-        "idle" | "done" => Some("idle".to_string()),
-        _ => None,
-    }
+    ferryx_core::protocol_kernels::AgentStateWord::parse(&report.state)
+        .map(|word| word.as_str().to_string())
 }
 
 /// [reference_chat_prompt_session] for a detector about to read `screen` for `agent`.
@@ -11219,22 +11223,57 @@ where
     .await
     {
         Ok(mut page) => {
-            reference_chat_attach_composer(&state, &read.identity, &mut page).await;
-            match crate::remote::reference_chat::history_delta::reference_history_negotiate(
-                &page,
-                &stream.stream_id,
-                cursor.as_ref(),
-                after.as_ref(),
-            ) {
-                Ok(crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(_)) => {
-                    ([(header::CACHE_CONTROL, "no-store")], Json(&page)).into_response()
+            if after.is_none() {
+                if cursor.is_none() {
+                    reference_chat_attach_composer(&state, &read.identity, &mut page).await;
                 }
-                Ok(
-                    crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
-                        body,
-                    ),
-                ) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
-                Err(error) => reference_chat_refusal(&error),
+                match crate::remote::reference_chat::history_delta::reference_history_negotiate(
+                    &page,
+                    &stream.stream_id,
+                    cursor.as_ref(),
+                    None,
+                ) {
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(
+                            negotiated,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(negotiated)).into_response(),
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
+                            body,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+                    Err(error) => reference_chat_refusal(&error),
+                }
+            } else {
+                match crate::remote::reference_chat::history_delta::reference_history_negotiate(
+                    &page,
+                    &stream.stream_id,
+                    cursor.as_ref(),
+                    after.as_ref(),
+                ) {
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(
+                            negotiated,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(negotiated)).into_response(),
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
+                            mut body,
+                        ),
+                    ) => {
+                        if let crate::remote::reference_chat::types::ReferenceHistoryDeltaResponse::Reset {
+                            page: ref mut reset_page,
+                            ..
+                        } = *body
+                        {
+                            reference_chat_attach_composer(&state, &read.identity, reset_page)
+                                .await;
+                        }
+                        ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+                    }
+                    Err(error) => reference_chat_refusal(&error),
+                }
             }
         }
         Err(error) => reference_chat_refusal(&error),
