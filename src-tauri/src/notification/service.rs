@@ -531,9 +531,11 @@ impl NotificationService {
                 return DispatchNotificationResult::suppressed();
             }
             entry.last_submitted_seq = entry.last_submitted_seq.max(seq);
-            if entry.shown.as_ref().is_some_and(|(shown, at)| {
-                *shown == content && at.elapsed() < DUPLICATE_WINDOW
-            }) {
+            if entry
+                .shown
+                .as_ref()
+                .is_some_and(|(shown, at)| *shown == content && at.elapsed() < DUPLICATE_WINDOW)
+            {
                 // The banner this request asks for is already on screen.
                 return DispatchNotificationResult::submitted();
             }
@@ -1245,7 +1247,11 @@ mod tests {
     }
     impl NativeNotificationBackend for GatedBackend {
         fn submit(&self, content: &NotificationContent) -> Result<(), String> {
-            if content.target.as_ref().is_some_and(|t| t.session_id == "slow") {
+            if content
+                .target
+                .as_ref()
+                .is_some_and(|t| t.session_id == "slow")
+            {
                 self.entered.send(()).expect("test waits for entry");
                 self.release
                     .lock()
@@ -1288,11 +1294,8 @@ mod tests {
         let other = {
             let (service, fence) = (Arc::clone(&service), Arc::clone(&fence));
             std::thread::spawn(move || {
-                let result = service.withdraw_sequenced(
-                    &target_of("ws", "other"),
-                    &fence,
-                    fence.next_seq(),
-                );
+                let result =
+                    service.withdraw_sequenced(&target_of("ws", "other"), &fence, fence.next_seq());
                 done_tx.send(result).expect("test waits for the recall");
             })
         };

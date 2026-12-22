@@ -27,7 +27,9 @@
  *   - The owner may move MaxMoves times. A move that lands between the firings of two windows
  *     for one edge marks the edge `x`: without shared state the windows cannot rule out that
  *     nobody sends it, so NoMissedEdge does not claim it (NoDuplicatePerEdge still does). The
- *     same holds when the new leader was the focused window at the edge, which never arms.
+ *     same holds when the new leader was the focused window at the edge, which never arms,
+ *     and when a recall queued behind one window's in-flight dispatch is stamped after another
+ *     window dispatched a newer edge: the chain orders recalls only within a window.
  *   - Every group frame carries the daemon's group; `seen` and `working` are both "idle".
  *     The local-working cancel of a grouped frame is covered by the unit tests only.
  *   - Permission is granted; the permission-retry branch and mail notifications are out of
@@ -291,14 +293,17 @@ ChainStep(w, p) ==
        IF h.s = 0
        THEN IF sent[w][p] > h.n
             THEN /\ chain' = [chain EXCEPT ![w][p] = Tail(@)]
-                 /\ UNCHANGED <<nextSeq, ops>>
+                 /\ UNCHANGED <<nextSeq, ops, edge>>
             ELSE /\ chain' = [chain EXCEPT ![w][p][1].s = nextSeq]
                  /\ nextSeq' = nextSeq + 1
                  /\ ops' = ops \cup {Recall(p, nextSeq)}
+                 \* A recall that waited behind this window's own dispatch is stamped now, so it
+                 \* also supersedes a newer dispatch another window has issued meanwhile.
+                 /\ edge' = IF edge[p].s # 0 THEN [edge EXCEPT ![p].x = TRUE] ELSE edge
        ELSE /\ OpDone(h.s)
             /\ chain' = [chain EXCEPT ![w][p] = Tail(@)]
-            /\ UNCHANGED <<nextSeq, ops>>
-    /\ UNCHANGED <<envVars, coordVars, sent, fenceVars, edge, flagVars>>
+            /\ UNCHANGED <<nextSeq, ops, edge>>
+    /\ UNCHANGED <<envVars, coordVars, sent, fenceVars, flagVars>>
 
 ----------------------------------------------------------------------------
 \* Rust NotificationOrderFence on blocking threads, any completion order
