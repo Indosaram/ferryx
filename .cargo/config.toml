@@ -9,3 +9,8 @@ FFMPEG_DIR = { value = "src-tauri/resources/ffmpeg/sdk", relative = true }
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 # Build the portable vendored static Opus instead of depending on a system libopus.
 OPUS_NO_PKG = "1"
+# Default thread stack, matching `DAEMON_WORKER_STACK_BYTES` in src-tauri/src/cli.rs. Dozens of
+# tests serve the daemon's request loop on the test's own thread, and in an unoptimized build one
+# poll frame of that loop takes 1.6 MB, so a spawn request overflowed the 2 MiB default and aborted
+# the whole test process. It is also rustc's own default, so compiling is unaffected.
+RUST_MIN_STACK = "8388608"
