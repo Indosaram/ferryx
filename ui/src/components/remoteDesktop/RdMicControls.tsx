@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useState } from "react";
-import { ChevronDown, Mic, MicOff } from "lucide-react";
+import { ChevronDown, Mic, MicOff, TriangleAlert } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import {
@@ -49,9 +49,16 @@ function writeMicDevice(name: string): void {
   }
 }
 
+/** A switched-on microphone that fails stays on while the backend retries it. */
+function reasonText(state: RdMicState, reason: RdMicReason): string {
+  return state.enabled
+    ? `Microphone is on but not working. ${REASON_TEXT[reason]} Select the microphone button to turn it off.`
+    : REASON_TEXT[reason];
+}
+
 function describe(state: RdMicState | null): string {
   if (!state) return NOT_READY_TEXT;
-  if (state.reason) return REASON_TEXT[state.reason];
+  if (state.reason) return reasonText(state, state.reason);
   if (!state.enabled) return "Turn on microphone";
   return state.latencyMs === null ? "Microphone is live" : `Microphone is live, ${Math.round(state.latencyMs)} ms`;
 }
@@ -75,17 +82,21 @@ export function RdMicButton({ rdSessionId, connected, className, onError, afterC
   const blocked = !connected || !state || (state.reason !== null && BLOCKING.includes(state.reason));
   // An ended session sends no further state, so its last "on" must not outlive the connection.
   const enabled = connected && (state?.enabled ?? false);
-  const live = !blocked && enabled && state?.reason === null;
+  const failing = !blocked && enabled && state?.reason != null;
+  const live = !blocked && enabled && !failing;
   const level = live && state?.levelDb != null ? Math.min(1, Math.max(0, 1 - state.levelDb / LEVEL_FLOOR_DB)) : null;
   const text = connected ? describe(state) : NOT_READY_TEXT;
-  const Icon = blocked ? MicOff : Mic;
+  // On, off and failing differ by glyph, so none of them relies on colour or a level reading.
+  const look = blocked ? "blocked" : failing ? "failing" : enabled ? "on" : "off";
+  const Icon = failing ? TriangleAlert : enabled && !blocked ? Mic : MicOff;
 
   return (
     <button
       type="button"
       data-testid="rd-mic-toggle"
       data-mic-live={live ? "true" : "false"}
-      aria-label={enabled ? "Turn off microphone" : "Turn on microphone"}
+      data-mic-look={look}
+      aria-label="Microphone"
       aria-pressed={enabled}
       aria-disabled={blocked}
       aria-describedby={descriptionId}
@@ -95,6 +106,7 @@ export function RdMicButton({ rdSessionId, connected, className, onError, afterC
         className,
         blocked && "cursor-default opacity-45",
         live && "bg-destructive/15 text-destructive hover:bg-destructive/25 hover:text-destructive",
+        failing && "bg-status-warning/15 text-status-warning hover:bg-status-warning/25 hover:text-status-warning",
       )}
       onClick={() => {
         afterClick?.();
@@ -130,7 +142,7 @@ export function RdMicNotice({ rdSessionId, connected, onError }: { rdSessionId: 
   };
   return (
     <p data-testid="rd-mic-notice" data-mic-reason={state.reason} role="status" className="basis-full text-[11px] text-muted-foreground">
-      {REASON_TEXT[state.reason]}
+      {reasonText(state, state.reason)}
       {state.reason === "permission_denied" ? (
         <button
           type="button"

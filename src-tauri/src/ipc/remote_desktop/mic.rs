@@ -29,12 +29,49 @@ pub struct RdMicStateEvent {
     pub state: RdMicState,
 }
 
+impl RdMicState {
+    /// What a viewer is told once its session is over.
+    const ENDED: Self = Self {
+        available: false,
+        reason: None,
+        enabled: false,
+        level_db: None,
+        latency_ms: None,
+    };
+}
+
+/// Closes a session's microphone and tells the viewer it is off when the session ends, also when
+/// the receive thread unwinds.
+pub struct MicSessionGuard {
+    pane: Arc<MicPane>,
+    reporter: Arc<Mutex<MicReporter>>,
+}
+
+impl MicSessionGuard {
+    pub fn new(pane: Arc<MicPane>, reporter: Arc<Mutex<MicReporter>>) -> Self {
+        Self { pane, reporter }
+    }
+}
+
+impl Drop for MicSessionGuard {
+    fn drop(&mut self) {
+        self.pane.close();
+        self.reporter
+            .lock()
+            .report(RdMicState::ENDED, Instant::now());
+    }
+}
+
 /// One session's microphone; empty until the session is connected and after it ends.
 #[derive(Default)]
 pub struct MicPane {
     uplink: Mutex<Option<RdMicUplink>>,
     /// The uplink's switch, readable without waiting for the pane.
     on: AtomicBool,
+    /// Label of the window that shows this session.
+    owner: Mutex<Option<String>>,
+    /// Set when that window is gone: no microphone is installed after that.
+    retired: AtomicBool,
 }
 
 impl MicPane {
@@ -46,8 +83,15 @@ impl MicPane {
         result
     }
 
+    pub fn set_owner(&self, window_label: &str) {
+        *self.owner.lock() = Some(window_label.to_owned());
+    }
+
     pub fn install(&self, installed: RdMicUplink) {
         let mut uplink = self.uplink.lock();
+        if self.retired.load(Ordering::SeqCst) {
+            return;
+        }
         *uplink = Some(installed);
         self.publish(uplink.as_ref());
     }
@@ -66,12 +110,16 @@ impl MicPane {
 }
 
 pub struct MicSwitchboard {
+    /// Serializes switch changes, which is what keeps a single pane on. No receive loop takes it.
+    toggle: Mutex<()>,
+    /// Held only to read or change the list, never while a pane is waited for.
     panes: Mutex<Vec<Weak<MicPane>>>,
 }
 
 impl MicSwitchboard {
     pub const fn new() -> Self {
         Self {
+            toggle: Mutex::new(()),
             panes: Mutex::new(Vec::new()),
         }
     }
@@ -88,12 +136,12 @@ impl MicSwitchboard {
     /// concurrent calls are serialized, so the last one wins and only one stays on. A pane whose
     /// host rules the microphone out takes it from nobody. `None` when the pane has no microphone.
     pub fn set_enabled(&self, pane: &Arc<MicPane>, enabled: bool) -> Option<()> {
-        let panes = self.panes.lock();
+        let _toggle = self.toggle.lock();
         if enabled {
             if !pane.with(|uplink| uplink.host_allows())? {
                 return Some(());
             }
-            for other in others(&panes, pane) {
+            for other in self.others(pane) {
                 other.with(|uplink| uplink.set_enabled(false));
             }
         }
@@ -106,11 +154,34 @@ impl MicSwitchboard {
         let mut state = pane.with(|uplink| uplink.state())?;
         if state.reason.is_none()
             && !state.enabled
-            && others(&self.panes.lock(), pane).any(|other| other.on.load(Ordering::SeqCst))
+            && self
+                .others(pane)
+                .iter()
+                .any(|other| other.on.load(Ordering::SeqCst))
         {
             state.reason = Some(MicUnavailable::OtherPaneActive);
         }
         Some(state)
+    }
+
+    /// Stops, for good, the microphones of the sessions shown by a window that is gone.
+    pub fn close_owner(&self, window_label: &str) {
+        let panes: Vec<_> = self.panes.lock().iter().filter_map(Weak::upgrade).collect();
+        for pane in panes {
+            if pane.owner.lock().as_deref() == Some(window_label) {
+                pane.retired.store(true, Ordering::SeqCst);
+                pane.close();
+            }
+        }
+    }
+
+    fn others(&self, pane: &Arc<MicPane>) -> Vec<Arc<MicPane>> {
+        self.panes
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|other| !Arc::ptr_eq(other, pane))
+            .collect()
     }
 }
 
@@ -118,16 +189,6 @@ impl Default for MicSwitchboard {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn others<'a>(
-    panes: &'a [Weak<MicPane>],
-    pane: &'a Arc<MicPane>,
-) -> impl Iterator<Item = Arc<MicPane>> + 'a {
-    panes
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(move |other| !Arc::ptr_eq(other, pane))
 }
 
 /// Sends a pane's state to its viewer when it changes, and again every [`REFRESH`].
@@ -164,7 +225,11 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
 
-    use ferryx_rd_proto::MicSinkState;
+    use ferryx_rd_app::SessionError;
+    use ferryx_rd_proto::{MicFrame, MicSinkState};
+    use ferryx_rd_render::AudioQueue;
+
+    use crate::ipc::remote_desktop_mic::MicTransport;
 
     use crate::ipc::remote_desktop_mic::tests::{granted, speech, uplink, FakeMic, LoopbackHost};
 
@@ -208,6 +273,8 @@ mod tests {
             sent,
             "the old pane stops at once"
         );
+        first.with(|uplink| uplink.flush_states());
+        second.with(|uplink| uplink.flush_states());
         assert_eq!(first_host.states(), vec![true, false]);
         assert_eq!(second_host.states(), vec![true]);
         assert!(state(&board, &second).enabled);
@@ -290,6 +357,138 @@ mod tests {
         assert_eq!(*seen.lock(), [false, false, true]);
     }
 
+    #[test]
+    fn a_failed_device_stays_on_until_the_viewer_or_another_pane_switches_it_off() {
+        let board = MicSwitchboard::new();
+        let (first, _, first_mic) = connected(&board);
+        let (second, ..) = connected(&board);
+        board.set_enabled(&first, true).unwrap();
+        settle(&first);
+        first_mic.unplug();
+        first.with(|uplink| uplink.poll(Instant::now()));
+        let failing = state(&board, &first);
+        assert_eq!(failing.reason, Some(MicUnavailable::DeviceError));
+        assert!(failing.enabled, "the backend keeps retrying");
+
+        board.set_enabled(&first, false).unwrap();
+        assert_eq!(state(&board, &first).reason, None);
+
+        board.set_enabled(&first, true).unwrap();
+        settle(&first);
+        first_mic.unplug();
+        first.with(|uplink| uplink.poll(Instant::now()));
+        board.set_enabled(&second, true).unwrap();
+        assert_eq!(
+            state(&board, &first).reason,
+            Some(MicUnavailable::OtherPaneActive),
+            "an old device failure does not hide the other pane"
+        );
+    }
+
+    /// A link whose control channel stalls until released.
+    struct StalledHost {
+        epoch: Instant,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl MicTransport for StalledHost {
+        fn send_mic_frame(&self, _frame: &MicFrame) -> Result<(), SessionError> {
+            Ok(())
+        }
+
+        fn send_mic_state(&self, _enabled: bool) -> Result<(), SessionError> {
+            // Returns when the test drops the sender.
+            let _ = self.release.lock().recv();
+            Ok(())
+        }
+
+        fn clock_epoch(&self) -> Result<Instant, SessionError> {
+            Ok(self.epoch)
+        }
+    }
+
+    #[test]
+    fn a_stalled_link_in_one_pane_blocks_no_other_pane() {
+        let board = Arc::new(MicSwitchboard::new());
+        let (release, stalled) = std::sync::mpsc::channel();
+        let slow = board.pane();
+        let mut slow_uplink = RdMicUplink::new(
+            Arc::new(StalledHost {
+                epoch: Instant::now(),
+                release: Mutex::new(stalled),
+            }),
+            Arc::new(FakeMic::default()),
+            AudioQueue::default(),
+            true,
+        )
+        .unwrap();
+        slow_uplink.on_status(granted(MicSinkState::Ready));
+        slow.install(slow_uplink);
+        let (other, ..) = connected(&board);
+        let (done, finished) = std::sync::mpsc::channel();
+        let toggles = std::thread::spawn({
+            let (board, slow, other) = (Arc::clone(&board), Arc::clone(&slow), Arc::clone(&other));
+            move || {
+                board.set_enabled(&slow, true).unwrap();
+                board.set_enabled(&other, true).unwrap();
+                let on = (state(&board, &slow).enabled, state(&board, &other).enabled);
+                done.send(on).unwrap();
+            }
+        });
+
+        let on = finished.recv_timeout(std::time::Duration::from_secs(10));
+        drop(release);
+        toggles.join().unwrap();
+
+        assert_eq!(on, Ok((false, true)), "nothing waited for the stalled link");
+    }
+
+    #[test]
+    fn closing_a_window_stops_its_sessions_and_no_others() {
+        let board = MicSwitchboard::new();
+        let (closed, _, closed_mic) = connected(&board);
+        let (kept, ..) = connected(&board);
+        closed.set_owner("popout");
+        kept.set_owner("main");
+        board.set_enabled(&closed, true).unwrap();
+        settle(&closed);
+        assert!(closed_mic.is_open());
+        let stream_closed = closed_mic.watch_close();
+
+        board.close_owner("popout");
+
+        stream_closed
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the capture stream closes");
+        assert_eq!(board.set_enabled(&closed, true), None);
+        closed.install(uplink(true).0);
+        assert_eq!(board.state(&closed), None, "a late connect installs nothing");
+        assert!(board.state(&kept).is_some());
+    }
+
+    #[test]
+    fn a_session_that_unwinds_reports_off_and_closes_its_microphone() {
+        let board = MicSwitchboard::new();
+        let (pane, ..) = connected(&board);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let reporter = Arc::new(Mutex::new(MicReporter::default()));
+        reporter
+            .lock()
+            .listen(move |state| sink.lock().push(state.enabled));
+        board.set_enabled(&pane, true).unwrap();
+        reporter.lock().report(state(&board, &pane), Instant::now());
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = MicSessionGuard::new(Arc::clone(&pane), Arc::clone(&reporter));
+            panic!("receive thread failed");
+        }));
+
+        assert!(unwound.is_err());
+        assert_eq!(*seen.lock(), [true, false]);
+        assert_eq!(board.state(&pane), None);
+    }
+
     /// The UI tests and the QA harness render these exact payloads.
     #[test]
     fn the_event_payload_matches_the_ui_fixture() {
@@ -311,12 +510,35 @@ mod tests {
             .unwrap()
         };
         use MicUnavailable::*;
+        // The states a switched-on or contended microphone reaches come from real panes.
+        let payload = |state: RdMicState| event(
+            state.available,
+            state.reason,
+            state.enabled,
+            state.level_db,
+            state.latency_ms,
+        );
+        let board = MicSwitchboard::new();
+        let (opening, _, opening_mic) = connected(&board);
+        let (_started, release) = opening_mic.hold_next_open();
+        board.set_enabled(&opening, true).unwrap();
+        let opening_state = state(&board, &opening);
+        let (waiting, ..) = connected(&board);
+        let waiting_state = state(&board, &waiting);
+        release.send(()).unwrap();
+        settle(&opening);
+        opening_mic.unplug();
+        opening.with(|uplink| uplink.poll(Instant::now()));
+        let failed_state = state(&board, &opening);
         let mut expected = serde_json::Map::new();
         expected.insert("off".into(), event(true, None, false, None, None));
         expected.insert(
             "on".into(),
             event(true, None, true, Some(-18.0), Some(35.0)),
         );
+        expected.insert("opening".into(), payload(opening_state));
+        expected.insert("device_error".into(), payload(failed_state));
+        expected.insert("other_pane_active".into(), payload(waiting_state));
         for reason in [
             PeerUnsupported,
             NotGranted,
@@ -324,14 +546,10 @@ mod tests {
             NeedsUpdate,
             HostUnsupported,
             PermissionDenied,
-            DeviceError,
-            OtherPaneActive,
         ] {
-            // A failed open or a busy microphone leaves the switch usable.
-            let usable = reason == OtherPaneActive;
-            let payload = event(usable, Some(reason), false, None, None);
-            let name = payload["reason"].as_str().unwrap().to_owned();
-            expected.insert(name, payload);
+            let refused = event(false, Some(reason), false, None, None);
+            let name = refused["reason"].as_str().unwrap().to_owned();
+            expected.insert(name, refused);
         }
         assert_eq!(fixtures, serde_json::Value::Object(expected));
     }

@@ -80,7 +80,7 @@ describe("RemoteDesktopToolbar microphone", () => {
   it("gives every reason its own text", () => {
     mount();
     const texts = Object.keys(fixtures)
-      .filter((name) => name !== "off" && name !== "on")
+      .filter((name) => !["off", "on", "opening"].includes(name))
       .map((name) => {
         emit(name as keyof typeof fixtures);
         return mic().getAttribute("title");
@@ -88,12 +88,35 @@ describe("RemoteDesktopToolbar microphone", () => {
     expect(new Set(texts).size).toBe(8);
   });
 
-  it.each(["permission_denied", "device_error", "other_pane_active"] as const)("lets the viewer switch it on after %s", (reason) => {
+  it.each(["permission_denied", "other_pane_active"] as const)("lets the viewer switch it on after %s", (reason) => {
     mount();
     emit(reason);
     expect(mic()).toHaveAttribute("aria-disabled", "false");
     fireEvent.click(mic());
     expect(micCalls()).toEqual([["cmd_rd_set_mic", { rdSessionId: "rd-1", enabled: true }]]);
+  });
+
+  it("shows a failing microphone as on, with its own glyph, and turns it off on a click", () => {
+    mount();
+    emit("device_error");
+    expect(mic()).toHaveAttribute("aria-pressed", "true");
+    expect(mic()).toHaveAttribute("data-mic-look", "failing");
+    expect(mic()).toHaveAccessibleDescription(/on but not working.*turn it off/);
+    expect(screen.getByTestId("rd-mic-notice")).toHaveTextContent(/on but not working/);
+    fireEvent.click(mic());
+    expect(micCalls()).toEqual([["cmd_rd_set_mic", { rdSessionId: "rd-1", enabled: false }]]);
+  });
+
+  it("tells off from on by glyph before any level reading, under one name", () => {
+    mount();
+    emit("off");
+    expect(mic()).toHaveAccessibleName("Microphone");
+    expect(mic().querySelector("svg")).toHaveClass("lucide-mic-off");
+    emit("opening");
+    expect(mic()).toHaveAccessibleName("Microphone");
+    expect(mic()).toHaveAttribute("data-mic-look", "on");
+    expect(mic().querySelector("svg")).toHaveClass("lucide-mic");
+    expect(screen.queryByTestId("rd-mic-level")).toBeNull();
   });
 
   it("turns on only on a click and off on the next", () => {

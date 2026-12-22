@@ -1605,7 +1605,7 @@ pub mod viewer {
     use serde::{Deserialize, Serialize};
     use tauri::ipc::{Channel, Response};
 
-    use super::mic::{MicPane, MicReporter, SWITCHBOARD};
+    use super::mic::{MicPane, MicReporter, MicSessionGuard, SWITCHBOARD};
     use super::wire::{self, RdDisplayInfo, RdDisplayModes, RdSessionMeta};
     use crate::ipc::remote_desktop_codec::{CodecAction, RdCodecPolicy};
     use crate::ipc::remote_desktop_media::{RdAudioPlayer, RdClipboardBridge, RdCursorEncoder};
@@ -1651,7 +1651,7 @@ pub mod viewer {
         host_name: Mutex<String>,
         frames: Channel<Response>,
         shared: ViewerShared,
-        mic_reporter: Mutex<MicReporter>,
+        mic_reporter: Arc<Mutex<MicReporter>>,
     }
 
     impl ViewerRuntime {
@@ -1665,7 +1665,7 @@ pub mod viewer {
                 host_name: Mutex::new(String::new()),
                 frames,
                 shared,
-                mic_reporter: Mutex::default(),
+                mic_reporter: Arc::default(),
             }
         }
 
@@ -2836,6 +2836,8 @@ pub mod viewer {
         remote_clipboard_writer: &RemoteClipboardWriter,
     ) -> Option<String> {
         let frames = &runtime.frames;
+        // Dropped after everything below, also by an unwind.
+        let _mic = MicSessionGuard::new(Arc::clone(&shared.mic), Arc::clone(&runtime.mic_reporter));
         status(frames, "connecting", None);
         let ready = match session.connect_with_pairing_via(
             pairing,
@@ -3122,7 +3124,6 @@ pub mod viewer {
         }
         shared.clear_sas();
         // Closes the microphone stream before the session goes away.
-        shared.mic.close();
         let _ = tcp_runtime.stop();
         ended
     }
@@ -3838,6 +3839,9 @@ impl RemoteDesktopState {
     }
 
     pub fn clear_window(&self, window_label: &str) {
+        // Closing can wait for a capture frame in progress, so it leaves the window event thread.
+        let label = window_label.to_owned();
+        std::thread::spawn(move || mic::SWITCHBOARD.close_owner(&label));
         let mut guard = self.active_capture.write();
         if guard
             .as_ref()
@@ -4485,6 +4489,7 @@ pub mod commands {
             bridge_stop.subscribe(),
         );
         let runtime = Arc::new(ViewerRuntime::new(initial_route, frames, shared.clone()));
+        shared.mic.set_owner(window.label());
         let mic_window = window.clone();
         let mic_session_id = rd_session_id.clone();
         runtime.on_mic_state(move |state| {
