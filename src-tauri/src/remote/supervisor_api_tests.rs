@@ -2406,7 +2406,10 @@ async fn a_machine_of_the_account_may_ask_only_for_a_bot_move() {
     // Admitted: this fixture's daemon runs no hub to move the bot into.
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["error"]["code"], "SUPERVISOR_UNAVAILABLE");
-    for path in BOT_CHANGES.into_iter().filter(|path| !path.ends_with("/move")) {
+    for path in BOT_CHANGES
+        .into_iter()
+        .filter(|path| !path.ends_with("/move"))
+    {
         let (status, _, body) = gateway.post_to(path, &peer, "").await;
         assert_eq!(status, 403, "{path} -> {body}");
     }
