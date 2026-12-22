@@ -10188,7 +10188,10 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let router = crate::remote::server::create_remote_router(Arc::clone(&state));
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
-        let client = reqwest::Client::builder().no_proxy().build().expect("client");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
 
         let invalid_bodies = [
             "not json".to_owned(),
