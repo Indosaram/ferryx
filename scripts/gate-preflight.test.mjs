@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -474,4 +474,40 @@ test("the early rustfmt result is not reused after the command changes the check
   writeFileSync(log, "");
   expect((await runBash(script("echo '// edit' >> src-tauri/src/lib.rs"), repo, env)).code).toBe(0);
   expect(fmtCalls()).toBe(2);
+});
+
+function splitFixture(name) {
+  const fixture = makeFixtureRepo(name);
+  writeFileSync(join(fixture.repo, "crates", "split-crates.txt"), "crates/split-a/Cargo.toml\n");
+  const splitCall = async (command, cwd = fixture.repo) => {
+    writeFileSync(fixture.log, "");
+    const r = await runBash(`. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && ${command}`, cwd, {
+      PATH: `${fixture.bin}:${process.env.PATH}`,
+      CARGO_CALL_LOG: fixture.log,
+    });
+    expect(r.code).toBe(0);
+    return readFileSync(fixture.log, "utf8").split("\n").find(c => /^(test|nextest) .*split-a/.test(c));
+  };
+  return { ...fixture, splitCall };
+}
+
+test("split crates run through a symlinked checkout path", async () => {
+  const { root, repo, splitCall } = splitFixture("split-link");
+  symlinkSync(repo, join(root, "link"));
+  expect(await splitCall("cargo test --manifest-path src-tauri/Cargo.toml", join(root, "link"))).toBeDefined();
+});
+
+test("nextest runs split crates too", async () => {
+  const { splitCall } = splitFixture("split-nextest");
+  const call = await splitCall("cargo nextest run --manifest-path src-tauri/Cargo.toml my_filter");
+  expect(call).toStartWith("nextest run --no-tests=pass --manifest-path");
+  expect(call).toEndWith("my_filter");
+});
+
+test("split crates get --all-features and only target selectors they have", async () => {
+  const { repo, splitCall } = splitFixture("split-selectors");
+  const command = "cargo test --manifest-path src-tauri/Cargo.toml --all-features --lib";
+  expect(await splitCall(command)).toEndWith("--all-features --lib");
+  renameSync(join(repo, "crates/split-a/src/lib.rs"), join(repo, "crates/split-a/src/main.rs"));
+  expect(await splitCall(command)).toEndWith("--all-features --bins");
 });

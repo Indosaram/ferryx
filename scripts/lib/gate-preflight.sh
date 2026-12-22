@@ -67,13 +67,13 @@ fx_preflight_changed_rs() {
 fx_preflight_changed_manifests() {
   local repo_root="$1" primary="$2" base="${3:-origin/main}"
   local primary_dir changed f dir m seen_list=""
-  primary_dir=$(cd "$(dirname "$primary")" 2>/dev/null && pwd) || primary_dir=""
+  primary_dir=$(cd "$(dirname "$primary")" 2>/dev/null && pwd -P) || primary_dir=""
   changed=$(fx_preflight_changed_rs "$repo_root" "$base" 2>/dev/null) || return 0
   [ -n "$changed" ] || return 0
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     [ -f "$repo_root/$f" ] || continue
-    dir=$(cd "$(dirname "$repo_root/$f")" 2>/dev/null && pwd) || continue
+    dir=$(cd "$(dirname "$repo_root/$f")" 2>/dev/null && pwd -P) || continue
     m=$(fx_preflight_find_manifest "$dir") || continue
     [ "$m" = "$primary" ] && continue
     case "$m" in
@@ -107,7 +107,7 @@ fx_preflight_run_fmt() {
   local real_cargo="$1" manifest="$2" toolchain="${3:-}" base="${FERRYX_PREFLIGHT_BASE:-origin/main}"
   local m_dir repo_root extra_m split_list="" rel abs seen_list=":$manifest:"
   fx_preflight_check_one_fmt "$real_cargo" "$manifest" "$toolchain" || return 10
-  m_dir=$(cd "$(dirname "$manifest")" 2>/dev/null && pwd) || m_dir="$PWD"
+  m_dir=$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P) || m_dir="$PWD"
   repo_root=$(git -C "$m_dir" rev-parse --show-toplevel 2>/dev/null || true)
   if [ -n "$repo_root" ]; then
     if command -v fx_split_crates_list >/dev/null 2>&1; then
@@ -362,7 +362,14 @@ fx_preflight_cargo_wrapper() {
         check_pkg_args+=("$tok")
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
-      --workspace|--all|--all-features|--no-default-features)
+      --all-features)
+        check_pkg_args+=("$tok")
+        split_common_args+=("$tok")
+        i=$((i + 1)) ;;
+      -E|--filterset|--filter-expr|--partition|--retries|--test-threads)
+        split_test_args+=("$tok" "${args[$((i + 1))]:-}")
+        i=$((i + 2)) ;;
+      --workspace|--all|--no-default-features)
         check_pkg_args+=("$tok")
         i=$((i + 1)) ;;
       --offline|--locked|--frozen)
@@ -390,6 +397,7 @@ fx_preflight_cargo_wrapper() {
       --bins)
         has_bins=1; has_explicit_target=1
         check_target_args+=("$tok")
+        split_test_args+=("$tok")
         i=$((i + 1)) ;;
       --all-targets)
         has_all_targets=1; has_explicit_target=1
@@ -409,7 +417,7 @@ fx_preflight_cargo_wrapper() {
         check_target_args+=("$tok")
         i=$((i + 1)) ;;
       *)
-        if [ "$subcmd" = "test" ] && [ "${tok#-}" = "$tok" ]; then
+        if { [ "$subcmd" = "test" ] || [ "$subcmd" = "nextest" ]; } && [ "${tok#-}" = "$tok" ]; then
           has_filter=1
           pre_filter_args+=("$tok")
         fi
@@ -434,7 +442,7 @@ fx_preflight_cargo_wrapper() {
     manifest="$workdir/$manifest"
   fi
   [ -f "$manifest" ] || { fx_fresh_cargo "$real_cargo" "$@"; exit; }
-  manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd)/$(basename "$manifest")"
+  manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P)/$(basename "$manifest")"
 
   export _FERRYX_IN_PREFLIGHT=1
 
@@ -518,7 +526,7 @@ EOF
   fi
 
   unset _FERRYX_IN_PREFLIGHT
-  if [ "$subcmd" = "test" ] && [ "$has_named_target" -eq 0 ] && [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
+  if { [ "$subcmd" = "test" ] || [ "$subcmd" = "nextest" ]; } && [ "$has_named_target" -eq 0 ] && [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
     local test_rc=0 split_rc=0
     fx_fresh_cargo "$real_cargo" "$@" || test_rc=$?
     if [ "$test_rc" -ne 0 ]; then
@@ -530,9 +538,21 @@ EOF
       [ "$abs" = "$manifest" ] && continue
       local -a split_run_args=()
       [ -n "$toolchain" ] && split_run_args+=("$toolchain")
-      split_run_args+=(test --manifest-path "$abs")
+      # A filter that matches nothing in a split crate passes, as it does with cargo test.
+      if [ "$subcmd" = "nextest" ]; then
+        split_run_args+=(nextest run --no-tests=pass --manifest-path "$abs")
+      else
+        split_run_args+=(test --manifest-path "$abs")
+      fi
       [ ${#split_common_args[@]} -gt 0 ] && split_run_args+=(${split_common_args[@]+"${split_common_args[@]}"})
-      [ ${#split_test_args[@]} -gt 0 ] && split_run_args+=(${split_test_args[@]+"${split_test_args[@]}"})
+      local sel
+      for sel in ${split_test_args[@]+"${split_test_args[@]}"}; do
+        # --lib on a bin-only crate is an error in cargo; its unit tests are in the binaries.
+        if [ "$sel" = "--lib" ] && [ ! -f "${abs%/Cargo.toml}/src/lib.rs" ] && ! grep -q '^\[lib\]' "$abs"; then
+          sel="--bins"
+        fi
+        split_run_args+=("$sel")
+      done
       [ ${#pre_filter_args[@]} -gt 0 ] && split_run_args+=(${pre_filter_args[@]+"${pre_filter_args[@]}"})
       [ ${#test_bin_args[@]} -gt 0 ] && split_run_args+=(-- ${test_bin_args[@]+"${test_bin_args[@]}"})
       split_rc=0
@@ -580,7 +600,7 @@ fx_preflight_early_fmt() {
     manifest="$PWD/$manifest"
   fi
   [ -n "$manifest" ] && [ -f "$manifest" ] || return 0
-  manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd)/$(basename "$manifest")"
+  manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P)/$(basename "$manifest")"
   local t0 t1
   t0=$(date +%s)
   fx_preflight_run_fmt "$real_cargo" "$manifest" || return 10
