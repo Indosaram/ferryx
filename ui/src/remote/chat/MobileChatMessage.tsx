@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ChevronRight, Loader2 } from "lucide-react";
 import { formatWorkedDuration } from "../agentConversation";
 import { cn } from "../../lib/cn";
-import { useChatDensity } from "./ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { ImageActionsProvider, type ImageActions } from "./messages/imageLightbox";
 import { MarkdownLinkActionsProvider, type MarkdownLinkActions } from "./messages/markdownLinks";
 import { AssistantSelectionToolbar, type CiteSelection } from "./messages/AssistantSelectionToolbar";
@@ -188,7 +188,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   announceLevel,
   className,
 }) => {
-  const desktopDensity = useChatDensity() === "desktop";
+  const dc = chatDensityClasses(useChatDensity());
   const isUser = role === "user";
   const hasDuration = durationStartedAt !== undefined || Boolean(settledDurationLabel);
   // A native turn's start is an ISO instant; it prints as a local time like every other turn.
@@ -371,7 +371,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
             aria-label={turnLabel}
             data-message-role="user"
             className={cn(
-              "group/message mb-5 flex min-w-0 flex-col items-end gap-1 max-w-[88%] ml-auto",
+              "group/message mb-5 flex min-w-0 flex-col items-end gap-1 ml-auto",
+              dc.userRow,
               className
             )}
           >
@@ -380,8 +381,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               data-testid="user-message-bubble"
               data-user-message-bubble=""
               className={cn(
-                "min-w-0 max-w-full gap-2 border border-chat-border/50 bg-chat-user-bubble text-chat-foreground leading-[1.6] [overflow-wrap:anywhere] select-text",
-                desktopDensity ? "rounded-xl px-3.5 py-2 text-[15px]" : "rounded-2xl px-3.5 py-2.5 text-base",
+                "min-w-0 max-w-full gap-2 bg-chat-user-bubble text-chat-foreground [overflow-wrap:anywhere] select-text",
+                dc.userBubble,
               )}
             >
               <p className="whitespace-pre-wrap">{findMessage.highlight(copyText, 0)}</p>
@@ -471,7 +472,10 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               data-testid="worked-for-toggle"
               aria-expanded={workExpanded}
               onClick={() => setWorkExpanded((prev) => !prev)}
-              className="flex min-h-11 items-center gap-1.5 pr-3 rounded-md text-sm text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex items-center gap-1.5 rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.workedForToggle,
+              )}
             >
               <ChevronRight
                 aria-hidden="true"
@@ -525,7 +529,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
           ) : hasProse ? (
             <div
               data-testid="assistant-message-body"
-              className="w-full text-chat-foreground leading-[1.6] text-base break-words select-text"
+              className={cn("w-full text-chat-foreground break-words select-text", dc.prose)}
             >
               {findActive ? (
                 // While find is open the prose is drawn as highlighted text: the match

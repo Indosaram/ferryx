@@ -5,7 +5,7 @@ import { desktopChatSendMode, type DesktopChatSendChoice } from "../../lib/deskt
 import type { ChatAttachment } from "./MobileChatComponents";
 import { DictionaryHintsPanel, MultiTargetVoiceSheet } from "./MultiTargetVoiceSheet";
 import { MobileSheet } from "./MobileSheet";
-import { useChatDensity } from "./ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import { ComposerSessionOptions } from "./composer/ComposerSessionOptions";
 import { ComposerCitationChips, ComposerQueueTray, ComposerStashMenu } from "./composer/ComposerQueueTray";
@@ -128,7 +128,9 @@ export const MobileChatComposer = React.forwardRef<
     caretAtStart,
     clearSentField,
   } = draft;
-  const desktop = useChatDensity() === "desktop";
+  const density = useChatDensity();
+  const desktop = density === "desktop";
+  const dc = chatDensityClasses(density);
   const { stopArmed, handleStop } = useArmedStop(isRunning, onStop);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const primaryFollowUpRef = React.useRef<"queue" | "steer" | null>(null);
@@ -372,19 +374,27 @@ export const MobileChatComposer = React.forwardRef<
   // the far edge, so a slip never turns an answer into a stop.
   const stopInPrimarySlot = !showsSend && primaryFollowUp === null;
 
-  const toolButton = composerToolButtonClass(desktop);
-  const stopButton = isRunning && !showsInterrupt ? <ComposerStopButton stopArmed={stopArmed} handleStop={handleStop} desktop={desktop} /> : null;
+  const toolButton = composerToolButtonClass(density);
+  const stopButton = isRunning && !showsInterrupt ? <ComposerStopButton stopArmed={stopArmed} handleStop={handleStop} density={density} /> : null;
+  const sessionOptions = (
+    <ComposerSessionOptions
+      composerCapabilities={composerCapabilities}
+      onApplyControl={onApplyControl}
+      permissionControl={permissionControl}
+      executionModeControl={executionModeControl}
+      agentControl={agentControl}
+      thinkingControl={thinkingControl}
+      fastModeControl={fastModeControl}
+      additionalDirsControl={additionalDirsControl}
+      queueModeControl={queueModeControl}
+    />
+  );
 
   return (
     <div
       data-testid="mobile-chat-composer"
       data-chat-composer-form=""
-      className={cn(
-        // One framed surface: the message card below carries the border, so the panel around it
-        // has none (a bordered panel around a bordered card read as a box in a box).
-        "mx-auto mb-2 flex w-[calc(100%-1.5rem)] max-w-[60rem] flex-col rounded-xl bg-chat-composer-panel pb-safe select-none",
-        className
-      )}
+      className={cn(dc.composerForm, className)}
     >
       <ComposerQueueTray
         text={text}
@@ -415,7 +425,7 @@ export const MobileChatComposer = React.forwardRef<
       />
 
       {/* One card, text first under it: single-surface wrapper + control row ported from paseo composer/input/input.tsx (Apache-2.0) and t3code ThreadComposer.tsx (MIT). */}
-      <div className={cn("mx-auto flex w-full max-w-[780px] flex-col", desktop ? "px-4 pb-3 pt-1" : "px-3 py-2")}>
+      <div className={dc.composerInner}>
         <input
           ref={fileInputRef}
           type="file"
@@ -430,7 +440,7 @@ export const MobileChatComposer = React.forwardRef<
           data-slot="composer-host"
           className={cn(
             "composer-tiptap border border-chat-composer-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground-secondary/70",
-            desktop ? "rounded-2xl" : "rounded-[20px]",
+            dc.composerSurface,
           )}
         >
           {controlNotice !== null && (
@@ -487,13 +497,13 @@ export const MobileChatComposer = React.forwardRef<
             onCompositionEnd={handleCompositionEnd}
             className={cn(
               "w-full resize-none bg-transparent font-sans text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none focus-visible:outline-none max-h-[220px] overflow-y-auto leading-relaxed scrollbar-sleek",
-              desktop ? "min-h-10 px-4 pt-3 text-[13.5px]" : "min-h-11 px-3.5 pt-2.5 text-base",
+              dc.input,
             )}
           />
           <ComposerCitationChips text={text} onReplace={replaceCitation} />
 
-          <div className={cn("flex items-center justify-between gap-2", desktop ? "px-2 pb-2 pt-1" : "px-2 pb-1.5 pt-0.5")}>
-            <div className={cn("flex min-w-0 flex-1 items-center", desktop ? "flex-wrap gap-1.5" : "flex-nowrap gap-1 overflow-x-auto scrollbar-none")}>
+          <div className={cn("flex items-center justify-between gap-2", dc.composerControlsRow)}>
+            <div className={cn("flex", dc.composerLeftGroup)}>
               {!stopInPrimarySlot ? stopButton : null}
               {showAttachments ? (
                 <button
@@ -506,56 +516,47 @@ export const MobileChatComposer = React.forwardRef<
                   onClick={() => fileInputRef.current?.click()}
                   className={toolButton}
                 >
-                  <Plus aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
+                  <Plus aria-hidden="true" className={dc.composerIcon} />
                 </button>
               ) : null}
-              <ComposerSessionOptions
-                composerCapabilities={composerCapabilities}
-                onApplyControl={onApplyControl}
-                permissionControl={permissionControl}
-                executionModeControl={executionModeControl}
-                agentControl={agentControl}
-                thinkingControl={thinkingControl}
-                fastModeControl={fastModeControl}
-                additionalDirsControl={additionalDirsControl}
-                queueModeControl={queueModeControl}
-              />
+              {!desktop ? sessionOptions : null}
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
+            <div className={cn("flex", dc.composerRightGroup)}>
+              {desktop ? sessionOptions : null}
               {harnessTrigger}
-            <ComposerPrimaryControls
-              desktop={desktop}
-              disabled={disabled}
-              canSubmit={canSubmit}
-              answersWaitingPrompt={answersWaitingPrompt}
-              showsSend={showsSend}
-              showsInterrupt={showsInterrupt}
-              offersQueue={offersQueue}
-              offersSteer={offersSteer}
-              primaryFollowUp={primaryFollowUp}
-              stopInPrimarySlot={stopInPrimarySlot}
-              stopButton={stopButton}
-              handleSend={handleSend}
-              handleQueue={handleQueue}
-              handleSteer={handleSteer}
-              onInterrupt={onInterrupt}
-              scheduledSend={onScheduledSend !== undefined}
-              scheduledSendMinutes={scheduledSendMinutes}
-              onScheduledChoice={handleScheduledSend}
-              dictationAvailable={dictation.available}
-              dictating={dictation.dictating}
-              dictationSuspended={dictationSuspended}
-              toggleDictation={toggleDictation}
-              showDictionaryHints={showDictionaryHints}
-              onOpenHints={() => setHintsSheetOpen(true)}
-              multiTargetVoice={multiTargetVoice}
-              onOpenVoiceSheet={() => {
-                dictation.stop();
-                setVoiceSheetOpen(true);
-              }}
-              voiceConversation={voiceConversation}
-            />
+              <ComposerPrimaryControls
+                density={density}
+                disabled={disabled}
+                canSubmit={canSubmit}
+                answersWaitingPrompt={answersWaitingPrompt}
+                showsSend={showsSend}
+                showsInterrupt={showsInterrupt}
+                offersQueue={offersQueue}
+                offersSteer={offersSteer}
+                primaryFollowUp={primaryFollowUp}
+                stopInPrimarySlot={stopInPrimarySlot}
+                stopButton={stopButton}
+                handleSend={handleSend}
+                handleQueue={handleQueue}
+                handleSteer={handleSteer}
+                onInterrupt={onInterrupt}
+                scheduledSend={onScheduledSend !== undefined}
+                scheduledSendMinutes={scheduledSendMinutes}
+                onScheduledChoice={handleScheduledSend}
+                dictationAvailable={dictation.available}
+                dictating={dictation.dictating}
+                dictationSuspended={dictationSuspended}
+                toggleDictation={toggleDictation}
+                showDictionaryHints={showDictionaryHints}
+                onOpenHints={() => setHintsSheetOpen(true)}
+                multiTargetVoice={multiTargetVoice}
+                onOpenVoiceSheet={() => {
+                  dictation.stop();
+                  setVoiceSheetOpen(true);
+                }}
+                voiceConversation={voiceConversation}
+              />
             </div>
           </div>
           {dictation.error && dictation.error.code !== "unsupported" ? (

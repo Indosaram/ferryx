@@ -1,4 +1,6 @@
 import React from "react";
+import { cn } from "../../../lib/cn";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import type { ReferenceComposerCapabilities } from "../referenceTypes";
 import type { ChipItem } from "./chipTypes";
 import type { ChipTrigger } from "./chips";
@@ -14,7 +16,9 @@ export const ComposerSuggestionMenus: React.FC<{
   readonly insertSlash: (name: string) => void;
   readonly chipMenu: { readonly trigger: ChipTrigger; readonly items: readonly ChipItem[]; readonly index: number } | null;
   readonly insertChip: (item: ChipItem) => void;
-}> = ({ slashVisible, slashOptions, slashIndex, insertSlash, chipMenu, insertChip }) => (
+}> = ({ slashVisible, slashOptions, slashIndex, insertSlash, chipMenu, insertChip }) => {
+  const dc = chatDensityClasses(useChatDensity());
+  return (
   <>
           {slashVisible && (
             <div
@@ -33,7 +37,10 @@ export const ComposerSuggestionMenus: React.FC<{
                   aria-selected={index === slashIndex}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => insertSlash(command.name)}
-                  className="flex min-h-11 items-center gap-2 rounded-md px-2 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={cn(
+                    "flex items-center gap-2 rounded-md px-2 text-left text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    dc.suggestionRow,
+                  )}
                 >
                   <span className="font-medium">{slashCommandText(command.name).trim()}</span>
                   {command.description ? (
@@ -61,7 +68,10 @@ export const ComposerSuggestionMenus: React.FC<{
                   aria-label={item.detail ? `${item.label}, ${item.detail}` : item.label}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => insertChip(item)}
-                  className="flex min-h-11 items-center gap-2 rounded-md px-2 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={cn(
+                    "flex items-center gap-2 rounded-md px-2 text-left text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    dc.suggestionRow,
+                  )}
                 >
                   <span className="font-medium">{item.label}</span>
                   {item.detail ? <span className="truncate text-chat-foreground-secondary">{item.detail}</span> : null}
@@ -70,4 +80,5 @@ export const ComposerSuggestionMenus: React.FC<{
             </div>
           )}
   </>
-);
+  );
+};
