@@ -721,10 +721,6 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
         eprintln!("hub telegram setup is the owner's act and is refused inside a Ferryx pane (FERRYX_SESSION_ID is set)");
         return crate::agent_control::EXIT_REFUSED;
     }
-    let Some(home) = ferryx_hub::config::secret_home() else {
-        eprintln!("neither HOME nor USERPROFILE is set");
-        return 1;
-    };
     // The token and the owner settings belong to the bot this machine hosts.
     let bot = match read_hosted_bot_in(ferryx_hub::hub_env::home_dir().as_deref()) {
         HostedBot::Bot(bot) => bot,
@@ -738,6 +734,10 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
         }
     };
     ferryx_hub::hub_env::set_active_bot(bot.clone());
+    let Some(home) = ferryx_hub::config::secret_home_for(&bot) else {
+        eprintln!("neither HOME nor USERPROFILE is set");
+        return 1;
+    };
     chat_tokens::install_enrollment();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
@@ -790,7 +790,10 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
             ) {
                 Ok(removed) => {
                     // The holder frees the removed token for another bot.
-                    send_to_daemon(DaemonRequest::SupervisorChatToken { sha256: None });
+                    send_to_daemon(DaemonRequest::SupervisorChatToken {
+                        sha256: None,
+                        supervisor_id: Some(bot.to_string()),
+                    });
                     println!(
                         "{}",
                         if removed {
@@ -862,11 +865,18 @@ pub(super) fn save_checked_token(
     let ask = |sha256| {
         let request = DaemonRequest::SupervisorChatToken {
             sha256: Some(sha256),
+            supervisor_id: Some(bot.to_string()),
         };
         match send(request) {
             Some(DaemonResponse::SupervisorChatTokenOk { value }) => {
                 chat_tokens::claim_refusal(&value)
             }
+            // The daemon hosts another bot by now, so the token is not saved for this one.
+            Some(DaemonResponse::Error {
+                message,
+                code: Some(code),
+                ..
+            }) if code == SUPERVISOR_NOT_HOSTED => Ok(Some(format!("{code}: {message}"))),
             _ => Err(()),
         }
     };

@@ -183,6 +183,44 @@ async fn a_cron_delivery_reports_the_refusal_of_its_token() {
     assert!(error.contains("CHAT_TOKEN_IN_USE"), "{error}");
 }
 
+fn daemon() -> (tempfile::TempDir, Arc<crate::daemon::server::DaemonServer>) {
+    let root = tempfile::tempdir().unwrap();
+    let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    (root, server)
+}
+
+/// What a switch does to the process: the hosted bot and the bot its readers follow.
+fn host(bot: &SupervisorId) {
+    ferryx_hub::hub_env::set_active_bot(bot.clone());
+    set_hosted_state_for_test(Some(HostedBot::Bot(bot.clone())));
+}
+
+/// The claims file of `bot` in this child's home.
+fn claims_of(bot: &SupervisorId) -> ferryx_hub::chat_gate::Claims {
+    let home = ferryx_hub::hub_env::home_dir().unwrap();
+    ferryx_hub::chat_gate::load_claims(&ferryx_hub::supervisor_home::supervisor_home_in(&home, bot))
+}
+
+/// `hub telegram set-token` for `bot`, asking `server` over the data protocol.
+async fn set_token(
+    server: &Arc<crate::daemon::server::DaemonServer>,
+    home: &std::path::Path,
+    bot: &SupervisorId,
+) -> Result<Saved, String> {
+    let (server, home, bot) = (Arc::clone(server), home.to_path_buf(), bot.clone());
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        save_checked_token("1:new", &home, &bot, true, |request| {
+            Some(runtime.block_on(over_the_wire(&server, request)))
+        })
+    })
+    .await
+    .unwrap()
+}
+
 /// One data-protocol request over the daemon's client handler.
 async fn over_the_wire(
     server: &Arc<crate::daemon::server::DaemonServer>,
@@ -209,14 +247,11 @@ async fn the_daemon_answers_a_chat_token_claim_over_the_wire() {
         return;
     }
     let _relay = enrolled(&[("telegram", "1:taken")]);
-    let root = tempfile::tempdir().unwrap();
-    let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
-        Some(root.path().join("config")),
-        Some(root.path().join("auth")),
-    ));
+    let (_root, server) = daemon();
     let ask = |token: &str| {
         let request = DaemonRequest::SupervisorChatToken {
             sha256: Some(sha256_hex(token)),
+            supervisor_id: None,
         };
         over_the_wire(&server, request)
     };
@@ -229,6 +264,122 @@ async fn the_daemon_answers_a_chat_token_claim_over_the_wire() {
     };
     assert_eq!(value["code"], "CHAT_TOKEN_IN_USE", "{value}");
     assert!(value["error"].to_string().contains("bot 'work'"), "{value}");
+}
+
+#[tokio::test]
+async fn set_token_is_unconfirmed_while_the_daemon_hosts_no_bot() {
+    if !in_child("set_token_is_unconfirmed_while_the_daemon_hosts_no_bot") {
+        return;
+    }
+    let relay = enrolled(&[]);
+    // As with FERRYX_HUB=off: supervisors.json was never read.
+    set_hosted_state_for_test(None);
+    let (_root, server) = daemon();
+    let home = tempfile::tempdir().unwrap();
+    let bot = SupervisorId::default();
+    let saved = set_token(&server, home.path(), &bot).await;
+    assert!(matches!(saved, Ok(Saved::Inactive(_))), "{saved:?}");
+    assert_eq!(relay.token_claims_of(&bot), 0);
+}
+
+#[tokio::test]
+async fn set_token_for_a_bot_that_is_not_hosted_claims_and_stores_nothing() {
+    if !in_child("set_token_for_a_bot_that_is_not_hosted_claims_and_stores_nothing") {
+        return;
+    }
+    let relay = enrolled(&[]);
+    let (_root, server) = daemon();
+    let home = tempfile::tempdir().unwrap();
+    let refused = set_token(&server, home.path(), &relay.work).await;
+    let refused = refused.expect_err("refused");
+    assert!(refused.contains("SUPERVISOR_NOT_HOSTED"), "{refused}");
+    assert_eq!(relay.token_claims_of(&SupervisorId::default()), 0);
+    assert_eq!(relay.token_claims_of(&relay.work), 0);
+    let key = ferryx_hub::chat::telegram::TOKEN_KEY;
+    let stored = ferryx_hub::config::secret_file_path_for(key, home.path(), &relay.work);
+    assert!(!stored.unwrap().exists());
+}
+
+#[tokio::test]
+async fn a_switch_during_the_opening_claim_claims_nothing_for_the_old_bot() {
+    if !in_child("a_switch_during_the_opening_claim_claims_nothing_for_the_old_bot") {
+        return;
+    }
+    let relay = enrolled(&[]);
+    let default = SupervisorId::default();
+    host(&relay.work);
+    let (_root, server) = daemon();
+    let mut rounds = ferryx_hub::chat_gate::gate().subscribe_rounds();
+    // Only `default` has tokens here, so a claim for `work` would name its tokens.
+    let start = chat_tokens::start(Arc::clone(server.remote_state()));
+    relay
+        .while_parked(
+            |claim| claim.fingerprints.is_empty(),
+            start,
+            async { host(&default) },
+        )
+        .await;
+    let confirmed = rounds.wait_for(|_| claims_of(&default).tokens.len() == 3);
+    tokio::time::timeout(std::time::Duration::from_secs(10), confirmed)
+        .await
+        .expect("the new bot's tokens are confirmed")
+        .unwrap();
+    assert_eq!(relay.token_claims_of(&relay.work), 0);
+    assert_eq!(claims_of(&relay.work), Default::default());
+}
+
+#[tokio::test]
+async fn a_switch_between_two_groups_claims_nothing_more_for_the_old_bot() {
+    if !in_child("a_switch_between_two_groups_claims_nothing_more_for_the_old_bot") {
+        return;
+    }
+    let relay = enrolled(&[]);
+    let default = SupervisorId::default();
+    host(&default);
+    let (_root, server) = daemon();
+    let start = chat_tokens::start(Arc::clone(server.remote_state()));
+    relay
+        .while_parked(
+            |claim| !claim.fingerprints.is_empty(),
+            start,
+            async { host(&relay.work) },
+        )
+        .await;
+    // Slack was on its way; Discord and the release never followed.
+    assert_eq!(relay.token_claims_of(&default), 1);
+    assert_eq!(claims_of(&default), Default::default());
+    assert!(claims_of(&relay.work).tokens.is_empty());
+}
+
+#[tokio::test]
+async fn starting_the_checks_again_clears_what_the_previous_bot_left() {
+    if !in_child("starting_the_checks_again_clears_what_the_previous_bot_left") {
+        return;
+    }
+    let _relay = enrolled(&[("slack", BOT)]);
+    let (_root, server) = daemon();
+    chat_tokens::start(Arc::clone(server.remote_state())).await;
+    let gate = ferryx_hub::chat_gate::gate();
+    assert!(gate.withheld("slack").is_some());
+    set_hosted_state_for_test(Some(HostedBot::Unhosted));
+    chat_tokens::start(Arc::clone(server.remote_state())).await;
+    assert!(gate.all().is_empty());
+}
+
+#[tokio::test]
+async fn taking_the_lease_asks_for_a_claim_round() {
+    if !in_child("taking_the_lease_asks_for_a_claim_round") {
+        return;
+    }
+    let mut wake = ferryx_hub::chat_gate::gate().subscribe_wake();
+    let (wanted, decisions) = tokio::sync::watch::channel(false);
+    let follower = tokio::spawn(follow_lease(decisions, Arc::default(), || async { None }));
+    wanted.send_replace(true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), wake.changed())
+        .await
+        .expect("a claim round is asked for")
+        .unwrap();
+    follower.abort();
 }
 
 #[test]
@@ -245,7 +396,11 @@ fn set_token_asks_the_daemon_before_storing() {
     .unwrap();
     assert!(matches!(saved, Saved::Active(_)));
     assert!(
-        matches!(&sent[..], [DaemonRequest::SupervisorChatToken { sha256: Some(sha) }] if *sha == sha256_hex("1:new")),
+        matches!(
+            &sent[..],
+            [DaemonRequest::SupervisorChatToken { sha256: Some(sha), supervisor_id: Some(bot) }]
+                if *sha == sha256_hex("1:new") && bot == "work"
+        ),
         "{sent:?}"
     );
 }

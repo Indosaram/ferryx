@@ -142,12 +142,22 @@ fn platform_name(platform: &str) -> Option<&'static str> {
         .find(|name| *name == platform)
 }
 
-/// One bot's tokens and its home.
+/// One bot's tokens and its home. Everything a round reads comes from here, never from the bot
+/// that is active in the process by then.
 #[derive(Clone)]
 struct Check {
     bot: SupervisorId,
     home: PathBuf,
     lookup: Lookup,
+    /// Whether this machine still hosts the bot. A round stops as soon as it does not.
+    hosted: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Check {
+    /// Whether the gate hands `token` out while `claims` is the bot's file.
+    fn usable(&self, claims: &Claims, token: &Claim) -> bool {
+        (claims.unchecked && self.bot.is_default()) || claims.tokens.contains(token)
+    }
 }
 
 async fn lock(home: PathBuf) -> Option<std::fs::File> {
@@ -158,10 +168,11 @@ async fn lock(home: PathBuf) -> Option<std::fs::File> {
         .ok()
 }
 
-fn store(home: &Path, claims: &Claims) {
-    if let Err(error) = chat_gate::store_claims(home, claims) {
-        tracing::warn!(%error, "the confirmed chat token claims were not saved");
-    }
+/// Whether the claims were saved.
+fn store(home: &Path, claims: &Claims) -> bool {
+    chat_gate::store_claims(home, claims)
+        .map_err(|error| tracing::warn!(%error, "the confirmed chat token claims were not saved"))
+        .is_ok()
 }
 
 /// What a round decides from: the bot's configured tokens and its confirmed claims.
@@ -172,16 +183,58 @@ fn view(check: &Check) -> (Vec<Vec<Claim>>, Claims) {
     )
 }
 
+/// Ends a round that could not lock or write the claims file: every configured token the file
+/// does not already confirm stays withheld, and says why.
+fn publish_unrecorded(
+    check: &Check,
+    gate: &ChatGate,
+    mut reasons: BTreeMap<&'static str, Withheld>,
+) {
+    let (groups, confirmed) = view(check);
+    for token in groups.iter().flatten() {
+        let Some(platform) = platform_name(&token.platform) else {
+            continue;
+        };
+        if !check.usable(&confirmed, token) {
+            reasons.entry(platform).or_insert_with(|| Withheld {
+                code: chat_gate::CHAT_TOKEN_UNCONFIRMED,
+                message: format!(
+                    "{}: the token claims file of bot '{}' could not be locked or written; its {platform} token is not used until it can",
+                    chat_gate::CHAT_TOKEN_UNCONFIRMED,
+                    check.bot
+                ),
+            });
+        }
+    }
+    gate.publish(reasons);
+}
+
 /// Claims the bot's configured and rejected tokens and records what the relay confirmed. The
 /// claims lock is never held across a relay call, so a save is not kept waiting: the lock is
-/// taken again before writing, and a save that landed meanwhile wins.
+/// taken again before writing, and a save that landed meanwhile wins. Once the machine hosts
+/// another bot, the round claims, writes, publishes and releases nothing more.
 async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
+    let ask_again = || {
+        gate.forget_wanted();
+        gate.wake();
+    };
+    let switched = || {
+        let switched = !(check.hosted)();
+        if switched {
+            ask_again();
+        }
+        switched
+    };
     // The empty claim only asks the relay for a revision, the bound of this round's release. It
     // comes before the view: a save holds the lock from its claim to its file, so the view has
     // every claim this machine made up to the bound; a later claim, from any machine, is above.
     let opened = claim(transport, &check.bot, &[], None).await;
-    let Some(held) = lock(check.home.clone()).await else {
+    let held = lock(check.home.clone()).await;
+    if switched() {
         return;
+    }
+    let Some(held) = held else {
+        return publish_unrecorded(check, gate, BTreeMap::new());
     };
     let seen = view(check);
     drop(held);
@@ -191,89 +244,84 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
             groups.push(vec![wanted]);
         }
     }
+    // Without a registry `default` is the account's only bot, so nothing of it is withheld.
+    let only_bot = matches!(opened, Answer::NoRegistry) && check.bot.is_default();
     let mut kept = Vec::new();
     let mut reasons = BTreeMap::new();
-    let mut no_registry = false;
-    let mut unreachable = false;
-    for group in &groups {
+    let mut unanswered = false;
+    for group in groups.iter().filter(|_| !only_bot) {
         let Some(platform) = group.first().and_then(|t| platform_name(&t.platform)) else {
             continue;
         };
+        if switched() {
+            return;
+        }
         // A relay that did not answer the first call is not waited for once per platform.
         let answer = match opened {
             Answer::Ok(_) => claim(transport, &check.bot, group, None).await,
-            Answer::NoRegistry => Answer::NoRegistry,
-            Answer::InUse(_) | Answer::Unreachable => Answer::Unreachable,
+            _ => Answer::Unreachable,
         };
-        let withheld = match answer {
-            Answer::Ok(_) => {
-                kept.extend(group.iter().cloned());
-                None
+        match answer {
+            Answer::Ok(_) => kept.extend(group.iter().cloned()),
+            Answer::InUse(conflict) => {
+                let withheld = Withheld {
+                    code: chat_gate::CHAT_TOKEN_IN_USE,
+                    message: in_use(&conflict),
+                };
+                reasons.insert(platform, withheld);
             }
-            Answer::InUse(conflict) => Some(Withheld {
-                code: chat_gate::CHAT_TOKEN_IN_USE,
-                message: in_use(&conflict),
-            }),
-            Answer::NoRegistry => {
-                no_registry = true;
-                (!check.bot.is_default()).then(|| Withheld {
-                    code: chat_gate::CHAT_TOKEN_UNCONFIRMED,
-                    message: unconfirmed(platform, &check.bot),
-                })
-            }
-            Answer::Unreachable => {
-                unreachable = true;
-                group
-                    .iter()
-                    .any(|token| !confirmed.tokens.contains(token))
-                    .then(|| Withheld {
+            Answer::NoRegistry | Answer::Unreachable => {
+                unanswered = true;
+                let usable = group.iter().filter(|t| check.usable(&confirmed, t));
+                let before = kept.len();
+                kept.extend(usable.cloned());
+                if kept.len() - before < group.len() {
+                    reasons.entry(platform).or_insert_with(|| Withheld {
                         code: chat_gate::CHAT_TOKEN_UNCONFIRMED,
                         message: unconfirmed(platform, &check.bot),
-                    })
+                    });
+                }
             }
-        };
-        if let Some(withheld) = withheld {
-            reasons.insert(platform, withheld);
         }
     }
-    let Some(held) = lock(check.home.clone()).await else {
+    let held = lock(check.home.clone()).await;
+    if switched() {
         return;
+    }
+    let Some(held) = held else {
+        return publish_unrecorded(check, gate, reasons);
     };
     if view(check) != seen {
-        gate.forget_wanted();
-        gate.wake();
-        return;
+        return ask_again();
     }
-    if no_registry && check.bot.is_default() {
-        store(
-            &check.home,
-            &Claims {
-                unchecked: true,
-                tokens: confirmed.tokens,
-            },
-        );
-    }
-    if no_registry || unreachable {
-        gate.publish(reasons);
-        return;
-    }
-    store(
-        &check.home,
-        &Claims {
+    // A refusal is recorded even when another platform got no answer; what that platform had
+    // stays usable.
+    let claims = match opened {
+        Answer::Ok(_) => Some(Claims {
             unchecked: false,
             tokens: kept.clone(),
-        },
-    );
+        }),
+        _ if only_bot => Some(Claims {
+            unchecked: true,
+            tokens: confirmed.tokens,
+        }),
+        _ => None,
+    };
+    let recorded = claims.map_or(true, |claims| store(&check.home, &claims));
     drop(held);
+    if !recorded {
+        return publish_unrecorded(check, gate, reasons);
+    }
     gate.publish(reasons);
     let Answer::Ok(Some(bound)) = opened else {
         return;
     };
+    if unanswered {
+        return;
+    }
     // The holder's other claims are freed only once nothing here uses them any more.
-    if tokio::time::timeout(SEND_WAIT, gate.stopped_using(&kept))
-        .await
-        .is_ok()
-    {
+    let stopped = tokio::time::timeout(SEND_WAIT, gate.stopped_using(&kept)).await;
+    if stopped.is_ok() && !switched() {
         claim(transport, &check.bot, &kept, Some(bound)).await;
     }
 }
@@ -333,10 +381,12 @@ fn hosted_check() -> Option<Check> {
     if !chat_gate::needs_check(&bot) {
         return None;
     }
-    let home = ferryx_hub::config::secret_home()?;
+    let home = ferryx_hub::config::secret_home_for(&bot)?;
+    let (reads, hosts) = (bot.clone(), bot.clone());
     Some(Check {
         home: ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot),
-        lookup: Arc::new(ferryx_hub::config::configured_secret),
+        lookup: Arc::new(move |name| ferryx_hub::config::configured_secret_for(name, &reads)),
+        hosted: Arc::new(move || super::hosted_bot().as_ref() == Some(&hosts)),
         bot,
     })
 }
@@ -350,31 +400,39 @@ fn relay_transport(remote: &RemoteGatewayState) -> Transport {
     Some(Arc::new(client))
 }
 
-/// Before the hub's first send: one claim round, then [`follow`] on every lease role (a
-/// standby sends cron deliveries too).
+/// Starts the token checks of the bot this machine hosts now, ending those of the bot before it:
+/// one claim round before the hub's first send, then [`follow`] on every lease role, so a
+/// standby's tokens are confirmed when it takes the lease. Opening a hub calls it; a bot switch
+/// (or its rollback) that opens none calls it once the hosted bot is set. With no hosted bot it
+/// only clears what the previous one left.
 pub(super) async fn start(remote: Arc<RemoteGatewayState>) {
-    static TASK: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>> =
-        parking_lot::Mutex::new(None);
+    static TASK: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>> =
+        tokio::sync::Mutex::const_new(None);
+    let mut task = TASK.lock().await;
+    if let Some(previous) = task.take() {
+        previous.abort();
+        // Waited for, so it publishes nothing after the new bot's first round.
+        let _ = previous.await;
+    }
+    chat_gate::gate().forget_wanted();
+    chat_gate::gate().publish(BTreeMap::new());
     install_enrollment();
     let published = super::RELAY_PUBLISHED.subscribe();
     if let Some(check) = hosted_check() {
         let first = relay_transport(&remote);
         let _ = tokio::time::timeout(SEND_WAIT, round(&check, chat_gate::gate(), &first)).await;
     }
-    let mut task = TASK.lock();
-    if task.as_ref().map_or(true, |task| task.is_finished()) {
-        let spawned = tokio::spawn(async move {
-            follow(
-                hosted_check,
-                chat_gate::gate(),
-                move || relay_transport(&remote),
-                published,
-            )
-            .await;
-        });
-        super::HUB_TASKS.track(&spawned);
-        *task = Some(spawned);
-    }
+    let spawned = tokio::spawn(async move {
+        follow(
+            hosted_check,
+            chat_gate::gate(),
+            move || relay_transport(&remote),
+            published,
+        )
+        .await;
+    });
+    super::HUB_TASKS.track(&spawned);
+    *task = Some(spawned);
 }
 
 /// Why a send on `platform` cannot go out, after waiting while its token is only unanswered.
@@ -409,16 +467,17 @@ async fn settle_with(
 
 pub(super) async fn settle(platform: &'static str) -> Option<String> {
     let names = SECRETS.iter().find(|(name, _)| *name == platform)?.1;
+    let bot = super::hosted_bot_or_default();
     settle_with(
         chat_gate::gate(),
         platform,
         || {
             names.iter().any(|name| {
-                ferryx_hub::config::configured_secret(name).is_some()
-                    && ferryx_hub::secret_from_env(name).is_none()
+                ferryx_hub::config::configured_secret_for(name, &bot).is_some()
+                    && ferryx_hub::config::usable_secret_for(name, &bot).is_none()
             })
         },
-        &super::hosted_bot_or_default(),
+        &bot,
         SEND_WAIT,
     )
     .await
@@ -452,22 +511,33 @@ async fn claim_saved(bot: &SupervisorId, transport: &Transport, sha256: String) 
             "error": in_use(&conflict),
         }),
         Answer::NoRegistry if bot.is_default() => json!({"status": "ok"}),
-        Answer::NoRegistry | Answer::Unreachable => json!({
-            "status": "unconfirmed",
-            "code": chat_gate::CHAT_TOKEN_UNCONFIRMED,
-        }),
+        Answer::NoRegistry | Answer::Unreachable => not_asked(),
     }
 }
 
-/// The daemon's answer to `SupervisorChatToken`: `sha256` is the token about to be saved,
-/// `None` says one was removed.
+/// Nobody confirmed the token: it is saved, and used only once the relay confirms it.
+fn not_asked() -> Value {
+    json!({
+        "status": "unconfirmed",
+        "code": chat_gate::CHAT_TOKEN_UNCONFIRMED,
+    })
+}
+
+/// The daemon's answer to `SupervisorChatToken` for the bot the request was admitted for:
+/// `sha256` is the token about to be saved, `None` says one was removed.
 pub(crate) async fn chat_token_request(
     remote: &RemoteGatewayState,
     sha256: Option<String>,
 ) -> Value {
-    match (sha256, hosted_check()) {
-        (Some(sha256), Some(check)) => {
-            claim_saved(&check.bot, &relay_transport(remote), sha256).await
+    let Some(bot) = super::hosted_bot() else {
+        return not_asked();
+    };
+    if super::admitted_bot().is_some_and(|admitted| admitted != bot) {
+        return not_asked();
+    }
+    match sha256 {
+        Some(sha256) if chat_gate::needs_check(&bot) => {
+            claim_saved(&bot, &relay_transport(remote), sha256).await
         }
         _ => {
             chat_gate::gate().wake();

@@ -53,6 +53,7 @@ impl LeaseTransport for Relay {
             }),
             reason_code: None,
             conflict: None,
+            claim_revision: None,
         })
     }
 }

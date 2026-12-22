@@ -1885,6 +1885,12 @@ pub enum DaemonRequest {
     SupervisorChatToken {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Move the supervisor to this machine (`ferryx hub move-here`, the desktop move button).
     /// `force` takes over from an unreachable holder whose last checkpoint this machine lacks.
@@ -2789,6 +2795,7 @@ impl DaemonRequest {
             | Self::SupervisorHandOver { supervisor_id, .. }
             | Self::SupervisorGoal { supervisor_id, .. }
             | Self::SupervisorEngine { supervisor_id, .. }
+            | Self::SupervisorChatToken { supervisor_id, .. }
             | Self::SupervisorMoveHere { supervisor_id, .. }
             | Self::SupervisorRequestV1 { supervisor_id, .. }
             | Self::LaneLifecycle { supervisor_id, .. }
@@ -2823,6 +2830,7 @@ impl DaemonRequest {
             | Self::SupervisorHandOver { supervisor_id, .. }
             | Self::SupervisorGoal { supervisor_id, .. }
             | Self::SupervisorEngine { supervisor_id, .. }
+            | Self::SupervisorChatToken { supervisor_id, .. }
             | Self::SupervisorMoveHere { supervisor_id, .. }
             | Self::SupervisorRequestV1 { supervisor_id, .. }
             | Self::LaneLifecycle { supervisor_id, .. }
@@ -5547,6 +5555,19 @@ mod tests {
         assert_eq!(work_req.supervisor_id(), Some("work"));
         work_req.set_supervisor_id(None);
         assert_eq!(work_req.supervisor_id(), None);
+        let mut token = DaemonRequest::SupervisorChatToken {
+            sha256: Some("ab".into()),
+            supervisor_id: Some("work".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&token).unwrap(),
+            serde_json::json!({
+                "type": "supervisorChatToken", "sha256": "ab", "supervisorId": "work"
+            })
+        );
+        assert_eq!(token.supervisor_bot_scope(), Some(Some("work")));
+        token.set_supervisor_id(None);
+        assert_eq!(token.supervisor_bot_scope(), Some(None));
         assert!(
             DaemonRequest::AgentControl {
                 host_id: None,

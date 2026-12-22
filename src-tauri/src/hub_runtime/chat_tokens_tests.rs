@@ -20,6 +20,8 @@ pub(in crate::hub_runtime) struct Relay {
     dir: tempfile::TempDir,
     pub(in crate::hub_runtime) work: SupervisorId,
     reachable: Mutex<bool>,
+    /// The platform whose claims get no answer while the others do.
+    cut: Mutex<Option<&'static str>>,
     registry: bool,
     session: watch::Sender<Option<bool>>,
     sent: Mutex<Vec<String>>,
@@ -77,6 +79,7 @@ impl Relay {
             dir,
             work: SupervisorId::parse(&work).unwrap(),
             reachable: Mutex::new(true),
+            cut: Mutex::new(None),
             registry,
             session: watch::channel(Some(true)).0,
             sent: Mutex::new(Vec::new()),
@@ -90,7 +93,7 @@ impl Relay {
     }
 
     /// Runs `round`, and `landing` while the first claim `on` picks is on its way to the relay.
-    async fn while_parked(
+    pub(in crate::hub_runtime) async fn while_parked(
         &self,
         on: fn(&SupervisorTokenClaim) -> bool,
         round: impl std::future::Future<Output = ()>,
@@ -111,6 +114,15 @@ impl Relay {
             landing.await;
             release.send(()).unwrap();
         });
+    }
+
+    /// How many claims naming a token were sent for `bot`.
+    pub(in crate::hub_runtime) fn token_claims_of(&self, bot: &SupervisorId) -> usize {
+        let owner = format!("\"supervisorId\":\"{bot}\"");
+        let sent = self.sent.lock();
+        sent.iter()
+            .filter(|request| request.contains(&owner) && request.contains("sha256"))
+            .count()
     }
 
     /// `work` already claims `token`.
@@ -156,11 +168,11 @@ impl LeaseTransport for Session {
         request: SupervisorBotRequest,
     ) -> Result<SupervisorBotAck, LeaseCallError> {
         let relay = &self.relay;
-        if !relay.registry {
-            return Err(LeaseCallError::Unsupported);
-        }
         if !*relay.reachable.lock() {
             return Err(LeaseCallError::NotConnected);
+        }
+        if !relay.registry {
+            return Err(LeaseCallError::Unsupported);
         }
         relay
             .sent
@@ -169,6 +181,14 @@ impl LeaseTransport for Session {
         let SupervisorBotRequest::SupervisorTokenClaim(claim) = request else {
             panic!("only token claims are sent");
         };
+        let cut = *relay.cut.lock();
+        if claim
+            .fingerprints
+            .iter()
+            .any(|token| Some(token.platform.as_str()) == cut)
+        {
+            return Err(LeaseCallError::NotConnected);
+        }
         let hold = relay.hold.lock().take_if(|hold| (hold.on)(&claim));
         if let Some(hold) = hold {
             let _ = hold.arrived.send(());
@@ -259,6 +279,7 @@ impl Host {
             bot: self.bot.clone(),
             home: self.bot_home(),
             lookup: Arc::new(move |name| secrets.lock().get(name).cloned()),
+            hosted: Arc::new(|| true),
         }
     }
 
@@ -552,10 +573,52 @@ async fn a_relay_without_the_registry_keeps_default_working_and_refuses_other_bo
     default.round().await;
     assert!(default.gate.all().is_empty());
     assert!(default.read("slack", "xoxb-added-later").is_some());
+    // Out of reach, that relay leaves the token in use, so it is not reported as withheld.
+    relay.set_reachable(false);
+    default.round().await;
+    assert!(default.gate.all().is_empty());
+    assert!(default.read("slack", "xoxb-shared-secret").is_some());
+    relay.set_reachable(true);
     let work = Host::new(&relay, HOLDER, &relay.work, PAIR);
     work.round().await;
     assert_eq!(work.refusal("slack"), Some("CHAT_TOKEN_UNCONFIRMED"));
     assert!(work.read("slack", "xoxb-shared-secret").is_none());
+}
+
+#[tokio::test]
+async fn a_refused_token_is_withheld_though_another_platform_got_no_answer() {
+    let relay = Relay::new(true);
+    let default = Host::new(&relay, HOLDER, &SupervisorId::default(), PAIR);
+    default.round().await;
+    let mut secrets = PAIR.to_vec();
+    secrets.push(("DISCORD_BOT_TOKEN", "discord-work"));
+    let work = Host::new(&relay, HOLDER, &relay.work, &secrets);
+    // Confirmed before the other bot took the Slack tokens.
+    let earlier = Claims {
+        unchecked: false,
+        tokens: configured(&*work.check().lookup).concat(),
+    };
+    chat_gate::store_claims(&work.bot_home(), &earlier).unwrap();
+    assert!(work.read("slack", "xoxb-shared-secret").is_some());
+
+    *relay.cut.lock() = Some(chat_gate::DISCORD);
+    work.round().await;
+    assert_eq!(work.refusal("slack"), Some("CHAT_TOKEN_IN_USE"));
+    assert!(work.read("slack", "xoxb-shared-secret").is_none());
+    assert_eq!(work.refusal("discord"), None);
+    assert!(work.read("discord", "discord-work").is_some());
+}
+
+#[tokio::test]
+async fn claims_that_cannot_be_locked_say_why_the_token_is_withheld() {
+    let relay = Relay::new(true);
+    let default = Host::new(&relay, HOLDER, &SupervisorId::default(), PAIR);
+    // A file where the bot's home should be, so there is nowhere to lock.
+    std::fs::write(default.home.path().join(".ferryx"), "").unwrap();
+    default.round().await;
+    let withheld = default.gate.withheld(chat_gate::SLACK).expect("a reason");
+    assert_eq!(withheld.code, "CHAT_TOKEN_UNCONFIRMED");
+    assert!(withheld.message.contains("locked"), "{}", withheld.message);
 }
 
 #[tokio::test]

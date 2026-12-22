@@ -313,28 +313,43 @@ pub fn normalize_channel_home(raw: &str) -> Option<String> {
 /// [`configured_secret`], except that a chat token is handed out only as
 /// [`crate::chat_gate`] confirms it for the bot it came from.
 pub fn secret_from_env(name: &str) -> Option<String> {
-    let value = configured_secret(name)?;
+    usable_secret_for(name, &crate::hub_env::active_bot())
+}
+
+/// [`secret_from_env`] for `bot`, whichever bot is active: the value and the confirmation are
+/// always the same bot's.
+pub fn usable_secret_for(
+    name: &str,
+    bot: &crate::supervisor_home::SupervisorId,
+) -> Option<String> {
+    let value = configured_secret_for(name, bot)?;
     let Some(platform) = crate::chat_gate::platform_of(name) else {
         return Some(value);
     };
-    let bot = crate::hub_env::active_bot();
-    if !crate::chat_gate::needs_check(&bot) {
+    if !crate::chat_gate::needs_check(bot) {
         return Some(value);
     }
-    let bot_home = crate::supervisor_home::supervisor_home_in(&secret_home()?, &bot);
-    crate::chat_gate::gate().admit(platform, value, &bot_home, &bot, true)
+    let bot_home = crate::supervisor_home::supervisor_home_in(&secret_home_for(bot)?, bot);
+    crate::chat_gate::gate().admit(platform, value, &bot_home, bot, true)
 }
 
 /// Token from `NAME_FILE`, then `NAME`, then `secrets/<file>` in the active bot's home for the
 /// known gateway files. Only `default` reads daemon process env and `~/.ferryx/hub/env`; every
 /// other bot reads only its own `env` and `secrets/` directory (D5).
 pub fn configured_secret(name: &str) -> Option<String> {
-    let bot = crate::hub_env::active_bot();
+    configured_secret_for(name, &crate::hub_env::active_bot())
+}
+
+/// [`configured_secret`] for `bot`, whichever bot is active.
+pub fn configured_secret_for(
+    name: &str,
+    bot: &crate::supervisor_home::SupervisorId,
+) -> Option<String> {
+    let home = secret_home_for(bot);
     if bot.is_default() {
-        let home = secret_home();
         return secret_from_lookup(
             name,
-            |key| crate::hub_env::var(key).ok(),
+            |key| crate::hub_env::default_var(key).ok(),
             |path| std::fs::read_to_string(path).ok(),
             home.as_deref(),
         );
@@ -342,9 +357,8 @@ pub fn configured_secret(name: &str) -> Option<String> {
     if cfg!(any(test, feature = "test-env-isolation")) {
         return None;
     }
-    let home = crate::hub_env::home_dir()?;
-    let bot_home = crate::supervisor_home::supervisor_home_in(&home, &bot);
-    secret_from_env_for(name, &bot_home, &bot)
+    let bot_home = crate::supervisor_home::supervisor_home_in(&home?, bot);
+    secret_from_env_for(name, &bot_home, bot)
 }
 
 /// Token for bot `id` from `bot_home` (`~/.ferryx/hub` for `default`, `~/.ferryx/hubs/<id>`
@@ -468,10 +482,18 @@ fn allowed_users_with(allowed_users: Option<&str>, owner: &str) -> Vec<String> {
     users
 }
 
-/// The home the hub secret files live under: `HOME` (the daemon environment, then the hub env
-/// file), else the platform home ([`crate::hub_env::home_dir`], `USERPROFILE` on Windows).
+/// [`secret_home_for`] the active bot.
 pub fn secret_home() -> Option<PathBuf> {
-    crate::hub_env::var_os("HOME")
+    secret_home_for(&crate::hub_env::active_bot())
+}
+
+/// The home `bot`'s secret and claims files live under: the platform home
+/// ([`crate::hub_env::home_dir`], `USERPROFILE` on Windows). `default` first reads `HOME` from
+/// the daemon environment, then the hub env file.
+pub fn secret_home_for(bot: &crate::supervisor_home::SupervisorId) -> Option<PathBuf> {
+    bot.is_default()
+        .then(|| crate::hub_env::default_var("HOME").ok())
+        .flatten()
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .or_else(crate::hub_env::home_dir)

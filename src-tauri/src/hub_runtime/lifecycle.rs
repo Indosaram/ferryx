@@ -454,6 +454,8 @@ pub(super) async fn follow_lease<F, Fut>(
     while wanted.changed().await.is_ok() {
         let run = *wanted.borrow_and_update();
         if run {
+            // Only the holder's round frees the tokens the bot no longer uses.
+            ferryx_hub::chat_gate::gate().wake();
             let mut slot = running.lock().await;
             if slot.is_none() {
                 *slot = promote().await;

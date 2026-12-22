@@ -12291,7 +12291,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorChatToken { sha256 }) => {
+                Ok(DaemonRequest::SupervisorChatToken { sha256, .. }) => {
                     DaemonResponse::SupervisorChatTokenOk {
                         value: crate::hub_runtime::chat_token_request(self.remote_state(), sha256)
                             .await,
