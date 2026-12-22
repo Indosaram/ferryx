@@ -2097,45 +2097,58 @@ async fn a_request_admitted_before_a_switch_never_reaches_the_new_bots_hub() {
     set_hosted_state_for_test(prev);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_committed_goal_stays_a_success_when_the_switch_lands_before_the_re_read() {
-    use crate::daemon::protocol::SupervisorGoalAction;
+    use crate::daemon::protocol::{DaemonRequest, DaemonResponse, SupervisorGoalAction};
     use ferryx_hub::supervisor_home::SupervisorId;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let _guard = HOSTED_TEST_LOCK.lock().await;
     let bot = |id| HostedBot::Bot(SupervisorId::parse(id).unwrap());
     let prev = set_hosted_state_for_test(Some(bot("work")));
     let effects = CountingEffects::new();
     let (launch, _control) = test_launch(lane_pool().await, HubConfig::default(), &effects);
     publish_hub(&launch, &Arc::default());
+    let request = DaemonRequest::SupervisorGoal {
+        request: SupervisorGoalAction::Set {
+            lane_key: "ledger".into(),
+            requirements: vec![ferryx_hub::goals::contract::RequirementSpec {
+                id: "r1".into(),
+                text: "result.txt contains READY".into(),
+                verifier: "check r1".into(),
+            }],
+            mode: None,
+            turn_limit: None,
+        },
+        supervisor_id: Some("work".into()),
+    };
+    let mut frame = serde_json::to_value(&request).unwrap();
+    if let Some(token) = launch.server.transport_token() {
+        frame["token"] = token.into();
+    }
+    let (client, server_side) = tokio::net::UnixStream::pair().unwrap();
     switch_at("committed", bot("ops"));
+    let serving = tokio::spawn(Arc::clone(&launch.server).handle_unix_client(server_side));
+    let (read_half, mut write_half) = client.into_split();
+    write_half
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
 
-    let (result, refusal) = with_admission(async {
-        require_hosted_bot_async(None, Some("work"), AbsentBot::Hosted)
-            .await
-            .expect("admitted");
-        let result = supervisor_goal_local(
-            launch.server.remote_state(),
-            SupervisorCaller::Desktop,
-            SupervisorGoalAction::Set {
-                lane_key: "ledger".into(),
-                requirements: vec![ferryx_hub::goals::contract::RequirementSpec {
-                    id: "r1".into(),
-                    text: "result.txt contains READY".into(),
-                    verifier: "check r1".into(),
-                }],
-                mode: None,
-                turn_limit: None,
-            },
-        )
-        .await;
-        (result, admission_refusal())
-    })
-    .await;
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::io::BufReader::new(read_half).read_line(&mut line),
+    )
+    .await
+    .expect("bounded reply")
+    .unwrap();
+    serving.abort();
 
-    result.expect("the committed change is reported as done");
-    assert_eq!(
-        refusal.expect("the re-read was refused").code,
-        SUPERVISOR_NOT_HOSTED
+    let reply: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+    assert!(
+        matches!(reply, DaemonResponse::SupervisorGoalOk { .. }),
+        "the committed change is reported as done: {reply:?}"
     );
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);

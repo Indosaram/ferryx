@@ -259,10 +259,10 @@ pub(crate) fn set_hosted_state_for_test(next: Option<HostedBot>) -> Option<Hoste
     with_hosted(|slot| std::mem::replace(slot, next))
 }
 
-/// [`hosted_bot`] for per-bot paths that only run for a hosted hub: `default` when no bot is
-/// named or `supervisors.json` was not read yet.
+/// The bot a request was admitted for, else [`hosted_bot`], for per-bot paths that only run for
+/// a hosted hub: `default` when no bot is named or `supervisors.json` was not read yet.
 pub(crate) fn hosted_bot_or_default() -> ferryx_hub::supervisor_home::SupervisorId {
-    hosted_bot().unwrap_or_default()
+    admitted_bot().or_else(hosted_bot).unwrap_or_default()
 }
 
 /// The bot this daemon hosts; `None` until boot read `supervisors.json`, when the machine
@@ -343,6 +343,9 @@ pub(crate) fn require_hosted_bot_against(
 struct Admission {
     bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
     refused: Option<ferryx_hub::supervisor::request::RequestFailure>,
+    /// Set by an operation once it committed: its answer then stands even if the bot is
+    /// switched away, so the caller does not run it again.
+    committed: bool,
 }
 
 tokio::task_local! {
@@ -365,7 +368,7 @@ pub(crate) fn admitted_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId
 }
 
 /// Continues a request's admission in a task it spawned (task locals do not follow a spawn).
-/// Returns the output and the refusal recorded while producing it.
+/// Returns the output and the refusal that replaces it (see [`admission_override`]).
 pub(crate) async fn with_admitted<F: std::future::Future>(
     bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
     work: F,
@@ -373,11 +376,14 @@ pub(crate) async fn with_admitted<F: std::future::Future>(
     F::Output,
     Option<ferryx_hub::supervisor::request::RequestFailure>,
 ) {
-    let admission = Admission { bot, refused: None };
+    let admission = Admission {
+        bot,
+        ..Admission::default()
+    };
     ADMISSION
         .scope(std::cell::RefCell::new(admission), async {
             let output = work.await;
-            (output, admission_refusal())
+            (output, admission_override())
         })
         .await
 }
@@ -417,7 +423,8 @@ fn bind_admitted(bot: &ferryx_hub::supervisor_home::SupervisorId) {
 }
 
 /// False once the bot this request was admitted for is no longer hosted; records the refusal.
-pub(super) fn admitted_is_hosted() -> bool {
+/// A read calls this after its last await, so a switch during the read refuses it.
+pub(crate) fn admitted_is_hosted() -> bool {
     ADMISSION
         .try_with(|slot| {
             let mut admission = slot.borrow_mut();
@@ -438,6 +445,33 @@ pub(super) fn admitted_is_hosted() -> bool {
 pub(crate) fn admission_refusal() -> Option<ferryx_hub::supervisor::request::RequestFailure> {
     ADMISSION
         .try_with(|slot| slot.borrow().refused.clone())
+        .ok()
+        .flatten()
+}
+
+/// Marks the current request's change as committed.
+pub(crate) fn mark_committed() {
+    let _outside_a_request = ADMISSION.try_with(|slot| slot.borrow_mut().committed = true);
+}
+
+/// Marks the current request as committed, unless `answer` says the operation changed nothing.
+pub(crate) fn mark_changed(answer: &Value) {
+    if ["recorded", "discarded", "deleted"]
+        .iter()
+        .all(|field| answer[*field] != false)
+    {
+        mark_committed();
+    }
+}
+
+/// The refusal a transport answers instead of this request's response: any recorded refusal,
+/// unless the request committed a change.
+pub(crate) fn admission_override() -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+    ADMISSION
+        .try_with(|slot| {
+            let admission = slot.borrow();
+            admission.refused.clone().filter(|_| !admission.committed)
+        })
         .ok()
         .flatten()
 }
@@ -935,7 +969,12 @@ impl LeaseGate for ThreadScopedLease {
 /// The holder a standby names in a refusal; `None` when this daemon may serve (holder,
 /// provisional, or no lease client at all).
 pub(super) fn standby_holder() -> Option<(Option<String>, Option<String>)> {
-    let lease = lease_gate()?;
+    let lease = lease_gate();
+    // The gate may already be the next bot's; a request that lost its bot names no holder.
+    if !admitted_is_hosted() {
+        return None;
+    }
+    let lease = lease?;
     if lease.may_act_now() {
         return None;
     }
@@ -1855,10 +1894,15 @@ pub(super) static LEASE_INSTALLED: tokio::sync::Notify = tokio::sync::Notify::co
 
 pub(crate) fn lease_handle() -> Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>
 {
-    LEASE_HANDLE
+    let handle = LEASE_HANDLE
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .clone();
+    // A request that lost its bot must not act on the new bot's lease.
+    if !admitted_is_hosted() {
+        return None;
+    }
+    handle
 }
 
 pub(crate) fn unix_now() -> u64 {

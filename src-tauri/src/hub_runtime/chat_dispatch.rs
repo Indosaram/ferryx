@@ -83,6 +83,21 @@ pub(crate) async fn handle_for(
     supervisor_id: Option<&str>,
     absent: super::AbsentBot,
 ) -> Result<Value, RequestFailure> {
+    let mutates = op.mutates();
+    let result = handle_admitted(state, op, caller, supervisor_id, absent).await;
+    if let (true, Ok(value)) = (mutates, &result) {
+        super::mark_changed(value);
+    }
+    result
+}
+
+async fn handle_admitted(
+    state: &Arc<RemoteGatewayState>,
+    op: ChatOp,
+    caller: ChatCaller,
+    supervisor_id: Option<&str>,
+    absent: super::AbsentBot,
+) -> Result<Value, RequestFailure> {
     let bot = super::require_hosted_bot_async(Some(state), supervisor_id, absent).await?;
     let hosted = super::hosted_state();
     if hosted.bot() != Some(&bot) {
@@ -207,8 +222,12 @@ impl ChatBackend for GenerationChatBackend {
                 "the hosted bot changed during this delivery",
             ));
         }
-        let memory_write = op.is_memory() && op.mutates();
+        let mutates = op.mutates();
+        let memory_write = op.is_memory() && mutates;
         let value = ops::run_op(&pool, &memory, op, caller).await?;
+        if mutates {
+            super::mark_changed(&value);
+        }
         if memory_write {
             super::memory_sync::note_local_write();
         }

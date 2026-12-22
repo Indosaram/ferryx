@@ -1130,6 +1130,9 @@ async fn handle_as_async(
     }
     let owner_answer = crate::hub_runtime::panel_autonomy::owner_answer_of(&op);
     let result = Box::pin(dispatch(state, op.clone(), actor, authorize)).await;
+    if result.is_ok() && op.mutates() {
+        crate::hub_runtime::mark_committed();
+    }
     if result.is_ok() && op.is_input_mutation() {
         crate::hub_runtime::note_agent_control_input(&op);
     }
@@ -1171,6 +1174,9 @@ pub(crate) async fn recovery_card_answer(
     let result =
         crate::hub_runtime::panel_autonomy::answer_recovery_card(prompt_id, answer.option_index)
             .await?;
+    if result.is_ok() {
+        crate::hub_runtime::mark_committed();
+    }
     Some(
         result
             .map(|()| serde_json::json!({ "recovery": "answered" }))
@@ -3915,6 +3921,7 @@ async fn forward_once(
     };
     // A label or machine id reaches the same host; the receipt names it by its host id.
     let host_id = host.host_id.clone();
+    let mutates = op.mutates();
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
         generation: host.generation,
@@ -3931,6 +3938,9 @@ async fn forward_once(
                 // The remote daemon stamps its own reference host, which defaults to "local".
                 // The receipt the caller sees names the paired host this forward was sent to.
                 stamp_remote_receipt_host(&mut value, &host_id);
+                if mutates {
+                    crate::hub_runtime::mark_committed();
+                }
                 Ok(value)
             }
             _ => Err(ForwardFailure {
@@ -4999,6 +5009,11 @@ pub(crate) struct DecisionAnswerBody {
     option_index: u32,
     #[serde(default)]
     request_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 /// The agent-control answer an owner's decision tap becomes: exactly one option, no gate.
@@ -5038,7 +5053,14 @@ pub(crate) async fn http_decision_answer(
     let card = body
         .prompt_id
         .starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX);
-    let supervisor_id = query.get("supervisorId").map(String::as_str);
+    let supervisor_id = match crate::remote::supervisor_api::merge_bot_ids(
+        query.get("supervisorId").cloned(),
+        body.supervisor_id.clone(),
+    ) {
+        Ok(supervisor_id) => supervisor_id,
+        Err(response) => return response,
+    };
+    let supervisor_id = supervisor_id.as_deref();
     if card || supervisor_id.is_some() {
         if let Err(response) = crate::remote::supervisor_api::require_hosted_bot_http(
             &state,
@@ -5681,6 +5703,7 @@ mod tests {
                 screen_revision: revision.to_string(),
                 option_index: 0,
                 request_id: None,
+                supervisor_id: None,
             };
             decision_answer_op(session_id.to_string(), body)
         };

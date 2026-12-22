@@ -594,7 +594,7 @@ pub async fn move_supervisor_here(
         bot: bot.clone(),
     };
     // A switch since `bot` was read would leave `hub_dir` naming the other bot's hub.
-    if crate::hub_runtime::hosted_bot() != bot {
+    if !crate::hub_runtime::admitted_is_hosted() || crate::hub_runtime::hosted_bot() != bot {
         return Err(unavailable());
     }
     let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
@@ -617,6 +617,9 @@ pub async fn move_supervisor_here(
     )
     .await?;
     tracing::info!(by, moved, force, replace_local, "supervisor move requested");
+    if moved {
+        crate::hub_runtime::mark_committed();
+    }
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
         json!({ "hub": "moved" }),
@@ -2142,6 +2145,38 @@ mod tests {
         assert_eq!(pulled, None);
         assert!(store.newest().is_none(), "no archive is stored");
         assert!(channel.served.lock().is_empty(), "work is left untouched");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_pull_from_a_non_holder_names_its_bot() {
+        let (link, hosts) = (HolderLink::new(), FakeHosts::default());
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let channel = SwitchedHolder {
+            bots_capable: true,
+            served: Default::default(),
+        };
+        let bot = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+        let sources = RecordedSources {
+            holder: Some("mach-b".to_owned()),
+            link_peer: PairedMovePeer {
+                link: &link,
+                hosts: &hosts,
+                account: &account,
+                channel: &channel,
+                bot,
+            },
+            channel: &channel,
+        };
+
+        cp::MovePeer::fetch(&sources, "mach-c").await.unwrap();
+
+        assert_eq!(
+            *channel.served.lock(),
+            ["GET /api/v1/supervisor/checkpoint?supervisorId=work"]
+        );
     }
 
     #[tokio::test]

@@ -153,7 +153,10 @@ pub(crate) async fn http_observe(
         .as_deref()
         .or(device.installation_id.as_deref());
     match crate::hub_runtime::apply_observation(sender, &hosts, observation).await {
-        Ok(value) => no_store(value),
+        Ok(value) => {
+            crate::hub_runtime::mark_changed(&value);
+            no_store(value)
+        }
         Err(failure) => service_refusal(&failure),
     }
 }
@@ -356,9 +359,9 @@ pub(crate) async fn http_fleet_sessions(
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
-    no_store(
-        serde_json::json!({ "sessions": crate::hub_runtime::panel_autonomy::fleet_sessions(&state).await }),
-    )
+    let sessions = crate::hub_runtime::panel_autonomy::fleet_sessions(&state).await;
+    crate::hub_runtime::admitted_is_hosted();
+    no_store(serde_json::json!({ "sessions": sessions }))
 }
 
 pub(crate) async fn http_pause(
@@ -1275,7 +1278,10 @@ pub(crate) async fn http_release_to(
         return response;
     }
     match crate::hub_runtime::release_supervisor_to(&body.target_machine_id).await {
-        Ok(checkpoint_id) => no_store(serde_json::json!({ "checkpointId": checkpoint_id })),
+        Ok(checkpoint_id) => {
+            crate::hub_runtime::mark_committed();
+            no_store(serde_json::json!({ "checkpointId": checkpoint_id }))
+        }
         Err(error) => move_refusal(error),
     }
 }

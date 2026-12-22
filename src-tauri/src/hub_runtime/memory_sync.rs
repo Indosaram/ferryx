@@ -936,7 +936,8 @@ pub(crate) struct StoreMemoryBackend;
 #[async_trait]
 impl MemoryBackend for StoreMemoryBackend {
     async fn run(&self, op: ChatOp) -> Result<Value, RequestFailure> {
-        let Some(bot) = active_bot() else {
+        // A request that lost its bot must not reach the next bot's store.
+        let Some(bot) = active_bot().filter(|_| super::admitted_is_hosted()) else {
             return Err(RequestFailure::new(
                 "SUPERVISOR_UNAVAILABLE",
                 "the supervisor memory store is not open on this machine",

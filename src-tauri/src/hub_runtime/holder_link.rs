@@ -306,8 +306,9 @@ impl HolderLink {
             ));
         };
         let peer = is_peer_operation(&operation);
+        let writes = holder_writes(&operation);
         let failure = |error| failure_of(error, holder, peer);
-        match hosts.send(&host, operation.clone()).await {
+        let answer = match hosts.send(&host, operation.clone()).await {
             Err(error) if is_forbidden(&error) => {
                 match self.repair_refused(holder, hosts, account, &host).await {
                     Some(repaired) => hosts.send(&repaired, operation).await.map_err(failure),
@@ -315,7 +316,32 @@ impl HolderLink {
                 }
             }
             sent => sent.map_err(failure),
+        }?;
+        // A lane-lifecycle write the holder refused comes back as its HTTP status.
+        if writes && answer["status"].as_u64().is_none_or(|status| status == 200) {
+            super::mark_changed(&answer);
         }
+        Ok(answer)
+    }
+}
+
+/// Whether the holder changes stored state or types into a pane when it accepts `operation`,
+/// so a request that sent it stays answered even if this machine's bot is switched away.
+fn holder_writes(operation: &Operation) -> bool {
+    use crate::remote::server::supervisor_api::peer::SupervisorPeerControl;
+    use ferryx_hub::supervisor_chat::ops::ChatOp;
+    match operation {
+        Operation::SupervisorConverse { .. } | Operation::SupervisorObserve { .. } => true,
+        Operation::SupervisorRequest { envelope } => super::request_writes(envelope),
+        Operation::LaneLifecycle { operation, .. } => super::lifecycle_writes(operation),
+        Operation::SupervisorControl { action, .. } => {
+            serde_json::from_value::<SupervisorPeerControl>(action.clone())
+                .is_ok_and(|control| control.mutates())
+        }
+        Operation::SupervisorPeerChat { op, .. } => {
+            serde_json::from_value::<ChatOp>(op.clone()).is_ok_and(|op| op.mutates())
+        }
+        _ => false,
     }
 }
 
@@ -1136,6 +1162,45 @@ pub(crate) mod tests {
         assert_eq!(standby.code, ferryx_hub::holder::SUPERVISOR_STANDBY);
         assert_eq!(hosts.redeemed.lock().len(), 1);
         assert!(hosts.sent.lock().is_empty());
+    }
+
+    /// A write the holder accepted keeps its answer when this machine's bot is switched away
+    /// meanwhile; a read of the holder does not.
+    #[tokio::test]
+    async fn only_a_forwarded_write_survives_a_switch_of_the_bot() {
+        use crate::hub_runtime as hub;
+        let _guard = hub::HOSTED_TEST_LOCK.lock().await;
+        let bot = |id| ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap();
+        let prev = hub::set_hosted_state_for_test(None);
+        let link = HolderLink::new();
+        let hosts = FakeHosts::default();
+        hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+
+        for (action, replaced) in [("pause", false), ("lessons_list", true)] {
+            hub::set_hosted_state_for_test(Some(hub::HostedBot::Bot(bot("work"))));
+            let (hosted, refusal) = hub::with_admitted(Some(bot("work")), async {
+                link.forward(
+                    &holder(),
+                    &hosts,
+                    &account,
+                    Operation::SupervisorRequest {
+                        envelope: serde_json::json!({ "action": action }),
+                    },
+                )
+                .await
+                .unwrap();
+                hub::set_hosted_state_for_test(Some(hub::HostedBot::Bot(bot("ops"))));
+                hub::admitted_is_hosted()
+            })
+            .await;
+            assert!(!hosted, "{action}");
+            assert_eq!(refusal.is_some(), replaced, "{action}");
+        }
+        hub::set_hosted_state_for_test(prev);
     }
 
     /// F4 MINOR-1: an ordinary FORBIDDEN from the holder's supervisor (a goal of another owner)

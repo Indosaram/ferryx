@@ -36,7 +36,11 @@ pub(crate) struct Installed {
 }
 
 fn current() -> Option<Installed> {
-    super::slot_get(&super::PANEL_AUTONOMY)
+    let installed = super::slot_get(&super::PANEL_AUTONOMY);
+    if !super::admitted_is_hosted() {
+        return None;
+    }
+    installed
 }
 
 /// Takes the autonomy service down, before its hub's pool is closed.
@@ -85,15 +89,17 @@ pub async fn hand_to_supervisor_local(
     instruction: &str,
 ) -> Option<Result<Admission, ferryx_hub::supervisor::admission::AdmissionError>> {
     let installed = current()?;
-    Some(
-        hand_over(
-            &installed,
-            caller.adapter(),
-            (host_id, session_id),
-            instruction,
-        )
-        .await,
+    let handed = hand_over(
+        &installed,
+        caller.adapter(),
+        (host_id, session_id),
+        instruction,
     )
+    .await;
+    if handed.is_ok() {
+        super::mark_committed();
+    }
+    Some(handed)
 }
 
 /// The contract of a handed-over goal: one requirement, the owner's instruction, built the way
@@ -1049,6 +1055,37 @@ pub(crate) mod tests {
             }),
         );
         cards[0].prompt.prompt_id.clone()
+    }
+
+    /// A request admitted for `work` reads the panel stores while `work` is hosted and none of
+    /// them once `ops` is; work outside a request keeps reading the installed service.
+    #[tokio::test]
+    async fn a_request_that_lost_its_bot_reads_none_of_the_next_bots_panel() {
+        use crate::hub_runtime as hub;
+        let _guard = hub::HOSTED_TEST_LOCK.lock().await;
+        let bot = |id| ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap();
+        let prev = hub::set_hosted_state_for_test(Some(hub::HostedBot::Bot(bot("work"))));
+        let _card = take_recovery_card().await;
+
+        let (seen, refusal) = hub::with_admitted(Some(bot("work")), async {
+            let before = panel_sources().log.is_some();
+            hub::set_hosted_state_for_test(Some(hub::HostedBot::Bot(bot("ops"))));
+            let after = panel_sources();
+            (
+                before,
+                after.log.is_none() && after.rules.is_none() && after.escalations.is_none(),
+            )
+        })
+        .await;
+
+        assert_eq!(seen, (true, true));
+        assert_eq!(
+            refusal.map(|failure| failure.code).as_deref(),
+            Some(hub::SUPERVISOR_NOT_HOSTED)
+        );
+        assert!(panel_sources().log.is_some(), "no admission is bound here");
+        super::super::slot_set(&super::super::PANEL_AUTONOMY, None);
+        hub::set_hosted_state_for_test(prev);
     }
 
     /// A recoverable worktree, the pane's own path: the project host binding of the fixture and

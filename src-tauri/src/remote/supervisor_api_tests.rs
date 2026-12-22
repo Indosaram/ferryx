@@ -2121,6 +2121,10 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
             "/api/v1/supervisor/decisions/local:s1/answer?supervisorId=ops",
             r#"{"promptId":"p1","screenRevision":"r","optionIndex":0}"#,
         ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":"ops"}"#,
+        ),
     ] {
         let (status, _, answer) = gateway.post_to(path, &token, body).await;
         assert_eq!(status, 409, "{path} {body}: {answer}");
@@ -2148,6 +2152,14 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
         (
             "/api/v1/supervisor/pause?supervisorId=work",
             r#"{"paused":true,"supervisorId":"ops"}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer?supervisorId=work",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":"ops"}"#,
         ),
     ] {
         let (status, _, answer) = gateway.post_to(path, &token, body).await;
@@ -2229,6 +2241,48 @@ async fn a_route_that_loses_its_bot_answers_not_hosted_and_a_default_host_refuse
         refused["error"]["code"],
         crate::hub_runtime::SUPERVISOR_NOT_HOSTED
     );
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_over_http_and_to_a_peer() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+    let peer_token = gateway.machine_peer_token("mach-standby");
+
+    for (path, peer_view) in [
+        ("/api/v1/supervisor?supervisorId=work", None),
+        ("/api/v1/supervisor/panel?supervisorId=work", None),
+        (PEER_READ, Some("snapshot")),
+        (PEER_READ, Some("panel")),
+    ] {
+        crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+        crate::hub_runtime::switch_at("admitted", bot("ops"));
+        let (status, _, answer) = match peer_view {
+            Some(view) => {
+                let body = format!(r#"{{"view":"{view}","supervisorId":"work"}}"#);
+                gateway.post_to(path, &peer_token, &body).await
+            }
+            None => gateway.get(path, &token).await,
+        };
+        assert_eq!(status, 409, "{path} {peer_view:?}: {answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+        );
+        assert!(
+            answer.get("hub").is_none() && answer.get("log").is_none(),
+            "{answer}"
+        );
+    }
     crate::hub_runtime::set_hosted_state_for_test(prev);
     gateway.stop().await;
 }

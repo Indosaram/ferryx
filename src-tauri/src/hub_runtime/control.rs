@@ -169,6 +169,9 @@ pub async fn set_lane_paused_gated(
             };
             match request::lane_pause(&pool, &context, lane_key, paused).await {
                 Ok(Some(changed)) => {
+                    if changed {
+                        mark_committed();
+                    }
                     crate::remote::server::agent_control_service::publish_supervisor_changed(
                         state,
                         json!({ "laneKey": lane_key, "by": by }),
@@ -203,6 +206,9 @@ pub async fn set_lane_paused_gated(
         ferryx_hub::lanes::pause::resume(&hub.pool, lane_key).await
     }
     .map_err(|error| LanePauseError::Storage(error.to_string()))?;
+    if changed {
+        mark_committed();
+    }
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
         json!({ "laneKey": lane_key }),
@@ -271,6 +277,7 @@ pub async fn set_supervisor_paused(
     ferryx_hub::control::set_paused(&pool, paused)
         .await
         .map_err(control_storage)?;
+    mark_committed();
     tracing::info!(by, paused, "supervisor pause changed");
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
@@ -296,6 +303,7 @@ pub async fn supervisor_settings(
         settings::set_enabled(&pool, enabled, home)
             .await
             .map_err(control_storage)?;
+        mark_committed();
         crate::remote::server::agent_control_service::publish_supervisor_changed(
             state,
             json!({ "enabled": enabled }),
@@ -378,6 +386,7 @@ pub async fn undo_supervisor_action(
             .undo(id)
             .await
             .map_err(SupervisorControlError::Undo)?;
+        mark_committed();
         crate::remote::server::agent_control_service::publish_supervisor_changed(
             state,
             json!({ "actionId": id }),
@@ -394,6 +403,7 @@ pub async fn undo_supervisor_action(
         .map_err(control_storage)?;
     let undo = LoggedUndo::new(Arc::new(log), Arc::new(rules), Arc::new(now_ms));
     undo.undo(id).await.map_err(SupervisorControlError::Undo)?;
+    mark_committed();
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
         json!({ "actionId": id }),
@@ -498,6 +508,7 @@ pub async fn supervisor_goal_local(
     let mutates = action.mutates();
     let (lane_key, changed) = apply_goal_action(&hub.pool, action).await?;
     if mutates {
+        mark_committed();
         let mut payload = json!({ "laneKey": lane_key });
         if let (Some(payload), Value::Object(extra)) = (payload.as_object_mut(), changed) {
             payload.extend(extra);
@@ -581,7 +592,11 @@ pub async fn supervisor_dispatch(
     let Some((hub, _)) = supervisor_view() else {
         return Err(SupervisorDispatchError::Unavailable);
     };
+    let mutates = action.mutates();
     let result = apply_dispatch_action(&hub.pool, action).await?;
+    if mutates {
+        mark_committed();
+    }
     if let Some(goal_id) = result.pointer("/receipt/goal_id") {
         crate::remote::server::agent_control_service::publish_supervisor_changed(
             state,

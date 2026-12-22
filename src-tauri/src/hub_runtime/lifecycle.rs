@@ -582,6 +582,9 @@ pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bo
         return Err(HubStartError::Unavailable);
     };
     let started = start_generation(&running, &launch).await?;
+    if started {
+        mark_committed();
+    }
     tracing::info!(by, started, "supervisor hub start requested");
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
@@ -675,7 +678,7 @@ where
         let holder = previous_lease
             .as_ref()
             .filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
-        let launch = supervisor_launch();
+        let launch = slot_get(&SUPERVISOR_LAUNCH);
         match holder.zip(launch.as_ref()) {
             // As `hub stop`: the final checkpoint holds every write and precedes the release. An
             // unreachable relay leaves the lease to expire and the switch goes on.

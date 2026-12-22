@@ -1992,3 +1992,45 @@ fn a_daemon_request_refuses_an_explicit_null_supervisor_id() {
 
     assert!(serde_json::from_value::<DaemonRequest>(wire).is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_on_the_wire() {
+    use crate::daemon::protocol::SupervisorReadAction;
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let server = Arc::new(DaemonServer::new());
+    let work = || Some("work".to_owned());
+
+    for request in [
+        DaemonRequest::SupervisorSnapshot {
+            supervisor_id: work(),
+        },
+        DaemonRequest::SupervisorReadV1 {
+            request: SupervisorReadAction::Snapshot,
+            supervisor_id: work(),
+        },
+        DaemonRequest::SupervisorReadV1 {
+            request: SupervisorReadAction::Panel,
+            supervisor_id: work(),
+        },
+    ] {
+        let sent = format!("{request:?}");
+        crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+        crate::hub_runtime::switch_at("admitted", bot("ops"));
+        match unix_exchange(&server, request).await {
+            DaemonResponse::Error { code, .. } => assert_eq!(
+                code.as_deref(),
+                Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED),
+                "{sent}"
+            ),
+            other => panic!("expected SUPERVISOR_NOT_HOSTED for {sent}, got {other:?}"),
+        }
+    }
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+}
