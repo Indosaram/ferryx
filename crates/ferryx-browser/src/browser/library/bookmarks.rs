@@ -608,4 +608,3 @@ impl From<BookmarkError> for IpcError {
         IpcError::new(code, error.to_string())
     }
 }
-

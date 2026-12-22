@@ -384,10 +384,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert_eq!(
-            *status,
-            Some(crate::types::ReferenceToolStatus::Failed)
-        );
+        assert_eq!(*status, Some(crate::types::ReferenceToolStatus::Failed));
         assert!(
             !turns[1]
                 .parts

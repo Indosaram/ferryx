@@ -790,4 +790,3 @@ impl From<HistoryError> for IpcError {
         IpcError::new(code, error.to_string())
     }
 }
-
