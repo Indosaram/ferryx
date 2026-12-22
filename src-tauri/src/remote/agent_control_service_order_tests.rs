@@ -1,5 +1,7 @@
 // A read stalled between its screen and its stamp, raced by a newer read of the same pane.
 
+use std::sync::atomic::Ordering;
+
 /// Its first `list_sessions` after a screen read parks until released.
 struct GatedPane {
     screen: parking_lot::Mutex<(u64, Vec<u8>)>,
@@ -107,7 +109,6 @@ impl crate::remote::backend::RemoteSessionBackend for GatedPane {
 
 #[tokio::test]
 async fn a_stalled_older_read_never_takes_a_newer_stamp() {
-    use std::sync::atomic::Ordering;
     let pane = Arc::new(GatedPane {
         screen: parking_lot::Mutex::new((
             1,
