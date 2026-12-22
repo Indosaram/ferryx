@@ -29,6 +29,8 @@ const STATES = [
   { name: "device_error", mic: "device_error", pressed: "true", blocked: "false", live: "false" },
   { name: "other_pane_active", mic: "other_pane_active", pressed: "false", blocked: "false", live: "false" },
   { name: "device-picker", mic: "off", pressed: "false", blocked: "false", live: "false", picker: true },
+  { name: "stats-mic-active", mic: "on", pressed: "true", blocked: "false", live: "true", stats: true },
+  { name: "stats-mic-inactive", mic: "off", pressed: "false", blocked: "false", live: "false", stats: true },
 ];
 
 const probe = `(() => {
@@ -151,11 +153,15 @@ for (const width of WIDTHS) {
     const sizes = new Set();
     for (const theme of ["dark", "light"]) {
       for (const state of STATES) {
-        await page.open(`${base}/remote-desktop-qa.html?state=session&mic=${state.mic}&theme=${theme}`);
+        await page.open(`${base}/remote-desktop-qa.html?state=session&mic=${state.mic}&theme=${theme}${state.stats ? "&stats=1" : ""}`);
         await page.evaluate(waitFor('document.querySelector(\'[data-testid="rd-session-details-toggle"]\')'));
         await page.evaluate('document.querySelector(\'[data-testid="rd-session-details-toggle"]\').click()');
         // The switch reads "ready" once the session is connected and the fixture arrived.
         await page.evaluate(waitFor(`[...document.querySelectorAll('[data-testid="rd-mic-toggle"]')].length === 2 && [...document.querySelectorAll('[data-testid="rd-mic-toggle"]')].every((b) => !b.title.includes("not ready") && b.getAttribute("aria-pressed") === "${state.pressed}")`));
+        if (state.stats) {
+          // The overlay is up, and its microphone section only while the microphone is on.
+          await page.evaluate(waitFor(`document.querySelector('[data-testid="remote-desktop-stats-overlay"]') && Boolean(document.querySelector('[data-testid="remote-desktop-stats-mic"]')) === ${state.pressed}`));
+        }
         const seen = await page.evaluate(probe);
         const failures = [];
         for (const button of seen.buttons) {

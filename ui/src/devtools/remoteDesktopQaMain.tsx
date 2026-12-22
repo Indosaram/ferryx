@@ -7,7 +7,7 @@ import "../index.css";
 import "../settings-runtime.css";
 import { applyAppearanceSettings, loadAppearanceSettings } from "../lib/appearanceSettings";
 import { RD_FRAME_KIND_STATUS, RD_MIC_STATE_EVENT } from "../lib/remoteDesktop";
-import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../lib/storageKeys";
+import { APPEARANCE_SETTINGS_STORAGE_KEY, RD_STATS_OVERLAY_STORAGE_KEY } from "../lib/storageKeys";
 import { GlobalRemoteDesktopCanvas } from "../components/remoteDesktop/GlobalRemoteDesktopCanvas";
 import { RemoteDesktopActivitySidebar } from "../components/remoteDesktop/RemoteDesktopActivitySidebar";
 import { remoteDesktopStore } from "../state/remoteDesktopStore";
@@ -18,7 +18,14 @@ const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const stateParam = params.get("state");
 /** A key of fixtures/rd-mic-states.json: connects the session and reports that microphone state. */
-const micState = micStates[params.get("mic") as keyof typeof micStates];
+const fixtureMicState = micStates[params.get("mic") as keyof typeof micStates];
+/** `stats=1` opens the statistics overlay and gives a switched-on microphone host statistics. */
+const showStats = params.get("stats") === "1";
+const micState =
+  showStats && fixtureMicState?.enabled
+    ? { ...fixtureMicState, stats: { lossPermille: 4, fecFrames: 3, plcFrames: 1, bufferedMs: 40 } }
+    : fixtureMicState;
+if (showStats) window.localStorage.setItem(RD_STATS_OVERLAY_STORAGE_KEY, "true");
 document.documentElement.dataset.theme = theme;
 window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme }));
 applyAppearanceSettings(loadAppearanceSettings());
