@@ -1911,27 +1911,43 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
         const INITIAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
         const MAX_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
         let mut retry = INITIAL_RETRY;
-        // Guests talking into the host's virtual microphone, as the last `rd-host-mic` said.
+        // Guests talking into the host's virtual microphone, as the daemon last reported them.
         #[cfg(feature = "remote-desktop")]
-        let mut mic_guests: Vec<String> = Vec::new();
+        let guests_tx = {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut talking: Vec<String> = Vec::new();
+                while let Some(current) = rx.recv().await {
+                    crate::ipc::remote_desktop_host::follow_mic_guests(&app, &mut talking, current).await;
+                }
+            });
+            tx
+        };
         loop {
             match daemon_client.subscribe_remote_events().await {
                 Ok(mut events) => {
                     let _ = app.emit("desktop_local_projects_resync", ());
                     let opened = std::time::Instant::now();
-                    while let Some(event) = events.recv().await {
-                        #[cfg(feature = "remote-desktop")]
-                        if event.event == crate::remote::remote_desktop::MIC_EVENT {
-                            crate::ipc::remote_desktop_host::follow_mic_guests(
-                                &app,
-                                &mut mic_guests,
-                                &event.payload,
-                            )
-                            .await;
-                        }
+                    let relay = |event: crate::remote::server::RemoteEvent| {
                         crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
                         if let Err(error) = app.emit(event.event.as_str(), event.payload) {
                             tracing::debug!("Failed to relay remote event: {error}");
+                        }
+                    };
+                    #[cfg(feature = "remote-desktop")]
+                    crate::ipc::remote_desktop_host::follow_mic_stream(
+                        crate::ipc::remote_desktop_host::current_mic_guests(&daemon_client),
+                        events,
+                        &guests_tx,
+                        relay,
+                    )
+                    .await;
+                    #[cfg(not(feature = "remote-desktop"))]
+                    {
+                        let mut relay = relay;
+                        while let Some(event) = events.recv().await {
+                            relay(event);
                         }
                     }
                     // Only a subscription that stayed up resets the backoff: the daemon sends an

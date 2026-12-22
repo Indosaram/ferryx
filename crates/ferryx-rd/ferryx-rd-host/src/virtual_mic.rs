@@ -142,6 +142,8 @@ pub enum MicInstallError {
     PackageMissing(String),
     /// This host cannot install a virtual microphone from here.
     Unsupported(String),
+    /// The driver changed, but the audio service has not picked it up.
+    RestartRequired,
     /// Anything else, with what the OS said.
     Failed(String),
 }
@@ -156,6 +158,7 @@ impl MicInstallError {
             Self::PackageMissing(_) => "MIC_INSTALL_PACKAGE_MISSING",
             Self::Unsupported(_) => "MIC_INSTALL_UNSUPPORTED",
             Self::Failed(_) => "MIC_INSTALL_FAILED",
+            Self::RestartRequired => "MIC_INSTALL_RESTART_REQUIRED",
         }
     }
 
@@ -170,6 +173,7 @@ impl MicInstallError {
             Self::PackageMissing(_) => 22,
             Self::Unsupported(_) => 23,
             Self::Cancelled => 24,
+            Self::RestartRequired => 25,
         }
     }
 
@@ -182,6 +186,7 @@ impl MicInstallError {
             22 => Self::PackageMissing(detail),
             23 => Self::Unsupported(detail),
             24 => Self::Cancelled,
+            25 => Self::RestartRequired,
             _ => Self::Failed(detail),
         }
     }
@@ -250,6 +255,10 @@ impl std::fmt::Display for MicInstallError {
                 "This Ferryx build does not include the virtual microphone driver ({detail})."
             ),
             Self::Unsupported(detail) => write!(f, "{detail}"),
+            Self::RestartRequired => write!(
+                f,
+                "The virtual microphone was changed. Restart this computer to finish."
+            ),
             Self::Failed(detail) => write!(f, "Changing the virtual microphone failed: {detail}"),
         }
     }
@@ -289,6 +298,7 @@ mod tests {
             MicInstallError::PackageMissing("d".into()),
             MicInstallError::Unsupported("d".into()),
             MicInstallError::Failed("d".into()),
+            MicInstallError::RestartRequired,
         ] {
             assert_eq!(
                 MicInstallError::from_exit_code(error.exit_code(), "d"),

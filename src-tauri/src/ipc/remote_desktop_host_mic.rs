@@ -5,8 +5,8 @@
 //!
 //! The driver files come from the installed app's resources, never from a staged or downloaded
 //! copy: Windows elevates this same executable (`ferryx rd-host --install-mic-driver <inf>`), and
-//! macOS runs `install.sh` from the signed `.app` only after `codesign --verify --strict` accepts
-//! both the app and the driver bundle. Linux needs no driver (a PipeWire node), so nothing here
+//! macOS runs the compiled-in
+//! `remote_desktop_host_mic.sh`, which verifies its own root-owned copy of the driver. Linux needs no driver (a PipeWire node), so nothing here
 //! applies there.
 
 use crate::daemon::protocol::RdHostMicState;
@@ -16,10 +16,6 @@ use std::path::{Path, PathBuf};
 /// Where the packaging step puts the driver, relative to the app's resource directory.
 #[cfg(any(target_os = "macos", test))]
 const MACOS_DRIVER: &str = "drivers/macos/FerryxMic.driver";
-#[cfg(any(target_os = "macos", test))]
-const MACOS_INSTALL_SCRIPT: &str = "drivers/macos/install.sh";
-#[cfg(any(target_os = "macos", test))]
-const MACOS_UNINSTALL_SCRIPT: &str = "drivers/macos/uninstall.sh";
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_INF: &str = "drivers/windows/FerryxMic.inf";
 
@@ -70,8 +66,7 @@ fn bundled_package(resource_dir: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let driver = resource_dir.join(MACOS_DRIVER);
-        let script = resource_dir.join(MACOS_INSTALL_SCRIPT);
-        (driver.join("Contents/Info.plist").is_file() && script.is_file()).then_some(driver)
+        driver.join("Contents/Info.plist").is_file().then_some(driver)
     }
     #[cfg(target_os = "windows")]
     {
@@ -265,98 +260,184 @@ mod elevated {
 
 #[cfg(target_os = "macos")]
 mod elevated {
-    use super::{MicDriverAction, MicInstallError, MACOS_INSTALL_SCRIPT, MACOS_UNINSTALL_SCRIPT};
+    use super::{MicDriverAction, MicInstallError};
+    use std::ffi::OsString;
     use std::path::Path;
     use std::process::Command;
 
-    /// The `.app` that holds `resource_dir` (`<app>/Contents/Resources`).
-    fn app_bundle(resource_dir: &Path) -> Option<&Path> {
-        let contents = resource_dir.parent()?;
-        let app = contents.parent()?;
-        (resource_dir.file_name()? == "Resources"
-            && contents.file_name()? == "Contents"
-            && app.extension()? == "app")
-            .then_some(app)
-    }
+    /// Compiled in, so root never runs a file the user can rewrite.
+    pub(super) const SCRIPT: &str = include_str!("remote_desktop_host_mic.sh");
 
-    fn verify_signature(path: &Path) -> Result<(), MicInstallError> {
-        let output = Command::new("/usr/bin/codesign")
-            .args(["--verify", "--strict"])
-            .arg(path)
-            .output()
-            .map_err(|error| MicInstallError::Failed(format!("running codesign: {error}")))?;
-        if output.status.success() {
-            return Ok(());
+    const PRIVILEGED: &str = "do shell script shellCommand with administrator privileges";
+
+    /// `osascript` arguments running `script` as root under `/bin/bash -c`. Every value
+    /// reaches the shell as AppleScript's `quoted form of`, and the outcome is printed as
+    /// `ferryx-mic:<error number>`, so nothing depends on localized message text.
+    pub(super) fn osascript_args(script: &str, parameters: &[OsString]) -> Vec<OsString> {
+        let lines = [
+            "on run argv",
+            "set shellCommand to \"/bin/bash -c\"",
+            "repeat with argument in argv",
+            "set shellCommand to shellCommand & \" \" & quoted form of argument",
+            "end repeat",
+            "try",
+            PRIVILEGED,
+            "on error errorMessage number errorNumber",
+            "return \"ferryx-mic:\" & errorNumber & \" \" & errorMessage",
+            "end try",
+            "return \"ferryx-mic:0\"",
+            "end run",
+        ];
+        let mut args = Vec::new();
+        for line in lines {
+            args.push("-e".into());
+            args.push(line.into());
         }
-        Err(MicInstallError::SignatureRejected(format!(
-            "{}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
+        args.push(script.into());
+        args.push("ferryx-mic".into());
+        args.extend(parameters.iter().cloned());
+        args
     }
 
-    /// Runs the bundled script as root through the system administrator prompt. The paths
-    /// reach the shell only as `quoted form of` the AppleScript arguments.
+    pub(super) fn outcome(stdout: &str, stderr: &str) -> Result<(), MicInstallError> {
+        let Some((number, detail)) = stdout
+            .trim()
+            .strip_prefix("ferryx-mic:")
+            .map(|rest| rest.split_once(' ').unwrap_or((rest, "")))
+        else {
+            return Err(MicInstallError::Failed(stderr.trim().to_owned()));
+        };
+        let detail = detail.to_owned();
+        Err(match number.parse::<i32>() {
+            Ok(0) => return Ok(()),
+            Ok(-128) => MicInstallError::Cancelled,
+            Ok(30) => MicInstallError::SignatureRejected(
+                "the driver is not the one Ferryx signed".into(),
+            ),
+            Ok(31) => MicInstallError::RestartRequired,
+            Ok(32) => MicInstallError::PackageMissing(super::MISSING_PACKAGE_NOTICE.into()),
+            Ok(33) => MicInstallError::NeedsAdministrator,
+            _ => MicInstallError::Failed(detail),
+        })
+    }
+
     pub(super) fn run(
         action: MicDriverAction,
-        resource_dir: &Path,
+        _resource_dir: &Path,
         driver: Option<&Path>,
     ) -> Result<(), MicInstallError> {
-        let app = app_bundle(resource_dir).ok_or_else(|| {
-            MicInstallError::Unsupported(
-                "The virtual microphone is installed from the Ferryx app in Applications".into(),
-            )
-        })?;
-        // The app's seal covers the scripts; the driver carries its own signature.
-        verify_signature(app)?;
-        let mut command = Command::new("/usr/bin/osascript");
-        command.args([
-            "-e",
-            "on run argv",
-            "-e",
-            "set shellCommand to quoted form of item 1 of argv",
-            "-e",
-            "if (count of argv) > 1 then set shellCommand to shellCommand & \" \" & quoted form of item 2 of argv",
-            "-e",
-            "do shell script shellCommand with administrator privileges",
-            "-e",
-            "end run",
-        ]);
-        match action {
+        let parameters: Vec<OsString> = match action {
             MicDriverAction::Install => {
                 let driver = driver.ok_or_else(|| {
                     MicInstallError::PackageMissing(super::MISSING_PACKAGE_NOTICE.into())
                 })?;
-                verify_signature(driver)?;
-                command
-                    .arg(resource_dir.join(MACOS_INSTALL_SCRIPT))
-                    .arg(driver);
+                vec!["install".into(), driver.into()]
             }
-            MicDriverAction::Uninstall => {
-                command.arg(resource_dir.join(MACOS_UNINSTALL_SCRIPT));
-            }
-        }
-        let output = command
+            MicDriverAction::Uninstall => vec!["uninstall".into()],
+        };
+        let output = Command::new("/usr/bin/osascript")
+            .args(osascript_args(SCRIPT, &parameters))
             .output()
             .map_err(|error| MicInstallError::Failed(format!("running osascript: {error}")))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        Err(classify_osascript_failure(&String::from_utf8_lossy(
-            &output.stderr,
-        )))
+        outcome(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        )
     }
 
-    /// `osascript` reports the dismissed prompt as error -128 and a failed script with its
-    /// own stderr; `install.sh` names a rejected signature.
-    pub(super) fn classify_osascript_failure(stderr: &str) -> MicInstallError {
-        let detail = stderr.trim().to_owned();
-        if detail.contains("(-128)") || detail.contains("User canceled") {
-            MicInstallError::Cancelled
-        } else if detail.contains("has no valid signature") {
-            MicInstallError::SignatureRejected(detail)
-        } else {
-            MicInstallError::Failed(detail)
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The shipped argv, minus only the administrator clause.
+        fn unprivileged(script: &str, parameters: &[OsString]) -> (Vec<OsString>, String) {
+            let args = osascript_args(script, parameters)
+                .into_iter()
+                .map(|arg| match arg.to_str() {
+                    Some(PRIVILEGED) => "do shell script shellCommand".into(),
+                    _ => arg,
+                })
+                .collect::<Vec<_>>();
+            let output = Command::new("/usr/bin/osascript")
+                .args(&args)
+                .output()
+                .expect("osascript");
+            (args, String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+
+        #[test]
+        fn rd_mic_installer_passes_hostile_paths_to_bash_unchanged() {
+            let hostile = r#"/tmp/a b/'q' "d" $HOME \ \n; false/FerryxMic.driver"#;
+            let (args, stdout) = unprivileged(
+                r#"[ "$0|$1|$2" = 'ferryx-mic|install|/tmp/a b/'\''q'\'' "d" $HOME \ \n; false/FerryxMic.driver' ]"#,
+                &["install".into(), hostile.into()],
+            );
+            assert_eq!(args.last().unwrap(), hostile);
+            assert_eq!(outcome(&stdout, ""), Ok(()), "{stdout}");
+        }
+
+        #[test]
+        fn rd_mic_installer_runs_the_compiled_script_and_maps_its_exit_codes() {
+            let args = osascript_args(SCRIPT, &["uninstall".into()]);
+            assert!(args.iter().any(|arg| arg == PRIVILEGED));
+            assert_eq!(args[args.len() - 3], SCRIPT);
+            // Not root: the real script refuses before touching the system.
+            let (_, stdout) = unprivileged(SCRIPT, &["uninstall".into()]);
+            assert_eq!(
+                outcome(&stdout, ""),
+                Err(MicInstallError::NeedsAdministrator)
+            );
+            for (number, code) in [
+                (-128, "MIC_INSTALL_CANCELLED"),
+                (30, "MIC_INSTALL_SIGNATURE_REJECTED"),
+                (31, "MIC_INSTALL_RESTART_REQUIRED"),
+                (32, "MIC_INSTALL_PACKAGE_MISSING"),
+                (1, "MIC_INSTALL_FAILED"),
+            ] {
+                let error = outcome(&format!("ferryx-mic:{number} x"), "").unwrap_err();
+                assert_eq!(error.code(), code);
+            }
+        }
+
+        fn verify(driver: &Path) -> Option<i32> {
+            Command::new("/bin/bash")
+                .args(["-c", SCRIPT, "ferryx-mic", "verify"])
+                .arg(driver)
+                .status()
+                .expect("bash")
+                .code()
+        }
+
+        #[test]
+        fn rd_mic_installer_accepts_only_the_ferryx_signed_driver() {
+            let signed = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/drivers/macos/signed/FerryxMic.driver");
+            assert_eq!(verify(&signed), Some(0));
+            let dir = tempfile::tempdir().expect("tempdir");
+            let copy = |name: &str| {
+                let target = dir.path().join(name).join("FerryxMic.driver");
+                std::fs::create_dir_all(target.parent().unwrap()).expect("mkdir");
+                assert!(Command::new("/usr/bin/ditto")
+                    .args([&signed, &target])
+                    .status()
+                    .expect("ditto")
+                    .success());
+                target
+            };
+            let adhoc = copy("adhoc");
+            assert!(Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&adhoc)
+                .status()
+                .expect("codesign")
+                .success());
+            assert_eq!(verify(&adhoc), Some(30));
+            let modified = copy("modified");
+            let plist = modified.join("Contents/Info.plist");
+            let mut text = std::fs::read(&plist).expect("read plist");
+            text.push(b'\n');
+            std::fs::write(&plist, text).expect("write plist");
+            assert_eq!(verify(&modified), Some(30));
         }
     }
 }
@@ -422,8 +503,6 @@ mod tests {
     fn rd_mic_installer_resource_paths_stay_inside_the_bundle() {
         for path in [
             MACOS_DRIVER,
-            MACOS_INSTALL_SCRIPT,
-            MACOS_UNINSTALL_SCRIPT,
             WINDOWS_INF,
         ] {
             assert!(
@@ -431,21 +510,5 @@ mod tests {
                 "{path}"
             );
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn rd_mic_installer_maps_a_dismissed_prompt_to_cancelled() {
-        assert_eq!(
-            elevated::classify_osascript_failure("0:120: execution error: User canceled. (-128)\n"),
-            MicInstallError::Cancelled
-        );
-        assert_eq!(
-            elevated::classify_osascript_failure(
-                "execution error: install.sh: /x has no valid signature (1)"
-            )
-            .code(),
-            "MIC_INSTALL_SIGNATURE_REJECTED"
-        );
     }
 }

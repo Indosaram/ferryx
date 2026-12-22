@@ -182,7 +182,7 @@ test("a verified macOS driver is staged with its install scripts", (t) => {
   const checked = [];
   const result = stage(root, "aarch64-apple-darwin", { verifiers: { windows() {}, windowsCatalog() {}, macos: (p) => checked.push(p) } });
   assert.equal(result.staged, true);
-  assert.deepEqual(readdirSync(payload).sort(), [".gitkeep", "FerryxMic.driver", "install.sh", "uninstall.sh"]);
+  assert.deepEqual(readdirSync(payload).sort(), [".gitkeep", "FerryxMic.driver"]);
   assert.ok(existsSync(join(payload, "FerryxMic.driver/Contents/MacOS/FerryxMic")));
   assert.deepEqual(checked, [join(root, "signed/FerryxMic.driver"), join(payload, "FerryxMic.driver")]);
 });
