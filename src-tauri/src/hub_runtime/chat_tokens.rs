@@ -30,6 +30,13 @@ const SEND_WAIT: Duration = Duration::from_secs(20);
 const START_WAIT: Duration = Duration::from_secs(3);
 
 type Transport = Option<Arc<dyn LeaseTransport>>;
+
+/// Set in the child process a wiring test runs in.
+pub(super) const WIRING_CHILD: &str = "FERRYX_CHAT_WIRING_CHILD";
+/// The relay a wiring test's child process stands in for the enrolled one.
+#[cfg(test)]
+pub(super) static TEST_TRANSPORT: parking_lot::Mutex<Option<Arc<dyn LeaseTransport>>> =
+    parking_lot::Mutex::new(None);
 type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 const SECRETS: [(&str, &[&str]); 3] = [
@@ -153,19 +160,34 @@ fn store(home: &Path, claims: &Claims) {
     }
 }
 
+/// What a round decides from: the bot's configured tokens and its confirmed claims.
+fn view(check: &Check) -> (Vec<Vec<Claim>>, Claims) {
+    (
+        configured(&*check.lookup),
+        chat_gate::load_claims(&check.home),
+    )
+}
+
+fn claim_again(gate: &ChatGate) {
+    gate.forget_wanted();
+    gate.wake();
+}
+
 /// Claims the bot's configured and rejected tokens and records what the relay confirmed. The
-/// tokens are read under the claims lock, so an older view never overwrites a newer save.
+/// claims lock is never held across a relay call, so a save is not kept waiting: the lock is
+/// taken again before writing, and a save that landed meanwhile wins.
 async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
-    let Some(_lock) = lock(check.home.clone()).await else {
+    let Some(held) = lock(check.home.clone()).await else {
         return;
     };
-    let mut groups = configured(&*check.lookup);
+    let seen = view(check);
+    drop(held);
+    let (mut groups, confirmed) = seen.clone();
     for wanted in gate.take_wanted(&check.bot) {
         if !groups.iter().flatten().any(|token| *token == wanted) {
             groups.push(vec![wanted]);
         }
     }
-    let confirmed = chat_gate::load_claims(&check.home);
     let mut kept = Vec::new();
     let mut reasons = BTreeMap::new();
     let mut no_registry = false;
@@ -206,6 +228,13 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
             reasons.insert(platform, withheld);
         }
     }
+    let Some(held) = lock(check.home.clone()).await else {
+        return;
+    };
+    if view(check) != seen {
+        claim_again(gate);
+        return;
+    }
     if no_registry && check.bot.is_default() {
         store(
             &check.home,
@@ -226,6 +255,8 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
             tokens: kept.clone(),
         },
     );
+    let written = view(check);
+    drop(held);
     gate.publish(reasons);
     // The holder's other claims are freed only once nothing here uses them any more.
     if tokio::time::timeout(SEND_WAIT, gate.stopped_using(&kept))
@@ -233,6 +264,13 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
         .is_ok()
     {
         claim(transport, &check.bot, &kept, true).await;
+        // A save that landed during the release may have lost its claim to it.
+        let Some(_held) = lock(check.home.clone()).await else {
+            return;
+        };
+        if view(check) != written {
+            claim_again(gate);
+        }
     }
 }
 
@@ -282,8 +320,9 @@ pub(super) fn install_enrollment() {
 
 /// The hosted bot's check, `None` when its tokens need no confirmation.
 fn hosted_check() -> Option<Check> {
-    // A test that opens the hub must not write claims under the developer's home.
-    if cfg!(test) {
+    // A test that opens the hub must not write claims under the developer's home; the wiring
+    // tests run in a child process with a home of their own.
+    if cfg!(test) && std::env::var_os(WIRING_CHILD).is_none() {
         return None;
     }
     let bot = super::hosted_bot()?;
@@ -299,6 +338,10 @@ fn hosted_check() -> Option<Check> {
 }
 
 fn relay_transport(remote: &RemoteGatewayState) -> Transport {
+    #[cfg(test)]
+    if let Some(transport) = TEST_TRANSPORT.lock().clone() {
+        return Some(transport);
+    }
     let client = remote.relay_client.read().clone()?;
     Some(Arc::new(client))
 }
@@ -489,4 +532,4 @@ pub(super) fn claim_refusal(reply: &Value) -> Result<Option<String>, ()> {
 
 #[cfg(test)]
 #[path = "chat_tokens_tests.rs"]
-mod tests;
+pub(super) mod tests;

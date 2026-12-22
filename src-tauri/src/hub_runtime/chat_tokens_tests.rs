@@ -16,17 +16,24 @@ const TG: &str = "FERRYX_HUB_TELEGRAM_TOKEN";
 const BOUND: Duration = Duration::from_secs(10);
 
 /// The account's claims in a real relay store, so a claim is decided as the relay decides it.
-struct Relay {
+pub(in crate::hub_runtime) struct Relay {
     dir: tempfile::TempDir,
-    work: SupervisorId,
+    pub(in crate::hub_runtime) work: SupervisorId,
     reachable: Mutex<bool>,
     registry: bool,
     session: watch::Sender<Option<bool>>,
     sent: Mutex<Vec<String>>,
+    hold: Mutex<Option<Hold>>,
+}
+
+/// Parks the next claim: it reports that it arrived, then waits to be let through.
+struct Hold {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl Relay {
-    fn new(registry: bool) -> Arc<Self> {
+    pub(in crate::hub_runtime) fn new(registry: bool) -> Arc<Self> {
         let dir = tempfile::tempdir().unwrap();
         let mut store = AccountStore::default();
         store.users.insert(
@@ -55,6 +62,7 @@ impl Relay {
             registry,
             session: watch::channel(Some(true)).0,
             sent: Mutex::new(Vec::new()),
+            hold: Mutex::new(None),
         })
     }
 
@@ -63,7 +71,19 @@ impl Relay {
         self.session.send_replace(Some(true));
     }
 
-    fn machine(self: &Arc<Self>, machine: &'static str) -> Transport {
+    /// `work` already claims `token`.
+    pub(in crate::hub_runtime) fn taken_by_work(&self, platform: &str, token: &str) {
+        let fingerprint = SupervisorTokenFingerprint {
+            platform: platform.into(),
+            sha256: sha256_hex(token),
+        };
+        lease_transaction(self.dir.path(), |tx| {
+            bots::claim_tokens(tx, USER, self.work.as_str(), &[fingerprint], 2)
+        })
+        .unwrap();
+    }
+
+    pub(in crate::hub_runtime) fn machine(self: &Arc<Self>, machine: &'static str) -> Transport {
         Some(Arc::new(Session {
             relay: self.clone(),
             machine,
@@ -107,6 +127,11 @@ impl LeaseTransport for Session {
         let SupervisorBotRequest::SupervisorTokenClaim(claim) = request else {
             panic!("only token claims are sent");
         };
+        let hold = relay.hold.lock().take();
+        if let Some(hold) = hold {
+            let _ = hold.arrived.send(());
+            let _ = hold.release.await;
+        }
         let (dir, machine) = (relay.dir.path().to_path_buf(), self.machine);
         let request_id = claim.request_id.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -295,6 +320,31 @@ async fn a_refused_save_changes_nothing_and_an_accepted_one_is_usable_at_once() 
 
     assert!(matches!(work.save("3:next").await, Ok(Saved::Active(_))));
     assert!(work.read("telegram", "3:next").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_during_a_pending_round_does_not_wait_and_wins() {
+    let relay = Relay::new(true);
+    let work = Host::new(&relay, HOLDER, &relay.work, &[(TG, "1:old")]);
+    let (arrived, pending) = tokio::sync::oneshot::channel();
+    let (release, held) = tokio::sync::oneshot::channel();
+    *relay.hold.lock() = Some(Hold {
+        arrived,
+        release: held,
+    });
+    let saving = async {
+        pending.await.unwrap();
+        let saved = tokio::time::timeout(BOUND, work.save("2:new"))
+            .await
+            .expect("the save does not wait for the round");
+        assert!(matches!(saved, Ok(Saved::Active(_))));
+        release.send(()).unwrap();
+    };
+    tokio::join!(work.round(), saving);
+    assert!(work.read("telegram", "2:new").is_some());
+    let default = Host::new(&relay, HOLDER, &SupervisorId::default(), &[(TG, "2:new")]);
+    default.round().await;
+    assert_eq!(default.refusal("telegram"), Some("CHAT_TOKEN_IN_USE"));
 }
 
 #[tokio::test]

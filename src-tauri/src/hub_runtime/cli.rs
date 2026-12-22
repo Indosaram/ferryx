@@ -759,11 +759,7 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
                 }
             };
             let checked = ferryx_hub::chat_gate::needs_check(&bot);
-            let ask = |sha256| match chat_token_daemon_request(Some(sha256)) {
-                Some(reply) => chat_tokens::claim_refusal(&reply),
-                None => Err(()),
-            };
-            match chat_tokens::save_telegram(token, &home, &bot, checked, ask) {
+            match save_checked_token(token, &home, &bot, checked, send_to_daemon) {
                 Ok(saved) => {
                     let path = match &saved {
                         chat_tokens::Saved::Active(path) | chat_tokens::Saved::Inactive(path) => {
@@ -794,7 +790,7 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
             ) {
                 Ok(removed) => {
                     // The holder frees the removed token for another bot.
-                    chat_token_daemon_request(None);
+                    send_to_daemon(DaemonRequest::SupervisorChatToken { sha256: None });
                     println!(
                         "{}",
                         if removed {
@@ -855,18 +851,37 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
 
 pub(super) const TELEGRAM_RESTART_NOTE: &str = "apply it with `ferryx hub stop` and `ferryx hub start` (terminals keep running), then check `ferryx hub status`; a home platform change (--home) applies when the Ferryx daemon next starts";
 
-/// The daemon's answer to `SupervisorChatToken`, `None` when no daemon answered. The daemon
-/// request channel exists on every platform.
-fn chat_token_daemon_request(sha256: Option<String>) -> Option<serde_json::Value> {
+/// `set-token`'s save: the daemon is asked to claim the token's hash before it is stored.
+pub(super) fn save_checked_token(
+    token: &str,
+    home: &std::path::Path,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+    checked: bool,
+    send: impl FnOnce(DaemonRequest) -> Option<DaemonResponse>,
+) -> Result<chat_tokens::Saved, String> {
+    let ask = |sha256| {
+        let request = DaemonRequest::SupervisorChatToken {
+            sha256: Some(sha256),
+        };
+        match send(request) {
+            Some(DaemonResponse::SupervisorChatTokenOk { value }) => {
+                chat_tokens::claim_refusal(&value)
+            }
+            _ => Err(()),
+        }
+    };
+    chat_tokens::save_telegram(token, home, bot, checked, ask)
+}
+
+/// `None` when no daemon answered. The daemon request channel exists on every platform.
+fn send_to_daemon(request: DaemonRequest) -> Option<DaemonResponse> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
-    let request = DaemonRequest::SupervisorChatToken { sha256 };
-    match runtime.block_on(DaemonClient::new().send_request(request)) {
-        Ok(DaemonResponse::SupervisorChatTokenOk { value }) => Some(value),
-        _ => None,
-    }
+    runtime
+        .block_on(DaemonClient::new().send_request(request))
+        .ok()
 }
 
 /// The trimmed token when it has a bot token's shape. The error never quotes the value.
