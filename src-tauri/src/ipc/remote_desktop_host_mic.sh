@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs or removes the FerryxMic HAL plug-in. The app compiles this text in and hands it to
-# `/bin/bash -c` as root, so no user-writable file is ever executed.
+# `/bin/bash -p -c` as root, so no user-writable file is ever executed.
 #   install <FerryxMic.driver> | uninstall | verify <FerryxMic.driver>
 # Exit: 30 signature rejected, 31 changed but audio needs a restart, 32 no driver bundle, 33 not root.
 set -euo pipefail
@@ -32,17 +32,23 @@ case "${1:-}" in
     [ -f "$src/Contents/Info.plist" ] && [ ! -L "$src" ] || exit 32
     mkdir -p "$hal"
     stage=$(mktemp -d "$hal/.FerryxMic.install.XXXXXX")
-    trap 'rm -rf "$stage"' EXIT
+    # A run that dies between the two renames puts the previous driver back before cleaning up.
+    restore() {
+      if [ -e "$stage/previous" ] && [ ! -e "$hal/$name" ]; then
+        mv "$stage/previous" "$hal/$name" || return
+      fi
+      rm -rf "$stage"
+    }
+    trap restore EXIT
     ditto "$src" "$stage/$name"
     chown -R root:wheel "$stage/$name"
-    chmod -R go-w "$stage/$name"
+    # ditto carries the source's ACLs and modes; either could let a user rewrite the driver.
+    chmod -RN "$stage/$name"
+    chmod -R u=rwX,go=rX "$stage/$name"
     # Only the root-owned copy is verified: the source can change under the user's feet.
     verify "$stage/$name"
     if [ -e "$hal/$name" ]; then mv "$hal/$name" "$stage/previous"; fi
-    if ! mv "$stage/$name" "$hal/$name"; then
-      [ ! -e "$stage/previous" ] || mv "$stage/previous" "$hal/$name"
-      exit 1
-    fi
+    mv "$stage/$name" "$hal/$name"
     restart_audio
     ;;
   uninstall)
