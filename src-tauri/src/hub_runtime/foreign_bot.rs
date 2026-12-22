@@ -12,7 +12,7 @@ use crate::daemon::supervisor_lease_client::{
 use crate::paired_host::client::Operation;
 
 /// Pairing state for foreign bots, apart from the link a standby keeps to its own holder.
-static FOREIGN_LINK: HolderLink = HolderLink::new();
+pub(crate) static FOREIGN_LINK: HolderLink = HolderLink::new();
 
 /// [`call_over`] with this daemon's holder cache, pairing state and account.
 pub(crate) async fn call_foreign_bot(

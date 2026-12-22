@@ -327,7 +327,7 @@ impl HolderLink {
 
 /// Whether the holder changes stored state or types into a pane when it accepts `operation`,
 /// so a request that sent it stays answered even if this machine's bot is switched away.
-fn holder_writes(operation: &Operation) -> bool {
+pub(crate) fn holder_writes(operation: &Operation) -> bool {
     use crate::remote::server::supervisor_api::peer::SupervisorPeerControl;
     use ferryx_hub::supervisor_chat::ops::ChatOp;
     match operation {

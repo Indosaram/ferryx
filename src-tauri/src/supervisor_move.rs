@@ -153,6 +153,95 @@ async fn wire_bot(
     }
 }
 
+/// Asks the machine `to` (its account machine id, or a paired host's id or label) to host `bot`
+/// and take its lease: its own `POST /api/v1/supervisor/bots/{id}/move` over the paired
+/// encrypted channel. Returns that machine's answer.
+pub(crate) async fn ask_machine_to_take(
+    hosts: &PairedHostService,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+    to: &str,
+) -> Result<Value, MoveError> {
+    let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
+    ask_to_take_over(
+        // Not the standby's link: that one keeps following the hosted bot's holder.
+        &crate::hub_runtime::foreign_bot::FOREIGN_LINK,
+        &paired_hosts,
+        &holder_link::AccountService,
+        hosts,
+        bot,
+        to,
+    )
+    .await
+}
+
+async fn ask_to_take_over(
+    link: &HolderLink,
+    hosts: &dyn PairedHosts,
+    account: &dyn AccountGrants,
+    channel: &dyn SecureChannel,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+    to: &str,
+) -> Result<Value, MoveError> {
+    let known = hosts
+        .list()
+        .await
+        .map_err(|message| MoveError::new(503, cp::HOLDER_UNREACHABLE, message))?;
+    let mut named: Vec<&str> = known
+        .iter()
+        .filter(|host| host.machine_id == to || host.host_id == to || host.display_label == to)
+        .map(|host| host.machine_id.as_str())
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    let target = match named.as_slice() {
+        [] => to,
+        [one] => one,
+        _ => {
+            return Err(MoveError::new(
+                400,
+                "INVALID_REQUEST",
+                format!("more than one paired machine is named '{to}'; use its machine id"),
+            ))
+        }
+    };
+    let peer = PairedMovePeer {
+        link,
+        hosts,
+        account,
+        channel,
+        bot: bot.clone(),
+    };
+    peer.ensure_paired(target).await?;
+    if wire_bot(channel, target, bot).await?.is_none() {
+        return Err(MoveError::new(
+            409,
+            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+            "that machine cannot switch supervisor bots; update it first",
+        ));
+    }
+    let body = json!({ "to": ferryx_hub::agent_control::LOCAL_HOST_ID });
+    let body = serde_json::to_vec(&body).unwrap_or_default();
+    let response = peer
+        .request(
+            target,
+            "POST",
+            &format!("/api/v1/supervisor/bots/{bot}/move"),
+            Some(body.as_slice()),
+            64 * 1024,
+        )
+        .await?;
+    if response.status != 200 {
+        return Err(peer_refusal(response.status, &response.body));
+    }
+    serde_json::from_slice(&response.body).map_err(|error| {
+        MoveError::new(
+            502,
+            "HOLDER_REFUSED",
+            format!("unreadable answer from that machine: {error}"),
+        )
+    })
+}
+
 fn checkpoint_path(bot: Option<String>) -> String {
     match bot {
         Some(bot) => format!("{CHECKPOINT_PATH}?supervisorId={bot}"),

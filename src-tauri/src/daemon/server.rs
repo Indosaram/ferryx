@@ -12215,6 +12215,22 @@ impl DaemonServer {
                         },
                     }
                 }
+                Ok(DaemonRequest::SupervisorBots { .. }) if !is_local => DaemonResponse::Error {
+                    message: "supervisor bots are managed over the local owner socket or the device routes".into(),
+                    code: Some(super::supervisor_peer::FORBIDDEN.into()),
+                    details: None,
+                },
+                Ok(DaemonRequest::SupervisorBots { request }) => {
+                    // Boxed for the reason the recovery future above is.
+                    match Box::pin(crate::hub_runtime::bots::run(self.remote_state(), request, "local")).await {
+                        Ok(result) => DaemonResponse::SupervisorControlOk { result },
+                        Err(failure) => DaemonResponse::Error {
+                            message: failure.message.clone(),
+                            code: Some(failure.code.clone()),
+                            details: Some(failure.to_json()),
+                        },
+                    }
+                }
                 Ok(DaemonRequest::SupervisorHubStart { .. }) => {
                     use crate::hub_runtime::HubStartError;
                     match crate::hub_runtime::start_supervisor(self.remote_state(), "desktop").await {

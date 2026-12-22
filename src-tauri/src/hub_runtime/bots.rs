@@ -1,0 +1,574 @@
+//! Supervisor bot management (plan per-supervisor-lease todo 7): one service behind the owner
+//! socket (`DaemonRequest::SupervisorBots`: the CLI and the desktop) and the device routes
+//! (`/api/v1/supervisor/bots*`). The registry lives on the account relay (D2); which bot this
+//! machine hosts lives in `~/.ferryx/supervisors.json` and changes only through
+//! [`super::lifecycle::switch_hosted_bot`].
+//!
+//! A switch or move runs in its own task ([`detached`]): the caller's admission stays bound to
+//! the old bot, and a caller that hangs up must not leave the machine between two bots.
+use std::sync::Arc;
+
+use ferryx_hub::supervisor::request::RequestFailure;
+use ferryx_hub::supervisor_home::SupervisorId;
+use ferryx_hub::HubConfig;
+use serde_json::{json, Value};
+
+use super::{HostedBot, HUB_INPUTS};
+use crate::daemon::protocol::SupervisorBotsAction;
+use crate::daemon::server::DaemonServer;
+use crate::daemon::supervisor_lease_client::LeaseTransport;
+use crate::daemon::supervisor_lease_role::{
+    SUPERVISOR_ACCOUNT_REQUIRED, SUPERVISOR_RELAY_TOO_OLD, SUPERVISOR_RELAY_TOO_OLD_HINT,
+};
+use crate::paired_host::client::Operation;
+use crate::remote::protocol::{
+    SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete, SupervisorBotEntry,
+    SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
+    SupervisorHolderLookup,
+};
+use crate::remote::relay_client::LeaseCallError;
+use crate::remote::state::RemoteGatewayState;
+
+/// A bot some machine hosts or holds cannot be deleted (D3); the relay's own code for a held one.
+pub(crate) const SUPERVISOR_HOSTED: &str = "SUPERVISOR_HOSTED";
+/// The relay could not be asked; nothing changed.
+pub(crate) const SUPERVISOR_RELAY_UNREACHABLE: &str = "SUPERVISOR_RELAY_UNREACHABLE";
+/// The bot's own config on this machine cannot be read; nothing changed.
+pub(crate) const SUPERVISOR_CONFIG_INVALID: &str = "SUPERVISOR_CONFIG_INVALID";
+/// The bot's hub did not open here; the previous bot is hosted again.
+pub(crate) const SUPERVISOR_SWITCH_FAILED: &str = "SUPERVISOR_SWITCH_FAILED";
+/// A hosting machine's memory group is its hosted bot (D9).
+pub(crate) const SUPERVISOR_GROUP_IS_HOSTED: &str = "SUPERVISOR_GROUP_IS_HOSTED";
+
+/// How long a move waits for the lease client of the bot it just hosted.
+const LEASE_CLIENT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs one action. `by` names who asked, for the log.
+pub(crate) async fn run(
+    state: &Arc<RemoteGatewayState>,
+    action: SupervisorBotsAction,
+    by: &str,
+) -> Result<Value, RequestFailure> {
+    run_action(state, action, by).await.map_err(|mut failure| {
+        failure.status = http_status(&failure);
+        failure
+    })
+}
+
+/// The HTTP status of the codes only bot management answers; any other code keeps its own.
+fn http_status(failure: &RequestFailure) -> u16 {
+    match failure.code.as_str() {
+        "SUPERVISOR_NAME_INVALID" => 400,
+        "SUPERVISOR_UNKNOWN" => 404,
+        "SUPERVISOR_NAME_TAKEN"
+        | SUPERVISOR_HOSTED
+        | "SUPERVISOR_MOVE_PENDING"
+        | "SUPERVISOR_DEFAULT_PROTECTED"
+        | "SUPERVISOR_LIMIT_REACHED"
+        | SUPERVISOR_CONFIG_INVALID
+        | SUPERVISOR_GROUP_IS_HOSTED
+        | SUPERVISOR_ACCOUNT_REQUIRED
+        | SUPERVISOR_RELAY_TOO_OLD => 409,
+        SUPERVISOR_RELAY_UNREACHABLE | SUPERVISOR_SWITCH_FAILED | "SUPERVISOR_UNAVAILABLE" => 503,
+        _ => failure.status,
+    }
+}
+
+async fn run_action(
+    state: &Arc<RemoteGatewayState>,
+    action: SupervisorBotsAction,
+    by: &str,
+) -> Result<Value, RequestFailure> {
+    match action {
+        SupervisorBotsAction::List => list(state).await,
+        SupervisorBotsAction::Create { name } => {
+            let ack = registry(state, true, |request_id| {
+                SupervisorBotRequest::SupervisorBotCreate(SupervisorBotCreate { request_id, name })
+            })
+            .await?;
+            changed_entry(state, ack)
+        }
+        SupervisorBotsAction::Rename {
+            supervisor_id,
+            name,
+        } => {
+            let bot = parse(&supervisor_id)?;
+            let ack = registry(state, true, |request_id| {
+                SupervisorBotRequest::SupervisorBotRename(SupervisorBotRename {
+                    request_id,
+                    supervisor_id: bot.to_string(),
+                    name,
+                })
+            })
+            .await?;
+            changed_entry(state, ack)
+        }
+        SupervisorBotsAction::Delete { supervisor_id } => {
+            let bot = parse(&supervisor_id)?;
+            // The relay sees only live leases: a bot hosted here but stopped holds none.
+            if super::hosted_state().bot() == Some(&bot) {
+                return Err(RequestFailure::new(
+                    SUPERVISOR_HOSTED,
+                    format!("this machine hosts supervisor bot '{bot}'; host another bot or run `ferryx-cli supervisor bots unhost` first"),
+                ));
+            }
+            registry(state, true, |request_id| {
+                SupervisorBotRequest::SupervisorBotDelete(SupervisorBotDelete {
+                    request_id,
+                    supervisor_id: bot.to_string(),
+                })
+            })
+            .await?;
+            publish(state);
+            Ok(json!({ "deleted": bot.as_str() }))
+        }
+        SupervisorBotsAction::Host { supervisor_id } => {
+            let bot = parse(&supervisor_id)?;
+            let server = switching_daemon()?;
+            let holder = known_holder(state, &bot).await?;
+            let hosted = bot.clone();
+            let changed = detached(super::switch_hosted_bot(server, Some(bot))).await?;
+            tracing::info!(by, bot = %hosted, changed, "supervisor bot hosted");
+            publish(state);
+            Ok(json!({ "hostedBot": hosted.as_str(), "changed": changed, "holder": holder }))
+        }
+        SupervisorBotsAction::Unhost => {
+            let server = switching_daemon()?;
+            let changed = detached(super::switch_hosted_bot(server, None)).await?;
+            tracing::info!(by, changed, "supervisor bot unhosted");
+            publish(state);
+            Ok(json!({ "hostedBot": null, "changed": changed }))
+        }
+        SupervisorBotsAction::Move { supervisor_id, to } => {
+            move_bot(state, parse(&supervisor_id)?, &to, by).await
+        }
+        SupervisorBotsAction::SyncGroup { supervisor_id } => {
+            let group = supervisor_id.as_deref().map(parse).transpose()?;
+            if let Some(bot) = &group {
+                known_holder(state, bot).await?;
+            }
+            super::set_memory_sync_group(group.clone()).await?;
+            Ok(json!({ "memorySyncGroup": group.as_ref().map(SupervisorId::as_str) }))
+        }
+        SupervisorBotsAction::Call {
+            supervisor_id,
+            operation,
+        } => call(state, parse(&supervisor_id)?, *operation).await,
+    }
+}
+
+fn parse(raw: &str) -> Result<SupervisorId, RequestFailure> {
+    SupervisorId::parse(raw).map_err(|error| {
+        RequestFailure::new(
+            ferryx_hub::supervisor_home::InvalidSupervisorId::CODE,
+            error.to_string(),
+        )
+    })
+}
+
+/// The daemon whose hub a switch replaces. A daemon that runs no hub (`FERRYX_HUB=off`, or
+/// another daemon of this home owns it) never set [`HUB_INPUTS`]: a switch there would open a
+/// second hub beside the one that runs.
+fn switching_daemon() -> Result<Arc<DaemonServer>, RequestFailure> {
+    super::slot_get(&HUB_INPUTS)
+        .map(|inputs| inputs.server)
+        .ok_or_else(|| {
+            RequestFailure::new(
+                "SUPERVISOR_UNAVAILABLE",
+                "this daemon does not run the supervisor hub, so it cannot change the hosted bot",
+            )
+        })
+}
+
+/// Runs `work` to its end in a task of its own: outside the request's admission and safe from
+/// a caller that hangs up.
+async fn detached<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, RequestFailure>> + Send + 'static,
+) -> Result<T, RequestFailure> {
+    match tokio::spawn(work).await {
+        Ok(done) => done,
+        Err(error) => Err(RequestFailure::new(
+            "INTERNAL",
+            format!("the supervisor bot change did not finish: {error}"),
+        )),
+    }
+}
+
+/// Every open view refetches the bot list and the hub state.
+fn publish(state: &RemoteGatewayState) {
+    crate::remote::server::agent_control_service::publish_supervisor_changed(
+        state,
+        json!({ "hub": "bots" }),
+    );
+}
+
+fn changed_entry(
+    state: &RemoteGatewayState,
+    ack: SupervisorBotAck,
+) -> Result<Value, RequestFailure> {
+    publish(state);
+    let bot = ack.bot.ok_or_else(|| {
+        RequestFailure::new("INTERNAL", "the relay's answer names no supervisor bot")
+    })?;
+    Ok(json!({ "bot": entry_json(&bot, &super::hosted_state()) }))
+}
+
+/// One bot of the list. `state` is `held` while a machine holds its lease, `hosted` when only
+/// this machine hosts it without a lease, else `free`.
+fn entry_json(bot: &SupervisorBotEntry, hosted: &HostedBot) -> Value {
+    let hosted_here = hosted
+        .bot()
+        .is_some_and(|here| here.as_str() == bot.supervisor_id);
+    let state = match (&bot.holder, hosted_here) {
+        (Some(_), _) => "held",
+        (None, true) => "hosted",
+        (None, false) => "free",
+    };
+    json!({
+        "supervisorId": bot.supervisor_id,
+        "name": bot.name,
+        "createdAt": bot.created_at,
+        "holder": bot.holder,
+        "hostedHere": hosted_here,
+        "state": state,
+    })
+}
+
+/// The account's bots. Without a relay that serves the registry the list is what this machine
+/// knows (`default` and the bot it hosts), and `registryError` says why.
+async fn list(state: &Arc<RemoteGatewayState>) -> Result<Value, RequestFailure> {
+    let asked = registry(state, false, |request_id| {
+        SupervisorBotRequest::SupervisorBotList(SupervisorBotList { request_id })
+    })
+    .await;
+    let hosted = super::hosted_state();
+    let (mut bots, error) = match asked {
+        Ok(ack) => (ack.bots.unwrap_or_default(), None),
+        Err(failure) => (Vec::new(), Some(failure)),
+    };
+    let default = SupervisorId::default();
+    for known in [Some(&default), hosted.bot()].into_iter().flatten() {
+        if !bots.iter().any(|bot| bot.supervisor_id == known.as_str()) {
+            bots.push(SupervisorBotEntry {
+                supervisor_id: known.to_string(),
+                name: known.to_string(),
+                created_at: None,
+                holder: None,
+            });
+        }
+    }
+    let home = home()?;
+    let settings = crate::ipc::run_blocking(move || {
+        Ok(ferryx_hub::supervisor_home::load_supervisors_in(&home))
+    })
+    .await
+    .map_err(|error| RequestFailure::new("INTERNAL", error.message))?;
+    let group = settings
+        .as_ref()
+        .ok()
+        .and_then(|settings| settings.effective_memory_sync_group())
+        .map(ToString::to_string);
+    let mut value = json!({
+        "machineId": super::lease_machine_id().await,
+        "hostedBot": hosted.bot().map(SupervisorId::as_str),
+        "memorySyncGroup": group,
+        "bots": bots.iter().map(|bot| entry_json(bot, &hosted)).collect::<Vec<_>>(),
+    });
+    if let Err(error) = settings {
+        value["settingsError"] = json!({ "code": error.code(), "message": error.to_string() });
+    }
+    if let Some(failure) = error {
+        value["registryError"] = json!({ "code": failure.code, "message": failure.message });
+    }
+    Ok(value)
+}
+
+/// Checks on the relay that `bot` exists and returns its live holder. `default` exists on every
+/// account and needs no relay, so hosting it always works (its holder is then unknown).
+async fn known_holder(
+    state: &Arc<RemoteGatewayState>,
+    bot: &SupervisorId,
+) -> Result<Value, RequestFailure> {
+    let asked = registry(state, false, |request_id| {
+        SupervisorBotRequest::SupervisorHolderLookup(SupervisorHolderLookup {
+            request_id,
+            supervisor_id: bot.to_string(),
+        })
+    })
+    .await;
+    match asked {
+        Ok(ack) => Ok(json!(ack.bot.and_then(|bot| bot.holder))),
+        Err(_) if bot.is_default() => Ok(Value::Null),
+        Err(failure) => Err(failure),
+    }
+}
+
+/// One registry request over the live relay control session. A refusal keeps the relay's code; a
+/// change whose answer was lost is `OPERATION_OUTCOME_UNKNOWN`.
+async fn registry(
+    state: &Arc<RemoteGatewayState>,
+    changes: bool,
+    request: impl FnOnce(String) -> SupervisorBotRequest,
+) -> Result<SupervisorBotAck, RequestFailure> {
+    let Some(relay) = transport(state) else {
+        return Err(if super::account_machine_id().await.is_some() {
+            RequestFailure::new(
+                SUPERVISOR_RELAY_UNREACHABLE,
+                "this machine is not connected to its account relay",
+            )
+        } else {
+            RequestFailure::new(
+                SUPERVISOR_ACCOUNT_REQUIRED,
+                "supervisor bots other than default need this machine enrolled in an account",
+            )
+        });
+    };
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let ack = match relay.bot_call(request(request_id.clone())).await {
+        Ok(ack) if ack.request_id == request_id => ack,
+        Ok(_) => {
+            return Err(RequestFailure::new(
+                SUPERVISOR_RELAY_UNREACHABLE,
+                "the relay answered another request",
+            ))
+        }
+        Err(LeaseCallError::Unsupported) => {
+            return Err(RequestFailure::new(
+                SUPERVISOR_RELAY_TOO_OLD,
+                SUPERVISOR_RELAY_TOO_OLD_HINT,
+            ))
+        }
+        Err(error @ (LeaseCallError::Dropped | LeaseCallError::Timeout)) if changes => {
+            return Err(RequestFailure::new(
+                "OPERATION_OUTCOME_UNKNOWN",
+                format!("{error}; list the bots to learn the outcome"),
+            ))
+        }
+        Err(error) => {
+            return Err(RequestFailure::new(
+                SUPERVISOR_RELAY_UNREACHABLE,
+                error.to_string(),
+            ))
+        }
+    };
+    if ack.outcome == SupervisorBotOutcome::Ok {
+        return Ok(ack);
+    }
+    let code = ack
+        .reason_code
+        .unwrap_or_else(|| SUPERVISOR_RELAY_UNREACHABLE.to_owned());
+    let message = match &ack.conflict {
+        Some(conflict) => format!("the relay refused the supervisor bot request: {conflict:?}"),
+        None => format!("the relay refused the supervisor bot request ({code})"),
+    };
+    let mut failure = RequestFailure::new(&code, message);
+    if let Some(holder) = ack.bot.and_then(|bot| bot.holder) {
+        failure.holder = Some((Some(holder.machine_id), holder.label));
+    }
+    Err(failure)
+}
+
+/// `bot` runs on machine `to`: this machine hosts it and takes its lease from the holder, and
+/// any other machine is asked to do the same over the paired encrypted channel.
+async fn move_bot(
+    state: &Arc<RemoteGatewayState>,
+    bot: SupervisorId,
+    to: &str,
+    by: &str,
+) -> Result<Value, RequestFailure> {
+    let server = switching_daemon()?;
+    let here = super::lease_machine_id().await;
+    if to != here && to != ferryx_hub::agent_control::LOCAL_HOST_ID {
+        let moved =
+            crate::supervisor_move::ask_machine_to_take(server.paired_hosts(), &bot, to).await;
+        publish(state);
+        return moved.map_err(move_failure);
+    }
+    known_holder(state, &bot).await?;
+    let (state, by) = (Arc::clone(state), by.to_owned());
+    let moved_bot = bot.clone();
+    let moved = detached(async move {
+        let previous = super::hosted_state();
+        let changed = super::switch_hosted_bot(Arc::clone(&server), Some(bot.clone())).await?;
+        let taken = take_lease(&state, &server, &bot, &by).await;
+        // Back to the bot this machine ran, unless another switch replaced this one meanwhile.
+        if let (Err(failure), true) = (&taken, changed) {
+            if super::hosted_bot().as_ref() == Some(&bot) {
+                let back = super::switch_hosted_bot(server, previous.bot().cloned()).await;
+                if let Err(error) = back {
+                    tracing::warn!(code = %error.code, "the previous supervisor bot did not come back: {}", error.message);
+                }
+            }
+            tracing::warn!(%bot, code = %failure.code, "supervisor bot move failed: {}", failure.message);
+        }
+        taken
+    })
+    .await?;
+    Ok(json!({ "hostedBot": moved_bot.as_str(), "machineId": here, "moved": moved }))
+}
+
+/// Takes `bot`'s lease once its lease client runs, bound to `bot` so a concurrent switch refuses
+/// the move instead of moving the other bot.
+async fn take_lease(
+    state: &Arc<RemoteGatewayState>,
+    server: &Arc<DaemonServer>,
+    bot: &SupervisorId,
+    by: &str,
+) -> Result<bool, RequestFailure> {
+    let installed = async {
+        loop {
+            // Armed before the handle is read, so a client installed from here on wakes it.
+            let installed = super::LEASE_INSTALLED.notified();
+            tokio::pin!(installed);
+            installed.as_mut().enable();
+            if super::lease_handle().is_some() {
+                break;
+            }
+            installed.await;
+        }
+    };
+    if tokio::time::timeout(LEASE_CLIENT_WAIT, installed)
+        .await
+        .is_err()
+    {
+        return Err(RequestFailure::new(
+            "SUPERVISOR_UNAVAILABLE",
+            "the supervisor lease client did not start; is this machine connected to its account relay?",
+        ));
+    }
+    let (moved, switched) = super::with_admitted(
+        Some(bot.clone()),
+        crate::supervisor_move::move_supervisor_here(
+            state,
+            server.paired_hosts(),
+            false,
+            false,
+            by,
+        ),
+    )
+    .await;
+    match switched {
+        Some(failure) => Err(failure),
+        None => moved.map_err(move_failure),
+    }
+}
+
+fn move_failure(error: crate::supervisor_checkpoint::MoveError) -> RequestFailure {
+    let mut failure = RequestFailure::new(&error.code, error.message);
+    failure.status = error.status;
+    let text = |key: &str| {
+        error
+            .details
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let holder = (text("holderMachineId"), text("holderLabel"));
+    if holder != (None, None) {
+        failure.holder = Some(holder);
+    }
+    failure
+}
+
+/// The owner's operation for a bot another machine holds, over the existing peer routes (D18).
+/// Only the supervisor operations are sent, and only when they name `bot` themselves.
+async fn call(
+    state: &Arc<RemoteGatewayState>,
+    bot: SupervisorId,
+    operation: Operation,
+) -> Result<Value, RequestFailure> {
+    let named = match &operation {
+        Operation::SupervisorRead { supervisor_id, .. }
+        | Operation::SupervisorConverse { supervisor_id, .. }
+        | Operation::SupervisorControl { supervisor_id, .. }
+        | Operation::SupervisorPeerChat { supervisor_id, .. } => supervisor_id.as_deref(),
+        Operation::SupervisorRequest { envelope } => envelope["supervisorId"].as_str(),
+        _ => None,
+    };
+    if named != Some(bot.as_str()) {
+        return Err(RequestFailure::new(
+            "INVALID_REQUEST",
+            "a call to another machine's bot must be a supervisor operation naming that bot",
+        ));
+    }
+    let relay = transport(state).ok_or_else(|| {
+        RequestFailure::new(
+            SUPERVISOR_RELAY_UNREACHABLE,
+            "this machine is not connected to its account relay",
+        )
+    })?;
+    let hosts = state.paired_hosts().ok_or_else(|| {
+        RequestFailure::new(
+            "SUPERVISOR_UNAVAILABLE",
+            "this daemon has no paired machines service",
+        )
+    })?;
+    let hosts = super::holder_link::ServicePairedHosts(hosts);
+    super::foreign_bot::call_foreign_bot(relay.as_ref(), &hosts, &bot, operation).await
+}
+
+/// The live relay control session.
+fn transport(state: &RemoteGatewayState) -> Option<Arc<dyn LeaseTransport>> {
+    #[cfg(test)]
+    if let Some(env) = test_env() {
+        return env.relay;
+    }
+    let relay = state.relay_client.read().clone()?;
+    Some(Arc::new(relay))
+}
+
+/// The home whose `.ferryx/supervisors.json` names what this machine hosts.
+pub(super) fn home() -> Result<std::path::PathBuf, RequestFailure> {
+    #[cfg(test)]
+    if let Some(env) = test_env() {
+        return Ok(env.home);
+    }
+    ferryx_hub::hub_env::home_dir().ok_or_else(|| {
+        RequestFailure::new(
+            "SUPERVISOR_UNAVAILABLE",
+            "cannot resolve the home directory of supervisors.json",
+        )
+    })
+}
+
+/// Opens the hub of the bot a switch names.
+pub(super) async fn open(server: Arc<DaemonServer>, config: HubConfig) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(env) = test_env() {
+        return (env.open)(config).await;
+    }
+    super::open_hub(server, config).await
+}
+
+/// What a unit test puts in place of the owner's home, the relay and the hub open.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestEnv {
+    pub(crate) home: std::path::PathBuf,
+    pub(crate) relay: Option<Arc<dyn LeaseTransport>>,
+    pub(crate) open: Arc<
+        dyn Fn(HubConfig) -> futures_util::future::BoxFuture<'static, Result<(), String>>
+            + Send
+            + Sync,
+    >,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ENV: std::cell::RefCell<Option<TestEnv>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_env(env: Option<TestEnv>) {
+    TEST_ENV.with(|slot| *slot.borrow_mut() = env);
+}
+
+#[cfg(test)]
+fn test_env() -> Option<TestEnv> {
+    TEST_ENV.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+#[path = "bots_tests.rs"]
+mod tests;

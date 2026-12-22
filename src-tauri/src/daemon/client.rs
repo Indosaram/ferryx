@@ -1717,6 +1717,9 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::AgentMemoryBlock { .. }
             | DaemonRequest::AgentControlSettingsGet
             | DaemonRequest::SupervisorSettings { enabled: None, .. }
+            | DaemonRequest::SupervisorBots {
+                request: crate::daemon::protocol::SupervisorBotsAction::List
+            }
             // A read either answered the stored revision or parked; either answer is repeatable.
             | DaemonRequest::LayoutGet { .. }
             | DaemonRequest::ListCatalogProjects
@@ -1952,6 +1955,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorSettings { .. } => "supervisorSettings",
         DaemonRequest::SupervisorActionUndo { .. } => "supervisorActionUndo",
         DaemonRequest::SupervisorHubStart { .. } => "supervisorHubStart",
+        DaemonRequest::SupervisorBots { .. } => "supervisorBots",
         DaemonRequest::GetAgentIntegration => "getAgentIntegration",
         DaemonRequest::SetAgentIntegration { .. } => "setAgentIntegration",
         DaemonRequest::SupervisorDispatch { .. } => "supervisorDispatch",
@@ -2523,6 +2527,8 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         } => DaemonClient::outer_deadline_for_request(request),
         // A move waits for the holder's final checkpoint, its transfer and the import.
         DaemonRequest::SupervisorMoveHere { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
+        // A host stops one hub and opens another; a move also transfers a checkpoint.
+        DaemonRequest::SupervisorBots { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // Setup run can host the owner-memory import turn in the same exchange (a live Ready
         // engine seeds before answering), and an import turn is a full model turn: the todo12
         // probes measured 12-25 s per turn on an idle engine, and a 15 s budget cut the first

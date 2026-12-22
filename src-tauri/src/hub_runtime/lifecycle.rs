@@ -1,4 +1,5 @@
 use super::*;
+use ferryx_hub::supervisor::request::RequestFailure;
 
 /// The tasks an open hub runs besides its generation and the control listener: the checkpoint
 /// publisher and the lease client with its followers. Aborted when the hub parks again.
@@ -610,64 +611,153 @@ pub fn retire_for_handover() {
 /// Switches the bot this daemon hosts (`host <id>` with `Some(id)`, `unhost` with `None`, D14).
 /// Stops only the hub generation and its boot/cron tasks, updates `~/.ferryx/supervisors.json`,
 /// updates the active bot state, and opens the new bot's home (or leaves the hub parked on
-/// `unhost`). `control.sock` (`HUB_TASKS`) and every PTY session stay alive.
-pub async fn switch_hosted_bot(
+/// `unhost`). `control.sock` (`HUB_TASKS`) and every PTY session stay alive. Returns whether the
+/// hosted bot changed. Run it through [`super::bots`]: outside a request's admission, which stays
+/// bound to the old bot, and in its own task, so a caller that hangs up does not stop it halfway.
+pub(super) async fn switch_hosted_bot(
     server: Arc<DaemonServer>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
-) -> Result<(), String> {
-    let home = ferryx_hub::hub_env::home_dir()
-        .ok_or_else(|| "cannot resolve home directory for supervisors.json".to_owned())?;
-    switch_hosted_bot_in(&home, server, target, open_hub).await
+) -> Result<bool, RequestFailure> {
+    let home = super::bots::home()?;
+    switch_hosted_bot_in(&home, server, target, super::bots::open).await
 }
 
-/// [`switch_hosted_bot`] rooted at `home` and opening the new bot via `open`.
+/// [`switch_hosted_bot`] rooted at `home` and opening the new bot via `open`. A new bot whose hub
+/// does not open is given up again: the settings, the hosted state and (when it was open) the hub
+/// of the previous bot come back, and the switch is `SUPERVISOR_SWITCH_FAILED`.
 pub(super) async fn switch_hosted_bot_in<O, F>(
     home: &std::path::Path,
     server: Arc<DaemonServer>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
     open: O,
-) -> Result<(), String>
+) -> Result<bool, RequestFailure>
 where
-    O: FnOnce(Arc<DaemonServer>, HubConfig) -> F,
+    O: Fn(Arc<DaemonServer>, HubConfig) -> F,
     F: std::future::Future<Output = Result<(), String>>,
 {
     let _transition = HUB_TRANSITION.lock().await;
     if HUB_TASKS.is_retired() {
-        return Err("this daemon handed the hub over to its successor".to_owned());
+        return Err(RequestFailure::new(
+            "INVALID_STATE",
+            "this daemon handed the hub over to its successor",
+        ));
     }
-    let home_buf = home.to_path_buf();
-    let saved_target = target.clone();
     // The new bot's config is loaded before anything changes: a bad one refuses the switch and
     // leaves the running bot and supervisors.json as they are.
-    let config = crate::ipc::run_blocking(move || {
-        let config =
-            match &saved_target {
-                Some(bot) => {
-                    let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(&home_buf, bot);
-                    Some(HubConfig::load_for(&bot_home, bot).map_err(|error| {
-                        crate::ipc::error::IpcError::internal(error.to_string())
-                    })?)
-                }
-                None => None,
-            };
-        let mut settings = ferryx_hub::supervisor_home::load_supervisors_in(&home_buf)
-            .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))?;
+    let (home_buf, saved_target) = (home.to_path_buf(), target.clone());
+    let (config, before) = settings_step(move || {
+        let config = saved_target
+            .as_ref()
+            .map(|bot| {
+                let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(&home_buf, bot);
+                HubConfig::load_for(&bot_home, bot).map_err(|error| {
+                    RequestFailure::new(super::bots::SUPERVISOR_CONFIG_INVALID, error.to_string())
+                })
+            })
+            .transpose()?;
+        let before =
+            ferryx_hub::supervisor_home::load_supervisors_in(&home_buf).map_err(file_failure)?;
+        let mut settings = before.clone();
         settings.hosted_bot = saved_target.clone();
         // D9: on a hosting machine memorySyncGroup cannot differ from hostedBot.
-        if let Some(ref bot) = saved_target {
-            if settings.memory_sync_group.as_ref() != Some(bot) {
-                settings.memory_sync_group = None;
-            }
+        if saved_target.is_some() && settings.memory_sync_group != saved_target {
+            settings.memory_sync_group = None;
         }
         ferryx_hub::supervisor_home::save_supervisors_in(&home_buf, &settings)
-            .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))?;
-        Ok(config)
+            .map_err(file_failure)?;
+        Ok((config, before))
     })
-    .await
-    .map_err(|error| error.message)?;
+    .await?;
 
-    // End the running generation and stop only hub tasks; HUB_TASKS (control.sock) and all
-    // PTY sessions remain untouched. The lease follower goes first so nothing restarts it.
+    let previous = hosted_state();
+    let previous_inputs = slot_get(&HUB_INPUTS);
+    let was_open = slot_get(&SUPERVISOR_VIEW).is_some();
+    let wanted = target.map_or(HostedBot::Unhosted, HostedBot::Bot);
+    if previous == wanted && previous_inputs.is_some() {
+        return Ok(false);
+    }
+    close_hosted_hub(&server).await;
+    let Err(error) = enter_hosted(&server, wanted, config, Some(&open)).await else {
+        return Ok(true);
+    };
+
+    tracing::warn!(%error, ?previous, "the new supervisor bot did not open; going back");
+    let home_buf = home.to_path_buf();
+    let restored = settings_step(move || {
+        ferryx_hub::supervisor_home::save_supervisors_in(&home_buf, &before).map_err(file_failure)
+    })
+    .await;
+    // The failed open may have started its publisher or lease client already.
+    close_hosted_hub(&server).await;
+    let reopen = Some(&open).filter(|_| was_open);
+    let back = enter_hosted(
+        &server,
+        previous,
+        previous_inputs.map(|inputs| inputs.config),
+        reopen,
+    )
+    .await;
+    let mut message = format!("the bot's hub did not open ({error}); the previous bot is back");
+    if let Err(error) = back {
+        message.push_str(&format!(", its hub opens on the next request ({error})"));
+    }
+    if let Err(failure) = restored {
+        message.push_str(&format!(
+            ", but supervisors.json still names the new bot ({})",
+            failure.message
+        ));
+    }
+    Err(RequestFailure::new(
+        super::bots::SUPERVISOR_SWITCH_FAILED,
+        message,
+    ))
+}
+
+/// Names the bot group this machine syncs agent memory with while it hosts no bot (D9,
+/// `None` syncs nothing). A hosting machine's group is its hosted bot and cannot differ.
+pub(super) async fn set_memory_sync_group(
+    group: Option<ferryx_hub::supervisor_home::SupervisorId>,
+) -> Result<(), RequestFailure> {
+    let home = super::bots::home()?;
+    let _transition = HUB_TRANSITION.lock().await;
+    settings_step(move || {
+        let mut settings =
+            ferryx_hub::supervisor_home::load_supervisors_in(&home).map_err(file_failure)?;
+        if let Some(hosted) = &settings.hosted_bot {
+            if group.as_ref() == Some(hosted) {
+                return Ok(());
+            }
+            return Err(RequestFailure::new(
+                super::bots::SUPERVISOR_GROUP_IS_HOSTED,
+                format!("this machine hosts '{hosted}', so its memory syncs with '{hosted}'; run `ferryx-cli supervisor bots unhost` first"),
+            ));
+        }
+        settings.memory_sync_group = group;
+        ferryx_hub::supervisor_home::save_supervisors_in(&home, &settings).map_err(file_failure)
+    })
+    .await?;
+    reload_memory_store().await;
+    Ok(())
+}
+
+fn file_failure(error: ferryx_hub::supervisor_home::SupervisorsFileError) -> RequestFailure {
+    RequestFailure::new(error.code(), error.to_string())
+}
+
+/// One read-change-write of supervisors.json off the async runtime threads. Callers hold
+/// [`HUB_TRANSITION`], so two changes never overwrite each other.
+async fn settings_step<T: Send + 'static>(
+    step: impl FnOnce() -> Result<T, RequestFailure> + Send + 'static,
+) -> Result<T, RequestFailure> {
+    crate::ipc::run_blocking(move || Ok(step()))
+        .await
+        .map_err(|error| RequestFailure::new("INTERNAL", error.message))?
+}
+
+/// Ends the hosted bot's generation and closes its hub; HUB_TASKS (control.sock) and every PTY
+/// session remain untouched. No bot is served until [`enter_hosted`] sets the next one.
+async fn close_hosted_hub(server: &Arc<DaemonServer>) {
+    // The lease follower goes first so nothing restarts the generation.
     BOOT_TASKS.abort_all();
     CRON_TASKS.abort_all();
     let previous_lease = LEASE_HANDLE
@@ -728,40 +818,43 @@ where
         crate::agent_control::fence::install_source(None);
         server.handover_manager.set_supervisor_lease(None);
     }
+}
 
-    match target.zip(config) {
-        Some((bot, config)) => {
-            set_hosted_state(HostedBot::Bot(bot));
-            seed_local_checkpoint(crate::remote::auth::canonical_remote_dir().as_deref()).await;
-            reload_memory_store().await;
-            slot_set(
-                &HUB_INPUTS,
-                Some(HubInputs {
-                    server: Arc::clone(&server),
-                    config: config.clone(),
-                }),
-            );
-            note_open(open(server, config).await)
-        }
-        None => {
-            let hosted = HostedBot::Unhosted;
-            set_hosted_state(hosted.clone());
-            crate::supervisor_checkpoint::shared().set_local(None);
-            reload_memory_store().await;
-            let (gate, _) = unleased_bot_gate(&hosted);
-            set_lease_gate(Some(gate));
-            slot_set(
-                &HUB_INPUTS,
-                Some(HubInputs {
-                    server,
-                    config: HubConfig::default(),
-                }),
-            );
-            slot_set(&OPEN_FAILED_AT, None);
-            tracing::info!("supervisor bot unhosted; hub parked without touching PTY sessions");
-            Ok(())
-        }
+/// Serves `hosted` after [`close_hosted_hub`]: its hub is opened through `open`, or stays parked
+/// without one, and a machine hosting no bot parks with a gate that never runs a generation.
+async fn enter_hosted<O, F>(
+    server: &Arc<DaemonServer>,
+    hosted: HostedBot,
+    config: Option<HubConfig>,
+    open: Option<&O>,
+) -> Result<(), String>
+where
+    O: Fn(Arc<DaemonServer>, HubConfig) -> F,
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    set_hosted_state(hosted.clone());
+    let config = config.unwrap_or_default();
+    let inputs = HubInputs {
+        server: Arc::clone(server),
+        config: config.clone(),
+    };
+    if hosted.bot().is_some() {
+        seed_local_checkpoint(crate::remote::auth::canonical_remote_dir().as_deref()).await;
+        reload_memory_store().await;
+        slot_set(&HUB_INPUTS, Some(inputs));
+        return match open {
+            Some(open) => note_open(open(Arc::clone(server), config).await),
+            None => Ok(()),
+        };
     }
+    crate::supervisor_checkpoint::shared().set_local(None);
+    reload_memory_store().await;
+    let (gate, _) = unleased_bot_gate(&hosted);
+    set_lease_gate(Some(gate));
+    slot_set(&HUB_INPUTS, Some(inputs));
+    slot_set(&OPEN_FAILED_AT, None);
+    tracing::info!("this machine hosts no supervisor bot; hub parked without touching PTY sessions");
+    Ok(())
 }
 
 /// Moves the memory store to the bot just saved in supervisors.json. A failed reload has already

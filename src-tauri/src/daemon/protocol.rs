@@ -933,6 +933,66 @@ pub enum SupervisorSetupAction {
     },
 }
 
+/// The account's supervisor bots and which one this machine hosts (`ferryx-cli supervisor bots`,
+/// the desktop switcher and `/api/v1/supervisor/bots*`). Gated by `supervisorBotsV1`; these name a
+/// bot of the account, never the hosted one the request is bound to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SupervisorBotsAction {
+    /// Every bot of the account with the machine holding it, and what this machine hosts.
+    List,
+    Create {
+        name: String,
+    },
+    Rename {
+        supervisor_id: String,
+        name: String,
+    },
+    /// Refused `SUPERVISOR_HOSTED` while any machine hosts or holds the bot.
+    Delete {
+        supervisor_id: String,
+    },
+    /// This machine hosts `supervisor_id` instead of the bot it hosts now.
+    Host {
+        supervisor_id: String,
+    },
+    /// This machine hosts no bot.
+    Unhost,
+    /// `to` (a machine id, a paired host id or its label) hosts the bot and takes its lease.
+    Move {
+        supervisor_id: String,
+        to: String,
+    },
+    /// The bot group a machine that hosts no bot syncs agent memory with; `None` syncs nothing.
+    SyncGroup {
+        #[serde(default)]
+        supervisor_id: Option<String>,
+    },
+    /// One existing supervisor peer operation for a bot another machine holds, sent to that
+    /// machine (plan per-supervisor-lease D18).
+    Call {
+        supervisor_id: String,
+        operation: Box<crate::paired_host::client::Operation>,
+    },
+}
+
+impl SupervisorBotsAction {
+    /// Whether the action changes the registry, this machine or the called bot.
+    pub fn mutates(&self) -> bool {
+        match self {
+            Self::List => false,
+            Self::Call { operation, .. } => {
+                crate::hub_runtime::holder_link::holder_writes(operation)
+            }
+            _ => true,
+        }
+    }
+}
+
 /// A read of the unified supervisor the desktop view needs besides the snapshot: one project's
 /// owner-message conversation after a cursor, or the memory receipts. Gated by
 /// `supervisorReadV1`. Nothing is written.
@@ -2447,6 +2507,12 @@ pub enum DaemonRequest {
         )]
         supervisor_id: Option<String>,
     },
+    /// Manage the account's supervisor bots from this machine's owner socket. Changes are
+    /// owner-gated: a process inside a pane is refused. Answered `SupervisorControlOk`.
+    #[serde(rename_all = "camelCase")]
+    SupervisorBots {
+        request: SupervisorBotsAction,
+    },
     /// Start the stopped hub in this daemon, as `ferryx hub start` does on the unix control
     /// socket: the desktop's Turn on where there is no control socket (Windows). Starting clears
     /// the owner's Stop, so it is owner-gated: a process inside a pane is refused. Answered `SupervisorControlOk {result: {started}}`. An older daemon
@@ -2767,6 +2833,7 @@ impl DaemonRequest {
             | Self::AccountProfilesDelete { .. }
             | Self::AccountProfilesSetChain { .. } => true,
             Self::SupervisorSettings { enabled, .. } => enabled.is_some(),
+            Self::SupervisorBots { request } => request.mutates(),
             _ => false,
         }
     }

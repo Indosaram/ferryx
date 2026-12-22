@@ -5,6 +5,7 @@
 //! which uses the shared reference-chat input queue and refuses a pane a person just typed in.
 use std::sync::Arc;
 
+pub(crate) mod bots;
 pub(crate) mod foreign_bot;
 mod holder_events;
 mod holder_forward;
