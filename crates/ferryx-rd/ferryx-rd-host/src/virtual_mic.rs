@@ -456,8 +456,8 @@ impl std::error::Error for MicInstallError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        discard_backlog, reported_sink_state, samples_duration, MicInstallError, MicSinkState,
-        write_block, SinkFeed, MIC_BLOCK_SAMPLES,
+        discard_backlog, reported_sink_state, samples_duration, write_block, MicInstallError,
+        MicSinkState, SinkFeed, MIC_BLOCK_SAMPLES,
     };
     use std::sync::atomic::Ordering;
 
@@ -546,7 +546,11 @@ mod tests {
             producer.push(0.5).unwrap();
         }
         cycle_of(&mut feed, &mut consumer);
-        assert!(consumer.slots() <= MIC_BLOCK_SAMPLES + 48, "{}", consumer.slots());
+        assert!(
+            consumer.slots() <= MIC_BLOCK_SAMPLES + 48,
+            "{}",
+            consumer.slots()
+        );
     }
 
     #[test]

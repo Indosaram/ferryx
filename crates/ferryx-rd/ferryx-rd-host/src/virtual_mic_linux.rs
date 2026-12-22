@@ -351,6 +351,8 @@ mod tests {
         let overflowed = feed.overflowed();
         write_block(&mut producer, &[0.5; MIC_BLOCK_SAMPLES], &overflowed);
         let mut out = cycle_of(&mut consumer, &mut feed, 256);
+        // 480 written, 48 of margin: the third cycle runs short.
+        out.extend(cycle_of(&mut consumer, &mut feed, 256));
         out.extend(cycle_of(&mut consumer, &mut feed, 256));
         let step = out
             .windows(2)
