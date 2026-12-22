@@ -4637,6 +4637,10 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // Supervisor view. The lane key rides in the pause body, never in the path.
             | ("GET", ["supervisor"])
             | ("POST", ["supervisor", "pause" | "start"])
+            // Supervisor bot management (plan per-supervisor-lease D22).
+            | ("GET" | "POST", ["supervisor", "bots"])
+            | ("POST", ["supervisor", "bots", "unhost"])
+            | ("POST", ["supervisor", "bots", _, "rename" | "host" | "move" | "delete"])
             // Unified supervisor API (todo 13). The machine authorizes the device and derives
             // the actor; the relay only admits the route shape.
             | ("POST", ["supervisor", "request"])
@@ -8923,6 +8927,26 @@ mod tests {
         assert!(!agent_control_mutation(
             &Method::GET,
             "/api/v1/sessions/host:pane-1/stop"
+        ));
+        // Supervisor bot management: each verb as POST only, the list as GET.
+        assert!(allowed_http_route(&Method::GET, "supervisor/bots"));
+        for route in [
+            "supervisor/bots",
+            "supervisor/bots/unhost",
+            "supervisor/bots/work/rename",
+            "supervisor/bots/work/host",
+            "supervisor/bots/work/move",
+            "supervisor/bots/work/delete",
+        ] {
+            assert!(allowed_http_route(&Method::POST, route), "POST {route}");
+            assert!(!allowed_http_route(&Method::DELETE, route), "{route}");
+        }
+        for route in ["supervisor/bots/work", "supervisor/bots/work/release"] {
+            assert!(!allowed_http_route(&Method::POST, route), "POST {route}");
+        }
+        assert!(!allowed_http_route(
+            &Method::GET,
+            "supervisor/bots/work/host"
         ));
         assert!(allowed_http_route(&Method::POST, "supervisor/start"));
         assert!(allowed_http_route(&Method::POST, "supervisor/request"));

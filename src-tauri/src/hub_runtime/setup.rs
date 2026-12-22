@@ -1068,7 +1068,7 @@ async fn setup_via_daemon(
     );
     let request = DaemonRequest::SupervisorSetup {
         request: action,
-        supervisor_id: None,
+        supervisor_id: crate::cli::supervisor_bots::named_bot().map(|bot| bot.to_string()),
     };
     match crate::cli::supervisor_goal::exchange_once(
         super::SUPERVISOR_SETUP_CAPABILITY,

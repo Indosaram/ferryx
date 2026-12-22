@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ferryx_calendar::{CalendarError, Registry};
-use ferryx_hub::HubConfig;
 
 use crate::browser::vault::keystore::{self, KeyStore, KeystoreError};
 
@@ -106,6 +105,11 @@ pub fn run_calendar_cli(args: &[String]) -> i32 {
 }
 
 pub fn run_secretary_cli(args: &[String]) -> i32 {
+    // It reads the hub database of the bot this machine hosts.
+    let args = match super::supervisor_bots::take_hosted_bot(args) {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
     let Some(command) = ferryx_hub::secretary::cli::parse(args.get(2..).unwrap_or_default()) else {
         eprintln!("{}", ferryx_hub::secretary::cli::USAGE);
         return 2;
@@ -118,11 +122,13 @@ pub fn run_secretary_cli(args: &[String]) -> i32 {
         }
     };
     runtime.block_on(async move {
-        let config = HubConfig::load().unwrap_or_default();
-        let path = config
-            .database_path
-            .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        let (_, path) = match super::supervisor_bots::hosted_database().await {
+            Ok(database) => database,
+            Err(refusal) => {
+                eprintln!("{}: {}", refusal.code, refusal.message);
+                return 1;
+            }
+        };
         if !path.exists() {
             eprintln!("hub database not found at {}", path.display());
             return 1;

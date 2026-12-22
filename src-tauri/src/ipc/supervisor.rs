@@ -1179,6 +1179,38 @@ pub async fn cmd_supervisor_action_undo(
     )
 }
 
+/// The account's supervisor bots, their holders and the bot this machine hosts, or one change to
+/// them: `action` is a `SupervisorBotsAction` (`{"action": "host", "supervisorId": "work"}`).
+/// The daemon runs it, so a switch goes on when the window that asked is closed.
+#[tauri::command]
+pub async fn cmd_supervisor_bots(
+    daemon_client: tauri::State<'_, Arc<DaemonClient>>,
+    request: crate::daemon::protocol::SupervisorBotsAction,
+) -> Result<serde_json::Value, IpcError> {
+    supervisor_bots(&daemon_client, request).await
+}
+
+async fn supervisor_bots(
+    daemon_client: &DaemonClient,
+    request: crate::daemon::protocol::SupervisorBotsAction,
+) -> Result<serde_json::Value, IpcError> {
+    // Peer operations have their own typed commands; the webview never names one here.
+    if matches!(
+        request,
+        crate::daemon::protocol::SupervisorBotsAction::Call { .. }
+    ) {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "a peer operation is not a supervisor bot action",
+        ));
+    }
+    control_result(
+        daemon_client
+            .send_request(DaemonRequest::SupervisorBots { request })
+            .await?,
+    )
+}
+
 /// The daemon's answer to `SupervisorHubStart`: whether this call started the hub, or `None`
 /// from an older daemon that does not know the request (an untyped error).
 fn hub_start_from(response: DaemonResponse) -> Result<Option<bool>, IpcError> {

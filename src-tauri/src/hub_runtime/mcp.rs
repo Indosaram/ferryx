@@ -25,11 +25,13 @@ pub(super) async fn ask_daemon_role() -> Option<Value> {
     role_of_answer(answer.ok()?)
 }
 
-/// The bot this process opened (read once from `supervisors.json`). Every request names it,
-/// `default` included, so a daemon that switched or unhosted since refuses; an older daemon
-/// ignores the field.
+/// The bot this process serves: `--bot`, else the hosted one (read once from
+/// `supervisors.json`). Every request names it, `default` included, so a daemon that switched or
+/// unhosted since refuses; an older daemon ignores the field.
 pub(super) fn opened_bot() -> Option<String> {
-    super::hosted_state().bot().map(ToString::to_string)
+    crate::cli::supervisor_bots::named_bot()
+        .or_else(|| super::hosted_state().bot().cloned())
+        .map(|bot| bot.to_string())
 }
 
 /// A `role` reply as a role value. "Not hosted" is a refusal, not an unanswered question.
@@ -229,9 +231,12 @@ pub(super) async fn forward_to_daemon(
             envelope,
             cli: true,
             mcp,
-            supervisor_id: mcp.then(opened_bot).flatten(),
+            supervisor_id: None,
         };
-        let exchange = crate::cli::supervisor_goal::exchange_once(
+        let bot = crate::cli::supervisor_bots::named_bot()
+            .or_else(|| mcp.then(|| super::hosted_state().bot().cloned()).flatten());
+        let exchange = crate::cli::supervisor_bots::exchange_for(
+            bot,
             SUPERVISOR_REQUEST_CAPABILITY,
             request,
             true,
@@ -265,8 +270,19 @@ pub(super) async fn forward_to_daemon(
     }
 }
 
-/// `ferryx-cli mcp` — a stdio MCP server over this machine's daemon.
-pub fn run_mcp() -> i32 {
+/// `ferryx-cli mcp [--bot <id>]` — a stdio MCP server over this machine's daemon, for the bot
+/// this machine hosts. For any other bot only `supervisor.request` works: the daemon sends it to
+/// the bot's holder, and every other supervisor tool answers `SUPERVISOR_NOT_HOSTED`.
+pub fn run_mcp(args: &[String]) -> i32 {
+    let extra = match crate::cli::supervisor_bots::take_bot(args) {
+        Ok(rest) => rest.get(2).map(|arg| format!("unexpected argument {arg}")),
+        Err(crate::agent_control::UsageError(message)) => Some(message),
+    };
+    if let Some(message) = extra {
+        eprintln!("ferryx mcp: {message}\nusage: ferryx-cli mcp [--bot <id>]");
+        return 2;
+    }
+    let requested = crate::cli::supervisor_bots::named_bot();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -288,7 +304,14 @@ pub fn run_mcp() -> i32 {
                 .await
                 .unwrap_or((true, false));
         // The bot whose database this process opens; the daemon must still host it.
-        let opened_bot = hosted.bot().cloned().unwrap_or_default();
+        let served = hosted
+            .bot()
+            .filter(|bot| requested.as_ref().is_none_or(|named| named == *bot));
+        let opened_bot = requested
+            .as_ref()
+            .or(served)
+            .cloned()
+            .unwrap_or_default();
         let ask = move || {
             let opened_bot = opened_bot.clone();
             async move {
@@ -296,11 +319,11 @@ pub fn run_mcp() -> i32 {
                 trusted_role(role, hosts_default)
             }
         };
-        let config = match hosted.bot() {
+        let config = match served {
             Some(bot) => load_hub_config_for(bot).unwrap_or_default(),
             None => HubConfig::default(),
         };
-        let (opened, standby) = match hosted.bot() {
+        let (opened, standby) = match served {
             Some(bot) => {
                 // The same database the daemon's hub opened: the config file path wins, then
                 // FERRYX_HUB_DB, then the hosted bot's default.
@@ -317,7 +340,7 @@ pub fn run_mcp() -> i32 {
             None => (
                 ferryx_hub::storage::memory().await,
                 Some(not_hosted_failure(
-                    &ferryx_hub::supervisor_home::SupervisorId::default(),
+                    &requested.unwrap_or_default(),
                     &hosted,
                 )),
             ),

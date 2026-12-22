@@ -8,10 +8,10 @@ use serde_json::Value;
 
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_OK};
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, SupervisorEngineAction, DAEMON_PROTOCOL_VERSION,
+    DaemonRequest, DaemonResponse, SupervisorEngineAction,
 };
 
-pub const SUPERVISOR_ENGINE_USAGE: &str = "usage: ferryx-cli supervisor engine status [--json]\n       ferryx-cli supervisor engine assess (--prompt <text> | --goal <goalId>) [--json]";
+pub const SUPERVISOR_ENGINE_USAGE: &str = "usage: ferryx-cli supervisor engine status [--json]\n       ferryx-cli supervisor engine assess (--prompt <text> | --goal <goalId>) [--json]\n  --bot <id> (or FERRYX_SUPERVISOR_BOT) names the supervisor bot; without it the one this machine hosts";
 
 /// How long one engine action may take: an assessment is one bounded engine turn (600s by
 /// default) behind a possible engine launch.
@@ -69,100 +69,24 @@ pub fn engine_outcome_of(response: DaemonResponse) -> (Value, i32) {
 /// Send one engine action to the running daemon, gated on `supervisorEngineV1` so an older
 /// daemon never receives a request it cannot parse.
 pub async fn request_engine(action: SupervisorEngineAction) -> (Value, i32) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let stream = match super::supervisor_goal::connect_daemon().await {
-        Ok(stream) => stream,
-        Err(failed) => return failed,
+    let mutates = false;
+    let request = DaemonRequest::SupervisorEngine {
+        request: action,
+        supervisor_id: None,
     };
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
-    async fn exchange<R, W>(
-        reader: &mut BufReader<R>,
-        writer: &mut W,
-        request: &DaemonRequest,
-    ) -> Result<DaemonResponse, String>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-        W: tokio::io::AsyncWrite + Unpin,
-    {
-        let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
-        line.push('\n');
-        writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| error.to_string())?;
-        writer.flush().await.map_err(|error| error.to_string())?;
-        let mut response = String::new();
-        if reader
-            .read_line(&mut response)
-            .await
-            .map_err(|error| error.to_string())?
-            == 0
-        {
-            return Err("the daemon closed the connection".into());
-        }
-        serde_json::from_str(response.trim())
-            .map_err(|error| format!("unreadable daemon response: {error}"))
-    }
-    let handshake = DaemonRequest::Handshake {
-        version: DAEMON_PROTOCOL_VERSION,
-        token: crate::daemon::client::read_transport_token(),
-    };
-    match exchange(&mut reader, &mut write_half, &handshake).await {
-        Ok(DaemonResponse::HandshakeOk { .. }) => {}
-        Ok(DaemonResponse::ProtocolMismatch { .. }) => {
-            return failure("UNSUPPORTED", "the daemon speaks another protocol version")
-        }
-        Ok(other) => {
-            return failure(
-                "UNSUPPORTED",
-                &format!("unexpected handshake response: {other:?}"),
-            )
-        }
-        Err(message) => return failure("INTERNAL", &message),
-    }
-    let required = crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY;
-    match exchange(
-        &mut reader,
-        &mut write_half,
-        &DaemonRequest::GetCapabilities,
-    )
-    .await
-    {
-        Ok(DaemonResponse::CapabilitiesOk { capabilities })
-            if capabilities.iter().any(|known| known == required) => {}
-        Ok(DaemonResponse::CapabilitiesOk { .. }) => {
-            return failure(
-                "UNSUPPORTED",
-                &format!("this daemon does not advertise {required}"),
-            )
-        }
-        Ok(other) => {
-            return failure(
-                "INTERNAL",
-                &format!("unexpected capabilities response: {other:?}"),
-            )
-        }
-        Err(message) => return failure("INTERNAL", &message),
-    }
-    match exchange(
-        &mut reader,
-        &mut write_half,
-        &DaemonRequest::SupervisorEngine {
-            request: action,
-            supervisor_id: None,
-        },
-    )
-    .await
-    {
+    let bot = super::supervisor_bots::named_bot();
+    let capability = crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY;
+    match super::supervisor_bots::exchange_for(bot, capability, request, mutates).await {
         Ok(response) => engine_outcome_of(response),
-        Err(message) => failure("INTERNAL", &message),
+        Err(failed) => failed,
     }
 }
 
 /// Run `ferryx-cli supervisor engine ...`: print one JSON value on stdout and return the exit code.
 pub fn run_supervisor_engine_cli(args: &[String]) -> i32 {
-    let (value, code) = match parse_supervisor_engine_cli(args) {
+    let parsed = super::supervisor_bots::take_bot(args)
+        .and_then(|args| parse_supervisor_engine_cli(&args));
+    let (value, code) = match parsed {
         Err(UsageError(message)) => {
             let (value, _) = failure("INVALID_REQUEST", &message);
             (value, EXIT_INVALID)

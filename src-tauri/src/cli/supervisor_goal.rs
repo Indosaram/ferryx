@@ -33,11 +33,11 @@ use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::{GoalMode, SqlitePool};
 use ferryx_hub::supervisor::settings::{self, AssistantSettings};
 
-pub const SUPERVISOR_USAGE: &str = "usage: ferryx-cli supervisor goal set <lane> (--requirement <id>|<text>|<verifier>)... [--requirements-json <json>] [--mode <off|supervised|full>] [--turn-limit <n>] [--json]\n       ferryx-cli supervisor goal show <lane> [--json]\n       ferryx-cli supervisor goal mode <lane> <off|supervised|full> [--json]\n       ferryx-cli supervisor goal approve <lane> [--json]\n       ferryx-cli supervisor goal discard <lane> [--json]\n       ferryx-cli supervisor goal accept-revision <id> [--json]\n       ferryx-cli supervisor goal reject-revision <id> [--json]";
+pub const SUPERVISOR_USAGE: &str = "usage: ferryx-cli supervisor goal set <lane> (--requirement <id>|<text>|<verifier>)... [--requirements-json <json>] [--mode <off|supervised|full>] [--turn-limit <n>] [--json]\n       ferryx-cli supervisor goal show <lane> [--json]\n       ferryx-cli supervisor goal mode <lane> <off|supervised|full> [--json]\n       ferryx-cli supervisor goal approve <lane> [--json]\n       ferryx-cli supervisor goal discard <lane> [--json]\n       ferryx-cli supervisor goal accept-revision <id> [--json]\n       ferryx-cli supervisor goal reject-revision <id> [--json]\n  --bot <id> (or FERRYX_SUPERVISOR_BOT) names the supervisor bot; without it the one this machine hosts";
 
-pub const SETUP_USAGE: &str = "usage: ferryx-cli supervisor setup --owner <principal> --project <name> --repo-identity <id> --host <host-id> --git-common-dir <absolute dir> [--remote] [--json]\n  --remote: --host is a paired host (not local) and --git-common-dir is its absolute <repo>/.git, stored as given";
+pub const SETUP_USAGE: &str = "usage: ferryx-cli supervisor setup --owner <principal> --project <name> --repo-identity <id> --host <host-id> --git-common-dir <absolute dir> [--remote] [--json]\n  --remote: --host is a paired host (not local) and --git-common-dir is its absolute <repo>/.git, stored as given\n  --bot <id> (or FERRYX_SUPERVISOR_BOT) names the supervisor bot; without it the one this machine hosts";
 
-pub const ASSISTANT_USAGE: &str = "usage: ferryx-cli supervisor assistant [--enabled on|off] [--brief-times HH:MM,HH:MM] [--max-interrupts <n>] [--max-wakes <n>] [--json]\n       ferryx-cli supervisor assistant record <project> [--all] [--json]\n  with no flag it prints the project assistant's settings; --brief-times '' leaves only the morning brief\n  record: <project> is a project id or name; --all adds the entries closed in the last 30 days";
+pub const ASSISTANT_USAGE: &str = "usage: ferryx-cli supervisor assistant [--enabled on|off] [--brief-times HH:MM,HH:MM] [--max-interrupts <n>] [--max-wakes <n>] [--json]\n       ferryx-cli supervisor assistant record <project> [--all] [--json]\n  with no flag it prints the project assistant's settings; --brief-times '' leaves only the morning brief\n  record: <project> is a project id or name; --all adds the entries closed in the last 30 days\n  --bot <id> (or FERRYX_SUPERVISOR_BOT) names the supervisor bot; without it the one this machine hosts";
 
 /// The arguments of `ferryx-cli supervisor setup`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -369,15 +369,12 @@ fn run_setup_cli(args: &[String]) -> i32 {
     code
 }
 
-/// The hub database `ferryx-cli mcp` and the daemon's hub open: the config file path wins, then
-/// FERRYX_HUB_DB, then the default. Its directory is created when missing.
+/// The hub database `ferryx-cli mcp` and the daemon's hub open for the bot this machine hosts:
+/// the config file path wins, then FERRYX_HUB_DB, then that bot's default. Its directory is created when missing.
 async fn open_hub_pool() -> Result<SqlitePool, (Value, i32)> {
-    let config = ferryx_hub::HubConfig::load()
-        .map_err(|error| failure("INVALID_REQUEST", &format!("hub config: {error}")))?;
-    let path = config
-        .database_path
-        .clone()
-        .unwrap_or_else(ferryx_hub::hub::default_database_path);
+    let (_, path) = super::supervisor_bots::hosted_database()
+        .await
+        .map_err(|refusal| failure(&refusal.code, &refusal.message))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             failure(
@@ -748,6 +745,12 @@ pub fn outcome_of(response: DaemonResponse) -> (Value, i32) {
 #[cfg(unix)]
 pub(super) async fn connect_daemon() -> Result<tokio::net::UnixStream, (Value, i32)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    #[cfg(test)]
+    if let Some(socket) = super::supervisor_bots::test_daemon_socket() {
+        return Ok(tokio::net::UnixStream::connect(socket)
+            .await
+            .expect("the test's daemon socket"));
+    }
     let path = crate::daemon::server::get_socket_path();
     let not_running = || {
         let (value, _) = failure(
@@ -791,101 +794,34 @@ pub(super) async fn connect_daemon() -> Result<tokio::net::TcpStream, (Value, i3
 /// never receives a request it cannot parse. A lost answer to a mutation is
 /// OPERATION_OUTCOME_UNKNOWN and is not sent again.
 pub async fn request_goal(action: SupervisorGoalAction) -> (Value, i32) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let stream = match connect_daemon().await {
-        Ok(stream) => stream,
-        Err(failed) => return failed,
-    };
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
-    async fn exchange<R, W>(
-        reader: &mut BufReader<R>,
-        writer: &mut W,
-        request: &DaemonRequest,
-    ) -> Result<DaemonResponse, String>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-        W: tokio::io::AsyncWrite + Unpin,
-    {
-        let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
-        line.push('\n');
-        writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| error.to_string())?;
-        writer.flush().await.map_err(|error| error.to_string())?;
-        let mut response = String::new();
-        if reader
-            .read_line(&mut response)
-            .await
-            .map_err(|error| error.to_string())?
-            == 0
-        {
-            return Err("the daemon closed the connection".into());
-        }
-        serde_json::from_str(response.trim())
-            .map_err(|error| format!("unreadable daemon response: {error}"))
-    }
-    let handshake = DaemonRequest::Handshake {
-        version: DAEMON_PROTOCOL_VERSION,
-        token: crate::daemon::client::read_transport_token(),
-    };
-    match exchange(&mut reader, &mut write_half, &handshake).await {
-        Ok(DaemonResponse::HandshakeOk { .. }) => {}
-        Ok(DaemonResponse::ProtocolMismatch { .. }) => {
-            return failure("UNSUPPORTED", "the daemon speaks another protocol version")
-        }
-        Ok(other) => {
-            return failure(
-                "UNSUPPORTED",
-                &format!("unexpected handshake response: {other:?}"),
-            )
-        }
-        Err(message) => return failure("INTERNAL", &message),
-    }
-    let required = crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY;
-    match exchange(
-        &mut reader,
-        &mut write_half,
-        &DaemonRequest::GetCapabilities,
-    )
-    .await
-    {
-        Ok(DaemonResponse::CapabilitiesOk { capabilities })
-            if capabilities.iter().any(|known| known == required) => {}
-        Ok(DaemonResponse::CapabilitiesOk { .. }) => {
-            return failure(
-                "UNSUPPORTED",
-                &format!("this daemon does not advertise {required}"),
-            )
-        }
-        Ok(other) => {
-            return failure(
-                "INTERNAL",
-                &format!("unexpected capabilities response: {other:?}"),
-            )
-        }
-        Err(message) => return failure("INTERNAL", &message),
-    }
     let mutates = action.mutates();
-    match exchange(
-        &mut reader,
-        &mut write_half,
-        &DaemonRequest::SupervisorGoal {
-            request: action,
-            supervisor_id: None,
-        },
-    )
-    .await
-    {
+    let request = DaemonRequest::SupervisorGoal {
+        request: action,
+        supervisor_id: None,
+    };
+    let bot = super::supervisor_bots::named_bot();
+    let capability = crate::hub_runtime::SUPERVISOR_GOAL_CAPABILITY;
+    match super::supervisor_bots::exchange_for(bot, capability, request, mutates).await {
         Ok(response) => outcome_of(response),
-        Err(message) if mutates => failure("OPERATION_OUTCOME_UNKNOWN", &message),
-        Err(message) => failure("INTERNAL", &message),
+        Err(failed) => failed,
     }
 }
 
 /// Run `ferryx-cli supervisor ...`: print one JSON value on stdout and return the exit code.
 pub fn run_supervisor_cli(args: &[String]) -> i32 {
+    if args.get(2).map(String::as_str) == Some("bots") {
+        let (value, code) = super::supervisor_bots::bots_cli(args);
+        println!("{value}");
+        return code;
+    }
+    let args = match super::supervisor_bots::take_bot(args) {
+        Ok(args) => args,
+        Err(UsageError(message)) => {
+            println!("{}", failure("INVALID_REQUEST", &message).0);
+            return EXIT_INVALID;
+        }
+    };
+    let args = args.as_slice();
     if args.get(2).map(String::as_str) == Some("setup") {
         return run_setup_cli(args);
     }

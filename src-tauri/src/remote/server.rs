@@ -15200,6 +15200,24 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/supervisor/start", post(supervisor_api::http_start))
         .route(
+            "/api/v1/supervisor/bots",
+            get(supervisor_api::bots::http_list)
+                .post(supervisor_api::bots::http_create)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+        )
+        .route(
+            "/api/v1/supervisor/bots/unhost",
+            post(supervisor_api::bots::http_unhost),
+        )
+        .route(
+            "/api/v1/supervisor/bots/{id}/{verb}",
+            post(supervisor_api::bots::http_change).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        .route(
             "/api/v1/supervisor/release-to",
             post(supervisor_api::http_release_to).layer(axum::extract::DefaultBodyLimit::max(
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,

@@ -39,6 +39,8 @@ pub(crate) const SUPERVISOR_CHAT_PEER_CAPABILITY: &str = "supervisorChatPeerV1";
 /// (`POST supervisor/peer/memory-sync`, end-to-end only; `remote/supervisor_memory_peer_api.rs`).
 pub(crate) const SUPERVISOR_MEMORY_SYNC_CAPABILITY: &str = "supervisorMemorySyncV1";
 
+#[path = "supervisor_bots_api.rs"]
+pub(crate) mod bots;
 #[path = "supervisor_peer_api.rs"]
 pub(crate) mod peer;
 

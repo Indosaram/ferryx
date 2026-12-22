@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_OK, EXIT_REFUSED};
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 
-pub const REQUEST_USAGE: &str = "usage: ferryx-cli supervisor request --json <file|->";
+pub const REQUEST_USAGE: &str = "usage: ferryx-cli supervisor request --json <file|->\n  --bot <id> (or FERRYX_SUPERVISOR_BOT) names the supervisor bot; without it the one this machine hosts";
 
 /// The envelope file named by `ferryx-cli supervisor request --json <file>`.
 pub fn parse_request_cli(args: &[String]) -> Result<String, UsageError> {
@@ -86,7 +86,8 @@ pub fn run_request_cli(args: &[String]) -> i32 {
                 };
                 match tokio::time::timeout(
                     super::supervisor_goal::GOAL_CLI_TIMEOUT,
-                    super::supervisor_goal::exchange_once(
+                    super::supervisor_bots::exchange_for(
+                        super::supervisor_bots::named_bot(),
                         crate::hub_runtime::SUPERVISOR_REQUEST_CAPABILITY,
                         request,
                         true,

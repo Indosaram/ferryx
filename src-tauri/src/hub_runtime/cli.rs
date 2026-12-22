@@ -5,6 +5,12 @@ use super::*;
 /// They do not restart the daemon, so live PTY sessions stay up.
 /// The report is row counts only.
 pub fn run_hub_cli(args: &[String]) -> i32 {
+    // Every hub command works on the hub of the bot this machine hosts, or asks its daemon to.
+    let args = match crate::cli::supervisor_bots::take_hosted_bot(args) {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
+    let args = args.as_slice();
     let mut source = None;
     let mut cwd = None;
     let mut record_as = None;
@@ -43,6 +49,7 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
             eprintln!("       ferryx hub lease reset-capability");
             eprintln!("       ferryx hub move-here [--force [--confirm]] [--replace-local]");
             eprintln!("       ferryx hub adopt-archived [--goal <id> | --all]");
+            eprintln!("       every command takes --bot <id>, which must be the bot this machine hosts");
             return 2;
         }
     }
@@ -611,7 +618,7 @@ pub(super) fn hub_move_here_cli(args: &[String]) -> i32 {
     let request = DaemonRequest::SupervisorMoveHere {
         force: force && confirm,
         replace_local,
-        supervisor_id: None,
+        supervisor_id: crate::cli::supervisor_bots::named_bot().map(|bot| bot.to_string()),
     };
     match runtime.block_on(DaemonClient::new().send_request(request)) {
         Ok(DaemonResponse::SupervisorMoveHereOk { moved: true }) => {

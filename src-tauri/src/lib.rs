@@ -2840,6 +2840,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::agent_control_settings::cmd_agent_control_set,
         ipc::agent_control_settings::cmd_agent_control_enable_owner,
         ipc::supervisor::cmd_supervisor_goal,
+        ipc::supervisor::cmd_supervisor_bots,
         ipc::supervisor::cmd_supervisor_request,
         ipc::supervisor::cmd_supervisor_adopt_archived,
         ipc::supervisor::cmd_supervisor_adoptable,

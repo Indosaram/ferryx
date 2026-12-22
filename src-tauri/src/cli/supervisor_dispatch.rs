@@ -20,11 +20,11 @@ use serde_json::Value;
 
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_OK, EXIT_REFUSED};
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, SupervisorDispatchAction, DAEMON_PROTOCOL_VERSION,
+    DaemonRequest, DaemonResponse, SupervisorDispatchAction,
 };
 use ferryx_hub::supervisor::admission::SubmitWork;
 
-pub const DISPATCH_USAGE: &str = "usage: ferryx-cli supervisor submit --request-file <json> [--host <host-id>] [--session <session-id>] [--json]\n       ferryx-cli supervisor dispatch status --goal <goal-id> [--json]\n  request file: {\"messageId\": <dedupe id>, \"body\": <the owner's request>, \"work\": <submit_work arguments>}";
+pub const DISPATCH_USAGE: &str = "usage: ferryx-cli supervisor submit --request-file <json> [--host <host-id>] [--session <session-id>] [--json]\n       ferryx-cli supervisor dispatch status --goal <goal-id> [--json]\n  request file: {\"messageId\": <dedupe id>, \"body\": <the owner's request>, \"work\": <submit_work arguments>}\n  --bot <id> (or FERRYX_SUPERVISOR_BOT) names the supervisor bot; without it the one this machine hosts";
 
 /// A submit may wait on the daemon's write lock; a status read is quick.
 const DISPATCH_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -184,96 +184,16 @@ pub fn dispatch_outcome_of(response: DaemonResponse) -> (Value, i32) {
 /// Send one dispatch action to the running daemon, gated on `supervisorDispatchV1`. A lost
 /// answer to a submit is OPERATION_OUTCOME_UNKNOWN and is not sent again.
 pub async fn request_dispatch(action: SupervisorDispatchAction) -> (Value, i32) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let stream = match super::supervisor_goal::connect_daemon().await {
-        Ok(stream) => stream,
-        Err(failed) => return failed,
-    };
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
-    async fn exchange<R, W>(
-        reader: &mut BufReader<R>,
-        writer: &mut W,
-        request: &DaemonRequest,
-    ) -> Result<DaemonResponse, String>
-    where
-        R: tokio::io::AsyncRead + Unpin,
-        W: tokio::io::AsyncWrite + Unpin,
-    {
-        let mut line = serde_json::to_string(request).map_err(|error| error.to_string())?;
-        line.push('\n');
-        writer
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|error| error.to_string())?;
-        writer.flush().await.map_err(|error| error.to_string())?;
-        let mut response = String::new();
-        if reader
-            .read_line(&mut response)
-            .await
-            .map_err(|error| error.to_string())?
-            == 0
-        {
-            return Err("the daemon closed the connection".into());
-        }
-        serde_json::from_str(response.trim())
-            .map_err(|error| format!("unreadable daemon response: {error}"))
-    }
-    let handshake = DaemonRequest::Handshake {
-        version: DAEMON_PROTOCOL_VERSION,
-        token: crate::daemon::client::read_transport_token(),
-    };
-    match exchange(&mut reader, &mut write_half, &handshake).await {
-        Ok(DaemonResponse::HandshakeOk { .. }) => {}
-        Ok(DaemonResponse::ProtocolMismatch { .. }) => {
-            return failure("UNSUPPORTED", "the daemon speaks another protocol version")
-        }
-        Ok(other) => {
-            return failure(
-                "UNSUPPORTED",
-                &format!("unexpected handshake response: {other:?}"),
-            )
-        }
-        Err(message) => return failure("INTERNAL", &message),
-    }
-    let required = crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY;
-    match exchange(
-        &mut reader,
-        &mut write_half,
-        &DaemonRequest::GetCapabilities,
-    )
-    .await
-    {
-        Ok(DaemonResponse::CapabilitiesOk { capabilities })
-            if capabilities.iter().any(|known| known == required) => {}
-        Ok(DaemonResponse::CapabilitiesOk { .. }) => {
-            return failure(
-                "UNSUPPORTED",
-                &format!("this daemon does not advertise {required}"),
-            )
-        }
-        Ok(other) => {
-            return failure(
-                "INTERNAL",
-                &format!("unexpected capabilities response: {other:?}"),
-            )
-        }
-        Err(message) => return failure("INTERNAL", &message),
-    }
     let mutates = action.mutates();
-    match exchange(
-        &mut reader,
-        &mut write_half,
-        &DaemonRequest::SupervisorDispatch {
-            request: action,
-            supervisor_id: None,
-        },
-    )
-    .await
-    {
+    let request = DaemonRequest::SupervisorDispatch {
+        request: action,
+        supervisor_id: None,
+    };
+    let bot = super::supervisor_bots::named_bot();
+    let capability = crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY;
+    match super::supervisor_bots::exchange_for(bot, capability, request, mutates).await {
         Ok(response) => dispatch_outcome_of(response),
-        Err(message) if mutates => failure("OPERATION_OUTCOME_UNKNOWN", &message),
-        Err(message) => failure("INTERNAL", &message),
+        Err(failed) => failed,
     }
 }
 
