@@ -1222,14 +1222,7 @@ pub mod tests {
         assert_eq!(diff_browser, Err(DriverClaimError::DriverBusy));
 
         // Original lease identity must remain intact.
-        assert!(broker.is_active_driver(
-            "dev1",
-            "conn1",
-            "sub1",
-            "b1",
-            initial.lease_epoch,
-            now
-        ));
+        assert!(broker.is_active_driver("dev1", "conn1", "sub1", "b1", initial.lease_epoch, now));
 
         // Exact 4-field match renews in place keeping the same lease_epoch.
         let renewed = broker
@@ -1238,6 +1231,8 @@ pub mod tests {
         assert_eq!(renewed.lease_epoch, initial.lease_epoch);
         assert_eq!(renewed.connection_id, "conn1");
         assert_eq!(renewed.browser_id, "b1");
+    }
+
     /// Regression test for #72 (TLA+ BrowserAdmissionCapture: NoCaptureWithZeroViewersWhenQuiescent).
     /// Concurrent subscribe/unsubscribe/pause/stall transitions must serialize `capture_tx.send`
     /// under `viewers` lock so the receiver observes strictly alternating transitions matching
@@ -1310,7 +1305,10 @@ pub mod tests {
 
         done.store(true, std::sync::atomic::Ordering::Release);
         let (last_state, transitions) = receiver.join().unwrap();
-        assert!(transitions >= 2, "expected capture transitions to be observed");
+        assert!(
+            transitions >= 2,
+            "expected capture transitions to be observed"
+        );
         assert!(
             !last_state,
             "last observed capture_tx state must be false when quiescent with zero viewers"

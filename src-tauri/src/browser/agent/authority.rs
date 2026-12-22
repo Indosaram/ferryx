@@ -936,11 +936,7 @@ impl AuthorityState {
         browser_id: &str,
         now: Instant,
     ) -> Result<(u64, Duration), AuthorityError> {
-        match self.standing(&controller) {
-            ControllerStanding::Active { .. } => {}
-            ControllerStanding::Revoked => return Err(AuthorityError::Revoked { controller }),
-            ControllerStanding::Unpaired => return Err(AuthorityError::PairingRequired),
-        }
+        self.require_active(controller)?;
         self.expire(now);
         if self.reclaimed.contains(browser_id) {
             return Err(AuthorityError::TabLeaseReclaimed);
@@ -2672,6 +2668,9 @@ mod tests {
         assert!(!state.has_grant(&id2, ORIGIN, GrantScope::Read));
         assert!(state.one_shot.get(&id2).is_none_or(HashSet::is_empty));
         assert!(state.session_native.get(&id2).is_none_or(HashSet::is_empty));
+    }
+
+    #[test]
     fn claim_tab_lease_rejects_revoked_and_unpaired_controllers() {
         let now = Instant::now();
         let mut state = AuthorityState::default();

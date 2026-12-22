@@ -2056,20 +2056,15 @@ mod tests {
     fn rollback_and_remove_all_refuse_when_install_guard_is_held() {
         let _serial = INSTALL_SERIAL.lock();
         let data = tempfile::tempdir().expect("tempdir");
-        let v1 =
-            unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
-        let v2 =
-            unpack(&zip_of(&[("engine.exe", b"v2")]), data.path(), "engine.exe").expect("v2");
+        let v1 = unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
+        let v2 = unpack(&zip_of(&[("engine.exe", b"v2")]), data.path(), "engine.exe").expect("v2");
 
         // While an install holds InstallGuard (e.g. inside activate()/prune()), neither rollback()
         // nor remove_all() may swap pointers or delete the active directory.
         let guard = InstallGuard::acquire().expect("guard");
         assert_eq!(rollback(data.path(), "engine.exe"), Err(InstallError::Busy));
         assert_eq!(active_dir(data.path()), Some(v2.clone()));
-        assert_eq!(
-            rollback_target(data.path(), "engine.exe"),
-            Some(v1.clone())
-        );
+        assert_eq!(rollback_target(data.path(), "engine.exe"), Some(v1.clone()));
 
         assert_eq!(remove_all(data.path()), Err(InstallError::Busy));
         assert!(v2.exists() && v1.exists());
