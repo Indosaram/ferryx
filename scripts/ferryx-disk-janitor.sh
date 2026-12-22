@@ -52,14 +52,15 @@ fi
 # incremental/<crate>-<hash> directories, all of them recent. Prints the ones of this
 # incremental directory beyond the newest 2 per crate, or beyond the newest 1 when its
 # filesystem has less than 30 GB free. Only incremental: cargo rebuilds a lost session, while
-# same-named deps/ and build/ entries can be different live versions of one crate.
+# same-named deps/ and build/ entries can be different live versions of one crate. Build scripts
+# are skipped: every package's is named build_script_build.
 fx_stale_variants() {
   [ -d "$1" ] || return 0
   fx_keep=2
   fx_free=$(df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}')
   [ "${fx_free:-31457280}" -lt 31457280 ] && fx_keep=1
   ls -1t "$1" | awk -v keep="$fx_keep" -v dir="$1" \
-    '{ crate = $0; if (sub(/-[0-9a-z]+$/, "", crate) && ++seen[crate] > keep) print dir "/" $0 }'
+    '{ crate = $0; if (sub(/-[0-9a-z]+$/, "", crate) && crate !~ /^build_script_/ && ++seen[crate] > keep) print dir "/" $0 }'
 }
 # fx-variants end
 

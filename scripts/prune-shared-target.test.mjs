@@ -160,3 +160,11 @@ test("leaves a target alone while a process names it relative to its cwd", linux
   assert.match(r.stderr, /is used by pid/);
   assert.equal(existsSync(paths.oldIncremental), true);
 });
+
+test("does not count build scripts of different packages as variants of one crate", linuxOnly, t => {
+  const { run, variants } = target(t);
+  const scripts = variants("build_script_build-1a", "build_script_build-1b", "build_script_build-1c");
+  const r = run({ freeGb: 29 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(scripts.map(existsSync), [true, true, true]);
+});
