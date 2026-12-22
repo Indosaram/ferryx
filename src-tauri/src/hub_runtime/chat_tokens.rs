@@ -282,6 +282,10 @@ pub(super) fn install_enrollment() {
 
 /// The hosted bot's check, `None` when its tokens need no confirmation.
 fn hosted_check() -> Option<Check> {
+    // A test that opens the hub must not write claims under the developer's home.
+    if cfg!(test) {
+        return None;
+    }
     let bot = super::hosted_bot()?;
     if !chat_gate::needs_check(&bot) {
         return None;

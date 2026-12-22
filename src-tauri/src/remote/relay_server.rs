@@ -19367,7 +19367,8 @@ mod tests {
                 LEASE_T0,
             )
         };
-        let claim = |supervisor_id: &str| send("owned-machine", supervisor_id, token.clone(), false);
+        let claim =
+            |supervisor_id: &str| send("owned-machine", supervisor_id, token.clone(), false);
         assert_eq!(claim("default").outcome, SupervisorBotOutcome::Ok);
         let refused = claim("work");
         assert_eq!(refused.outcome, SupervisorBotOutcome::Refused);

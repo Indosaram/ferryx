@@ -380,6 +380,7 @@ async fn a_rejected_token_is_claimed_and_a_waiting_send_goes_on() {
     let (check, transport) = (work.check(), work.transport.clone());
     let (_published, changes) = watch::channel(0);
     let gate = work.gate.clone();
+    let mut first_round = gate.subscribe_rounds();
     let following = tokio::spawn({
         let gate = gate.clone();
         async move {
@@ -393,6 +394,10 @@ async fn a_rejected_token_is_claimed_and_a_waiting_send_goes_on() {
         }
     });
     // Added while running, after the loop's first round read the old value.
+    tokio::time::timeout(BOUND, first_round.changed())
+        .await
+        .unwrap()
+        .unwrap();
     work.set(&[(BOT, "xoxb-added")]);
     let held = || work.read("slack", "xoxb-added").is_none();
     let waited = settle_with(&work.gate, chat_gate::SLACK, held, &work.bot, BOUND).await;
