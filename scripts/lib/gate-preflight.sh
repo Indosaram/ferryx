@@ -158,8 +158,59 @@ fx_checkout_workspace_root() {
   printf '%s\n' "$top"
 }
 
+# Package names of every manifest inside a workspace root, the root package included.
+fx_checkout_packages() {
+  find "$1" \( -name target -o -name node_modules -o -name .git \) -prune -o -name Cargo.toml -print |
+    while IFS= read -r m; do
+      sed -n '/^\[package\]/,/^\[[^p]/s/^name *= *"\([^"]*\)".*/\1/p' "$m" | head -n 1
+    done
+}
+
+# Files under target $1 that belong to the fingerprints of the packages in root $2 (debug, release
+# and --target profiles, both build-dir layouts), narrowed by the remaining find arguments.
+fx_checkout_fingerprints() {
+  local tdir="$1" root="$2" name d
+  shift 2
+  local -a dirs=() match=()
+  for d in "$tdir"/*/.fingerprint "$tdir"/*/*/.fingerprint "$tdir"/*/build "$tdir"/*/*/build; do
+    [ -d "$d" ] && dirs+=("$d")
+  done
+  for name in $(fx_checkout_packages "$root"); do
+    [ ${#match[@]} -eq 0 ] || match+=(-o)
+    match+=(-path "*/.fingerprint/$name-????????????????/*" -o -path "*/build/$name/????????????????/*")
+  done
+  [ ${#dirs[@]} -gt 0 ] && [ ${#match[@]} -gt 0 ] || return 0
+  find "${dirs[@]}" -type f \( "${match[@]}" \) "$@" 2>/dev/null
+}
+
+# True when marker $2 (in target $1) names root $3 and nothing has written those packages since:
+# a build that bypassed this wrapper leaves fingerprints newer than the record.
+fx_checkout_trusted() {
+  [ "$(cat "$2" 2>/dev/null)" = "$3" ] && [ -z "$(fx_checkout_fingerprints "$1" "$3" -newer "$2" -print | head -n 1)" ]
+}
+
+# Whether a cargo config that applies from directory $1 names a target directory.
+fx_checkout_config_sets_target() {
+  local d="$1" f
+  while :; do
+    for f in "$d/.cargo/config.toml" "$d/.cargo/config"; do
+      [ -f "$f" ] && grep -Eq '^[[:space:]]*(build\.)?target-dir[[:space:]]*=' "$f" && return 0
+    done
+    [ -n "$d" ] && [ "$d" != "/" ] || break
+    d=$(dirname "$d")
+  done
+  for f in "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config"; do
+    [ -f "$f" ] && grep -Eq '^[[:space:]]*(build\.)?target-dir[[:space:]]*=' "$f" && return 0
+  done
+  return 1
+}
+
 fx_checkout_touch() {
   local root="$1" rel="$2" tdir="$3" m
+  # A build script's binary and output are shared by checkouts too, whatever it asks cargo to
+  # watch, so drop its fingerprints: it is compiled and run again from this checkout.
+  fx_checkout_fingerprints "$tdir" "$root" \( -name 'build-script-*' -o -name 'run-build-script-*' \) \
+    -exec rm -f {} + || return 1
   # src-tauri's own package depends on crates outside its root, so its hash already differs per
   # checkout and keeps its incremental state; only the crates vendored inside the root collide.
   if [ "$rel" = "src-tauri" ] && grep -Eq '^[^#]*path *= *"\.\./' "$root/Cargo.toml"; then
@@ -231,7 +282,16 @@ fx_fresh_cargo() {
   repo=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || repo=$(dirname "$root")
   rel=${root#"$repo"/}
   [ "$rel" != "$root" ] || rel="."
-  tdir=${tdir:-${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$root/target}}}
+  tdir=${tdir:-${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-}}}
+  if [ -z "$tdir" ] && fx_checkout_config_sets_target "$wd"; then
+    tdir=$(cd "$wd" && "$real" metadata --no-deps --format-version 1 --manifest-path "$manifest" 2>/dev/null |
+      sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+    if [ -z "$tdir" ]; then
+      echo "preflight: a cargo config sets target-dir and cargo metadata could not resolve it; pass --target-dir or CARGO_TARGET_DIR" >&2
+      return 1
+    fi
+  fi
+  tdir=${tdir:-$root/target}
   [ "${tdir#/}" != "$tdir" ] || tdir="$wd/$tdir"
   marker="$tdir/.fx-checkout.$(printf '%s' "$rel" | tr '/' '_')"
 
@@ -239,17 +299,30 @@ fx_fresh_cargo() {
   case ":${FERRYX_CHECKOUT_HELD:-}:" in
     *":$marker=$root:"*) "$real" "$@"; return ;;
   esac
-  if [ "$(cat "$marker" 2>/dev/null)" != "$root" ]; then
+  if ! fx_checkout_trusted "$tdir" "$marker" "$root"; then
     rm -f "$marker"
     fx_checkout_touch "$root" "$rel" "$tdir" || {
       echo "preflight: could not touch sources under $root; refusing to build a possibly stale target" >&2
       return 1
     }
   fi
+  # This run also builds packages recorded by this checkout's other workspaces (path dependencies);
+  # records that are trustworthy now stay so after it.
+  local m other
+  local -a siblings=()
+  for m in "$tdir"/.fx-checkout.*; do
+    [ -f "$m" ] && [ "$m" != "$marker" ] || continue
+    other=$(cat "$m")
+    case "$other" in "$repo"|"$repo"/*) fx_checkout_trusted "$tdir" "$m" "$other" && siblings+=("$m") ;; esac
+  done
   FERRYX_CHECKOUT_HELD="${FERRYX_CHECKOUT_HELD:-}:$marker=$root" "$real" "$@" || rc=$?
   if [ "$rc" -eq 0 ]; then
     mkdir -p "$tdir" && printf '%s\n' "$root" >"$marker"
+  else
+    # Kept only if it named this checkout: what the failed run wrote is this checkout's too.
+    touch -c "$marker"
   fi
+  [ ${#siblings[@]} -eq 0 ] || touch -c "${siblings[@]}"
   return "$rc"
 }
 
@@ -650,6 +723,10 @@ fx_preflight_install_shim() {
     fx_preflight_run_fmt
     fx_preflight_tree_sig
     fx_checkout_workspace_root
+    fx_checkout_packages
+    fx_checkout_fingerprints
+    fx_checkout_trusted
+    fx_checkout_config_sets_target
     fx_checkout_touch
     fx_rustc_wrapper
     fx_fresh_cargo

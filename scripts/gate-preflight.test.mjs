@@ -1,8 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+
+// A gate runs this suite with the wrapper's own variables and exported function set.
+for (const key of Object.keys(process.env)) {
+  if (/^(FERRYX_(NO_PREFLIGHT|PREFLIGHT|CHECKOUT|SCCACHE|BATCH|SPLIT)|BASH_FUNC_cargo)/.test(key)) delete process.env[key];
+}
 
 const SCRIPTS = import.meta.dir;
 const PREFLIGHT_LIB = join(SCRIPTS, "lib", "gate-preflight.sh");
@@ -584,3 +589,105 @@ for (const [name, extra, expected] of [
     expect(child.stderr.toString().includes("preflight: replaced")).toBe(expected === "wrap");
   });
 }
+
+// Real cargo from here on: what matters is what the shared target hands to the next run.
+const realPath = process.env.PATH.split(":").filter(d => !existsSync(join(d, ".fx-cargo-shim"))).join(":");
+const noCargo = !Bun.which("cargo", { PATH: realPath }) || !Bun.which("setsid");
+
+function sharedTarget() {
+  const root = mkTmp("fx-real-cargo-");
+  const write = (path, text) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+  };
+  const checkout = (name, { old = false } = {}) => {
+    const repo = join(root, name);
+    const manifest = (pkg, rest = "") => `[package]\nname = "${pkg}"\nversion = "0.1.0"\nedition = "2021"\n${rest}`;
+    const files = {
+      "crates/ext/Cargo.toml": manifest("ext", "[workspace]\n"),
+      "crates/ext/src/lib.rs": `pub const V: &str = "ext-${name}";\n`,
+      "src-tauri/vendor/pp/Cargo.toml": manifest("pp"),
+      "src-tauri/vendor/pp/src/lib.rs": `pub const V: &str = "pp-${name}";\n`,
+      "src-tauri/Cargo.toml": manifest("app", 'build = "gen/script.rs"\n[dependencies]\npp = { path = "vendor/pp" }\next = { path = "../crates/ext" }\n[workspace]\n'),
+      "src-tauri/gen/script.rs": `fn main() {\n    println!("cargo:rerun-if-changed=nothing-here/x");\n    println!("cargo:rerun-if-changed=build-input");\n    println!("cargo:rustc-env=BR=br-${name}");\n}\n`,
+      "src-tauri/build-input": "",
+      "src-tauri/nothing-here/x": "",
+      "src-tauri/src/main.rs": 'fn main() {\n    println!("{} {} {}", pp::V, ext::V, env!("BR"));\n}\n#[test]\nfn fails() {\n    panic!();\n}\n',
+    };
+    for (const [rel, text] of Object.entries(files)) {
+      write(join(repo, rel), text);
+      if (old) age(join(repo, rel));
+    }
+    git(repo, ["init", "-q"]);
+    return repo;
+  };
+  const sh = (repo, script, extra = {}) => {
+    const env = { ...process.env, PATH: realPath, CARGO_TARGET_DIR: join(root, "target"), FERRYX_NO_PREFLIGHT: "1", CARGO_INCREMENTAL: "0", ...extra };
+    delete env.RUSTC_WRAPPER;
+    delete env.CARGO_BUILD_RUSTC_WRAPPER;
+    for (const [key, value] of Object.entries(env)) if (value === undefined) delete env[key];
+    const r = Bun.spawnSync(["setsid", "-w", "bash", "-c", script], { cwd: repo, env });
+    return { code: r.exitCode, out: r.stdout.toString().trim(), err: r.stderr.toString() };
+  };
+  const recorded = (repo, command, extra) =>
+    sh(repo, `. '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo ${command} --manifest-path src-tauri/Cargo.toml`, extra);
+  const output = (repo, extra) => {
+    const r = recorded(repo, "run -q", extra);
+    expect([r.code, r.err]).toEqual([0, expect.any(String)]);
+    return r.out;
+  };
+  return { root, write, checkout, sh, recorded, output };
+}
+
+const of = name => `pp-${name} ext-${name} br-${name}`;
+
+test.skipIf(noCargo)("real cargo: a build script of the other checkout is never reused, even with older files", () => {
+  const t = sharedTarget();
+  const a = t.checkout("A");
+  expect(t.output(a)).toBe(of("A"));
+  const b = t.checkout("B", { old: true });
+  expect(t.output(b)).toBe(of("B"));
+  expect(t.output(a)).toBe(of("A"));
+}, 120_000);
+
+test.skipIf(noCargo)("real cargo: a killed build of the other checkout leaves nothing behind, both ways", () => {
+  const t = sharedTarget();
+  const a = t.checkout("A");
+  const b = t.checkout("B", { old: true });
+  const killer = join(t.root, "killer.sh");
+  // Kills the whole build once the build script has run and the root package starts compiling.
+  writeFileSync(killer, '#!/bin/sh\ncase "$*" in *"--crate-name app "*) kill -9 0;; esac\nexec "$@"\n');
+  chmodSync(killer, 0o755);
+  expect(t.output(a)).toBe(of("A"));
+  expect(t.recorded(b, "build -q", { RUSTC_WORKSPACE_WRAPPER: killer }).code).not.toBe(0);
+  expect(t.output(a)).toBe(of("A"));
+  expect(t.recorded(a, "clean -q -p app").code).toBe(0);
+  expect(t.recorded(a, "build -q", { RUSTC_WORKSPACE_WRAPPER: killer }).code).not.toBe(0);
+  expect(t.output(b)).toBe(of("B"));
+}, 120_000);
+
+test.skipIf(noCargo)("real cargo: a build that bypassed the record is noticed, a failing test run is not", () => {
+  const t = sharedTarget();
+  const a = t.checkout("A");
+  expect(t.output(a)).toBe(of("A"));
+  const b = t.checkout("B");
+  expect(t.sh(b, "cargo build -q --manifest-path src-tauri/Cargo.toml").code).toBe(0);
+  expect(t.output(a)).toBe(of("A"));
+
+  expect(t.recorded(a, "test -q").code).not.toBe(0);
+  const again = t.recorded(a, "test");
+  expect(again.code).not.toBe(0);
+  expect(again.err).not.toContain("Compiling");
+}, 120_000);
+
+test.skipIf(noCargo)("real cargo: the record follows a target-dir set in a cargo config", () => {
+  const t = sharedTarget();
+  t.write(join(t.root, ".cargo/config.toml"), '[build]\ntarget-dir = "configured"\n');
+  const configured = { CARGO_TARGET_DIR: undefined };
+  const a = t.checkout("A");
+  expect(t.output(a, configured)).toBe(of("A"));
+  const b = t.checkout("B", { old: true });
+  expect(t.output(b, configured)).toBe(of("B"));
+  expect(t.output(a, configured)).toBe(of("A"));
+  expect(existsSync(join(t.root, "configured/.fx-checkout.src-tauri"))).toBe(true);
+}, 120_000);

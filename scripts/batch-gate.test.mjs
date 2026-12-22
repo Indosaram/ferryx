@@ -4,6 +4,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wa
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// A gate runs this suite with the wrapper's own variables and exported function set.
+for (const key of Object.keys(process.env)) {
+  if (/^(FERRYX_(NO_PREFLIGHT|PREFLIGHT|CHECKOUT|SCCACHE|BATCH|SPLIT)|BASH_FUNC_cargo)/.test(key)) delete process.env[key];
+}
+
 const SCRIPTS = import.meta.dir;
 const FARM_TEST = join(SCRIPTS, "farm-test.sh");
 
@@ -271,6 +276,8 @@ test("batch gate failure reports tested revision without guessing culprit, and -
   expect(calls[1]).toContain("ref=ci/batch-");
   expect(calls[1]).toContain("cmd=cargo test --lib -- specific");
   expect(calls[2]).toContain("ref=ci/batch-");
+  // Each attribution ref is merged onto the exact base commit the batch used.
+  expect(rAttr.err.split(`merged 1 refs onto ${f.mainSha} (${f.mainSha})`)).toHaveLength(3);
   expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
 });
 
