@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct]
+        scenario: [direct, nogrant, relay, impaired]
         attempt: [1, 2]
     name: measure (${{ matrix.scenario }} ${{ matrix.attempt }})
     runs-on: ubuntu-latest
