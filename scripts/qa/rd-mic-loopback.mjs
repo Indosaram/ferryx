@@ -12,7 +12,7 @@
 // The harness never grants the microphone and never changes a default device. It exits 2 with
 // {"error":"not_granted"} when the host owner has not allowed microphones.
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { watch } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -344,6 +344,8 @@ async function main() {
     const channels = await stop();
     log(`${name} levels dB: ${channels.map((samples) => db(rms(samples)).toFixed(1)).join(" ")}`);
     const [sent, returned, direct] = channels;
+    // The recordings stay beside the report: a pass with missing chirps is judged from them.
+    await copyFile(path.join(work, `${name}.f32`), path.join(path.dirname(args.json), `${name}.f32`));
     return { name, count, from, until, sent, returned, direct };
   };
   const stopLoopback = host.start(host.commands.loopback);

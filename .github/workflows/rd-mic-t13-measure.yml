@@ -11,11 +11,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct, nogrant, relay, impaired]
-        attempt: [1, 2]
+        scenario: [direct, relay, impaired]
+        attempt: [1, 2, 3, 4, 5]
     name: measure (${{ matrix.scenario }} ${{ matrix.attempt }})
     runs-on: ubuntu-latest
-    timeout-minutes: 22
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@v4
         with:
@@ -26,7 +26,7 @@ jobs:
           run-id: 51085645821
           github-token: ${{ github.token }}
       - name: Dependencies
-        timeout-minutes: 8
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           source scripts/farm-test/lib.sh

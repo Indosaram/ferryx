@@ -177,7 +177,9 @@ async function main() {
     await retryUntil("the host_out sink", () => tool(["sh", "-c", "pactl list short sinks | grep -q host_out"]));
     // Default sinks live in the session manager's metadata, which may not be up yet.
     await retryUntil("the session manager's default sink", () => tool(["pactl", "set-default-sink", "host_out"]));
-    const display = await start("xvfb", hostNs, hostEnv, ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x720x24", "-nolisten", "tcp"], /^(\d+)$/m);
+    // A real X server outlives its clients; without -noreset Xvfb resets when the last one
+    // leaves and refuses the host's next connection.
+    const display = await start("xvfb", hostNs, hostEnv, ["Xvfb", "-noreset", "-displayfd", "1", "-screen", "0", "1280x720x24", "-nolisten", "tcp"], /^(\d+)$/m);
     hostEnv.DISPLAY = `:${display[1]}`;
 
     const accountDir = path.join(root, "account");
