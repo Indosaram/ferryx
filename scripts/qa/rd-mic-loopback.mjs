@@ -149,10 +149,17 @@ async function record(work, name, sources) {
   );
   const exited = new Promise((resolve) => child.on("close", resolve));
   cleanups.push(async () => child.kill("SIGINT"));
+  let complaint = "";
+  child.stderr.on("data", (chunk) => (complaint += chunk));
   let inputs = [];
   await graphReaches(`recorder ${name}'s ports`, async () => {
     inputs = (await ports("-i")).filter((port) => port.startsWith(`${node}:`));
     return inputs.length === sources.length;
+  }).catch(async (error) => {
+    const graph = await run("pw-dump", [], { allowFailure: true });
+    const seen = (await ports("-i")).filter(Boolean).join(", ");
+    log(`graph at failure: ${graph}`);
+    throw new Error(`${error.message}; pw-record exit=${child.exitCode} said "${complaint.trim()}"; input ports: ${seen}`);
   });
   for (const [index, source] of sources.entries()) {
     let output;
