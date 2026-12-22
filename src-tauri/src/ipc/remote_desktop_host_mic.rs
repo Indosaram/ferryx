@@ -273,13 +273,13 @@ mod elevated {
 
     const PRIVILEGED: &str = "do shell script shellCommand with administrator privileges";
 
-    /// `osascript` arguments running `script` as root under `/bin/bash -c`. Every value
+    /// `osascript` arguments running `script` as root under `/bin/bash -p -c`. Every value
     /// reaches the shell as AppleScript's `quoted form of`, and the outcome is printed as
     /// `ferryx-mic:<error number>`, so nothing depends on localized message text.
     pub(super) fn osascript_args(script: &str, parameters: &[OsString]) -> Vec<OsString> {
         let lines = [
             "on run argv",
-            "set shellCommand to \"/bin/bash -c\"",
+            "set shellCommand to \"/bin/bash -p -c\"",
             "repeat with argument in argv",
             "set shellCommand to shellCommand & \" \" & quoted form of argument",
             "end repeat",
@@ -404,11 +404,90 @@ mod elevated {
 
         fn verify(driver: &Path) -> Option<i32> {
             Command::new("/bin/bash")
-                .args(["-c", SCRIPT, "ferryx-mic", "verify"])
+                .args(["-p", "-c", SCRIPT, "ferryx-mic", "verify"])
                 .arg(driver)
                 .status()
                 .expect("bash")
                 .code()
+        }
+
+        /// Runs the shipped install steps against a temporary HAL folder, without root: only
+        /// the folder line is rewritten, and `stubs` shadow the root-only commands.
+        fn install_into(hal: &Path, source: &Path, stubs: &str) -> Option<i32> {
+            let folder = "hal=/Library/Audio/Plug-Ins/HAL\n";
+            assert!(SCRIPT.contains(folder));
+            let script = format!(
+                "id() {{ echo 0; }}; chown() {{ :; }}; killall() {{ :; }}\n{stubs}\n{}",
+                SCRIPT.replace(folder, &format!("hal='{}'\n", hal.display()))
+            );
+            Command::new("/bin/bash")
+                .args(["-p", "-c", &script, "ferryx-mic", "install"])
+                .arg(source)
+                .status()
+                .expect("bash")
+                .code()
+        }
+
+        fn shell(command: &str, path: &Path) -> String {
+            let output = Command::new("/bin/bash")
+                .args(["-p", "-c", command, "sh"])
+                .arg(path)
+                .output()
+                .expect("bash");
+            assert!(output.status.success(), "{command}");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+
+        fn signed_copy(root: &Path) -> std::path::PathBuf {
+            let target = root.join("source/FerryxMic.driver");
+            std::fs::create_dir_all(root.join("source")).expect("mkdir");
+            assert!(Command::new("/usr/bin/ditto")
+                .arg(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("resources/drivers/macos/signed/FerryxMic.driver"),
+                )
+                .arg(&target)
+                .status()
+                .expect("ditto")
+                .success());
+            target
+        }
+
+        #[test]
+        fn rd_mic_installer_strips_acls_and_normalizes_modes() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let source = signed_copy(dir.path());
+            shell(
+                r#"find "$1" -type d -exec chmod 700 {} + && find "$1" -type f -exec chmod 600 {} + && chmod 700 "$1/Contents/MacOS/FerryxMic" && chmod -R +a "everyone allow write" "$1""#,
+                &source,
+            );
+            assert!(shell(r#"ls -leR "$1""#, &source).contains(" allow "));
+            let hal = dir.path().join("hal");
+            assert_eq!(install_into(&hal, &source, ""), Some(0));
+            let installed = hal.join("FerryxMic.driver");
+            assert!(!shell(r#"ls -leR "$1""#, &installed).contains(" allow "));
+            let modes = shell(
+                r#"cd "$1" && stat -f %Lp . Contents/Info.plist Contents/MacOS/FerryxMic"#,
+                &installed,
+            );
+            assert_eq!(modes, "755\n644\n755\n");
+        }
+
+        #[test]
+        fn rd_mic_installer_keeps_the_previous_driver_when_the_swap_dies() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let source = signed_copy(dir.path());
+            let hal = dir.path().join("hal");
+            let marker = hal.join("FerryxMic.driver/previous-install");
+            for failure in ["return 1", "kill -TERM $$"] {
+                std::fs::create_dir_all(hal.join("FerryxMic.driver")).expect("mkdir");
+                std::fs::write(&marker, "old").expect("marker");
+                let stubs = format!(
+                    r#"mv() {{ case "$1" in */.FerryxMic.install.*/FerryxMic.driver) {failure};; *) command mv "$@";; esac; }}"#
+                );
+                assert_ne!(install_into(&hal, &source, &stubs), Some(0), "{failure}");
+                assert!(marker.is_file(), "{failure}");
+            }
         }
 
         #[test]

@@ -169,6 +169,8 @@ pub struct RemoteDesktopHost {
     external_worker_probe: Arc<RwLock<WorkerControlProbe>>,
     /// Keeps the external worker's microphone watcher alive; dropping the host ends it.
     worker_mic_watch: OnceLock<std::sync::mpsc::Sender<()>>,
+    worker_possible: AtomicBool,
+    talkers: Arc<MicTalkers>,
     config_probe: RwLock<HostConfigProbe>,
     /// Test-only loopback endpoints standing in for a running host (no capture needed).
     #[cfg(test)]
@@ -251,7 +253,12 @@ impl RemoteDesktopHost {
     fn with_mic_hub(dir: Option<PathBuf>, mic_hub: Arc<MicMixerHub>) -> Self {
         let defaults = HostSettings::default();
         let sink = Arc::new(RwLock::new(None));
-        install_mic_listener(&mic_hub, Arc::clone(&sink));
+        let talkers = Arc::new(MicTalkers {
+            hub: Arc::downgrade(&mic_hub),
+            sink: Arc::clone(&sink),
+            state: Mutex::default(),
+        });
+        install_mic_listener(&mic_hub, Arc::clone(&talkers));
         Self {
             dir,
             inner: Mutex::new(Inner::default()),
@@ -262,6 +269,9 @@ impl RemoteDesktopHost {
             sink,
             external_worker_probe: Arc::new(RwLock::new(default_worker_control_probe())),
             worker_mic_watch: OnceLock::new(),
+            // Only the Windows service runs sessions outside this process.
+            worker_possible: AtomicBool::new(cfg!(windows)),
+            talkers,
             config_probe: RwLock::new(Arc::new(host_config) as HostConfigProbe),
             #[cfg(test)]
             test_endpoints: Mutex::new(None),
@@ -281,6 +291,7 @@ impl RemoteDesktopHost {
     #[cfg(test)]
     pub(crate) fn set_test_worker_control_probe(&self, probe: WorkerControlProbe) {
         *self.external_worker_probe.write() = probe;
+        self.worker_possible.store(true, Ordering::SeqCst);
     }
 
     pub async fn is_capable(&self) -> bool {
@@ -311,12 +322,14 @@ impl RemoteDesktopHost {
 
     pub fn set_event_sink(&self, sink: RdEventSink) {
         *self.sink.write() = Some(sink);
-        self.worker_mic_watch.get_or_init(|| {
-            watch_worker_mic(
-                Arc::clone(&self.external_worker_probe),
-                Arc::clone(&self.sink),
-            )
-        });
+        if self.worker_possible.load(Ordering::SeqCst) {
+            self.worker_mic_watch.get_or_init(|| {
+                watch_worker_mic(
+                    Arc::clone(&self.external_worker_probe),
+                    Arc::clone(&self.talkers),
+                )
+            });
+        }
     }
 
     fn dir(&self) -> Result<&PathBuf, RdError> {
@@ -427,10 +440,12 @@ impl RemoteDesktopHost {
             if let Ok(sink) = MicSinkState::try_from(worker_mic.sink) {
                 mic.sink = mic_sink(sink);
             }
-            mic.active_guests = worker_mic.active_guests.clone();
+            self.talkers
+                .publish(Some(worker_mic.active_guests.clone()), false);
         } else {
-            mic.active_guests.clear();
+            self.talkers.publish(Some(Vec::new()), false);
         }
+        mic.active_guests = self.talkers.names();
         RdHostState {
             enabled: settings.enabled,
             running: settings.enabled,
@@ -522,7 +537,7 @@ impl RemoteDesktopHost {
     fn mic_state(&self) -> RdHostMicState {
         RdHostMicState {
             sink: mic_sink(self.mic_hub.sink_state()),
-            active_guests: self.mic_hub.active_guest_names(),
+            active_guests: self.talkers.names(),
             installed_version: ferryx_rd_host::virtual_mic::installed_driver_version(),
             bundled_version: ferryx_rd_host::virtual_mic::required_driver_version(),
             installable: false,
@@ -1090,40 +1105,97 @@ fn mic_sink(state: MicSinkState) -> RdHostMicSink {
 /// sink changed state) as [`MIC_EVENT`] and [`STATE_CHANGED_EVENT`]. The hub calls its listener
 /// with its own lock held, so the listener only wakes a thread that reads the hub afterwards.
 /// That thread starts on the first change, so a host nobody talks into runs none.
-/// How often an external session worker is asked who is talking. Its hub cannot call into this
-/// process, and worker control is request/response only.
+/// How often an external session worker is asked who is talking, while it has sessions and
+/// while it has none. Its hub cannot call into this process, and worker control is
+/// request/response only.
 const WORKER_MIC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+const WORKER_MIC_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Consecutive failed status calls after which the worker's guests are gone.
+const WORKER_MIC_FAILURES: u32 = 3;
 
-/// Reports the external worker's microphone guests as the same events the in-process hub
-/// raises, whenever they change. A worker that went away counts as nobody talking. The thread
-/// ends when the returned sender drops.
+/// The one place in-process and external-worker microphone guests are merged and reported.
+struct MicTalkers {
+    hub: std::sync::Weak<MicMixerHub>,
+    sink: Arc<RwLock<Option<RdEventSink>>>,
+    /// What the worker last said, and what was last reported.
+    state: Mutex<(Vec<String>, Vec<String>)>,
+}
+
+impl MicTalkers {
+    fn merge(&self, worker: &[String]) -> Vec<String> {
+        let mut names = self
+            .hub
+            .upgrade()
+            .map(|hub| hub.active_guest_names())
+            .unwrap_or_default();
+        for guest in worker {
+            if !names.contains(guest) {
+                names.push(guest.clone());
+            }
+        }
+        names
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.merge(&self.state.lock().0)
+    }
+
+    /// Records the worker's guests if given, then reports the merged list when it changed,
+    /// or always when `force` (a sink change that Settings has to re-read).
+    fn publish(&self, worker: Option<Vec<String>>, force: bool) {
+        // Held across the sends, so two reporters cannot deliver out of order.
+        let mut state = self.state.lock();
+        if let Some(worker) = worker {
+            state.0 = worker;
+        }
+        let names = self.merge(&state.0);
+        if !force && names == state.1 {
+            return;
+        }
+        let Some(sink) = self.sink.read().clone() else {
+            return;
+        };
+        sink(MIC_EVENT, serde_json::json!({ "activeGuests": names }));
+        sink(STATE_CHANGED_EVENT, serde_json::json!({}));
+        state.1 = names;
+    }
+}
+
+/// Polls the external worker until the returned sender drops. A single failed call changes
+/// nothing; a worker that stays away counts as nobody talking.
 fn watch_worker_mic(
     probe: Arc<RwLock<WorkerControlProbe>>,
-    sink: Arc<RwLock<Option<RdEventSink>>>,
+    talkers: Arc<MicTalkers>,
 ) -> std::sync::mpsc::Sender<()> {
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("ferryx-rd-worker-mic".into())
         .spawn(move || {
-            let mut reported: Vec<String> = Vec::new();
-            while stopped.recv_timeout(WORKER_MIC_INTERVAL)
-                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            {
+            let mut failures = 0_u32;
+            let mut wait = WORKER_MIC_INTERVAL;
+            while stopped.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 let probe = Arc::clone(&probe.read());
-                let current = probe()
-                    .and_then(|endpoint| WorkerControlClient::status(&endpoint).ok())
-                    .and_then(|status| status.mic)
-                    .map(|mic| mic.active_guests)
-                    .unwrap_or_default();
-                if current == reported {
-                    continue;
+                match probe().and_then(|endpoint| WorkerControlClient::status(&endpoint).ok()) {
+                    Some(status) => {
+                        failures = 0;
+                        wait = if status.sessions.is_empty()
+                            && status.mic.as_ref().is_none_or(|mic| mic.active_guests.is_empty())
+                        {
+                            WORKER_MIC_IDLE_INTERVAL
+                        } else {
+                            WORKER_MIC_INTERVAL
+                        };
+                        let guests = status.mic.map(|mic| mic.active_guests);
+                        talkers.publish(Some(guests.unwrap_or_default()), false);
+                    }
+                    None => {
+                        failures = failures.saturating_add(1);
+                        if failures >= WORKER_MIC_FAILURES {
+                            wait = WORKER_MIC_IDLE_INTERVAL;
+                            talkers.publish(Some(Vec::new()), false);
+                        }
+                    }
                 }
-                let Some(sink) = sink.read().clone() else {
-                    continue;
-                };
-                sink(MIC_EVENT, serde_json::json!({ "activeGuests": current }));
-                sink(STATE_CHANGED_EVENT, serde_json::json!({}));
-                reported = current;
             }
         });
     if let Err(error) = spawned {
@@ -1132,33 +1204,19 @@ fn watch_worker_mic(
     stop
 }
 
-fn install_mic_listener(hub: &Arc<MicMixerHub>, sink: Arc<RwLock<Option<RdEventSink>>>) {
-    let hub_ref = Arc::downgrade(hub);
+fn install_mic_listener(hub: &Arc<MicMixerHub>, talkers: Arc<MicTalkers>) {
     let wake: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
     hub.set_change_listener(Box::new(move || {
         let wake = wake.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
-            let hub_ref = hub_ref.clone();
-            let sink = Arc::clone(&sink);
+            let talkers = Arc::clone(&talkers);
             let spawned = std::thread::Builder::new()
                 .name("ferryx-rd-mic-events".into())
                 .spawn(move || {
                     while rx.recv().is_ok() {
                         // Coalesce a burst into one report of the latest state.
                         while rx.try_recv().is_ok() {}
-                        let Some(hub) = hub_ref.upgrade() else {
-                            return;
-                        };
-                        let active_guests = hub.active_guest_names();
-                        drop(hub);
-                        let Some(sink) = sink.read().clone() else {
-                            continue;
-                        };
-                        sink(
-                            MIC_EVENT,
-                            serde_json::json!({ "activeGuests": active_guests }),
-                        );
-                        sink(STATE_CHANGED_EVENT, serde_json::json!({}));
+                        talkers.publish(None, true);
                     }
                 });
             if let Err(error) = spawned {
@@ -2163,6 +2221,76 @@ mod tests {
                 serde_json::json!({ "activeGuests": [] })
             )
         );
+    }
+
+    #[test]
+    fn mic_worker_guests_survive_a_failed_status_local_changes_and_merge_across_restarts() {
+        use ferryx_rd_host::worker_control::{WorkerControlMic, WorkerControlServer};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sink_state = || Arc::new(AtomicU8::new(MicSinkState::Ready as u8));
+        let worker_hub = Arc::new(fake_mic_hub(sink_state()));
+        let start = || {
+            WorkerControlServer::bind(
+                "WIN-SYSTEM-HOST".into(),
+                19730,
+                19731,
+                1,
+                PairingStore::new(dir.path().join("host-authorizations.json")),
+                Arc::new(GuestRegistry::default()),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                Some(WorkerControlMic {
+                    allow_microphone: Arc::new(AtomicBool::new(true)),
+                    hub: Arc::clone(&worker_hub),
+                }),
+            )
+            .expect("bind worker control")
+        };
+        let server = start();
+        let endpoint = Arc::new(Mutex::new(Some(server.endpoint())));
+        let fail_once = Arc::new(AtomicBool::new(false));
+        let local_hub = Arc::new(fake_mic_hub(sink_state()));
+        let host = RemoteDesktopHost::with_mic_hub(
+            Some(dir.path().to_path_buf()),
+            Arc::clone(&local_hub),
+        );
+        let (probe_endpoint, probe_fail) = (Arc::clone(&endpoint), Arc::clone(&fail_once));
+        let (failed, saw_failure) = std::sync::mpsc::channel();
+        host.set_test_worker_control_probe(Arc::new(move || {
+            if probe_fail.swap(false, Ordering::SeqCst) {
+                let _ = failed.send(());
+                return None;
+            }
+            probe_endpoint.lock().clone()
+        }));
+        let (events, received) = std::sync::mpsc::channel();
+        host.set_event_sink(Arc::new(move |name, payload| {
+            if name == MIC_EVENT {
+                let _ = events.send(payload["activeGuests"].clone());
+            }
+        }));
+        let timeout = std::time::Duration::from_secs(30);
+        let next = || received.recv_timeout(timeout).expect("mic event");
+
+        let mut remote = worker_hub.join("Surface");
+        remote.set_active(true);
+        assert_eq!(next(), serde_json::json!(["Surface"]));
+        // One failed status, then a real change: no empty report may come between them.
+        fail_once.store(true, Ordering::SeqCst);
+        saw_failure.recv_timeout(timeout).expect("failed status");
+        let mut local = local_hub.join("Local");
+        local.set_active(true);
+        assert_eq!(next(), serde_json::json!(["Local", "Surface"]));
+        drop(local);
+        assert_eq!(next(), serde_json::json!(["Surface"]));
+        // The worker crashes and stays away, then comes back.
+        *endpoint.lock() = None;
+        drop(server);
+        assert_eq!(next(), serde_json::json!([]));
+        let restarted = start();
+        *endpoint.lock() = Some(restarted.endpoint());
+        assert_eq!(next(), serde_json::json!(["Surface"]));
     }
 
     #[test]

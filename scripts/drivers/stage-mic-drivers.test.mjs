@@ -171,7 +171,7 @@ test("a manifest for the other platform is rejected", (t) => {
   assert.throws(() => stage(root, "x86_64-pc-windows-msvc"), /not a schema 1 windows manifest/);
 });
 
-test("a verified macOS driver is staged with its install scripts", (t) => {
+test("a verified macOS driver is staged", (t) => {
   const root = tempDir(t);
   const payload = payloadWithStale(root);
   signedPackage(join(root, "signed"), "macos", {
