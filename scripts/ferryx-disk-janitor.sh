@@ -30,6 +30,8 @@ fi
 
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/ferryx-janitor.log"
 DRY_RUN="${DRY_RUN:-0}"
+CANONICAL=$( (cd "$CANONICAL" 2>/dev/null && pwd -P) || printf '%s' "$CANONICAL")
+WORKTREE_ROOT=$( (cd "$WORKTREE_ROOT" 2>/dev/null && pwd -P) || printf '%s' "$WORKTREE_ROOT")
 INCREMENTAL_MIN="${FERRYX_JANITOR_INCREMENTAL_MIN:-$((24 * 60))}"
 BUILD_MIN="${FERRYX_JANITOR_BUILD_MIN:-$((3 * 24 * 60))}"
 TMP_MIN="${FERRYX_JANITOR_TMP_MIN:-$((3 * 24 * 60))}"
@@ -86,6 +88,31 @@ path_is_other_accessible() {
     1|3|4|5|6|7) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# The physical path of $1: /proc reports resolved paths, so both sides must be resolved.
+canon_dir() {
+  (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+}
+
+# Resolves a target path a process was given (maybe relative to its cwd, maybe symlinked).
+# $1: /proc/<pid>  $2: NUL-separated environ or cmdline text, one entry per line
+process_uses_target() {
+  local proc="$1" target="$3" value prev="" line
+  while IFS= read -r line; do
+    value=""
+    case "$line" in
+      CARGO_TARGET_DIR=*|CARGO_BUILD_TARGET_DIR=*|FERRYX_SHARED_TARGET=*|--target-dir=*) value="${line#*=}" ;;
+      *) [ "$prev" = "--target-dir" ] && value="$line" ;;
+    esac
+    prev="$line"
+    [ -n "$value" ] || continue
+    value=$(cd "$proc/cwd" 2>/dev/null; cd "$value" 2>/dev/null && pwd -P) || continue
+    path_matches_target "$value" "$target" && return 0
+  done <<EOF
+$2
+EOF
+  return 1
 }
 
 path_matches_target() {
@@ -160,7 +187,8 @@ could_foreign_use() {
 #   1  busy:<reason> (known active process using target)
 #   2  unknown:<reason> (unreadable /proc or foreign process that could be using target)
 target_usage_status() {
-  local target="$1"
+  local target
+  target=$(canon_dir "$1")
   local self_pid="$$"
 
   [ -d "$PROC_DIR" ] || {
@@ -246,6 +274,11 @@ target_usage_status() {
       return 1
     fi
 
+    if process_uses_target "$p" "$({ tr '\0' '\n' < "$p/cmdline"; } 2>/dev/null)" "$target"; then
+      echo "busy:target-dir(pid=$pid${comm:+,comm=$comm})"
+      return 1
+    fi
+
     exe_target=""
     is_sccache=0
     if [ -L "$p/exe" ]; then
@@ -293,7 +326,7 @@ target_usage_status() {
           fi
           env_text=""
         }
-        if [ -n "$env_text" ] && text_mentions_target "$env_text" "$target"; then
+        if [ -n "$env_text" ] && { text_mentions_target "$env_text" "$target" || process_uses_target "$p" "$env_text" "$target"; }; then
           echo "busy:environ(pid=$pid${comm:+,comm=$comm})"
           return 1
         fi
@@ -377,6 +410,7 @@ seen_targets=":"
 add_persistent_target() {
   local t="$1"
   [ -d "$t" ] || return 0
+  t=$(canon_dir "$t")
   case "$seen_targets" in
     *":$t:"*) return 0 ;;
   esac

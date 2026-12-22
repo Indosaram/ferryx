@@ -416,3 +416,27 @@ test("persistent targets keep 2 incremental variants per crate, 1 below 30 GB fr
     expect(paths.map(existsSync)).toEqual(kept);
   }
 });
+
+test("a target in use stays when reached through a symlinked root or named relatively", async () => {
+  const env = setupJanitorEnv("canon");
+  const target = join(env.wtRoot, ".target-mine");
+  const slot = join(env.wtRoot, ".target-slot-1");
+  const dep = join(slot, "debug", "deps", "libfoo-abc.rlib");
+  mkdirSync(join(target, "debug"), { recursive: true });
+  mkdirSync(join(slot, "debug", "deps"), { recursive: true });
+  mkdirSync(join(env.wtRoot, "wt1"));
+  writeFileSync(dep, "x");
+  makeOld(dep);
+  makeOld(join(target, "debug"));
+  makeOld(target);
+  const link = join(env.root, "link");
+  symlinkSync(env.wtRoot, link);
+  // The test binary of the slot, and a cargo whose target is relative to its cwd.
+  makeFakeProc(env.procDir, 41010, { comm: "foo-abc", exe: join(slot, "debug", "deps", "foo-abc") });
+  makeFakeProc(env.procDir, 41011, { cwd: join(env.wtRoot, "wt1"), environ: ["CARGO_TARGET_DIR=../.target-mine"] });
+
+  const r = await runJanitor({ ...env, wtRoot: link });
+  expect(r.code).toBe(0);
+  expect(existsSync(dep)).toBe(true);
+  expect(existsSync(target)).toBe(true);
+});

@@ -145,3 +145,18 @@ test("the janitor carries the same variant rule", () => {
   const block = path => readFileSync(path, "utf8").match(/^# fx-variants:[\s\S]*?^# fx-variants end$/m)[0];
   assert.equal(block(join(dirname(PRUNE), "../ferryx-disk-janitor.sh")), block(PRUNE));
 });
+
+test("leaves a target alone while a process names it relative to its cwd", linuxOnly, async t => {
+  const { root, paths, run } = target(t);
+  const user = spawn("sh", ["-c", "echo up; read _"], {
+    cwd: join(root, "bin"),
+    env: { ...process.env, CARGO_TARGET_DIR: ".." },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  t.after(() => user.kill());
+  await new Promise(resolve => user.stdout.once("data", resolve));
+  const r = run();
+  user.stdin.end();
+  assert.match(r.stderr, /is used by pid/);
+  assert.equal(existsSync(paths.oldIncremental), true);
+});

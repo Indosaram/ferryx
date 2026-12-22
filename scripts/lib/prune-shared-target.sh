@@ -55,6 +55,9 @@ fx_target_user() {
     [ -r "$fx_p/environ" ] || continue
     case "$(readlink "$fx_p/exe" 2>/dev/null)" in */sccache|*"/sccache (deleted)") continue ;; esac
     { cat "$fx_p/environ" "$fx_p/cmdline" | tr '\0' '\n'
+      # A target given relative to the cwd or through a symlink, resolved.
+      tr '\0' '\n' <"$fx_p/environ" | sed -n 's/^\(CARGO_TARGET_DIR\|CARGO_BUILD_TARGET_DIR\|FERRYX_SHARED_TARGET\)=//p' |
+        while IFS= read -r fx_v; do (cd "$fx_p/cwd" && cd "$fx_v" && pwd -P); done
       readlink "$fx_p/cwd" "$fx_p/exe" "$fx_p"/fd/*; } 2>/dev/null |
       FX_A=$1 FX_B=$2 awk '
         function uses(t,    i, c, s) {
