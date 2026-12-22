@@ -39,6 +39,10 @@ pub(crate) const SUPERVISOR_CHAT_PEER_CAPABILITY: &str = "supervisorChatPeerV1";
 /// (`POST supervisor/peer/memory-sync`, end-to-end only; `remote/supervisor_memory_peer_api.rs`).
 pub(crate) const SUPERVISOR_MEMORY_SYNC_CAPABILITY: &str = "supervisorMemorySyncV1";
 
+/// Capability of a machine whose memory exchange also carries the memory of its agent harnesses
+/// (`agentMemory` in the same rounds). Which harnesses it supports is in each round, not here.
+pub(crate) const SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY: &str = "supervisorAgentMemorySyncV1";
+
 #[path = "supervisor_peer_api.rs"]
 pub(crate) mod peer;
 

@@ -19,6 +19,9 @@ pub(crate) mod chat_outbox;
 pub(crate) mod chat_push;
 pub(crate) mod chat_seams;
 pub(crate) mod memory_sync;
+mod agent_memory;
+mod agent_memory_mhc;
+mod group_holder;
 
 /// Daemon start, every lease role: opens this machine's memory store and starts the chat outbox
 /// and memory exchange drivers for the daemon's lifetime.

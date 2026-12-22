@@ -580,7 +580,7 @@ async fn the_snapshot_reports_an_outdated_holder_and_the_sync_peers() {
         .unwrap();
     let status = SyncStatus {
         holder_outdated: Some("mach-holder".into()),
-        store_error: None,
+        ..SyncStatus::default()
     };
     let memory_sync = snapshot_of(status, Some(&store)).await;
     assert_eq!(memory_sync["status"]["holderOutdated"], "mach-holder");
@@ -1451,4 +1451,136 @@ async fn an_answer_that_arrives_after_a_bot_switch_is_refused() {
         .unwrap_err();
 
     assert_eq!(refused.code, crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+}
+
+#[tokio::test]
+async fn a_machine_in_a_group_without_a_hosted_bot_runs_its_driver_until_the_group_ends() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    use_test_paths(Some((home.clone(), root.path().join("data"))));
+    let (started, mut seen) = mpsc::unbounded_channel();
+    use_test_driver_starter(Some(Arc::new(move |bot, mut stop| {
+        started.send(bot).unwrap();
+        tokio::spawn(async move { wait_stop(&mut stop).await })
+    })));
+
+    write_supervisors(&home, json!({ "memorySyncGroup": "alpha" }));
+    reload_active_bot().await.unwrap();
+    assert_eq!(seen.try_recv(), Ok(bot("alpha")));
+    reload_active_bot().await.unwrap();
+    assert!(seen.try_recv().is_err(), "the driver of the group runs already");
+
+    // Hosting the bot reaches the holder another way, so it is another driver.
+    write_supervisors(&home, json!({ "hostedBot": "alpha" }));
+    reload_active_bot().await.unwrap();
+    assert_eq!(seen.try_recv(), Ok(bot("alpha")));
+
+    write_supervisors(&home, json!({}));
+    reload_active_bot().await.unwrap();
+    assert!(driver_running_for(None));
+    use_test_driver_starter(None);
+    use_test_paths(None);
+}
+
+fn agent_row(key: &str, content: &str, origin: &str) -> sync::AgentMemoryRow {
+    sync::AgentMemoryRow {
+        id: sync::AgentMemoryKey {
+            identity_key: "p-1".into(),
+            kind: "file".into(),
+            key: key.into(),
+        },
+        content: content.into(),
+        content_sha256: ferryx_hub::usage::sha256_hex(content),
+        parent_sha256: None,
+        deleted: false,
+        origin_machine: origin.into(),
+        hlc: format!("0000000000001.000000.{origin}"),
+        supersedes: Vec::new(),
+        revision: 1,
+    }
+}
+
+async fn woken(wake: &Notify) -> bool {
+    tokio::select! {
+        biased;
+        () = wake.notified() => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
+/// Item 5 of todo 12: rows that arrive on either side of a round wake that side's agent driver.
+#[tokio::test]
+async fn agent_rows_that_arrive_wake_the_agent_driver_and_other_rounds_do_not() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    use_test_paths(Some((home.clone(), root.path().join("data"))));
+    write_supervisors(&home, json!({ "hostedBot": "alpha" }));
+    reload_active_bot().await.unwrap();
+    let alpha = bot("alpha");
+    status_arc_for(&alpha).lock().unwrap().harnesses = vec![HarnessStatus {
+        harness: "fake".into(),
+        enabled: true,
+        ..HarnessStatus::default()
+    }];
+    let agent = wakes_for(&alpha).agent;
+    let request = |harness: &str, rows| MemoryExchangeRequest {
+        from_machine_id: "mach-b".into(),
+        pushed: Vec::new(),
+        pull_since: 0,
+        limit: None,
+        supervisor_id: Some("alpha".into()),
+        agent_memory: Some(sync::AgentMemoryOffer {
+            harnesses: vec![sync::AgentMemoryPush {
+                harness: harness.into(),
+                pull_since: 0,
+                rows,
+            }],
+        }),
+    };
+
+    // The holder serves a peer.
+    let backend = StoreMemoryBackend;
+    backend.apply_exchange(request("fake", Vec::new())).await.unwrap();
+    backend
+        .apply_exchange(request("other", vec![agent_row("x", "text", "mach-b")]))
+        .await
+        .unwrap();
+    assert!(!woken(&agent).await);
+    backend
+        .apply_exchange(request("fake", vec![agent_row("x", "text", "mach-b")]))
+        .await
+        .unwrap();
+    assert!(woken(&agent).await);
+
+    // A member pulls from its holder.
+    let holder = MemoryStore::in_memory().await.unwrap();
+    let harnesses = ["fake".to_owned()];
+    sync::apply_exchange_with(
+        &holder,
+        request("fake", vec![agent_row("y", "from c", "mach-b")]),
+        &harnesses,
+    )
+    .await
+    .unwrap();
+    let ledger = StoreLedger::over_bot(
+        alpha.clone(),
+        current_store_for(&alpha).unwrap(),
+        "mach-self",
+        10,
+    );
+    let round = ledger.prepare("mach-holder").await.unwrap();
+    let answer = sync::apply_exchange_with(
+        &holder,
+        StoreLedger::request(&round).clone(),
+        &harnesses,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ledger.complete(round, answer).await.unwrap().applied, 1);
+    assert!(woken(&agent).await);
+
+    let shown = snapshot().await;
+    assert_eq!(shown["status"]["harnesses"][0]["harness"], "fake");
+    assert_eq!(shown["agentMemory"][0]["memories"], 2);
+    use_test_paths(None);
 }

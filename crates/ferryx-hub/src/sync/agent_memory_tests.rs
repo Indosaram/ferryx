@@ -212,13 +212,12 @@ async fn concurrent_versions_are_both_kept_and_both_handed_over_until_one_joins_
         ],
         "the hub keeps the head and the version written beside it"
     );
-    let handed: Vec<String> = hub
-        .hand_over(RowOutcome::Kept)
-        .await
-        .into_iter()
-        .map(|row| row.content)
-        .collect();
-    assert_eq!(handed, ["from a", "from b"]);
+    for handed in ["from a", "from b"] {
+        let rows = hub.hand_over(RowOutcome::Kept).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content, handed);
+    }
+    assert!(hub.pending().await.is_empty());
 
     // B's harness merges A's version into its own; the result ends the conflict everywhere.
     let theirs = b.hand_over(RowOutcome::Kept).await;
@@ -254,6 +253,34 @@ async fn an_edit_made_twice_while_a_machine_was_away_is_no_conflict_there() {
     assert_eq!(b.contents("notes/x.md").await, ["three"]);
     let row = b.pending().await.remove(0);
     assert_eq!(row.parent_sha256, Some(sha256_hex("one")));
+}
+
+/// After "both kept, the greater hash is the content", the next edit is handed over with the
+/// version this harness really holds as its parent.
+#[tokio::test]
+async fn the_greater_hash_is_held_when_the_harness_says_so() {
+    let contents = {
+        let mut both = ["from a", "from b"];
+        both.sort_by_key(|text| sha256_hex(text));
+        both
+    };
+    for (local, peer) in [(contents[0], contents[1]), (contents[1], contents[0])] {
+        let machine = Machine::new("a", "work").await;
+        machine
+            .export(vec![file("m1", local, None, "a", 1)])
+            .await;
+        let hub = Machine::new("hub", "work").await;
+        hub.export(vec![file("m1", peer, None, "hub", 1)]).await;
+        sync(&machine, &hub).await;
+        machine.hand_over(RowOutcome::GreaterHashHeld).await;
+        hub.hand_over(RowOutcome::GreaterHashHeld).await;
+        hub.export(vec![file("m1", "next", Some(contents[1]), "hub", 2)])
+            .await;
+        sync(&machine, &hub).await;
+        let rows = machine.pending().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].parent_sha256, Some(sha256_hex(contents[1])));
+    }
 }
 
 #[tokio::test]

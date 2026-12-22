@@ -701,8 +701,8 @@ fn split_row(row: FullRow) -> Result<(AgentMemoryRow, Option<String>, Option<Str
     ))
 }
 
-/// The next versions of `identity` this machine's harness has not been given, oldest first and at
-/// most `max_bytes` of content (one row at least). `parent_sha256` names the version that harness
+/// The next versions of `identity` this machine's harness has not been given, oldest first, one of
+/// each memory at a time and at most `max_bytes` of content (one row at least). `parent_sha256` names the version that harness
 /// holds when the row replaces it, so an edit that crossed several machines still applies as one.
 /// Rows of memories that belong to another group here stay pending.
 pub async fn pending_rows(
@@ -729,7 +729,7 @@ pub async fn pending_rows(
     .bind(identity)
     .fetch_all(&mut *tx)
     .await?;
-    let mut rows = Vec::new();
+    let mut rows: Vec<AgentMemoryRow> = Vec::new();
     let mut bytes = 0_usize;
     for (kind, key, revision) in waiting {
         let id = AgentMemoryKey {
@@ -737,7 +737,10 @@ pub async fn pending_rows(
             kind,
             key,
         };
-        if foreign.names(harness, &id) || withheld.contains(&id) {
+        if foreign.names(harness, &id)
+            || withheld.contains(&id)
+            || rows.iter().any(|row| row.id == id)
+        {
             continue;
         }
         let row: FullRow = sqlx::query_as(&format!("{SELECT_ROW} WHERE revision = ?"))
@@ -765,6 +768,9 @@ pub enum RowOutcome {
     Held,
     /// It merged the row or kept it beside its own content.
     Kept,
+    /// It kept both, and the version with the greater hash is its content for this key (a rule
+    /// that needs no word between machines).
+    GreaterHashHeld,
     /// It does not take the row.
     Refused,
 }
@@ -783,9 +789,16 @@ pub async fn record_outcomes(
     };
     let mut tx = store.pool().begin_write().await?;
     for (row, outcome) in outcomes {
+        let takes_over = match outcome {
+            RowOutcome::Held => true,
+            RowOutcome::GreaterHashHeld => versions_of(&mut tx, scope, &row.id)
+                .await?
+                .iter()
+                .all(|v| v.state != HELD || v.sha < row.content_sha256),
+            RowOutcome::Kept | RowOutcome::Refused => false,
+        };
         let state = match outcome {
-            RowOutcome::Held => HELD,
-            RowOutcome::Kept => OFFERED,
+            RowOutcome::Held | RowOutcome::GreaterHashHeld | RowOutcome::Kept => OFFERED,
             RowOutcome::Refused => REFUSED,
         };
         let updated = sqlx::query(
@@ -798,7 +811,7 @@ pub async fn record_outcomes(
         .bind(row.revision)
         .execute(&mut *tx)
         .await?;
-        if updated.rows_affected() > 0 && *outcome == RowOutcome::Held {
+        if updated.rows_affected() > 0 && takes_over {
             hold(&mut tx, scope, &row.id, row.revision).await?;
         }
     }

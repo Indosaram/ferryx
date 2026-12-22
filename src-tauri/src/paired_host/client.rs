@@ -1606,6 +1606,28 @@ fn stamp_bot_id(
     Ok(())
 }
 
+/// A peer without `supervisorAgentMemorySyncV1` gets exactly the memory exchange it knows.
+fn strip_agent_memory(
+    route: &mut Route,
+    operation: &Operation,
+    peer_syncs_agents: bool,
+) -> std::result::Result<(), ClientError> {
+    if peer_syncs_agents || !matches!(operation, Operation::SupervisorPeerMemorySync { .. }) {
+        return Ok(());
+    }
+    let Some(raw) = &route.body else {
+        return Ok(());
+    };
+    let mut exchange: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+    if let Some(fields) = exchange.as_object_mut() {
+        fields.remove("agentMemory");
+    }
+    route.body =
+        Some(serde_json::to_vec(&exchange).map_err(|_| ClientError::local("INVALID_REQUEST"))?);
+    Ok(())
+}
+
 pub(crate) fn map_operation_http_error(
     status: reqwest::StatusCode,
     content_type: Option<&reqwest::header::HeaderValue>,
@@ -3397,6 +3419,13 @@ impl MachineClient {
         stamp_bot_id(
             &mut route,
             satisfies_capability(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY),
+        )?;
+        strip_agent_memory(
+            &mut route,
+            &request.operation,
+            satisfies_capability(
+                crate::remote::server::supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY,
+            ),
         )?;
         let bytes = if matches!(request.operation, Operation::Capabilities) {
             serde_json::to_vec(&caps).expect("caps")

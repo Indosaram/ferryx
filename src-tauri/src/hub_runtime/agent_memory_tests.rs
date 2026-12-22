@@ -1,0 +1,460 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ferryx_hub::sync::AgentMemoryKey;
+use tokio::sync::mpsc;
+
+use super::*;
+
+const PROJECT: &str = "ferryx-f3088a01";
+
+fn bot(id: &str) -> SupervisorId {
+    SupervisorId::parse(id).unwrap()
+}
+
+fn row(key: &str, content: &str, origin: &str, at: u32) -> AgentMemoryRow {
+    AgentMemoryRow {
+        id: AgentMemoryKey {
+            identity_key: PROJECT.into(),
+            kind: "file".into(),
+            key: key.into(),
+        },
+        content: content.into(),
+        content_sha256: ferryx_hub::usage::sha256_hex(content),
+        parent_sha256: None,
+        deleted: false,
+        origin_machine: origin.into(),
+        hlc: format!("{at:013}.000000.{origin}"),
+        supersedes: Vec::new(),
+        revision: 0,
+    }
+}
+
+/// A harness whose memory is what the test puts in it. Every change gets a new version marker.
+struct FakePort {
+    harness: &'static str,
+    changes: Mutex<Vec<AgentMemoryRow>>,
+    version: AtomicUsize,
+    exports: AtomicUsize,
+    applied: Mutex<Vec<String>>,
+    broken: Mutex<Option<PortError>>,
+    /// Ends the driver while it exports: the bot was switched.
+    stop_in_export: Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl FakePort {
+    fn new(harness: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            harness,
+            changes: Mutex::default(),
+            version: AtomicUsize::new(0),
+            exports: AtomicUsize::new(0),
+            applied: Mutex::default(),
+            broken: Mutex::default(),
+            stop_in_export: Mutex::default(),
+        })
+    }
+
+    fn change(&self, row: AgentMemoryRow) {
+        self.changes.lock().unwrap().push(row);
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn break_with(&self, error: Option<PortError>) {
+        *self.broken.lock().unwrap() = error;
+    }
+
+    fn applied(&self) -> Vec<String> {
+        self.applied.lock().unwrap().clone()
+    }
+
+    fn exports(&self) -> usize {
+        self.exports.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AgentMemoryPort for FakePort {
+    fn harness(&self) -> &'static str {
+        self.harness
+    }
+
+    async fn status(&self) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn identities(&self, _group: &SupervisorId) -> Result<Vec<PortIdentity>, PortError> {
+        match self.broken.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(vec![PortIdentity {
+                key: PROJECT.into(),
+                version: Some(self.version.load(Ordering::SeqCst).to_string()),
+                watch: vec![PathBuf::from("heads")],
+            }]),
+        }
+    }
+
+    async fn export(&self, _identity: &str, cursor: Option<&str>) -> Result<AgentExport, PortError> {
+        self.exports.fetch_add(1, Ordering::SeqCst);
+        if let Some(stop) = self.stop_in_export.lock().unwrap().take() {
+            stop.send(true).unwrap();
+        }
+        let since: usize = cursor.map_or(0, |cursor| cursor.parse().unwrap());
+        let changes = self.changes.lock().unwrap();
+        Ok(AgentExport {
+            cursor: changes.len().to_string(),
+            rows: changes[since..].to_vec(),
+        })
+    }
+
+    async fn apply(
+        &self,
+        _identity: &str,
+        rows: &[AgentMemoryRow],
+    ) -> Result<Vec<RowOutcome>, PortError> {
+        for row in rows {
+            self.applied.lock().unwrap().push(row.content.clone());
+            // The worst harness for an echo: it exports what it was just given.
+            self.change(row.clone());
+        }
+        Ok(vec![RowOutcome::Held; rows.len()])
+    }
+}
+
+#[derive(Default)]
+struct FakeWatch(Mutex<BTreeSet<PathBuf>>);
+
+#[async_trait]
+impl DirWatch for FakeWatch {
+    async fn set(&self, dirs: BTreeSet<PathBuf>) {
+        *self.0.lock().unwrap() = dirs;
+    }
+}
+
+/// One machine: its data directory, its store of the group and the driver over its ports.
+struct Machine {
+    id: &'static str,
+    store: MemoryStore,
+    outgoing: Arc<Notify>,
+    status: Arc<Mutex<SyncStatus>>,
+    dirs: Arc<FakeWatch>,
+    stop: watch::Sender<bool>,
+    sync: AgentSync,
+}
+
+impl Machine {
+    async fn new(
+        id: &'static str,
+        group: &str,
+        data_dir: &Path,
+        ports: Vec<Arc<dyn AgentMemoryPort>>,
+    ) -> Self {
+        let store = MemoryStore::open(&data_dir.join(format!("supervisor-memory-{group}.sqlite")))
+            .await
+            .unwrap();
+        let outgoing = Arc::new(Notify::new());
+        let status = Arc::new(Mutex::new(SyncStatus::default()));
+        let dirs = Arc::new(FakeWatch::default());
+        let (stop, stopped) = watch::channel(false);
+        let sync = AgentSync::new(
+            bot(group),
+            store.clone(),
+            ports,
+            data_dir.to_owned(),
+            Arc::clone(&dirs) as Arc<dyn DirWatch>,
+            Arc::clone(&outgoing),
+            Arc::clone(&status),
+            stopped,
+        );
+        Self {
+            id,
+            store,
+            outgoing,
+            status,
+            dirs,
+            stop,
+            sync,
+        }
+    }
+
+    fn harness(&self, harness: &str) -> HarnessStatus {
+        let status = self.status.lock().unwrap();
+        let found = status.harnesses.iter().find(|h| h.harness == harness);
+        found.cloned().unwrap()
+    }
+
+    fn supported(&self) -> Vec<String> {
+        supported(&self.status.lock().unwrap())
+    }
+
+    /// Whether the last round woke the exchange driver.
+    async fn woke_exchange(&self) -> bool {
+        tokio::select! {
+            biased;
+            () = self.outgoing.notified() => true,
+            () = std::future::ready(()) => false,
+        }
+    }
+
+    /// Exchange rounds with the group's holder until neither has more; returns the rows pushed.
+    async fn exchange(&self, holder: &Machine) -> usize {
+        let mut pushed = 0;
+        for _ in 0..10 {
+            let round = sync::prepare_exchange_for(
+                &self.store,
+                &self.sync.bot,
+                self.id,
+                holder.id,
+                None,
+                &self.supported(),
+            )
+            .await
+            .unwrap();
+            pushed += round
+                .request
+                .agent_memory
+                .iter()
+                .flat_map(|offer| &offer.harnesses)
+                .map(|push| push.rows.len())
+                .sum::<usize>();
+            let answer = sync::apply_exchange_with(
+                &holder.store,
+                round.request.clone(),
+                &holder.supported(),
+            )
+            .await
+            .unwrap();
+            if !sync::complete_exchange(&self.store, round, answer)
+                .await
+                .unwrap()
+                .more
+            {
+                return pushed;
+            }
+        }
+        panic!("the exchange did not settle");
+    }
+}
+
+#[tokio::test]
+async fn a_round_exports_local_changes_and_applies_a_peers_rows_once_without_an_echo() {
+    let (dir_a, dir_h) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (port_a, port_h) = (FakePort::new("fake"), FakePort::new("fake"));
+    let a = Machine::new("a", "work", dir_a.path(), vec![port_a.clone()]).await;
+    let holder = Machine::new("h", "work", dir_h.path(), vec![port_h.clone()]).await;
+
+    port_a.change(row("notes/x.md", "from a", "a", 1));
+    a.sync.round().await;
+    holder.sync.round().await;
+    assert!(a.woke_exchange().await, "a stored row must reach the peers");
+    assert_eq!(*a.dirs.0.lock().unwrap(), [PathBuf::from("heads")].into());
+    assert_eq!(a.exchange(&holder).await, 1);
+
+    holder.woke_exchange().await;
+    holder.sync.round().await;
+    assert_eq!(port_h.applied(), ["from a"]);
+
+    // The holder's harness now exports the row it was given: nothing new for anyone.
+    holder.sync.round().await;
+    assert!(!holder.woke_exchange().await, "an applied row was exported back");
+    assert_eq!(a.exchange(&holder).await, 0);
+    a.sync.round().await;
+    assert!(port_a.applied().is_empty());
+    assert_eq!(port_h.applied(), ["from a"]);
+
+    let exports = port_h.exports();
+    holder.sync.round().await;
+    assert_eq!(port_h.exports(), exports, "an unmoved identity is not exported");
+}
+
+#[tokio::test]
+async fn a_failing_harness_is_disabled_alone_and_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (good, bad) = (FakePort::new("good"), FakePort::new("bad"));
+    let machine = Machine::new("a", "work", dir.path(), vec![bad.clone(), good.clone()]).await;
+    bad.break_with(Some(PortError::new("MHC_TOO_OLD", "mhc too old")));
+    good.change(row("notes/x.md", "from a", "a", 1));
+
+    machine.sync.round().await;
+    let status = machine.harness("bad");
+    assert!(!status.enabled);
+    assert_eq!(status.error.as_deref(), Some("MHC_TOO_OLD: mhc too old"));
+    assert_eq!(machine.supported(), ["good"]);
+    let rows = sync::summary(&machine.store, &bot("work")).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].harness, "good");
+
+    bad.break_with(None);
+    machine.woke_exchange().await;
+    machine.sync.round().await;
+    assert_eq!(machine.supported(), ["bad", "good"]);
+    assert_eq!(machine.harness("bad").error, None);
+    assert!(
+        machine.woke_exchange().await,
+        "peers must learn that the harness is supported again"
+    );
+}
+
+#[tokio::test]
+async fn a_harness_that_lists_no_identities_deletes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = FakePort::new("fake");
+    let machine = Machine::new("a", "work", dir.path(), vec![port.clone()]).await;
+    port.change(row("notes/x.md", "from a", "a", 1));
+    machine.sync.round().await;
+    let before = sync::summary(&machine.store, &bot("work")).await.unwrap();
+
+    port.break_with(Some(PortError::new("IDENTITIES_EMPTY", "none listed")));
+    machine.sync.round().await;
+
+    assert_eq!(
+        machine.harness("fake").error.as_deref(),
+        Some("IDENTITIES_EMPTY: none listed")
+    );
+    let after = sync::summary(&machine.store, &bot("work")).await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].memories, 1);
+    assert_eq!(after, before);
+}
+
+/// The harness keeps one copy of a project's memory whatever bot is hosted, so what group alpha
+/// put there is still in it after the switch.
+#[tokio::test]
+async fn after_a_bot_switch_nothing_of_the_old_group_reaches_the_new_one() {
+    let (dir, dir_alpha, dir_beta) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (port, port_alpha, port_beta) = (
+        FakePort::new("fake"),
+        FakePort::new("fake"),
+        FakePort::new("fake"),
+    );
+    let alpha_holder =
+        Machine::new("ha", "alpha", dir_alpha.path(), vec![port_alpha.clone()]).await;
+    let beta_holder = Machine::new("hb", "beta", dir_beta.path(), vec![port_beta.clone()]).await;
+    port_alpha.change(row("notes/alpha.md", "alpha only", "ha", 1));
+    alpha_holder.sync.round().await;
+    beta_holder.sync.round().await;
+
+    let in_alpha = Machine::new("a", "alpha", dir.path(), vec![port.clone()]).await;
+    in_alpha.sync.round().await;
+    in_alpha.exchange(&alpha_holder).await;
+    in_alpha.sync.round().await;
+    assert_eq!(port.applied(), ["alpha only"]);
+
+    let in_beta = Machine::new("a", "beta", dir.path(), vec![port.clone()]).await;
+    in_beta.sync.round().await;
+    assert_eq!(in_beta.exchange(&beta_holder).await, 0);
+    beta_holder.sync.round().await;
+    assert!(port_beta.applied().is_empty());
+
+    // What the machine learns after the switch is the new group's.
+    port.change(row("notes/beta.md", "beta only", "a", 2));
+    in_beta.sync.round().await;
+    assert_eq!(in_beta.exchange(&beta_holder).await, 1);
+    beta_holder.sync.round().await;
+    assert_eq!(port_beta.applied(), ["beta only"]);
+}
+
+#[tokio::test]
+async fn a_switch_during_a_round_applies_nothing_more_of_the_old_group() {
+    let (dir_a, dir_h) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (port_a, port_h) = (FakePort::new("fake"), FakePort::new("fake"));
+    let a = Machine::new("a", "work", dir_a.path(), vec![port_a.clone()]).await;
+    let holder = Machine::new("h", "work", dir_h.path(), vec![port_h.clone()]).await;
+    port_h.change(row("notes/x.md", "from h", "h", 1));
+    holder.sync.round().await;
+    a.sync.round().await;
+    a.exchange(&holder).await;
+
+    port_a.change(row("notes/y.md", "from a", "a", 2));
+    *port_a.stop_in_export.lock().unwrap() = Some(a.stop.clone());
+    a.sync.round().await;
+    assert!(port_a.applied().is_empty());
+}
+
+#[tokio::test]
+async fn an_unreadable_store_of_another_group_stops_the_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("supervisor-memory-other.sqlite"),
+        "not a database, and long enough to be read as a broken header".repeat(20),
+    )
+    .unwrap();
+    let port = FakePort::new("fake");
+    let machine = Machine::new("a", "work", dir.path(), vec![port.clone()]).await;
+    port.change(row("notes/x.md", "from a", "a", 1));
+    machine.sync.round().await;
+    assert!(!machine.harness("fake").enabled);
+    assert_eq!(port.exports(), 0);
+}
+
+struct FakeRounds(mpsc::UnboundedSender<Instant>);
+
+#[async_trait]
+impl Rounds for FakeRounds {
+    async fn round(&self) {
+        self.0.send(Instant::now()).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rounds_run_at_start_after_a_debounce_at_once_for_peers_and_on_the_tick() {
+    let (rounds, mut seen) = mpsc::unbounded_channel();
+    let (changed, incoming) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (stop, stopped) = watch::channel(false);
+    let driver = tokio::spawn({
+        let (changed, incoming) = (Arc::clone(&changed), Arc::clone(&incoming));
+        async move { run(&FakeRounds(rounds), changed, incoming, stopped).await }
+    });
+    let start = seen.recv().await.unwrap();
+
+    // Two commits within the window are one round, counted from the first.
+    changed.notify_one();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    changed.notify_one();
+    let first = seen.recv().await.unwrap();
+    assert_eq!(first - start, DEBOUNCE);
+
+    incoming.notify_one();
+    let second = seen.recv().await.unwrap();
+    assert_eq!(second, first, "a peer's rows wait for nothing");
+
+    let third = seen.recv().await.unwrap();
+    assert_eq!(third - second, TICK);
+
+    stop.send(true).unwrap();
+    driver.await.unwrap();
+    assert!(seen.recv().await.is_none());
+}
+
+#[test]
+fn only_a_finished_ref_update_counts_as_a_commit() {
+    use notify::event::{AccessKind, CreateKind, EventKind, ModifyKind};
+    let event = |kind, path: &str| notify::Event::new(kind).add_path(path.into());
+    let create = EventKind::Create(CreateKind::File);
+    assert!(!is_commit(&event(create, "heads/main.lock")));
+    assert!(!is_commit(&event(
+        EventKind::Access(AccessKind::Any),
+        "heads/main"
+    )));
+    assert!(is_commit(&event(
+        EventKind::Modify(ModifyKind::Any),
+        "heads/main"
+    )));
+}
+
+/// The real watch: a file that lands in a watched directory wakes the driver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_in_a_watched_directory_is_a_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let heads = dir.path().canonicalize().unwrap();
+    let changed = Arc::new(Notify::new());
+    let watch = NotifyWatch::new(Arc::clone(&changed));
+    watch.set([heads.clone()].into()).await;
+    std::fs::write(heads.join("main"), "abc").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), changed.notified())
+        .await
+        .expect("the write must be signalled");
+}
