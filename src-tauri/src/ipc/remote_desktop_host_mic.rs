@@ -66,7 +66,10 @@ fn bundled_package(resource_dir: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let driver = resource_dir.join(MACOS_DRIVER);
-        driver.join("Contents/Info.plist").is_file().then_some(driver)
+        driver
+            .join("Contents/Info.plist")
+            .is_file()
+            .then_some(driver)
     }
     #[cfg(target_os = "windows")]
     {
@@ -311,9 +314,9 @@ mod elevated {
         Err(match number.parse::<i32>() {
             Ok(0) => return Ok(()),
             Ok(-128) => MicInstallError::Cancelled,
-            Ok(30) => MicInstallError::SignatureRejected(
-                "the driver is not the one Ferryx signed".into(),
-            ),
+            Ok(30) => {
+                MicInstallError::SignatureRejected("the driver is not the one Ferryx signed".into())
+            }
             Ok(31) => MicInstallError::RestartRequired,
             Ok(32) => MicInstallError::PackageMissing(super::MISSING_PACKAGE_NOTICE.into()),
             Ok(33) => MicInstallError::NeedsAdministrator,
@@ -501,10 +504,7 @@ mod tests {
 
     #[test]
     fn rd_mic_installer_resource_paths_stay_inside_the_bundle() {
-        for path in [
-            MACOS_DRIVER,
-            WINDOWS_INF,
-        ] {
+        for path in [MACOS_DRIVER, WINDOWS_INF] {
             assert!(
                 Path::new(path).is_relative() && !path.contains(".."),
                 "{path}"

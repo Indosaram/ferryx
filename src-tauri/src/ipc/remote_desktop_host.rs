@@ -6,8 +6,8 @@
 use super::error::{IpcError, IpcErrorCode};
 use super::remote_desktop_host_mic::{self as mic_installer, MicDriverAction};
 use crate::daemon::client::DaemonClient;
-use crate::daemon::protocol::{RdHostMicSink, 
-    DaemonRequest, DaemonResponse, RdHostState, REMOTE_DESKTOP_MIC_CAPABILITY,
+use crate::daemon::protocol::{
+    DaemonRequest, DaemonResponse, RdHostMicSink, RdHostState, REMOTE_DESKTOP_MIC_CAPABILITY,
 };
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, State};

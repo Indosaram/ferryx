@@ -1919,7 +1919,8 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
             tauri::async_runtime::spawn(async move {
                 let mut talking: Vec<String> = Vec::new();
                 while let Some(current) = rx.recv().await {
-                    crate::ipc::remote_desktop_host::follow_mic_guests(&app, &mut talking, current).await;
+                    crate::ipc::remote_desktop_host::follow_mic_guests(&app, &mut talking, current)
+                        .await;
                 }
             });
             tx
