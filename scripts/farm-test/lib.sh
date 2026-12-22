@@ -148,13 +148,19 @@ ensure_ferryx_linux_deps() {
 }
 
 # meson + ninja build the bundled libwebrtc-audio-processing (ferryx-rd-render feature
-# `voice-processing`, meson >= 0.63); off MSVC its symbols are prefixed with rust-objcopy from the
-# llvm-tools rustup component, and on Windows meson needs the MSVC environment. Only commands that
-# build that feature get any of it, so every other farm run keeps its environment as it was.
+# `voice-processing`, meson >= 0.63; the src-tauri desktop feature turns it on); off MSVC its
+# symbols are prefixed with rust-objcopy from the llvm-tools rustup component. On Windows meson
+# needs the MSVC environment, and cl.exe needs a short cargo target directory: the bundled abseil
+# sources sit 220 characters below it (ferryx-rd-render/build.rs refuses a longer one).
 ensure_voice_build_tools() {
-  case "${BF_CMD:-}" in *voice-processing*) ;; *) return 0;; esac
   rustup component add llvm-tools >/dev/null
-  if [ "$(os)" = windows ]; then ensure_msvc_env; fi
+  if [ "$(os)" = windows ]; then
+    ensure_msvc_env
+    # Hosted runners keep the workspace on D:, which has room for a debug target; C: does not.
+    local drive=C
+    [ -d /d ] && drive=D
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$drive:/t}"
+  fi
   if ! command -v meson >/dev/null || ! command -v ninja >/dev/null; then
     case "$(os)" in
       linux) apt_install meson ninja-build;;

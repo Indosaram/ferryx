@@ -36,6 +36,8 @@ mod tcp_write_tests;
 
 #[path = "direct_path.rs"]
 mod direct_path;
+#[path = "session_mic.rs"]
+mod mic;
 #[path = "receiver_trace.rs"]
 mod receiver_trace;
 pub use receiver_trace::*;
@@ -121,10 +123,11 @@ impl SessionConfig {
     }
 }
 
-/// Whether this client advertises `Capabilities::MIC_UPLINK`. Stays off until
-/// the viewer can capture and send `MicFrame`s.
+/// Whether this client advertises `Capabilities::MIC_UPLINK`: it sends
+/// `MicFrame`s through [`ClientSession::send_mic_frame`] and reports the host's
+/// `MicStatus`/`MicStats` as session events.
 pub fn mic_uplink_advertised() -> bool {
-    false
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +157,14 @@ pub enum SessionEvent {
     Cursor(CursorState),
     Clipboard(String),
     StreamConfig(ControlMessage),
+    /// The host's microphone grant and virtual-microphone state.
+    MicStatus(ferryx_rd_proto::MicStatus),
+    /// Host playout statistics for this viewer's microphone, with the uplink
+    /// latency they imply once the clocks are correlated.
+    MicStats {
+        stats: ferryx_rd_proto::MicStats,
+        latency_us: Option<u64>,
+    },
     InputAck {
         sequence: u32,
         success: bool,
@@ -361,7 +372,6 @@ fn split_utf16_unit_chunks(text: &str, max_units: usize) -> Vec<&str> {
 struct SessionStateInner {
     state: SessionState,
     next_tcp_sequence: u32,
-    next_udp_sequence: u32,
     pairing: Option<PairingRecord>,
     server: Option<Handshake>,
     session_salt: Option<[u8; 16]>,
@@ -403,7 +413,6 @@ impl Default for SessionStateInner {
         Self {
             state: SessionState::Disconnected,
             next_tcp_sequence: 0,
-            next_udp_sequence: 0,
             pairing: None,
             server: None,
             session_salt: None,
@@ -488,6 +497,12 @@ pub struct ClientSession {
     tcp_runtime: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
     udp: Arc<Mutex<Option<Arc<UdpTransport>>>>,
     udp_send: Arc<Mutex<Option<DatagramCipher>>>,
+    /// Header sequence of the last client-to-host datagram. Allocated under the
+    /// `udp_send` lock, never the state lock, so the microphone thread does not
+    /// contend with the receive loop.
+    udp_sequence: Arc<AtomicU32>,
+    /// Set while the session is ready and both sides negotiated `MIC_UPLINK`.
+    mic_lane: Arc<AtomicBool>,
     udp_receive: Arc<Mutex<Option<DatagramCipher>>>,
     last_input_ack: Arc<Mutex<Option<(u32, bool, u8)>>>,
     udp_registered: Arc<AtomicBool>,
@@ -533,6 +548,8 @@ impl ClientSession {
             tcp_runtime: Arc::new(Mutex::new(None)),
             udp: Arc::new(Mutex::new(None)),
             udp_send: Arc::new(Mutex::new(None)),
+            udp_sequence: Arc::new(AtomicU32::new(0)),
+            mic_lane: Arc::new(AtomicBool::new(false)),
             udp_receive: Arc::new(Mutex::new(None)),
             last_input_ack: Arc::new(Mutex::new(None)),
             udp_registered: Arc::new(AtomicBool::new(false)),
@@ -1356,22 +1373,32 @@ impl ClientSession {
     }
 
     pub fn send_udp(&self, packet_type: PacketType, payload: &[u8]) -> Result<(), SessionError> {
-        let (sequence, udp) = {
-            let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        let udp = {
+            let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
             if state.state != SessionState::Ready {
                 return Err(SessionError::NotReady);
             }
-            state.next_udp_sequence = state.next_udp_sequence.wrapping_add(1);
             let udp_guard = self.udp.lock().map_err(|_| SessionError::Poisoned)?;
-            let udp = udp_guard.as_ref().cloned().ok_or(SessionError::NotReady)?;
-            (state.next_udp_sequence, udp)
+            udp_guard.as_ref().cloned().ok_or(SessionError::NotReady)?
         };
-        let header = PacketHeader::new(packet_type, sequence, current_unix_ms() as u32, 0);
+        self.send_datagram(&udp, packet_type, payload)
+    }
+
+    /// Seals and sends one datagram on `udp`. Takes only the cipher lock.
+    fn send_datagram(
+        &self,
+        udp: &UdpTransport,
+        packet_type: PacketType,
+        payload: &[u8],
+    ) -> Result<(), SessionError> {
         let mut cipher_guard = self.udp_send.lock().map_err(|_| SessionError::Poisoned)?;
-        let datagram = cipher_guard
-            .as_mut()
-            .ok_or(SessionError::NotReady)?
-            .seal_datagram(&header, payload)?;
+        let cipher = cipher_guard.as_mut().ok_or(SessionError::NotReady)?;
+        let sequence = self
+            .udp_sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let header = PacketHeader::new(packet_type, sequence, current_unix_ms() as u32, 0);
+        let datagram = cipher.seal_datagram(&header, payload)?;
         drop(cipher_guard);
         udp.socket.send(&datagram)?;
         Ok(())
@@ -1929,6 +1956,7 @@ impl ClientSession {
                     .take()
                     .map(|tcp| ferryx_rd_net::shutdown_socket(tcp.ssl_stream().get_ref()));
                 *owner = None;
+                session.mic_lane.store(false, Ordering::Release);
                 if let Ok(mut state) = session.state.lock() {
                     state.state = SessionState::Disconnected;
                 }
@@ -2109,6 +2137,7 @@ impl ClientSession {
             .receiver_snapshot()
             .and_then(|snapshot| self.trace.write(&snapshot).map_err(SessionError::Io));
         {
+            self.mic_lane.store(false, Ordering::Release);
             let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
             state.state = SessionState::Disconnected;
             state.frames.clear();
@@ -2210,6 +2239,7 @@ impl ClientSession {
             return Err(SessionError::Cancelled);
         }
         {
+            self.mic_lane.store(false, Ordering::Release);
             let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
             state.state = SessionState::Connecting;
             state.frames.clear();
@@ -2314,6 +2344,7 @@ impl ClientSession {
         }
 
         *self.tcp.lock().map_err(|_| SessionError::Poisoned)? = Some(stream);
+        self.mic_lane.store(false, Ordering::Release);
         let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
         state.state = next_state;
         Ok(())
@@ -2344,6 +2375,7 @@ impl ClientSession {
             session_salt: salt,
         };
         {
+            self.mic_lane.store(false, Ordering::Release);
             let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
             state.pairing = Some(pairing.clone());
             state.session_salt = Some(salt);
@@ -2538,10 +2570,13 @@ impl ClientSession {
             && server.capabilities.contains(Capabilities::STREAM_OPTIONS);
         *self.input_send.lock().map_err(|_| SessionError::Poisoned)? =
             ferryx_rd_proto::InputJournal::default();
+        let mic_lane = self.config.capabilities.contains(Capabilities::MIC_UPLINK)
+            && server.capabilities.contains(Capabilities::MIC_UPLINK);
         let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
         state.stream_state.host_supports_stream_options = host_supports_stream_options;
         state.server = Some(server);
         state.state = SessionState::Ready;
+        self.mic_lane.store(mic_lane, Ordering::Release);
         drop(state);
         self.emit_progress(ConnectPhase::StartingVideo);
         self.offer_direct_path(udp_address);
@@ -3030,6 +3065,12 @@ impl ClientSession {
                     msg @ ControlMessage::StreamConfigError(_) => {
                         Ok(SessionEvent::StreamConfig(msg))
                     }
+                    ControlMessage::MicStatus(status) => Ok(SessionEvent::MicStatus(status)),
+                    ControlMessage::MicStats(stats) => {
+                        drop(state);
+                        let latency_us = self.mic_latency_us(&stats)?;
+                        Ok(SessionEvent::MicStats { stats, latency_us })
+                    }
                     _ => Ok(SessionEvent::Ignored),
                 }
             }
@@ -3466,6 +3507,9 @@ struct EventSlots {
     /// Stream-configuration responses/rejects/errors, kept in arrival order so
     /// a caller of `request_stream_config` can correlate them by request id.
     stream_config: VecDeque<ControlMessage>,
+    /// Microphone state is latest-wins: only the newest grant and stats matter.
+    mic_status: Option<ferryx_rd_proto::MicStatus>,
+    mic_stats: Option<(ferryx_rd_proto::MicStats, Option<u64>)>,
     error: Option<SessionError>,
     closed: bool,
 }
@@ -3501,6 +3545,10 @@ impl RuntimeEvents {
                 }
                 slots.stream_config.push_back(message);
             }
+            Ok(SessionEvent::MicStatus(status)) => slots.mic_status = Some(status),
+            Ok(SessionEvent::MicStats { stats, latency_us }) => {
+                slots.mic_stats = Some((stats, latency_us));
+            }
             Err(error) => slots.error = Some(error),
             Ok(
                 SessionEvent::Ignored
@@ -3523,6 +3571,12 @@ impl RuntimeEvents {
         if let Some(message) = slots.stream_config.pop_front() {
             return Some(Ok(SessionEvent::StreamConfig(message)));
         }
+        if let Some(status) = slots.mic_status.take() {
+            return Some(Ok(SessionEvent::MicStatus(status)));
+        }
+        if let Some((stats, latency_us)) = slots.mic_stats.take() {
+            return Some(Ok(SessionEvent::MicStats { stats, latency_us }));
+        }
         slots.error.take().map(Err)
     }
 
@@ -3530,6 +3584,8 @@ impl RuntimeEvents {
         slots.clipboard.is_some()
             || slots.ping
             || !slots.stream_config.is_empty()
+            || slots.mic_status.is_some()
+            || slots.mic_stats.is_some()
             || slots.error.is_some()
     }
 

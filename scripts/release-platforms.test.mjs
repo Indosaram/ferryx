@@ -91,6 +91,24 @@ test("createWindowsBuildScript: reads signing secret from a remote file", () => 
   assert.doesNotMatch(script, /TAURI_SIGNING_PRIVATE_KEY\s*=\s*['\"]/);
 });
 
+test("createWindowsBuildScript: without a root the signing secret goes first, then a target that exists", () => {
+  const script = createWindowsBuildScript({
+    workspaceDir: "C:/Users/sook/ferryx-releases/test",
+    plan: { tag: "v2026.09.20.7", msixVersion: "2026.920.7.0", channels: { nsisMigration: true } },
+    hostConfig: {},
+    signingSecretFile: "tauri-signing-secret.json",
+  });
+  const finallyAt = script.indexOf("} finally {\n  if ($cargoTargetLock)");
+  assert.ok(finallyAt > 0, "the build script ends in its cleanup block");
+  const cleanup = script.slice(finallyAt);
+  const secret = cleanup.indexOf("Remove-Item -LiteralPath $signingSecretFile");
+  const env = cleanup.indexOf("Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD");
+  const target = cleanup.indexOf("if ($cargoTarget) { Remove-Item -LiteralPath $cargoTarget -Recurse");
+  assert.ok(secret > 0 && env > secret, "secret file and signing env are cleared");
+  assert.ok(target > env, "the cargo target is removed only after the secrets, and only when it was set");
+  assert.doesNotMatch(cleanup, /^\s*Remove-Item -LiteralPath \$cargoTarget/m);
+});
+
 test("probeMacbook: correctly inspects disk budget and detects insufficiency", async () => {
   const hostConfig = {
     platform: "darwin",
@@ -818,6 +836,9 @@ test("remote builders: wait for foreign cargo/rustc first, keep the host's rustc
   assert.match(windows, /^  \$foreignBuilds = Get-FerryxForeignBuilds$/m);
   assert.match(windows, /Get-CimInstance -ClassName Win32_Process/);
   assert.match(windows, /^\$cargoTargetLockPath = Join-Path 'C:\/rel' 'cargo-target\.lock'$/m);
+  // A short target on the system drive keeps the bundled WebRTC sources under MAX_PATH for cl.exe.
+  assert.match(windows, /^\$cargoTarget = Join-Path \$env:SystemDrive 'fxt\\[0-9a-f]{8}'$/m);
+  assert.doesNotMatch(windows, /Remove-Item -LiteralPath \$cargoTarget/, "the per-root target persists");
   assert.match(windows, /^\$cargoTargetLockCap = 300$/m);
   assert.ok(windows.indexOf("$cargoTargetLockPath") < windows.indexOf("Get-FerryxForeignBuilds"));
   assert.match(windows, /if \(\$cargoTargetLock\) \{ \$cargoTargetLock\.Dispose\(\) \}/);

@@ -53,9 +53,19 @@ jobs:
           fi
           ch=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml 2>/dev/null || true)
           ch=${ch:-stable}
-          rustup toolchain install "$ch" --profile minimal -c rustfmt -c clippy
+          rustup toolchain install "$ch" --profile minimal -c rustfmt -c clippy -c llvm-tools
           rustup default "$ch"
           rustc --version
+
+      # src-tauri's desktop feature builds the bundled WebRTC audio processing with meson >= 0.63
+      # and ninja.
+      - name: Voice-processing build tools
+        shell: bash
+        run: |
+          set -eu
+          command -v meson >/dev/null && command -v ninja >/dev/null || brew install meson ninja
+          meson --version
+          ninja --version
 
       - name: Restore cargo target
         id: target-cache

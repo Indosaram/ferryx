@@ -43,6 +43,22 @@ impl VoiceEncoder {
         })
     }
 
+    /// Starts a new talkspurt with the next packet, for a capture that paused
+    /// (the microphone closed and reopened). Ticks that never ran are not
+    /// counted, so `frame_seq` stays contiguous across the pause.
+    pub fn mark_gap(&mut self) {
+        self.after_gap = true;
+    }
+
+    /// Counts a tick that produced nothing to encode (its audio could not be
+    /// processed): `frame_seq` advances past it and the next packet starts a
+    /// new talkspurt, so the receiver plays the skipped tick as a DTX pause:
+    /// silence, not counted as loss.
+    pub fn skip_tick(&mut self) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.after_gap = true;
+    }
+
     /// Encodes one tick. `frame_seq` advances even when this returns an error:
     /// the tick happened, nothing was sent for it, and the next packet starts a
     /// new talkspurt.
@@ -128,6 +144,29 @@ mod tests {
                 assert_eq!(pair[1].flags, 0);
             }
         }
+    }
+
+    #[test]
+    fn a_marked_gap_starts_a_new_talkspurt_without_skipping_frame_seq() {
+        let mut encoder = VoiceEncoder::new().unwrap();
+        let first = encoder.encode_10ms(&tone(0)).unwrap();
+        let second = encoder.encode_10ms(&tone(1)).unwrap();
+        assert_eq!(second.flags, 0);
+        encoder.mark_gap();
+        let resumed = encoder.encode_10ms(&tone(2)).unwrap();
+        assert_eq!(first.flags, MIC_FLAG_TALKSPURT_START);
+        assert_eq!(resumed.flags, MIC_FLAG_TALKSPURT_START);
+        assert_eq!(resumed.frame_seq, second.frame_seq + 1);
+    }
+
+    #[test]
+    fn a_skipped_tick_advances_frame_seq_and_starts_a_new_talkspurt() {
+        let mut encoder = VoiceEncoder::new().unwrap();
+        let first = encoder.encode_10ms(&tone(0)).unwrap();
+        encoder.skip_tick();
+        let resumed = encoder.encode_10ms(&tone(2)).unwrap();
+        assert_eq!(resumed.frame_seq, first.frame_seq + 2);
+        assert_eq!(resumed.flags, MIC_FLAG_TALKSPURT_START);
     }
 
     #[test]

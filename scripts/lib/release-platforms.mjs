@@ -393,6 +393,9 @@ $root = "${hostConfig.root}"
 $driveLetter = $root.Substring(0, 1)
 $drive = Get-PSDrive -Name $driveLetter -ErrorAction SilentlyContinue
 $freeBytes = if ($drive) { $drive.Free } else { 0 }
+# The cargo target lives on the system drive (%SystemDrive%/fxt/<hash>), not under the root.
+$systemDrive = Get-PSDrive -Name $env:SystemDrive.Substring(0, 1) -ErrorAction SilentlyContinue
+$systemFreeBytes = if ($systemDrive) { $systemDrive.Free } else { 0 }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 
@@ -433,6 +436,7 @@ foreach ($r in $sdkRoots) {
 $probe = [PSCustomObject]@{
     arch = $arch
     freeBytes = $freeBytes
+    systemFreeBytes = $systemFreeBytes
     tools = [PSCustomObject]@{
         bun = $bunV
         zig = $zigV
@@ -470,11 +474,17 @@ Write-Output "---PROBE_END---"
 
     // Disk check
     const freeBytes = Number(data.freeBytes);
-    const ok = freeBytes >= hostConfig.minFreeBytes;
-    disk = { requiredBytes: hostConfig.minFreeBytes, availableBytes: freeBytes, ok };
-    if (!ok) {
+    const systemFreeBytes = Number(data.systemFreeBytes);
+    const ok = freeBytes >= hostConfig.minFreeBytes && systemFreeBytes >= hostConfig.minFreeBytes;
+    disk = { requiredBytes: hostConfig.minFreeBytes, availableBytes: freeBytes, systemAvailableBytes: systemFreeBytes, ok };
+    if (!(freeBytes >= hostConfig.minFreeBytes)) {
       failures.push(
         `Insufficient disk space on maho-win: required ${hostConfig.minFreeBytes} bytes, available ${freeBytes} bytes`,
+      );
+    }
+    if (!(systemFreeBytes >= hostConfig.minFreeBytes)) {
+      failures.push(
+        `Insufficient disk space on the maho-win system drive, which holds the cargo target: required ${hostConfig.minFreeBytes} bytes, available ${systemFreeBytes} bytes`,
       );
     }
 
@@ -1196,9 +1206,15 @@ export function createWindowsBuildScript({ workspaceDir, plan, hostConfig, signi
   const pathPrefix = hostConfig.path
     ? `$env:PATH = ${quotePowerShell(`${hostConfig.path};`)} + $env:PATH\n`
     : "";
+  // MSVC's cl.exe cannot open a source path past MAX_PATH, and the bundled WebRTC/abseil sources the
+  // voice-processing feature compiles sit 220 characters below the cargo target directory
+  // (crates/ferryx-rd/ferryx-rd-render/build.rs refuses a longer one). A target under the release
+  // root or the workspace is too deep, so the target is a short per-root directory on the system
+  // drive, kept across releases like the old <root>/cargo-target.
+  const shortTargetCode = `$cargoTarget = Join-Path $env:SystemDrive ${quotePowerShell(`fxt\\${createHash("sha256").update(hostConfig.root ?? workspaceDir).digest("hex").slice(0, 8)}`)}\n`;
   const targetDirCode = hostConfig.root
-    ? `$cargoTarget = Join-Path ${quotePowerShell(hostConfig.root)} 'cargo-target'\nif (-not (Test-Path $cargoTarget)) { New-Item -ItemType Directory -Path $cargoTarget -Force | Out-Null }\n$env:CARGO_TARGET_DIR = $cargoTarget\n# ffmpeg-sys-next's build script compiles and runs check.exe to probe the FFmpeg API.\n# With the MSVC toolchain it dies with 0xc00000fd (STATUS_STACK_OVERFLOW) before printing\n# anything, which fails the whole build. Raise the stack for the process cargo spawns\n# and tell the MSVC linker to reserve more for the probe binary.\n# PowerShell 5.1 has no inline if-expression, so the flag is appended conditionally.\n$env:RUST_MIN_STACK = '33554432'\nif ($env:RUSTFLAGS) { $env:RUSTFLAGS = $env:RUSTFLAGS + ' -C link-arg=/STACK:33554432' } else { $env:RUSTFLAGS = '-C link-arg=/STACK:33554432' }`
-    : `$cargoTarget = Join-Path $workspace 'cargo-target'\n$env:CARGO_TARGET_DIR = $cargoTarget\n$env:RUST_MIN_STACK = '33554432'\nif ($env:RUSTFLAGS) { $env:RUSTFLAGS = $env:RUSTFLAGS + ' -C link-arg=/STACK:33554432' } else { $env:RUSTFLAGS = '-C link-arg=/STACK:33554432' }`;
+    ? `${shortTargetCode}if (-not (Test-Path $cargoTarget)) { New-Item -ItemType Directory -Path $cargoTarget -Force | Out-Null }\n$env:CARGO_TARGET_DIR = $cargoTarget\n# ffmpeg-sys-next's build script compiles and runs check.exe to probe the FFmpeg API.\n# With the MSVC toolchain it dies with 0xc00000fd (STATUS_STACK_OVERFLOW) before printing\n# anything, which fails the whole build. Raise the stack for the process cargo spawns\n# and tell the MSVC linker to reserve more for the probe binary.\n# PowerShell 5.1 has no inline if-expression, so the flag is appended conditionally.\n$env:RUST_MIN_STACK = '33554432'\nif ($env:RUSTFLAGS) { $env:RUSTFLAGS = $env:RUSTFLAGS + ' -C link-arg=/STACK:33554432' } else { $env:RUSTFLAGS = '-C link-arg=/STACK:33554432' }`
+    : `${shortTargetCode}$env:CARGO_TARGET_DIR = $cargoTarget\n$env:RUST_MIN_STACK = '33554432'\nif ($env:RUSTFLAGS) { $env:RUSTFLAGS = $env:RUSTFLAGS + ' -C link-arg=/STACK:33554432' } else { $env:RUSTFLAGS = '-C link-arg=/STACK:33554432' }`;
   // FFmpeg: build it from the pinned source tarball with scripts/build-ffmpeg-lgpl.sh
   // (MSYS2 bash + MSVC toolchain, no OpenH264; cached per script hash), stage it, link against
   // its import libs (FFMPEG_DIR), and pass the payload to NSIS (overlay merged into one -c file)
@@ -1402,7 +1418,7 @@ Write-Output ($versions | ConvertTo-Json -Compress)
   if ($signingSecretFile) { Remove-Item -LiteralPath $signingSecretFile -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-}
+${hostConfig.root ? "" : "  if ($cargoTarget) { Remove-Item -LiteralPath $cargoTarget -Recurse -Force -ErrorAction SilentlyContinue }\n"}}
 `;
 }
 

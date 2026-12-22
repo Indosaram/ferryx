@@ -244,6 +244,18 @@ sccache wrapper stays in effect. A release removes only its run's workspace, nev
 `cargo-target`; `release-macos-prebuilt.sh` prunes `deps/` and `build/` entries older than two
 days from it when less than 25 GiB is free.
 
+On Windows the per-host cargo target is not under the root. The `voice-processing` feature
+compiles bundled WebRTC and abseil sources about 220 characters below the target directory, and
+MSVC's `cl.exe` cannot open a path past `MAX_PATH`, so the Windows build uses
+`%SystemDrive%\fxt\<hash>`, where `<hash>` is the first 8 hex digits of the SHA-256 of the host's
+`root`. It is kept across releases like the other hosts' `cargo-target`. A Windows build without
+a `root` uses a per-workspace `%SystemDrive%\fxt\<hash>` and removes it when it ends, after the
+signing secret and signing variables are cleared. Windows preflight checks the free space of the
+system drive, as well as the root's drive, against `minFreeBytes`. Releases no longer read the
+`<root>\cargo-target` that earlier releases filled (tens of GB): remove it once by hand on each
+Windows build host, while no release runs there, with
+`Remove-Item -LiteralPath <root>\cargo-target -Recurse -Force`.
+
 Preserve continuity with the updater public key already committed at
 `src-tauri/tauri.conf.json` and with the established macOS Developer ID identity. Moving releases
 off CI is not a reason to rotate either identity. Key rotation is a separate migration project.
