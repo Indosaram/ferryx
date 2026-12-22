@@ -184,6 +184,11 @@ async fn hosting_a_new_bot_starts_its_hub_and_takes_the_lease() {
         .path()
         .join(".ferryx/hubs/work/hub.sqlite");
     assert!(!stored_stop(&database, &bot("work")).await);
+
+    // A refused host leaves the relay's record of what stays hosted here.
+    assert_eq!(leased.host("gone").await.unwrap_err().0, "SUPERVISOR_UNKNOWN");
+    let hosted_by = leased.listed("work").await["hostedBy"].clone();
+    assert_eq!(hosted_by, json!(["owned-machine"]));
 }
 
 /// The old bot's lease is released while its lease client still runs, with the final checkpoint,

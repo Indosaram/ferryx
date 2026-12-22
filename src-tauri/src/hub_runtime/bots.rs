@@ -370,13 +370,20 @@ async fn claim_hosting(
     state: &Arc<RemoteGatewayState>,
     bot: &SupervisorId,
 ) -> Result<(), RequestFailure> {
-    let _order = HOSTING_REPORT.lock().await;
-    match send_hosting(state, Some(bot)).await {
+    let claimed = {
+        let _order = HOSTING_REPORT.lock().await;
+        send_hosting(state, Some(bot)).await
+    };
+    match claimed {
         Ok(bots) if find(&bots, bot).is_some() => Ok(()),
-        Ok(_) => Err(RequestFailure::new(
-            "SUPERVISOR_UNKNOWN",
-            format!("the account has no supervisor bot '{bot}'"),
-        )),
+        Ok(_) => {
+            // The refused claim replaced the record of the bot that stays hosted here.
+            let _ = report_hosting(state).await;
+            Err(RequestFailure::new(
+                "SUPERVISOR_UNKNOWN",
+                format!("the account has no supervisor bot '{bot}'"),
+            ))
+        }
         Err(_) if bot.is_default() => Ok(()),
         Err(failure) => Err(failure),
     }
