@@ -321,7 +321,9 @@ fn validate_theme_json_value(
                 }
                 validate_color_roles(colors)?;
                 if colors.as_object().is_some_and(|map| map.is_empty()) {
-                    return Err(format!("Theme variant `{mode}` must contain at least one role."));
+                    return Err(format!(
+                        "Theme variant `{mode}` must contain at least one role."
+                    ));
                 }
             }
         }
