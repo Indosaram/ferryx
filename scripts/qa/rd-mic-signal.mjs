@@ -109,7 +109,16 @@ export function chirpStarts(signal, count) {
   const onset = signal.findIndex((value) => Math.abs(value) > peak / 8);
   if (onset < 0 || peak < 1e-3) return [];
   const starts = [];
+  // A click may cross that level long before the first chirp, so walk on until one matches.
   let expected = onset - RATE / 20;
+  while (expected + CHIRP.length < signal.length) {
+    const found = findChirp(signal, expected, expected + RATE / 8);
+    if (found.score > 0.5) {
+      expected = found.at - RATE / 20;
+      break;
+    }
+    expected += RATE / 8;
+  }
   for (let k = 0; k < count; k += 1) {
     const found = findChirp(signal, expected, expected + RATE / 8);
     if (found.score > 0.5) starts.push(found.at);

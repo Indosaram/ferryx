@@ -38,6 +38,7 @@ if (!args.host || !args.json) {
 
 // One per second. A minute of them shows whether the latency grows over the run.
 const CHIRPS = Number(args.chirps);
+const TARGET_MS = { p50: 40, p95: 70 };
 const IMPAIRED_CHIRPS = 30;
 const STEP_TIMEOUT_MS = 30_000;
 const SPEECH = "The quick brown fox jumps over the lazy dog. Please confirm that you can hear me clearly. One, two, three, four, five.";
@@ -467,6 +468,17 @@ async function main() {
       recovery_ms: settled ? settled[0] - lossy.spikeEnd : null,
     };
   }
+  const measured = measure(clean);
+  // The latency target binds the direct path only; other paths report their figures.
+  const direct = report.directPath;
+  const { p50, p95 } = measured.uplink_latency_ms;
+  const target = direct ? { ...TARGET_MS, met: p50 <= TARGET_MS.p50 && p95 <= TARGET_MS.p95 } : null;
+  if (target && !target.met) failures.push(`latency target missed: p50 ${p50} ms, p95 ${p95} ms`);
+  log(`latency target: ${target ? (target.met ? "MET" : "MISSED") : "not applied to this path"} (p50 ${p50}, p95 ${p95})`);
+  // One row per host report: milliseconds since the pass began, stats latency, jitter buffer depth.
+  const statsSeries = report.mic.latency
+    .filter(([at]) => at >= clean.from && at <= clean.until)
+    .map(([at, us, buffered]) => [at - clean.from, round(us / 1000), buffered]);
   return {
     host_os: host.os,
     method: args["same-graph"] ? "direct-recording" : "round-trip-minus-downstream",
@@ -474,7 +486,9 @@ async function main() {
     // once the media has moved to a direct UDP path.
     signalling_route: report.route,
     mic_path: report.directPath ? "direct-udp" : report.transportFinal,
-    ...measure(clean),
+    ...measured,
+    target,
+    stats_series: statsSeries,
     speech,
     erl_db: round(erlDb),
     loss_permille: report.mic.lossPermille,
