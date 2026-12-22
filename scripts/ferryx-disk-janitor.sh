@@ -7,7 +7,8 @@
 #      (environ, cmdline, cwd, root, exe, open fds, lsof; unknown/foreign /proc kept),
 #      re-checked immediately before removal
 #   b) persistent targets (.target, .target-slot-*, src-tauri/target): hold .cargo-lock
-#      while pruning stale incremental (24h), deps (3d), and build units (>2 newest, 3d),
+#      of each profile while pruning stale incremental (24h), excess incremental variants
+#      (any age), deps (3d), and build units (>2 newest, 3d),
 #      still requiring the process check because cargo drops .cargo-lock during test runs
 #   c) /tmp scratch older than 3 days (never daemon socket or picker lock dirs)
 #   d) idle worktrees under <worktree-root> (7 days, clean, contained in remote branch)
@@ -42,6 +43,23 @@ if command -v flock >/dev/null 2>&1; then
   exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ferryx-disk-janitor.lock"
   flock -n 9 || { log "skip: another janitor run holds the lock"; exit 0; }
 fi
+
+
+# fx-variants: identical in lib/prune-shared-target.sh and ferryx-disk-janitor.sh (a test compares them).
+# Every worktree path gives in-repo crates a new hash, so each worktree adds a full set of
+# incremental/<crate>-<hash> directories, all of them recent. Prints the ones of this
+# incremental directory beyond the newest 2 per crate, or beyond the newest 1 when its
+# filesystem has less than 30 GB free. Only incremental: cargo rebuilds a lost session, while
+# same-named deps/ and build/ entries can be different live versions of one crate.
+fx_stale_variants() {
+  [ -d "$1" ] || return 0
+  fx_keep=2
+  fx_free=$(df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}')
+  [ "${fx_free:-31457280}" -lt 31457280 ] && fx_keep=1
+  ls -1t "$1" | awk -v keep="$fx_keep" -v dir="$1" \
+    '{ crate = $0; if (sub(/-[0-9a-z]+$/, "", crate) && ++seen[crate] > keep) print dir "/" $0 }'
+}
+# fx-variants end
 
 avail_kb() { df -Pk / | awk 'NR==2 {print $4}'; }
 before=$(avail_kb)
@@ -109,7 +127,13 @@ trap 'rm -f "$LSOF_SNAP"' EXIT
 refresh_lsof() {
   : >"$LSOF_SNAP"
   if [ "$USE_LSOF" = "1" ]; then
-    lsof -nP -Fn 2>/dev/null | sed -n 's/^n//p' | sed 's/ (deleted)$//' | sort -u >"$LSOF_SNAP" || true
+    # This shell holds the .cargo-lock of the profile it is pruning, and its children inherit
+    # the descriptor: without the pid filter the janitor sees its own target as busy.
+    lsof -nP -FpRn 2>/dev/null | awk -v self="$$" '
+      /^p/ { own = (substr($0, 2) == self) }
+      /^R/ { if (substr($0, 2) == self) own = 1 }
+      /^n/ && !own { sub(/ \(deleted\)$/, ""); print substr($0, 2) }
+    ' | sort -u >"$LSOF_SNAP" || true
   fi
 }
 refresh_lsof
@@ -412,16 +436,14 @@ for t in ${NON_SLOT_TARGETS[@]+"${NON_SLOT_TARGETS[@]}"}; do
   remove_if_idle "$t" "non-slot-target" "$t" || true
 done
 
-prune_target_debug() {
-  local t="$1"
-  local dbg="$t/debug"
-  [ -d "$dbg" ] || return 0
+prune_profile() {
+  local t="$1" dbg="$2"
 
   local st=""
   st=$(target_usage_status "$t")
   if [ "$?" -ne 0 ]; then
     kept_busy=$((kept_busy + 1))
-    log "keep ($st): $t"
+    log "keep ($st): $dbg"
     return 0
   fi
 
@@ -430,9 +452,13 @@ prune_target_debug() {
   local inc_cnt=0 deps_cnt=0 build_cnt=0
 
   if [ -d "$dbg/incremental" ]; then
+    local excess
+    excess=$'\n'"$(fx_stale_variants "$dbg/incremental")"$'\n'
     for d in "$dbg"/incremental/*/; do
       d="${d%/}"; [ -d "$d" ] || continue
-      recent "$d" -mmin "-$INCREMENTAL_MIN" && continue
+      if recent "$d" -mmin "-$INCREMENTAL_MIN" && [[ "$excess" != *$'\n'"$d"$'\n'* ]]; then
+        continue
+      fi
       cands+=("$d")
       inc_cnt=$((inc_cnt + 1))
     done
@@ -470,7 +496,7 @@ prune_target_debug() {
 
   local total_cnt=${#cands[@]}
   if [ "$total_cnt" -eq 0 ]; then
-    log "clean: $t (0 stale entries)"
+    log "clean: $dbg (0 stale entries)"
     return 0
   fi
 
@@ -478,7 +504,7 @@ prune_target_debug() {
   st=$(target_usage_status "$t")
   if [ "$?" -ne 0 ]; then
     kept_busy=$((kept_busy + 1))
-    log "keep ($st): $t ($total_cnt candidates skipped)"
+    log "keep ($st): $dbg ($total_cnt candidates skipped)"
     return 0
   fi
 
@@ -486,17 +512,21 @@ prune_target_debug() {
   cand_bytes=$(printf '%s\0' "${cands[@]}" ${fp_cands[@]+"${fp_cands[@]}"} | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{printf "%d", s*1024}' || echo 0)
 
   if [ "$DRY_RUN" = 1 ]; then
-    log "would prune [$t]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
+    log "would prune [$dbg]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
   else
     printf '%s\0' "${cands[@]}" ${fp_cands[@]+"${fp_cands[@]}"} | xargs -0 rm -rf -- 2>/dev/null || true
-    log "pruned [$t]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
+    log "pruned [$dbg]: count=$total_cnt bytes=$cand_bytes (incremental=$inc_cnt deps=$deps_cnt build=$build_cnt)"
   fi
   removed=$((removed + total_cnt))
 }
 
 for t in ${PERSISTENT_TARGETS[@]+"${PERSISTENT_TARGETS[@]}"}; do
-  if [ ! -d "$t/debug" ]; then
-    [ "$DRY_RUN" = "1" ] && log "clean: $t (no debug dir)"
+  profiles=()
+  for dbg in "$t"/debug "$t"/release "$t"/*/debug "$t"/*/release; do
+    [ -d "$dbg" ] && profiles+=("$dbg")
+  done
+  if [ "${#profiles[@]}" -eq 0 ]; then
+    [ "$DRY_RUN" = "1" ] && log "clean: $t (no profile dir)"
     continue
   fi
   st=$(target_usage_status "$t")
@@ -506,20 +536,22 @@ for t in ${PERSISTENT_TARGETS[@]+"${PERSISTENT_TARGETS[@]}"}; do
     continue
   fi
 
-  lock_file="$t/debug/.cargo-lock"
-  if [ -f "$lock_file" ] && command -v flock >/dev/null 2>&1; then
-    if exec 8>"$lock_file" 2>/dev/null && flock -n 8; then
-      prune_target_debug "$t"
-      flock -u 8 2>/dev/null || true
-      exec 8>&-
+  for dbg in "${profiles[@]}"; do
+    lock_file="$dbg/.cargo-lock"
+    if [ -f "$lock_file" ] && command -v flock >/dev/null 2>&1; then
+      if exec 8>"$lock_file" 2>/dev/null && flock -n 8; then
+        prune_profile "$t" "$dbg"
+        flock -u 8 2>/dev/null || true
+        exec 8>&-
+      else
+        exec 8>&- 2>/dev/null || true
+        kept_busy=$((kept_busy + 1))
+        log "keep (busy:cargo-lock): $dbg"
+      fi
     else
-      exec 8>&- 2>/dev/null || true
-      kept_busy=$((kept_busy + 1))
-      log "keep (busy:cargo-lock): $t"
+      prune_profile "$t" "$dbg"
     fi
-  else
-    prune_target_debug "$t"
-  fi
+  done
 done
 
 # c) scratch under /tmp. ferryx-<uid> holds the daemon socket, ferryx-build-host-locks the

@@ -393,3 +393,26 @@ echo "Linger=\${STUB_LINGER:-yes}"
 
   rmSync(root, { recursive: true, force: true });
 });
+
+test("persistent targets keep 2 incremental variants per crate, 1 below 30 GB free", async () => {
+  for (const [freeGb, kept] of [[500, [true, true, false]], [29, [true, false, false]]]) {
+    const env = setupJanitorEnv(`variants-${freeGb}`);
+    const profile = join(env.wtRoot, ".target-slot-1", "release");
+    const paths = ["my-cli_tool-3aaa", "my-cli_tool-3bbb", "my-cli_tool-3ccc"].map((name, i) => {
+      const path = join(profile, "incremental", name);
+      mkdirSync(path, { recursive: true });
+      const at = new Date(Date.now() - (i + 1) * 60_000);
+      utimesSync(path, at, at);
+      return path;
+    });
+    writeFileSync(join(profile, ".cargo-lock"), "");
+    const bin = join(env.root, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "df"), `#!/bin/sh\necho header\necho fs 0 0 ${freeGb * 1048576} 0% /\n`);
+    chmodSync(join(bin, "df"), 0o755);
+    // Real lsof: the janitor's own lock descriptor must not count as a user of the target.
+    const r = await runJanitor(env, { PATH: `${bin}:${process.env.PATH}`, FERRYX_JANITOR_LSOF: "1" });
+    expect(r.code).toBe(0);
+    expect(paths.map(existsSync)).toEqual(kept);
+  }
+});

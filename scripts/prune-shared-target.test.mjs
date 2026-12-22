@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PRUNE = join(dirname(fileURLToPath(import.meta.url)), "lib/prune-shared-target.sh");
 const hasFlock = spawnSync("sh", ["-c", "command -v flock"]).status === 0;
+const linuxOnly = { skip: !(hasFlock && existsSync("/proc/self")) && "needs flock and /proc" };
 const OLD = new Date(Date.now() - 72 * 3600 * 1000);
 
 function target(t) {
@@ -38,17 +39,28 @@ function target(t) {
   writeFileSync(join(profile, ".cargo-lock"), "");
   const bin = join(root, "bin");
   mkdirSync(bin);
-  const run = ({ cargoRunning = false } = {}) => {
-    writeFileSync(join(bin, "pgrep"), `#!/bin/sh\nexit ${cargoRunning ? 0 : 1}\n`, { mode: 0o755 });
-    return spawnSync("sh", [PRUNE], {
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FERRYX_SHARED_TARGET: root },
+  const run = ({ freeGb = 500, env = { FERRYX_SHARED_TARGET: root }, wrap = [] } = {}) => {
+    writeFileSync(join(bin, "df"), `#!/bin/sh\necho header\necho fs 0 0 ${freeGb * 1048576} 0% /\n`, { mode: 0o755 });
+    const base = { ...process.env };
+    delete base.FERRYX_SHARED_TARGET;
+    delete base.CARGO_TARGET_DIR;
+    const [command, ...args] = [...wrap, "sh", PRUNE];
+    return spawnSync(command, args, {
+      env: { ...base, PATH: `${bin}:${process.env.PATH}`, ...env },
       encoding: "utf8",
     });
   };
-  return { lock: join(profile, ".cargo-lock"), paths, run };
+  // Recent incremental variants, listed newest first.
+  const variants = (...names) => names.map((name, i) => {
+    const path = dir(`incremental/${name}`);
+    const at = new Date(Date.now() - (i + 1) * 60_000);
+    utimesSync(path, at, at);
+    return path;
+  });
+  return { root, bin, lock: join(profile, ".cargo-lock"), paths, run, variants };
 }
 
-test("prunes old hash directories and incremental sessions, nothing else", { skip: !hasFlock && "no flock" }, t => {
+test("prunes old hash directories and incremental sessions, nothing else", linuxOnly, t => {
   const { paths, run } = target(t);
   const r = run();
   assert.equal(r.status, 0, r.stderr);
@@ -61,13 +73,10 @@ test("prunes old hash directories and incremental sessions, nothing else", { ski
   assert.equal(existsSync(paths.legacyOut), true, "an older layout's build-script output is never matched");
 });
 
-test("leaves a profile alone while a build holds its cargo lock", { skip: !hasFlock && "no flock" }, async t => {
+// The holder is the script's own ancestor, so only the lock can stop it.
+test("leaves a profile alone while its cargo lock is held", linuxOnly, t => {
   const { lock, paths, run } = target(t);
-  const holder = spawn("flock", [lock, "sh", "-c", "echo held; read _"], { stdio: ["pipe", "pipe", "inherit"] });
-  t.after(() => holder.kill());
-  await new Promise(resolve => holder.stdout.once("data", resolve));
-  const r = run();
-  holder.stdin.end();
+  const r = run({ wrap: ["flock", lock] });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /is in use; not pruned/);
   assert.equal(existsSync(paths.oldHash), true);
@@ -75,11 +84,64 @@ test("leaves a profile alone while a build holds its cargo lock", { skip: !hasFl
 });
 
 // cargo drops the lock while `cargo test` runs its test binaries, so a free lock is not proof.
-test("leaves the target alone while any cargo process runs", { skip: !hasFlock && "no flock" }, t => {
-  const { paths, run } = target(t);
-  const r = run({ cargoRunning: true });
+for (const [how, options] of [
+  ["CARGO_TARGET_DIR", root => ({ env: { ...process.env, CARGO_TARGET_DIR: root } })],
+  ["cwd", root => ({ cwd: join(root, "debug") })],
+]) {
+  test(`leaves a target alone while another process uses it through its ${how}`, linuxOnly, async t => {
+    const { root, paths, run } = target(t);
+    const user = spawn("sh", ["-c", "echo up; read _"], { ...options(root), stdio: ["pipe", "pipe", "inherit"] });
+    t.after(() => user.kill());
+    await new Promise(resolve => user.stdout.once("data", resolve));
+    const r = run();
+    user.stdin.end();
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stderr.includes(`is used by pid ${user.pid}; not pruned`), r.stderr);
+    assert.equal(existsSync(paths.oldHash), true);
+    assert.equal(existsSync(paths.oldIncremental), true);
+  });
+}
+
+test("keeps the newest two variants of each crate however recent they are", linuxOnly, t => {
+  const { run, variants } = target(t);
+  const lib = variants("ferryx_rd-3aaa", "ferryx_rd-3bbb", "ferryx_rd-3ccc", "ferryx_rd-3ddd");
+  const dashed = variants("my-cli_tool-1a", "my-cli_tool-1b", "my-cli_tool-1c");
+  const other = variants("my-cli-9z");
+  const r = run({ freeGb: 30 });
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stderr, /cargo is running on this host/);
-  assert.equal(existsSync(paths.oldHash), true);
+  assert.deepEqual(lib.map(existsSync), [true, true, false, false]);
+  assert.deepEqual(dashed.map(existsSync), [true, true, false]);
+  assert.deepEqual(other.map(existsSync), [true]);
+});
+
+test("keeps only the newest variant below 30 GB free", linuxOnly, t => {
+  const { run, variants } = target(t);
+  const lib = variants("ferryx_hub-3aaa", "ferryx_hub-3bbb", "ferryx_hub-3ccc");
+  const r = run({ freeGb: 29 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(lib.map(existsSync), [true, false, false]);
+});
+
+test("prunes the run's CARGO_TARGET_DIR", linuxOnly, t => {
+  const { root, paths, run } = target(t);
+  const r = run({ env: { CARGO_TARGET_DIR: root } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(existsSync(paths.oldIncremental), false);
+});
+
+test("does nothing on a host without flock", t => {
+  const { root, bin, paths, run } = target(t);
+  for (const tool of ["sh", "find", "awk", "ls", "tr", "xargs", "rm", "cat", "readlink"]) {
+    const found = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
+    symlinkSync(found, join(bin, tool));
+  }
+  const r = run({ env: { PATH: bin, FERRYX_SHARED_TARGET: root } });
+  assert.equal(r.status, 0, r.stderr);
   assert.equal(existsSync(paths.oldIncremental), true);
+  assert.equal(existsSync(paths.oldHash), true);
+});
+
+test("the janitor carries the same variant rule", () => {
+  const block = path => readFileSync(path, "utf8").match(/^# fx-variants:[\s\S]*?^# fx-variants end$/m)[0];
+  assert.equal(block(join(dirname(PRUNE), "../ferryx-disk-janitor.sh")), block(PRUNE));
 });
