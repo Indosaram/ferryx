@@ -283,9 +283,6 @@ fn mic_session_grant_gates_frames_and_status_follows_every_toggle() {
     assert_eq!(status.active_guests, 1);
     let frames = tone_frames(MAX_FEED_TICKS, 0.25);
     rig.feed_until_audible(&frames, |rig, frame| rig.send_tcp_frame(frame));
-    // Stats queued while feeding may predate the first played frame (the host sends
-    // one the moment the mic turns active). Those ahead of the pong are stale.
-    rig.barrier(2);
     let stats = rig.next_mic_stats();
     assert!(stats.last_frame_seq > 0);
     assert!(stats.buffered_ms <= 120);

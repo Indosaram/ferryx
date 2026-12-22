@@ -35,6 +35,10 @@ pub const PAIRING_LOCKOUT: Duration = Duration::from_secs(300);
 /// Wire-protocol v3 constant: HKDF salt input shared with every peer
 /// implementation. Never rename.
 const BOOTSTRAP_SALT: &[u8] = b"erd/bootstrap/v3";
+/// Consecutive signal interruptions absorbed per handshake or read. Each one
+/// restarts the socket timeout, so the bound keeps a signal storm from
+/// postponing that timeout indefinitely.
+const MAX_EINTR_RETRIES: u32 = 64;
 pub(crate) const BOOTSTRAP_STRETCH_ROUNDS: usize = 600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,10 +542,13 @@ impl<S: Read + Write> TlsPskStream<S> {
         if self.pending_events.is_empty() {
             let mut buffer = [0_u8; 64 * 1024];
             self.read_needs_write = false;
+            let mut interrupts = 0;
             let read = loop {
                 match self.stream.ssl_read(&mut buffer) {
                     // A signal landed during the syscall; no bytes were consumed.
-                    Err(error) if is_interrupted(&error) => {}
+                    Err(error) if is_interrupted(&error) && interrupts < MAX_EINTR_RETRIES => {
+                        interrupts += 1;
+                    }
                     read => break read,
                 }
             };
@@ -686,9 +693,13 @@ fn is_interrupted(error: &openssl::ssl::Error) -> bool {
 fn finish_handshake<S: Read + Write + std::fmt::Debug>(
     mut result: Result<SslStream<S>, HandshakeError<S>>,
 ) -> Result<SslStream<S>, TlsPskError> {
+    let mut interrupts = 0;
     loop {
         match result {
-            Err(HandshakeError::Failure(mid)) if is_interrupted(mid.error()) => {
+            Err(HandshakeError::Failure(mid))
+                if is_interrupted(mid.error()) && interrupts < MAX_EINTR_RETRIES =>
+            {
+                interrupts += 1;
                 result = mid.handshake();
             }
             result => return result.map_err(handshake_error),
@@ -713,17 +724,28 @@ mod tests {
 
     use super::*;
 
-    /// Fails every other read with `EINTR`, as a signal delivery would.
+    /// Fails every other read and write with `EINTR`, as signal delivery would.
     #[derive(Debug)]
     struct Interrupting {
         inner: TcpStream,
-        interrupt_next: bool,
+        interrupt_next_read: bool,
+        interrupt_next_write: bool,
+    }
+
+    impl Interrupting {
+        fn new(inner: TcpStream) -> Self {
+            Self {
+                inner,
+                interrupt_next_read: false,
+                interrupt_next_write: false,
+            }
+        }
     }
 
     impl Read for Interrupting {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            self.interrupt_next = !self.interrupt_next;
-            if self.interrupt_next {
+            self.interrupt_next_read = !self.interrupt_next_read;
+            if self.interrupt_next_read {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             self.inner.read(buffer)
@@ -732,6 +754,10 @@ mod tests {
 
     impl Write for Interrupting {
         fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.interrupt_next_write = !self.interrupt_next_write;
+            if self.interrupt_next_write {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             self.inner.write(buffer)
         }
 
@@ -749,20 +775,14 @@ mod tests {
         let server_thread = thread::spawn(move || {
             let (inner, _) = listener.accept().unwrap();
             let mut stream = server
-                .accept_stream(Interrupting {
-                    inner,
-                    interrupt_next: false,
-                })
+                .accept_stream(Interrupting::new(inner))
                 .unwrap();
             assert_eq!(stream.read_frame().unwrap(), b"ping");
             stream.write_frame(b"pong").unwrap();
         });
         let mut client = TlsPskClient::new(psk)
             .unwrap()
-            .connect_stream(Interrupting {
-                inner: TcpStream::connect(address).unwrap(),
-                interrupt_next: false,
-            })
+            .connect_stream(Interrupting::new(TcpStream::connect(address).unwrap()))
             .unwrap();
         client.write_frame(b"ping").unwrap();
         assert_eq!(client.read_frame().unwrap(), b"pong");
