@@ -40,6 +40,7 @@ if (!args.host || !args.json) {
 const CHIRPS = Number(args.chirps);
 const TARGET_MS = { p50: 40, p95: 70 };
 const IMPAIRED_CHIRPS = 30;
+const SPEECH_MAX_DROP_DB = 10;
 const STEP_TIMEOUT_MS = 30_000;
 const SPEECH = "The quick brown fox jumps over the lazy dog. Please confirm that you can hear me clearly. One, two, three, four, five.";
 const NETEM = ["netem", "loss", "5%", "delay", "15ms", "30ms"];
@@ -374,9 +375,15 @@ async function main() {
     const [sent, , received] = await stop();
     if (!received) return null;
     const match = envelopeMatch(sent, received);
+    const sentDb = db(rms(sent));
+    const receivedDb = db(rms(received));
+    // Speech that arrives this much quieter than it was said is a user who is barely heard.
+    if (receivedDb < sentDb - SPEECH_MAX_DROP_DB) {
+      failures.push(`speech arrived ${round(sentDb - receivedDb)} dB low`);
+    }
     return {
-      sent_db: round(db(rms(sent))),
-      received_db: round(db(rms(received))),
+      sent_db: round(sentDb),
+      received_db: round(receivedDb),
       envelope_correlation: match && Math.round(match.correlation * 100) / 100,
       envelope_lag_ms: match && match.lagMs,
     };
