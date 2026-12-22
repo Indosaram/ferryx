@@ -1841,7 +1841,7 @@ fn supervisor_bot_step(
             ..ok
         },
         SupervisorBotRequest::SupervisorTokenClaim(claim) => {
-            bots::claim_tokens(
+            let revision = bots::claim_tokens(
                 conn,
                 &user_id,
                 &claim.supervisor_id,
@@ -1855,10 +1855,14 @@ fn supervisor_bot_step(
                     &claim.supervisor_id,
                     &claim.fingerprints,
                     machine_id,
+                    claim.release_before_revision,
                     now,
                 )?;
             }
-            ok
+            SupervisorBotAck {
+                claim_revision: Some(revision),
+                ..ok
+            }
         }
     })
 }

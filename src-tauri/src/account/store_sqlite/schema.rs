@@ -30,6 +30,7 @@ const NO_HOLDER_REPORT_SCHEMA_VERSION: u32 = 8;
 /// Supervisor lease rows keyed by (account, supervisor bot), the bot registry and the chat
 /// token fingerprints.
 const SUPERVISOR_BOTS_SCHEMA_VERSION: u32 = 9;
+const TOKEN_CLAIM_REVISION_SCHEMA_VERSION: u32 = 10;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -313,6 +314,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     }
     if user_version < SUPERVISOR_BOTS_SCHEMA_VERSION && !read_only {
         migrate_to_v9(conn)?;
+    }
+    if user_version < TOKEN_CLAIM_REVISION_SCHEMA_VERSION && !read_only {
+        migrate_to_v10(conn)?;
     }
 
     Ok(())
@@ -662,6 +666,27 @@ fn migrate_to_v9(conn: &mut Connection) -> Result<(), String> {
         })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v9 supervisor bot migration: {error}"))
+}
+
+/// Adds per-account claim revision tracking so a delayed holder release cannot delete claims
+/// recorded after the round's snapshot.
+fn migrate_to_v10(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v10 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        ALTER TABLE supervisor_token_keys ADD COLUMN last_revision INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE supervisor_token_fingerprints ADD COLUMN claim_revision INTEGER NOT NULL DEFAULT 0;
+        "#,
+    )
+    .map_err(|error| format!("Failed to apply v10 token claim revision migration: {error}"))?;
+    tx.pragma_update(None, "user_version", TOKEN_CLAIM_REVISION_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {TOKEN_CLAIM_REVISION_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v10 token claim revision migration: {error}"))
 }
 
 #[cfg(test)]

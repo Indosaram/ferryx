@@ -356,6 +356,10 @@ pub struct SupervisorTokenClaim {
     /// bot's lease; from any other machine the claim stays additive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replace: bool,
+    /// Release only claims made at or before this per-account revision. When `None`, `replace`
+    /// frees nothing so an older client never deletes a newer claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_before_revision: Option<u64>,
 }
 
 /// Daemon-to-relay supervisor bot registry frames (`supervisorLeaseV2`), tagged like the lease
@@ -444,6 +448,9 @@ pub struct SupervisorBotAck {
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<SupervisorTokenConflict>,
+    /// `SupervisorTokenClaim`: the per-account revision stamped on the accepted claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

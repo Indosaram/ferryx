@@ -67,7 +67,7 @@ fn configured(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<Vec<Claim>> {
 }
 
 enum Answer {
-    Ok,
+    Ok(Option<u64>),
     InUse(SupervisorTokenConflict),
     /// The relay has no bot registry, so the account has no bot but `default`.
     NoRegistry,
@@ -79,6 +79,7 @@ async fn claim(
     bot: &SupervisorId,
     tokens: &[Claim],
     replace: bool,
+    release_before_revision: Option<u64>,
 ) -> Answer {
     let Some(transport) = transport else {
         return Answer::Unreachable;
@@ -95,6 +96,7 @@ async fn claim(
             })
             .collect(),
         replace,
+        release_before_revision,
     });
     let ack = match transport.bot_call(request).await {
         Ok(ack) if ack.request_id == request_id => ack,
@@ -102,7 +104,7 @@ async fn claim(
         Ok(_) | Err(_) => return Answer::Unreachable,
     };
     match (ack.outcome, ack.conflict) {
-        (SupervisorBotOutcome::Ok, _) => Answer::Ok,
+        (SupervisorBotOutcome::Ok, _) => Answer::Ok(ack.claim_revision),
         (SupervisorBotOutcome::Refused, Some(conflict)) => Answer::InUse(conflict),
         _ => {
             tracing::warn!(
@@ -189,6 +191,7 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
         }
     }
     let mut kept = Vec::new();
+    let mut max_revision: Option<u64> = None;
     let mut reasons = BTreeMap::new();
     let mut no_registry = false;
     let mut unreachable = false;
@@ -196,9 +199,12 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
         let Some(platform) = group.first().and_then(|t| platform_name(&t.platform)) else {
             continue;
         };
-        let answer = claim(transport, &check.bot, group, false).await;
+        let answer = claim(transport, &check.bot, group, false, None).await;
         let withheld = match answer {
-            Answer::Ok => {
+            Answer::Ok(revision) => {
+                if let Some(rev) = revision {
+                    max_revision = Some(max_revision.map_or(rev, |cur| cur.max(rev)));
+                }
                 kept.extend(group.iter().cloned());
                 None
             }
@@ -263,7 +269,7 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
         .await
         .is_ok()
     {
-        claim(transport, &check.bot, &kept, true).await;
+        claim(transport, &check.bot, &kept, true, max_revision).await;
         // A save that landed during the release may have lost its claim to it.
         let Some(_held) = lock(check.home.clone()).await else {
             return;
