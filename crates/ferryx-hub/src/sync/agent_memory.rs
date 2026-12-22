@@ -439,6 +439,8 @@ async fn absorb(
     gone: &[&Version],
     extra: &[Ancestor],
 ) -> Result<()> {
+    // Taken before anything is deleted: a peer only asks for revisions after the last it saw.
+    let revision = newest_revision(tx).await? + 1;
     let mut added: Vec<Ancestor> = extra.to_vec();
     for version in gone {
         note(&mut added, version.id.clone());
@@ -455,7 +457,6 @@ async fn absorb(
     }
     added.truncate(MAX_SUPERSEDES);
     add_lineage(tx, scope, id, &added).await?;
-    let revision = newest_revision(tx).await? + 1;
     sqlx::query(
         "UPDATE agent_memory SET supersedes = ?, revision = ?, received_from = NULL
           WHERE revision = ?",
@@ -635,6 +636,8 @@ async fn merge_version(
     let conflict = remaining
         .iter()
         .any(|v| !v.conflict && !replaced.iter().any(|gone| gone.revision == v.revision));
+    // Taken before anything is deleted: a peer only asks for revisions after the last it saw.
+    let revision = newest_revision(tx).await? + 1;
     for version in replaced.iter().copied().chain(same) {
         if !is_same(version) {
             note(&mut ancestors, version.id.clone());
@@ -658,7 +661,6 @@ async fn merge_version(
     };
     let holds = local.as_ref().and_then(|local| local.holds.as_ref());
     let given = exported || (!version.deleted && holds == Some(&version.content_sha256));
-    let revision = newest_revision(tx).await? + 1;
     sqlx::query(
         "INSERT INTO agent_memory
             (group_id, harness, identity_key, kind, row_key, content_sha256, deleted, content,
