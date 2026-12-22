@@ -61,15 +61,16 @@ function foregroundLabel(source: SessionLabelSource, contextLabel: string | null
 
 /**
  * A session's name: its own title when it says something, else the agent conversation's first
- * prompt, else the program in its foreground (a shell at its prompt by its folder), else the
- * agent's name, else "Terminal". `contextLabel` is the worktree the list is shown under.
+ * prompt, else the agent's name, else the program in its foreground (a shell at its prompt by
+ * its folder), else "Terminal". `contextLabel` is the worktree the list is shown under.
  */
 export function sessionLabel(source: SessionLabelSource, contextLabel?: string | null): string {
   return (
     explicitTitle(source, contextLabel) ??
     (source.threadTitle?.trim() || null) ??
-    foregroundLabel(source, contextLabel) ??
+    // In an agent's pane the foreground is only a program the agent is running.
     agentDisplayNameForType(source.agentType ?? undefined) ??
+    foregroundLabel(source, contextLabel) ??
     "Terminal"
   );
 }

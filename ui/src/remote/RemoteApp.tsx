@@ -4890,7 +4890,7 @@ export const RemoteHostConnection: React.FC<{
   const panelSessionTitles = useMemo(
     () => new Map(Object.values(accountDiscovery.sessionInventories).flatMap((inventory) =>
       inventory.entries.flatMap((entry) => {
-        const label = sessionLabel(entry);
+        const label = sessionLabel(entry, entry.workspaceId);
         // A plain terminal has no name of its own; the host's folder name says more.
         return label === "Terminal" ? [] : [[entry.sessionId, label] as const];
       }))),

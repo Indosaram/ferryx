@@ -43,6 +43,10 @@ describe("sessionLabel", () => {
     expect(sessionLabel({})).toBe("Terminal");
   });
 
+  it("names an agent's pane by the agent, not by the program the agent is running", () => {
+    expect(sessionLabel({ title: null, agentType: "codex", foreground: { name: "ssh", shell: false } })).toBe("Codex");
+  });
+
   it("does not name an agent by the flags it was started with", () => {
     expect(sessionLabel({ title: "agy --dangerously-skip-permissions", agentType: "codex" })).toBe("Codex");
     expect(sessionLabel({ title: "fix the -v flag", agentType: "codex" })).toBe("fix the -v flag");
