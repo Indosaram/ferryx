@@ -49,9 +49,19 @@ pub(crate) async fn serve_peer_memory_sync(
             ))
         }
     };
+    let bot = match request.parse_supervisor_id() {
+        Ok(bot) => bot,
+        Err(error) => {
+            return supervisor_api::service_refusal(&RequestFailure::new(
+                "INVALID_REQUEST",
+                error.to_string(),
+            ))
+        }
+    };
     request.from_machine_id = machine_id;
     tracing::debug!(
         by = %request.from_machine_id,
+        supervisor = %bot,
         pushed = request.pushed.len(),
         "supervisor peer memory sync"
     );

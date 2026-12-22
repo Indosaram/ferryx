@@ -25,15 +25,15 @@ pub(crate) fn spawn_chat_runtime(state: &Arc<RemoteGatewayState>) {
     // Held weakly, as every other task the daemon starts with its gateway: a dropped daemon
     // drops its gateway (and the machine services the parent-notice watcher waits on).
     let gateway = Arc::downgrade(state);
+    memory_sync::register_gateway(gateway.clone());
     tokio::spawn(async move {
-        if let Err(failure) = memory_sync::open_daemon_store().await {
+        if let Err(failure) = memory_sync::reload_active_bot().await {
             tracing::debug!(code = %failure.code, "the supervisor memory store was not opened");
         }
-        let Some(state) = gateway.upgrade() else {
+        if gateway.upgrade().is_none() {
             return;
-        };
+        }
         chat_outbox::spawn_driver(gateway);
-        memory_sync::spawn_driver(state);
     });
 }
 

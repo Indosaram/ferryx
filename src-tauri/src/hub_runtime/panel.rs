@@ -471,6 +471,7 @@ pub(super) async fn supervisor_role_in(
         "holderMachineId": holder_machine_id,
         "holderLabel": holder_label,
         "hostedBotChecked": true,
+        "hostedBot": super::hosted_state().bot().map(|bot| bot.as_str().to_owned()),
     });
     if let Some((code, message)) = refusal {
         role["refusal"] = json!({ "code": code, "message": message });

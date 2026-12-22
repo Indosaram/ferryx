@@ -1192,7 +1192,7 @@ impl Operation {
             }
             Self::SupervisorRequest { envelope: body }
             | Self::SupervisorObserve { observation: body }
-            | Self::SupervisorPeerMemorySync { exchange: body } => {
+ => {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
@@ -1208,6 +1208,32 @@ impl Operation {
                     }
                     r.bot_wire_id = Some(bot.to_owned());
                 }
+            }
+            Self::SupervisorPeerMemorySync { exchange: body } => {
+                r.method = Method::POST;
+                // A non-default bot exchange must never reach an older peer that would ignore
+                // `supervisorId` and merge rows into its `default` store (D20/D8). Absent means
+                // `default`; explicit JSON `null`, non-strings, malformed, and over-long ids are
+                // refused before sending.
+                if !body.is_object() {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                match body.get("supervisorId") {
+                    None => {}
+                    Some(serde_json::Value::String(raw)) => {
+                        let bot = ferryx_hub::supervisor_home::SupervisorId::parse(raw)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                        r.bot_wire_id = Some(raw.clone());
+                        if !bot.is_default() {
+                            r.bots_capability =
+                                Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                        }
+                    }
+                    Some(_) => return Err(ClientError::local("INVALID_REQUEST")),
+                }
+                r.body = Some(
+                    serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
             }
             Self::SupervisorConverse {
                 input: body,

@@ -681,6 +681,7 @@ where
         Some((bot, config)) => {
             set_hosted_state(HostedBot::Bot(bot));
             seed_local_checkpoint(crate::remote::auth::canonical_remote_dir().as_deref()).await;
+            reload_memory_store().await;
             slot_set(
                 &HUB_INPUTS,
                 Some(HubInputs {
@@ -694,6 +695,7 @@ where
             let hosted = HostedBot::Unhosted;
             set_hosted_state(hosted.clone());
             crate::supervisor_checkpoint::shared().set_local(None);
+            reload_memory_store().await;
             let (gate, _) = unleased_bot_gate(&hosted);
             set_lease_gate(Some(gate));
             slot_set(
@@ -707,6 +709,14 @@ where
             tracing::info!("supervisor bot unhosted; hub parked without touching PTY sessions");
             Ok(())
         }
+    }
+}
+
+/// Moves the memory store to the bot just saved in supervisors.json. A failed reload has already
+/// dropped the previous bot's store, so memory stays unavailable rather than serving it.
+async fn reload_memory_store() {
+    if let Err(failure) = super::memory_sync::reload_active_bot().await {
+        tracing::warn!(code = %failure.code, "the supervisor memory store was not reloaded");
     }
 }
 

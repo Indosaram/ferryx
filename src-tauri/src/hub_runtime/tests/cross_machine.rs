@@ -438,6 +438,7 @@ impl ExchangeLedger for SignalledLedger {
 fn spawn_driver(node: &Node) -> (tokio::task::JoinHandle<()>, Arc<Notify>) {
     let completed = Arc::new(Notify::new());
     let link = Arc::clone(&node.link);
+    let (_, stop) = tokio::sync::watch::channel(false);
     let driver = Driver {
         channel: Arc::clone(&node.link) as Arc<dyn HolderChannel>,
         ledger: Arc::new(SignalledLedger {
@@ -448,6 +449,7 @@ fn spawn_driver(node: &Node) -> (tokio::task::JoinHandle<()>, Arc<Notify>) {
         on_applied: Box::new(|_| {}),
         wake: Arc::new(Notify::new()),
         status: Arc::new(Mutex::new(SyncStatus::default())),
+        stop,
     };
     (tokio::spawn(driver.run()), completed)
 }

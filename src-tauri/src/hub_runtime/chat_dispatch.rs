@@ -200,7 +200,12 @@ impl ChatBackend for GenerationChatBackend {
             return Err(refusal);
         }
         let (pool, memory) = generation_stores().await?;
-        ops::run_op(&pool, &memory, op, caller).await
+        let memory_write = op.is_memory() && op.mutates();
+        let value = ops::run_op(&pool, &memory, op, caller).await?;
+        if memory_write {
+            super::memory_sync::note_local_write();
+        }
+        Ok(value)
     }
 }
 

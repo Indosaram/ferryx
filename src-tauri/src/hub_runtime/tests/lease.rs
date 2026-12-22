@@ -1974,3 +1974,29 @@ async fn follow_mcp_role_refuses_once_the_daemon_refuses_the_hosted_bot() {
     );
     task.abort();
 }
+
+#[test]
+fn a_serving_answer_for_another_bot_than_the_opened_one_is_refused() {
+    use ferryx_hub::supervisor_home::SupervisorId;
+    let work = SupervisorId::parse("work").unwrap();
+    let default = SupervisorId::default();
+    let refused = |role: serde_json::Value, opened: &SupervisorId| {
+        mcp_role_refusal(&crate::hub_runtime::mcp::bound_role(Some(role), opened).unwrap())
+            .map(|failure| failure.code)
+    };
+    let serving = |bot: serde_json::Value| serde_json::json!({"standby": false, "hostedBot": bot});
+    assert_eq!(refused(serving("work".into()), &work), None);
+    for other in ["ops".into(), serde_json::Value::Null] {
+        assert_eq!(
+            refused(serving(other), &work).as_deref(),
+            Some(SUPERVISOR_NOT_HOSTED)
+        );
+    }
+    // An older daemon names no bot: only `default` accepts that.
+    let unnamed = serde_json::json!({"standby": false});
+    assert_eq!(refused(unnamed.clone(), &default), None);
+    assert_eq!(
+        refused(unnamed, &work).as_deref(),
+        Some(SUPERVISOR_NOT_HOSTED)
+    );
+}

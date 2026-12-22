@@ -508,7 +508,9 @@ pub async fn move_supervisor_here(
     };
     let handle = crate::hub_runtime::lease_handle().ok_or_else(unavailable)?;
     let hub_dir = crate::hub_runtime::open_hub_dir().ok_or_else(unavailable)?;
-    let dir = cp::checkpoint_dir().ok_or_else(|| {
+    // Read once: the checkpoint store, hub directory and importer must belong to one bot.
+    let bot = crate::hub_runtime::hosted_bot();
+    let dir = bot.as_ref().and_then(cp::checkpoint_dir_for).ok_or_else(|| {
         MoveError::new(
             503,
             "SUPERVISOR_UNAVAILABLE",
@@ -538,8 +540,12 @@ pub async fn move_supervisor_here(
         machine_id,
         paired,
         replace_local,
-        bot: crate::hub_runtime::hosted_bot(),
+        bot: bot.clone(),
     };
+    // A switch since `bot` was read would leave `hub_dir` naming the other bot's hub.
+    if crate::hub_runtime::hosted_bot() != bot {
+        return Err(unavailable());
+    }
     let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
     let peer = PairedMovePeer {
         link: &holder_link::LINK,
@@ -575,7 +581,8 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
     let Some((id, kind)) = state.take_pending_import() else {
         return;
     };
-    let Some(dir) = cp::checkpoint_dir() else {
+    let bot = crate::hub_runtime::hosted_bot();
+    let Some(dir) = bot.as_ref().and_then(cp::checkpoint_dir_for) else {
         return;
     };
     let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -599,7 +606,7 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
         hub_dir.to_owned(),
         crate::hub_runtime::lease_machine_id().await,
         paired,
-        crate::hub_runtime::hosted_bot(),
+        bot,
     );
     if let Err(error) =
         import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id, kind).await
