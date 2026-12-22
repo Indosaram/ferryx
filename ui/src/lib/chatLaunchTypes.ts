@@ -61,8 +61,8 @@ export type BareLaunchableChatAgentId =
 
 export type LaunchableChatAgentId = ChatLaunchHarnessId | BareLaunchableChatAgentId;
 
-export interface ChatAgentLaunchCapabilities {
-  readonly id: LaunchableChatAgentId;
+export interface ChatAgentLaunchCapabilities<Id extends LaunchableChatAgentId = LaunchableChatAgentId> {
+  readonly id: Id;
   readonly label: string;
   readonly explicitIdle: true;
   readonly supportsModel: boolean;
@@ -97,7 +97,7 @@ export function normalizeLaunchAgentId(agentType: string | null | undefined): st
   return AGENT_ID_ALIASES[norm] ?? norm;
 }
 
-export const CHAT_LAUNCH_HARNESS_SPECS: readonly ChatAgentLaunchCapabilities[] = [
+export const CHAT_LAUNCH_HARNESS_SPECS: readonly ChatAgentLaunchCapabilities<ChatLaunchHarnessId>[] = [
   {
     id: "omo",
     label: "OmO",
