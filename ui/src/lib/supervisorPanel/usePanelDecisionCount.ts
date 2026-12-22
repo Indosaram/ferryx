@@ -3,24 +3,17 @@
 // badge) counts exactly the cards the panel shows.
 import { useSessionStatusSnapshot } from "../sessionStatusStore";
 import type { PanelEvent, PanelSnapshot } from "./contract";
-import { validateEscalation } from "./model";
+import { buildPanelView } from "./model";
 
 export type PanelDecisionSource = {
   load?: () => Promise<PanelSnapshot>;
   subscribe?: (handler: (event: PanelEvent) => void) => Promise<() => void>;
 };
 
-/**
- * Decision cards the panel would render for this snapshot: one per session, invalid escalations
- * are not cards (the same rule as `buildPanelView`), and the setup state shows none.
- */
-export function panelDecisionCount(snapshot: PanelSnapshot): number {
+/** Decision cards the panel renders for this snapshot (`buildPanelView`); the setup state shows none. */
+export function panelDecisionCount(snapshot: PanelSnapshot, nowMs = Date.now()): number {
   if (snapshot.setupRequired || !Array.isArray(snapshot.decisions)) return 0;
-  const refs = new Set<string>();
-  for (const decision of snapshot.decisions) {
-    if (validateEscalation(decision) === null) refs.add(decision.sessionRef);
-  }
-  return refs.size;
+  return buildPanelView(snapshot, { nowMs }).decisions.length;
 }
 
 export function usePanelDecisionCount(source: PanelDecisionSource = {}): number {

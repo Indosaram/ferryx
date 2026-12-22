@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { backendSessionIdOf, groupOf, sessionLeaseExpiresAtMs } from "./attentionGroup";
+import { backendSessionIdOf, groupOf, isSessionLeaseStale, sessionLeaseExpiresAtMs } from "./attentionGroup";
 import { subscribePairedHostReachability } from "./pairedHostReachability";
 import * as tauri from "./tauri";
 import type { AttentionGroup, Escalation, FleetSession, PanelEvent, PanelSnapshot } from "./supervisorPanel/contract";
@@ -18,11 +18,6 @@ export interface SessionStatusSnapshot extends PanelSnapshot {
   decisionsBySessionRef: ReadonlyMap<string, Escalation>;
   version: number;
   baseline: boolean;
-}
-
-export function isSessionLeaseStale(session: FleetSession, nowMs = Date.now()): boolean {
-  const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
-  return leaseExpiresAtMs != null && nowMs > leaseExpiresAtMs;
 }
 
 export function effectiveSessionAttentionGroup(session: FleetSession, nowMs = Date.now()): AttentionGroup {

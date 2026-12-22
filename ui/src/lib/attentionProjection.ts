@@ -1,8 +1,8 @@
 import type { TerminalActivity } from "./activity";
-import { backendSessionIdOf, groupOf, isPairedSessionStale, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
+import { backendSessionIdOf, groupOf, isDemandLive, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
 import type { TriageState } from "./scopedContracts";
-import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked, isSessionLeaseStale } from "./sessionStatusStore";
-import type { FleetSession, PanelSnapshot } from "./supervisorPanel/contract";
+import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked } from "./sessionStatusStore";
+import type { PanelSnapshot } from "./supervisorPanel/contract";
 import { buildPanelView, type DecisionView } from "./supervisorPanel/model";
 
 /** Structured interactive prompt metadata mirroring Rust `agent_control::events::PromptAction`. */
@@ -159,16 +159,6 @@ export type UnifiedInboxInput = {
   readonly isAcknowledged?: typeof isEpisodeOptimisticallyAcked;
 };
 
-/**
- * Whether a fleet session's demand counts on any attention surface (Dock, Inbox, Worktrees rail,
- * Supervisor screen): the session is still in the fleet, its local working lease has not
- * expired and its paired host is reachable. A needsYou session or a decision that fails this
- * counts nowhere; a reported completion (unread) still counts.
- */
-export function isDemandLive(session: FleetSession | undefined, nowMs: number): session is FleetSession {
-  return session !== undefined && !isSessionLeaseStale(session, nowMs) && !isPairedSessionStale(session);
-}
-
 const tier = (kind: UnifiedAttentionKind) => kind === "completed" || kind === "bell" ? 1 : 0;
 const compareKey = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
@@ -265,9 +255,6 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
   }
   for (const item of peerWindowItems) put(item);
   for (const decision of decisions) {
-    const session = fleet.get(decision.sessionRef);
-    // A decision whose session left the fleet, or whose demand is stale, counts nowhere.
-    if (!isDemandLive(session, nowMs) || effectiveSessionAttentionGroup(session, nowMs) === "working") continue;
     if (isAcknowledged(decision.sessionRef, undefined, decision.promptId)) continue;
     const previous = rows.get(decision.sessionRef);
     const escalation = snapshot.decisions.find((entry) => entry.sessionRef === decision.sessionRef && entry.prompt.promptId === decision.promptId);

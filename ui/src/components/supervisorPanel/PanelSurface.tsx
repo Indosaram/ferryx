@@ -170,8 +170,8 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
   };
   // A waiting or failed session is the owner's work: it sits with the decisions under "Needs you",
   // not among the running sessions where the headline's count could not be traced to a row.
-  const waitingRows = view.sessions.filter((row) => row.glyph === 'needsYou' || row.glyph === 'failed');
-  const otherRows = view.sessions.filter((row) => row.glyph !== 'needsYou' && row.glyph !== 'failed');
+  const waitingRows = view.sessions.filter((row) => row.waiting);
+  const otherRows = view.sessions.filter((row) => !row.waiting);
   const needsYouCount = countNeedsYou(view);
   // Failed, decision and waiting sessions are already listed under Needs you; the summary on top
   // only adds what no section shows: a working session whose screen went silent.
