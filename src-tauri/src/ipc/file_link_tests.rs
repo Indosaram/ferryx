@@ -592,9 +592,11 @@ async fn session_id_resolves_the_live_local_terminal_cwd() {
     daemon_client.write_terminal(&spawned.session_id,
         b"cd changed-directory && printf '\\106\\111\\114\\105\\137\\103\\127\\104\\137\\122\\105\\101\\104\\131\\n'\n".to_vec())
         .await.expect("change directory");
+    let mut messages = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut output = Vec::new();
         while let Some(message) = attachment.messages.recv().await {
+            messages.push(format!("{message:?}"));
             if let crate::daemon::DaemonStreamMessage::Output { data, .. } = message {
                 output.extend_from_slice(&data);
                 if output
@@ -608,7 +610,7 @@ async fn session_id_resolves_the_live_local_terminal_cwd() {
         panic!("output stream closed before cd completed");
     })
     .await
-    .expect("cd completion signal");
+    .unwrap_or_else(|_| panic!("cd did not complete; received {messages:#?}"));
 
     let error = open_file_path_request(
         Some(&daemon_client),
