@@ -188,10 +188,13 @@ export function ModelReasoningSheet({
       { id: null, name: `${activeHarness.label} default`, provider: null },
     ];
     for (const m of activeLiveModels) {
+      const label = m.label || m.id;
+      // `provider/model`: the provider goes on its own line, or it pushes the model name off the row.
+      const slash = label === m.id ? label.indexOf("/") : -1;
       base.push({
         id: m.id,
-        name: m.label || m.id,
-        provider: activeHarness.label,
+        name: label.slice(slash + 1),
+        provider: slash > 0 ? label.slice(0, slash) : activeHarness.label,
       });
     }
     const q = search.trim().toLowerCase();
