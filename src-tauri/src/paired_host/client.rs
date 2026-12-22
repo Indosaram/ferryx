@@ -1580,7 +1580,10 @@ fn blocking_dialog_type(bytes: &[u8]) -> Option<&'static str> {
 
 /// D20: serialize `supervisorId` (including `default`) to every `supervisorBotsV1` peer, and
 /// omit it only when the peer lacks `supervisorBotsV1`.
-fn stamp_bot_id(route: &mut Route, peer_tells_bots_apart: bool) -> Result<(), ClientError> {
+fn stamp_bot_id(
+    route: &mut Route,
+    peer_tells_bots_apart: bool,
+) -> std::result::Result<(), ClientError> {
     let Some(bot_id) = route.bot_wire_id.as_deref() else {
         return Ok(());
     };

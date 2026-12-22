@@ -1,6 +1,6 @@
 use super::*;
-use crate::daemon::supervisor_lease_client::LeaseCallError;
 use crate::hub_runtime::holder_link::tests::{FakeAccount, FakeHosts};
+use crate::remote::relay_client::LeaseCallError;
 use crate::remote::protocol::{
     SupervisorBotAck, SupervisorBotEntry, SupervisorBotHolder, SupervisorBotOutcome,
     SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest,
