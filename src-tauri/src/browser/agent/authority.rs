@@ -475,6 +475,14 @@ impl AuthorityState {
         )
     }
 
+    fn require_active(&self, controller: ControllerId) -> Result<(), AuthorityError> {
+        match self.standing(&controller) {
+            ControllerStanding::Active { .. } => Ok(()),
+            ControllerStanding::Revoked => Err(AuthorityError::Revoked { controller }),
+            ControllerStanding::Unpaired => Err(AuthorityError::PairingRequired),
+        }
+    }
+
     /// Opens a grant request for a paired controller: an exact origin, a `*.<domain>` pattern
     /// or `*` for every site (see [`super::grants`]).
     pub fn request_origin_grant(
@@ -484,6 +492,7 @@ impl AuthorityState {
         scopes: &[GrantScope],
         now: Instant,
     ) -> Result<ApprovalId, AuthorityError> {
+        self.require_active(controller)?;
         let target = GrantTarget::parse(origin)?;
         let mut scopes: Vec<GrantScope> = scopes.to_vec();
         scopes.sort_by_key(|scope| *scope as u8);
@@ -515,6 +524,7 @@ impl AuthorityState {
         path: Option<&str>,
         now: Instant,
     ) -> Result<ApprovalId, AuthorityError> {
+        self.require_active(controller)?;
         let kind = match tool.spec().scope {
             super::catalog::Scope::File => {
                 let path = path.map(str::trim).filter(|path| !path.is_empty()).ok_or(
@@ -570,6 +580,15 @@ impl AuthorityState {
         let (kind, secret_digest) = (pending.kind.clone(), pending.digest);
         if resolution == ApprovalResolution::Deny {
             return Ok(kind);
+        }
+        if !matches!(kind, ApprovalKind::PairController { .. }) {
+            if let Err(err) = self.require_active(*approval_controller(&kind)) {
+                if let Some(pending) = self.pending.get_mut(&approval) {
+                    pending.resolution = Some(ApprovalResolution::Deny);
+                    pending.settled_at = Some(now);
+                }
+                return Err(err);
+            }
         }
         let persistent = resolution == ApprovalResolution::ApprovePersistent;
         match &kind {
@@ -2555,5 +2574,99 @@ mod tests {
         let later = now + TAB_LEASE_TTL;
         assert!(state.active_leases(later).is_empty());
         assert_eq!(state.next_lease_expiry(later), None);
+    }
+
+    #[test]
+    fn revoked_or_unpaired_controller_cannot_request_grants_or_capabilities() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let unpaired = ControllerId::generate();
+        assert!(matches!(
+            state.request_origin_grant(unpaired, ORIGIN, &[GrantScope::Read], now),
+            Err(AuthorityError::PairingRequired)
+        ));
+        assert!(matches!(
+            state.request_capability(unpaired, ToolId::Screenshot, Some("/tmp/x.png"), now),
+            Err(AuthorityError::PairingRequired)
+        ));
+        assert!(matches!(
+            state.request_capability(unpaired, ToolId::Focus, None, now),
+            Err(AuthorityError::PairingRequired)
+        ));
+
+        let (id, _) = paired(&mut state, now);
+        assert!(state.revoke(&id, now));
+        assert!(matches!(
+            state.request_origin_grant(id, ORIGIN, &[GrantScope::Read], now),
+            Err(AuthorityError::Revoked { controller }) if controller == id
+        ));
+        assert!(matches!(
+            state.request_capability(id, ToolId::Screenshot, Some("/tmp/x.png"), now),
+            Err(AuthorityError::Revoked { controller }) if controller == id
+        ));
+        assert!(matches!(
+            state.request_capability(id, ToolId::Focus, None, now),
+            Err(AuthorityError::Revoked { controller }) if controller == id
+        ));
+        assert!(state.pending_approvals(now).is_empty());
+    }
+
+    #[test]
+    fn resolving_pending_approval_for_revoked_controller_denies_without_granting() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, _) = paired(&mut state, now);
+
+        // Standard revoke closes pending approvals and prevents approval.
+        let revoked_grant = state
+            .request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now)
+            .unwrap();
+        assert!(state.revoke(&id, now));
+        assert_eq!(
+            state.resolution(revoked_grant, now),
+            Some(ApprovalResolution::Deny)
+        );
+        assert!(matches!(
+            state.resolve(revoked_grant, ApprovalResolution::ApproveOnce, now),
+            Err(AuthorityError::ApprovalClosed)
+        ));
+        assert!(!state.has_grant(&id, ORIGIN, GrantScope::Interact));
+
+        // Defense-in-depth in resolve(): even if a pending approval stays open when the
+        // controller becomes revoked, approving it must fail, settle as Deny, and record nothing.
+        let (id2, _) = paired(&mut state, now);
+        let origin_approval = state
+            .request_origin_grant(id2, ORIGIN, &[GrantScope::Read], now)
+            .unwrap();
+        let file_approval = state
+            .request_capability(id2, ToolId::Screenshot, Some("/tmp/shot.png"), now)
+            .unwrap();
+        let native_approval = state
+            .request_capability(id2, ToolId::Focus, None, now)
+            .unwrap();
+        state.controllers.get_mut(&id2).unwrap().revoked = true;
+
+        assert!(matches!(
+            state.resolve(origin_approval, ApprovalResolution::ApprovePersistent, now),
+            Err(AuthorityError::Revoked { controller }) if controller == id2
+        ));
+        assert!(matches!(
+            state.resolve(file_approval, ApprovalResolution::ApproveOnce, now),
+            Err(AuthorityError::Revoked { controller }) if controller == id2
+        ));
+        assert!(matches!(
+            state.resolve(native_approval, ApprovalResolution::ApproveForSession, now),
+            Err(AuthorityError::Revoked { controller }) if controller == id2
+        ));
+
+        for approval in [origin_approval, file_approval, native_approval] {
+            assert_eq!(
+                state.resolution(approval, now),
+                Some(ApprovalResolution::Deny)
+            );
+        }
+        assert!(!state.has_grant(&id2, ORIGIN, GrantScope::Read));
+        assert!(state.one_shot.get(&id2).is_none_or(HashSet::is_empty));
+        assert!(state.session_native.get(&id2).is_none_or(HashSet::is_empty));
     }
 }
