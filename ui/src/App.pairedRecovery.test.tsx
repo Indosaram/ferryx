@@ -775,6 +775,53 @@ describe("App paired recovery boundary", () => {
     expect(native.spawnTerminal).not.toHaveBeenCalled();
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
+  it("adopts a replaced proxy for a pane of an SSH project", async () => {
+    const workspaceId = `ssh:${"b".repeat(64)}`;
+    const backendSessionId = `daemon-session:${"c".repeat(64)}`;
+    const target = { kind: "ssh", hostId: "ssh-host-a" } as const;
+    const sshProject: RegisteredProject = { workspaceId, repoRoot: "/srv/repo", gitRoot: null, target };
+    native.registerRemoteProject.mockResolvedValue({ workspaceId, repoRoot: "/srv/repo", gitRoot: "/srv/repo",
+      hostId: target.hostId, hostLabel: "SSH Host A" });
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([sshProject]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, workspaceId);
+    native.loadSession.mockResolvedValue({
+      version: 2, timestamp: Date.now(), activeWorkspaceId: workspaceId,
+      workspaces: {
+        [workspaceId]: {
+          activeWorktreePath: "/srv/repo", workspaceId, repoRoot: "/srv/repo", target,
+          worktrees: [{ path: "/srv/repo", branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+          terminalSessions: {
+            "ssh-session": { localSessionId: "ssh-session", backendSessionId, worktreePath: "/srv/repo", cwd: "/srv/repo",
+              createdAt: Date.now(), daemonEpoch: "epoch-before-update", incarnation: "inc-before-update" },
+          },
+          layout: { splitMode: "none", primaryTabId: "tab-1", secondaryTabId: null, activeTabId: "tab-1",
+            tabs: [{ id: "tab-1", label: "ssh terminal", sessionId: "ssh-session", kind: "terminal" }] },
+        },
+      },
+    } satisfies PersistedWorkspaceSession);
+    native.describeTerminal.mockResolvedValue({ sessionId: backendSessionId, cols: 80, rows: 24, running: true,
+      isPairedProxy: true, daemonEpoch: "epoch-after-update", incarnation: "inc-after-update" });
+    await renderRestoredApp();
+    const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+    const settled = nextFixtureEvent("ssh-admission-settled");
+    try {
+      await act(async () => {
+        requestRecoveryAdmission!("ssh-session", result => {
+          outcomes.push(result);
+          if (result.kind !== "pending") fixtureEvents.dispatchEvent(new Event("ssh-admission-settled"));
+        });
+        await settled.promise;
+      });
+    } finally {
+      settled.dispose();
+    }
+    expect(outcomes.map(outcome => outcome.kind)).toEqual(["pending", "rebound"]);
+    expect(storeObservation.state?.sessions["ssh-session"]).toMatchObject({
+      backendSessionId, daemonEpoch: "epoch-after-update", incarnation: "inc-after-update",
+    });
+    expect(native.spawnTerminal).not.toHaveBeenCalled();
+    expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
+  });
   it("rejects a connected runtime status with a mismatched identity tuple", async () => {
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
