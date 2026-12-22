@@ -57,6 +57,76 @@ describe("shell replacement", () => {
     expect(dispatch).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["reconnecting", { backendSessionId: "ssh-1", lifecycle: "running" as const, remoteConnectionState: "reconnecting" as const }],
+    ["disconnected", { backendSessionId: "ssh-1", lifecycle: "running" as const, remoteConnectionState: "disconnected" as const }],
+    ["missing", { backendSessionId: "ssh-1", lifecycle: "running" as const, remoteConnectionState: "missing" as const }],
+    ["expired", { backendSessionId: "ssh-1", lifecycle: "running" as const, remoteConnectionState: "expired" as const }],
+    ["legacyLost", { backendSessionId: "ssh-1", lifecycle: "running" as const, remoteConnectionState: "legacyLost" as const }],
+    ["failed spawn", { backendSessionId: null, lifecycle: "exited" as const, remoteConnectionState: "disconnected" as const, recoveryState: { phase: "exited" as const, reason: "SSH_NODE_INSTALL_FAILED" } }],
+  ])("allows explicit SSH escape replacement for %s panes", async (_label, overrides) => {
+    const session: TerminalSession = {
+      id: "pane",
+      workspaceId: "ssh:host:project",
+      cwd: "/srv",
+      worktree: null,
+      agentType: "claude",
+      ...overrides,
+    };
+    const spawn = vi.fn().mockResolvedValue({ sessionId: "ssh-new", session: { cwd: "/srv" }, daemonEpoch: "epoch-2" });
+    const dispatch = vi.fn();
+    const result = await replaceExitedShellSession(
+      "pane",
+      { getSessions: () => ({ pane: session }), spawn, dispatch },
+      { clearAgent: true, allowSshEscape: true },
+    );
+    expect(result.sessionId).toBe("ssh-new");
+    expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "ssh:host:project", cwd: "/srv" }));
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      type: "REBIND_SESSION_BACKEND",
+      sessionId: "pane",
+      backendSessionId: "ssh-new",
+      clearAgent: true,
+    }));
+  });
+
+  it("refuses explicit SSH escape when the pane is connected or recovery-blocked, and discards spawn if reconnect wins the race", async () => {
+    const connected: TerminalSession = {
+      id: "pane",
+      workspaceId: "ssh:host:project",
+      cwd: "/srv",
+      worktree: null,
+      backendSessionId: "ssh-live",
+      lifecycle: "running",
+      remoteConnectionState: "connected",
+    };
+    const blocked: TerminalSession = {
+      ...connected,
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "identity conflict" },
+    };
+    const spawnNoop = vi.fn();
+    for (const target of [connected, blocked]) {
+      await expect(
+        replaceExitedShellSession("pane", { getSessions: () => ({ pane: target }), spawn: spawnNoop, dispatch: vi.fn() }, { allowSshEscape: true }),
+      ).rejects.toMatchObject({ code: "AGENT_RESUME_INVALID" });
+    }
+    expect(spawnNoop).not.toHaveBeenCalled();
+
+    let racing: TerminalSession = { ...connected, remoteConnectionState: "reconnecting" };
+    const spawn = vi.fn().mockImplementation(async () => {
+      racing = { ...racing, remoteConnectionState: "connected" };
+      return { sessionId: "ssh-redundant", session: { cwd: "/srv" }, daemonEpoch: "epoch-2" };
+    });
+    const close = vi.fn().mockResolvedValue(undefined);
+    const dispatch = vi.fn();
+    await expect(
+      replaceExitedShellSession("pane", { getSessions: () => ({ pane: racing }), spawn, close, dispatch }, { allowSshEscape: true }),
+    ).rejects.toMatchObject({ code: "AGENT_RESUME_INVALID" });
+    expect(close).toHaveBeenCalledWith("ssh-redundant");
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it("replaces an exited local shell session when backendSessionId is still set", async () => {
     const session: TerminalSession = { id: "pane", workspaceId: "local-ws", cwd: "/repo", worktree: null, backendSessionId: "exited-pty", lifecycle: "exited" };
     const spawn = vi.fn().mockResolvedValue({ sessionId: "new-pty", session: { cwd: "/repo" }, daemonEpoch: "epoch-1" });

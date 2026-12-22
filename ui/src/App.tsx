@@ -2980,7 +2980,7 @@ function WorkspaceApp({
           });
           await persistSessionStrict(activeProject.workspaceId, activeProject.repoRoot, nextState);
         },
-      }, { clearAgent: isAgent }).then(() => undefined);
+      }, { clearAgent: isAgent, allowSshEscape: true }).then(() => undefined);
     },
     [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict],
   );
