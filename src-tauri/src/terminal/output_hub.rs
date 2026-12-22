@@ -716,11 +716,15 @@ impl BoundedBuffer {
             let available_from = match first {
                 _ if caught_up => return None,
                 Some(first) if requested + 1 < first || requested >= next => first,
-                // Retained history covers the cursor and the ring still holds output to
-                // follow it, so a delta continues the client's stream.
-                Some(_) if self.start_sequence().is_some() => return None,
-                // An empty ring has nothing after the cursor to send although output followed.
-                _ => next,
+                // A delta is sent from the ring, so it continues the client's stream only when
+                // the ring still reaches back to the cursor. Retained history covering the cursor
+                // does not help: the chunks evicted in between would be skipped silently.
+                _ => match self.start_sequence() {
+                    Some(ring_start) if requested + 1 >= ring_start => return None,
+                    Some(ring_start) => ring_start,
+                    // An empty ring has nothing after the cursor although output followed.
+                    None => next,
+                },
             };
             Some(ReplayGap {
                 requested_after_sequence: requested,
@@ -4380,7 +4384,7 @@ mod tests {
     }
 
     #[test]
-    fn test_snapshot_after_ranges_retained_avoids_spurious_gap_when_in_retained_range() {
+    fn a_cursor_older_than_the_ring_gets_a_gap_and_the_whole_retained_history() {
         let mut buffer = BoundedBuffer::with_retention(
             10,
             retained_history::RetentionBudget {
@@ -4400,10 +4404,21 @@ mod tests {
 
         let (history, _ranges, _first, _last, gap) = buffer.snapshot_after_ranges(Some(2), &[]);
         assert_eq!(
-            gap, None,
-            "spurious ReplayGap emitted even though retained history covers the requested range"
+            gap,
+            Some(ReplayGap {
+                requested_after_sequence: 2,
+                available_from_sequence: ring_start,
+            }),
+            "chunks between the cursor and the ring must not be skipped silently"
         );
-        assert!(!history.is_empty(), "history should not be empty");
+        assert_eq!(history, b"d01d02d03d04d05d06d07d08d09d10");
+
+        // The oldest cursor the ring still continues gets an exact delta.
+        let (delta, _ranges, first, _last, gap) =
+            buffer.snapshot_after_ranges(Some(ring_start - 1), &[]);
+        assert_eq!(gap, None);
+        assert_eq!(first, Some(ring_start));
+        assert_eq!(delta, buffer.snapshot());
     }
 
     #[test]

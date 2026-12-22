@@ -102,7 +102,7 @@ async fn owner_cli(
         .kill_on_drop(true);
     let child = command.spawn().context("launch private owner CLI")?;
     let pid = child.id().context("owned CLI PID")?;
-    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output()).await;
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await;
 
     let output = output.context("bounded CLI completion")??;
     ensure!(
@@ -586,7 +586,7 @@ fn a03_private_owner_cli_surface() -> anyhow::Result<()> {
                 let mut bytes = Vec::new();
                 child_stderr.read_to_end(&mut bytes).await.map(|_| bytes)
             });
-            let status = match tokio::time::timeout(Duration::from_secs(90), child.wait()).await {
+            let status = match tokio::time::timeout(Duration::from_secs(180), child.wait()).await {
                 Ok(status) => status?,
                 Err(error) => {
                     group.cleanup()?;

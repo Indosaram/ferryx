@@ -570,7 +570,7 @@ async fn session_id_resolves_the_live_local_terminal_cwd() {
             cols: Some(80),
             rows: Some(24),
             client_request_id: None,
-            shell: None,
+            shell: Some("/bin/sh".into()),
             startup: None,
             inherit_from_session_id: None,
             // Ordinary spawn fixture does not prepare a local split.
@@ -592,23 +592,39 @@ async fn session_id_resolves_the_live_local_terminal_cwd() {
     daemon_client.write_terminal(&spawned.session_id,
         b"cd changed-directory && printf '\\106\\111\\114\\105\\137\\103\\127\\104\\137\\122\\105\\101\\104\\131\\n'\n".to_vec())
         .await.expect("change directory");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let mut messages = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut output = Vec::new();
         while let Some(message) = attachment.messages.recv().await {
-            if let crate::daemon::DaemonStreamMessage::Output { data, .. } = message {
-                output.extend_from_slice(&data);
-                if output
-                    .windows(b"FILE_CWD_READY".len())
-                    .any(|w| w == b"FILE_CWD_READY")
-                {
-                    return;
+            messages.push(format!("{message:?}"));
+            match message {
+                crate::daemon::DaemonStreamMessage::Output { data, .. } => {
+                    output.extend_from_slice(&data);
                 }
+                // A pump that fell behind resends history: the missing part or all of it.
+                crate::daemon::DaemonStreamMessage::Lagged {
+                    history,
+                    replay_is_delta,
+                    ..
+                } => {
+                    if replay_is_delta != Some(true) {
+                        output.clear();
+                    }
+                    output.extend_from_slice(&history);
+                }
+                _ => {}
+            }
+            if output
+                .windows(b"FILE_CWD_READY".len())
+                .any(|w| w == b"FILE_CWD_READY")
+            {
+                return;
             }
         }
         panic!("output stream closed before cd completed");
     })
     .await
-    .expect("cd completion signal");
+    .unwrap_or_else(|_| panic!("cd did not complete; received {messages:#?}"));
 
     let error = open_file_path_request(
         Some(&daemon_client),

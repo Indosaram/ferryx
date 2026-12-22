@@ -157,7 +157,7 @@ async fn provider_resume_uses_only_remote_validated_identity() {
         child.kill().await.unwrap();
         child.wait().await.unwrap();
     }
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     assert!(result.unwrap().unwrap().success());
@@ -220,7 +220,7 @@ async fn an_mhc_owned_pane_never_opens_the_path_a_report_claims() {
         child.kill().await.unwrap();
         child.wait().await.unwrap();
     }
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     assert!(result.unwrap().unwrap().success());
@@ -585,7 +585,7 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
     };
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -633,7 +633,7 @@ async fn a_machine_create_with_a_shell_runs_that_program() {
     service.wait_machine_lifecycle(&id).await.unwrap();
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -848,7 +848,7 @@ async fn a_spawn_beside_a_routing_keeper_is_daemon_owned_and_survives_a_handover
     drop(successor);
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -919,7 +919,7 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
     };
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -978,7 +978,7 @@ async fn a_keeper_held_session_details_as_running_and_admits_attach() {
     );
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1053,7 +1053,7 @@ async fn a_session_adopted_across_a_rolling_handover_details_as_running() {
     }
     drop(successor);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1110,7 +1110,7 @@ async fn queued_revocation_rechecks_before_journal_or_pty() {
     let sessions = service.terminal_service.list_sessions();
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     observed.unwrap().unwrap();
@@ -1237,7 +1237,7 @@ async fn dropped_http_reply_replays_original_process_and_controller_fences_close
     drop(state);
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     eprintln!("A09 lost-reply cleanup: listener joined; private PTY reaped; lifecycle writer joined; root removed");
@@ -1282,7 +1282,7 @@ async fn interrupted_spawn_never_repeats_preallocated_intent() {
         }
         drop(service);
         drop(owner);
-        tokio::task::spawn_blocking(move || root.close().unwrap())
+        tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
             .await
             .unwrap();
         eprintln!("A09 interrupted owner cleanup: every owned PTY reaped and private root removed");
@@ -1349,7 +1349,7 @@ async fn machine_mutation_slots_are_shared_and_bounded() {
     drop(slots);
     drop(state);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1412,7 +1412,7 @@ async fn sixty_four_live_machine_sessions_are_the_admission_limit() {
     .await;
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     for (result, lifecycle, reaped) in results {
@@ -1489,7 +1489,7 @@ async fn closing_a_machine_session_ends_its_reader() {
     drop(service);
     drop(owner);
     // The temp root is removed off the runtime, as every other fixture teardown in this file does.
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1569,7 +1569,7 @@ async fn a_session_has_exactly_one_daemon_engine_after_attach() {
     observers.unwatch(&session_id);
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1715,7 +1715,7 @@ async fn an_osc_title_reaches_the_metadata_event_within_100ms() {
     service.wait_machine_lifecycle(&session_id).await.unwrap();
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -2023,7 +2023,7 @@ async fn projector_child_case(name: &str) {
     let combined = format!("{stdout}{stderr}");
     let stage = projector_child_last_stage(&combined);
     let receipt = root.path().to_owned();
-    root.close().unwrap();
+    crate::test_support::remove_root(root).unwrap();
     let cleanup = match &reaped {
         None => "CLEANUP FAILED: still unreaped after the bounded wait".to_owned(),
         Some(Err(error)) => format!("CLEANUP FAILED: the bounded wait failed: {error}"),
@@ -2870,7 +2870,7 @@ async fn spawn_machine_agent_launch_covers_checkouts_replay_and_refusals() {
         child.kill().await.unwrap();
         child.wait().await.unwrap();
     }
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     assert!(result.unwrap().unwrap().success());

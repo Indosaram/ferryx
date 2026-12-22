@@ -1646,7 +1646,18 @@ mod tests {
         // The lease registry is keyed by tab id only, so a tab id no other test uses keeps
         // this test independent of the shared authority state.
         const TAB: &str = "explicit-lease-typed-refusals";
-        let (holder, other) = (ControllerId::generate(), ControllerId::generate());
+        // Only a paired controller claims a lease, so both are paired first.
+        let paired = || {
+            with_state_for_test(|state| {
+                let (id, now) = (ControllerId::generate(), Instant::now());
+                let pairing = state.request_pairing(id, "qa", SECRET, now).unwrap();
+                state
+                    .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                    .unwrap();
+                id
+            })
+        };
+        let (holder, other) = (paired(), paired());
         let lease = |controller: ControllerId, action: &str, epoch: Option<u64>| {
             ADMITTED_CONTROLLER.sync_scope(controller, || execute_tab_lease(TAB, action, epoch))
         };

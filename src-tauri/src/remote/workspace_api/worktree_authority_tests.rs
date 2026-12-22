@@ -102,7 +102,7 @@ async fn followthrough_prune_partial_replays_after_restart() {
         eprintln!("A08 followthrough prune request={request} workspace={workspace} original_result_replayed=true restart=true");
     }).catch_unwind().await;
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     eprintln!("A08 followthrough prune workers_awaited=true private_root_removed=true");
@@ -283,7 +283,7 @@ async fn followthrough_write_failures_non_head_and_prunable_preview() {
             eprintln!("A08 followthrough journal_failure={journal_failure} request={request} workspace={workspace} non_head={base} restart_no_repeat=true prunable_preview=200 dirty_inspection=unavailable");
         }).catch_unwind().await;
         drop(owner);
-        tokio::task::spawn_blocking(move || root.close().unwrap())
+        tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
             .await
             .unwrap();
         eprintln!("A08 followthrough write failure private_root_removed=true");
@@ -427,7 +427,7 @@ async fn followthrough_delete_publication_blocks_spawn() {
     drop(service);
     drop(state);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     assert!(reached.is_ok() && queued.is_ok() && blocked);
@@ -544,7 +544,7 @@ async fn local_worktree_errors_survive_owner_wire_and_native_adapter() {
         .await
         .unwrap();
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     assert!(preserved);
@@ -856,7 +856,7 @@ async fn typed_owner_repair_private_uds_and_native_adapter() {
     tokio::fs::remove_file(&socket).await.unwrap();
     assert!(tokio::net::UnixStream::connect(&socket).await.is_err());
     let receipt = root.path().to_owned();
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     eprintln!(
@@ -1098,7 +1098,7 @@ async fn owner_http_gate_and_eight_admissions() {
     drop(service);
     drop(state);
     drop(owner);
-    let closed = tokio::task::spawn_blocking(move || root.close()).await;
+    let closed = tokio::task::spawn_blocking(move || crate::test_support::remove_root(root)).await;
     if !matches!(closed, Ok(Ok(()))) {
         cleanup_errors.push(format!("root close: {closed:?}"));
     }
@@ -1271,7 +1271,7 @@ async fn interrupted_fixture(active: bool) {
             assert_eq!(status.success(), replay);
         }
     }).catch_unwind().await;
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     eprintln!("A08 interrupted Git transaction private_root_removed=true");

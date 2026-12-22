@@ -287,6 +287,24 @@ pub fn ensure_opened_inside(
     }
 }
 
+/// macOS maps `/var`, `/tmp`, and `/etc` to `/private/{var,tmp,etc}` via root firmlinks/symlinks.
+/// When `canonical_root` carries the `/private` prefix (e.g. from `SessionRoots`), an absolute
+/// input spelled with the unprefixed alias (like `tempfile::tempdir()` paths) is the same root.
+#[cfg(target_os = "macos")]
+fn macos_symlink_alias(canonical_root: &Path) -> Option<PathBuf> {
+    if ["/private/var", "/private/tmp", "/private/etc"]
+        .iter()
+        .any(|prefix| canonical_root.starts_with(prefix))
+    {
+        canonical_root
+            .strip_prefix("/private")
+            .ok()
+            .map(|rest| Path::new("/").join(rest))
+    } else {
+        None
+    }
+}
+
 /// Reads `input` under `root`. Blocking: call only on a blocking worker.
 pub fn read_in_root(
     root: &Path,
@@ -309,8 +327,20 @@ pub fn read_in_root(
     // what exists there. An absolute path may spell the root either way (e.g. macOS `/var`
     // and `/private/var`).
     let comparable_candidate = comparable(&candidate);
+    let macos_alias_matches = {
+        #[cfg(target_os = "macos")]
+        {
+            macos_symlink_alias(&canonical_root)
+                .is_some_and(|alias| comparable_candidate.starts_with(&alias))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    };
     if !(comparable_candidate.starts_with(comparable(&lexical_root))
-        || comparable_candidate.starts_with(comparable(&canonical_root)))
+        || comparable_candidate.starts_with(comparable(&canonical_root))
+        || macos_alias_matches)
     {
         #[cfg(windows)]
         {
