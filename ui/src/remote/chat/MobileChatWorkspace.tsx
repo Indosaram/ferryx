@@ -236,6 +236,37 @@ export interface MobileChatWorkspaceProps {
   readonly active?: boolean;
   /** Optional primary actions (e.g. start Claude/Codex) rendered directly inside the centered empty state. */
   readonly emptyStateActions?: React.ReactNode;
+  /** Optional banner rendered directly below the header (e.g. supervisor pause/read-only/error notices). */
+  readonly banner?: React.ReactNode;
+  /** Custom empty state rendered in place of the default hero when there are no messages. */
+  readonly emptyState?: React.ReactNode;
+  /** Optional content rendered at the start of the message stream, above messages. */
+  readonly streamHeader?: React.ReactNode;
+  /** Optional content rendered at the end of the message stream (e.g. outbox failures, folded children). */
+  readonly streamFooter?: React.ReactNode;
+  /** Optional test id override for the scrollable message stream container. */
+  readonly streamTestId?: string;
+  /** Optional ARIA role and label for the message stream container (e.g. role="log", aria-label="Turn feed"). */
+  readonly streamRole?: React.AriaRole;
+  readonly streamAriaLabel?: string;
+  /** Optional test id / label overrides for the header back button. */
+  readonly backTestId?: string;
+  readonly backLabel?: string;
+  readonly attachmentPreviewUrl?: (receipt: ReferenceFileReceipt) => string | null;
+  readonly composerLeftControls?: React.ReactNode;
+  readonly composerCardHeader?: React.ReactNode;
+  readonly composerCardNotice?: React.ReactNode;
+  readonly composerCardOverlay?: React.ReactNode;
+  readonly composerAttachDisabled?: boolean;
+  readonly composerAttachTitle?: string;
+  readonly composerAttachAccept?: string;
+  readonly composerSubmitDisabled?: boolean;
+  readonly composerSubmitting?: boolean;
+  readonly composerEmptyPrimaryAction?: React.ReactNode;
+  readonly composerInputTestId?: string;
+  readonly composerSendTestId?: string;
+  readonly composerAttachTestId?: string;
+  readonly composerFileInputTestId?: string;
 }
 export type {
   AdditionalDirsControl,
@@ -545,6 +576,30 @@ const MobileChatWorkspaceBody: React.FC<
   onCopyImage,
   composerToolbar,
   emptyStateActions,
+  banner,
+  emptyState,
+  streamHeader,
+  streamFooter,
+  streamTestId = "chat-message-stream",
+  streamRole,
+  streamAriaLabel,
+  backTestId = "thread-header-back",
+  backLabel = "Back",
+  attachmentPreviewUrl,
+  composerLeftControls,
+  composerCardHeader,
+  composerCardNotice,
+  composerCardOverlay,
+  composerAttachDisabled,
+  composerAttachTitle,
+  composerAttachAccept,
+  composerSubmitDisabled,
+  composerSubmitting,
+  composerEmptyPrimaryAction,
+  composerInputTestId,
+  composerSendTestId,
+  composerAttachTestId,
+  composerFileInputTestId,
   paneClaim,
 }) => {
   const density = useChatDensity();
@@ -793,7 +848,11 @@ const MobileChatWorkspaceBody: React.FC<
 
   // Zen keeps the reply that closes a turn; a legacy turn carries no phase to say which it is.
   const finalIds = useMemo(() => finalReplyIds(messages), [messages]);
-  const minimapItems = useMemo(() => deriveTimelineMinimapItems(messages), [messages]);
+  const minimapMessages = useMemo(
+    () => messages.filter((msg) => msg.customContent === undefined),
+    [messages],
+  );
+  const minimapItems = useMemo(() => deriveTimelineMinimapItems(minimapMessages), [minimapMessages]);
 
   // The live turn is the last assistant row: while the pane runs, that row carries the pane's
   // activity so the announcer can read it, and the moment the turn ends it goes idle, which is
@@ -837,8 +896,8 @@ const MobileChatWorkspaceBody: React.FC<
           {onBack && (
             <button
               type="button"
-              data-testid="thread-header-back"
-              aria-label="Back"
+              data-testid={backTestId}
+              aria-label={backLabel}
               onClick={onBack}
               className="flex size-11 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
@@ -855,14 +914,14 @@ const MobileChatWorkspaceBody: React.FC<
             </span>
           ) : null}
           <div className={cn("flex min-w-0", density === "desktop" ? "items-baseline gap-2" : "flex-col")}>
-            <span
+            <h2
               className={cn(
                 "truncate font-semibold tracking-tight text-chat-foreground",
                 density === "desktop" ? "text-[13.5px]" : "text-sm",
               )}
             >
               {headerTitle ?? "Chat"}
-            </span>
+            </h2>
             {headerSubtitle || workspaceLabel ? (
               <span
                 data-testid="chat-header-subtitle"
@@ -918,6 +977,8 @@ const MobileChatWorkspaceBody: React.FC<
       </header>
       )}
 
+      {banner ? <div className="shrink-0">{banner}</div> : null}
+
       <div data-testid="chat-turn-announcer" role="status" aria-live="polite" className="sr-only">
         {turnAnnouncement}
       </div>
@@ -926,11 +987,14 @@ const MobileChatWorkspaceBody: React.FC<
         ref={scrollContainerRef}
         onScroll={handleScroll}
         onKeyDown={handlePageKey}
-        data-testid="chat-message-stream"
+        data-testid={streamTestId}
+        role={streamRole}
+        aria-label={streamAriaLabel}
         aria-busy={isRunning}
         className="messages-timeline-scroll flex-1 min-h-0 overflow-y-auto px-3 pt-4 pb-3 overscroll-contain select-text sm:px-5"
       >
         <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3.5">
+        {streamHeader}
         {/* The empty-state hero carries the "no chat to show" warning; the minimal phone canvas has
             no hero, so the warning stays here or the reason the chat is empty is never shown. */}
         {warnings && warnings.length > 0 && (hasMessages || minimalEmptyState || !warnings.some((w) => /no chat to show/i.test(w))) ? (
@@ -957,7 +1021,9 @@ const MobileChatWorkspaceBody: React.FC<
             onLoadOlder={onLoadOlder}
           />
         ) : null}
-        {!hasMessages ? minimalEmptyState ? (
+        {!hasMessages ? emptyState !== undefined ? (
+          emptyState
+        ) : minimalEmptyState ? (
           <div data-testid="chat-empty-state" className="flex-1" />
         ) : (
           /* Centered in the room the stream really has. A viewport-height floor (40vh) ignores the
@@ -1057,6 +1123,11 @@ const MobileChatWorkspaceBody: React.FC<
                   referenceContext={referenceContext}
                   isTurnFinalReply={msg.isTurnFinalReply ?? finalIds.has(msg.id)}
                   editFromSeq={msg.editFromSeq}
+                  customContent={msg.customContent}
+                  headerSlot={msg.headerSlot}
+                  footerSlot={msg.footerSlot}
+                  turnTestId={msg.turnTestId}
+                  turnStatus={msg.turnStatus}
                   {...messageParity}
                 />
               </div>
@@ -1064,12 +1135,13 @@ const MobileChatWorkspaceBody: React.FC<
           </>
         )}
 
+        {streamFooter}
         <div ref={messagesEndRef} className="h-2 w-full" />
         </div>
       </div>
 
       <TimelineMinimap
-        messages={messages}
+        messages={minimapMessages}
         currentIndex={resolveTimelineMinimapCurrentIndex({
           items: minimapItems,
           topById: minimapViewport.topById,
@@ -1120,6 +1192,7 @@ const MobileChatWorkspaceBody: React.FC<
             attachments={stagedFiles}
             onAttachFiles={onAttachFiles}
             showAttachments={showAttachments}
+            attachmentPreviewUrl={attachmentPreviewUrl}
             onRemoveAttachment={onRemoveStagedFile}
             attaching={attaching}
             attachError={attachError}
@@ -1149,6 +1222,20 @@ const MobileChatWorkspaceBody: React.FC<
             controlNotice={controlNotice}
             dictationFence={dictationFence}
             dictationSuspended={dictationSuspended}
+            leftControls={composerLeftControls}
+            cardHeader={composerCardHeader}
+            cardNotice={composerCardNotice}
+            cardOverlay={composerCardOverlay}
+            attachDisabled={composerAttachDisabled}
+            attachTitle={composerAttachTitle}
+            attachAccept={composerAttachAccept}
+            submitDisabled={composerSubmitDisabled}
+            submitting={composerSubmitting}
+            emptyPrimaryAction={composerEmptyPrimaryAction}
+            inputTestId={composerInputTestId}
+            sendTestId={composerSendTestId}
+            attachTestId={composerAttachTestId}
+            fileInputTestId={composerFileInputTestId}
             {...composerParity}
           />
           </div>
