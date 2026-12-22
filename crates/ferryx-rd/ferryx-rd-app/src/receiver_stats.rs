@@ -857,7 +857,7 @@ mod tests {
         let mut stats = ReceiverStats::default();
         stats.record_assembly(now, now + Duration::from_micros(1234));
         assert_eq!(stats.snapshot(now).receive_assembly_us, None);
-        stats.record_assembly(now, now - Duration::from_nanos(1));
+        stats.record_assembly(now, now - Duration::from_micros(1));
         let sample = stats
             .snapshot(now + Duration::from_micros(1234))
             .receive_assembly_us
@@ -946,8 +946,9 @@ mod tests {
     fn receiver_future_host_and_assembly_samples_are_absent_and_reset_discards_all_state() {
         let now = Instant::now();
         let mut stats = ReceiverStats::default();
-        stats.record_host(host(1), now + Duration::from_nanos(1));
-        stats.record_assembly(now, now + Duration::from_nanos(1));
+        // Windows' monotonic clock ticks in 100 ns: a 1 ns offset is no offset there.
+        stats.record_host(host(1), now + Duration::from_micros(1));
+        stats.record_assembly(now, now + Duration::from_micros(1));
         assert_eq!(stats.snapshot(now), ReceiverSnapshot::default());
         stats.observe_datagram(0, 1, now);
         stats.observe_datagram(2, 1, now);
