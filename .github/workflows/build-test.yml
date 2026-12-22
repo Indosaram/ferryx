@@ -520,6 +520,16 @@ jobs:
         if: matrix.os_name == 'windows'
         uses: ilammy/msvc-dev-cmd@v1
 
+      # With the MSVC environment set, rustc takes link.exe from PATH, and a `shell: bash` step puts
+      # Git's /usr/bin, which has GNU link, first. Name the MSVC linker for every later step.
+      - name: MSVC linker (Windows)
+        if: matrix.os_name == 'windows'
+        shell: pwsh
+        run: |
+          $link = Join-Path (Split-Path (Get-Command cl.exe -ErrorAction Stop).Source) 'link.exe'
+          if (-not (Test-Path -LiteralPath $link)) { throw "MSVC link.exe not found beside cl.exe: $link" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$link" >> $env:GITHUB_ENV
+
       - name: Short cargo target directory (Windows)
         if: matrix.os_name == 'windows'
         shell: bash
