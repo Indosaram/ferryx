@@ -273,7 +273,9 @@ mod tests {
             }
             dot / energy.sqrt()
         };
-        let lag = (0..2_000).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
+        let lag = (0..2_000)
+            .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+            .unwrap();
         let measured = Duration::from_micros(lag as u64 * 1_000_000 / RATE as u64);
         assert!(
             measured.abs_diff(VOICE_PROCESSING_DELAY) < Duration::from_millis(1),
