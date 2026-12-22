@@ -893,7 +893,10 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) {
         }
         (view, _) => {
             if let Some((_, running)) = view {
-                stand_down(running).await;
+                if stand_down(running).await {
+                    // It ran past its last checkpoint without the lease ([`follow_lease`]).
+                    crate::supervisor_checkpoint::shared().forget_published();
+                }
             }
             // Gives up a grant that is still on its way to this standby.
             release().await;
