@@ -333,6 +333,7 @@ async function main() {
   // Latency pass: chirps go in, come back through the host, and are timed on one clock.
   const chirpPass = async (name, count) => {
     const stop = await record(work, name, sources);
+    if (name === "latency") log(`links:\n${await run("pw-link", ["-l"])}`);
     const from = Date.now();
     await play(work, `${name}-chirps`, chirpTrain(count));
     const until = Date.now();
