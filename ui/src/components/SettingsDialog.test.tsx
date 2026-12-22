@@ -475,23 +475,23 @@ describe("SettingsDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
 
     expect(screen.getByRole("region", { name: "Appearance" })).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/charcoal/i);
+    expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/dark/i);
     expect(screen.queryByRole("combobox", { name: "Accent color" })).not.toBeInTheDocument();
 
-    await selectRadixOption("Theme mode", /dark/i);
+    await selectRadixOption("Theme mode", /light/i);
 
     const stored = JSON.parse(localStorage.getItem("ferryx.settings.appearance")!);
     expect(stored).toEqual(expect.objectContaining({
-      theme: "dark",
+      theme: "light",
     }));
 
     unmount();
     render(<SettingsDialog open onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
-    expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/dark/i);
+    expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/light/i);
 
     fireEvent.click(screen.getByRole("button", { name: "Reset to defaults" }));
-    expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/charcoal/i);
+    expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/dark/i);
     expect(localStorage.getItem("ferryx.settings.appearance")).toBeNull();
   });
 

@@ -7854,6 +7854,7 @@ function WorkspaceApp({
 
       <main
         data-testid="workspace-surface"
+        data-slot="sidebar-inset"
         hidden={!workspaceSurfaceVisible}
         className={cn(
           "h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",

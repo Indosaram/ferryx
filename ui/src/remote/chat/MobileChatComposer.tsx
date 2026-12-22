@@ -428,6 +428,8 @@ export const MobileChatComposer = React.forwardRef<
 
         <div
           data-slot="composer-host"
+          data-chat-composer-surface=""
+          data-chat-composer-main-surface=""
           className={cn(
             "composer-tiptap border border-chat-composer-border bg-chat-composer-surface shadow-sm transition-colors focus-within:border-chat-foreground-secondary/70",
             desktop ? "rounded-2xl" : "rounded-[20px]",

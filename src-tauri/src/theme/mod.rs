@@ -320,6 +320,9 @@ fn validate_theme_json_value(
                     return Err("Theme variants must target the opposite appearance.".to_string());
                 }
                 validate_color_roles(colors)?;
+                if colors.as_object().is_some_and(|map| map.is_empty()) {
+                    return Err(format!("Theme variant `{mode}` must contain at least one role."));
+                }
             }
         }
     }
@@ -776,8 +779,7 @@ pub fn set_environment_theme_in(
                     .filter(|id| is_valid_theme_id(id))
                     .ok_or("Invalid theme id; expected 1-48 lowercase letters, digits or hyphens.")?
                     .to_string(),
-                None if value.get("version").is_none() => stem_id,
-                None => return Err("Theme v1 requires an id.".to_string()),
+                None => stem_id,
             };
             if !is_valid_theme_id(&theme_id) {
                 return Err(format!("Invalid theme id `{theme_id}`."));
@@ -794,6 +796,25 @@ pub fn set_environment_theme_in(
                 .map_err(|e| format!("Failed to serialize normalized theme: {e}"))?;
             let dest = themes_dir.join(format!("{theme_id}.json"));
             atomic_write(&dest, &normalized)?;
+            if let (Some(src_dir), Some(src_stem)) = (
+                target_path.parent(),
+                target_path.file_stem().and_then(|s| s.to_str()),
+            ) {
+                if let Some(bg) = find_theme_background_in(src_dir, src_stem) {
+                    if let Some(ext) = bg.path.extension().and_then(|e| e.to_str()) {
+                        let bg_dest = themes_dir.join(format!("{theme_id}.{ext}"));
+                        if bg_dest != bg.path {
+                            let bg_bytes = fs::read(&bg.path).map_err(|e| {
+                                format!(
+                                    "Failed to read background image {}: {e}",
+                                    bg.path.display()
+                                )
+                            })?;
+                            atomic_write(&bg_dest, &bg_bytes)?;
+                        }
+                    }
+                }
+            }
             settings.default_theme_id = Some(theme_id);
         } else {
             if !is_valid_theme_id(target_str) {
@@ -1026,6 +1047,49 @@ mod tests {
         assert_eq!(snapshot.themes.len(), 1);
         assert_eq!(snapshot.themes[0].document, legacy);
         assert!(cli_publish(dir.path(), &legacy).is_err());
+    }
+
+    #[test]
+    fn cli_publishes_v1_without_id_copies_sidecar_background_and_rejects_empty_variant() {
+        let dir = tempdir().unwrap();
+        let themes_dir = dir.path().join("themes");
+        let settings_path = dir.path().join("theme-settings.json");
+
+        let src_json = dir.path().join("inkgrid.json");
+        let src_bg = dir.path().join("inkgrid.webp");
+        fs::write(
+            &src_json,
+            r##"{"version":1,"name":"Inkgrid","appearance":"dark","colors":{"canvas":"#111318","accent":"#5e6ad2"}}"##,
+        )
+        .unwrap();
+        fs::write(&src_bg, b"RIFFxxxxWEBPVP8 ").unwrap();
+
+        let snap = set_environment_theme_in(
+            &themes_dir,
+            &settings_path,
+            Some(src_json.to_str().unwrap()),
+            None,
+        )
+        .expect("v1 without id should derive id from name");
+        assert_eq!(snap.default_theme_id.as_deref(), Some("inkgrid"));
+        assert_eq!(snap.themes.len(), 1);
+        assert_eq!(snap.themes[0].id, "inkgrid");
+        assert!(snap.themes[0].has_background);
+
+        let (bytes, mime, _rev) =
+            read_theme_background_bytes_in(&themes_dir, "inkgrid").expect("copied sidecar");
+        assert_eq!(mime, "image/webp");
+        assert_eq!(bytes, b"RIFFxxxxWEBPVP8 ");
+
+        let empty_variant = serde_json::json!({
+            "version": 1,
+            "id": "empty-var",
+            "name": "Empty Variant",
+            "appearance": "dark",
+            "colors": {"canvas": "#111111"},
+            "variants": {"light": {}}
+        });
+        assert!(cli_publish(dir.path(), &empty_variant).is_err());
     }
 
     const MOON_HAZE: &str = r####"{
