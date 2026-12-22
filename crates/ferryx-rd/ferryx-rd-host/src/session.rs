@@ -8136,7 +8136,7 @@ struct InputDispatch {
 /// injector, so its contract tests need neither uinput access, accessibility
 /// permission nor a display.
 enum InputWorker {
-    Platform(PlatformInput),
+    Platform(Box<PlatformInput>),
     /// The platform injector could not be created: the session still streams, and the guest
     /// is told it holds no keyboard or mouse.
     Unavailable,
@@ -8268,7 +8268,7 @@ impl InputDispatch {
                 let mut input = match create() {
                     Ok(input) => {
                         let _ = ready_tx.send(true);
-                        InputWorker::Platform(input)
+                        InputWorker::Platform(Box::new(input))
                     }
                     Err(error) => {
                         warn!(%error, "input injection unavailable; serving this session view-only");
