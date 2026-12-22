@@ -35,10 +35,10 @@ pub const PAIRING_LOCKOUT: Duration = Duration::from_secs(300);
 /// Wire-protocol v3 constant: HKDF salt input shared with every peer
 /// implementation. Never rename.
 const BOOTSTRAP_SALT: &[u8] = b"erd/bootstrap/v3";
-/// Consecutive signal interruptions absorbed per socket call. Each one restarts
-/// the socket timeout, so the bound keeps a signal storm from postponing that
-/// timeout indefinitely.
-const MAX_EINTR_RETRIES: u32 = 64;
+/// Time one socket call may spend retrying after its first signal interruption.
+/// Each retry restarts the socket timeout, so a call ends within this budget plus
+/// one timeout however many signals arrive.
+const EINTR_RETRY_BUDGET: Duration = Duration::from_secs(1);
 pub(crate) const BOOTSTRAP_STRETCH_ROUNDS: usize = 600_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,14 +367,13 @@ impl DeadlineReadiness {
 pub struct EintrRetry<S>(S);
 
 fn retry_eintr<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let mut interrupts = 0;
+    let mut deadline = None;
     loop {
         match call() {
             Err(error)
-                if error.kind() == io::ErrorKind::Interrupted && interrupts < MAX_EINTR_RETRIES =>
-            {
-                interrupts += 1;
-            }
+                if error.kind() == io::ErrorKind::Interrupted
+                    && Instant::now()
+                        < *deadline.get_or_insert_with(|| Instant::now() + EINTR_RETRY_BUDGET) => {}
             result => return result,
         }
     }
@@ -753,6 +752,13 @@ mod tests {
 
     impl Interrupting {
         fn new(inner: TcpStream) -> Self {
+            // A lost record must fail the test, not hang it.
+            inner
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            inner
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
             Self {
                 inner,
                 interrupt_next_read: false,
@@ -790,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_io_does_not_end_handshake_or_session() {
+    fn interrupted_reads_and_writes_do_not_end_handshake_or_session() {
         let psk = PskIdentity::pairing("eintr", &[9; 32]).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
