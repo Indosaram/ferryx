@@ -2388,3 +2388,27 @@ async fn the_bot_routes_answer_the_services_typed_refusals() {
     set_test_env(None);
     gateway.stop().await;
 }
+
+/// Another machine of the account may ask this one to take a bot while agent control is off, as
+/// it may ask for a release; every other change stays behind the switch.
+#[tokio::test]
+async fn a_machine_of_the_account_may_ask_only_for_a_bot_move() {
+    let gateway = Gateway::start().await;
+    let peer = gateway.machine_peer_token("mach-peer");
+    gateway.state().agent_control_policy.set_enabled(false);
+    let (status, _, body) = gateway
+        .post_to(
+            "/api/v1/supervisor/bots/work/move",
+            &peer,
+            r#"{"to": "local"}"#,
+        )
+        .await;
+    // Admitted: this fixture's daemon runs no hub to move the bot into.
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "SUPERVISOR_UNAVAILABLE");
+    for path in BOT_CHANGES.into_iter().filter(|path| !path.ends_with("/move")) {
+        let (status, _, body) = gateway.post_to(path, &peer, "").await;
+        assert_eq!(status, 403, "{path} -> {body}");
+    }
+    gateway.stop().await;
+}

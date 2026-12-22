@@ -346,6 +346,19 @@ async fn a_switch_runs_outside_the_callers_admission() {
     assert_eq!(seen.recv().await, Some((None, true)));
 }
 
+/// A move hosts the bot and then takes its lease; when the lease cannot be taken the machine
+/// goes back to the bot it ran.
+#[tokio::test]
+async fn a_move_that_takes_no_lease_gives_the_previous_bot_back() {
+    let machine = Machine::opening().await;
+    let refused = machine
+        .ask(json!({"action": "move", "supervisorId": "work", "to": "local"}))
+        .await;
+    assert_eq!(refused.unwrap_err().0, "SUPERVISOR_UNAVAILABLE");
+    assert_eq!(machine.hosted().as_deref(), Some("home"));
+    assert_eq!(machine.opened(), ["work", "home"]);
+}
+
 #[tokio::test]
 async fn a_daemon_that_runs_no_hub_refuses_to_switch() {
     let machine = Machine::opening().await;
@@ -450,4 +463,33 @@ async fn a_call_must_name_the_bot_it_is_for() {
         .ask(json!({"action": "call", "supervisorId": "work", "operation": {"kind": "health"}}))
         .await;
     assert!(refused.is_err());
+}
+
+/// `ferryx-cli mcp --bot <id>`: the owner requests it forwards name that bot, not the hosted one.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_mcp_server_forwards_owner_requests_for_the_bot_it_was_given() {
+    use crate::cli::supervisor_bots::{set_named_bot, tests::FakeDaemon};
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let previous = set_hosted_state_for_test(Some(HostedBot::Bot(bot("home"))));
+    let accepted = || DaemonResponse::SupervisorRequestV1Ok {
+        receipt: json!({"revision": 1}),
+    };
+    let daemon = FakeDaemon::start(vec![accepted(), accepted()]);
+    let envelope = json!({"requestId": "r-1"});
+    forward_to_daemon(envelope.clone(), true).await.unwrap();
+    set_named_bot(Some(bot("work")));
+    forward_to_daemon(envelope, true).await.unwrap();
+    let named: Vec<Value> = daemon
+        .received()
+        .iter()
+        .map(|request| request["supervisorId"].clone())
+        .collect();
+    assert_eq!(named, ["home", "work"]);
+    assert_eq!(opened_bot().as_deref(), Some("work"));
+    drop(daemon);
+    set_hosted_state_for_test(previous);
+
+    let bad = ["ferryx-cli", "mcp", "--bot", "No/Id"].map(str::to_owned);
+    assert_eq!(run_mcp(&bad), 2);
 }

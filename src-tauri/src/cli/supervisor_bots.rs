@@ -332,4 +332,4 @@ pub(super) fn bots_cli(args: &[String]) -> (Value, i32) {
 
 #[cfg(all(test, unix))]
 #[path = "supervisor_bots_tests.rs"]
-mod tests;
+pub(crate) mod tests;

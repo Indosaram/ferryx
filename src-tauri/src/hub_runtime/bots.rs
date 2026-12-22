@@ -41,7 +41,11 @@ pub(crate) const SUPERVISOR_SWITCH_FAILED: &str = "SUPERVISOR_SWITCH_FAILED";
 pub(crate) const SUPERVISOR_GROUP_IS_HOSTED: &str = "SUPERVISOR_GROUP_IS_HOSTED";
 
 /// How long a move waits for the lease client of the bot it just hosted.
+#[cfg(not(test))]
 const LEASE_CLIENT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// The unit tests that reach the wait have no lease client at all.
+#[cfg(test)]
+const LEASE_CLIENT_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Runs one action. `by` names who asked, for the log.
 pub(crate) async fn run(
@@ -127,14 +131,18 @@ async fn run_action(
             let server = switching_daemon()?;
             let holder = known_holder(state, &bot).await?;
             let hosted = bot.clone();
-            let changed = detached(super::switch_hosted_bot(server, Some(bot))).await?;
+            let changed = detached(super::switch_hosted_bot(server, Some(bot)))
+                .await?
+                .is_some();
             tracing::info!(by, bot = %hosted, changed, "supervisor bot hosted");
             publish(state);
             Ok(json!({ "hostedBot": hosted.as_str(), "changed": changed, "holder": holder }))
         }
         SupervisorBotsAction::Unhost => {
             let server = switching_daemon()?;
-            let changed = detached(super::switch_hosted_bot(server, None)).await?;
+            let changed = detached(super::switch_hosted_bot(server, None))
+                .await?
+                .is_some();
             tracing::info!(by, changed, "supervisor bot unhosted");
             publish(state);
             Ok(json!({ "hostedBot": null, "changed": changed }))
@@ -388,11 +396,10 @@ async fn move_bot(
     let (state, by) = (Arc::clone(state), by.to_owned());
     let moved_bot = bot.clone();
     let moved = detached(async move {
-        let previous = super::hosted_state();
-        let changed = super::switch_hosted_bot(Arc::clone(&server), Some(bot.clone())).await?;
+        let replaced = super::switch_hosted_bot(Arc::clone(&server), Some(bot.clone())).await?;
         let taken = take_lease(&state, &server, &bot, &by).await;
         // Back to the bot this machine ran, unless another switch replaced this one meanwhile.
-        if let (Err(failure), true) = (&taken, changed) {
+        if let (Err(failure), Some(previous)) = (&taken, replaced) {
             if super::hosted_bot().as_ref() == Some(&bot) {
                 let back = super::switch_hosted_bot(server, previous.bot().cloned()).await;
                 if let Err(error) = back {

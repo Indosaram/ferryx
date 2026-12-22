@@ -11,13 +11,13 @@ fn argv(line: &str) -> Vec<String> {
 
 /// A daemon on its own socket and thread: it answers the handshake and capabilities, and each
 /// request after them with the next reply. This machine hosts `home`.
-struct FakeDaemon {
+pub(crate) struct FakeDaemon {
     requests: mpsc::Receiver<Value>,
     _home: tempfile::TempDir,
 }
 
 impl FakeDaemon {
-    fn start(replies: Vec<DaemonResponse>) -> Self {
+    pub(crate) fn start(replies: Vec<DaemonResponse>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let settings = ferryx_hub::supervisor_home::MachineSupervisors {
             hosted_bot: Some(SupervisorId::parse("home").unwrap()),
@@ -75,7 +75,7 @@ impl FakeDaemon {
     }
 
     /// The requests received so far; a CLI call returns only after its last one was answered.
-    fn received(&self) -> Vec<Value> {
+    pub(crate) fn received(&self) -> Vec<Value> {
         self.requests.try_iter().collect()
     }
 }

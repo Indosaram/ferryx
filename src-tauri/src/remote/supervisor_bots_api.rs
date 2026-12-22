@@ -1,7 +1,9 @@
 //! The phone's supervisor bot management (plan per-supervisor-lease D22). Each route is one
 //! [`SupervisorBotsAction`] run by the service the owner socket uses
 //! ([`crate::hub_runtime::bots`]). Access is the supervisor start's: a view-only machine device
-//! may list, and only a machine Control device the agent-control policy admits may change.
+//! may list, and only a machine Control device the agent-control policy admits may change. A
+//! `move` is also what another machine of the account sends ([`crate::supervisor_move`]), so it
+//! is admitted like the lease release that machine may already ask for (`release-to`).
 
 use super::*;
 
@@ -23,10 +25,18 @@ async fn run(
     mutates: bool,
     action: impl FnOnce(Option<String>) -> Result<SupervisorBotsAction, Response>,
 ) -> Response {
-    let device = match agent_control_service::http_device_async(&state, &headers, mutates).await {
-        Ok(device) => device,
-        Err(response) => return response,
-    };
+    match agent_control_service::http_device_async(&state, &headers, mutates).await {
+        Ok(device) => run_as(state, device, query, action).await,
+        Err(response) => response,
+    }
+}
+
+async fn run_as(
+    state: Arc<RemoteGatewayState>,
+    device: DeviceInfo,
+    query: BotQuery,
+    action: impl FnOnce(Option<String>) -> Result<SupervisorBotsAction, Response>,
+) -> Response {
     let Ok(axum::extract::Query(query)) = query else {
         return invalid("the query must be [supervisorId]");
     };
@@ -101,7 +111,18 @@ pub(crate) async fn http_change(
     query: BotQuery,
     body: axum::body::Bytes,
 ) -> Response {
-    run(state, headers, query, true, |named| {
+    let admitted = if verb == "move" {
+        agent_control_service::http_machine_peer_async(&state, &headers, true)
+            .await
+            .map_err(|response| *response)
+    } else {
+        agent_control_service::http_device_async(&state, &headers, true).await
+    };
+    let device = match admitted {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    run_as(state, device, query, |named| {
         if named.is_some_and(|named| named != supervisor_id) {
             return Err(invalid("supervisorId in the query names another bot"));
         }

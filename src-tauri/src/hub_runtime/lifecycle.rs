@@ -611,13 +611,13 @@ pub fn retire_for_handover() {
 /// Switches the bot this daemon hosts (`host <id>` with `Some(id)`, `unhost` with `None`, D14).
 /// Stops only the hub generation and its boot/cron tasks, updates `~/.ferryx/supervisors.json`,
 /// updates the active bot state, and opens the new bot's home (or leaves the hub parked on
-/// `unhost`). `control.sock` (`HUB_TASKS`) and every PTY session stay alive. Returns whether the
-/// hosted bot changed. Run it through [`super::bots`]: outside a request's admission, which stays
+/// `unhost`). `control.sock` (`HUB_TASKS`) and every PTY session stay alive. Returns what
+/// was hosted before, or `None` when `target` already was. Run it through [`super::bots`]: outside a request's admission, which stays
 /// bound to the old bot, and in its own task, so a caller that hangs up does not stop it halfway.
 pub(super) async fn switch_hosted_bot(
     server: Arc<DaemonServer>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
-) -> Result<bool, RequestFailure> {
+) -> Result<Option<HostedBot>, RequestFailure> {
     let home = super::bots::home()?;
     switch_hosted_bot_in(&home, server, target, super::bots::open).await
 }
@@ -630,7 +630,7 @@ pub(super) async fn switch_hosted_bot_in<O, F>(
     server: Arc<DaemonServer>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
     open: O,
-) -> Result<bool, RequestFailure>
+) -> Result<Option<HostedBot>, RequestFailure>
 where
     O: Fn(Arc<DaemonServer>, HubConfig) -> F,
     F: std::future::Future<Output = Result<(), String>>,
@@ -674,11 +674,11 @@ where
     let was_open = slot_get(&SUPERVISOR_VIEW).is_some();
     let wanted = target.map_or(HostedBot::Unhosted, HostedBot::Bot);
     if previous == wanted && previous_inputs.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     close_hosted_hub(&server).await;
     let Err(error) = enter_hosted(&server, wanted, config, Some(&open)).await else {
-        return Ok(true);
+        return Ok(Some(previous));
     };
 
     tracing::warn!(%error, ?previous, "the new supervisor bot did not open; going back");
