@@ -652,7 +652,13 @@ SHIM
 
 # A login shell (bash -lc) rebuilds PATH from the profile; an exported function still wins there.
 fx_preflight_export_cargo() {
-  cargo() { "$FERRYX_PREFLIGHT_SHIM_DIR/cargo" "$@"; }
+  # Otherwise PATH order stands, so a cargo someone prepends later is still the one that runs.
+  cargo() {
+    if ! shopt -q login_shell; then
+      case ":$PATH:" in *":$FERRYX_PREFLIGHT_SHIM_DIR:"*) command cargo "$@"; return ;; esac
+    fi
+    "$FERRYX_PREFLIGHT_SHIM_DIR/cargo" "$@"
+  }
   export -f cargo
 }
 
