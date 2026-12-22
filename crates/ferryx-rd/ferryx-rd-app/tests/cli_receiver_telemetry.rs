@@ -156,7 +156,7 @@ async fn execute(scenario: Scenario, unwritable: bool) -> Option<Value> {
             }
             // ClientSession closes the underlying socket without TLS close_notify.
             // Observe actual TCP EOF instead of depending on OpenSSL's error mapping.
-            let mut socket = stream.ssl_stream().get_ref();
+            let mut socket: &std::net::TcpStream = stream.ssl_stream().get_ref();
             assert_eq!(std::io::Read::read(&mut socket, &mut [0; 1]).unwrap(), 0);
             (count, bytes)
         })
