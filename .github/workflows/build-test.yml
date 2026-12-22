@@ -753,7 +753,7 @@ jobs:
         working-directory: ui
         run: |
           bun install --frozen-lockfile
-          bun run test src/lib/attentionGroup.trace
+          bun run test src/lib/attentionGroup.trace src/lib/attentionProjection.trace
 
       - name: Check spec mutants are caught by their named property
         run: bun specs/tests/agent-state-mutants.mjs
@@ -771,6 +771,8 @@ jobs:
           done
           bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.rust.valid.ndjson
           bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.ui.valid.ndjson
+          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_count.valid.ndjson
+          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_order.valid.ndjson
 
       # Each mutated trace must be rejected as an invariant violation (TLC exit 12), and on
       # the invariant it was written to break; "-" accepts any violated invariant.
@@ -815,6 +817,11 @@ jobs:
           AttentionGroupTrace attention_group.ui.negative.NoStaleFrameAccepted.ndjson NoStaleFrameAccepted
           AttentionGroupTrace attention_group.ui.negative.StaleNeverLive.ndjson StaleNeverLive
           AttentionGroupTrace attention_group.ui.negative.SummaryMatchesModel.ndjson SummaryMatchesModel
+          BadgeConsistencyTrace badge_count.stale_counted.negative.ndjson ProjectionMatchesDefinition
+          BadgeConsistencyTrace badge_count.stale_decision.negative.ndjson DecisionCountMatchesDefinition
+          BadgeConsistencyTrace badge_order.stale_shown.negative.ndjson NonNewerWriteDropped
+          BadgeConsistencyTrace badge_order.recorded_as_shown.negative.ndjson WriteDecisionsMatch
+          BadgeConsistencyTrace badge_order.follower_on_dock.negative.ndjson DockShowsLeaderCount
           PAIRS
           [ "$fail" -eq 0 ] || exit 1
           echo "All negative traces rejected as expected."
