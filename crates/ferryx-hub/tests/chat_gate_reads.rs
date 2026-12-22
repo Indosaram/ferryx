@@ -78,10 +78,11 @@ fn confirm(home: &Path, bot: &SupervisorId, token: &str) {
     chat_gate::store_claims(&supervisor_home_in(home, bot), &claims).unwrap();
 }
 
-async fn mcp_reply(context: &McpContext, text: &str) {
+/// A report of its own `topic`, so the report policy does not fold it into an earlier one.
+async fn mcp_reply(context: &McpContext, topic: &str, text: &str) {
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
         "name":"chat.reply",
-        "arguments":{"channelId":"C1","text":text,"topic":"task:result","state":"completed"}}});
+        "arguments":{"channelId":"C1","text":text,"topic":topic,"state":"completed"}}});
     let response = dispatch(context, &request).await;
     assert!(response.get("error").is_none(), "{response}");
 }
@@ -118,7 +119,7 @@ fn only_a_confirmed_token_of_the_active_bot_posts() {
         assert!(ferryx_hub::secret_from_env("SLACK_BOT_TOKEN").is_none());
         let queued = reply::queue_and_post(&pool, &session, "stored").await;
         assert!(queued.unwrap().is_none());
-        mcp_reply(&context, "from mcp").await;
+        mcp_reply(&context, "task:first", "from mcp").await;
         reply::flush_pending(&pool).await.unwrap();
         assert_eq!(posts.load(Ordering::SeqCst), 0);
         assert!(!reply::pending(&pool).await.unwrap().is_empty());
@@ -129,7 +130,7 @@ fn only_a_confirmed_token_of_the_active_bot_posts() {
         assert!(reply::pending(&pool).await.unwrap().is_empty());
         let flushed = posts.load(Ordering::SeqCst);
         assert!(flushed > 0);
-        mcp_reply(&context, "after confirmation").await;
+        mcp_reply(&context, "task:second", "after confirmation").await;
         assert!(posts.load(Ordering::SeqCst) > flushed);
 
         // After a bot switch the other bot's claims file decides.
