@@ -209,7 +209,9 @@ mod tests {
 
     #[test]
     fn input_unavailable_does_not_survive_a_reconnect() {
-        let mut fixture = Fixture::connect(Capabilities::AUTHENTICATED_UDP_REGISTRATION);
+        let mut fixture = Fixture::connect(
+            Capabilities::AUTHENTICATED_UDP_REGISTRATION | Capabilities::INPUT_STATUS,
+        );
         fixture.host_says(ControlMessage::InputUnavailable);
         fixture.session.receive_tcp_event().unwrap();
         assert!(fixture.session.session_info().unwrap().input_unavailable);
