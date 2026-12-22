@@ -113,9 +113,7 @@ pub fn parse_cursor_prompt(screen: &str) -> Option<ScreenPromptCard> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prompts_core::{
-        detect_reference_prompt_card_in_session, ReferencePromptSession,
-    };
+    use crate::prompts_core::{detect_reference_prompt_card_in_session, ReferencePromptSession};
     use crate::types::ReferencePromptAnswer;
 
     const APPROVAL: &str = include_str!("fixtures/cursor/prompt/approval.screen");

@@ -300,10 +300,7 @@ mod tests {
         let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else {
             panic!("{:?}", turns[1].parts)
         };
-        assert_eq!(
-            *status,
-            Some(crate::types::ReferenceToolStatus::Cancelled)
-        );
+        assert_eq!(*status, Some(crate::types::ReferenceToolStatus::Cancelled));
     }
 
     fn copilot_call(status: &str) -> String {
@@ -324,9 +321,7 @@ mod tests {
         )
     }
 
-    fn copilot_status(
-        text: &str,
-    ) -> Option<crate::types::ReferenceToolStatus> {
+    fn copilot_status(text: &str) -> Option<crate::types::ReferenceToolStatus> {
         parse_copilot_transcript(text).into_iter().find_map(|turn| {
             turn.parts.into_iter().find_map(|part| match part {
                 ReferencePart::Tool { status, .. } => status,
@@ -369,10 +364,7 @@ mod tests {
         let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else {
             panic!("{:?}", turns)
         };
-        assert_eq!(
-            *status,
-            Some(crate::types::ReferenceToolStatus::Running)
-        );
+        assert_eq!(*status, Some(crate::types::ReferenceToolStatus::Running));
     }
 
     #[test]

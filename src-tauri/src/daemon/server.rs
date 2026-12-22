@@ -865,10 +865,8 @@ mod pane_liveness_adopted_ownership_tests {
     }
 }
 
-pub(crate) use ferryx_foundation::runtime_paths::{
-    dirs_next, get_persistent_lock_path, is_dev_runtime, resolve_session_path,
-    session_dir_override, QA_GATEWAY_PORT_ENV,
-};
+#[cfg(unix)]
+pub use ferryx_foundation::runtime_paths::clear_cloexec;
 #[cfg(feature = "local-split-qa")]
 pub(crate) use ferryx_foundation::runtime_paths::{
     active_transport_qa_profile, transport_qa_isolated_profile,
@@ -879,10 +877,10 @@ pub use ferryx_foundation::runtime_paths::{
     get_runtime_dir, get_socket_path, resolve_binary_identity, resolve_binary_identity_with,
     resolve_upgrade_target_exe, resolve_upgrade_target_exe_with,
 };
-#[cfg(unix)]
-pub use ferryx_foundation::runtime_paths::clear_cloexec;
-
-
+pub(crate) use ferryx_foundation::runtime_paths::{
+    dirs_next, get_persistent_lock_path, is_dev_runtime, resolve_session_path,
+    session_dir_override, QA_GATEWAY_PORT_ENV,
+};
 
 /// Whether another listener holds the loopback gateway `port`, decided by a probe bind so the
 /// gateway's bind error text is never parsed.
@@ -949,7 +947,6 @@ fn qa_gateway_port_is_qa_only_and_never_falls_back_silently() {
     }
 }
 
-
 /// True when a daemon from before the rename still holds the legacy directory's `daemon.lock`.
 #[cfg(unix)]
 fn legacy_lock_held_elsewhere(legacy_dir: &Path) -> bool {
@@ -998,7 +995,6 @@ fn take_legacy_lock(path: &Path, wait: bool) -> Result<Option<DaemonLockFile>, S
     }
     Ok(Some(DaemonLockFile::from_locked_file(file)))
 }
-
 
 /// Resolves once the connection's reader reaches EOF or an error, i.e. the client is gone. The
 /// probe only fills the buffer and never consumes bytes: when a pipelined request arrives
@@ -1116,7 +1112,6 @@ mod qa_write_ack_hold_close_tests {
     }
 }
 
-
 #[cfg(unix)]
 pub fn perform_daemon_exec_with_path(exe: &std::path::Path) -> Result<(), std::io::Error> {
     use std::os::unix::process::CommandExt;
@@ -1141,7 +1136,6 @@ pub fn perform_daemon_exec() -> Result<(), std::io::Error> {
     perform_daemon_exec_with_path(&exe)
 }
 
-
 /// Root of the immutable generation-keyed daemon runtime copies (`daemon::runtime_stage`).
 /// `FERRYX_DATA_DIR` isolates QA. Windows uses `%LOCALAPPDATA%` like `get_runtime_dir`, not
 /// `dirs_next` (APPDATA there), because roaming profiles must not carry executables.
@@ -1158,7 +1152,6 @@ pub fn daemon_runtime_root() -> Option<PathBuf> {
         platform_base,
     )
 }
-
 
 #[derive(Clone, Copy)]
 enum RuntimeNodeKind {
@@ -1876,7 +1869,6 @@ fn transport_token_from_line(line: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     value.get("token")?.as_str().map(str::to_owned)
 }
-
 
 /// One parsed agent-state ingress report: session id, state, agent, provider session, detail.
 type AgentStateIngressReport = (
@@ -15603,8 +15595,9 @@ mod protocol_release_tests {
         use ferryx_hub::supervisor::panel_contract::{AttentionGroup, FleetSession, SessionRef};
         use std::os::unix::fs::PermissionsExt;
 
-        const APPROVAL_SCREEN: &str =
-            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen");
+        const APPROVAL_SCREEN: &str = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+        );
         const IDLE_TURN_SCREEN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
 
         let (root, data_dir) = crate::ipc::run_blocking(|| {
@@ -16972,7 +16965,6 @@ mod tests {
         }
     }
 
-
     struct AbortTask(tokio::task::JoinHandle<()>);
 
     impl Drop for AbortTask {
@@ -18168,7 +18160,6 @@ mod tests {
             other => panic!("Expected DescribeSessionOk, got {other:?}"),
         }
     }
-
 
     #[cfg(unix)]
     #[tokio::test]
@@ -20174,7 +20165,6 @@ mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn test_handle_upgrade_binary_idempotent_when_not_needed() {
         let server = Arc::new(DaemonServer::new());
@@ -20185,7 +20175,6 @@ mod tests {
         #[cfg(not(unix))]
         assert!(matches!(resp, DaemonResponse::UpgradeUnsupported));
     }
-
 
     #[tokio::test]
     async fn test_daemon_production_configure_gated_status_projection() {
@@ -20832,8 +20821,9 @@ mod tests {
     #[tokio::test]
     async fn attach_stream_carries_the_daemons_screen_readings() {
         use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
-        const APPROVAL_SCREEN: &str =
-            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen");
+        const APPROVAL_SCREEN: &str = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+        );
         let (directory, script) = crate::ipc::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("fake-agent");

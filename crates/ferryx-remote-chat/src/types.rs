@@ -22,7 +22,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use ferryx_foundation::scoped_contracts::{AttachmentMediaType, AttachmentReceipt, DeliveryStage, TargetRef};
+use ferryx_foundation::scoped_contracts::{
+    AttachmentMediaType, AttachmentReceipt, DeliveryStage, TargetRef,
+};
 
 /// Route prefix for the reference-chat surface. Task 13 registers the routes.
 pub const REFERENCE_CHAT_ROUTE_PREFIX: &str = "/api/v1/reference-chat";

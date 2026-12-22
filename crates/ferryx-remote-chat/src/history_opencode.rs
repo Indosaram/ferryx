@@ -416,20 +416,14 @@ mod tests {
         let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else {
             panic!("{:?}", turns[1].parts)
         };
-        assert_eq!(
-            *status,
-            Some(crate::types::ReferenceToolStatus::Completed)
-        );
+        assert_eq!(*status, Some(crate::types::ReferenceToolStatus::Completed));
         let inline = r#"{"time_created":1,"info":{"role":"assistant","modelID":"m"},"parts":[{"type":"tool","tool":"edit","callID":"e1","state":{"status":"error","input":{"old_string":"a","new_string":"b"}}}]}"#;
         let turns =
             parse_reference_opencode_history(ReferenceNativeHistoryKind::Opencode, inline).unwrap();
         let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else {
             panic!("{:?}", turns[0].parts)
         };
-        assert_eq!(
-            *status,
-            Some(crate::types::ReferenceToolStatus::Failed)
-        );
+        assert_eq!(*status, Some(crate::types::ReferenceToolStatus::Failed));
         assert!(
             !turns[0]
                 .parts

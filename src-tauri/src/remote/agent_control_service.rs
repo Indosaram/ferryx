@@ -4990,7 +4990,9 @@ mod tests {
 
         let single = reference_prompts::detect_reference_prompt(
             "claude",
-            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"),
+            include_str!(
+                "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+            ),
         )
         .expect("the question fixture is a card");
         assert!(!single.multi_select);
@@ -6985,8 +6987,9 @@ mod tests {
         }
     }
 
-    const CLAUDE_APPROVAL: &str =
-        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen");
+    const CLAUDE_APPROVAL: &str = include_str!(
+        "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     /// A finished Claude turn that fits the 100x30 test pane whole: user echo, reply, timing line,
     /// input box and footer.
     const CLAUDE_TURN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
@@ -8400,7 +8403,8 @@ mod tests {
         assert!(!tail["events"].as_array().unwrap().is_empty());
     }
 
-    const CODEX_APPROVAL: &str = include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/approval-command.txt");
+    const CODEX_APPROVAL: &str =
+        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/approval-command.txt");
 
     /// A Slack approval click answers the card that is on the pane. The click carries the
     /// prompt id and the screen revision the owner saw, and the answer goes through the
@@ -8450,7 +8454,8 @@ mod tests {
         }
     }
 
-    const CODEX_MENU: &str = include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/menu.txt");
+    const CODEX_MENU: &str =
+        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/menu.txt");
 
     async fn desktop_prompt(
         state: &Arc<RemoteGatewayState>,
@@ -9110,8 +9115,9 @@ mod tests {
         );
     }
 
-    const CLAUDE_QUESTION: &str =
-        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen");
+    const CLAUDE_QUESTION: &str = include_str!(
+        "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+    );
 
     /// Answer the claude question card, which takes typed text on its "Type something." row,
     /// with `text`. Each call is its own pane, so the single-use ledger never decides it.

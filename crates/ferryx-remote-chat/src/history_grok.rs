@@ -252,10 +252,7 @@ mod tests {
         let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else {
             panic!("{:?}", turns[1].parts)
         };
-        assert_eq!(
-            *status,
-            Some(crate::types::ReferenceToolStatus::Cancelled)
-        );
+        assert_eq!(*status, Some(crate::types::ReferenceToolStatus::Cancelled));
         assert!(
             !turns[1]
                 .parts
@@ -283,9 +280,7 @@ mod tests {
         )
     }
 
-    fn grok_status(
-        text: &str,
-    ) -> Option<crate::types::ReferenceToolStatus> {
+    fn grok_status(text: &str) -> Option<crate::types::ReferenceToolStatus> {
         let turns = parse_grok_updates(text);
         turns.into_iter().find_map(|turn| {
             turn.parts.into_iter().find_map(|part| match part {
@@ -328,10 +323,7 @@ mod tests {
         let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else {
             panic!("{:?}", turns)
         };
-        assert_eq!(
-            *status,
-            Some(crate::types::ReferenceToolStatus::Running)
-        );
+        assert_eq!(*status, Some(crate::types::ReferenceToolStatus::Running));
     }
 
     #[test]

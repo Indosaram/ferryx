@@ -134,6 +134,7 @@ test("preflight stops before check and test on rustfmt failure with exit 10", as
   );
   expect(r.code).toBe(10);
   expect(r.err).toContain("rustfmt failed (exit 10)");
+  expect(r.err).toMatch(/^preflight: needs rustfmt: \S+\.rs$/m);
   const calls = readFileSync(log, "utf8").trim().split("\n");
   expect(calls.some(c => c.startsWith("fmt "))).toBe(true);
   expect(calls.some(c => c.startsWith("test "))).toBe(false);

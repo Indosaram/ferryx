@@ -440,10 +440,7 @@ mod tests {
         let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else {
             panic!("{:?}", turns[1].parts)
         };
-        assert_eq!(
-            *status,
-            Some(crate::types::ReferenceToolStatus::Cancelled)
-        );
+        assert_eq!(*status, Some(crate::types::ReferenceToolStatus::Cancelled));
         assert!(
             !turns[1]
                 .parts

@@ -20,7 +20,6 @@ pub use ferryx_foundation::remote_paths::{
     TOKEN_ROTATION_WINDOW_SECS,
 };
 
-
 const PAIRING_EXPIRY: Duration = Duration::from_secs(60);
 
 fn pairing_code_default_lifetime() -> Duration {
@@ -1793,7 +1792,6 @@ fn prune_revoked_and_idle_devices(state: &mut PersistedAuthState, now: u64) {
     });
     token_meta.retain(|token, _| tokens.contains_key(token));
 }
-
 
 #[derive(Debug, thiserror::Error)]
 pub enum PermissionChangeError {

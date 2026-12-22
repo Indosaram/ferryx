@@ -4721,10 +4721,9 @@ mod tests {
             features["local-split-qa"],
             toml::Value::from(vec!["ferryx-foundation/local-split-qa"])
         );
-        let foundation: toml::Value = toml::from_str(include_str!(
-            "../../../crates/ferryx-foundation/Cargo.toml"
-        ))
-        .expect("foundation manifest");
+        let foundation: toml::Value =
+            toml::from_str(include_str!("../../../crates/ferryx-foundation/Cargo.toml"))
+                .expect("foundation manifest");
         assert_eq!(
             foundation["features"]["default"],
             toml::Value::Array(vec![])

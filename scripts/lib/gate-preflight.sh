@@ -102,6 +102,8 @@ fx_preflight_check_one_fmt() {
   [ "$rc" -eq 0 ] && return 0
   echo "preflight: rustfmt failed (exit 10) for $manifest" >&2
   printf '%s\n' "$fmt_out" | head -n 30 >&2
+  # The excerpt can stop before the last file; name them all so one fix covers them.
+  printf '%s\n' "$fmt_out" | sed -n 's/^Diff in \(.*\):[0-9][0-9]*:*$/preflight: needs rustfmt: \1/p' | sort -u >&2
   return 10
 }
 

@@ -310,7 +310,6 @@ impl From<crate::ipc::cli_install::CliInstallError> for IpcError {
     }
 }
 
-
 #[cfg(test)]
 mod conversion_tests {
     use super::*;

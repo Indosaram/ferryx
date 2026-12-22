@@ -88,10 +88,10 @@ use tauri::{Emitter, Manager};
 #[cfg(feature = "desktop")]
 use worktree::WorkspaceRegistry;
 
-pub use ferryx_foundation::fd_limit;
 pub use fd_limit::{
     file_descriptor_limit_target, raise_file_descriptor_limit, FILE_DESCRIPTOR_LIMIT_CAP,
 };
+pub use ferryx_foundation::fd_limit;
 
 /// Installs the process-wide rustls `CryptoProvider`.
 ///

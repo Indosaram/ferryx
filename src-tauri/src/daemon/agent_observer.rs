@@ -1288,8 +1288,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_scripted_agent_on_a_real_pty_goes_working_then_blocked() {
-        const APPROVAL_SCREEN: &str =
-            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen");
+        const APPROVAL_SCREEN: &str = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+        );
         let (directory, script) = crate::ipc::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("fake-agent");

@@ -1030,7 +1030,11 @@ pub fn detect_card(
 }
 
 /// The OmO arm: a form on the screen, read with the session's own calls.
-pub fn omo_card(agent: &str, screen: &str, session: &ReferencePromptSession<'_>) -> Option<OmoCard> {
+pub fn omo_card(
+    agent: &str,
+    screen: &str,
+    session: &ReferencePromptSession<'_>,
+) -> Option<OmoCard> {
     if !omo_reads_forms(agent) {
         return None;
     }

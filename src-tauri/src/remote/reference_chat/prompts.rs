@@ -1080,19 +1080,43 @@ mod tests {
     // Fixtures, each one already proven to parse by its own family's tests
     // -----------------------------------------------------------------------------------------
 
-    const CLAUDE_QUESTION: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen");
-    const CODEX_MENU: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/menu.txt");
-    const CODEX_MODEL_LIST: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-list.txt");
-    const CODEX_MODEL_LEVELS_MORE: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-levels-more-row.txt");
-    const OMP_QUESTION_MOVED: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/omp-prompt/question-single-moved.txt");
-    const OMP_QUESTION: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/omp-prompt/question-single.txt");
-    const PI_DIALOG: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/prompt-pi/dialog-select.txt");
-    const OMO_FORM: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/form-tabbed.screen");
-    const OMO_WIDGET: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/widget-pending.screen");
-    const OMO_FORM_OPENED: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/form-widget-opened.screen");
-    const OMO_ASKS_TWO: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/asks-two-questions.jsonl");
-    const OMO_ASKS_FOLDED: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/asks-folded.jsonl");
-    const OMO_SHELL_QUOTED: &str = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/form-shell-quoted.screen");
+    const CLAUDE_QUESTION: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+    );
+    const CODEX_MENU: &str =
+        include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/menu.txt");
+    const CODEX_MODEL_LIST: &str =
+        include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-list.txt");
+    const CODEX_MODEL_LEVELS_MORE: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-levels-more-row.txt"
+    );
+    const OMP_QUESTION_MOVED: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/omp-prompt/question-single-moved.txt"
+    );
+    const OMP_QUESTION: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/omp-prompt/question-single.txt"
+    );
+    const PI_DIALOG: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-pi/dialog-select.txt"
+    );
+    const OMO_FORM: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/form-tabbed.screen"
+    );
+    const OMO_WIDGET: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/widget-pending.screen"
+    );
+    const OMO_FORM_OPENED: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/form-widget-opened.screen"
+    );
+    const OMO_ASKS_TWO: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/asks-two-questions.jsonl"
+    );
+    const OMO_ASKS_FOLDED: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/asks-folded.jsonl"
+    );
+    const OMO_SHELL_QUOTED: &str = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/form-shell-quoted.screen"
+    );
 
     /// The revision an answer names; the reader hands the same one back unless the test moves it.
     const REVISION: &str = "rev-1";
@@ -1799,7 +1823,9 @@ mod tests {
         assert!(steps[..steps.len() - 1].iter().all(
             |step| step.keys == vec!["down".to_string()] || step.keys == vec!["up".to_string()]
         ));
-        let levels = include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-levels.txt");
+        let levels = include_str!(
+            "../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-levels.txt"
+        );
         let level = plan_codex_model_menu_answer(levels, 1).expect("level menu");
         assert_eq!(
             level.last().map(|step| step.text.clone()),
@@ -3881,4 +3907,3 @@ mod tests {
         );
     }
 }
-

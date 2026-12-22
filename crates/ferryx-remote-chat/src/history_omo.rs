@@ -2132,9 +2132,7 @@ mod tests {
         let line = serde_json::to_string(&omo_wake("running")).expect("wake");
         let mut turns = parse(&line);
         assert_eq!(omo_task_status(&line), ReferenceTaskStatus::Unverifiable);
-        crate::history_parse::reference_finalize_work_status(
-            &mut turns, true,
-        );
+        crate::history_parse::reference_finalize_work_status(&mut turns, true);
         let ReferencePart::TaskResult { tasks, .. } = &turns[0].parts[0] else {
             panic!("{:?}", turns)
         };
