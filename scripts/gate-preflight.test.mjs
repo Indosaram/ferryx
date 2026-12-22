@@ -547,3 +547,39 @@ test("a failing run keeps the record of its own checkout and records nothing aft
   expect(await run(b, true)).toBe(true);
   expect(await run(b, false)).toBe(true);
 });
+
+for (const [name, extra, expected] of [
+  ["a bare sccache", { RUSTC_WRAPPER: "/usr/local/bin/sccache" }, "wrap"],
+  ["CARGO_BUILD_RUSTC_WRAPPER naming sccache", { CARGO_BUILD_RUSTC_WRAPPER: "sccache" }, "wrap"],
+  ["an empty wrapper", { RUSTC_WRAPPER: "" }, "wrap"],
+  ["another wrapper", { RUSTC_WRAPPER: "/opt/other-wrapper" }, "/opt/other-wrapper"],
+  ["no wrapper variable", {}, "unset"],
+  ["FERRYX_SCCACHE_DISABLE=1", { RUSTC_WRAPPER: "sccache", FERRYX_SCCACHE_DISABLE: "1" }, "sccache"],
+  ["Windows", { RUSTC_WRAPPER: "sccache", FAKE_UNAME: "MINGW64_NT" }, "sccache"],
+  ["no installed sccache-wrap", { RUSTC_WRAPPER: "sccache", NO_WRAP: "1" }, "sccache"],
+]) {
+  test(`the wrapper variable cargo sees with ${name}`, async () => {
+    const { root, repo, bin, log } = makeFixtureRepo("rustc-wrapper");
+    const home = join(root, "home");
+    const wrap = join(home, ".local/bin/sccache-wrap");
+    mkdirSync(dirname(wrap), { recursive: true });
+    if (!extra.NO_WRAP) {
+      writeFileSync(wrap, "#!/bin/sh\n");
+      chmodSync(wrap, 0o755);
+    }
+    writeFileSync(join(bin, "cargo"), '#!/bin/sh\necho "${RUSTC_WRAPPER-unset} ${CARGO_BUILD_RUSTC_WRAPPER-unset}" >"$CARGO_CALL_LOG"\n');
+    writeFileSync(join(bin, "uname"), '#!/bin/sh\necho "${FAKE_UNAME:-Linux}"\n');
+    chmodSync(join(bin, "uname"), 0o755);
+    const env = { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log };
+    delete env.RUSTC_WRAPPER;
+    delete env.CARGO_BUILD_RUSTC_WRAPPER;
+    delete env.FERRYX_SCCACHE_DISABLE;
+    const child = Bun.spawnSync(
+      ["bash", "-c", `. '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo build --manifest-path src-tauri/Cargo.toml`],
+      { cwd: repo, env: { ...env, ...extra } },
+    );
+    expect(child.exitCode).toBe(0);
+    expect(readFileSync(log, "utf8").split(" ")[0]).toBe(expected === "wrap" ? wrap : expected);
+    expect(child.stderr.toString().includes("preflight: replaced")).toBe(expected === "wrap");
+  });
+}

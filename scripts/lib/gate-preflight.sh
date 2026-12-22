@@ -173,9 +173,30 @@ fx_checkout_touch() {
   fi
 }
 
+# A command can export RUSTC_WRAPPER after build-env.sh set it, and a bare sccache (or an empty
+# value) then skips the shared cache and its base dirs. Only sccache-wrap may stand in for those.
+# On Windows --fx-env names sccache.exe on purpose. `cargo --config build.rustc-wrapper` is not seen.
+fx_rustc_wrapper() {
+  local wrap="$HOME/.local/bin/sccache-wrap" name value
+  [ "${FERRYX_SCCACHE_DISABLE:-0}" != "1" ] && [ -x "$wrap" ] || return 0
+  case "$(uname -s)" in Linux|Darwin) ;; *) return 0 ;; esac
+  if [ -n "${RUSTC_WRAPPER+set}" ]; then
+    name=RUSTC_WRAPPER value=$RUSTC_WRAPPER
+  elif [ -n "${CARGO_BUILD_RUSTC_WRAPPER+set}" ]; then
+    name=CARGO_BUILD_RUSTC_WRAPPER value=$CARGO_BUILD_RUSTC_WRAPPER
+  else
+    return 0
+  fi
+  case "$value" in ""|sccache|*/sccache) ;; *) return 0 ;; esac
+  echo "preflight: replaced $name='$value' with $wrap" >&2
+  export RUSTC_WRAPPER="$wrap"
+  unset CARGO_BUILD_RUSTC_WRAPPER
+}
+
 fx_fresh_cargo() {
   local real="$1" a prev="" sub="" manifest="" tdir="" wd="$PWD"
   shift
+  fx_rustc_wrapper
   for a in "$@"; do
     case "$prev" in
       --manifest-path) manifest="$a"; prev=""; continue ;;
@@ -630,6 +651,7 @@ fx_preflight_install_shim() {
     fx_preflight_tree_sig
     fx_checkout_workspace_root
     fx_checkout_touch
+    fx_rustc_wrapper
     fx_fresh_cargo
     fx_preflight_cargo_wrapper
   )
