@@ -10,6 +10,11 @@
 //! stores HMAC-SHA256 of that hash under a random per-account key kept only in this store. A
 //! fingerprint belongs to at most one bot of the account.
 //!
+//! Which bot each machine hosts (`supervisor_hosting`, one row per machine) is what the machine
+//! last reported ([`record_hosting`]), so a stopped, standby or offline host still blocks a
+//! delete. Hosting another bot or none replaces the row, and a row counts only while its machine
+//! is enrolled in the account.
+//!
 //! Like `account::supervisor_lease`, every function takes a connection (normally the
 //! `BEGIN IMMEDIATE` transaction from `lease_transaction`) and touches only its own tables plus
 //! the lease row of the bot it deletes.
@@ -40,6 +45,7 @@ pub const MAX_TOKEN_FINGERPRINTS: usize = 16;
 const REGISTRY_TABLE: &str = "supervisor_registry";
 const TOKEN_KEYS_TABLE: &str = "supervisor_token_keys";
 const FINGERPRINTS_TABLE: &str = "supervisor_token_fingerprints";
+const HOSTING_TABLE: &str = "supervisor_hosting";
 const SUFFIX_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 const SUFFIX_LEN: usize = 4;
 
@@ -58,7 +64,7 @@ pub enum BotError {
     /// `default` cannot be deleted.
     DefaultProtected,
     /// A machine holds the bot's lease (live, or un-released within expiry plus grace in any
-    /// epoch).
+    /// epoch) or hosts the bot without one.
     Hosted {
         holder_machine_id: String,
     },
@@ -190,7 +196,12 @@ fn slug(name: &str) -> String {
 }
 
 fn ensure_registry(conn: &Connection) -> Result<(), BotError> {
-    for table in [REGISTRY_TABLE, TOKEN_KEYS_TABLE, FINGERPRINTS_TABLE] {
+    for table in [
+        REGISTRY_TABLE,
+        TOKEN_KEYS_TABLE,
+        FINGERPRINTS_TABLE,
+        HOSTING_TABLE,
+    ] {
         if !table_exists(conn, table)? {
             return Err(BotError::Unsupported);
         }
@@ -339,11 +350,63 @@ fn entry(
 ) -> Result<SupervisorBotEntry, BotError> {
     let holder = holder(conn, &bot.user_id, &bot.supervisor_id, now)?;
     Ok(SupervisorBotEntry {
+        hosted_by: hosting_machines(conn, &bot.user_id, &bot.supervisor_id)?,
         created_at: (bot.created_at != 0).then_some(bot.created_at),
         supervisor_id: bot.supervisor_id,
         name: bot.name,
         holder,
     })
+}
+
+/// The account's enrolled machines that host the bot, with or without its lease.
+fn hosting_machines(
+    conn: &Connection,
+    user_id: &str,
+    supervisor_id: &str,
+) -> Result<Vec<String>, BotError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT hosting.machine_id FROM supervisor_hosting AS hosting \
+             JOIN machines ON machines.machine_id = hosting.machine_id \
+                 AND machines.user_id = hosting.user_id \
+             WHERE hosting.user_id = ?1 AND hosting.supervisor_id = ?2 \
+             ORDER BY hosting.machine_id",
+        )
+        .map_err(sql_error("Failed to prepare the hosting machines"))?;
+    let machines = stmt
+        .query_map(params![user_id, supervisor_id], |row| row.get(0))
+        .and_then(|rows| rows.collect())
+        .map_err(sql_error("Failed to read the hosting machines"))?;
+    Ok(machines)
+}
+
+/// Records what `machine_id` hosts now, replacing what it reported before: a live bot, or none
+/// (`None`, or a bot the account no longer has).
+pub fn record_hosting(
+    conn: &Connection,
+    user_id: &str,
+    machine_id: &str,
+    supervisor_id: Option<&str>,
+) -> Result<(), BotError> {
+    ensure_registry(conn)?;
+    let live = match supervisor_id {
+        Some(bot) if is_live(conn, user_id, bot)? => Some(bot),
+        _ => None,
+    };
+    match live {
+        Some(bot) => conn.execute(
+            "INSERT INTO supervisor_hosting (user_id, machine_id, supervisor_id) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT(user_id, machine_id) DO UPDATE SET supervisor_id = excluded.supervisor_id",
+            params![user_id, machine_id, bot],
+        ),
+        None => conn.execute(
+            "DELETE FROM supervisor_hosting WHERE user_id = ?1 AND machine_id = ?2",
+            params![user_id, machine_id],
+        ),
+    }
+    .map_err(sql_error("Failed to record the hosted supervisor bot"))?;
+    Ok(())
 }
 
 /// Every live bot of the account with its holder, `default` first.
@@ -478,12 +541,13 @@ pub fn rename(
     })
 }
 
-/// Deletes a bot no machine holds: the registry row gets `deleted_at`, the bot's lease row (if
+/// Deletes a bot no machine holds or hosts: the registry row gets `deleted_at`, the bot's lease row (if
 /// any) is marked released and kept, and its token claims are dropped so another bot may claim
 /// those tokens. `default` cannot be deleted. Refused while the lease row is un-released and
 /// within its expiry plus grace, in any epoch (a holder from before a promotion may still run),
 /// and while a move's reservation of a released row has not lapsed (its target is about to
-/// host the bot).
+/// host the bot), and while an enrolled machine hosts the bot without a lease (its hub is
+/// stopped, on standby or offline).
 pub fn delete(
     conn: &Connection,
     user_id: &str,
@@ -506,6 +570,14 @@ pub fn delete(
                 until,
             });
         }
+    }
+    if let Some(machine) = hosting_machines(conn, user_id, supervisor_id)?
+        .into_iter()
+        .next()
+    {
+        return Err(BotError::Hosted {
+            holder_machine_id: machine,
+        });
     }
     lease::release_for_deleted_bot(conn, user_id, supervisor_id, now)?;
     conn.execute(
@@ -839,6 +911,49 @@ mod tests {
         let again = tx(dir.path(), |c| create(c, USER, "work", lapsed + 1)).unwrap();
         assert_ne!(again.supervisor_id, "work");
         assert!(again.supervisor_id.starts_with("work-"));
+    }
+
+    /// D3: a machine that hosts the bot without a lease blocks its delete until it hosts another
+    /// bot or none, or leaves the account.
+    #[test]
+    fn delete_is_refused_while_a_machine_hosts_the_bot_without_a_lease() {
+        let dir = seeded();
+        let hosts = |bot: Option<&str>| {
+            tx(dir.path(), |c| record_hosting(c, USER, A, bot)).unwrap();
+        };
+        let hosted_by = |bot: &str| {
+            tx(dir.path(), |c| holder_lookup(c, USER, bot, T0))
+                .unwrap()
+                .hosted_by
+        };
+        let hosted = Err(BotError::Hosted {
+            holder_machine_id: A.into(),
+        });
+        for bot in ["work", "lab", "attic"] {
+            tx(dir.path(), |c| create(c, USER, bot, T0)).unwrap();
+        }
+        hosts(Some("work"));
+        assert_eq!(hosted_by("work"), [A]);
+        assert_eq!(tx(dir.path(), |c| delete(c, USER, "work", T0)), hosted);
+        hosts(Some("lab"));
+        assert_eq!(hosted_by("work"), [""; 0], "one bot per machine");
+        tx(dir.path(), |c| delete(c, USER, "work", T0)).expect("the machine hosts another bot");
+        assert_eq!(tx(dir.path(), |c| delete(c, USER, "lab", T0)), hosted);
+        hosts(None);
+        tx(dir.path(), |c| delete(c, USER, "lab", T0)).expect("the machine hosts no bot");
+
+        // Hosting a deleted bot records nothing, so it frees the row like hosting none.
+        hosts(Some("attic"));
+        hosts(Some("work"));
+        assert_eq!(hosted_by("attic"), [""; 0]);
+
+        hosts(Some("attic"));
+        tx(dir.path(), |c| {
+            c.execute("DELETE FROM machines WHERE machine_id = ?1", [A])
+                .map_err(sql_error("remove the machine"))
+        })
+        .unwrap();
+        tx(dir.path(), |c| delete(c, USER, "attic", T0)).expect("the machine left the account");
     }
 
     /// D3: a pending move reservation and an un-released row from an older relay epoch still

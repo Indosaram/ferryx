@@ -653,6 +653,13 @@ fn migrate_to_v9(conn: &mut Connection) -> Result<(), String> {
             platform TEXT NOT NULL,
             PRIMARY KEY (user_id, fingerprint)
         );
+
+        CREATE TABLE IF NOT EXISTS supervisor_hosting (
+            user_id TEXT NOT NULL,
+            machine_id TEXT NOT NULL,
+            supervisor_id TEXT NOT NULL,
+            PRIMARY KEY (user_id, machine_id)
+        );
         "#,
     )
     .map_err(|error| format!("Failed to apply v9 supervisor bot migration: {error}"))?;
@@ -1282,6 +1289,7 @@ mod tests {
             "supervisor_registry",
             "supervisor_token_keys",
             "supervisor_token_fingerprints",
+            "supervisor_hosting",
         ] {
             let count: i64 = conn
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {

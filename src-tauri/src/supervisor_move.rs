@@ -229,7 +229,18 @@ async fn ask_to_take_over(
             Some(body.as_slice()),
             64 * 1024,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.code != cp::HOLDER_UNREACHABLE {
+                return error;
+            }
+            // That machine answered the probe above, so the move may have reached it and still run.
+            MoveError::new(
+                504,
+                "OPERATION_OUTCOME_UNKNOWN",
+                "that machine did not answer in time, so the outcome of the move is unknown; list the bots to see which machine holds the bot",
+            )
+        })?;
     if response.status != 200 {
         return Err(peer_refusal(response.status, &response.body));
     }
@@ -2239,6 +2250,8 @@ mod tests {
     /// A machine asked to take a bot: records each request about it.
     struct Taker {
         bots_capable: bool,
+        /// Never answers the move itself.
+        silent: bool,
         asked: parking_lot::Mutex<Vec<(String, Value)>>,
     }
 
@@ -2272,6 +2285,9 @@ mod tests {
             self.asked
                 .lock()
                 .push((format!("{machine_id} {method} {path}"), body));
+            if self.silent {
+                return Err(ClientError::local("REQUEST_TIMEOUT"));
+            }
             answer(json!({"hostedBot": "work", "moved": true}))
         }
     }
@@ -2288,6 +2304,7 @@ mod tests {
         hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
         let taker = |bots_capable| Taker {
             bots_capable,
+            silent: false,
             asked: Default::default(),
         };
         let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
@@ -2308,6 +2325,16 @@ mod tests {
                 "{to}"
             );
         }
+
+        // The request reached that machine and its answer never came: the move may still run.
+        let silent = Taker {
+            silent: true,
+            ..taker(true)
+        };
+        let link = HolderLink::new();
+        let lost = ask_to_take_over(&link, &hosts, &account, &silent, &work, "mach-b").await;
+        assert_eq!(lost.unwrap_err().code, "OPERATION_OUTCOME_UNKNOWN");
+        assert_eq!(silent.asked.lock().len(), 1);
 
         // An older machine would answer for the bot it runs, so it is not asked at all.
         let old = taker(false);

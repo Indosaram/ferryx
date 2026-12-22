@@ -893,17 +893,17 @@ where
     F: std::future::Future<Output = Result<(), String>>,
 {
     set_hosted_state(hosted.clone());
-    let config = config.unwrap_or_default();
-    let inputs = HubInputs {
+    let inputs = |config: HubConfig| HubInputs {
         server: Arc::clone(server),
-        config: config.clone(),
+        config,
     };
     if hosted.bot().is_some() {
         seed_local_checkpoint(crate::remote::auth::canonical_remote_dir().as_deref()).await;
         reload_memory_store().await;
-        slot_set(&HUB_INPUTS, Some(inputs));
-        return match open {
-            Some(open) => note_open(open(Arc::clone(server), config).await),
+        // A bot whose config could not be read has none: its hub stays closed, not parked.
+        slot_set(&HUB_INPUTS, config.clone().map(inputs));
+        return match config.zip(open) {
+            Some((config, open)) => note_open(open(Arc::clone(server), config).await),
             None => Ok(()),
         };
     }
@@ -911,7 +911,7 @@ where
     reload_memory_store().await;
     let (gate, _) = unleased_bot_gate(&hosted);
     set_lease_gate(Some(gate));
-    slot_set(&HUB_INPUTS, Some(inputs));
+    slot_set(&HUB_INPUTS, Some(inputs(HubConfig::default())));
     slot_set(&OPEN_FAILED_AT, None);
     tracing::info!(
         "this machine hosts no supervisor bot; hub parked without touching PTY sessions"
@@ -970,12 +970,14 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     if std::env::var("FERRYX_HUB").ok().as_deref() == Some("off") {
         return Ok(());
     }
+    // This daemon owns the hub from here; a later handover commit ends it again.
+    server.handover_manager.on_commit(retire_for_handover);
     let hosted = seed_local_checkpoint_for_boot().await;
     let Some(active_bot) = hosted.bot().cloned() else {
         // Unhosted or unreadable supervisors.json: never open `default`'s database or preempt
         // another daemon's control socket. Park with a non-running gate so callers receive
         // `SUPERVISOR_NOT_HOSTED` / file error instead of touching any hub database.
-        server.handover_manager.on_commit(retire_for_handover);
+        own_hub(&server);
         let (gate, _) = unleased_bot_gate(&hosted);
         set_lease_gate(Some(gate));
         slot_set(
@@ -992,9 +994,25 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
         );
         return Ok(());
     };
-    let config = load_hub_config_for(&active_bot)?;
-    // This daemon owns the hub from here; a later handover commit ends it again.
-    server.handover_manager.on_commit(retire_for_handover);
+    let config = match load_hub_config_for(&active_bot) {
+        Ok(config) => config,
+        Err(error) => {
+            // Its hub stays closed, but the owner can still host another bot (or this one again
+            // once its config is repaired) or none.
+            #[cfg(unix)]
+            if !crate::daemon::logging::is_handover_successor()
+                && ferryx_hub::lifecycle::control_socket_answers(
+                    &ferryx_hub::control::control_socket(&home_dir()),
+                )
+                .await
+            {
+                return Err(error);
+            }
+            own_hub(&server);
+            serve_control();
+            return Err(error);
+        }
+    };
     let database = hub_database(&config);
     // Read before a predecessor's hub is stopped below: that stop persists hub_stopped=1.
     let persisted_stop = stored_stop(&database, &active_bot).await;
@@ -1019,6 +1037,7 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
             return Ok(());
         }
     }
+    own_hub(&server);
     // A checkpoint import staged a database that replaces this one: its stop flag is read once
     // the open swapped it in, so such a boot opens the hub.
     let staged = match staged_database(&database) {
@@ -1032,6 +1051,15 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
         open_hub,
     )
     .await
+}
+
+/// Nothing else runs this machine's hub: a bot switch may replace it here, and the relay is told
+/// which bot it hosts.
+fn own_hub(server: &Arc<DaemonServer>) {
+    slot_set(&HUB_SERVER, Some(Arc::clone(server)));
+    HUB_TASKS.track(&tokio::spawn(super::bots::follow_hosting(Arc::clone(
+        server.remote_state(),
+    ))));
 }
 
 /// The boot decision of [`start`]: park the hub (only the control listener) or open it through
@@ -1097,11 +1125,6 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_schema(&hub.pool).await {
         tracing::warn!(%error, "kibitzer schema was not created");
     }
-    let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
-    let persisted_stop = settle_stop(&hub.pool, &bot).await;
-    let stopped = !forced_on && persisted_stop;
-    // Only machines whose owner has not stopped the hub take part in auto-promotion.
-    crate::supervisor_checkpoint::shared().set_hub_stopped(persisted_stop);
     // A move reaches the holder over the paired encrypted channel; the publisher checkpoints
     // while this machine holds the lease and pulls the holder's checkpoint while it stands by.
     crate::supervisor_move::install_hosts(server.paired_hosts().clone());
@@ -1115,7 +1138,7 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     let handover = Arc::clone(&server.handover_manager);
     let facts = boot_lease_facts().await;
     let hosted = facts.hosted.clone();
-    let followers = start_booted(
+    open_booted(
         HubLaunch {
             server,
             config,
@@ -1127,10 +1150,8 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
             meta_session_id,
             effects: Arc::new(DaemonEffects),
         },
-        stopped,
+        &bot,
         facts,
-        // Subscribed before the relay is read, so a relay published from here on binds the client.
-        RELAY_PUBLISHED.subscribe(),
         move || remote.relay_client.read().clone(),
         move |relay: crate::remote::relay_client::RelayClient, wanted, carried| {
             let handover_manager = Arc::clone(&handover);
@@ -1141,23 +1162,63 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
             async move {
                 // Only the bot this machine hosts is leased; hosting none binds a gate that
                 // never runs a generation.
-                let (gate, task) = match hosted.bot() {
+                match hosted.bot() {
                     Some(bot) => {
                         spawn_lease_client(relay, wanted, handover_manager, carried, bot.clone())
                             .await
                     }
                     None => unleased_bot_gate(&hosted),
-                };
-                (gate, task)
+                }
             }
         },
         |_running, _launch| serve_control(),
     )
     .await;
+    Ok(())
+}
+
+/// [`start_booted`] of the opened hub of `bot`: settles whether the hub is stopped and tracks the
+/// followers.
+pub(super) async fn open_booted<C, R, B, Fut, S>(
+    launch: HubLaunch,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+    facts: BootLeaseFacts,
+    relay: R,
+    bind: B,
+    serve: S,
+) where
+    C: Send + 'static,
+    R: FnMut() -> Option<C> + Send + 'static,
+    B: FnMut(
+            C,
+            tokio::sync::watch::Sender<bool>,
+            Option<crate::daemon::supervisor_lease_client::LiveGrant>,
+        ) -> Fut
+        + Send
+        + 'static,
+    Fut: std::future::Future<Output = (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>)>
+        + Send
+        + 'static,
+    S: FnOnce(Arc<tokio::sync::Mutex<Option<Generation>>>, HubLaunch) + Send,
+{
+    let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
+    let persisted_stop = settle_stop(&launch.hub.pool, bot).await;
+    // Only machines whose owner has not stopped the hub take part in auto-promotion.
+    crate::supervisor_checkpoint::shared().set_hub_stopped(persisted_stop);
+    let followers = start_booted(
+        launch,
+        !forced_on && persisted_stop,
+        facts,
+        // Subscribed before the relay is read, so a relay published from here on binds the client.
+        RELAY_PUBLISHED.subscribe(),
+        relay,
+        bind,
+        serve,
+    )
+    .await;
     for task in &followers {
         BOOT_TASKS.track(task);
     }
-    Ok(())
 }
 
 /// [`start_opened`] with the pending lease `facts` call for: an enrolled (or

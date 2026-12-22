@@ -34,8 +34,19 @@ pub(crate) fn canonical_identity_dir() -> Result<PathBuf, String> {
     canonical_remote_dir().ok_or_else(|| "Cannot resolve machine identity directory".to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Replaces the remote-state directory on the current test thread.
+    pub(crate) static TEST_REMOTE_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Shared `<data>/remote` resolution used by every remote-state path.
 pub(crate) fn canonical_remote_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_REMOTE_DIR.with(|dir| dir.borrow().clone()) {
+        return Some(dir);
+    }
     resolve_canonical_remote_dir(|variable| std::env::var_os(variable))
 }
 

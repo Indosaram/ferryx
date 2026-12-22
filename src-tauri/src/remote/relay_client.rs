@@ -2340,6 +2340,7 @@ mod tests {
                                 fence: 4,
                                 expires_in_secs: 60,
                             }),
+                            hosted_by: Vec::new(),
                         }),
                         reason_code: None,
                         conflict: None,

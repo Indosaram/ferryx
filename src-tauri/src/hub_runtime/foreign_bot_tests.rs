@@ -50,6 +50,7 @@ impl LeaseTransport for Relay {
                     fence: 1,
                     expires_in_secs: 60,
                 }),
+                hosted_by: Vec::new(),
             }),
             reason_code: None,
             conflict: None,

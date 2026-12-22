@@ -1,7 +1,10 @@
 //! Bot management through the daemon's own request path (plan per-supervisor-lease todo 7).
 use super::*;
 use crate::daemon::supervisor_peer::PeerOrigin;
+use crate::daemon::supervisor_lease_client::{LeaseClientConfig, LeaseTransport};
 use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
+use crate::remote::protocol::{SupervisorBotDelete, SupervisorBotOutcome, SupervisorBotRequest};
+use crate::remote::relay_server::tests::RelayMachine;
 use ferryx_hub::supervisor_home::{load_supervisors_in, save_supervisors_in, SupervisorId};
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -32,6 +35,259 @@ struct Machine {
 
 type Opened = futures_util::future::BoxFuture<'static, Result<(), String>>;
 
+/// Opens the hub `config` names the way the daemon does (`open_booted`), with a real lease client
+/// over `relay` and counted effects in place of Slack and the panes.
+fn open_leased(config: HubConfig, relay: Arc<RelayMachine>) -> Opened {
+    Box::pin(async move {
+        let hosted = hosted_state();
+        let bot = hosted.bot().cloned().expect("a hub opens for a hosted bot");
+        let control = Arc::new(ferryx_hub::agent_control::RecordingControl::default());
+        let hub = Hub::open(config.clone(), control)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (launch, _) = test_launch(hub.pool.clone(), config, &CountingEffects::new());
+        let launch = HubLaunch { hub, ..launch };
+        let handover = Arc::clone(&launch.server.handover_manager);
+        let facts = BootLeaseFacts {
+            enrolled: true,
+            persisted: None,
+            hosted,
+        };
+        let leased = bot.clone();
+        open_booted(
+            launch,
+            &bot,
+            facts,
+            move || Some(Arc::clone(&relay)),
+            move |relay, wanted, resumed| {
+                let config = LeaseClientConfig {
+                    resumed,
+                    recorded_sync: None,
+                    ..LeaseClientConfig::system_for(
+                        "owned-machine",
+                        Some("acct".into()),
+                        leased.clone(),
+                    )
+                };
+                bind_lease_client(config, relay, wanted, Arc::clone(&handover))
+            },
+            |_, _| (),
+        )
+        .await;
+        Ok(())
+    })
+}
+
+/// A machine that hosts no bot yet on a real relay of an account with a second machine. No hub
+/// database exists. Opening the hub of a bot named in `broken` fails.
+struct Leased {
+    machine: Machine,
+    relay: Arc<RelayMachine>,
+    other: Arc<RelayMachine>,
+    broken: Arc<parking_lot::Mutex<Option<String>>>,
+    _account: tempfile::TempDir,
+}
+
+impl Leased {
+    async fn start() -> Self {
+        let machine = Machine::opening().await;
+        let account = tempfile::tempdir().unwrap();
+        let [relay, other] = RelayMachine::pair(account.path());
+        let data = machine.home.path().join("data");
+        crate::remote::auth::TEST_REMOTE_DIR.with(|dir| *dir.borrow_mut() = Some(data));
+        let broken: Arc<parking_lot::Mutex<Option<String>>> = Default::default();
+        let (opening, unopened) = (Arc::clone(&relay), Arc::clone(&broken));
+        set_test_env(Some(TestEnv {
+            home: machine.home.path().to_owned(),
+            relay: Some(relay.clone()),
+            open: Arc::new(move |config| {
+                if unopened.lock().as_deref() == Some(bot_of(&config).as_str()) {
+                    return Box::pin(async { Err("the database is locked".to_owned()) });
+                }
+                open_leased(config, Arc::clone(&opening))
+            }),
+        }));
+        machine.ask(json!({"action": "unhost"})).await.unwrap();
+        Self {
+            machine,
+            relay,
+            other,
+            broken,
+            _account: account,
+        }
+    }
+
+    async fn ask(&self, request: Value) -> Result<Value, (String, String)> {
+        self.machine.ask(request).await
+    }
+
+    async fn create(&self, name: &str) {
+        let created = self.ask(json!({"action": "create", "name": name})).await;
+        assert_eq!(created.unwrap()["bot"]["supervisorId"], name);
+    }
+
+    async fn host(&self, id: &str) -> Result<Value, (String, String)> {
+        self.ask(json!({"action": "host", "supervisorId": id}))
+            .await
+    }
+
+    async fn listed(&self, id: &str) -> Value {
+        let list = self.ask(json!({"action": "list"})).await.unwrap();
+        let bots = list["bots"].as_array().unwrap();
+        let bot = bots.iter().find(|bot| bot["supervisorId"] == id);
+        bot.expect("the bot is listed").clone()
+    }
+
+    /// The other machine of the account asks the relay to delete `id`; the refusal's code.
+    async fn delete_elsewhere(&self, id: &str) -> Result<(), String> {
+        let request = SupervisorBotRequest::SupervisorBotDelete(SupervisorBotDelete {
+            request_id: "delete".into(),
+            supervisor_id: id.into(),
+        });
+        let ack = self.other.bot_call(request).await.unwrap();
+        match ack.outcome {
+            SupervisorBotOutcome::Ok => Ok(()),
+            _ => Err(ack.reason_code.unwrap()),
+        }
+    }
+}
+
+impl Drop for Leased {
+    fn drop(&mut self) {
+        BOOT_TASKS.abort_all();
+        LEASE_CLIENT.abort_all();
+        *LEASE_HANDLE.write().unwrap() = None;
+        install_lease_stop(None);
+        crate::agent_control::fence::install_source(None);
+        crate::supervisor_checkpoint::shared().reset_for_bot();
+        crate::remote::auth::TEST_REMOTE_DIR.with(|dir| *dir.borrow_mut() = None);
+    }
+}
+
+/// From a home without any hub database: hosting a new bot starts its hub, so the list right
+/// after names this machine as its holder.
+#[tokio::test]
+async fn hosting_a_new_bot_starts_its_hub_and_takes_the_lease() {
+    let leased = Leased::start().await;
+    leased.create("work").await;
+    assert_eq!(leased.listed("work").await["state"], "free");
+    let hosted = leased.host("work").await.unwrap();
+    assert_eq!(hosted["stopped"], false);
+    assert_eq!(hosted["holder"]["machineId"], "owned-machine");
+    let work = leased.listed("work").await;
+    assert_eq!(work["state"], "held");
+    assert_eq!(work["holder"]["machineId"], "owned-machine");
+    assert_eq!(work["hostedBy"], json!(["owned-machine"]));
+    let database = leased
+        .machine
+        .home
+        .path()
+        .join(".ferryx/hubs/work/hub.sqlite");
+    assert!(!stored_stop(&database, &bot("work")).await);
+}
+
+/// The old bot's lease is released while its lease client still runs, with the final checkpoint,
+/// and the new bot starts without any checkpoint of the old one.
+#[tokio::test]
+async fn a_switch_releases_the_old_bots_lease_with_its_final_checkpoint() {
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.create("work").await;
+    leased.host("home").await.unwrap();
+    let fence = lease_handle().expect("a lease client").current_fence();
+    assert_ne!(fence, 0);
+    assert!(leased.relay.released.lock().is_empty());
+
+    let hosted = leased.host("work").await.unwrap();
+    assert_eq!(hosted["holder"]["machineId"], "owned-machine");
+    let released = leased.relay.released.lock().clone();
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert_eq!(released[0].supervisor_id.as_deref(), Some("home"));
+    assert_eq!(released[0].fence, fence);
+    let dir = crate::supervisor_checkpoint::checkpoint_dir_for(&bot("home")).unwrap();
+    let newest = crate::supervisor_checkpoint::CheckpointStore::new(dir).newest();
+    let newest = newest.expect("the switch exported a final checkpoint").id;
+    assert_eq!(released[0].checkpoint_id.as_deref(), Some(newest.as_str()));
+    let state = crate::supervisor_checkpoint::shared();
+    assert_eq!(state.published(), None, "the new bot published nothing");
+    assert_eq!(state.local(), None);
+    assert_eq!(leased.listed("home").await["state"], "free");
+}
+
+/// A new bot whose hub does not open gives the old one back, which takes its lease again.
+#[tokio::test]
+async fn a_rolled_back_switch_takes_the_previous_bots_lease_again() {
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.create("work").await;
+    leased.host("home").await.unwrap();
+    *leased.broken.lock() = Some("work".to_owned());
+    let refused = leased.host("work").await.unwrap_err();
+    assert_eq!(refused.0, "SUPERVISOR_SWITCH_FAILED");
+    assert_eq!(leased.relay.released.lock().len(), 1);
+    assert_eq!(leased.machine.hosted().as_deref(), Some("home"));
+    let home = leased.listed("home").await;
+    assert_eq!(home["state"], "held");
+    assert_eq!(home["holder"]["machineId"], "owned-machine");
+    // What the relay heard last is the bot that came back.
+    assert_eq!(leased.listed("work").await["hostedBy"], json!([]));
+    assert_eq!(
+        leased.delete_elsewhere("home").await.unwrap_err(),
+        "SUPERVISOR_HOSTED"
+    );
+}
+
+/// D3: a bot whose hub its host stopped holds no lease, and is still not deleted from another
+/// machine before the host gives it up. The owner's stop stands when it is hosted again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_bot_hosted_with_a_stopped_hub_is_deleted_only_after_unhost() {
+    let leased = Leased::start().await;
+    leased.create("work").await;
+    leased.host("work").await.unwrap();
+    let stopped = control_reply(Ok(ferryx_hub::control::ControlOp::Stop)).await;
+    assert!(stopped.contains("ok"), "{stopped}");
+    let work = leased.listed("work").await;
+    assert_eq!(work["holder"], Value::Null);
+    assert_eq!(work["state"], "hosted");
+    assert_eq!(
+        leased.delete_elsewhere("work").await.unwrap_err(),
+        "SUPERVISOR_HOSTED"
+    );
+
+    leased.ask(json!({"action": "unhost"})).await.unwrap();
+    let hosted = leased.host("work").await.unwrap();
+    assert_eq!(hosted["stopped"], true, "the owner's stop stands");
+    assert_eq!(hosted["holder"], Value::Null);
+    leased.ask(json!({"action": "unhost"})).await.unwrap();
+    leased.delete_elsewhere("work").await.unwrap();
+}
+
+/// An unhost made while the relay is unreachable reaches it with the next session.
+#[tokio::test]
+async fn an_unhost_made_offline_is_reported_once_the_relay_is_back() {
+    let leased = Leased::start().await;
+    leased.create("work").await;
+    leased.host("work").await.unwrap();
+    leased.relay.down.store(true, Ordering::SeqCst);
+    leased.ask(json!({"action": "unhost"})).await.unwrap();
+    leased.relay.down.store(false, Ordering::SeqCst);
+    let hosted_by = leased.listed("work").await["hostedBy"].clone();
+    assert_eq!(hosted_by, json!(["owned-machine"]));
+    let mut hosting = leased.relay.hosting();
+    hosting.mark_unchanged();
+    let state = Arc::clone(leased.machine.server.remote_state());
+    let follower = tokio::spawn(crate::hub_runtime::bots::follow_hosting(state));
+    let limit = std::time::Duration::from_secs(20);
+    tokio::time::timeout(limit, hosting.changed())
+        .await
+        .expect("the session's report arrives")
+        .unwrap();
+    assert_eq!(hosting.borrow().last().map(String::as_str), Some(""));
+    follower.abort();
+    assert_eq!(leased.listed("work").await["hostedBy"], json!([]));
+}
+
 impl Machine {
     /// `open` decides what opening a bot's hub does, by its id.
     async fn start(open: impl Fn(String) -> Opened + Send + Sync + 'static) -> Self {
@@ -56,6 +312,7 @@ impl Machine {
             config: launch.config.clone(),
         };
         slot_set(&HUB_INPUTS, Some(inputs));
+        slot_set(&HUB_SERVER, Some(Arc::clone(&launch.server)));
         let relay = TestRegistry::new(&[
             ("default", None),
             ("home", Some("mach-a")),
@@ -149,6 +406,7 @@ impl Drop for Machine {
         set_test_env(None);
         set_lease_gate(None);
         slot_set(&HUB_INPUTS, None);
+        slot_set(&HUB_SERVER, None);
         slot_set(&SUPERVISOR_VIEW, None);
         slot_set(&SUPERVISOR_LAUNCH, None);
         set_hosted_state_for_test(self.previous.take());
@@ -359,10 +617,57 @@ async fn a_move_that_takes_no_lease_gives_the_previous_bot_back() {
     assert_eq!(machine.opened(), ["work", "home"]);
 }
 
+/// The hosted bot's config could not be read at start, so its hub never opened (no hub inputs):
+/// the owner still leaves it, and a failed switch from it opens nothing in its place.
+#[tokio::test]
+async fn a_hosted_bot_with_a_broken_config_can_be_left() {
+    let machine = Machine::start(|id| {
+        Box::pin(async move {
+            match id.as_str() {
+                "work" => Err("the database is locked".to_owned()),
+                _ => Ok(()),
+            }
+        })
+    })
+    .await;
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    slot_set(&HUB_INPUTS, None);
+    let host = |id: &str| machine.ask(json!({"action": "host", "supervisorId": id}));
+    assert_eq!(
+        host("work").await.unwrap_err().0,
+        "SUPERVISOR_SWITCH_FAILED"
+    );
+    assert_eq!(hosted_state(), HostedBot::Bot(bot("home")));
+    assert!(!hub_parked(), "no hub opens on a config nobody read");
+    assert_eq!(host("ops").await.unwrap()["changed"], true);
+    assert_eq!(machine.opened(), ["work", "ops"]);
+
+    slot_set(&HUB_INPUTS, None);
+    let unhosted = machine.ask(json!({"action": "unhost"})).await.unwrap();
+    assert_eq!(unhosted["changed"], true);
+    assert_eq!(machine.hosted(), None);
+}
+
+/// The account no longer has the bot this machine hosts: the list says so and the bot stays
+/// hosted until the owner chooses.
+#[tokio::test]
+async fn a_hosted_bot_the_account_lost_is_listed_as_deleted() {
+    let machine = Machine::opening().await;
+    let bots = &machine.relay.bots;
+    bots.lock().retain(|bot| bot.supervisor_id != "home");
+    let list = machine.ask(json!({"action": "list"})).await.unwrap();
+    let home = list["bots"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(home["supervisorId"], "home");
+    assert_eq!(home["state"], "deleted");
+    assert_eq!(home["hostedHere"], true);
+    assert_eq!(machine.hosted().as_deref(), Some("home"));
+}
+
 #[tokio::test]
 async fn a_daemon_that_runs_no_hub_refuses_to_switch() {
     let machine = Machine::opening().await;
-    slot_set(&HUB_INPUTS, None);
+    slot_set(&HUB_SERVER, None);
     for request in [
         json!({"action": "host", "supervisorId": "ops"}),
         json!({"action": "unhost"}),

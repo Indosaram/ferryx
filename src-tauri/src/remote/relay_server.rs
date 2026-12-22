@@ -1582,14 +1582,17 @@ impl RelayState {
                 LeaseError::NotEnrolled.code(),
             );
         };
-        let read = matches!(
-            request,
-            SupervisorBotRequest::SupervisorBotList(_)
-                | SupervisorBotRequest::SupervisorHolderLookup(_)
-        );
+        // A read-only relay still lists; the machine reports what it hosts again next session.
+        let read = match request {
+            SupervisorBotRequest::SupervisorBotList(list) => {
+                list.hosting.is_none() || account.is_read_only()
+            }
+            SupervisorBotRequest::SupervisorHolderLookup(_) => true,
+            _ => false,
+        };
         let result = if read {
             lease::lease_read(&account.data_dir, |conn| {
-                supervisor_bot_step(conn, machine_id, &public_key, request, now)
+                supervisor_bot_step(conn, machine_id, &public_key, request, true, now)
             })
         } else if account.is_read_only() {
             return bot_reason(
@@ -1598,7 +1601,7 @@ impl RelayState {
             );
         } else {
             lease::lease_transaction(&account.data_dir, |tx| {
-                supervisor_bot_step(tx, machine_id, &public_key, request, now)
+                supervisor_bot_step(tx, machine_id, &public_key, request, false, now)
             })
         };
         result.unwrap_or_else(|error| bot_error_ack(request_id, &error))
@@ -1782,6 +1785,7 @@ fn supervisor_bot_step(
     machine_id: &str,
     public_key: &str,
     request: &SupervisorBotRequest,
+    read: bool,
     now: u64,
 ) -> Result<SupervisorBotAck, BotError> {
     let ok = bot_ack(request.request_id().to_string(), SupervisorBotOutcome::Ok);
@@ -1799,10 +1803,16 @@ fn supervisor_bot_step(
         Err(error) => return Err(error.into()),
     };
     Ok(match request {
-        SupervisorBotRequest::SupervisorBotList(_) => SupervisorBotAck {
-            bots: Some(bots::list(conn, &user_id, now)?),
-            ..ok
-        },
+        SupervisorBotRequest::SupervisorBotList(list) => {
+            if let Some(hosting) = list.hosting.as_deref().filter(|_| !read) {
+                let bot = Some(hosting).filter(|bot| !bot.is_empty());
+                bots::record_hosting(conn, &user_id, machine_id, bot)?;
+            }
+            SupervisorBotAck {
+                bots: Some(bots::list(conn, &user_id, now)?),
+                ..ok
+            }
+        }
         SupervisorBotRequest::SupervisorBotCreate(create) => {
             let created = bots::create(conn, &user_id, &create.name, now)?;
             SupervisorBotAck {
@@ -7683,7 +7693,7 @@ async fn pump_relay_direction(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // `FERRYX_DOWNLOADS_DIR` is process-global and the harness runs tests in parallel
     // threads, so every test that sets it must hold this guard for the whole body.
     static DOWNLOAD_DIR_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -18977,6 +18987,92 @@ mod tests {
         (state, account)
     }
 
+    /// One machine's control session with a real relay over a real account store.
+    pub(crate) struct RelayMachine {
+        state: RelayState,
+        machine: &'static str,
+        /// While set, no request reaches the relay.
+        pub(crate) down: std::sync::atomic::AtomicBool,
+        /// Every lease release the relay answered.
+        pub(crate) released: Mutex<Vec<SupervisorLeaseRelease>>,
+        /// What the machine told the relay it hosts, each sent once the relay recorded it.
+        hosting: tokio::sync::watch::Sender<Vec<String>>,
+        capability: tokio::sync::watch::Sender<Option<bool>>,
+    }
+
+    impl RelayMachine {
+        /// Two machines of one account on one relay.
+        pub(crate) fn pair(tmp: &std::path::Path) -> [Arc<Self>; 2] {
+            let (state, _account) = lease_relay(tmp);
+            ["owned-machine", "second-machine"].map(|machine| {
+                Arc::new(Self {
+                    state: state.clone(),
+                    machine,
+                    down: Default::default(),
+                    released: Default::default(),
+                    hosting: tokio::sync::watch::channel(Vec::new()).0,
+                    capability: tokio::sync::watch::channel(Some(true)).0,
+                })
+            })
+        }
+
+        pub(crate) fn hosting(&self) -> tokio::sync::watch::Receiver<Vec<String>> {
+            self.hosting.subscribe()
+        }
+
+        fn now() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::daemon::supervisor_lease_client::LeaseTransport for RelayMachine {
+        fn subscribe_capability(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
+            self.capability.subscribe()
+        }
+
+        fn bots_capable(&self) -> bool {
+            true
+        }
+
+        async fn call(
+            &self,
+            request: SupervisorLeaseRequest,
+        ) -> Result<SupervisorLeaseAck, crate::remote::relay_client::LeaseCallError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(crate::remote::relay_client::LeaseCallError::NotConnected);
+            }
+            let ack = self
+                .state
+                .answer_supervisor_lease(self.machine, &request, Self::now());
+            if let SupervisorLeaseRequest::SupervisorLeaseRelease(release) = request {
+                self.released.lock().push(release);
+            }
+            Ok(ack)
+        }
+
+        async fn bot_call(
+            &self,
+            request: SupervisorBotRequest,
+        ) -> Result<SupervisorBotAck, crate::remote::relay_client::LeaseCallError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(crate::remote::relay_client::LeaseCallError::NotConnected);
+            }
+            let ack = self
+                .state
+                .answer_supervisor_bot(self.machine, &request, Self::now());
+            if let SupervisorBotRequest::SupervisorBotList(list) = request {
+                if let Some(hosting) = list.hosting {
+                    self.hosting.send_modify(|sent| sent.push(hosting));
+                }
+            }
+            Ok(ack)
+        }
+    }
+
     fn acquire_req(checkpoint: Option<&str>, force: bool) -> SupervisorLeaseRequest {
         SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
             request_id: "acquire".into(),
@@ -19216,6 +19312,7 @@ mod tests {
             "owned-machine",
             &SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
                 request_id: "list".into(),
+                hosting: None,
             }),
             LEASE_T0 + 2,
         );
@@ -19237,6 +19334,46 @@ mod tests {
                 ("work".into(), Some("second-machine".into()))
             ]
         );
+    }
+
+    /// D3 at the relay: a list that says what the machine hosts blocks another machine's delete of
+    /// that bot, without a lease, until the machine says it hosts none. A plain list says nothing.
+    #[test]
+    fn a_machine_that_reports_a_hosted_bot_blocks_its_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
+        let list = |hosting: Option<&str>| {
+            let request = SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                request_id: "list".into(),
+                hosting: hosting.map(str::to_owned),
+            });
+            let ack = state.answer_supervisor_bot("owned-machine", &request, LEASE_T0);
+            assert_eq!(ack.outcome, SupervisorBotOutcome::Ok, "{ack:?}");
+            let bots = ack.bots.unwrap();
+            bots.into_iter()
+                .find(|bot| bot.supervisor_id == "work")
+                .map(|bot| bot.hosted_by)
+        };
+        let delete = || {
+            let request = SupervisorBotRequest::SupervisorBotDelete(SupervisorBotDelete {
+                request_id: "delete".into(),
+                supervisor_id: "work".into(),
+            });
+            state.answer_supervisor_bot("second-machine", &request, LEASE_T0)
+        };
+        // A read-only standby lists and records nothing.
+        set_standby(&account, true);
+        assert_eq!(list(Some("work")), Some(Vec::new()));
+        set_standby(&account, false);
+        assert_eq!(list(Some("work")), Some(vec!["owned-machine".into()]));
+        assert_eq!(list(None), Some(vec!["owned-machine".into()]));
+        let refused = delete();
+        assert_eq!(refused.outcome, SupervisorBotOutcome::Refused);
+        assert_eq!(refused.reason_code.as_deref(), Some("SUPERVISOR_HOSTED"));
+        assert_eq!(list(Some("")), Some(Vec::new()));
+        assert_eq!(delete().outcome, SupervisorBotOutcome::Ok);
+        assert_eq!(list(None), None);
     }
 
     /// `SupervisorHolderLookup` is read-only: it reports the holder but never makes the asker a
@@ -19418,7 +19555,8 @@ mod tests {
             .unwrap();
             conn.execute_batch(
                 "DROP TABLE supervisor_registry; DROP TABLE supervisor_token_keys; \
-                 DROP TABLE supervisor_token_fingerprints; PRAGMA user_version = 8;",
+                 DROP TABLE supervisor_token_fingerprints; DROP TABLE supervisor_hosting; \
+                 PRAGMA user_version = 8;",
             )
             .unwrap();
         }

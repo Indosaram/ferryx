@@ -295,6 +295,10 @@ impl SupervisorLeaseRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotList {
     pub request_id: String,
+    /// What the asking machine hosts now (`""` when it hosts no bot), recorded before the list is
+    /// read; absent in a plain list. A relay that predates it ignores it and only lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosting: Option<String>,
 }
 
 /// Registers a new bot; the relay derives its id from `name`.
@@ -404,6 +408,9 @@ pub struct SupervisorBotEntry {
     pub created_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<SupervisorBotHolder>,
+    /// The machines that host the bot, with or without its lease.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosted_by: Vec<String>,
 }
 
 /// The other bot that already claimed a token (`CHAT_TOKEN_IN_USE`).
@@ -1252,6 +1259,21 @@ mod tests {
             json!({"type": "SupervisorTokenClaim", "requestId": "t", "supervisorId": "work",
                 "fingerprints": [{"platform": "slack", "sha256": "ab".repeat(32)}]}),
         );
+        for (hosting, wire) in [
+            (None, json!({"type": "SupervisorBotList", "requestId": "l"})),
+            (
+                Some("work"),
+                json!({"type": "SupervisorBotList", "requestId": "l", "hosting": "work"}),
+            ),
+        ] {
+            assert_wire(
+                SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                    request_id: "l".into(),
+                    hosting: hosting.map(str::to_owned),
+                }),
+                wire,
+            );
+        }
         assert_wire(
             SupervisorBotRequest::SupervisorHolderLookup(SupervisorHolderLookup {
                 request_id: "h".into(),
@@ -1290,6 +1312,7 @@ mod tests {
                         fence: 1,
                         expires_in_secs: 100,
                     }),
+                    hosted_by: Vec::new(),
                 }]),
                 bot: None,
                 reason_code: None,

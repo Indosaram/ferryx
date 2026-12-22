@@ -232,6 +232,12 @@ struct HubInputs {
 }
 
 hub_slot! {
+    /// The daemon whose hub a bot switch replaces, set once `start` made it the hub's owner. Unlike
+    /// [`HUB_INPUTS`] it is set even when the hosted bot's config cannot be read.
+    HUB_SERVER: Arc<DaemonServer>
+}
+
+hub_slot! {
     /// Set once `start` ran: from then on a hub that is not open is parked (see [`ensure_open`]).
     HUB_INPUTS: HubInputs
 }

@@ -6135,6 +6135,7 @@ mod tests {
                 name: "Work".into(),
                 created_at: Some(1),
                 holder: self.holder.lock().clone(),
+                hosted_by: Vec::new(),
             });
             Ok(crate::remote::protocol::SupervisorBotAck {
                 request_id: if self.wrong_id {
