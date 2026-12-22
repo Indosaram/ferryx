@@ -7281,7 +7281,9 @@ mod transport {
             assert_eq!(other.details.unwrap()["cause"], "PAYLOAD_TOO_LARGE");
             // Its own code: the UI words errors by code alone.
             assert_eq!(
-                code_of(&map_client_error(&ClientError::local("RD_HOST_UNAVAILABLE"))),
+                code_of(&map_client_error(&ClientError::local(
+                    "RD_HOST_UNAVAILABLE"
+                ))),
                 RD_HOST_START_FAILED
             );
         }
