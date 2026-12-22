@@ -93,6 +93,8 @@ async function main() {
       FERRYX_RD_STUN_SERVERS: "",
       FERRYX_MACHINE_TOKEN: "rd-mic-testbed-token",
       FERRYX_DEPLOYMENT_MODE: "selfhost",
+      // PIN pairing sends its authentication in the clear: the testbed's own relay allows it.
+      FERRYX_RELAY_REQUIRE_E2E: "0",
       RUST_LOG: "info",
     };
     const instance = async (name) => {
