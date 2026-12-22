@@ -809,7 +809,8 @@ jobs:
           bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_fence.valid.ndjson
 
       # Each mutated trace must be rejected as an invariant violation (TLC exit 12), and on
-      # the invariant it was written to break; "-" accepts any violated invariant.
+      # the invariant it was written to break; "-" accepts any violated invariant. "~Name" is a
+      # temporal property instead (TLC exit 13): the spec cannot follow the trace to its end.
       - name: Verify negative NDJSON traces are rejected
         run: |
           set -u
@@ -818,19 +819,24 @@ jobs:
           while read -r spec trace invariant; do
             [ -z "$spec" ] && continue
             echo "Expecting rejection: $spec <- $trace ($invariant)"
+            case "$invariant" in
+              -) want=12 text="is violated" ;;
+              "~"*) want=13 text="Temporal property ${invariant#?} was violated" ;;
+              *) want=12 text="Invariant $invariant is violated" ;;
+            esac
             out="$(bun scripts/run-tlc.mjs --trace "$spec" "$T/$trace" 2>&1)"
             code=$?
-            if [ "$code" -ne 12 ]; then
+            if [ "$code" -ne "$want" ]; then
               echo "$out" | tail -20
-              echo "ERROR: expected TLC exit 12 (violation), got $code: $spec <- $trace" >&2
+              echo "ERROR: expected TLC exit $want (violation), got $code: $spec <- $trace" >&2
               fail=1
-            elif [ "$invariant" != "-" ] && ! printf '%s\n' "$out" | grep -q "Invariant $invariant is violated"; then
+            elif ! printf '%s\n' "$out" | grep -qF "$text"; then
               echo "$out" | grep -i violated
               echo "ERROR: $trace was not rejected by $invariant" >&2
               fail=1
             fi
           done <<'PAIRS'
-          DaemonHandoverTrace invalid_active_to_retired.ndjson -
+          DaemonHandoverTrace invalid_active_to_retired.ndjson ~EventuallyFinished
           SessionReplayGapTrace session_replay_gap.negative.ndjson -
           RemoteDesktopLockTrace remote_desktop_lock.negative.ndjson -
           AgentStateTrace agent_state.negative.ndjson ProtocolNeverOverridesAgent
