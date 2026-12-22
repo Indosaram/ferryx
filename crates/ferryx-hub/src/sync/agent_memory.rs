@@ -54,6 +54,8 @@ const MAX_HLC_BYTES: usize = 160;
 const PENDING: &str = "pending";
 const OFFERED: &str = "offered";
 const REFUSED: &str = "refused";
+/// Refused until something about the harness changes; see [`RowOutcome::Refused`].
+const DECLINED: &str = "declined";
 
 /// Which memory of a harness a row is a version of.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -602,6 +604,12 @@ async fn merge_version(
             if news {
                 note(&mut ancestors, me.clone());
                 absorb(tx, scope, &row.id, keeper, &replaced, &ancestors).await?;
+                // The harness here may still hold what was deleted, with this version beside it.
+                if local.as_ref().is_some_and(|local| {
+                    local.holds.as_ref() != Some(&keeper.id.content_sha256)
+                }) {
+                    set_state(tx, newest_revision(tx).await?, PENDING).await?;
+                }
             }
             if exported {
                 save_exported(tx, scope, row, me).await?;
@@ -971,7 +979,7 @@ fn split_row(row: FullRow) -> Result<(AgentMemoryRow, Option<String>)> {
 }
 
 /// The next versions of `identity` this machine's harness has not been given, oldest first, one of
-/// each memory at a time and at most `max_bytes` of content (one row at least). `parent_sha256`
+/// each memory at a time and at most `max_rows` of them with `max_bytes` of content (one row at least). `parent_sha256`
 /// names the content the harness holds when the row replaces it, so an edit that crossed several
 /// machines still applies as one, and a tombstone names that content as the one it deletes. A row
 /// that does not replace it names no parent. Rows of memories that belong to another group here stay pending.
@@ -981,6 +989,7 @@ pub async fn pending_rows(
     harness: &str,
     identity: &str,
     foreign: &ForeignMemory,
+    max_rows: usize,
     max_bytes: usize,
 ) -> Result<Vec<AgentMemoryRow>> {
     let scope = Scope {
@@ -1002,6 +1011,9 @@ pub async fn pending_rows(
     let mut rows: Vec<AgentMemoryRow> = Vec::new();
     let mut bytes = 0_usize;
     for (kind, key, revision) in waiting {
+        if !rows.is_empty() && rows.len() >= max_rows {
+            break;
+        }
         let id = AgentMemoryKey {
             identity_key: identity.to_owned(),
             kind,
@@ -1067,7 +1079,11 @@ pub enum RowOutcome {
         contains: bool,
     },
     /// It did not take the row; it is offered again later.
-    Refused,
+    Refused {
+        /// It will refuse the same row again until its settings change, so the row is offered
+        /// again only when a driver starts.
+        permanent: bool,
+    },
 }
 
 /// Records what this machine's harness did with rows of [`pending_rows`], by their revision.
@@ -1086,11 +1102,15 @@ pub async fn record_outcomes(
         let versions = versions_of(&mut tx, scope, &row.id).await?;
         // Replaced in the meantime: what the harness did with it still says what it holds.
         let given = versions.iter().find(|v| v.revision == row.revision);
-        let RowOutcome::Landed { holds, contains } = outcome else {
-            if let Some(given) = given {
-                set_state(&mut tx, given.revision, REFUSED).await?;
+        let (holds, contains) = match outcome {
+            RowOutcome::Landed { holds, contains } => (holds, contains),
+            RowOutcome::Refused { permanent } => {
+                if let Some(given) = given {
+                    let state = if *permanent { DECLINED } else { REFUSED };
+                    set_state(&mut tx, given.revision, state).await?;
+                }
+                continue;
             }
-            continue;
         };
         if let Some(given) = given {
             set_state(&mut tx, given.revision, OFFERED).await?;
@@ -1130,14 +1150,22 @@ pub async fn record_outcomes(
     Ok(())
 }
 
-/// Offers rows a harness refused once more (a locked recall bank, a new version).
-pub async fn retry_refused(store: &MemoryStore, group: &SupervisorId, harness: &str) -> Result<()> {
+/// Offers rows a harness refused once more (a locked recall bank); with `permanent` also those it
+/// refused for good (a new version or setting).
+pub async fn retry_refused(
+    store: &MemoryStore,
+    group: &SupervisorId,
+    harness: &str,
+    permanent: bool,
+) -> Result<()> {
     sqlx::query(
         "UPDATE agent_memory SET local_state = 'pending'
-          WHERE group_id = ? AND harness = ? AND local_state = 'refused'",
+          WHERE group_id = ? AND harness = ?
+            AND (local_state = 'refused' OR (? AND local_state = 'declined'))",
     )
     .bind(group.as_str())
     .bind(harness)
+    .bind(permanent)
     .execute(store.pool())
     .await?;
     Ok(())
@@ -1173,7 +1201,7 @@ pub async fn summary(
                         SUM(conflict = 0 AND deleted = 0) AS memories,
                         SUM(conflict) AS conflicts,
                         SUM(local_state = 'pending') AS pending,
-                        SUM(local_state = 'refused') AS refused,
+                        SUM(local_state IN ('refused', 'declined')) AS refused,
                         0 AS withheld
                    FROM agent_memory WHERE group_id = ? GROUP BY harness, identity_key
                  UNION ALL

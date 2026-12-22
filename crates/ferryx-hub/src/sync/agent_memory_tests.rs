@@ -103,6 +103,7 @@ impl Machine {
             PROJECT,
             &self.foreign,
             usize::MAX,
+            usize::MAX,
         )
         .await
         .unwrap()
@@ -642,6 +643,10 @@ struct Files {
     /// Versions kept beside a file.
     copies: Vec<AgentMemoryRow>,
     settled: BTreeMap<String, Vec<Ancestor>>,
+    /// Files whose copies the owner removed since the last export.
+    answered: BTreeSet<String>,
+    /// Every version it exported or was given (content, tombstone), with its latest time.
+    seen: BTreeMap<(String, String, bool), String>,
     clock: u32,
 }
 
@@ -655,6 +660,8 @@ impl Files {
             synced: BTreeMap::new(),
             copies: Vec::new(),
             settled: BTreeMap::new(),
+            answered: BTreeSet::new(),
+            seen: BTreeMap::new(),
             clock: 0,
         }
     }
@@ -669,7 +676,13 @@ impl Files {
     /// The owner writes `text` from both versions and removes the copies.
     fn resolve(&mut self, text: &str) {
         self.write(Some(text));
+        self.remove_copies();
+    }
+
+    /// The owner removes the copies; the file stays as it is.
+    fn remove_copies(&mut self) {
         for copy in self.copies.drain(..) {
+            self.answered.insert(copy.id.key.clone());
             self.settled
                 .entry(copy.id.key.clone())
                 .or_default()
@@ -692,13 +705,13 @@ impl Files {
         for key in keys {
             let now = self.text.get(&key).map(|text| sha256_hex(text));
             let before = self.synced.get(&key).cloned();
-            if before.as_ref() == Some(&now) {
+            if before.as_ref() == Some(&now) && !self.answered.remove(&key) {
                 continue;
             }
             self.clock += 1;
             let before = before.flatten();
             let mut row = file(&key, "", None, self.machine.id, self.clock);
-            row.parent_sha256.clone_from(&before);
+            row.parent_sha256 = before.clone().filter(|_| before != now);
             row.supersedes = self.settled.get(&key).cloned().unwrap_or_default();
             match self.text.get(&key) {
                 Some(text) => {
@@ -711,15 +724,44 @@ impl Files {
                 }
             }
             self.synced.insert(key, now);
+            self.see(&row);
             rows.push(row);
         }
         self.machine.export(rows).await;
+    }
+
+    /// Notes the version; returns whether it knew it.
+    fn see(&mut self, row: &AgentMemoryRow) -> bool {
+        let version = (row.id.key.clone(), row.content_sha256.clone(), row.deleted);
+        let at = self.seen.entry(version).or_default();
+        let known = *at >= row.hlc;
+        if !known {
+            at.clone_from(&row.hlc);
+        }
+        known
     }
 
     fn apply(&mut self, row: &AgentMemoryRow) -> RowOutcome {
         self.clock = self.clock.max(row.hlc[..13].parse().unwrap());
         let key = &row.id.key;
         let held = self.text.get(key).map(|text| sha256_hex(text));
+        // A version it knows is passed over, unless it replaces what is here or was kept beside a
+        // file that is gone.
+        let returns = held.is_none()
+            && !row.deleted
+            && self.copies.iter().any(|copy| copy.version().names(&row.version()));
+        let follows = held.is_some() && held == row.parent_sha256;
+        if self.see(row) && !returns && !follows {
+            let contains = if row.deleted {
+                held.is_none()
+            } else {
+                held.as_ref() == Some(&row.content_sha256)
+            };
+            return RowOutcome::Landed {
+                holds: held,
+                contains,
+            };
+        }
         let contains = if row.deleted {
             if held.as_ref() == Some(&row.content_sha256) {
                 self.text.remove(key);
@@ -727,6 +769,7 @@ impl Files {
             !self.text.contains_key(key)
         } else if held.is_none() || held == row.parent_sha256 {
             self.text.insert(key.clone(), row.content.clone());
+            self.copies.retain(|copy| copy.content != row.content);
             true
         } else {
             held.as_ref() == Some(&row.content_sha256)
@@ -866,6 +909,109 @@ async fn an_edit_on_one_side_of_a_conflict_replaces_only_its_own_version() {
     assert_eq!(conflicts(&a.machine).await, 0);
 }
 
+/// Nothing moves any more, however often the machines talk.
+async fn assert_at_rest(hub: &Machine, machines: &mut [&mut Files]) {
+    let before = hub.newest().await;
+    settle(hub, machines).await;
+    assert_eq!(hub.newest().await, before, "rows go round");
+}
+
+#[tokio::test]
+async fn keeping_the_own_version_of_a_conflict_reaches_every_machine() {
+    let (hub, mut a, mut b) = conflicted().await;
+    let mut c = Files::new("c").await;
+    settle(&hub, &mut [&mut c, &mut a, &mut b]).await;
+
+    // B's text is the one that is kept, then A's in another conflict.
+    b.remove_copies();
+    settle(&hub, &mut [&mut a, &mut b, &mut c]).await;
+    for machine in [&a, &b, &c] {
+        assert_eq!(machine.note(), Some("from b"));
+        assert!(machine.copies.is_empty());
+        assert_eq!(conflicts(&machine.machine).await, 0);
+    }
+    assert_eq!(hub.contents(NOTE).await, ["from b"]);
+    assert_at_rest(&hub, &mut [&mut a, &mut b, &mut c]).await;
+}
+
+/// The hub's own harness holds one side, too.
+#[tokio::test]
+async fn a_version_that_outlives_a_delete_comes_back_to_who_had_it_beside() {
+    let (hub, mut a, mut b) = conflicted().await;
+    let mut c = Files::new("c").await;
+    settle(&hub, &mut [&mut c, &mut a, &mut b]).await;
+    let left = c.note().unwrap().to_owned();
+    assert_eq!(c.copies.len(), 1);
+    let mut on_hub = Files {
+        machine: hub,
+        ..Files::new("hub").await
+    };
+    for _ in 0..2 {
+        for row in on_hub.machine.pending().await {
+            let outcome = on_hub.apply(&row);
+            let group = &on_hub.machine.group;
+            record_outcomes(&on_hub.machine.store, group, MHC, &[(row, outcome)])
+                .await
+                .unwrap();
+        }
+    }
+    let on_the_hub = on_hub.note().unwrap().to_owned();
+
+    // Whoever holds what the hub holds deletes it.
+    let other = if on_the_hub == "from a" {
+        a.write(None);
+        "from b"
+    } else {
+        b.write(None);
+        "from a"
+    };
+    settle(&on_hub.machine, &mut [&mut a, &mut b, &mut c]).await;
+    for row in on_hub.machine.pending().await {
+        on_hub.apply(&row);
+    }
+
+    assert_eq!(on_hub.note(), Some(other), "c had {left}");
+    for machine in [&a, &b, &c] {
+        assert_eq!(machine.note(), Some(other));
+    }
+    assert_at_rest(&on_hub.machine, &mut [&mut a, &mut b, &mut c]).await;
+}
+
+#[tokio::test]
+async fn a_batch_ends_at_its_row_limit_and_a_permanent_refusal_waits_for_a_restart() {
+    let hub = Machine::new("hub", "work").await;
+    let rows = (0..3).map(|n| file(&format!("notes/{n}.md"), "x", None, "a", n + 1));
+    let peer = Machine::new("a", "work").await;
+    peer.export(rows.collect()).await;
+    sync(&peer, &hub).await;
+    let batch = |max_rows| {
+        pending_rows(
+            &hub.store,
+            &hub.group,
+            MHC,
+            PROJECT,
+            &hub.foreign,
+            max_rows,
+            usize::MAX,
+        )
+    };
+    assert_eq!(batch(2).await.unwrap().len(), 2);
+    assert_eq!(batch(0).await.unwrap().len(), 1, "one always goes");
+
+    hub.hand_over(|_| RowOutcome::Refused { permanent: true })
+        .await;
+    retry_refused(&hub.store, &hub.group, MHC, false)
+        .await
+        .unwrap();
+    assert!(hub.pending().await.is_empty());
+    let shown = summary(&hub.store, &hub.group).await.unwrap();
+    assert_eq!(shown[0].refused, 3, "the owner can see it");
+    retry_refused(&hub.store, &hub.group, MHC, true)
+        .await
+        .unwrap();
+    assert_eq!(hub.pending().await.len(), 3);
+}
+
 #[tokio::test]
 async fn a_delete_on_one_side_of_a_conflict_removes_only_its_own_version() {
     let (hub, mut a, mut b) = conflicted().await;
@@ -977,6 +1123,7 @@ async fn memory_taken_over_from_another_identity_stays_in_the_group_it_was_in() 
         MHC,
         "remote-1",
         &work.foreign,
+        usize::MAX,
         usize::MAX,
     );
     assert!(pending.await.unwrap().is_empty());

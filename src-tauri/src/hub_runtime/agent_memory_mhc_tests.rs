@@ -245,11 +245,14 @@ async fn an_apply_says_what_mhc_holds_and_a_missing_outcome_is_refused() {
             outcome("beside", "conflict", Some("c8"), false),
             outcome("gone", "removed", None, true),
         ],
-        "refused": [{"index": 4, "kind": "file", "key": "lost", "reason": "too large"}],
+        "refused": [
+            {"index": 4, "kind": "file", "key": "lost", "reason": "too large"},
+            {"kind": "file", "key": "off", "reason": "turned off", "permanent": true},
+        ],
         "recovered": [],
     });
     let (port, calls) = scripted(dir.path(), [Ok(answer.to_string())]);
-    let keys = ["taken", "newer", "beside", "gone", "lost"];
+    let keys = ["taken", "newer", "beside", "gone", "lost", "off"];
     let rows: Vec<_> = keys.iter().map(|key| row(key, "text")).collect();
     let landed = |holds: Option<&str>, contains| RowOutcome::Landed {
         holds: holds.map(str::to_owned),
@@ -262,7 +265,8 @@ async fn an_apply_says_what_mhc_holds_and_a_missing_outcome_is_refused() {
             landed(Some("c9"), true),
             landed(Some("c8"), false),
             landed(None, true),
-            RowOutcome::Refused,
+            RowOutcome::Refused { permanent: false },
+            RowOutcome::Refused { permanent: true },
         ]
     );
 

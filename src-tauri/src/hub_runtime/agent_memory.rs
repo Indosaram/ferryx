@@ -37,6 +37,10 @@ use super::memory_sync::{wait_stop, SyncStatus, TICK};
 pub(crate) const DEBOUNCE: Duration = Duration::from_secs(5);
 /// Most content handed to a harness in one call.
 const APPLY_BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Most rows handed to a harness in one call: a call has a time limit, and small files add up.
+const APPLY_BATCH_ROWS: usize = 200;
+/// The code of a [`PortError`] for a call that took too long: the next batch is half as large.
+pub(crate) const TIMED_OUT: &str = "TIMED_OUT";
 
 /// Why a harness could not do something. The message must not carry memory content.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +110,9 @@ pub(crate) trait AgentMemoryPort: Send + Sync {
     /// harness holds for that memory now and whether that contains the row. A row whose
     /// `parent_sha256` is not its content must not replace it: the harness merges the two, or keeps
     /// the row beside its own and says so with `contains: false`. It may see a row it already
-    /// applied.
+    /// applied, or once left out: when its content is the row's `parent_sha256` now, the row replaces
+    /// it all the same. A call that takes too long fails with [`TIMED_OUT`] and must leave nothing
+    /// half applied for the next call.
     async fn apply(
         &self,
         identity: &str,
@@ -121,7 +127,10 @@ pub(crate) struct HarnessStatus {
     pub harness: String,
     /// Whether this machine tells its peers that it syncs the harness.
     pub enabled: bool,
+    /// Neither enabled nor an error: it was not looked at yet.
     pub error: Option<String>,
+    /// The identities it has on this machine. Rows of others wait in the store.
+    pub identities: BTreeSet<String>,
     /// Identities whose last export or apply failed, or that the harness cannot read.
     pub identity_errors: BTreeMap<String, String>,
     /// Memories per identity that were not shared: secret, malformed or too large.
@@ -175,6 +184,10 @@ pub(crate) struct AgentSync {
     foreign: tokio::sync::OnceCell<ForeignMemory>,
     /// By (harness, identity).
     exported: Mutex<BTreeMap<(&'static str, String), Exported>>,
+    /// How often the batch of an identity was halved, by (harness, identity).
+    halved: Mutex<BTreeMap<(&'static str, String), u32>>,
+    /// Harnesses whose permanent refusals were offered again since the driver started.
+    retried: Mutex<BTreeSet<&'static str>>,
     dirs: Arc<dyn DirWatch>,
     stop: watch::Receiver<bool>,
 }
@@ -195,12 +208,26 @@ impl AgentSync {
         dirs: Arc<dyn DirWatch>,
         stop: watch::Receiver<bool>,
     ) -> Self {
+        // Named from the start, so that nobody takes them for harnesses this machine does not sync.
+        {
+            let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
+            for port in &ports {
+                if !status.harnesses.iter().any(|h| h.harness == port.harness()) {
+                    status.harnesses.push(HarnessStatus {
+                        harness: port.harness().to_owned(),
+                        ..HarnessStatus::default()
+                    });
+                }
+            }
+        }
         Self {
             bot,
             shared,
             ports,
             foreign: tokio::sync::OnceCell::new(),
             exported: Mutex::default(),
+            halved: Mutex::default(),
+            retried: Mutex::default(),
             dirs,
             stop,
         }
@@ -316,7 +343,13 @@ impl AgentSync {
         }
         let listed = port.identities(&self.bot).await?;
         next.identity_errors = listed.unreadable;
-        sync::retry_refused(&self.shared.store, &self.bot, port.harness())
+        next.identities = listed.identities.iter().map(|i| i.key.clone()).collect();
+        let first = self
+            .retried
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(port.harness());
+        sync::retry_refused(&self.shared.store, &self.bot, port.harness(), first)
             .await
             .map_err(stored)?;
         let mut moved = false;
@@ -391,6 +424,14 @@ impl AgentSync {
                     },
                 );
         }
+        let batch = (harness, identity.key.clone());
+        let halved = self
+            .halved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&batch)
+            .copied()
+            .unwrap_or_default();
         while !self.stopped() {
             let rows = sync::pending_rows(
                 &self.shared.store,
@@ -398,14 +439,23 @@ impl AgentSync {
                 harness,
                 &identity.key,
                 foreign,
-                APPLY_BATCH_BYTES,
+                APPLY_BATCH_ROWS >> halved,
+                APPLY_BATCH_BYTES >> halved,
             )
             .await
             .map_err(stored)?;
             if rows.is_empty() {
                 break;
             }
-            let outcomes = port.apply(&identity.key, &rows).await?;
+            let outcomes = port.apply(&identity.key, &rows).await.inspect_err(|error| {
+                // One row is a batch that cannot shrink.
+                if error.code == TIMED_OUT && rows.len() > 1 {
+                    self.halved
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(batch.clone(), halved + 1);
+                }
+            })?;
             if outcomes.len() != rows.len() {
                 return Err(PortError::new(
                     "INVALID_ANSWER",

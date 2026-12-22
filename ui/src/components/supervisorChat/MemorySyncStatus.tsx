@@ -53,8 +53,12 @@ function linesOf({ status, agentMemory = [] }: MemorySync): IdentityLine[] {
       ...(counts.withheld ? [COPY.withheld(counts.withheld)] : []),
       ...(leftOut ? [COPY.leftOut(leftOut)] : []),
     ];
-    const notes = [...problems, ...(counts.pending ? [COPY.pending(counts.pending)] : [])];
-    const resting = report?.enabled ? COPY.synced : COPY.notSynced;
+    // Rows of a project that has no memory here wait until it does.
+    const elsewhere = report?.enabled && !report.identities.includes(identityKey);
+    const pending = elsewhere ? COPY.waiting : COPY.pending;
+    const notes = [...problems, ...(counts.pending ? [pending(counts.pending)] : [])];
+    const unchecked = report && !report.enabled && !report.error;
+    const resting = report?.enabled ? COPY.synced : unchecked ? COPY.checking : COPY.notSynced;
     return { key, name: `${identityKey} · ${harness}`, notes: notes.length > 0 ? notes : [resting], settled: problems.length === 0 };
   });
 }

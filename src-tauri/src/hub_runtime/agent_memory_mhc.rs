@@ -15,7 +15,9 @@ use ferryx_hub::sync::{AgentExport, AgentMemoryKey, AgentMemoryRow, Ancestor, Ro
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
+use super::agent_memory::{
+    AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity, TIMED_OUT,
+};
 use super::omo_memory::{scope_includes_agent, OmoMemoryScope};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -98,7 +100,10 @@ fn run_mhc(cwd: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<Vec<u8>,
         Ok(Ok(bytes)) if bytes.len() as u64 <= MAX_OUTPUT_BYTES => Ok(bytes),
         Ok(Ok(_)) => Err(failed("answered more than 64 MiB".into())),
         Ok(Err(error)) => Err(failed(format!("could not be read: {}", error.kind()))),
-        Err(_) => Err(failed(format!("took over {} s", TIMEOUT.as_secs()))),
+        Err(_) => Err(PortError::new(
+            TIMED_OUT,
+            format!("mhc memory {what} took over {} s", TIMEOUT.as_secs()),
+        )),
     };
     if output.is_err() {
         // It may have ended on its own in the meantime; the wait below reaps it either way.
@@ -197,6 +202,15 @@ struct ApplyInput<'a> {
 #[derive(Deserialize)]
 struct Applied {
     outcomes: Vec<Outcome>,
+    refused: Vec<RefusedRow>,
+}
+
+#[derive(Deserialize)]
+struct RefusedRow {
+    kind: Option<String>,
+    key: String,
+    #[serde(default)]
+    permanent: bool,
 }
 
 #[derive(Deserialize)]
@@ -406,10 +420,19 @@ impl AgentMemoryPort for MhcPort {
                     .outcomes
                     .iter()
                     .find(|outcome| outcome.kind == row.id.kind && outcome.key == row.id.key)
-                    .map_or(RowOutcome::Refused, |outcome| RowOutcome::Landed {
-                        holds: outcome.holds_sha256.clone(),
-                        contains: outcome.contains,
-                    })
+                    .map_or_else(
+                        || RowOutcome::Refused {
+                            permanent: applied.refused.iter().any(|refused| {
+                                refused.permanent
+                                    && refused.kind.as_ref() == Some(&row.id.kind)
+                                    && refused.key == row.id.key
+                            }),
+                        },
+                        |outcome| RowOutcome::Landed {
+                            holds: outcome.holds_sha256.clone(),
+                            contains: outcome.contains,
+                        },
+                    )
             })
             .collect())
     }

@@ -1217,6 +1217,18 @@ async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
         status().store_error.as_ref().map(|e| e.code.as_str()),
         Some("SUPERVISORS_FILE_CORRUPT")
     );
+    // The memory panel learns why it is empty.
+    let shown = backend
+        .run(ChatOp::QueryMemories {
+            query: MemoryQuery::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(shown["memories"], json!([]));
+    assert_eq!(
+        shown["sync"]["status"]["storeError"]["code"],
+        "SUPERVISORS_FILE_CORRUPT"
+    );
     let refused = backend
         .apply_exchange(MemoryExchangeRequest {
             from_machine_id: "peer".into(),

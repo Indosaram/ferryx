@@ -287,8 +287,11 @@ export type OutboxList = { readonly machineId: string; readonly entries: readonl
 /** One agent harness's memory sync on the answering machine; `error` reads `CODE: message`. */
 export type MemorySyncHarness = {
   readonly harness: string;
+  /** False without an error: not looked at yet. */
   readonly enabled: boolean;
   readonly error: string | null;
+  /** The memory identities this machine has; rows of others wait here. */
+  readonly identities: readonly string[];
   /** Memory identities that could not be read, exported or applied. */
   readonly identityErrors: Readonly<Record<string, string>>;
   /** Memories per identity that are not shared: secret, malformed or too large. */

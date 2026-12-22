@@ -1037,6 +1037,13 @@ pub(crate) struct StoreMemoryBackend;
 #[async_trait]
 impl MemoryBackend for StoreMemoryBackend {
     async fn run(&self, op: ChatOp) -> Result<Value, RequestFailure> {
+        // Without a store the panel still shows why.
+        if matches!(op, ChatOp::QueryMemories { .. })
+            && super::admitted_is_hosted()
+            && status().store_error.is_some()
+        {
+            return Ok(json!({ "memories": [], "sync": snapshot().await }));
+        }
         // A request that lost its bot must not reach the next bot's store.
         let Some(bot) = active_bot().filter(|_| super::admitted_is_hosted()) else {
             return Err(RequestFailure::new(

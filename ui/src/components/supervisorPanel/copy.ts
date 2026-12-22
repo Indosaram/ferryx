@@ -39,9 +39,10 @@ export const MEMORY_SYNC_COPY = {
   title: 'Agent memory sync',
   holderOffline: "Waiting: the supervisor's computer is offline.",
   holderOutdated: "Update Ferryx on the supervisor's computer to sync memory.",
-  storeError: 'Memory is not syncing on this computer.',
+  storeError: 'Memory could not be opened on this computer, so it does not sync.',
   synced: 'Synced',
   notSynced: 'Not synced',
+  checking: 'Checking…',
   unreadable: 'Could not be synced',
   harnessTooOld: (harness: string) => `Update ${harness} to sync its memory.`,
   harnessMissing: (harness: string) => `${harness} is not installed on this computer.`,
@@ -51,8 +52,9 @@ export const MEMORY_SYNC_COPY = {
   holderUnsupported: (harness: string) => `The supervisor's computer does not sync ${harness} memory yet.`,
   conflicts: (count: number) => `${count} ${count === 1 ? 'conflict' : 'conflicts'} to resolve`,
   pending: (count: number) => `${count} arriving`,
+  waiting: (count: number) => `${count} waiting: this computer has no memory of this project yet`,
   refused: (count: number) => `${count} refused`,
-  withheld: (count: number) => `${count} kept out: from another supervisor`,
+  withheld: (count: number) => `${count} not shared here: memory stays with the supervisor it first synced with`,
   leftOut: (count: number) => `${count} not shared: secret, too large or unreadable`,
 } as const;
 

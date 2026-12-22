@@ -200,7 +200,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
           <p role="alert" data-testid="memory-load-error" className={cn("py-2 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
             {load.message}
           </p>
-        ) : load.memories.length === 0 ? (
+        ) : sync?.status.storeError ? null : load.memories.length === 0 ? (
           <p data-testid="memory-empty" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
             {search.trim() ? "No memories match this search." : "No memories remembered yet."}
           </p>
