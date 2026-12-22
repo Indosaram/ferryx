@@ -52,7 +52,17 @@ import { isStandbyRole } from "../../lib/supervisorModel";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
 import type { PanelState } from "./usePhonePanel";
 
-export const NO_HUB_HOST_MESSAGE = "No computer is ready to run the supervisor. Open Ferryx on the computer you want, then try again.";
+const NO_HUB_HOST_MESSAGE = "No computer is ready to run the supervisor. Open Ferryx on the computer you want, then try again.";
+/**
+ * Why there is nobody to talk to. A supervisor that runs on a computer this phone cannot reach
+ * is named: asking to open Ferryx on "the computer you want" would send the person elsewhere.
+ */
+export function noHubHostMessage(holder: { readonly label: string } | null, machines: readonly SupervisorMachineView[]): string {
+  const named = machines.find((machine) => isStandbyRole(machine.snapshot?.hub.role) && machine.snapshot?.hub.holderMachineId)?.snapshot?.hub;
+  const label = holder?.label ?? machines.find((machine) => machine.machineId === named?.holderMachineId)?.label ?? named?.holderLabel;
+  return label ? `The supervisor runs on ${label}, which isn't answering right now. It will show up here when it does.` : NO_HUB_HOST_MESSAGE;
+}
+
 export const SEVERAL_HUB_HOSTS_MESSAGE = "More than one computer could run the supervisor. Turn it on from the computer you want to use.";
 
 /**

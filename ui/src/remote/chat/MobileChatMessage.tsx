@@ -98,6 +98,16 @@ export interface MobileChatMessageProps {
   onCiteSelection?: (citation: CiteSelection) => void;
   /** Screen reader announcements for the live turn; absent announces nothing. */
   announceLevel?: AnnounceLevel;
+  /** Custom node rendered in place of a normal bubble/prose turn (e.g. inline feed events or queued rows). */
+  customContent?: React.ReactNode;
+  /** Optional header rendered above the turn body (e.g. speaker/status row). */
+  headerSlot?: React.ReactNode;
+  /** Optional footer rendered below the turn body and action bar (e.g. runtime stamp, turn error). */
+  footerSlot?: React.ReactNode;
+  /** Optional test id for the outer turn element. */
+  turnTestId?: string;
+  /** Optional status attribute on the outer turn element (e.g. running/completed/error). */
+  turnStatus?: string;
 }
 
 /**
@@ -173,6 +183,11 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   onCopyImage,
   onCiteSelection,
   announceLevel,
+  customContent,
+  headerSlot,
+  footerSlot,
+  turnTestId,
+  turnStatus,
   className,
 }) => {
   const dc = chatDensityClasses(useChatDensity());
@@ -350,12 +365,27 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     );
   }
 
+  if (customContent !== undefined) {
+    return (
+      <div
+        data-testid={turnTestId}
+        data-status={turnStatus}
+        className={cn("min-w-0 w-full", className)}
+      >
+        {customContent}
+      </div>
+    );
+  }
+
   if (isUser) {
     return (
       <MarkdownLinkActionsProvider actions={linkActions}>
         <ImageActionsProvider actions={imageActions}>
           <article
             aria-label={turnLabel}
+            data-testid={turnTestId}
+            data-role={turnTestId ? role : undefined}
+            data-status={turnStatus}
             data-message-role="user"
             className={cn(
               "group/message mb-5 flex min-w-0 flex-col items-end gap-1 ml-auto",
@@ -397,6 +427,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
             </div>
             {metaRow}
             <ReferenceTurnSkills parts={richParts} />
+            {footerSlot}
           </article>
           {announcementNode}
         </ImageActionsProvider>
@@ -429,10 +460,14 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
       <ImageActionsProvider actions={imageActions}>
         <article
           ref={articleRef}
+          data-testid={turnTestId}
+          data-role={turnTestId ? role : undefined}
+          data-status={turnStatus}
           data-message-role="assistant"
           aria-label={turnLabel}
           className={cn("group/message flex flex-col items-start gap-1.5 mt-1 mb-4 w-full", className)}
         >
+          {headerSlot}
           {referenceAbandoned && (
             <ReferenceAbandonedBranchDisclosure abandoned={referenceAbandoned} />
           )}
@@ -532,6 +567,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
           )}
 
           {hasProse && !zenHideBody && metaRow}
+          {footerSlot}
         </article>
         {role === "assistant" && hasProse && !zenHideBody && (
           <AssistantSelectionToolbar

@@ -183,5 +183,30 @@ export interface MobileChatComposerProps {
   readonly showDictionaryHints?: boolean;
   /** Compact harness/model trigger rendered beside mic/send inside the composer pill. */
   readonly harnessTrigger?: React.ReactNode;
+  /** Extra controls placed on the left side of the toolbar, right beside the attach button. */
+  readonly leftControls?: React.ReactNode;
+  /** Optional header rendered inside the composer card above the textarea (e.g. staged image chips). */
+  readonly cardHeader?: React.ReactNode;
+  /** Optional status notice rendered inside the composer card below the textarea. */
+  readonly cardNotice?: React.ReactNode;
+  /** Optional popover/overlay anchored to the composer card container. */
+  readonly cardOverlay?: React.ReactNode;
+  /** Extra disabled guard for the attach button without disabling the whole composer. */
+  readonly attachDisabled?: boolean;
+  /** Custom tooltip/label for the attach button. */
+  readonly attachTitle?: string;
+  /** Optional file `accept` filter for the hidden file input (e.g. `"image/*"`). */
+  readonly attachAccept?: string;
+  /** Disable only submission while keeping the draft editable. */
+  readonly submitDisabled?: boolean;
+  /** Show a loading spinner in the primary submit slot while a send is in flight. */
+  readonly submitting?: boolean;
+  /** Optional primary control rendered in place of Send while the draft is empty (e.g. Live voice). */
+  readonly emptyPrimaryAction?: React.ReactNode;
+  /** Override test ids when a host surface keeps an existing DOM contract. */
+  readonly inputTestId?: string;
+  readonly sendTestId?: string;
+  readonly attachTestId?: string;
+  readonly fileInputTestId?: string;
 }
 

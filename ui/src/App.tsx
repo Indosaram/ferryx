@@ -163,6 +163,7 @@ import {
 import { showNotificationPermissionHint } from "./lib/notificationPermissionHint";
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
+import { spawnFailureReason } from "./lib/recoveryReasonCopy";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
 import { StarNagCard } from "./components/star-nag/StarNagCard";
@@ -2970,12 +2971,9 @@ function WorkspaceApp({
           });
           await persistSessionStrict(activeProject.workspaceId, activeProject.repoRoot, nextState);
         },
-      }, { clearAgent: isAgent }).then(() => undefined).catch((error) => {
-        reportRuntimeError(error);
-        throw error;
-      });
+      }, { clearAgent: isAgent }).then(() => undefined);
     },
-    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, reportRuntimeError],
+    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict],
   );
 
   /**
@@ -3016,7 +3014,17 @@ function WorkspaceApp({
           },
         },
         { clearAgent, startup: startup ?? undefined },
-      ).then(() => undefined);
+      ).then(() => undefined).catch((error) => {
+        // A pane with no process reports the failure as its own state (the reducer ignores a bound one).
+        dispatchWorkspaceAction({
+          type: "SESSION_BACKEND_UNAVAILABLE",
+          sessionId,
+          backendSessionId: null,
+          spawnFailed: true,
+          reason: spawnFailureReason(toIpcError(error)),
+        });
+        throw error;
+      });
     },
     [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict],
   );
@@ -7846,6 +7854,7 @@ function WorkspaceApp({
 
       <main
         data-testid="workspace-surface"
+        data-slot="sidebar-inset"
         hidden={!workspaceSurfaceVisible}
         className={cn(
           "h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",

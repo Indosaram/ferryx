@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, BookA, ChevronDown, CornerDownRight, ListPlus, Mic, Square, Users } from "lucide-react";
+import { ArrowUp, BookA, ChevronDown, CornerDownRight, ListPlus, Loader2, Mic, Square, Users } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, type ChatDensity } from "../ChatDensityContext";
 import { DESKTOP_CHAT_SEND_CHOICES, type DesktopChatSendChoice } from "../../../lib/desktopChat";
@@ -103,6 +103,10 @@ export interface ComposerPrimaryControlsProps {
   readonly multiTargetVoice?: ComposerMultiTargetVoice;
   readonly onOpenVoiceSheet: () => void;
   readonly voiceConversation?: VoiceConversationProps;
+  readonly sendTestId?: string;
+  readonly submitting?: boolean;
+  readonly textEmpty?: boolean;
+  readonly emptyPrimaryAction?: React.ReactNode;
 }
 
 /**
@@ -137,6 +141,10 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
   multiTargetVoice,
   onOpenVoiceSheet,
   voiceConversation,
+  sendTestId = "send-button",
+  submitting = false,
+  textEmpty = false,
+  emptyPrimaryAction,
 }) => {
   const [sendMenuOpen, setSendMenuOpen] = useState(false);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -165,10 +173,29 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
   const roundAction = roundActionClass(density);
   // Without a scheduled-send menu, Send sits directly in the justify-between row, at the edge
   // opposite Stop.
-  const sendButton = (
+  const sendButton = submitting ? (
     <button
       type="button"
-      data-testid="send-button"
+      data-testid={sendTestId}
+      aria-label="Sending"
+      title="Sending"
+      disabled
+      className={cn(roundAction, "bg-chat-primary text-chat-primary-foreground opacity-60")}
+    >
+      <Loader2 aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+    </button>
+  ) : textEmpty && emptyPrimaryAction && !disabled ? (
+    <span
+      data-voice="primary"
+      className="group/voice flex shrink-0"
+      style={{ ["--voice-size" as string]: density === "desktop" ? "2rem" : "2.5rem" }}
+    >
+      {emptyPrimaryAction}
+    </span>
+  ) : (
+    <button
+      type="button"
+      data-testid={sendTestId}
       aria-label="Send message"
       title="Send message"
       disabled={!canSubmit}

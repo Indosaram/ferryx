@@ -369,6 +369,31 @@ export function parseVsCodeThemeFile(value: unknown, fallbackName?: string): Any
   };
 }
 
+export function pairVsCodeThemes(docs: ReadonlyArray<ThemeDocumentV1>): ThemeDocumentV1[] {
+  if (docs.length !== 2) return [...docs];
+  const [first, second] = docs;
+  if (first.appearance === second.appearance || first.variants || second.variants) return [...docs];
+  const stripMode = (name: string) =>
+    name.replace(/\s*[-_(]?\b(?:light|dark)\b[)]?\s*$/i, "").trim();
+  const baseName = stripMode(first.name) || first.name;
+  const secondBase = stripMode(second.name) || second.name;
+  if (baseName.toLowerCase() !== secondBase.toLowerCase()) return [...docs];
+  const primary = first.appearance === "dark" ? first : second;
+  const opposite = primary === first ? second : first;
+  const pairedId = themeIdFromName(baseName);
+  const safeId = isReservedThemeId(pairedId) ? `${pairedId}-vscode` : pairedId;
+  const mergedSyntax = primary.syntax || opposite.syntax
+    ? { ...(opposite.syntax ?? {}), ...(primary.syntax ?? {}) }
+    : undefined;
+  return [{
+    ...primary,
+    id: safeId,
+    name: baseName.slice(0, 48),
+    variants: { [opposite.appearance]: opposite.colors },
+    ...(mergedSyntax ? { syntax: mergedSyntax } : {}),
+  }];
+}
+
 export function parseAnyThemeImport(source: string, fallbackName?: string): AnyThemeImportResult {
   let raw: unknown;
   try {

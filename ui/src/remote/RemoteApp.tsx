@@ -342,7 +342,7 @@ import { usePhonePanel, type PanelActionResult } from "./supervisorPanel/usePhon
 import type { SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
 import {
   effectivePanelState,
-  NO_HUB_HOST_MESSAGE,
+  noHubHostMessage,
   panelSessionTarget,
   pickSetupHost,
   pinPanelHost,
@@ -4871,7 +4871,7 @@ export const RemoteHostConnection: React.FC<{
   const panelTurnOn = async (): Promise<PanelActionResult> => {
     if (panelHostId !== null) return phonePanel.actions.turnOn();
     if (setupHost.kind !== "host") {
-      return { ok: false, stale: false, message: setupHost.kind === "none" ? NO_HUB_HOST_MESSAGE : SEVERAL_HUB_HOSTS_MESSAGE };
+      return { ok: false, stale: false, message: setupHost.kind === "none" ? noHubHostMessage(phoneSupervisor.host, phoneSupervisor.machines) : SEVERAL_HUB_HOSTS_MESSAGE };
     }
     const result = await phoneSupervisor.startHub(setupHost.machineId);
     return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: result.message };
@@ -4889,7 +4889,7 @@ export const RemoteHostConnection: React.FC<{
     phoneLeaseNotices.push({
       key: "no-supervisor-host",
       tone: "warning",
-      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{NO_HUB_HOST_MESSAGE}</p>,
+      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{noHubHostMessage(phoneSupervisor.host, phoneSupervisor.machines)}</p>,
     });
   }
   if (phoneHome && decisionGoneAtMs !== null) {
@@ -9019,7 +9019,8 @@ export const RemoteHostConnection: React.FC<{
           });
         }}
         onCreateWorktree={() => openWorktreeDialogFor(phoneWorktreeTarget)}
-        creationError={creationError}
+        // A refused open is already explained on its own screen, with its own Try again.
+        creationError={initialAccountTarget ? null : creationError}
       />
     </WorktreesHome>
   );
