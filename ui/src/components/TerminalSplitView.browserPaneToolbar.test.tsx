@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab, LayoutState, TerminalSession, TerminalTab } from "../lib/types";
+import { setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
 
 const browserMocks = vi.hoisted(() => ({
   BROWSER_SHORTCUT_EVENT: "ferryx:browser-shortcut",
@@ -162,5 +163,27 @@ describe("browser pane drag handle keyboard activation", () => {
     fireEvent.keyDown(handle, { key: "Enter", code: "Enter" });
 
     await waitFor(() => expect(screen.getByTestId("workspace-drag-overlay")).toBeInTheDocument());
+  });
+
+  it("gates the pane-split-browser button behind advanced features", () => {
+    setAdvancedFeaturesFallbackForTests(false);
+    const { rerender } = render(
+      <TerminalSplitView
+        layout={terminalLayout()}
+        sessions={{ "session-a": terminalSession }}
+        onSplitWithBrowser={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId("pane-split-browser")).toBeNull();
+
+    setAdvancedFeaturesFallbackForTests(true);
+    rerender(
+      <TerminalSplitView
+        layout={terminalLayout()}
+        sessions={{ "session-a": terminalSession }}
+        onSplitWithBrowser={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("pane-split-browser")).toBeInTheDocument();
   });
 });

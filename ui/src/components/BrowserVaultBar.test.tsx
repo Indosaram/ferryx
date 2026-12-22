@@ -164,12 +164,14 @@ describe("BrowserVaultBar", () => {
     expect(vault.vaultMatchesForBrowser).toHaveBeenCalledTimes(2);
   });
 
-  it("shows the error code when filling fails", async () => {
+  it("shows readable text when filling fails", async () => {
     vault.vaultMatchesForBrowser.mockResolvedValue([match]);
     vault.fillVaultItem.mockRejectedValue({ code: "UNSUPPORTED_CAPABILITY", message: "no isolated world" });
     render(<BrowserVaultBar browserId="b1" url="https://example.com/login" loading={false} />);
     fireEvent.click(await screen.findByTestId("vault-fill"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("UNSUPPORTED_CAPABILITY");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This browser capability isn't supported here.");
+    expect(alert).not.toHaveTextContent("UNSUPPORTED_CAPABILITY");
   });
 
   it("stays silent when the password vault is unavailable", async () => {

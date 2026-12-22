@@ -777,6 +777,11 @@ pub enum Event {
         tab: String,
         chord: KeyChord,
     },
+    /// The page of `tab` received focus (from a click, tap, or keyboard navigation into it). An
+    /// older Ferryx host ignores the unknown line; an older engine never sends it.
+    Focused {
+        tab: String,
+    },
     /// The user asked the engine application to quit (Cmd+Q, its menu's Quit, a system quit
     /// request). The engine serves every tab of a profile and never quits on its own, so Ferryx
     /// runs its own quit, which ends its engines. Only macOS engines, which are applications of
@@ -1841,6 +1846,7 @@ impl Event {
             Self::OsrCursor { tab, cursor } => format!("osr-cursor {tab} {cursor}"),
             Self::OsrCaret { tab, rect } => format!("osr-caret {tab} {}", rect_fields(rect)),
             Self::Accelerator { tab, chord } => format!("accelerator {tab} {}", chord.token()),
+            Self::Focused { tab } => format!("focused {tab}"),
             Self::QuitRequested => "quit-requested".to_string(),
         };
         format!("{EVENT_PREFIX}{body}")
@@ -2143,6 +2149,12 @@ impl Event {
                 Some(Self::Accelerator {
                     tab: parts[0].to_string(),
                     chord: KeyChord::parse(parts[1])?,
+                })
+            }
+            "focused" => {
+                let (parts, _) = fields(rest, 1)?;
+                Some(Self::Focused {
+                    tab: parts[0].to_string(),
                 })
             }
             "quit-requested" => rest.is_empty().then_some(Self::QuitRequested),
@@ -2511,9 +2523,10 @@ mod tests {
                 reason: ClosedReason::EngineExited,
             },
             Event::Closed {
-                tab,
+                tab: tab.clone(),
                 reason: ClosedReason::Page,
             },
+            Event::Focused { tab },
             Event::QuitRequested,
         ];
         for event in events {
@@ -2988,6 +3001,18 @@ mod tests {
         assert_eq!(Command::parse("extensions 1"), None);
         assert_eq!(Event::parse("@ferryx extensions 1 2 []"), None);
         assert_eq!(Event::parse("@ferryx extensions x 1 []"), None);
+    }
+
+    #[test]
+    fn focused_event_round_trips_and_tolerates_forward_fields() {
+        let focused = Event::Focused { tab: "b1".into() };
+        assert_eq!(focused.to_line(), "@ferryx focused b1");
+        assert_eq!(Event::parse(&focused.to_line()), Some(focused.clone()));
+        assert_eq!(
+            Event::parse("@ferryx focused b1 future-flag"),
+            Some(focused)
+        );
+        assert_eq!(Event::parse("@ferryx focused"), None);
     }
 
     #[test]

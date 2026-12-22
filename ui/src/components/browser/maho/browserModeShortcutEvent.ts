@@ -10,7 +10,10 @@ import { toast } from "../../ui/sonner";
  */
 export const BROWSER_MODE_SHORTCUT_EVENT = "ferryx:browser-mode-shortcut";
 
-export type BrowserModeShortcutDetail = { action: MahoBrowserShortcutAction };
+export type BrowserModeShortcutDetail = {
+  action: MahoBrowserShortcutAction;
+  browserId?: string;
+};
 
 /**
  * The rejection handler for a browser action the user started from Maho chrome (navigate,

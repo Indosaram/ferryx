@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
 import { clearThemeDraftPreview, getThemeDraftPreview, loadAppearanceSettings, saveAppearanceSettings, setThemeDraftPreview, useAppearanceSettings } from "../lib/appearanceSettings";
 import { executePaletteOpenInSplit, planPaletteOpenInSplit } from "../lib/paletteSplit";
 import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
@@ -438,5 +439,35 @@ describe("CommandPalette", () => {
     expect(footer).toHaveTextContent("↵Apply");
     expect(footer).toHaveTextContent("EscBack");
     expect(footer).not.toHaveTextContent("Split");
+  });
+
+  it("gates Split right with browser behind advanced features", () => {
+    setAdvancedFeaturesFallbackForTests(false);
+    const { rerender } = render(
+      <CommandPalette
+        open
+        worktrees={worktrees}
+        tabs={tabs}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSplitWithBrowser={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("Split right with browser")).toBeNull();
+
+    setAdvancedFeaturesFallbackForTests(true);
+    rerender(
+      <CommandPalette
+        open
+        worktrees={worktrees}
+        tabs={tabs}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSplitWithBrowser={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Split right with browser")).toBeInTheDocument();
   });
 });

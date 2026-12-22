@@ -12,7 +12,7 @@ if (!pin) {
     process.exit(1);
 }
 
-// Resolves the live daemon endpoint the way src-tauri/src/daemon/server.rs::get_runtime_dir does:
+// Resolves the live daemon endpoint the way crates/ferryx-foundation/src/runtime_paths.rs::get_runtime_dir does:
 // FERRYX_RUNTIME_DIR wins, then /tmp/ferryx-<uid>{-dev} on unix (falling back to the pre-rename /tmp/rorca-<uid>{-dev}) or %LOCALAPPDATA%\Ferryx\runtime{,-dev}
 // on Windows. Fails with a clear message instead of a TypeError where neither applies.
 function daemonSocketPath(dev = false) {
