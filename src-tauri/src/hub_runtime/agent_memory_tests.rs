@@ -93,7 +93,11 @@ impl AgentMemoryPort for FakePort {
         }
     }
 
-    async fn export(&self, _identity: &str, cursor: Option<&str>) -> Result<AgentExport, PortError> {
+    async fn export(
+        &self,
+        _identity: &str,
+        cursor: Option<&str>,
+    ) -> Result<AgentExport, PortError> {
         self.exports.fetch_add(1, Ordering::SeqCst);
         if let Some(stop) = self.stop_in_export.lock().unwrap().take() {
             stop.send(true).unwrap();
@@ -155,16 +159,15 @@ impl Machine {
         let status = Arc::new(Mutex::new(SyncStatus::default()));
         let dirs = Arc::new(FakeWatch::default());
         let (stop, stopped) = watch::channel(false);
-        let sync = AgentSync::new(
-            bot(group),
-            store.clone(),
-            ports,
-            data_dir.to_owned(),
-            Arc::clone(&dirs) as Arc<dyn DirWatch>,
-            Arc::clone(&outgoing),
-            Arc::clone(&status),
-            stopped,
-        );
+        let shared = Shared {
+            store: store.clone(),
+            data_dir: data_dir.to_owned(),
+            outgoing: Arc::clone(&outgoing),
+            incoming: Arc::default(),
+            status: Arc::clone(&status),
+        };
+        let watch = Arc::clone(&dirs) as Arc<dyn DirWatch>;
+        let sync = AgentSync::new(bot(group), shared, ports, watch, stopped);
         Self {
             id,
             store,
@@ -255,7 +258,10 @@ async fn a_round_exports_local_changes_and_applies_a_peers_rows_once_without_an_
 
     // The holder's harness now exports the row it was given: nothing new for anyone.
     holder.sync.round().await;
-    assert!(!holder.woke_exchange().await, "an applied row was exported back");
+    assert!(
+        !holder.woke_exchange().await,
+        "an applied row was exported back"
+    );
     assert_eq!(a.exchange(&holder).await, 0);
     a.sync.round().await;
     assert!(port_a.applied().is_empty());
@@ -263,7 +269,11 @@ async fn a_round_exports_local_changes_and_applies_a_peers_rows_once_without_an_
 
     let exports = port_h.exports();
     holder.sync.round().await;
-    assert_eq!(port_h.exports(), exports, "an unmoved identity is not exported");
+    assert_eq!(
+        port_h.exports(),
+        exports,
+        "an unmoved identity is not exported"
+    );
 }
 
 #[tokio::test]
@@ -412,6 +422,8 @@ async fn rounds_run_at_start_after_a_debounce_at_once_for_peers_and_on_the_tick(
 
     // Two commits within the window are one round, counted from the first.
     changed.notify_one();
+    // The driver sees the first commit before the clock moves.
+    tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(2)).await;
     changed.notify_one();
     let first = seen.recv().await.unwrap();

@@ -333,12 +333,7 @@ impl AgentMemoryPort for MhcPort {
         let input = serde_json::to_vec(&input)
             .map_err(|_| PortError::new("INTERNAL", "the rows for mhc do not serialize"))?;
         let applied: Applied = self
-            .blocking(move |run| {
-                parse(
-                    "sync-apply",
-                    &run(&["sync-apply", "--json"], Some(input))?,
-                )
-            })
+            .blocking(move |run| parse("sync-apply", &run(&["sync-apply", "--json"], Some(input))?))
             .await?;
         // A row mhc refused has no outcome.
         Ok(rows

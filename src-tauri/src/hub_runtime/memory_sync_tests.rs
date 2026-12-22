@@ -1464,18 +1464,24 @@ async fn a_machine_in_a_group_without_a_hosted_bot_runs_its_driver_until_the_gro
         tokio::spawn(async move { wait_stop(&mut stop).await })
     })));
 
-    write_supervisors(&home, json!({ "memorySyncGroup": "alpha" }));
+    write_supervisors(
+        &home,
+        json!({ "hostedBot": null, "memorySyncGroup": "alpha" }),
+    );
     reload_active_bot().await.unwrap();
     assert_eq!(seen.try_recv(), Ok(bot("alpha")));
     reload_active_bot().await.unwrap();
-    assert!(seen.try_recv().is_err(), "the driver of the group runs already");
+    assert!(
+        seen.try_recv().is_err(),
+        "the driver of the group runs already"
+    );
 
     // Hosting the bot reaches the holder another way, so it is another driver.
     write_supervisors(&home, json!({ "hostedBot": "alpha" }));
     reload_active_bot().await.unwrap();
     assert_eq!(seen.try_recv(), Ok(bot("alpha")));
 
-    write_supervisors(&home, json!({}));
+    write_supervisors(&home, json!({ "hostedBot": null, "memorySyncGroup": null }));
     reload_active_bot().await.unwrap();
     assert!(driver_running_for(None));
     use_test_driver_starter(None);
@@ -1540,7 +1546,10 @@ async fn agent_rows_that_arrive_wake_the_agent_driver_and_other_rounds_do_not() 
 
     // The holder serves a peer.
     let backend = StoreMemoryBackend;
-    backend.apply_exchange(request("fake", Vec::new())).await.unwrap();
+    backend
+        .apply_exchange(request("fake", Vec::new()))
+        .await
+        .unwrap();
     backend
         .apply_exchange(request("other", vec![agent_row("x", "text", "mach-b")]))
         .await
@@ -1569,13 +1578,10 @@ async fn agent_rows_that_arrive_wake_the_agent_driver_and_other_rounds_do_not() 
         10,
     );
     let round = ledger.prepare("mach-holder").await.unwrap();
-    let answer = sync::apply_exchange_with(
-        &holder,
-        StoreLedger::request(&round).clone(),
-        &harnesses,
-    )
-    .await
-    .unwrap();
+    let answer =
+        sync::apply_exchange_with(&holder, StoreLedger::request(&round).clone(), &harnesses)
+            .await
+            .unwrap();
     assert_eq!(ledger.complete(round, answer).await.unwrap().applied, 1);
     assert!(woken(&agent).await);
 

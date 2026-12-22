@@ -266,9 +266,7 @@ async fn the_greater_hash_is_held_when_the_harness_says_so() {
     };
     for (local, peer) in [(contents[0], contents[1]), (contents[1], contents[0])] {
         let machine = Machine::new("a", "work").await;
-        machine
-            .export(vec![file("m1", local, None, "a", 1)])
-            .await;
+        machine.export(vec![file("m1", local, None, "a", 1)]).await;
         let hub = Machine::new("hub", "work").await;
         hub.export(vec![file("m1", peer, None, "hub", 1)]).await;
         sync(&machine, &hub).await;

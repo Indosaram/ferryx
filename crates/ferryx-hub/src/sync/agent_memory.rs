@@ -114,9 +114,7 @@ impl AgentMemoryRow {
         if looks_like_secret(&self.content) || looks_like_secret(&self.id.key) {
             return Err(Unfit::Secret);
         }
-        if self.content.len() > AGENT_ROW_MAX_BYTES
-            || self.serialized_len()? > ROW_WIRE_MAX_BYTES
-        {
+        if self.content.len() > AGENT_ROW_MAX_BYTES || self.serialized_len()? > ROW_WIRE_MAX_BYTES {
             return Err(Unfit::TooLarge);
         }
         let matches = if self.deleted {
@@ -993,12 +991,7 @@ async fn page_for(
 
 /// Stores the rows `peer` sent, each under the group and harness of this exchange. Returns how
 /// many were stored.
-async fn take(
-    tx: &mut Tx,
-    scope: Scope<'_>,
-    peer: &str,
-    rows: &[AgentMemoryRow],
-) -> Result<usize> {
+async fn take(tx: &mut Tx, scope: Scope<'_>, peer: &str, rows: &[AgentMemoryRow]) -> Result<usize> {
     let mut stored = 0;
     for row in rows {
         if row.check().is_ok()

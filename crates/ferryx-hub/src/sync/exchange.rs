@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::{
-    agent_memory, row_to_memory, sha256_hex, upsert_fts, MemoryExchangeRequest, MemoryExchangeResponse,
-    MemoryMergeResult, MemoryRow, MemoryStore, SyncedMemory,
+    agent_memory, row_to_memory, sha256_hex, upsert_fts, MemoryExchangeRequest,
+    MemoryExchangeResponse, MemoryMergeResult, MemoryRow, MemoryStore, SyncedMemory,
 };
 use crate::error::{HubError, Result};
 use crate::storage::{now_rfc3339, WriteTx};

@@ -106,9 +106,11 @@ impl HolderChannel for GroupHolderChannel {
             .gateway
             .upgrade()
             .ok_or_else(|| unreachable("this daemon is shutting down"))?;
-        let relay = state.relay_client.read().clone().ok_or_else(|| {
-            unreachable("this machine is not connected to its account relay")
-        })?;
+        let relay = state
+            .relay_client
+            .read()
+            .clone()
+            .ok_or_else(|| unreachable("this machine is not connected to its account relay"))?;
         let hosts = state
             .paired_hosts()
             .ok_or_else(|| unreachable("this daemon has no paired machines service"))?;

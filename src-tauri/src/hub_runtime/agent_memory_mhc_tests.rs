@@ -118,8 +118,7 @@ async fn identities_leave_out_other_bots_supervisors_and_move_with_head_or_a_ban
     );
     assert_eq!(
         first[0].watch,
-        [dir
-            .path()
+        [dir.path()
             .join("p-1")
             .join("repo")
             .join(".git")
@@ -164,7 +163,14 @@ async fn an_export_carries_the_cursor_both_ways() {
     assert_eq!(export.rows[0].parent_sha256.as_deref(), Some("s0"));
     assert_eq!(
         calls.lock().unwrap()[0].0,
-        ["sync-export", "--identity-key", "p-1", "--json", "--since", "c1"]
+        [
+            "sync-export",
+            "--identity-key",
+            "p-1",
+            "--json",
+            "--since",
+            "c1"
+        ]
     );
     assert_eq!(
         port.export("p-1", None).await.unwrap_err().code,

@@ -120,49 +120,53 @@ pub(crate) trait DirWatch: Send + Sync {
     async fn set(&self, dirs: BTreeSet<PathBuf>);
 }
 
+/// What the agent memory driver shares with the exchange driver of the same bot.
+pub(crate) struct Shared {
+    pub store: MemoryStore,
+    /// Where the memory stores of this machine's groups are.
+    pub data_dir: PathBuf,
+    /// Wakes the exchange driver.
+    pub outgoing: Arc<Notify>,
+    /// Woken when a peer's rows were stored.
+    pub incoming: Arc<Notify>,
+    pub status: Arc<Mutex<SyncStatus>>,
+}
+
 /// The sync of one group's agent memory on this machine.
 pub(crate) struct AgentSync {
     bot: SupervisorId,
-    store: MemoryStore,
+    shared: Shared,
     ports: Vec<Arc<dyn AgentMemoryPort>>,
-    /// Where the memory stores of this machine's groups are.
-    data_dir: PathBuf,
     foreign: tokio::sync::OnceCell<ForeignMemory>,
     /// The version marker of each (harness, identity) last exported.
     exported: Mutex<BTreeMap<(&'static str, String), String>>,
     dirs: Arc<dyn DirWatch>,
-    /// Wakes the exchange driver.
-    outgoing: Arc<Notify>,
-    status: Arc<Mutex<SyncStatus>>,
     stop: watch::Receiver<bool>,
 }
 
 fn stored(error: ferryx_hub::HubError) -> PortError {
     tracing::debug!(%error, "agent memory store");
-    PortError::new("STORAGE", "the agent memory store could not be read or written")
+    PortError::new(
+        "STORAGE",
+        "the agent memory store could not be read or written",
+    )
 }
 
 impl AgentSync {
     pub(crate) fn new(
         bot: SupervisorId,
-        store: MemoryStore,
+        shared: Shared,
         ports: Vec<Arc<dyn AgentMemoryPort>>,
-        data_dir: PathBuf,
         dirs: Arc<dyn DirWatch>,
-        outgoing: Arc<Notify>,
-        status: Arc<Mutex<SyncStatus>>,
         stop: watch::Receiver<bool>,
     ) -> Self {
         Self {
             bot,
-            store,
+            shared,
             ports,
-            data_dir,
             foreign: tokio::sync::OnceCell::new(),
             exported: Mutex::default(),
             dirs,
-            outgoing,
-            status,
             stop,
         }
     }
@@ -176,7 +180,7 @@ impl AgentSync {
     async fn foreign(&self) -> Result<&ForeignMemory, PortError> {
         self.foreign
             .get_or_try_init(|| async {
-                let (data_dir, bot) = (self.data_dir.clone(), self.bot.clone());
+                let (data_dir, bot) = (self.shared.data_dir.clone(), self.bot.clone());
                 let others = crate::ipc::run_blocking(move || {
                     super::memory_sync::other_store_paths(&data_dir, &bot)
                         .map_err(crate::ipc::IpcError::internal)
@@ -185,7 +189,10 @@ impl AgentSync {
                 .map_err(|error| {
                     PortError::new(
                         "STORAGE",
-                        format!("this machine's other memory stores are unknown: {}", error.message),
+                        format!(
+                            "this machine's other memory stores are unknown: {}",
+                            error.message
+                        ),
                     )
                 })?;
                 let mut foreign = ForeignMemory::default();
@@ -194,7 +201,7 @@ impl AgentSync {
                     foreign.add(&other, &self.bot).await.map_err(stored)?;
                 }
                 for port in &self.ports {
-                    sync::retry_refused(&self.store, &self.bot, port.harness())
+                    sync::retry_refused(&self.shared.store, &self.bot, port.harness())
                         .await
                         .map_err(stored)?;
                 }
@@ -205,7 +212,7 @@ impl AgentSync {
 
     /// Records `next`; returns whether it enabled the harness.
     fn report(&self, next: HarnessStatus) -> bool {
-        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut status = self.shared.status.lock().unwrap_or_else(|e| e.into_inner());
         let known = status
             .harnesses
             .iter_mut()
@@ -225,7 +232,7 @@ impl AgentSync {
     }
 
     fn enabled(&self, harness: &str) -> bool {
-        supported(&self.status.lock().unwrap_or_else(|e| e.into_inner()))
+        supported(&self.shared.status.lock().unwrap_or_else(|e| e.into_inner()))
             .iter()
             .any(|enabled| enabled == harness)
     }
@@ -261,7 +268,7 @@ impl AgentSync {
         }
         self.dirs.set(dirs).await;
         if moved {
-            self.outgoing.notify_one();
+            self.shared.outgoing.notify_one();
         }
     }
 
@@ -287,8 +294,7 @@ impl AgentSync {
                 Ok(stored) => moved |= stored,
                 Err(error) => {
                     tracing::debug!(harness = port.harness(), identity = %identity.key, %error, "agent memory identity not synced");
-                    next.identity_errors
-                        .insert(identity.key, error.to_string());
+                    next.identity_errors.insert(identity.key, error.to_string());
                 }
             }
         }
@@ -311,12 +317,12 @@ impl AgentSync {
             .cloned();
         let mut moved = false;
         if identity.version.is_none() || identity.version != seen {
-            let cursor = sync::export_cursor(&self.store, &self.bot, harness, &identity.key)
+            let cursor = sync::export_cursor(&self.shared.store, &self.bot, harness, &identity.key)
                 .await
                 .map_err(stored)?;
             let export = port.export(&identity.key, cursor.as_deref()).await?;
             let report = sync::append_export(
-                &self.store,
+                &self.shared.store,
                 &self.bot,
                 harness,
                 &identity.key,
@@ -338,7 +344,7 @@ impl AgentSync {
         }
         while !self.stopped() {
             let rows = sync::pending_rows(
-                &self.store,
+                &self.shared.store,
                 &self.bot,
                 harness,
                 &identity.key,
@@ -358,7 +364,7 @@ impl AgentSync {
                 ));
             }
             let outcomes: Vec<_> = rows.into_iter().zip(outcomes).collect();
-            sync::record_outcomes(&self.store, &self.bot, harness, &outcomes)
+            sync::record_outcomes(&self.shared.store, &self.bot, harness, &outcomes)
                 .await
                 .map_err(stored)?;
         }
@@ -505,15 +511,6 @@ fn ports(home: &Path) -> Vec<Arc<dyn AgentMemoryPort>> {
     vec![Arc::new(super::agent_memory_mhc::MhcPort::new(home))]
 }
 
-/// What [`run_for`] shares with the exchange driver of the same bot.
-pub(super) struct Shared {
-    pub store: MemoryStore,
-    pub data_dir: PathBuf,
-    pub outgoing: Arc<Notify>,
-    pub incoming: Arc<Notify>,
-    pub status: Arc<Mutex<SyncStatus>>,
-}
-
 /// The agent memory driver of `bot`, until `stop`.
 pub(super) async fn run_for(bot: SupervisorId, shared: Shared, stop: watch::Receiver<bool>) {
     let Some(home) = ferryx_hub::hub_env::home_dir() else {
@@ -521,17 +518,10 @@ pub(super) async fn run_for(bot: SupervisorId, shared: Shared, stop: watch::Rece
         return;
     };
     let changed = Arc::new(Notify::new());
-    let sync = AgentSync::new(
-        bot,
-        shared.store,
-        ports(&home),
-        shared.data_dir,
-        Arc::new(NotifyWatch::new(Arc::clone(&changed))),
-        shared.outgoing,
-        shared.status,
-        stop.clone(),
-    );
-    run(&sync, changed, shared.incoming, stop).await;
+    let incoming = Arc::clone(&shared.incoming);
+    let dirs = Arc::new(NotifyWatch::new(Arc::clone(&changed)));
+    let sync = AgentSync::new(bot, shared, ports(&home), dirs, stop.clone());
+    run(&sync, changed, incoming, stop).await;
 }
 
 #[cfg(test)]

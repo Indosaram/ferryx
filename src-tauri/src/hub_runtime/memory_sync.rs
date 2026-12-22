@@ -53,8 +53,8 @@ use tokio::time::Instant;
 
 use super::agent_memory::{supported, HarnessStatus};
 use super::chat_seams::{HolderChannel, LinkHolderChannel, MemoryBackend};
-use super::holder_forward::HolderCall;
 use super::group_holder::GroupHolderChannel;
+use super::holder_forward::HolderCall;
 use super::holder_link::Holder;
 use crate::remote::state::RemoteGatewayState;
 
@@ -157,8 +157,7 @@ static ACTIVE_BOT: LazyLock<RwLock<Option<SupervisorId>>> = LazyLock::new(RwLock
 static OPENING: LazyLock<Arc<tokio::sync::Mutex<()>>> =
     LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 #[cfg(not(test))]
-static LOCAL_WRITES: LazyLock<Mutex<BTreeMap<SupervisorId, Wakes>>> =
-    LazyLock::new(Mutex::default);
+static LOCAL_WRITES: LazyLock<Mutex<BTreeMap<SupervisorId, Wakes>>> = LazyLock::new(Mutex::default);
 #[cfg(not(test))]
 static STATUSES: LazyLock<Mutex<BTreeMap<SupervisorId, Arc<Mutex<SyncStatus>>>>> =
     LazyLock::new(Mutex::default);
@@ -182,7 +181,7 @@ thread_local! {
     static STATUSES: std::cell::RefCell<BTreeMap<SupervisorId, Arc<Mutex<SyncStatus>>>> =
         const { std::cell::RefCell::new(BTreeMap::new()) };
     static INACTIVE_STATUS: std::cell::RefCell<SyncStatus> =
-        const { std::cell::RefCell::new(SyncStatus::new()) };
+        std::cell::RefCell::new(SyncStatus::default());
     static DRIVER: std::cell::RefCell<Option<RunningDriver>> =
         const { std::cell::RefCell::new(None) };
     static GATEWAY: std::cell::RefCell<Option<std::sync::Weak<RemoteGatewayState>>> =
@@ -452,8 +451,8 @@ fn driver_running_for(bot: Option<(&SupervisorId, bool)>) -> bool {
             match (borrow.as_ref(), bot) {
                 (None, None) => true,
                 (Some(driver), Some((bot, hosted))) => {
-                &driver.bot == bot && driver.hosted == hosted && !driver.done.is_finished()
-            }
+                    &driver.bot == bot && driver.hosted == hosted && !driver.done.is_finished()
+                }
                 _ => false,
             }
         })
@@ -536,7 +535,10 @@ pub(super) fn other_store_paths(
         let name = entry.file_name();
         let store = name
             .to_str()
-            .and_then(|name| name.strip_prefix("supervisor-memory")?.strip_suffix(".sqlite"))
+            .and_then(|name| {
+                name.strip_prefix("supervisor-memory")?
+                    .strip_suffix(".sqlite")
+            })
             .is_some_and(|id| id.is_empty() || id.starts_with('-'));
         if store && name != own.as_str() {
             others.push(entry.path());
@@ -918,17 +920,6 @@ pub(crate) struct SyncStatus {
     pub harnesses: Vec<HarnessStatus>,
 }
 
-impl SyncStatus {
-    const fn new() -> Self {
-        Self {
-            holder_outdated: None,
-            store_error: None,
-            holder_offline: false,
-            harnesses: Vec::new(),
-        }
-    }
-}
-
 /// Why this machine's memory store is not open (a `RequestFailure`'s code and message).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1075,7 +1066,11 @@ impl MemoryBackend for StoreMemoryBackend {
         let mut answer = sync::apply_exchange_with(&store, request, &harnesses)
             .await
             .map_err(hub_failure)?;
-        if answer.agent_memory.as_ref().is_some_and(|agent| agent.applied() > 0) {
+        if answer
+            .agent_memory
+            .as_ref()
+            .is_some_and(|agent| agent.applied() > 0)
+        {
             wakes_for(&bot).agent.notify_one();
         }
         answer.supervisor_id = Some(bot.as_str().to_owned());

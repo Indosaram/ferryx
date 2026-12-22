@@ -46,9 +46,9 @@ pub use agent_memory::{
     AGENT_ROW_MAX_BYTES,
 };
 pub use exchange::{
-    apply_exchange, apply_exchange_with, complete_exchange, import_from_hub, list_sync_peers, prepare_exchange,
-    prepare_exchange_for, record_exchange_failure, ExchangeOutcome, MemorySyncPeer,
-    PreparedExchange, EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
+    apply_exchange, apply_exchange_with, complete_exchange, import_from_hub, list_sync_peers,
+    prepare_exchange, prepare_exchange_for, record_exchange_failure, ExchangeOutcome,
+    MemorySyncPeer, PreparedExchange, EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
 };
 
 /// Most bytes one memory's text (content, project binding and thread id together) may hold.
