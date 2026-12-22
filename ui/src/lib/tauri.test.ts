@@ -1173,7 +1173,8 @@ describe("dispatchNotification", () => {
     await dispatchNotification(payload);
     expect(core.invoke).toHaveBeenCalledWith("cmd_notification_dispatch", {
       request: payload,
-      order: expect.any(Number),
+      pageGeneration: expect.any(Number),
+      clientSeq: expect.any(Number),
     });
   });
 
@@ -1182,14 +1183,14 @@ describe("dispatchNotification", () => {
     core.invoke.mockClear();
     core.isTauri.mockReturnValue(true);
     const target = { workspaceId: "w", sessionId: "s" };
-    // Same clock reading for both: the order must still be strict.
-    const clock = vi.spyOn(performance, "now").mockReturnValue(1);
     const dispatched = dispatchNotification({ source: "agent-task-complete", target });
     const recalled = withdrawNotification(target);
     await Promise.all([dispatched, recalled]);
-    clock.mockRestore();
-    const [first, second] = core.invoke.mock.calls.map(([, args]) => (args as { order: number }).order);
-    expect(second).toBeGreaterThan(first);
+    const [first, second] = core.invoke.mock.calls.map(
+      ([, args]) => args as { pageGeneration: number; clientSeq: number },
+    );
+    expect(second.pageGeneration).toBe(first.pageGeneration);
+    expect(second.clientSeq).toBeGreaterThan(first.clientSeq);
   });
 });
 

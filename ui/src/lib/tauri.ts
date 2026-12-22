@@ -1949,22 +1949,10 @@ export async function setDirectAutoTrustDisabled(disabled: boolean): Promise<Dir
 }
 
 
-let lastNotificationOrder = 0;
-
-/**
- * When a banner or its recall was asked for, in microseconds: strictly increasing within a page and
- * comparable across windows. Rust orders by it, since it may poll the two commands in either order.
- */
-function takeNotificationOrder(): number {
-  const now = Math.round((performance.timeOrigin + performance.now()) * 1000);
-  lastNotificationOrder = Math.max(lastNotificationOrder + 1, now);
-  return lastNotificationOrder;
-}
-
 export async function dispatchNotification(req: import('./types').DispatchNotificationArgs): Promise<import('./types').DispatchNotificationResult> {
   return invokeCommand<import('./types').DispatchNotificationResult>('cmd_notification_dispatch', {
     request: req,
-    order: takeNotificationOrder(),
+    ...takePageStamp(),
   });
 }
 
@@ -1974,7 +1962,7 @@ export async function dispatchNotification(req: import('./types').DispatchNotifi
  */
 export async function withdrawNotification(target: import('./types').NotificationTarget): Promise<void> {
   if (!isTauri()) return;
-  await invokeCommand<void>('cmd_notification_withdraw', { target, order: takeNotificationOrder() });
+  await invokeCommand<void>('cmd_notification_withdraw', { target, ...takePageStamp() });
 }
 
 /**
@@ -2091,16 +2079,23 @@ export function normalizeBadgeCount(count: number): number {
 
 /** This window's badge write order, stamped at send: the backend drops a write not newer than
  * the last one from the same window, since invokes may arrive in any order. */
-let badgeClientSeq = 0;
-let badgePageGeneration: number | undefined;
+let pageClientSeq = 0;
+let pageGeneration: number | undefined;
 
 /** A number above every earlier page's, so the backend drops a replaced page's late writes without
  * relying on the wall clock. Web storage outlives reloads and window rebuilds and is updated
  * synchronously; an earlier page is gone by the time a later one takes its number. */
-function takeBadgePageGeneration(): number {
+function takePageGeneration(): number {
   const generation = (Number(window.localStorage.getItem(BADGE_PAGE_GENERATION_STORAGE_KEY)) || 0) + 1;
   window.localStorage.setItem(BADGE_PAGE_GENERATION_STORAGE_KEY, String(generation));
   return generation;
+}
+
+/** This page's own order of a backend write. Rust compares it only with the same page's stamps. */
+function takePageStamp(): { pageGeneration: number; clientSeq: number } {
+  pageGeneration ??= takePageGeneration();
+  pageClientSeq += 1;
+  return { pageGeneration, clientSeq: pageClientSeq };
 }
 
 /** Sends this window's attention count; the backend shows the badge leader's newest count. */
@@ -2109,12 +2104,9 @@ export async function setBadgeCount(count: number): Promise<SetBadgeCountResult 
   if (!isTauri()) {
     return { supported: false, count: normalizedCount };
   }
-  badgePageGeneration ??= takeBadgePageGeneration();
-  badgeClientSeq += 1;
   return invokeCommand("cmd_notification_set_badge_count", {
     count: normalizedCount,
-    pageGeneration: badgePageGeneration,
-    clientSeq: badgeClientSeq,
+    ...takePageStamp(),
   });
 }
 

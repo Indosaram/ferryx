@@ -22,26 +22,23 @@ const MUTANTS = {
   ],
   M2_both_withdrawn_watermark_guards_removed: [
     "NoBannerAfterWithdraw",
-    [
-      ["Stamp(o) <= Max(lastSub[o.p], lastWd[o.p])", "Stamp(o) <= lastSub[o.p]"],
-      ["superseded == lastWd[o.p] >= Stamp(o)", "superseded == FALSE"],
-    ],
+    [[String.raw`~Newer(o, lastSub[o.p]) \/ Recalled(o)`, "~Newer(o, lastSub[o.p])"], ["superseded == Recalled(o)", "superseded == FALSE"]],
   ],
-  M3_stale_recall_applies: ["WithdrawNeverClosesNewer", [["IF lastSub[o.p] > Stamp(o)", "IF FALSE"]]],
-  // Without the lock the older-banner window also opens (NoBannerAfterWithdraw); that invariant is
-  // dropped here so the recall closing a newer banner is what gets named.
-  M11_recall_stamped_late: ["WithdrawNeverClosesNewer", [["ELSE o.s", "ELSE nextSeq"]]],
-  // A recall polled before its dispatch then lets the banner appear, and one polled late closes a
-  // newer banner; the older-banner invariant is dropped so the latter is what gets named.
-  M12_trusts_poll_order: [
-    "WithdrawNeverClosesNewer",
-    [["TrustPollOrder = FALSE", "TrustPollOrder = TRUE"], ["INVARIANT NoBannerAfterWithdraw\n", ""]],
-    "cfg",
-  ],
+  M3_stale_recall_applies: ["WithdrawNeverClosesNewer", [["IF Newer(lastSub[o.p], o)", "IF FALSE"]]],
+  // The older-banner window also opens in the next two; that invariant is dropped so the recall
+  // closing a newer banner is what gets named.
   M4_no_delivery_lock: [
     "WithdrawNeverClosesNewer",
     [["DeliveryLock = TRUE", "DeliveryLock = FALSE"], ["INVARIANT NoBannerAfterWithdraw\n", ""]],
     "cfg",
+  ],
+  M12_trusts_poll_order: [
+    "NoNewDispatchDropped",
+    [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent", "Newer(a, b) == a.q > b.q\n\nNoIntent"]],
+  ],
+  M13_compares_seq_across_pages: [
+    "NoNewDispatchDropped",
+    [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent", "Newer(a, b) == a.r > b.r\n\nNoIntent"]],
   ],
   M5_live_banner_repeated: ["NoDuplicatePerEdge", [["IF live[o.p] = o.c", "IF FALSE"]]],
   M6_primary_always_passes: [
