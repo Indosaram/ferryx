@@ -15,7 +15,7 @@ use crate::notification::{
     NotificationActivations, NotificationAudioPlayer, NotificationContent, NotificationOrderFence,
     NotificationPermissionRequestDto, NotificationPermissionStatusDto, NotificationPlatform,
     NotificationProbeResult, NotificationService, NotificationSound, NotificationTarget,
-    OpenSystemSettingsResult, PickedAudioFile, PlaySoundResult, SetBadgeCountResult,
+    OpenSystemSettingsResult, PageOrder, PickedAudioFile, PlaySoundResult, SetBadgeCountResult,
     SUPPORTED_AUDIO_EXTENSIONS,
 };
 use std::path::PathBuf;
@@ -195,14 +195,46 @@ fn notification_order_fence() -> &'static NotificationOrderFence {
 #[tauri::command]
 pub async fn cmd_notification_dispatch<R: Runtime>(
     app: AppHandle<R>,
+    window: tauri::Window<R>,
     request: DispatchNotificationRequest,
+    page_generation: Option<u64>,
+    client_seq: Option<u64>,
 ) -> Result<DispatchNotificationResult, IpcError> {
-    // Stamped here, before the blocking hop: workers start and finish in any
-    // order, so a sequence taken inside `run_blocking` would order by thread
-    // scheduling instead of by the order the frontend asked.
-    let seq = notification_order_fence().next_seq();
+    let service = service_for(&app);
+    let page = page_order(window.label(), page_generation, client_seq);
+    dispatch_ordered(service, notification_order_fence(), request, page).await
+}
+
+fn page_order(window: &str, generation: Option<u64>, seq: Option<u64>) -> Option<PageOrder> {
+    Some(PageOrder {
+        window: window.to_string(),
+        generation: generation?,
+        seq: seq?,
+    })
+}
+
+/// Command futures may first be polled in any order, so within a page its own count decides.
+async fn dispatch_ordered(
+    service: NotificationService,
+    fence: &'static NotificationOrderFence,
+    request: DispatchNotificationRequest,
+    page: Option<PageOrder>,
+) -> Result<DispatchNotificationResult, IpcError> {
+    let intent = fence.arrive(page);
+    run_blocking(move || Ok(service.dispatch_sequenced(&request, fence, intent))).await
+}
+
+async fn withdraw_ordered(
+    service: NotificationService,
+    fence: &'static NotificationOrderFence,
+    target: NotificationTarget,
+    page: Option<PageOrder>,
+) -> Result<(), IpcError> {
+    let intent = fence.arrive(page);
     run_blocking(move || {
-        Ok(service_for(&app).dispatch_sequenced(&request, notification_order_fence(), seq))
+        service
+            .withdraw_sequenced(&target, fence, intent)
+            .map_err(IpcError::internal)
     })
     .await
 }
@@ -212,22 +244,19 @@ pub async fn cmd_notification_dispatch<R: Runtime>(
 /// Called when the pane leaves the attention state the banner announced (the
 /// user is back on it) or when the frontend acknowledges the session. No
 /// permission preflight runs: the banner is already on screen, and revoking
-/// alerts later does not make it disappear. The sequence is stamped
-/// synchronously for the same reason dispatch stamps its own - the recall is
-/// ordered against the prompt it supersedes, not against whichever blocking
-/// worker happens to finish first.
+/// alerts later does not make it disappear. The recall is ordered against the
+/// prompts it supersedes by when it was asked for, as dispatch is.
 #[tauri::command]
 pub async fn cmd_notification_withdraw<R: Runtime>(
     app: AppHandle<R>,
+    window: tauri::Window<R>,
     target: NotificationTarget,
+    page_generation: Option<u64>,
+    client_seq: Option<u64>,
 ) -> Result<(), IpcError> {
-    let seq = notification_order_fence().next_seq();
-    run_blocking(move || {
-        service_for(&app)
-            .withdraw_sequenced(&target, notification_order_fence(), seq)
-            .map_err(IpcError::internal)
-    })
-    .await
+    let service = service_for(&app);
+    let page = page_order(window.label(), page_generation, client_seq);
+    withdraw_ordered(service, notification_order_fence(), target, page).await
 }
 
 /// Atomically drain every pending notification-click activation.
@@ -1723,5 +1752,69 @@ mod tests {
         assert_eq!(stale, DispatchNotificationResult::suppressed());
         assert_eq!(backend.count(), 1);
         assert_eq!(backend.withdrawn_count(), 0);
+    }
+
+    fn page(window: &str, generation: u64, seq: u64) -> Option<PageOrder> {
+        page_order(window, Some(generation), Some(seq))
+    }
+
+    fn leaked_fence() -> &'static NotificationOrderFence {
+        Box::leak(Box::default())
+    }
+
+    #[tokio::test]
+    async fn a_recall_polled_before_the_dispatch_it_recalls_still_leaves_no_banner() {
+        let backend = Arc::new(FakeBackend::default());
+        let fence = leaked_fence();
+        let target = ipc_test_target("polled-first");
+        let request = ipc_test_request(&target);
+        let service = || ipc_test_service(&backend);
+
+        // Asked: dispatch (10), recall (11). Polled: recall first.
+        let dispatch = dispatch_ordered(service(), fence, request, page("main", 1, 10));
+        let recall = withdraw_ordered(service(), fence, target, page("main", 1, 11));
+        recall.await.expect("recall");
+        let result = dispatch.await.expect("dispatch");
+
+        assert_eq!(result, DispatchNotificationResult::suppressed());
+        assert_eq!(backend.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_recall_polled_after_a_newer_dispatch_does_not_close_it() {
+        let backend = Arc::new(FakeBackend::default());
+        let fence = leaked_fence();
+        let target = ipc_test_target("polled-late");
+        let request = ipc_test_request(&target);
+        let service = || ipc_test_service(&backend);
+
+        let recall = withdraw_ordered(service(), fence, target, page("main", 1, 10));
+        let dispatch = dispatch_ordered(service(), fence, request, page("main", 1, 11));
+        assert!(dispatch.await.expect("dispatch").submitted);
+        recall.await.expect("recall");
+
+        assert_eq!(backend.count(), 1);
+        assert_eq!(backend.withdrawn_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_huge_page_sequence_never_suppresses_another_page() {
+        let backend = Arc::new(FakeBackend::default());
+        let fence = leaked_fence();
+        // Another window, a reload of the same window, and a caller without a page.
+        let later = [page("ws-b", 2, 1), page("main", 2, 1), None];
+        for (index, later) in later.into_iter().enumerate() {
+            let target = ipc_test_target(&format!("huge-{index}"));
+            let request = ipc_test_request(&target);
+            let huge = page("main", 1, u64::MAX);
+            withdraw_ordered(ipc_test_service(&backend), fence, target, huge)
+                .await
+                .expect("recall");
+            let result = dispatch_ordered(ipc_test_service(&backend), fence, request, later)
+                .await
+                .expect("dispatch");
+            assert!(result.submitted, "case {index}");
+        }
+        assert_eq!(backend.count(), 3);
     }
 }

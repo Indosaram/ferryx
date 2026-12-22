@@ -49,7 +49,7 @@ VARIABLES
 vars == <<pc, now, focused, cs, rNext, rOps, lastSub, lastWd, visible, viol>>
 
 Fresh == [grp |-> "none", lastBell |-> -1, lastCompl |-> -1, timerAt |-> -1, sent |-> 0,
-          chain |-> <<>>, pSound |-> FALSE, pDisp |-> ""]
+          pWd |-> FALSE, pSound |-> FALSE, pDisp |-> ""]
 
 Init ==
     /\ pc = 1
@@ -63,16 +63,7 @@ Init ==
     /\ visible = [p \in Panes |-> {}]
     /\ viol = [dup |-> FALSE, lost |-> FALSE, stale |-> FALSE, left |-> FALSE]
 
-\* enqueueForTarget: settled dispatches leave the head; a recall reaching the head after a newer
-\* dispatch was counted is dropped. A recall left at the head is about to call the binding.
-RECURSIVE Norm(_, _)
-Norm(ch, sent) ==
-    IF ch = <<>> THEN ch
-    ELSE IF Head(ch).k = "D" /\ Head(ch).done THEN Norm(Tail(ch), sent)
-    ELSE IF Head(ch).k = "W" /\ sent > Head(ch).n THEN Norm(Tail(ch), sent)
-    ELSE ch
-
-AwaitingWithdraw(c) == c.chain # <<>> /\ Head(c.chain).k = "W"
+AwaitingWithdraw(c) == c.pWd
 
 Quiet(c) == ~c.pSound /\ c.pDisp = "" /\ ~AwaitingWithdraw(c)
 
@@ -92,9 +83,7 @@ Viol(e) ==
      left |-> viol.left \/ (e.event = "withdraw_done" /\ e.applied /\ e.visible > 0)]
 
 \* withdrawForTarget
-WithdrawC(c) ==
-    [c EXCEPT !.timerAt = -1,
-              !.chain = Norm(Append(c.chain, [k |-> "W", n |-> c.sent, done |-> FALSE]), c.sent)]
+WithdrawC(c) == [c EXCEPT !.timerAt = -1, !.pWd = TRUE]
 
 \* handleAgentStateChange with a daemon group frame, in window w.
 FrameC(c, w, p, g, sup) ==
@@ -108,13 +97,10 @@ FrameC(c, w, p, g, sup) ==
         t == IF g # "unread" THEN -1
              ELSE IF fires THEN (IF gate THEN now + DoneSettleMs ELSE -1)
              ELSE c.timerAt
-        ch == IF left
-              THEN Norm(Append(c.chain, [k |-> "W", n |-> c.sent, done |-> FALSE]), c.sent)
-              ELSE c.chain
     IN [c EXCEPT !.grp = g,
                  !.timerAt = t,
                  !.lastCompl = IF fires THEN now ELSE c.lastCompl,
-                 !.chain = ch,
+                 !.pWd = c.pWd \/ left,
                  !.pSound = immediate,
                  !.pDisp = IF immediate THEN "agent" ELSE ""]
 
@@ -174,14 +160,7 @@ ApplyEvent(e) ==
             /\ RustUnchanged
        [] e.event = "resolve" ->
             /\ AllQuiet
-            /\ LET c == cs[e.window][e.pane] IN
-               \E i \in 1..Len(c.chain) :
-                    /\ c.chain[i].k = "D"
-                    /\ c.chain[i].n = e.n
-                    /\ ~c.chain[i].done
-                    /\ cs' = [cs EXCEPT ![e.window][e.pane] =
-                                [c EXCEPT !.chain = Norm([c.chain EXCEPT ![i].done = TRUE],
-                                                         c.sent)]]
+            /\ UNCHANGED cs
             /\ UNCHANGED <<now, focused>>
             /\ RustUnchanged
        [] e.event = "sound" ->
@@ -193,17 +172,14 @@ ApplyEvent(e) ==
             /\ LET c == cs[e.window][e.pane] IN
                /\ cs' = IF c.pSound \/ c.pDisp # e.source THEN cs ELSE [cs EXCEPT ![e.window][e.pane] =
                            [c EXCEPT !.pDisp = "",
-                                     !.sent = c.sent + 1,
-                                     !.chain = Norm(Append(c.chain, [k |-> "D", n |-> c.sent + 1,
-                                                                     done |-> ~e.held]),
-                                                    c.sent + 1)]]
+                                     !.sent = c.sent + 1]]
             /\ UNCHANGED <<now, focused>>
             /\ RustUnchanged
        [] e.event = "withdraw" ->
             /\ LET c == cs[e.window][e.pane] IN
                /\ AwaitingWithdraw(c)
                /\ cs' = [cs EXCEPT ![e.window][e.pane] =
-                           [c EXCEPT !.chain = Norm(Tail(c.chain), c.sent)]]
+                           [c EXCEPT !.pWd = FALSE]]
             /\ UNCHANGED <<now, focused>>
             /\ RustUnchanged
        [] e.event = "alloc" ->

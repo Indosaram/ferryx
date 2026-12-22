@@ -7,11 +7,11 @@
  *       handleAgentStateChange: group edges, the DONE_SETTLE_MS settle timer armed in every
  *       window and leadership asked when it fires, bell/agent suppression, leaving attention
  *       withdraws the banner; handleTerminalBell: throttle and suppression;
- *       deliverDesktopNotification / withdrawForTarget: the per-pane chain (an idle chain runs
- *       in the caller's turn) and localSeqByTarget.sent;
+ *       deliverDesktopNotification / withdrawForTarget: both invoke in the caller's turn;
  *   - ui/src/lib/notificationLeader.ts shouldNotifyForSession, over an owner that moves;
  *   - src-tauri/src/notification/service.rs NotificationOrderFence + dispatch_sequenced /
- *     withdraw_sequenced: next_seq stamped when the IPC intent is created, the two watermarks,
+ *     withdraw_sequenced: intents ordered by the page's own count, else by arrival, with
+ *     command futures polled in any order, the two watermarks,
  *     the PER-PANE delivery lock, the identical-live-banner check, and the Linux
  *     `submit_fenced` registration window, with every blocking-thread completion order.
  *
@@ -24,12 +24,9 @@
  *     seen the edge. The group and the two ages are therefore shared by the windows.
  *   - DUPLICATE_WINDOW is not timed: a repeat of the live banner is always absorbed. Windows
  *     armed by one broadcast fire within that window.
- *   - The owner may move MaxMoves times. A move that lands between the firings of two windows
- *     for one edge marks the edge `x`: without shared state the windows cannot rule out that
- *     nobody sends it, so NoMissedEdge does not claim it (NoDuplicatePerEdge still does). The
- *     same holds when the new leader was the focused window at the edge, which never arms,
- *     and when a recall queued behind one window's in-flight dispatch is stamped after another
- *     window dispatched a newer edge: the chain orders recalls only within a window.
+ *   - The owner may move MaxMoves times. NoMissedEdge skips (`x`) only a move that hands
+ *     leadership to a window that already fired while the old leader had not, or to the window
+ *     that was focused at the edge (suppressed by design: the user was looking).
  *   - Every group frame carries the daemon's group; `seen` and `working` are both "idle".
  *     The local-working cancel of a grouped frame is covered by the unit tests only.
  *   - Permission is granted; the permission-retry branch and mail notifications are out of
@@ -58,6 +55,14 @@ ASSUME Primary \in Windows
 ASSUME MaxSeq \in Nat /\ MaxMoves \in Nat
 ASSUME DeliveryLock \in BOOLEAN
 
+\* What "later" means to the user: a page's own count within it, arrival across pages.
+Later(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q
+
+\* Intent::newer_than in service.rs.
+Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q
+
+NoIntent == [w |-> NoWin, r |-> 0, q |-> 0]
+Id(o) == [w |-> o.w, r |-> o.r, q |-> o.q]
 NoEdge == [owed |-> "none", s |-> 0, n |-> 0, c |-> "bell", a |-> {}, f |-> {}, x |-> FALSE]
 
 VARIABLES
@@ -68,10 +73,11 @@ VARIABLES
     bellAge,        \* [Panes -> 0..2]
     complAge,       \* [Panes -> 0..2]
     timer,          \* [Panes -> SUBSET Windows]: windows with a settle timer armed
-    sent,           \* [Windows -> [Panes -> Nat]]: localSeqByTarget.sent
-    chain,          \* [Windows -> [Panes -> Seq(item)]]: s = 0 is a recall not yet issued
     nextSeq,        \* NotificationOrderFence.next_seq
-    ops,            \* in-flight blocking-thread operations
+    ops,            \* in-flight operations; q is the poll order of its command, 0 = not polled
+    polls,          \* commands arrived at the backend so far (the fence's arrival counter)
+    pseq,           \* [Windows -> Nat]: each page's own count of intents, unrelated across pages
+    lost,           \* a dispatch was dropped with nothing newer to justify it
     lastSub,        \* [Panes -> Nat]: last_submitted_seq
     lastWd,         \* [Panes -> Nat]: last_withdrawn_seq
     live,           \* [Panes -> Contents \cup {"none"}]: TargetFence.shown
@@ -87,20 +93,16 @@ VARIABLES
 
 envVars == <<owner, moves, focusedWin>>
 coordVars == <<grp, bellAge, complAge, timer>>
-queueVars == <<sent, chain, nextSeq, ops>>
+queueVars == <<nextSeq, ops>>
 fenceVars == <<lastSub, lastWd, live, visible, slots, lock>>
 flagVars == <<dupFlag, focusFlag, sameGroupFlag, suppressedFlag, badClose>>
-vars == <<envVars, coordVars, queueVars, fenceVars, edge, flagVars>>
+vars == <<envVars, coordVars, queueVars, polls, pseq, lost, fenceVars, edge, flagVars>>
 
 \* notificationLeader.ts shouldNotifyForSession for window w:
 \*   ownsSession || (isPrimary && !claimedByOtherWindow)
 Gate(w, p) == owner[p] = w \/ (w = Primary /\ owner[p] \in {w, NoWin})
 
-PendingAlloc ==
-    Cardinality(UNION {UNION {{<<w, p, i>> : i \in {j \in 1..Len(chain[w][p]) :
-                                                    chain[w][p][j].s = 0}} :
-                              p \in Panes} : w \in Windows})
-    + Cardinality(UNION {{<<w, p>> : w \in timer[p]} : p \in Panes})
+PendingAlloc == Cardinality(UNION {{<<w, p>> : w \in timer[p]} : p \in Panes})
 
 Budget == nextSeq + PendingAlloc <= MaxSeq
 
@@ -112,10 +114,9 @@ TypeOK ==
     /\ bellAge \in [Panes -> 0..2]
     /\ complAge \in [Panes -> 0..2]
     /\ timer \in [Panes -> SUBSET Windows]
-    /\ sent \in [Windows -> [Panes -> Nat]]
     /\ nextSeq \in Nat \ {0}
-    /\ lastSub \in [Panes -> Nat]
-    /\ lastWd \in [Panes -> Nat]
+    /\ DOMAIN lastSub = Panes
+    /\ DOMAIN lastWd = Panes
     /\ live \in [Panes -> Contents \cup {"none"}]
     /\ lock \in [Panes -> Nat]
     /\ \A o \in ops : o.k \in {"D", "W"} /\ o.p \in Panes /\ o.s \in 1..(nextSeq - 1)
@@ -128,12 +129,14 @@ Init ==
     /\ bellAge = [p \in Panes |-> 2]
     /\ complAge = [p \in Panes |-> 2]
     /\ timer = [p \in Panes |-> {}]
-    /\ sent = [w \in Windows |-> [p \in Panes |-> 0]]
-    /\ chain = [w \in Windows |-> [p \in Panes |-> <<>>]]
     /\ nextSeq = 1
     /\ ops = {}
-    /\ lastSub = [p \in Panes |-> 0]
-    /\ lastWd = [p \in Panes |-> 0]
+    /\ polls = 0
+    \* The other page is far ahead of the primary's: only a cross-page comparison could care.
+    /\ pseq = [w \in Windows |-> IF w = Primary THEN 0 ELSE 9]
+    /\ lost = FALSE
+    /\ lastSub = [p \in Panes |-> NoIntent]
+    /\ lastWd = [p \in Panes |-> {}]
     /\ live = [p \in Panes |-> "none"]
     /\ visible = [p \in Panes |-> {}]
     /\ slots = [p \in Panes |-> {}]
@@ -146,30 +149,23 @@ Init ==
     /\ badClose = FALSE
 
 \* deliverDesktopNotification in window w: cmd_notification_dispatch is invoked in the caller's
-\* turn, which stamps the fence sequence; the chain keeps a step waiting on it.
+\* turn, which stamps the fence sequence; nothing else waits on it.
 IssueDispatch(w, p, c) ==
-    /\ sent' = [sent EXCEPT ![w][p] = @ + 1]
     /\ nextSeq' = nextSeq + 1
-    /\ ops' = ops \cup {[k |-> "D", p |-> p, s |-> nextSeq, ph |-> "issued", c |-> c]}
-    /\ chain' = [chain EXCEPT ![w][p] = Append(@, [k |-> "D", n |-> sent[w][p] + 1, s |-> nextSeq])]
+    /\ ops' = ops \cup {[k |-> "D", p |-> p, s |-> nextSeq, ph |-> "issued", c |-> c, w |-> w, r |-> pseq[w] + 1, q |-> 0]}
+    /\ pseq' = [pseq EXCEPT ![w] = @ + 1]
 
-Recall(p, s) == [k |-> "W", p |-> p, s |-> s, ph |-> "issued", c |-> "bell"]
+Recall(p, s, w) == [k |-> "W", p |-> p, s |-> s, ph |-> "issued", c |-> "bell", w |-> w,
+                    r |-> pseq[w] + 1, q |-> 0]
 
-\* withdrawForTarget in every window of ws: issued at once on an idle chain, else queued.
+\* withdrawForTarget in every window of ws: invoked, and so stamped, in the request's own turn.
 EnqueueWithdraw(ws, p) ==
-    LET idle == {w \in ws : chain[w][p] = <<>>}
-        order == CHOOSE f \in [idle -> 0..(Cardinality(idle) - 1)] :
-                    \A a, b \in idle : a # b => f[a] # f[b]
+    LET order == CHOOSE f \in [ws -> 0..(Cardinality(ws) - 1)] :
+                    \A a, b \in ws : a # b => f[a] # f[b]
     IN
-    /\ chain' = [w \in Windows |->
-                  IF w \in ws
-                  THEN [chain[w] EXCEPT ![p] = Append(@, [k |-> "W", n |-> sent[w][p],
-                                                        s |-> IF w \in idle
-                                                              THEN nextSeq + order[w] ELSE 0])]
-                  ELSE chain[w]]
-    /\ nextSeq' = nextSeq + Cardinality(idle)
-    /\ ops' = ops \cup {Recall(p, nextSeq + order[w]) : w \in idle}
-    /\ UNCHANGED sent
+    /\ nextSeq' = nextSeq + Cardinality(ws)
+    /\ ops' = ops \cup {Recall(p, nextSeq + order[w], w) : w \in ws}
+    /\ pseq' = [w \in Windows |-> IF w \in ws THEN pseq[w] + 1 ELSE pseq[w]]
 
 ----------------------------------------------------------------------------
 \* Environment
@@ -195,7 +191,7 @@ Frame(p, g, sup) ==
     /\ complAge' = IF fires THEN [complAge EXCEPT ![p] = 0] ELSE complAge
     /\ IF left THEN EnqueueWithdraw(Windows, p)
        ELSE IF now # {} THEN IssueDispatch(CHOOSE w \in now : TRUE, p, g)
-       ELSE UNCHANGED queueVars
+       ELSE UNCHANGED <<queueVars, pseq>>
     /\ edge' = [edge EXCEPT ![p] =
            IF fires
            THEN IF owed \/ arm # {}
@@ -222,7 +218,7 @@ Bell(p) ==
     /\ accept
     /\ bellAge' = [bellAge EXCEPT ![p] = 0]
     /\ IF now # {} THEN IssueDispatch(CHOOSE w \in now : TRUE, p, "bell")
-       ELSE UNCHANGED queueVars
+       ELSE UNCHANGED <<queueVars, pseq>>
     /\ dupFlag' = (dupFlag \/ (now # {} /\ (timer[p] # {} \/ complAge[p] = 0)))
     /\ focusFlag' = (focusFlag \/ (\E w \in now : focusedWin = w))
     /\ UNCHANGED <<envVars, grp, complAge, timer, fenceVars, edge, sameGroupFlag,
@@ -241,7 +237,7 @@ Ack(w, p) ==
 Focus(w) ==
     /\ w # focusedWin
     /\ focusedWin' = w
-    /\ UNCHANGED <<owner, moves, coordVars, queueVars, fenceVars, edge, flagVars>>
+    /\ UNCHANGED <<owner, moves, coordVars, queueVars, pseq, fenceVars, edge, flagVars>>
 
 \* The session moves to another window's store (or to none) while things are pending.
 MoveOwner(p, o) ==
@@ -250,11 +246,15 @@ MoveOwner(p, o) ==
     /\ owner' = [owner EXCEPT ![p] = o]
     /\ moves' = moves + 1
     /\ LET leader == IF o = NoWin THEN Primary ELSE o
-           straddles == timer[p] # {} /\ timer[p] # edge[p].a
+           old == IF owner[p] = NoWin THEN Primary ELSE owner[p]
+           \* The only loss: the new leader already fired (and was not leader then) while the old
+           \* one has yet to fire. Production cannot reach it: App passes ownsSession: true, so
+           \* every window holding the session passes the gate and none of this is consulted.
+           straddles == old \in timer[p] /\ leader \in (edge[p].a \ timer[p])
        IN edge' = IF straddles \/ leader \in edge[p].f
                   THEN [edge EXCEPT ![p].x = TRUE]
                   ELSE edge
-    /\ UNCHANGED <<focusedWin, coordVars, queueVars, fenceVars, flagVars>>
+    /\ UNCHANGED <<focusedWin, coordVars, queueVars, pseq, fenceVars, flagVars>>
 
 ----------------------------------------------------------------------------
 \* Coordinator internals
@@ -268,7 +268,7 @@ Fire(w, p) ==
        THEN /\ IssueDispatch(w, p, "unread")
             /\ edge' = [edge EXCEPT ![p] = IF @.s = 0 THEN [@ EXCEPT !.s = nextSeq] ELSE @]
             /\ focusFlag' = (focusFlag \/ focusedWin = w)
-       ELSE /\ UNCHANGED <<queueVars, focusFlag>>
+       ELSE /\ UNCHANGED <<queueVars, pseq, focusFlag>>
             /\ edge' = [edge EXCEPT ![p] = IF Gate(w, p) /\ @.owed = "owed" THEN NoEdge ELSE @]
     /\ UNCHANGED <<envVars, grp, bellAge, complAge, fenceVars, dupFlag, sameGroupFlag,
                    suppressedFlag, badClose>>
@@ -276,39 +276,33 @@ Fire(w, p) ==
 BellTick(p) ==
     /\ bellAge[p] < 2
     /\ bellAge' = [bellAge EXCEPT ![p] = @ + 1]
-    /\ UNCHANGED <<envVars, grp, complAge, timer, queueVars, fenceVars, edge, flagVars>>
+    /\ UNCHANGED <<envVars, grp, complAge, timer, queueVars, pseq, fenceVars, edge, flagVars>>
 
 ComplTick(p) ==
     /\ complAge[p] < 2
     /\ complAge' = [complAge EXCEPT ![p] = IF timer[p] # {} THEN @ + 1 ELSE 2]
-    /\ UNCHANGED <<envVars, grp, bellAge, timer, queueVars, fenceVars, edge, flagVars>>
+    /\ UNCHANGED <<envVars, grp, bellAge, timer, queueVars, pseq, fenceVars, edge, flagVars>>
 
-OpDone(s) == ~\E o \in ops : o.s = s
-
-\* enqueueForTarget: the head step runs once everything before it settled. A recall reaching the
-\* head after a newer dispatch was counted is dropped: that dispatch is the recall.
-ChainStep(w, p) ==
-    /\ chain[w][p] # <<>>
-    /\ LET h == Head(chain[w][p]) IN
-       IF h.s = 0
-       THEN IF sent[w][p] > h.n
-            THEN /\ chain' = [chain EXCEPT ![w][p] = Tail(@)]
-                 /\ UNCHANGED <<nextSeq, ops, edge>>
-            ELSE /\ chain' = [chain EXCEPT ![w][p][1].s = nextSeq]
-                 /\ nextSeq' = nextSeq + 1
-                 /\ ops' = ops \cup {Recall(p, nextSeq)}
-                 \* A recall that waited behind this window's own dispatch is stamped now, so it
-                 \* also supersedes a newer dispatch another window has issued meanwhile.
-                 /\ edge' = IF edge[p].s # 0 THEN [edge EXCEPT ![p].x = TRUE] ELSE edge
-       ELSE /\ OpDone(h.s)
-            /\ chain' = [chain EXCEPT ![w][p] = Tail(@)]
-            /\ UNCHANGED <<nextSeq, ops, edge>>
-    /\ UNCHANGED <<envVars, coordVars, sent, fenceVars, flagVars>>
 
 ----------------------------------------------------------------------------
 \* Rust NotificationOrderFence on blocking threads, any completion order
 
 LockFree(p) == ~DeliveryLock \/ lock[p] = 0
+
+\* A command arrives when its future is first polled, in any order.
+Poll(o) ==
+    /\ o.q = 0
+    /\ polls' = polls + 1
+    /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.q = polls + 1]}
+    \* Across pages only arrival orders intents (no shared clock exists). So another window's
+    \* command asked before the edge's dispatch but arriving after it wins; NoMissedEdge skips
+    \* exactly that. The window is the delivery delay between two webviews' invocations.
+    /\ edge' = IF \E d \in ops : d.p = o.p /\ d.s = edge[o.p].s /\ d.q # 0 /\ d.w # o.w /\ o.s < d.s
+               THEN [edge EXCEPT ![o.p].x = TRUE]
+               ELSE edge
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, fenceVars, flagVars>>
+
+Recalled(o) == \E x \in lastWd[o.p] : Newer(x, o)
 
 \* Any banner for the pane at least as new as the edge's dispatch discharges it: a later bell that
 \* overtakes a not-yet-delivered completion is what the user sees instead. Only the edge's own
@@ -319,77 +313,87 @@ Owes(p, o) == edge[p].owed # "none" /\ edge[p].s # 0 /\ o.s >= edge[p].s
 \* identical banner already on screen.
 Claim(o) ==
     /\ o.k = "D"
-    /\ o.ph = "issued"
+    /\ o.ph = "issued" /\ o.q # 0
     /\ LockFree(o.p)
-    /\ IF o.s <= Max(lastSub[o.p], lastWd[o.p])
+    /\ IF ~Newer(o, lastSub[o.p]) \/ Recalled(o)
        THEN /\ ops' = ops \ {o}
-            /\ UNCHANGED <<lastSub, lock, edge>>
-       ELSE /\ lastSub' = [lastSub EXCEPT ![o.p] = o.s]
+            /\ lost' = (lost \/ (~Later(lastSub[o.p], o) /\ ~\E x \in lastWd[o.p] : Later(x, o)))
+            /\ UNCHANGED <<lastSub, lock, edge, visible>>
+       ELSE /\ lastSub' = [lastSub EXCEPT ![o.p] = Id(o)]
+            /\ UNCHANGED lost
             /\ IF live[o.p] = o.c
                THEN /\ ops' = ops \ {o}
+                    \* The banner on screen now stands for this intent.
+                    /\ visible' = [visible EXCEPT ![o.p] = IF @ = {} THEN @
+                                   ELSE {[s |-> o.s, w |-> o.w, r |-> o.r, q |-> o.q]}]
                     /\ edge' = IF Owes(o.p, o) THEN [edge EXCEPT ![o.p].owed = "shown"] ELSE edge
                     /\ UNCHANGED lock
                ELSE /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.ph = "claimed"]}
                     /\ lock' = IF DeliveryLock THEN [lock EXCEPT ![o.p] = o.s] ELSE lock
-                    /\ UNCHANGED edge
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastWd, live, visible, slots, flagVars>>
+                    /\ UNCHANGED <<edge, visible>>
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lastWd, live, slots, flagVars>>
 
 \* submit_fenced (Linux): the waiter slot is registered before the banner is shown.
 Register(o) ==
     /\ o.ph = "claimed"
-    /\ slots' = [slots EXCEPT ![o.p] = @ \cup {[s |-> o.s, c |-> FALSE]}]
+    /\ slots' = [slots EXCEPT ![o.p] = @ \cup {[s |-> o.s, w |-> o.w, r |-> o.r, q |-> o.q, c |-> FALSE]}]
     /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.ph = "registered"]}
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lastWd, live, visible, lock,
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, lastSub, lastWd, live, visible, lock,
                    edge, flagVars>>
 
-\* superseded() re-check, show(), and the cancel check after show().
+\* A new banner replaces the pane's previous one (same target identifier). superseded() re-check, show(), and the cancel check after show().
 Show(o) ==
     /\ o.ph = "registered"
-    /\ LET cancelled == [s |-> o.s, c |-> TRUE] \in slots[o.p]
-           superseded == lastWd[o.p] >= o.s
+    /\ LET cancelled == \E x \in slots[o.p] : x.s = o.s /\ x.c
+           superseded == Recalled(o)
            shown == ~cancelled /\ ~superseded
        IN
        /\ slots' = [slots EXCEPT ![o.p] = {x \in @ : x.s # o.s}]
        /\ ops' = ops \ {o}
        /\ lock' = IF DeliveryLock THEN [lock EXCEPT ![o.p] = 0] ELSE lock
-       /\ visible' = IF shown THEN [visible EXCEPT ![o.p] = @ \cup {o.s}] ELSE visible
+       /\ visible' = IF shown THEN [visible EXCEPT ![o.p] = {[s |-> o.s, w |-> o.w, r |-> o.r, q |-> o.q]}] ELSE visible
        /\ live' = IF shown THEN [live EXCEPT ![o.p] = o.c] ELSE live
        /\ edge' = IF shown /\ Owes(o.p, o)
                   THEN [edge EXCEPT ![o.p].owed = "shown",
-                                       ![o.p].n = IF o.c = edge[o.p].c THEN @ + 1 ELSE @]
+                                       \* A duplicate is the same banner shown again while it is on screen. One
+                                       \* that a late cross-window command removed or replaced is announced again.
+                                       ![o.p].n = IF o.c # edge[o.p].c THEN @
+                                                  ELSE IF live[o.p] # o.c THEN 1 ELSE @ + 1]
                   ELSE edge
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lastWd, flagVars>>
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, lastSub, lastWd, flagVars>>
 
 \* backend.withdraw: closes the pane's banners and cancels its registered slots.
-CloseBanners(p, s) ==
-    /\ badClose' = (badClose \/ (\E b \in visible[p] : b > s) \/ (\E x \in slots[p] : x.s > s))
+CloseBanners(p, o) ==
+    /\ badClose' = (badClose \/ (\E b \in visible[p] : Later(b, o)) \/ (\E x \in slots[p] : Later(x, o)))
     /\ visible' = [visible EXCEPT ![p] = {}]
-    /\ slots' = [slots EXCEPT ![p] = {[s |-> x.s, c |-> TRUE] : x \in @}]
+    /\ slots' = [slots EXCEPT ![p] = {[x EXCEPT !.c = TRUE] : x \in @}]
 
 \* withdraw_sequenced: a recall older than an accepted dispatch is dropped.
+
+\* The watermark uses the stamp; CloseBanners judges against the request (o.s).
 Settle(o) ==
     /\ o.k = "W"
-    /\ o.ph = "issued"
+    /\ o.ph = "issued" /\ o.q # 0
     /\ LockFree(o.p)
-    /\ IF lastSub[o.p] > o.s
+    /\ lastWd' = [lastWd EXCEPT ![o.p] = @ \cup {Id(o)}]
+    /\ IF Newer(lastSub[o.p], o)
        THEN /\ ops' = ops \ {o}
-            /\ UNCHANGED <<lastWd, live, visible, slots, badClose>>
-       ELSE /\ lastWd' = [lastWd EXCEPT ![o.p] = Max(@, o.s)]
-            /\ live' = [live EXCEPT ![o.p] = "none"]
+            /\ UNCHANGED <<live, visible, slots, badClose>>
+       ELSE /\ live' = [live EXCEPT ![o.p] = "none"]
             /\ IF DeliveryLock
                THEN /\ ops' = ops \ {o}
-                    /\ CloseBanners(o.p, o.s)
+                    /\ CloseBanners(o.p, o)
                ELSE /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.ph = "settled"]}
                     /\ UNCHANGED <<visible, slots, badClose>>
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lock, edge, dupFlag,
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, lastSub, lock, edge, dupFlag,
                    focusFlag, sameGroupFlag, suppressedFlag>>
 
 \* Without the delivery lock the backend call runs after the watermark lock is released.
 Close(o) ==
     /\ o.ph = "settled"
     /\ ops' = ops \ {o}
-    /\ CloseBanners(o.p, o.s)
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lastWd, live, lock, edge,
+    /\ CloseBanners(o.p, o)
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, lastSub, lastWd, live, lock, edge,
                    dupFlag, focusFlag, sameGroupFlag, suppressedFlag>>
 
 RustStep == \E o \in ops : Claim(o) \/ Register(o) \/ Show(o) \/ Settle(o) \/ Close(o)
@@ -405,17 +409,23 @@ Env ==
 
 System ==
     \/ \E p \in Panes : BellTick(p) \/ ComplTick(p)
-    \/ \E w \in Windows, p \in Panes : Fire(w, p) \/ ChainStep(w, p)
+    \/ \E w \in Windows, p \in Panes : Fire(w, p)
     \/ RustStep
 
-Next == Env \/ System
+Next ==
+    \/ \E o \in ops : Poll(o)
+    \/ (Env /\ UNCHANGED <<polls, lost>>)
+    \/ (\E p \in Panes : BellTick(p) \/ ComplTick(p)) /\ UNCHANGED <<polls, lost>>
+    \/ (\E w \in Windows, p \in Panes : Fire(w, p)) /\ UNCHANGED <<polls, lost>>
+    \/ RustStep /\ UNCHANGED polls
 
-\* Each window's timer and dispatch chain advance on their own, and queued blocking-thread
+\* Each window's timer advances on their own, and queued blocking-thread
 \* operations drain.
 Fairness ==
-    /\ \A p \in Panes : WF_vars(ComplTick(p))
-    /\ \A w \in Windows, p \in Panes : WF_vars(Fire(w, p)) /\ WF_vars(ChainStep(w, p))
-    /\ WF_vars(RustStep)
+    /\ \A p \in Panes : WF_vars(ComplTick(p) /\ UNCHANGED <<polls, lost>>)
+    /\ \A w \in Windows, p \in Panes : WF_vars(Fire(w, p) /\ UNCHANGED <<polls, lost>>)
+    /\ WF_vars(RustStep /\ UNCHANGED polls)
+    /\ WF_vars(\E o \in ops : Poll(o))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -423,7 +433,10 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* Safety
 
 \* After a withdrawal settles, no banner for an older (or equal) sequence is visible.
-NoBannerAfterWithdraw == \A p \in Panes : \A s \in visible[p] : s > lastWd[p]
+NoBannerAfterWithdraw == \A p \in Panes : \A b \in visible[p] : ~\E x \in lastWd[p] : Later(x, b)
+
+\* A dispatch is dropped only for something later than it.
+NoNewDispatchDropped == ~lost
 
 \* A recall never closes the banner of a dispatch newer than itself.
 WithdrawNeverClosesNewer == ~badClose

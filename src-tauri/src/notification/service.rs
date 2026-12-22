@@ -176,27 +176,106 @@ fn target_key(target: &NotificationTarget) -> TargetKey {
     target.fence_key()
 }
 
-/// Highest sequence this fence has settled for one pane target.
-///
-/// Both counters only ever move forward, so a late stale operation is always
-/// recognised as stale and can never re-open an older window.
+/// Recalls remembered per pane before the oldest folds into [`TargetFence::floor`].
+const RECALL_PAGES: usize = 8;
+
+/// One frontend page and its own count of intents. The count means nothing to another page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageOrder {
+    pub window: String,
+    pub generation: u64,
+    pub seq: u64,
+}
+
+/// One dispatch or withdrawal: when it reached the backend, and its place within its own page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Intent {
+    pub arrival: u64,
+    pub page: Option<PageOrder>,
+}
+
+impl From<u64> for Intent {
+    fn from(arrival: u64) -> Self {
+        Self {
+            arrival,
+            page: None,
+        }
+    }
+}
+
+impl Intent {
+    fn same_page(&self, other: &Self) -> bool {
+        matches!((&self.page, &other.page), (Some(a), Some(b))
+            if a.window == b.window && a.generation == b.generation)
+    }
+
+    /// Commands of one page may arrive in any order, so its own count decides between them.
+    /// Intents of different pages, or without a page, are ordered by arrival.
+    fn newer_than(&self, other: &Self) -> bool {
+        match (&self.page, &other.page) {
+            (Some(a), Some(b)) if self.same_page(other) => a.seq > b.seq,
+            _ => self.arrival > other.arrival,
+        }
+    }
+}
+
+/// What this fence has settled for one pane target.
 #[derive(Debug, Clone, Default)]
 struct TargetFence {
-    last_submitted_seq: u64,
-    last_withdrawn_seq: u64,
+    last_submitted: Intent,
+    /// The newest withdrawal of each recent page.
+    recalls: VecDeque<Intent>,
+    /// Arrival of the newest withdrawal no longer held in `recalls`.
+    floor: u64,
     /// The banner last shown for this pane and when; cleared by a withdrawal.
     shown: Option<(NotificationContent, Instant)>,
 }
 
 impl TargetFence {
-    /// Highest sequence acted on for this target, dispatch or withdrawal.
+    fn record_recall(&mut self, recall: &Intent) {
+        let mut newest = recall.clone();
+        if let Some(at) = self.recalls.iter().position(|held| held.same_page(recall)) {
+            if let Some(held) = self.recalls.remove(at) {
+                if held.newer_than(&newest) {
+                    newest = held;
+                }
+            }
+        }
+        self.recalls.push_back(newest);
+        if self.recalls.len() > RECALL_PAGES {
+            if let Some(oldest) = self.recalls.pop_front() {
+                self.floor = self.floor.max(oldest.arrival);
+            }
+        }
+    }
+
+    fn recalled(&self, dispatch: &Intent) -> bool {
+        self.floor > dispatch.arrival
+            || self
+                .recalls
+                .iter()
+                .any(|recall| recall.newer_than(dispatch))
+    }
+
+    fn supersedes(&self, dispatch: &Intent) -> bool {
+        !dispatch.newer_than(&self.last_submitted) || self.recalled(dispatch)
+    }
+
+    fn recall_arrival(&self) -> u64 {
+        self.recalls
+            .iter()
+            .map(|recall| recall.arrival)
+            .fold(self.floor, u64::max)
+    }
+
+    /// Highest arrival acted on for this target, dispatch or withdrawal.
     fn watermark(&self) -> u64 {
-        self.last_submitted_seq.max(self.last_withdrawn_seq)
+        self.last_submitted.arrival.max(self.recall_arrival())
     }
 
     /// True while a submitted prompt has not been withdrawn yet.
     fn is_live(&self) -> bool {
-        self.last_submitted_seq > self.last_withdrawn_seq
+        self.last_submitted.arrival > 0 && !self.recalled(&self.last_submitted)
     }
 }
 
@@ -239,6 +318,14 @@ impl NotificationOrderFence {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// The intent of a command arriving now, carrying its page's own stamp if it sent one.
+    pub fn arrive(&self, page: Option<PageOrder>) -> Intent {
+        Intent {
+            arrival: self.next_seq(),
+            page,
+        }
+    }
+
     /// The delivery lock for one pane. Locks nobody holds or waits on are pruned first.
     fn delivery_lock(&self, key: &TargetKey) -> Arc<parking_lot::ReentrantMutex<()>> {
         let mut locks = self.delivery.lock();
@@ -246,27 +333,25 @@ impl NotificationOrderFence {
         Arc::clone(locks.entry(key.clone()).or_default())
     }
 
-    /// Has a withdrawal at or above `seq` already settled for `key`?
+    /// Has a withdrawal that covers `intent` already settled for `key`?
     ///
     /// Asked by a backend after it registers its banner slot and before it shows: a `true` answer
     /// means the withdrawal found no slot to close, so this dispatch has to close its own.
-    fn superseded(&self, key: &TargetKey, seq: u64) -> bool {
+    fn superseded(&self, key: &TargetKey, intent: &Intent) -> bool {
         self.targets
             .lock()
             .get(key)
-            .is_some_and(|entry| entry.last_withdrawn_seq >= seq)
+            .is_some_and(|entry| entry.recalled(intent))
     }
 
-    /// Record a withdrawal's watermark without a backend call, for tests that drive the ordering
-    /// between the fence claim and the banner registration.
+    /// Record a withdrawal without a backend call, for tests that drive the ordering between the
+    /// fence claim and the banner registration.
     #[cfg(test)]
     fn withdraw_for_test(&self, target: &NotificationTarget, seq: u64) {
         let mut targets = self.targets.lock();
         let entry = fence_entry(&mut targets, target_key(target));
-        if entry.last_submitted_seq <= seq {
-            entry.last_withdrawn_seq = entry.last_withdrawn_seq.max(seq);
-            entry.shown = None;
-        }
+        entry.record_recall(&seq.into());
+        entry.shown = None;
     }
 }
 
@@ -280,7 +365,7 @@ fn fence_entry(targets: &mut HashMap<TargetKey, TargetFence>, key: TargetKey) ->
     if !targets.contains_key(&key) && targets.len() >= FENCE_CAPACITY {
         // Withdrawal-only entries (`last_submitted_seq == 0`) stay: dropping one
         // would forget a watermark an older queued dispatch still has to lose to.
-        targets.retain(|_, entry| entry.is_live() || entry.last_submitted_seq == 0);
+        targets.retain(|_, entry| entry.is_live() || entry.last_submitted.arrival == 0);
         if targets.len() >= FENCE_CAPACITY {
             let oldest = targets
                 .iter()
@@ -493,8 +578,9 @@ impl NotificationService {
         &self,
         request: &DispatchNotificationRequest,
         fence: &NotificationOrderFence,
-        seq: u64,
+        intent: impl Into<Intent>,
     ) -> DispatchNotificationResult {
+        let intent = intent.into();
         if let Some(session_id) = Self::target_session_id(request) {
             if self.is_session_muted(session_id) {
                 return DispatchNotificationResult::muted();
@@ -505,7 +591,7 @@ impl NotificationService {
             let targets = fence.targets.lock();
             if targets
                 .get(key)
-                .is_some_and(|entry| seq <= entry.watermark())
+                .is_some_and(|entry| entry.supersedes(&intent))
             {
                 return DispatchNotificationResult::suppressed();
             }
@@ -527,10 +613,10 @@ impl NotificationService {
             // settled, and a later dispatch can never claim a lower sequence.
             let mut targets = fence.targets.lock();
             let entry = fence_entry(&mut targets, key.clone());
-            if seq <= entry.watermark() {
+            if entry.supersedes(&intent) {
                 return DispatchNotificationResult::suppressed();
             }
-            entry.last_submitted_seq = entry.last_submitted_seq.max(seq);
+            entry.last_submitted = intent.clone();
             if entry
                 .shown
                 .as_ref()
@@ -545,7 +631,7 @@ impl NotificationService {
         // slot registered after it would never be closed. The backend re-asks this once its slot
         // exists and before the banner is shown.
         let superseded = || match &key {
-            Some(key) => fence.superseded(key, seq),
+            Some(key) => fence.superseded(key, &intent),
             None => false,
         };
 
@@ -554,7 +640,7 @@ impl NotificationService {
                 if let Some(key) = &key {
                     let mut targets = fence.targets.lock();
                     if let Some(entry) = targets.get_mut(key) {
-                        if entry.last_withdrawn_seq < seq {
+                        if !entry.recalled(&intent) {
                             entry.shown = Some((content.clone(), Instant::now()));
                         }
                     }
@@ -578,8 +664,9 @@ impl NotificationService {
         &self,
         target: &NotificationTarget,
         fence: &NotificationOrderFence,
-        seq: u64,
+        intent: impl Into<Intent>,
     ) -> Result<(), String> {
+        let intent = intent.into();
         // Held through the backend call: a dispatch claimed after this withdrawal settled shows
         // only once the pane is closed, so this recall can never delete the newer banner.
         let key = target_key(target);
@@ -588,10 +675,11 @@ impl NotificationService {
         {
             let mut targets = fence.targets.lock();
             let entry = fence_entry(&mut targets, key);
-            if entry.last_submitted_seq > seq {
+            // Recorded even when the live banner is newer: an older dispatch may still arrive.
+            entry.record_recall(&intent);
+            if entry.last_submitted.newer_than(&intent) {
                 return Ok(());
             }
-            entry.last_withdrawn_seq = entry.last_withdrawn_seq.max(seq);
             entry.shown = None;
         }
         self.backend.withdraw(target)
@@ -1357,8 +1445,9 @@ mod tests {
             targets.insert(
                 key,
                 TargetFence {
-                    last_submitted_seq: index as u64 + 1,
-                    last_withdrawn_seq: index as u64 + 1,
+                    last_submitted: Intent::from(index as u64 + 1),
+                    recalls: VecDeque::from([Intent::from(index as u64 + 2)]),
+                    floor: 0,
                     shown: None,
                 },
             );
@@ -1367,15 +1456,16 @@ mod tests {
         targets.insert(
             live_key.clone(),
             TargetFence {
-                last_submitted_seq: 1,
-                last_withdrawn_seq: 0,
+                last_submitted: Intent::from(1),
+                recalls: VecDeque::new(),
+                floor: 0,
                 shown: None,
             },
         );
 
         let entry = fence_entry(&mut targets, ("ws-new".to_string(), "fe".to_string()));
 
-        assert_eq!(entry.last_submitted_seq, 0);
+        assert_eq!(entry.last_submitted.arrival, 0);
         assert!(targets.contains_key(&live_key));
         assert_eq!(targets.len(), 2);
     }
@@ -1387,8 +1477,9 @@ mod tests {
             targets.insert(
                 (format!("ws-{index}"), "fe".to_string()),
                 TargetFence {
-                    last_submitted_seq: index as u64 + 1,
-                    last_withdrawn_seq: index as u64 + 1,
+                    last_submitted: Intent::from(index as u64 + 1),
+                    recalls: VecDeque::from([Intent::from(index as u64 + 2)]),
+                    floor: 0,
                     shown: None,
                 },
             );
@@ -1397,8 +1488,9 @@ mod tests {
         targets.insert(
             withdrawn_key.clone(),
             TargetFence {
-                last_submitted_seq: 0,
-                last_withdrawn_seq: 9_999,
+                last_submitted: Intent::from(0),
+                recalls: VecDeque::from([Intent::from(9_999)]),
+                floor: 0,
                 shown: None,
             },
         );
@@ -1406,7 +1498,7 @@ mod tests {
         fence_entry(&mut targets, ("ws-new".to_string(), "fe".to_string()));
 
         assert_eq!(
-            targets.get(&withdrawn_key).map(|e| e.last_withdrawn_seq),
+            targets.get(&withdrawn_key).map(TargetFence::recall_arrival),
             Some(9_999)
         );
         assert_eq!(targets.len(), 2);

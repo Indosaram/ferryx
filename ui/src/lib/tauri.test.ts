@@ -16,6 +16,7 @@ import {
   attachTerminal,
   deliverToAgent,
   dispatchNotification,
+  withdrawNotification,
   probeNotificationDelivery,
   createWorktree,
   deleteWorktree,
@@ -1172,7 +1173,24 @@ describe("dispatchNotification", () => {
     await dispatchNotification(payload);
     expect(core.invoke).toHaveBeenCalledWith("cmd_notification_dispatch", {
       request: payload,
+      pageGeneration: expect.any(Number),
+      clientSeq: expect.any(Number),
     });
+  });
+
+  it("stamps a dispatch and its recall in the order they were asked", async () => {
+    core.invoke.mockResolvedValue({ submitted: true });
+    core.invoke.mockClear();
+    core.isTauri.mockReturnValue(true);
+    const target = { workspaceId: "w", sessionId: "s" };
+    const dispatched = dispatchNotification({ source: "agent-task-complete", target });
+    const recalled = withdrawNotification(target);
+    await Promise.all([dispatched, recalled]);
+    const [first, second] = core.invoke.mock.calls.map(
+      ([, args]) => args as { pageGeneration: number; clientSeq: number },
+    );
+    expect(second.pageGeneration).toBe(first.pageGeneration);
+    expect(second.clientSeq).toBeGreaterThan(first.clientSeq);
   });
 });
 

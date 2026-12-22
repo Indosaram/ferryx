@@ -22,18 +22,25 @@ const MUTANTS = {
   ],
   M2_both_withdrawn_watermark_guards_removed: [
     "NoBannerAfterWithdraw",
-    [
-      ["o.s <= Max(lastSub[o.p], lastWd[o.p])", "o.s <= lastSub[o.p]"],
-      ["superseded == lastWd[o.p] >= o.s", "superseded == FALSE"],
-    ],
+    [[String.raw`~Newer(o, lastSub[o.p]) \/ Recalled(o)`, "~Newer(o, lastSub[o.p])"], ["superseded == Recalled(o)", "superseded == FALSE"]],
   ],
-  M3_stale_recall_applies: ["WithdrawNeverClosesNewer", [["IF lastSub[o.p] > o.s", "IF FALSE"]]],
-  // Without the lock the older-banner window also opens (NoBannerAfterWithdraw); that invariant is
-  // dropped here so the recall closing a newer banner is what gets named.
+  M3_stale_recall_applies: ["WithdrawNeverClosesNewer", [["IF Newer(lastSub[o.p], o)", "IF FALSE"]]],
+  // The older-banner window also opens in the next two; that invariant is dropped so the recall
+  // closing a newer banner is what gets named.
   M4_no_delivery_lock: [
     "WithdrawNeverClosesNewer",
     [["DeliveryLock = TRUE", "DeliveryLock = FALSE"], ["INVARIANT NoBannerAfterWithdraw\n", ""]],
     "cfg",
+  ],
+  M12_trusts_poll_order: [
+    "NoNewDispatchDropped",
+    [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent ==", "Newer(a, b) == a.q > b.q\n\nNoIntent =="]],
+    "tla",
+    ["NoBannerAfterWithdraw"],
+  ],
+  M13_compares_seq_across_pages: [
+    "NoNewDispatchDropped",
+    [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent ==", "Newer(a, b) == a.r > b.r\n\nNoIntent =="]],
   ],
   M5_live_banner_repeated: ["NoDuplicatePerEdge", [["IF live[o.p] = o.c", "IF FALSE"]]],
   M6_primary_always_passes: [
@@ -71,7 +78,7 @@ function runTlcSpec(tlaPath) {
 }
 
 const failures = [];
-for (const [name, [property, edits, target = "tla"]] of Object.entries(MUTANTS)) {
+for (const [name, [property, edits, target = "tla", dropped = []]] of Object.entries(MUTANTS)) {
   const files = { tla: spec, cfg };
   const missing = edits.filter(([from]) => files[target].split(from).length !== 2);
   if (missing.length > 0) {
@@ -79,6 +86,8 @@ for (const [name, [property, edits, target = "tla"]] of Object.entries(MUTANTS))
     continue;
   }
   for (const [from, to] of edits) files[target] = files[target].replace(from, () => to);
+  // Invariants the mutant also breaks, dropped so the guarding one is what gets named.
+  for (const invariant of dropped) files.cfg = files.cfg.replace(`INVARIANT ${invariant}\n`, "");
   const dir = mkdtempSync(join(tmpdir(), `notification-delivery-${name}-`));
   try {
     const tlaPath = join(dir, "NotificationDelivery.tla");
