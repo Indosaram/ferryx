@@ -28,6 +28,14 @@ pub enum DecodeError {
     InvalidRequest(#[from] serde_json::Error),
 }
 
+fn is_safe_model_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '.' | '_' | '/' | ':' | '@' | '+' | ',' | '=' | '[' | ']' | '-'
+        )
+}
+
 /// Create-session startup objects. Unknown keys, including any client argv, are refused.
 /// Provider sessions on this boundary name an id, never a transcript path or a client command.
 pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static str> {
@@ -41,6 +49,7 @@ pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static
         "shell" => &["kind"],
         "agentResume" => &["kind", "agentType", "providerSession"],
         "agentContinue" => &["kind", "agentType", "providerSession", "mode"],
+        "agentLaunch" => &["kind", "agentType", "model", "effort", "permissionMode"],
         _ => return Err("INVALID_REQUEST"),
     };
     if obj.keys().any(|key| !allowed.contains(&key.as_str())) {
@@ -52,7 +61,7 @@ pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static
         };
         if provider
             .keys()
-            .any(|key| !matches!(key.as_str(), "key" | "id"))
+            .any(|key| !matches!(key.as_str(), "key" | "id" | "launcher"))
         {
             return Err("INVALID_REQUEST");
         }
@@ -64,6 +73,40 @@ pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static
         )
     {
         return Err("INVALID_REQUEST");
+    }
+    if kind == "agentLaunch" {
+        let Some(agent_type) = obj.get("agentType").and_then(|item| item.as_str()) else {
+            return Err("INVALID_REQUEST");
+        };
+        if agent_type.trim().is_empty()
+            || agent_type.len() > MAX_SHARED_AGENT_TYPE_BYTES
+            || agent_type.chars().any(char::is_control)
+        {
+            return Err("INVALID_REQUEST");
+        }
+        for field in ["model", "effort", "permissionMode"] {
+            if let Some(item) = obj.get(field) {
+                if item.is_null() {
+                    continue;
+                }
+                let Some(value) = item.as_str() else {
+                    return Err("INVALID_REQUEST");
+                };
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || value.len() > 256
+                    || value.chars().any(char::is_control)
+                    || trimmed.starts_with('-')
+                {
+                    return Err("INVALID_REQUEST");
+                }
+                if field == "model"
+                    && (!value.chars().all(is_safe_model_char) || trimmed.contains(".."))
+                {
+                    return Err("INVALID_REQUEST");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -359,6 +402,23 @@ pub struct Session {
     /// hosts). A remote pid: it never names a process on the reading machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<crate::ssh::bridge::RemotePid>,
+    /// The agent conversation's thread title: the first prompt typed into it, one line. Read
+    /// live when the inventory is listed and never journaled; absent from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_title: Option<String>,
+    /// The program holding the pane's foreground when it is not an agent (absent from older
+    /// hosts and for an agent pane). Read live when the inventory is listed, never journaled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<ForegroundProgram>,
+}
+/// A pane's foreground program as the inventory labels it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForegroundProgram {
+    /// A short display name: the executable, plus a runner's task (`bun dev`, `cargo test`).
+    pub name: String,
+    /// The pane's own shell is at its prompt, so the cwd says more than the name does.
+    pub shell: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -680,6 +740,10 @@ pub const EXTERNAL_WORKTREE_SPAWN_CAPABILITY: &str = "externalWorktreeSpawnV1";
 /// Capability name a host advertises when `POST /api/v1/sessions` accepts `shell`, the program
 /// a shell pane starts instead of the host's default shell.
 pub const SHELL_PREFERENCE_CAPABILITY: &str = "terminalShellPreferenceV1";
+
+/// Capability name a host advertises when `POST /api/v1/sessions` accepts
+/// `startup: { "kind": "agentLaunch", ... }` to launch a fresh agent pane.
+pub const SESSION_AGENT_LAUNCH_CAPABILITY: &str = "sessionAgentLaunchV1";
 
 /// Capability name a host advertises when its machine event socket (`/api/v1/events`) carries a
 /// `panel.session` frame for every agent transition. A peer without it is polled instead.
@@ -1245,4 +1309,185 @@ pub fn parse_deep_link(link: &str) -> Option<(DeepLinkPanel, String)> {
     }
     let session = session.filter(|session| !session.is_empty())?;
     Some((panel?, session))
+}
+
+#[cfg(test)]
+mod agent_launch_tests {
+    use super::*;
+
+    #[test]
+    fn capability_and_startup_serde_match_agent_launch_contract() {
+        assert_eq!(SESSION_AGENT_LAUNCH_CAPABILITY, "sessionAgentLaunchV1");
+
+        let minimal: Startup = serde_json::from_value(serde_json::json!({
+            "kind": "agentLaunch",
+            "agentType": "claude",
+        }))
+        .expect("minimal agentLaunch decodes");
+        assert_eq!(
+            minimal,
+            Startup::AgentLaunch {
+                agent_type: "claude".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            }
+        );
+        let serialized = serde_json::to_value(&minimal).expect("serialize minimal");
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+            })
+        );
+
+        let explicit_nulls: Startup = serde_json::from_value(serde_json::json!({
+            "kind": "agentLaunch",
+            "agentType": "codex",
+            "model": null,
+            "effort": null,
+            "permissionMode": null,
+        }))
+        .expect("explicit nulls decode");
+        assert_eq!(
+            explicit_nulls,
+            Startup::AgentLaunch {
+                agent_type: "codex".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+            }
+        );
+
+        let full: Startup = serde_json::from_value(serde_json::json!({
+            "kind": "agentLaunch",
+            "agentType": "claude",
+            "model": "opus",
+            "effort": "high",
+            "permissionMode": "auto-accept-edits",
+        }))
+        .expect("full agentLaunch decodes");
+        assert_eq!(
+            serde_json::to_value(&full).expect("serialize full"),
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+                "model": "opus",
+                "effort": "high",
+                "permissionMode": "auto-accept-edits",
+            })
+        );
+    }
+
+    #[test]
+    fn validate_create_startup_enforces_agent_launch_keys_and_value_hygiene() {
+        for valid in [
+            serde_json::json!({"kind": "agentLaunch", "agentType": "claude"}),
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+                "model": null,
+                "effort": null,
+                "permissionMode": null,
+            }),
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "codex",
+                "model": "gpt-5.4",
+                "effort": "xhigh",
+                "permissionMode": "full-access",
+            }),
+        ] {
+            assert_eq!(validate_create_startup(&valid), Ok(()), "{valid}");
+        }
+
+        for extra in ["command", "args", "argv", "unknownKey"] {
+            let mut bad = serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+            });
+            bad[extra] = serde_json::json!("sh");
+            assert_eq!(
+                validate_create_startup(&bad),
+                Err("INVALID_REQUEST"),
+                "extra key {extra} must be rejected"
+            );
+        }
+
+        for bad in [
+            serde_json::json!({"kind": "agentLaunch"}),
+            serde_json::json!({"kind": "agentLaunch", "agentType": "  "}),
+            serde_json::json!({"kind": "agentLaunch", "agentType": "claude\n"}),
+            serde_json::json!({"kind": "agentLaunch", "agentType": "claude", "model": ""}),
+            serde_json::json!({"kind": "agentLaunch", "agentType": "claude", "model": "   "}),
+            serde_json::json!({"kind": "agentLaunch", "agentType": "claude", "model": 123}),
+            serde_json::json!({"kind": "agentLaunch", "agentType": "claude", "model": "--bad"}),
+            serde_json::json!({"kind": "agentLaunch", "agentType": "claude", "model": "a\0b"}),
+            serde_json::json!({"kind": "agentLaunch", "agentType": "claude", "effort": "-x"}),
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+                "permissionMode": "auto\n--bad",
+            }),
+        ] {
+            assert_eq!(
+                validate_create_startup(&bad),
+                Err("INVALID_REQUEST"),
+                "malformed startup {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_create_startup_rejects_model_injection_and_allows_real_model_ids() {
+        for model in [
+            "anthropic/claude-opus-4-6",
+            "gpt-5.4-mini",
+            "claude-opus-4-8[context=1m,effort=high,fast=false]",
+            "provider/model:xhigh",
+            "model@2026+1_a",
+        ] {
+            let valid = serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+                "model": model,
+            });
+            assert_eq!(
+                validate_create_startup(&valid),
+                Ok(()),
+                "valid model {model} must be accepted"
+            );
+        }
+
+        for model in [
+            "foo\"&calc.exe",
+            "foo&calc.exe",
+            "a b",
+            " opus",
+            "../evil",
+            "foo/../bar",
+            "foo|bar",
+            "%COMSPEC%",
+            "foo^bar",
+            "foo<bar",
+            "foo>bar",
+            "foo;bar",
+            "$HOME",
+            "foo`id`",
+            "foo(bar)",
+            "foo\\bar",
+        ] {
+            let bad = serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+                "model": model,
+            });
+            assert_eq!(
+                validate_create_startup(&bad),
+                Err("INVALID_REQUEST"),
+                "unsafe model {model} must be rejected"
+            );
+        }
+    }
 }

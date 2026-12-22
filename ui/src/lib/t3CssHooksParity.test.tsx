@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { Sidebar } from "../components/Sidebar";
 import { SettingsDialog } from "../components/SettingsDialog";
 import { DesktopChatPane } from "../components/DesktopChatPane";
-import { StructuredChatPane } from "../remote/chat/structured/StructuredChatPane";
 import { FilePreviewText } from "../components/FilePreviewText";
 import { FilePreviewPane } from "../components/FilePreviewPane";
 import { TabBar } from "../components/TabBar";
@@ -18,7 +17,6 @@ import { THEME_CSS_HOOKS } from "./themeCss";
 import { applyAppearanceSettings, DEFAULT_APPEARANCE_SETTINGS } from "./appearanceSettings";
 import { CURATED_THEMES, themeDefinitionToDocument } from "./themePalettes";
 import { desktopChatTransportFrom } from "./desktopChat";
-import { structuredChatTransportFrom } from "./structuredChatTransport";
 import { createFilePreviewController, type FilePreviewController } from "./filePreview";
 import { FILE_PREVIEW_COMMANDS, type FilePreviewPayload } from "./filePreviewTypes";
 
@@ -39,21 +37,6 @@ const transport = desktopChatTransportFrom({
   ], hasMore: false, generation: "g1" }),
   prompt: async () => ok({ prompt: null, screenRevision: null }),
   submit: async () => ok(null), stop: async () => ok(null), answer: async () => ok(null), resolvePrompt: async () => ok(null),
-});
-const structured = structuredChatTransportFrom(async (request) => {
-  const reply = (body: unknown) => ({ status: 200, body });
-  switch (request.op) {
-    case "listSessions": return reply([{ sessionId: "sc1", provider: "codex", cwd: "/repo", state: "running", settings: {} }]);
-    case "capabilities": return reply({ steer: false, rollback: false, permissionModes: [], models: [], slashCommands: [] });
-    case "history": case "events": return reply({ parts: [
-      { seq: 1, tsMs: 1, turnId: "t", type: "userMessage", text: "STRUCTURED_HOOK_USER" },
-      { seq: 2, tsMs: 2, turnId: "t", type: "assistantMessage", text: "STRUCTURED_HOOK_ASSISTANT" },
-    ], nextSeq: 2 });
-    case "commands": return reply([]);
-    case "tree": return reply({ nodes: [] });
-    case "stats": return reply({ turns: 0, totalTokens: 0, inputTokens: 0, outputTokens: 0 });
-    default: throw new Error(`Unexpected structured operation: ${request.op}`);
-  }
 });
 
 const QA_NOTEBOOK = JSON.stringify({ nbformat: 4, metadata: {}, cells: [
@@ -81,7 +64,6 @@ function Surfaces() {
       onSelectWorktree={noop} onCreateWorktree={noop} />
     <DesktopChatPane session={{ id: "hooks", cwd: "/repo", workspaceId: "hooks", worktree: null, backendSessionId: "be", lifecycle: "running", ownerId: "owner", daemonEpoch: "1", agentType: "claude" }}
       visible pollMs={0} transport={transport} identity={{ hostId: "local" }} onViewTerminal={noop} />
-    <StructuredChatPane transport={structured} sessionId="sc1" pollMs={0} />
     <SettingsDialog open onClose={noop} initialSection="chat" />
     <FilePreviewText payload={{ handle: "h", displayName: "README.md", kind: "markdown", byteLength: 20, encoding: "utf-8", mediaType: null, mediaUrl: null,
       text: "# Preview\n\n```ts\nconst preview = 1;\n```", lineCount: 6, target: null, resolvedPath: null }} generation={1}
@@ -118,7 +100,6 @@ describe("T3 stable CSS hooks on production surfaces", () => {
       customThemes: mode === "custom" ? [custom] : [], activeCustomThemeId: mode === "custom" ? custom.id : null });
     render(<Surfaces />);
     await screen.findByText("HOOK_USER");
-    await screen.findByText("STRUCTURED_HOOK_ASSISTANT");
     await waitFor(() => {
       for (const { selector } of THEME_CSS_HOOKS) {
         const elements = [...document.querySelectorAll<HTMLElement>(selector)];

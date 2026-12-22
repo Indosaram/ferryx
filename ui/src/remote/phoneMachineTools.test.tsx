@@ -15,6 +15,7 @@ import {
   createSessionTriagePort,
   phoneAccountToggle,
   phoneFleetInvoke,
+  PhoneGitActionSheet,
   readRemoteWorktreeHead,
   RESOURCES_PATH,
 } from "./phoneMachineTools";
@@ -150,7 +151,7 @@ describe("readRemoteWorktreeHead", () => {
         worktreePath: "/repo/.ferryx-worktrees/ws-1/feature",
       });
       expect(paths).toEqual(["/api/v1/workspace/worktrees?workspaceId=ws-1"]);
-      await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", "gone")).rejects.toThrow("not on the computer");
+      await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", "gone")).rejects.toMatchObject({ code: "NOT_FOUND" });
       // The root checkout is the row the host marks root, not a guess from a missing slug.
       await expect(readRemoteWorktreeHead(base, "device-token", "ws-1", null)).resolves.toEqual({
         head: { head: "c".repeat(40), branch: "main" },
@@ -158,6 +159,25 @@ describe("readRemoteWorktreeHead", () => {
       });
     } finally {
       unregister();
+    }
+  });
+
+  it("tells a computer the relay no longer knows in one plain sentence, with no raw relay text", async () => {
+    const base = "https://relay.example.test/host/machine-gone";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unregister = registerRelayE2E(base, {
+      fetchLike: vi.fn(() => Promise.reject(new Error("HTTP 400: unknown host: machine-gone"))),
+      openWebSocket: vi.fn(),
+    });
+    try {
+      render(<PhoneGitActionSheet baseUrl={base} token="device-token" workspaceId="ws-1" slug="feature" action="commit" onClose={vi.fn()} />);
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent("This computer is no longer connected to your account.");
+      expect(alert.textContent).not.toMatch(/HTTP|unknown host/i);
+      expect(warn).toHaveBeenCalled();
+    } finally {
+      unregister();
+      warn.mockRestore();
     }
   });
 });

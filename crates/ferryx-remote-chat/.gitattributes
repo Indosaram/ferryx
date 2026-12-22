@@ -1,0 +1,3 @@
+# Captured agent screens (include_str!): the parsers and tests read them as the LF screen text the
+# terminal produced, so a CRLF checkout would hand them screens no pane ever shows.
+src/fixtures/** text eol=lf

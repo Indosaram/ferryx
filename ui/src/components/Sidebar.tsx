@@ -14,7 +14,7 @@ import {
   sortableKeyboardCoordinates,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { toast } from "sonner";
 
 import type { ActivitySummary } from "../lib/activity";
@@ -222,6 +222,20 @@ type SidebarProps = {
   onFocusInboxItem?: (item: UnifiedInboxItem) => void;
   onAcknowledgeInboxItem?: (item: UnifiedInboxItem) => void;
   onAcknowledgeAllInbox?: () => void;
+  /** Optional controlled per-machine `> N worktrees` expansion set preserved across drawer toggles. */
+  openMachines?: ReadonlySet<string>;
+  onOpenMachinesChange?: (openMachines: ReadonlySet<string>) => void;
+  /** Synchronizes the live sidebar tree state with `Cmd+1..9` and `ShortcutHints`. */
+  onShortcutViewChange?: (view: SidebarShortcutViewState | null) => void;
+};
+
+export type SidebarShortcutViewState = {
+  readonly collapsedGroupIds: ReadonlySet<string>;
+  readonly showWorktrees: boolean;
+  readonly openMachines: ReadonlySet<string>;
+  readonly filterQuery: string;
+  readonly worktreeOrder: WorktreeOrder;
+  readonly laneOrder?: Readonly<Record<string, readonly string[]>>;
 };
 
 /**
@@ -278,6 +292,9 @@ export function Sidebar({
   onFocusInboxItem,
   onAcknowledgeInboxItem,
   onAcknowledgeAllInbox,
+  openMachines: controlledOpenMachines,
+  onOpenMachinesChange,
+  onShortcutViewChange,
 }: SidebarProps) {
   // The autonomy panel is the sidebar's Supervisor view: it opens by default and is not behind
   // advanced features. The project tree is the other view; the Inbox is a popup, not a view.
@@ -558,6 +575,31 @@ export function Sidebar({
 
   // The filter is session-only UI state: never persisted.
   const [filterQuery, setFilterQuery] = useState("");
+  const [uncontrolledOpenMachines, setUncontrolledOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
+  const openMachines = controlledOpenMachines ?? uncontrolledOpenMachines;
+  const handleOpenMachinesChange = useCallback((next: ReadonlySet<string>) => {
+    if (controlledOpenMachines === undefined) setUncontrolledOpenMachines(next);
+    onOpenMachinesChange?.(next);
+  }, [controlledOpenMachines, onOpenMachinesChange]);
+  const onShortcutViewChangeRef = useRef(onShortcutViewChange);
+  onShortcutViewChangeRef.current = onShortcutViewChange;
+  useLayoutEffect(() => {
+    if (!open || sidebarView !== "worktrees") {
+      onShortcutViewChangeRef.current?.(null);
+      return;
+    }
+    onShortcutViewChangeRef.current?.({
+      collapsedGroupIds: shownCollapsed,
+      showWorktrees: model.showWorktrees !== false,
+      openMachines,
+      filterQuery,
+      worktreeOrder,
+      ...(renderedLaneOrder ? { laneOrder: renderedLaneOrder } : {}),
+    });
+  }, [filterQuery, model.showWorktrees, open, openMachines, renderedLaneOrder, shownCollapsed, sidebarView, worktreeOrder]);
+  useLayoutEffect(() => () => {
+    onShortcutViewChangeRef.current?.(null);
+  }, []);
   const startupSettled = useStartupSettled().settled;
   const { snapshot: supervisorSnapshot, now: supervisorNow } = useSettledSupervisor(startupSettled);
 
@@ -973,6 +1015,7 @@ export function Sidebar({
         ref={asideRef}
         data-sidebar-boundary="true"
         data-slot="sidebar"
+        data-app-sidebar=""
         className="relative flex h-full shrink-0 flex-col overflow-hidden bg-worktree-sidebar text-worktree-sidebar-foreground"
         style={{ width: `${width}px`, minWidth: `${widthRange.min}px`, maxWidth: `${widthRange.max}px` }}
       >
@@ -1022,6 +1065,8 @@ export function Sidebar({
           projectChrome={projectChrome}
           renderRow={renderRow}
           reorder={reorder}
+          openMachines={openMachines}
+          onOpenMachinesChange={handleOpenMachinesChange}
         />
 
         {footerSlot}

@@ -18,7 +18,7 @@ import { SshWorkspaceStatus } from "./components/SshWorkspaceStatus";
 import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type WorktreeAgentLaunch } from "./components/ProjectDialogs";
 import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, type SidebarShortcutViewState } from "./components/Sidebar";
 import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPanelHost";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
@@ -34,7 +34,9 @@ import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
 import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
 import { sidebarSyncStatus } from "./components/sidebar/sidebarSyncStatus";
-import { useAccountCollapse } from "./components/sidebar/useAccountCollapse";
+import { effectiveCollapsedGroupIds, seedCollapsedProjects } from "./components/sidebar/sidebarRows";
+import { liveAccountCollapse, useAccountCollapse } from "./components/sidebar/useAccountCollapse";
+import { getAccountSidebarView } from "./lib/accountSidebarView";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
 import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
 import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
@@ -46,6 +48,8 @@ import { Toaster, toast } from "./components/ui/sonner";
 import { cn } from "./lib/cn";
 import {
   loadActivityMode,
+  loadCollapsedProjects,
+  loadCollapseOverrides,
   loadWorktreeOrder,
   saveActivityMode,
   type ActivityMode,
@@ -77,7 +81,7 @@ import {
   handleWorktreeDeletedForBrowsers,
   resolveBrowserTabSwitch,
 } from "./lib/worktreeBrowserBridge";
-import { browserStore, selectActiveBrowserId, useBrowserStore } from "./state/browserStore";
+import { browserStore, selectFocusedBrowserId, useBrowserStore } from "./state/browserStore";
 import {
   BROWSER_MODE_SHORTCUT_EVENT,
   MahoBrowserMiniPane,
@@ -90,8 +94,8 @@ import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentCont
 import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
 import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
 import { safeRandomUUID } from "./lib/uuid";
-import { activateMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
-import { loadRevealOnWorktreeCreate, useGeneralSettings } from "./lib/generalSettings";
+import { activateMahoTab, landOnMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
+import { loadRevealOnWorktreeCreate, loadSidebarShowWorktrees, useGeneralSettings } from "./lib/generalSettings";
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
 import { startDaemonAttentionFeed } from "./lib/attentionFeed";
@@ -161,6 +165,7 @@ import {
 import { showNotificationPermissionHint } from "./lib/notificationPermissionHint";
 import { getCurrentVersion } from "./lib/updater";
 import { installCliLauncher } from "./lib/tauri";
+import { spawnFailureReason } from "./lib/recoveryReasonCopy";
 import { AgentValueMomentObserver } from "./components/star-nag/AgentValueMomentObserver";
 import { FeatureTipDialog } from "./components/feature-tips/FeatureTipDialog";
 import { StarNagCard } from "./components/star-nag/StarNagCard";
@@ -270,7 +275,7 @@ import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { reconnectAgentSession } from "./lib/agentReconnect";
-import { isChatCapablePane, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
+import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
 import { previewRequestForSource } from "./lib/filePreviewTabRegistry";
 import { healMissingSshRegistrations } from "./lib/sshRegistrationHeal";
 import { hasValidProjectTarget, projectRootWorktree, sshProjectWorktrees } from "./lib/projectIdentity";
@@ -337,7 +342,7 @@ import { clearHmrWorkspaceState, getHmrWorkspaceState } from "./state/hmrWorkspa
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "./state/workspaceSnapshotCache";
 import { createOwnedWorkspaceAccess } from "./state/workspaceOwnerAccess";
 import { emptySidebarWorkspaceIds } from "./state/sidebarWorkspaceState";
-import { describeLadderRow, listShortcutWorktrees } from "./state/shortcutLadder";
+import { describeLadderRow, listShortcutTargets, type ShortcutTarget } from "./state/shortcutLadder";
 import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { layoutSyncHostTransport, useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { publishPersistedLayouts } from "./state/layoutSync";
@@ -691,6 +696,17 @@ export function secondaryWindowBootstrap(
   const candidates = [recovered?.activeProjectId, loadWindowActiveProjectId(), loadActiveProjectId()];
   const activeProjectId = candidates.find((id) => id && projects.some((project) => project.workspaceId === id)) ?? "";
   return { projects, activeProjectId };
+}
+
+/**
+ * The live proxy that took over a pane's proxy id, or null when nothing was replaced. The id hashes
+ * the exact host, machine, epoch and session, while its incarnation is minted again whenever the
+ * local daemon is replaced (an app update), so a live proxy under the same id is the same session.
+ */
+async function replacedProxy(captured: { backendSessionId: string; incarnation?: string | null }) {
+  const details = await tauriApi.describeTerminal(captured.backendSessionId);
+  return details?.sessionId === captured.backendSessionId && details.isPairedProxy &&
+    details.incarnation && details.incarnation !== captured.incarnation ? details : null;
 }
 
 /** A paired host key is `<relay origin>/host/<machineId>`; a descriptor's target names the bare machine id. */
@@ -1365,6 +1381,15 @@ function selectLocalWorkspacesAttention(
     const tabBySessionId = new Map<string, WorkspaceTab>();
     const allTabs: WorkspaceTab[] = [];
     const tabsWithActivity = new Set<string>();
+    const resolveRefBackendId = (sid: string, raw: string | null | undefined): string | null => {
+      const published = publishableBackendSessionId(raw);
+      if (!published) return null;
+      if (isPairedProxySessionId(published) && sid.startsWith("layout-sync:")) {
+        const remoteId = sid.slice("layout-sync:".length);
+        if (remoteId) return remoteId;
+      }
+      return published;
+    };
     for (const ownerLayout of [wsState.layout, ...Object.values(wsState.worktreeLayouts ?? {})]) {
       if (!ownerLayout) continue;
       for (const tab of ownerLayout.tabs ?? []) {
@@ -1374,14 +1399,14 @@ function selectLocalWorkspacesAttention(
         for (const sid of leafSessionIds) {
           if (sid && !tabBySessionId.has(sid)) tabBySessionId.set(sid, tab);
           if (sid) {
-            const backendId = publishableBackendSessionId(wsState.sessions?.[sid]?.backendSessionId);
+            const backendId = resolveRefBackendId(sid, wsState.sessions?.[sid]?.backendSessionId);
             const hasDaemonStatus = Boolean(backendId && views.sessionStatus.sessionsByRef.has(`${hostId}:${backendId}`));
             if (wsState.activityBySessionId?.[sid] || hasDaemonStatus) tabsWithActivity.add(tab.id);
           }
         }
         if ("sessionId" in tab && tab.sessionId) {
           if (!tabBySessionId.has(tab.sessionId)) tabBySessionId.set(tab.sessionId, tab);
-          const backendId = publishableBackendSessionId(wsState.sessions?.[tab.sessionId]?.backendSessionId);
+          const backendId = resolveRefBackendId(tab.sessionId, wsState.sessions?.[tab.sessionId]?.backendSessionId);
           const hasDaemonStatus = Boolean(backendId && views.sessionStatus.sessionsByRef.has(`${hostId}:${backendId}`));
           if (wsState.activityBySessionId?.[tab.sessionId] || hasDaemonStatus) tabsWithActivity.add(tab.id);
         }
@@ -1394,7 +1419,7 @@ function selectLocalWorkspacesAttention(
       const tab = tabBySessionId.get(sessionId);
       const worktreePath = session.worktreePath ?? session.cwd ?? null;
       const worktree = worktreePath ? worktreesByPath.get(worktreePath) : undefined;
-      const backendSessionId = publishableBackendSessionId(session.backendSessionId) ?? null;
+      const backendSessionId = resolveRefBackendId(sessionId, session.backendSessionId);
       const sessionRef = backendSessionId ? `${hostId}:${backendSessionId}` : null;
       const daemonTitle = sessionRef ? views.sessionStatus.sessionsByRef.get(sessionRef)?.title?.trim() || undefined : undefined;
       const title = (wsState.activityBySessionId?.[sessionId]?.title?.trim() || undefined)
@@ -1745,7 +1770,7 @@ function routeActionToBrowserMode(action: string, mode: ActivityMode): boolean {
 /** App-focused Cmd/Ctrl+D in Browser mode bookmarks the Maho tab on screen, the same as the
  * page-focused chord; the Maho pane (minimal chrome) answers the bookmark event itself. */
 function bookmarkActiveMahoTab(): void {
-  const browserId = selectActiveBrowserId(browserStore.getState());
+  const browserId = selectFocusedBrowserId(browserStore.getState());
   if (!browserId) return;
   window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, {
     detail: { browserId, action: "bookmark-page" },
@@ -2136,10 +2161,19 @@ function WorkspaceApp({
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;
+  const laneLifecyclesRef = useRef(laneLifecycles);
+  laneLifecyclesRef.current = laneLifecycles;
   // Rows are keyed by their owning machine only once the holder answered with key format 2.
   const laneOwners = renderedLaneOwners(state);
   const laneOwnersRef = useRef(laneOwners);
   laneOwnersRef.current = laneOwners;
+  const [sidebarOpenMachines, setSidebarOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
+  const sidebarOpenMachinesRef = useRef(sidebarOpenMachines);
+  sidebarOpenMachinesRef.current = sidebarOpenMachines;
+  const sidebarShortcutViewRef = useRef<SidebarShortcutViewState | null>(null);
+  const handleSidebarShortcutViewChange = useCallback((view: SidebarShortcutViewState | null) => {
+    sidebarShortcutViewRef.current = view;
+  }, []);
   // Shown in the sidebar footer and published with the snapshot: the account store's status, the
   // lane holder's reachability, and whether this machine's daemon or the holder is too old.
   const laneHolderUnreachable = state.laneHolderUnreachable === true;
@@ -3058,12 +3092,9 @@ function WorkspaceApp({
           });
           await persistSessionStrict(activeProject.workspaceId, activeProject.repoRoot, nextState);
         },
-      }, { clearAgent: isAgent }).then(() => undefined).catch((error) => {
-        reportRuntimeError(error);
-        throw error;
-      });
+      }, { clearAgent: isAgent, allowSshEscape: true }).then(() => undefined);
     },
-    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, reportRuntimeError],
+    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict],
   );
 
   /**
@@ -3104,7 +3135,17 @@ function WorkspaceApp({
           },
         },
         { clearAgent, startup: startup ?? undefined },
-      ).then(() => undefined);
+      ).then(() => undefined).catch((error) => {
+        // A pane with no process reports the failure as its own state (the reducer ignores a bound one).
+        dispatchWorkspaceAction({
+          type: "SESSION_BACKEND_UNAVAILABLE",
+          sessionId,
+          backendSessionId: null,
+          spawnFailed: true,
+          reason: spawnFailureReason(toIpcError(error)),
+        });
+        throw error;
+      });
     },
     [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict],
   );
@@ -3273,13 +3314,14 @@ function WorkspaceApp({
       } catch (error) {
         console.warn("SSH status read after retry failed; waiting for status event", error);
       }
-      if (cancelled || settled || connectedStatus || current?.details?.state !== "connected") return;
+      const observed = current?.details ?? current?.paired;
+      if (cancelled || settled || connectedStatus || observed?.state !== "connected") return;
       connectedStatus = {
         sessionId: captured.backendSessionId,
         state: "connected",
-        generation: current.details.generation,
-        failure: current.details.failure,
-        replayGap: current.details.replayGap,
+        generation: observed.generation,
+        failure: observed.failure,
+        replayGap: current?.details?.replayGap ?? null,
       };
       settleIfConnected();
     }).catch((error) => {
@@ -3533,11 +3575,27 @@ function WorkspaceApp({
           });
         }).then((outcome) => {
           if (!outcome || !live || settled || !checkCurrent()) return;
-          if (outcome.blocked || outcome.staleTuple) {
+          if (outcome.staleTuple) {
+            return replacedProxy(captured).then((details) => {
+              if (!live || settled || !checkCurrent()) return;
+              if (!details) {
+                settle({ kind: "blocked", reason: "identity_conflict" });
+                return;
+              }
+              dispatchToWorkspace(captured.workspaceId, {
+                type: "REBIND_SESSION_BACKEND",
+                sessionId,
+                backendSessionId: captured.backendSessionId,
+                daemonEpoch: captured.daemonEpoch,
+                incarnation: details.incarnation,
+              });
+              settle({ kind: "rebound" });
+            });
+          }
+          if (outcome.blocked) {
             // A block carries the owner's own reason (a revoked pairing, a control conflict, a
-            // protocol rejection); a stale tuple is a genuine identity mismatch. Naming the real
-            // cause is the difference between an actionable message and "identity conflict" for
-            // every distinct failure.
+            // protocol rejection). Naming the real cause is the difference between an actionable
+            // message and "identity conflict" for every distinct failure.
             const reason = localRecoveryBlockReason(outcome.blockedCode);
             settle({ kind: "blocked", reason });
           } else if (outcome.affirmativeExit) {
@@ -3581,18 +3639,39 @@ function WorkspaceApp({
         let live = true;
         const release = operation.acquire();
         onResult({ kind: "pending" });
-        const waiting = operation.promise;
         const stopListening = () => {
           live = false;
           release();
         };
-        void waiting.then((status) => {
-          if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
+        const currentOwner = () => {
           const current = stateRef.current.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
-          if (!current || current.backendSessionId !== captured.backendSessionId ||
-              current.daemonEpoch !== captured.daemonEpoch || current.incarnation !== captured.incarnation ||
-              current.recoveryKey !== captured.recoveryKey || current.recoveryToken !== captured.recoveryToken) {
+          return current && current.backendSessionId === captured.backendSessionId &&
+            current.daemonEpoch === captured.daemonEpoch && current.incarnation === captured.incarnation &&
+            current.recoveryKey === captured.recoveryKey && current.recoveryToken === captured.recoveryToken
+            ? current : null;
+        };
+        // An SSH project's pane can still run through a paired proxy. The SSH retry carries no
+        // identity, so a replaced proxy has to be recognized before it, or attach keeps refusing.
+        const replaced = isPairedProxySessionId(captured.backendSessionId)
+          ? replacedProxy(captured) : Promise.resolve(null);
+        void replaced.then(async (details) => {
+          const status = details ? null : await operation.promise;
+          if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
+          const current = currentOwner();
+          if (!current) {
             onResult({ kind: "cancelled" });
+            return;
+          }
+          if (!status) {
+            dispatchToWorkspace(session.workspaceId, {
+              type: "REBIND_SESSION_BACKEND",
+              sessionId,
+              backendSessionId: captured.backendSessionId,
+              // These panes are fenced on the serving daemon's epoch, which moved with the proxy.
+              daemonEpoch: details?.daemonEpoch ?? captured.daemonEpoch,
+              incarnation: details?.incarnation,
+            });
+            onResult({ kind: "rebound" });
             return;
           }
           onResult({ kind: "ready", session: { ...current, remoteConnectionState: "connected", remoteGeneration: status.generation } });
@@ -3616,6 +3695,7 @@ function WorkspaceApp({
           case "pending":
             return;
           case "ready":
+          case "rebound":
           case "exited":
             settled = true;
             resolve();
@@ -5407,36 +5487,74 @@ function WorkspaceApp({
     window.dispatchEvent(new CustomEvent<TerminalCopyModeEventDetail>(TERMINAL_COPY_MODE_EVENT, { detail: { sessionId } }));
   }, []);
 
+  const resolveShortcutTargets = useCallback((): ShortcutTarget[] => {
+    const current = stateRef.current;
+    const currentProjects = projectsRef.current;
+    const currentActiveProjectId = activeProjectRef.current.workspaceId;
+    const hosts = sshHostsRef.current;
+    const remoteState = remoteHostStore.getState();
+    const protectedIds = liveSshWorkspaceIdsRef.current;
+    const view = sidebarShortcutViewRef.current;
+    let collapsedGroupIds: ReadonlySet<string>;
+    let showWorktrees: boolean;
+    if (view) {
+      collapsedGroupIds = view.collapsedGroupIds;
+      showWorktrees = view.showWorktrees;
+    } else {
+      const deduped = deduplicateSidebarProjects(currentProjects, hosts, remoteState, protectedIds);
+      const groups = groupProjects(deduped);
+      const liveAccount = liveAccountCollapse();
+      collapsedGroupIds = liveAccount
+        ? effectiveCollapsedGroupIds(groups, liveAccount.account, loadCollapseOverrides(liveAccount.view.accountId))
+        : (loadCollapsedProjects() ?? seedCollapsedProjects(new Set(), deduped, currentActiveProjectId));
+      showWorktrees = getAccountSidebarView()?.sync.getSnapshot().document?.showWorktrees ?? loadSidebarShowWorktrees();
+    }
+    const activeLaneOrder = view?.laneOrder ?? laneOrderRef.current;
+    return listShortcutTargets({
+      projects: currentProjects,
+      activeProjectId: currentActiveProjectId,
+      activeWorktrees: current.worktrees,
+      activeWorktreePath: current.activeWorktreePath,
+      inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
+      worktreeOrder: view?.worktreeOrder ?? loadWorktreeOrder(),
+      collapsedGroupIds,
+      showWorktrees,
+      openMachines: view?.openMachines ?? sidebarOpenMachinesRef.current,
+      filterQuery: view?.filterQuery ?? "",
+      hosts,
+      remoteState,
+      protectedWorkspaceIds: protectedIds,
+      ...(activeLaneOrder ? { laneOrder: activeLaneOrder } : {}),
+      ...(laneLifecyclesRef.current ? { laneLifecycles: laneLifecyclesRef.current } : {}),
+      ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
+    });
+  }, [stateRef]);
+
   const handleSelectWorktreeByIndex = useCallback(
     (index: number) => {
       if (activeRemoteHostRef.current) {
         switchDebug("worktree.shortcut.ignored", { reason: "remote-host", index });
         return;
       }
-      const ladder = listShortcutWorktrees({
-        projects: projectsRef.current,
-        activeProjectId: activeProjectRef.current.workspaceId,
-        activeWorktrees: stateRef.current.worktrees,
-        inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
-        worktreeOrder: loadWorktreeOrder(),
-        hosts: sshHostsRef.current,
-        remoteState: remoteHostStore.getState(),
-        protectedWorkspaceIds: liveSshWorkspaceIdsRef.current,
-        ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
-        ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
-      });
-      const target = ladder[index];
+      const ladder = resolveShortcutTargets();
+      const entry = ladder[index];
       switchDebug("worktree.shortcut.select", {
         index,
         ladderLength: ladder.length,
-        target: describeLadderRow(target),
+        target: describeLadderRow(entry?.worktree),
       });
-      if (!target) return;
+      if (!entry) return;
       // The worktree opens in Worktrees mode; selected from another Activity Mode it would stay hidden.
       if (activityModeRef.current !== "worktrees") selectActivityMode("worktrees");
+      const target =
+        !entry.worktree.workspaceId
+        && entry.workspaceId !== activeProjectRef.current.workspaceId
+        && resolveWorktreeOwnerId(entry.worktree, projectsRef.current) !== entry.workspaceId
+          ? { ...entry.worktree, workspaceId: entry.workspaceId }
+          : entry.worktree;
       handleSelectWorktree(target);
     },
-    [handleSelectWorktree, selectActivityMode],
+    [handleSelectWorktree, resolveShortcutTargets, selectActivityMode],
   );
 
   const { settings: terminalSettings, updateSettings: updateTerminalSettings } = useTerminalSettings();
@@ -5991,9 +6109,7 @@ function WorkspaceApp({
   /** Context menu "Open in Browser fullscreen": the same browserId, no reload. */
   const handleOpenBrowserFullscreen = useCallback(
     (browserId: string) => {
-      const tab = browserStore.getState().tabs[browserId];
-      browserStore.touch(browserId);
-      if (tab) browserStore.setActiveSpace(tab.spaceId);
+      landOnMahoTab(browserStore, browserId);
       selectActivityMode("browser");
     },
     [selectActivityMode],
@@ -6026,9 +6142,10 @@ function WorkspaceApp({
 
   const handleReloadBrowserTab = useCallback(
     (tabId: string, browserId?: string, options?: BrowserReloadOptions) => {
-      void reloadBrowserTab(tabId, browserId, options).catch(reportRuntimeError);
+      // The pane that asked shows its own reload failure, so the rejection goes back to it.
+      return reloadBrowserTab(tabId, browserId, options);
     },
-    [reloadBrowserTab, reportRuntimeError],
+    [reloadBrowserTab],
   );
 
   const handleSplitPane = useCallback(
@@ -7019,6 +7136,9 @@ function WorkspaceApp({
     selectActivityMode,
   ]);
 
+  const hasActiveWorkspaceBrowser = state.layout.tabs.some((tab) => tab.kind === "browser")
+    || Object.values(state.layout.layoutsByTabId ?? {}).some((layout) =>
+      Object.values(layout?.contentsByLeafId ?? {}).some((content) => content?.kind === "browser"));
   const activeShortcutTab = state.layout.tabs.find((tab) => tab.id === state.layout.activeTabId) ?? null;
   const shortcutLayout = activeShortcutTab ? state.layout.layoutsByTabId?.[activeShortcutTab.id] : undefined;
   const shortcutLeafId = shortcutLayout?.activeLeafId ?? (shortcutLayout ? collectLeafIds(shortcutLayout.root)[0] : undefined);
@@ -7027,8 +7147,8 @@ function WorkspaceApp({
   const layoutBrowserId = shortcutContent
     ? shortcutContent.kind === "browser" ? shortcutContent.browser?.browserId ?? shortcutContent.browserId : undefined
     : activeShortcutTab?.kind === "browser" ? activeShortcutTab.browserId : undefined;
-  // The Maho tab on screen in Browser mode. Also the agent chip's notion of the visible tab.
-  const visibleBrowserId = useBrowserStore((snapshot) => selectActiveBrowserId(snapshot), browserStore);
+  // The Maho tab on screen in Browser mode (focused pane when split). Also the agent chip's notion of the visible tab.
+  const visibleBrowserId = useBrowserStore((snapshot) => selectFocusedBrowserId(snapshot), browserStore);
   // Browser mode hides the worktree layout behind the Maho tab, so app-focused browser chords
   // (history, pick, suggestions, reader, reload, zoom, ...) act on that tab, the same as the
   // page-focused ones; elsewhere they act on the layout's focused browser pane.
@@ -7067,6 +7187,12 @@ function WorkspaceApp({
     void onBrowserShortcutRequested((payload) => {
       if (activeRemoteHostRef.current) return;
       const action = payload.action;
+      if (activityModeRef.current === "browser" && payload.browserId) {
+        const current = browserStore.getState();
+        if (current.tabs[payload.browserId] && current.miniBrowserId !== payload.browserId) {
+          browserStore.focusSplitPane(payload.browserId);
+        }
+      }
       // In Browser mode the tab chords belong to the Maho tabs on screen, never to the hidden
       // worktree layout (a page-focused Cmd+W must not close a terminal pane), and layout-only
       // chords (split, new terminal, Cmd+1..9) are dropped instead of changing the hidden layout.
@@ -7075,7 +7201,7 @@ function WorkspaceApp({
       if (mahoAction) {
         if (isBrowserModeBlockedByModal()) return;
         window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
-          detail: { action: mahoAction },
+          detail: { action: mahoAction, ...(payload.browserId ? { browserId: payload.browserId } : {}) },
         }));
         return;
       }
@@ -7571,6 +7697,7 @@ function WorkspaceApp({
     // A tab closed in Browser mode ends its session, so no worktree layout may keep (and persist)
     // a pane for it.
     onSessionClosed: (browserId) => dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId }),
+    onToggleSidebar: toggleSidebar,
     // The chip's Details reveals the Agent Tasks section, which lives in the drawer. Opening it
     // also persists the drawer, the way selecting a mode with a drawer does.
     onOpenDrawer: isSidebarOpen ? undefined : () => {
@@ -7706,18 +7833,7 @@ function WorkspaceApp({
           return {
             tabIds: Array.from({ length: 9 }, (_, index) => group?.tabIds[index] ?? current.layout.tabs[index]?.id ?? ""),
             closeTabId: activeTab && !activeTab.pinned && (!paneLayout || paneLayout.root.type === "leaf") ? activeTab.id : null,
-            worktrees: listShortcutWorktrees({
-              projects: projectsRef.current,
-              activeProjectId: activeProjectRef.current.workspaceId,
-              activeWorktrees: current.worktrees,
-              inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
-              worktreeOrder: loadWorktreeOrder(),
-              hosts: sshHostsRef.current,
-              remoteState: remoteHostStore.getState(),
-              protectedWorkspaceIds: liveSshWorkspaceIdsRef.current,
-              ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
-              ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
-            }),
+            worktrees: resolveShortcutTargets().map((entry) => entry.worktree),
           };
         }}
       />
@@ -7839,6 +7955,9 @@ function WorkspaceApp({
               onAcknowledgeAllInbox={handleAcknowledgeAllInbox}
               revealGroupRequest={revealGroupRequest}
               onRevealGroupHandled={handleRevealGroupHandled}
+              openMachines={sidebarOpenMachines}
+              onOpenMachinesChange={setSidebarOpenMachines}
+              onShortcutViewChange={handleSidebarShortcutViewChange}
               footerSlot={
                 !activeRemoteHost && setupProgressCtx && !setupProgressDismissed ? (
                   <SetupProgressPanel
@@ -7865,6 +7984,7 @@ function WorkspaceApp({
 
       <main
         data-testid="workspace-surface"
+        data-slot="sidebar-inset"
         hidden={!workspaceSurfaceVisible}
         className={cn(
           "h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",
@@ -8080,7 +8200,10 @@ function WorkspaceApp({
           beside the terminal, in the same right split a worktree browser pane uses. Browser mode
           renders the mini inside its own canvas overlay instead, so one `browserId` is only ever
           on one surface. */}
-      <MahoBrowserMiniPane visible={workspaceSurfaceVisible} />
+      <MahoBrowserMiniPane
+        visible={workspaceSurfaceVisible}
+        onOpenInSpace={() => selectActivityMode("browser")}
+      />
 
       {mahoBrowser.canvas}
       {/* Mounted in every mode: switching to a worktree or the browser only hides the canvas, so a
@@ -8143,6 +8266,7 @@ function WorkspaceApp({
           }
         >
           <SettingsDialog open initialSection={settingsInitialSection} onClose={handleCloseSettings}
+            hasActiveWorkspaceBrowser={hasActiveWorkspaceBrowser}
             onOpenSshProject={handleOpenSshProject} onOpenMachineProject={handleOpenMachineProject}
             onOpenRemoteDesktop={handleOpenRemoteDesktop}
             remoteContext={settingsRemoteContext} globalHotkeyStatus={globalHotkeyStatus} />

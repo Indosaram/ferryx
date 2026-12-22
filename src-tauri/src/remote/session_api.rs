@@ -30,9 +30,11 @@ pub(super) fn failure(code: &str, request: &str) -> Response {
         | "PARENT_SESSION_MISMATCH"
         | "AGENT_SESSION_CONFLICT"
         | "AGENT_CONTINUE_CONFLICT" => 409,
-        "AGENT_RESUME_UNSUPPORTED" | "AGENT_CONTINUE_UNSUPPORTED" | "MACHINE_OWNER_UNSUPPORTED" => {
-            422
-        }
+        "AGENT_RESUME_UNSUPPORTED"
+        | "AGENT_CONTINUE_UNSUPPORTED"
+        | "AGENT_LAUNCH_UNSUPPORTED"
+        | "AGENT_NOT_INSTALLED"
+        | "MACHINE_OWNER_UNSUPPORTED" => 422,
         "CAPACITY_EXCEEDED" => 429,
         "MACHINE_SERVICE_UNAVAILABLE" | "HOST_UNAVAILABLE" => 503,
         "TIMEOUT" => 504,
@@ -141,6 +143,21 @@ fn decode_create(body: &[u8]) -> Result<CreateSessionRequest, String> {
     }
     let request: CreateSessionRequest =
         serde_json::from_value(value).map_err(|_| "INVALID_REQUEST")?;
+    if let Startup::AgentLaunch {
+        agent_type,
+        model,
+        effort,
+        permission_mode,
+    } = &request.startup
+    {
+        crate::terminal::launch_startup::resolve_agent_launch_plan(
+            agent_type,
+            model.as_deref(),
+            effort.as_deref(),
+            permission_mode.as_deref(),
+        )
+        .map_err(str::to_string)?;
+    }
     if request.cols == 0
         || request.rows == 0
         || request.cols > 1000
@@ -264,6 +281,14 @@ async fn mutation(
                 && !super::server::machine_terminal_ready(&state)
             {
                 return Err(failure("AGENT_CONTINUE_UNSUPPORTED", &id));
+            }
+            if matches!(decoded.startup, Startup::AgentLaunch { .. })
+                && !super::server::machine_terminal_ready(&state)
+            {
+                return Err(failure(
+                    crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED,
+                    &id,
+                ));
             }
             Some(decoded)
         } else {
@@ -638,6 +663,116 @@ mod tests {
             })))
             .unwrap()
             .startup
+        );
+    }
+
+    #[test]
+    fn agent_launch_decodes_confirmed_options_and_rejects_client_argv_and_unconfirmed_flags() {
+        let ok = decode_create(&body(serde_json::json!({
+            "kind": "agentLaunch",
+            "agentType": "claude",
+            "model": "opus",
+            "effort": "high",
+            "permissionMode": "auto-accept-edits"
+        })))
+        .expect("valid claude agentLaunch");
+        assert_eq!(
+            ok.startup,
+            Startup::AgentLaunch {
+                agent_type: "claude".into(),
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                permission_mode: Some("auto-accept-edits".into()),
+            }
+        );
+
+        let mut with_shell: serde_json::Value = serde_json::from_slice(&body(serde_json::json!({
+            "kind": "agentLaunch",
+            "agentType": "claude"
+        })))
+        .unwrap();
+        with_shell["shell"] = serde_json::json!("/bin/zsh");
+        assert_eq!(
+            decode_create(&serde_json::to_vec(&with_shell).unwrap()).unwrap_err(),
+            "INVALID_REQUEST"
+        );
+
+        for extra in ["command", "args", "argv", "extra"] {
+            let mut startup = serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude"
+            });
+            startup[extra] = serde_json::json!(["rm", "-rf", "/"]);
+            assert_eq!(
+                decode_create(&body(startup)).unwrap_err(),
+                "INVALID_REQUEST",
+                "{extra}"
+            );
+        }
+
+        assert_eq!(
+            decode_create(&body(serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "claude",
+                "model": "--dangerously-skip-permissions"
+            })))
+            .unwrap_err(),
+            "INVALID_REQUEST"
+        );
+
+        assert_eq!(
+            decode_create(&body(serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "unknown-agent"
+            })))
+            .unwrap_err(),
+            crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED
+        );
+
+        for unsupported in [
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "codex",
+                "permissionMode": "auto"
+            }),
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "omo",
+                "permissionMode": "full-access"
+            }),
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "opencode",
+                "effort": "high"
+            }),
+            serde_json::json!({
+                "kind": "agentLaunch",
+                "agentType": "aider",
+                "model": "gpt-5"
+            }),
+        ] {
+            assert_eq!(
+                decode_create(&body(unsupported.clone())).unwrap_err(),
+                crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED,
+                "{unsupported}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_launch_failure_codes_map_to_http_422() {
+        let req_id = "3941b9de-b16d-4d9a-ae0a-118f90fd91f4";
+        assert_eq!(
+            failure(
+                crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED,
+                req_id
+            )
+            .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            failure(crate::terminal::launch_startup::AGENT_NOT_INSTALLED, req_id).status(),
+            StatusCode::UNPROCESSABLE_ENTITY
         );
     }
 }

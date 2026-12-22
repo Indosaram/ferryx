@@ -1157,6 +1157,82 @@ describe("Activity Bar shell integration", () => {
     expect(document.querySelector('[data-slot="sidebar"]')).toBeNull();
     expect(within(rail).getByRole("button", { name: "Show sidebar" })).toBeInTheDocument();
   });
+
+  it("routes app-focused and page-focused chords to the focused split pane, wires Collapse sidebar, and switches to Browser mode on mini promotion", async () => {
+    seedStoreTab("maho-a", "https://a.test/");
+    seedStoreTab("maho-b", "https://b.test/");
+    browserStore.touch("maho-b");
+    browserStore.touch("maho-a");
+    browserStore.openSplit(browserStore.getState().activeSpaceId, "maho-b");
+    browserStore.focusSplitPane("maho-b");
+
+    const invokeSpy = vi.spyOn((window as any).__TAURI_INTERNALS__, "invoke");
+    const received: unknown[] = [];
+    const onShortcut = (event: Event) => received.push((event as CustomEvent).detail);
+    window.addEventListener("ferryx:browser-shortcut", onShortcut);
+    try {
+      render(<App />);
+      await screen.findByTestId("workspace-surface");
+      act(() => { railTab("Browser").click(); });
+      await waitFor(() => expect(railTab("Browser")).toHaveAttribute("aria-selected", "true"));
+
+      // App-focused reload, hard reload, back, forward, find, print, and zoom hit focused secondary pane maho-b.
+      act(() => {
+        fireEvent.keyDown(window, { key: "r", code: "KeyR", metaKey: true });
+        fireEvent.keyDown(window, { key: "r", code: "KeyR", metaKey: true, shiftKey: true });
+        fireEvent.keyDown(window, { key: "[", code: "BracketLeft", metaKey: true });
+        fireEvent.keyDown(window, { key: "]", code: "BracketRight", metaKey: true });
+        fireEvent.keyDown(window, { key: "f", code: "KeyF", metaKey: true });
+        fireEvent.keyDown(window, { key: "p", code: "KeyP", metaKey: true });
+        fireEvent.keyDown(window, { key: "=", code: "Equal", metaKey: true });
+        fireEvent.keyDown(window, { key: "-", code: "Minus", metaKey: true });
+        fireEvent.keyDown(window, { key: "0", code: "Digit0", metaKey: true });
+      });
+
+      expect(received).toEqual([
+        { browserId: "maho-b", action: "reload" },
+        { browserId: "maho-b", action: "reload-hard" },
+        { browserId: "maho-b", action: "back" },
+        { browserId: "maho-b", action: "forward" },
+        { browserId: "maho-b", action: "find" },
+      ]);
+      const invoked = invokeSpy.mock.calls.map(([cmd, args]) => [cmd, args]);
+      expect(invoked).toContainEqual(["cmd_browser_print", { browserId: "maho-b" }]);
+      expect(invoked).toContainEqual(["cmd_browser_zoom_step", { browserId: "maho-b", direction: "in" }]);
+      expect(invoked).toContainEqual(["cmd_browser_zoom_step", { browserId: "maho-b", direction: "out" }]);
+      expect(invoked).toContainEqual(["cmd_browser_zoom_step", { browserId: "maho-b", direction: "reset" }]);
+
+      // Page-focused split chords stay swallowed; page-focused close-tab closes maho-b and keeps maho-a.
+      workspace.splitPane.mockClear();
+      act(() => {
+        guestShortcut.listener?.({ browserId: "maho-b", action: "split-right" });
+        guestShortcut.listener?.({ browserId: "maho-b", action: "split-down" });
+        guestShortcut.listener?.({ browserId: "maho-b", action: "tab-close" });
+      });
+      expect(workspace.splitPane).not.toHaveBeenCalled();
+      await waitFor(() => expect(browserStore.getState().tabs["maho-b"]).toBeUndefined());
+      expect(browserStore.getState().tabs["maho-a"]).toBeDefined();
+
+      // Browser sidebar Collapse sidebar toggles the drawer off.
+      const drawer = screen.getByTestId("activity-drawer-browser");
+      act(() => { within(drawer).getByRole("button", { name: "Collapse sidebar" }).click(); });
+      await waitFor(() => expect(screen.queryByTestId("activity-drawer-browser")).toBeNull());
+
+      // Promoting Mini Pane from Worktrees mode switches back to Browser mode with that tab active.
+      act(() => { railTab("Worktrees").click(); });
+      await waitFor(() => expect(railTab("Worktrees")).toHaveAttribute("aria-selected", "true"));
+      act(() => {
+        browserStore.upsertTab({ browserId: "mini:app", url: "https://mini.test/", title: "Mini" });
+        browserStore.setMini("mini:app");
+      });
+      const promoteButton = await screen.findByRole("button", { name: /^Open in / });
+      act(() => { promoteButton.click(); });
+      await waitFor(() => expect(railTab("Browser")).toHaveAttribute("aria-selected", "true"));
+      expect(browserStore.getState().activeBrowserIdBySpace[browserStore.getState().activeSpaceId]).toBe("mini:app");
+    } finally {
+      window.removeEventListener("ferryx:browser-shortcut", onShortcut);
+    }
+  });
   // Rendering the whole App under jsdom takes several seconds on a cold shared runner, and this
   // case additionally waits on a lazy dynamic import. The deadline only moves past what a loaded
   // machine can exceed; it does not change what the case asserts.

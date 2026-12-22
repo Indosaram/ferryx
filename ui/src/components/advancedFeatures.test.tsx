@@ -2,16 +2,21 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import dagRunSampleJson from "../state/__fixtures__/dagRunSample.json";
-import { loadAdvancedFeatures, setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
+import { loadAdvancedFeatures, saveAdvancedFeatures, setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
+import { browserViewportCoordinator } from "../lib/browserViewportCoordinator";
 import { parseDagRunSnapshot } from "../lib/dagTypes";
 import { ADVANCED_FEATURES_STORAGE_KEY, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import type { TerminalSession, Worktree } from "../lib/types";
+import { browserStore, createDefaultBrowserState } from "../state/browserStore";
 import { dagStore } from "../state/dagStore";
+import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import { EmptyWorkspaceView } from "./EmptyWorkspaceView";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
 import { TerminalPane } from "./TerminalPane";
 import { DesktopActivityBar } from "./activity/DesktopActivityBar";
+
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined }));
 
 vi.mock("../lib/updater", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/updater")>(),
@@ -182,6 +187,9 @@ const ALL_ENTRIES = {
 
 beforeEach(() => {
   localStorage.clear();
+  browserStore.setState(() => createDefaultBrowserState());
+  browserViewportCoordinator.reset();
+  clearWorkspaceSnapshot();
   setAdvancedFeaturesFallbackForTests(null);
   native.getTerminalPreferences.mockResolvedValue({
     fontFamily: "Noto Sans KR",
@@ -198,6 +206,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  browserStore.setState(() => createDefaultBrowserState());
+  browserViewportCoordinator.reset();
+  clearWorkspaceSnapshot();
   dagStore.reset();
   localStorage.clear();
 });
@@ -254,5 +265,83 @@ describe("advanced features progressive disclosure", () => {
       fireEvent.click(screen.getByRole("switch", { name: "Advanced features" }));
     });
     expect(entryPoints()).toEqual(CORE_ENTRIES);
+  });
+
+  it("keeps Settings > Browser reachable when an open browser exists or settings opens to Browser directly", () => {
+    expect(loadAdvancedFeatures()).toBe(false);
+
+    browserStore.setState((prev) => ({
+      ...prev,
+      tabs: {
+        "b-open": {
+          browserId: "b-open",
+          spaceId: prev.activeSpaceId,
+          section: "today",
+          order: 0,
+          lastActiveAt: 0,
+          url: "https://example.com",
+          title: "Example",
+          profileId: "default",
+        },
+      },
+      activeBrowserIdBySpace: { [prev.activeSpaceId]: "b-open" },
+    }));
+
+    const { unmount } = render(<SettingsDialog open onClose={vi.fn()} />);
+    expect(settingsSections()).toContain("Browser");
+    unmount();
+
+    browserStore.setState(() => createDefaultBrowserState());
+    setWorkspaceSnapshot("ws-browser", {
+      worktrees: [],
+      activeWorktreePath: null,
+      layout: {
+        tabs: [
+          {
+            kind: "browser",
+            id: "tab-browser",
+            label: "Docs",
+            browserId: "b-wt",
+            url: "https://example.org",
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+          },
+        ],
+        activeTabId: "tab-browser",
+        layoutsByTabId: {},
+      },
+      sessions: {},
+      unreadTabIds: {},
+      unreadWorktreePaths: {},
+    });
+
+    const second = render(<SettingsDialog open onClose={vi.fn()} />);
+    expect(settingsSections()).toContain("Browser");
+    second.unmount();
+
+    clearWorkspaceSnapshot();
+    const third = render(<SettingsDialog open onClose={vi.fn()} hasActiveWorkspaceBrowser />);
+    expect(settingsSections()).toContain("Browser");
+    third.unmount();
+
+    const activePaneClaim = browserViewportCoordinator.claim("b-active", "pane-1", 0);
+    const fourth = render(<SettingsDialog open onClose={vi.fn()} />);
+    expect(settingsSections()).toContain("Browser");
+    fireEvent.click(screen.getByRole("button", { name: "Browser" }));
+    expect(screen.getByRole("region", { name: "Browser" })).toBeInTheDocument();
+
+    // Closing the active browser while Browser is selected must not disable or evict it.
+    act(() => {
+      activePaneClaim.release();
+      saveAdvancedFeatures(false);
+    });
+    expect(settingsSections()).toContain("Browser");
+    expect(screen.getByRole("region", { name: "Browser" })).toBeInTheDocument();
+    fourth.unmount();
+
+    render(<SettingsDialog open onClose={vi.fn()} initialSection="browser" />);
+    expect(settingsSections()).toContain("Browser");
+    expect(screen.getByRole("region", { name: "Browser" })).toBeInTheDocument();
   });
 });

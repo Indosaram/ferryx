@@ -73,20 +73,20 @@ export interface RemoteInputRefusal {
  * Builds the refusal banner payload from a rejected point-click command.
  *
  * When the transport carried a structured `details` payload the banner shows the server's
- * own reason / input class / remediation. Without one it keeps the transport code and
- * message and leaves the remediation unset — the component never infers a cause from the
- * message text.
+ * own reason / input class / remediation. Without one it keeps the transport code, logs the
+ * transport text and puts one plain sentence in its place, leaving the remediation unset — the
+ * component never infers a cause from the message text.
  */
 export function buildRemoteInputRefusal(err: unknown): RemoteInputRefusal {
-  const reason = err instanceof Error ? err.message : String(err);
   const code = (err as { code?: string })?.code || "UNSUPPORTED";
   const details = (err as { details?: BrowserErrorDetails })?.details;
   if (!details) {
-    return { code, reason, inputClass: "point" };
+    console.warn("remote browser: input refused", err);
+    return { code, reason: userFacingError(err), inputClass: "point" };
   }
   return {
     code: details.code || code,
-    reason: details.reason || reason,
+    reason: details.reason || userFacingError(err),
     inputClass: (details.inputClass as RemoteInputRefusal["inputClass"]) || "point",
     remediation: details.remediation,
   };
@@ -347,6 +347,10 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
   useEffect(() => {
     if (status === "closed") reconnectButtonRef.current?.focus();
   }, [status]);
+
+  useEffect(() => {
+    if (status === "closed" && error) console.warn("remote browser: the connection closed", error);
+  }, [status, error]);
 
   useEffect(() => {
     if (!tapMarker) return;
@@ -678,15 +682,14 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
 
         {status === "closed" && (
           <div className="absolute inset-0 bg-chat-screen/80 flex flex-col items-center justify-center gap-3 p-4 z-20">
-            <p role="status" className="text-chat-foreground text-center">
+            <p
+              role="status"
+              data-testid="remote-browser-closed-message"
+              data-error-code={(error as { code?: string } | null)?.code}
+              className="text-chat-foreground text-center"
+            >
               {error ? userFacingError(error) : "The connection to your computer dropped."}
             </p>
-            {error ? (
-              <details className="max-w-full text-xs text-chat-foreground-secondary">
-                <summary className={`cursor-pointer w-fit mx-auto rounded ${BROWSER_FOCUS_RING}`}>Details</summary>
-                <span data-testid="remote-browser-closed-reason" className="mt-1 block font-mono break-words">{error.message}</span>
-              </details>
-            ) : null}
             <button
               ref={reconnectButtonRef}
               type="button"

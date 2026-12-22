@@ -39,6 +39,20 @@ pub struct MachineAttachment {
     pub deferred: Option<DeferredHistory>,
 }
 
+impl MachineAttachment {
+    /// A grid viewer is sent the current screen, never history. Its replay is released before
+    /// the socket starts, so a session with a long history leaves the budget to the screen
+    /// frame and to live output instead of closing the socket on the first charge.
+    pub fn without_history(mut self) -> Self {
+        self.snapshot.value.history = Vec::new();
+        self.snapshot.value.gap = None;
+        let charged = self.snapshot._charge.num_permits();
+        drop(self.snapshot._charge.split(charged));
+        self.deferred = None;
+        self
+    }
+}
+
 /// The full cleaned replay of an attach whose replay was over budget. It ends at the same
 /// sequence as the tail sent in its place, so live output after it continues both.
 #[derive(Debug)]
@@ -460,7 +474,9 @@ mod tests {
                 .expect_err("cap exhausted"),
             MachineOutputError::Overflow
         );
-        drop(attachment.snapshot);
+        // A grid viewer gives the replay back, so its first screen fits.
+        let attachment = attachment.without_history();
+        assert!(attachment.snapshot.value.history.is_empty());
         assert_eq!(attachment.receiver.pending_bytes(), MACHINE_CONTROL_BYTES);
 
         hub.register_session("oversize");
@@ -542,5 +558,51 @@ mod tests {
         assert!(!tail.history.is_empty());
         assert!(tail.history.len() < MACHINE_OUTPUT_BYTES - MACHINE_CONTROL_BYTES);
         assert!(tail.history.ends_with(b"xtail"));
+    }
+
+    #[test]
+    fn machine_cursor_far_behind_attaches_from_the_fitting_tail_with_a_gap() {
+        const CHUNK: usize = 64 * 1024;
+        let hub = TerminalOutputHub::new(4 * MACHINE_OUTPUT_BYTES);
+        hub.register_session("behind");
+        let cursor = hub
+            .publish("behind", b"seen".to_vec())
+            .expect("publish cursor")
+            .sequence;
+        let mut last = cursor;
+        for index in 0..40u8 {
+            last = hub
+                .publish("behind", vec![b'a' + index % 26; CHUNK])
+                .expect("publish backlog")
+                .sequence;
+        }
+        let mut attachment = hub
+            .subscribe_machine("behind", Some(cursor))
+            .expect("session exists")
+            .expect("a cursor more than the budget behind still attaches");
+        let snapshot = &attachment.snapshot.value;
+        assert_eq!(snapshot.history_end_sequence, Some(last));
+        assert!(snapshot.history.len() + MACHINE_CONTROL_BYTES <= MACHINE_OUTPUT_BYTES);
+        assert!(snapshot.history.ends_with(&vec![b'a' + 39 % 26; CHUNK / 2]));
+        let gap = snapshot
+            .gap
+            .as_ref()
+            .expect("the client resets before the tail");
+        assert_eq!(gap.requested_after_sequence, cursor);
+        assert!(attachment.receiver.pending_bytes() <= MACHINE_OUTPUT_BYTES);
+        let deferred = attachment
+            .deferred
+            .take()
+            .expect("skipped backlog held back");
+        assert!(deferred.history.starts_with(b"seen"));
+        assert_eq!(deferred.end_sequence, Some(last));
+        drop(attachment.snapshot);
+        hub.publish("behind", b"live".to_vec());
+        let live = attachment
+            .receiver
+            .try_recv()
+            .expect("open")
+            .expect("live output after the degraded replay");
+        assert_eq!(live.value.bytes.as_ref(), b"live");
     }
 }

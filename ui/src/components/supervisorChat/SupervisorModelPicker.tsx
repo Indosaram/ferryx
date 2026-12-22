@@ -19,6 +19,28 @@ const EFFORT_LABELS: Readonly<Record<string, string>> = {
   ultra: "Ultra",
 };
 
+/** The models a harness offers; a harness that lists none offers its default model. */
+export function harnessModels(harness: HarnessView | null): readonly HarnessModelView[] {
+  if (!harness) return [];
+  if (harness.models && harness.models.length > 0) return harness.models;
+  return harness.defaultModel ? [{ id: harness.defaultModel, name: harness.defaultModel }] : [];
+}
+
+/**
+ * The effort the next reply runs at: the picked one when the model offers it, else the model's
+ * default, else its middle level; null for a model without effort levels. Shown and sent alike.
+ */
+export function resolveEffort(model: HarnessModelView | null, picked: string | null): string | null {
+  const efforts = model?.efforts ?? [];
+  if (efforts.length === 0) return null;
+  if (picked && efforts.includes(picked)) return picked;
+  if (model?.defaultEffort && efforts.includes(model.defaultEffort)) return model.defaultEffort;
+  return efforts[Math.floor((efforts.length - 1) / 2)] ?? null;
+}
+
+/** An image staged in the supervisor chat composer: the file and an object URL for its preview chip. */
+export type StagedImage = { readonly id: string; readonly file: File; readonly url: string };
+
 /** How an effort level (spelled as the CLI takes it) reads in the composer. */
 export function effortLabel(effort: string): string {
   return EFFORT_LABELS[effort] ?? effort;

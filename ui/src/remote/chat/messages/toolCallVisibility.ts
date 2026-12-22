@@ -1,4 +1,5 @@
 import type { ReferencePart } from "../referenceTypes";
+import { AGENT_FAILURE_SOURCE } from "../agentFailure";
 import type { ToolCallVisibility } from "../../../lib/paneChatPreferences";
 
 /**
@@ -81,6 +82,7 @@ export function zenHidesTurn(
 export function zenErrorParts(parts: readonly ReferencePart[]): ReferencePart[] {
   return parts.filter((part) => {
     if (part.kind === "tool") return Boolean(part.error) || part.status === "failed";
+    if (part.kind === "notice") return part.source === AGENT_FAILURE_SOURCE;
     if (part.kind === "taskResult") {
       return part.tasks.some((task) => task.status === "failed");
     }

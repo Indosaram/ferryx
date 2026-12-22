@@ -9,8 +9,8 @@ import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY } from "./paneChatPre
 import { parseLegacyThemeDocument, parseThemeColor, parseThemeDocument, type T3ThemeBridgeDocument, type ThemeDocumentV1, type ThemeValidationError } from "./themeDocument";
 import { applyAppThemeCss, clearAppThemeCss } from "./themeCss";
 import {
+  APP_THEME_VARIABLES,
   getCuratedTheme,
-
   RESERVED_THEME_IDS,
   resolveDocumentRoles,
   themeColorsToTerminalPalette,
@@ -18,20 +18,43 @@ import {
   themeDefinitionToDocument,
   type TerminalThemePalette,
   type ThemeAppearance,
+  type ThemeColorRole,
   type ThemeHalves,
 } from "./themePalettes";
+import { loadThemeBackgroundUrl, subscribeThemeBackgrounds } from "./themeBackgroundStore";
 
 export type AppearanceTheme = "charcoal" | "dark" | "light" | "system";
+export type AppearanceMode = "system" | "light" | "dark";
+
+export const MIN_GLASS_OPACITY = 40;
+export const MAX_GLASS_OPACITY = 100;
+export const DEFAULT_GLASS_OPACITY = 80;
+
+export const MIN_APPEARANCE_CONTRAST = 50;
+export const MAX_APPEARANCE_CONTRAST = 200;
+export const DEFAULT_APPEARANCE_CONTRAST = 100;
 
 export type AppearanceSettingsState = {
   theme: AppearanceTheme;
   customThemes: ThemeDocumentV1[];
   activeCustomThemeId: string | null;
   themeHalves?: ThemeHalves;
+  glassOpacity?: number;
+  appearanceContrast?: number;
   appearanceSource?: "user" | "environment";
   legacyCssDropped?: boolean;
   syncSystemAccent?: boolean;
 };
+
+export function appearanceModeOf(theme: AppearanceTheme): AppearanceMode {
+  return theme === "charcoal" ? "dark" : theme;
+}
+
+function normalizeBoundedInt(raw: unknown, min: number, max: number, fallback: number): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
+  const clamped = Math.min(max, Math.max(min, Math.round(raw)));
+  return clamped === fallback ? undefined : clamped;
+}
 
 export type PublishedEnvironmentTheme = {
   doc: ThemeDocumentV1;
@@ -41,7 +64,14 @@ export type PublishedEnvironmentTheme = {
 
 export type InvalidAppearanceTheme = { raw: unknown; errors: ThemeValidationError[] };
 
-const APPEARANCE_OWNERSHIP_FIELDS = ["theme", "activeCustomThemeId", "themeHalves", "customThemes"] as const;
+const APPEARANCE_OWNERSHIP_FIELDS = [
+  "theme",
+  "activeCustomThemeId",
+  "themeHalves",
+  "customThemes",
+  "glassOpacity",
+  "appearanceContrast",
+] as const;
 export type AppearanceSettingsLoadResult = {
   settings: AppearanceSettingsState;
   invalidThemes: InvalidAppearanceTheme[];
@@ -57,12 +87,6 @@ export const DEFAULT_APPEARANCE_SETTINGS: AppearanceSettingsState = {
 export const APPEARANCE_SETTINGS_EVENT = "ferryx:appearance-settings";
 
 const THEMES = new Set<AppearanceTheme>(["charcoal", "dark", "light", "system"]);
-const ALPHA_COMPANION_TOKENS = new Set([
-  "--border",
-  "--input",
-  "--sidebar-border",
-  "--worktree-sidebar-border",
-]);
 
 let publishedEnvironmentThemes: PublishedEnvironmentTheme[] = [];
 const environmentThemeListeners = new Set<() => void>();
@@ -91,16 +115,32 @@ export function usePublishedEnvironmentThemes(): ReadonlyArray<PublishedEnvironm
 
 let draftPreviewDoc: ThemeDocumentV1 | null = null;
 let draftPreviewAppearance: ThemeAppearance | null = null;
+let draftPreviewBackgroundUrl: string | null = null;
 const draftPreviewListeners = new Set<() => void>();
 let standaloneAppearanceSubscribers = 0;
 
-export function getThemeDraftPreview(): { doc: ThemeDocumentV1; appearance: ThemeAppearance } | null {
-  return draftPreviewDoc ? { doc: draftPreviewDoc, appearance: draftPreviewAppearance ?? draftPreviewDoc.appearance } : null;
+export function getThemeDraftPreview(): {
+  doc: ThemeDocumentV1;
+  appearance: ThemeAppearance;
+  backgroundUrl: string | null;
+} | null {
+  return draftPreviewDoc
+    ? {
+        doc: draftPreviewDoc,
+        appearance: draftPreviewAppearance ?? draftPreviewDoc.appearance,
+        backgroundUrl: draftPreviewBackgroundUrl,
+      }
+    : null;
 }
 
-export function setThemeDraftPreview(doc: ThemeDocumentV1 | null, appearance?: ThemeAppearance): void {
+export function setThemeDraftPreview(
+  doc: ThemeDocumentV1 | null,
+  appearance?: ThemeAppearance,
+  backgroundUrl?: string | null,
+): void {
   draftPreviewDoc = doc;
   draftPreviewAppearance = doc ? (appearance ?? doc.appearance) : null;
+  draftPreviewBackgroundUrl = doc ? (backgroundUrl ?? null) : null;
   for (const listener of draftPreviewListeners) listener();
   if (!isSettingsRuntimeBridgeInstalled() && standaloneAppearanceSubscribers === 0 && typeof document !== "undefined") {
     applyAppearanceSettings(loadAppearanceSettings());
@@ -185,6 +225,18 @@ function normalizeAppearanceSettings(value: unknown): AppearanceSettingsLoadResu
     } else invalidThemes.push({ raw: row, errors: [{ path: "invalidThemes", message: "Malformed saved theme diagnostic." }] });
   }
   const themeHalves = normalizeThemeHalves(source.themeHalves);
+  const glassOpacity = normalizeBoundedInt(
+    source.glassOpacity,
+    MIN_GLASS_OPACITY,
+    MAX_GLASS_OPACITY,
+    DEFAULT_GLASS_OPACITY,
+  );
+  const appearanceContrast = normalizeBoundedInt(
+    source.appearanceContrast,
+    MIN_APPEARANCE_CONTRAST,
+    MAX_APPEARANCE_CONTRAST,
+    DEFAULT_APPEARANCE_CONTRAST,
+  );
   const activeId =
     typeof source.activeCustomThemeId === "string" && isResolvableThemeId(source.activeCustomThemeId, ids)
       ? source.activeCustomThemeId
@@ -197,6 +249,8 @@ function normalizeAppearanceSettings(value: unknown): AppearanceSettingsLoadResu
     activeCustomThemeId: activeId,
     syncSystemAccent: source.syncSystemAccent === true,
     ...(themeHalves ? { themeHalves } : {}),
+    ...(glassOpacity !== undefined ? { glassOpacity } : {}),
+    ...(appearanceContrast !== undefined ? { appearanceContrast } : {}),
     ...(source.appearanceSource === "user" || source.appearanceSource === "environment" ? { appearanceSource: source.appearanceSource } : {}),
     ...(legacyCssDropped ? { legacyCssDropped: true } : {}),
   }, invalidThemes };
@@ -304,6 +358,7 @@ export function _resetNativeOsThemeForTest() {
   nativeOsTheme = null;
   draftPreviewDoc = null;
   draftPreviewAppearance = null;
+  draftPreviewBackgroundUrl = null;
   publishedEnvironmentThemes = [];
 }
 
@@ -447,6 +502,7 @@ function clearCustomAppearance(root: HTMLElement) {
   }
   for (const style of previous.styles) style.remove();
   delete root.dataset.customTheme;
+  delete root.dataset.themeId;
   appliedCustomAppearance.delete(root);
 }
 
@@ -538,40 +594,57 @@ export function applyAppearanceSettings(
         : activeTheme.appearance)
     : null;
   const theme = activeAppearance ?? fallbackTheme;
+  const isLight = theme === "light";
   root.dataset.theme = theme;
   root.dataset.themePreference = settings.theme;
   delete root.dataset.accent;
   delete root.dataset.density;
-  root.style.colorScheme = theme === "light" ? "light" : "dark";
-  root.classList.toggle("dark", theme !== "light");
+  root.style.colorScheme = isLight ? "light" : "dark";
+  root.classList.toggle("dark", !isLight);
 
-  const activeTokens = activeTheme && activeAppearance
-    ? themeColorsToFerryxTokens(resolveDocumentRoles(activeTheme, activeAppearance)) : {};
+  const glassOpacity = settings.glassOpacity ?? DEFAULT_GLASS_OPACITY;
+  const contrast = settings.appearanceContrast ?? DEFAULT_APPEARANCE_CONTRAST;
+  root.style.setProperty("--glass-opacity", `${glassOpacity}%`);
+  root.style.setProperty("--glass-blur", isLight ? "12px" : "16px");
+  root.style.setProperty("--glass-saturation", isLight ? "1.14" : "1.08");
+  root.style.setProperty("--appearance-contrast-base", `${Math.min(contrast, 100)}%`);
+  root.style.setProperty("--appearance-contrast-boost", `${Math.max(contrast - 100, 0)}%`);
+  root.style.setProperty("--appearance-contrast-border-boost", `${Math.max(contrast - 100, 0) / 4}%`);
+  root.style.setProperty("--appearance-contrast-target", isLight ? "black" : "white");
 
-  if (activeTheme) {
+  const resolvedRoles = activeTheme && activeAppearance
+    ? resolveDocumentRoles(activeTheme, activeAppearance) : null;
+  const activeTokens = resolvedRoles ? themeColorsToFerryxTokens(resolvedRoles) : {};
+
+  if (activeTheme && resolvedRoles) {
     const applied: AppliedCustomAppearance = { originalProperties: new Map(), styles: [] };
     appliedCustomAppearance.set(root, applied);
     root.dataset.customTheme = scopeId;
+    root.dataset.themeId = draftPreviewDoc ? "__preview" : scopeId;
     const remoteRootDecls: string[] = [];
 
-    for (const [token, value] of Object.entries(activeTokens)) {
-      const color = parseThemeColor(value);
-      if (!color) continue;
-      const pairs: Array<[string, string]> = [
-        [token, value],
-        [`${token}-rgb`, color.slice(0, 3).join(" ")],
-      ];
-      if (ALPHA_COMPANION_TOKENS.has(token)) {
-        pairs.push([`${token}-alpha`, String(Number(color[3].toFixed(4)))]);
-      }
-      for (const [name, resolved] of pairs) {
+    const setTrackedProperty = (name: string, resolved: string) => {
+      if (!applied.originalProperties.has(name)) {
         applied.originalProperties.set(name, {
           value: root.style.getPropertyValue(name),
           priority: root.style.getPropertyPriority(name),
         });
-        root.style.setProperty(name, resolved);
-        remoteRootDecls.push(`${name}: ${resolved};`);
       }
+      root.style.setProperty(name, resolved);
+      remoteRootDecls.push(`${name}: ${resolved};`);
+    };
+
+    for (const [token, value] of Object.entries(activeTokens)) {
+      const color = parseThemeColor(value);
+      if (!color) continue;
+      setTrackedProperty(token, value);
+      setTrackedProperty(`${token}-rgb`, color.slice(0, 3).join(" "));
+      setTrackedProperty(`${token}-alpha`, String(Number(color[3].toFixed(4))));
+    }
+
+    for (const [role, variable] of Object.entries(APP_THEME_VARIABLES) as Array<[ThemeColorRole, string]>) {
+      const value = resolvedRoles[role];
+      if (value) setTrackedProperty(variable, value);
     }
 
     if (remoteRootDecls.length > 0) {
@@ -582,11 +655,13 @@ export function applyAppearanceSettings(
       applied.styles.push(mirrorStyle);
     }
 
-    if (activeTheme?.css) {
+    if (activeTheme.css) {
       applyAppThemeCss(activeTheme.css, root.ownerDocument);
     }
+  }
 
-
+  if (draftPreviewDoc) {
+    applyThemeBackgroundUrl(draftPreviewBackgroundUrl, root);
   }
   return { errors };
 }
@@ -632,14 +707,38 @@ export function useApplyAppearanceSettings() {
 
   useEffect(() => {
     if (isSettingsRuntimeBridgeInstalled()) return;
+    let requestSeq = 0;
     const apply = () => {
-      if (!isSettingsRuntimeBridgeInstalled()) applyAppearanceSettings(settings);
+      if (isSettingsRuntimeBridgeInstalled()) return;
+      applyAppearanceSettings(settings);
+      const preview = getThemeDraftPreview();
+      if (preview) {
+        applyThemeBackgroundUrl(preview.backgroundUrl);
+        return;
+      }
+      const { doc } = resolveActiveThemeChoice(settings);
+      const seq = ++requestSeq;
+      if (!doc) {
+        applyThemeBackgroundUrl(null);
+        return;
+      }
+      void loadThemeBackgroundUrl(doc.id).then((url) => {
+        if (seq !== requestSeq || isSettingsRuntimeBridgeInstalled()) return;
+        applyThemeBackgroundUrl(url);
+      });
     };
     apply();
     standaloneAppearanceSubscribers++;
     const unsubscribePreview = subscribeThemeDraftPreview(apply);
+    const unsubscribeBackgrounds = subscribeThemeBackgrounds(apply);
     const unsubscribeSystem = settings.theme === "system" ? subscribeSystemColorScheme(apply) : () => {};
-    return () => { standaloneAppearanceSubscribers--; unsubscribePreview(); unsubscribeSystem(); };
+    return () => {
+      requestSeq++;
+      standaloneAppearanceSubscribers--;
+      unsubscribePreview();
+      unsubscribeBackgrounds();
+      unsubscribeSystem();
+    };
   }, [settings, envThemes]);
 
   return settings;

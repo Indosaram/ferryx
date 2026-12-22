@@ -74,8 +74,23 @@ describe("AppearanceSection T3Code themes", () => {
       expect(loadAppearanceSettings().themeHalves).toBeUndefined();
       expect(getThemeDraftPreview()).toBeNull();
     }
+    fireEvent.click(screen.getByRole("button", { name: "Default Light & Dark" }));
+    expect(loadAppearanceSettings().activeCustomThemeId).toBeNull();
     expect(screen.getByText("Environment themes")).toBeTruthy();
     expect(screen.getByRole("list", { name: "Installed themes" })).toBeTruthy();
+  });
+  it("adjusts glass opacity and contrast controls and resets them", () => {
+    render(<AppearanceSection />);
+    const glass = screen.getByRole("slider", { name: "Glass opacity" });
+    const contrast = screen.getByRole("slider", { name: "Contrast" });
+    fireEvent.change(glass, { target: { value: "65" } });
+    fireEvent.change(contrast, { target: { value: "140" } });
+    expect(loadAppearanceSettings().glassOpacity).toBe(65);
+    expect(loadAppearanceSettings().appearanceContrast).toBe(140);
+    fireEvent.click(screen.getByRole("button", { name: "Reset glass opacity" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset contrast" }));
+    expect(loadAppearanceSettings().glassOpacity).toBeUndefined();
+    expect(loadAppearanceSettings().appearanceContrast).toBeUndefined();
   });
   it("dismisses migration notice, reports unsupported CSS, and retains invalid JSON", () => {
     localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ ...DEFAULT_APPEARANCE_SETTINGS,

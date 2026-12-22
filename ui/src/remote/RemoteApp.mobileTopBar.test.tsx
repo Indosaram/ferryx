@@ -232,17 +232,24 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
     expect(within(bar).queryByText("ferryx")).toBeNull();
   });
 
-  it("keeps the terminal tab strip beside the terminal only, so chat has one header row", async () => {
+  it("has one header row in chat and in the terminal, with the terminal options slot in More actions", async () => {
     vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(baseState))));
 
     render(<RemoteApp />);
 
     await screen.findByTestId("mobile-top-bar");
+    expect(screen.getAllByTestId("mobile-top-bar")).toHaveLength(1);
     expect(screen.queryByTestId("remote-terminal-tab-strip")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "More actions" }));
     fireEvent.click(await screen.findByTestId("overflow-action-open-terminal"));
-    expect(await screen.findByTestId("remote-terminal-tab-strip")).toBeInTheDocument();
+    expect(await screen.findByTestId("remote-terminal")).toBeInTheDocument();
+    expect(screen.getAllByTestId("mobile-top-bar")).toHaveLength(1);
+    expect(screen.queryByTestId("remote-terminal-tab-strip")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("remote-terminal-menu-button")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    expect(await screen.findByTestId("overflow-terminal-options")).toBeInTheDocument();
   });
 
   it.each([

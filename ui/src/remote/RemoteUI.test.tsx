@@ -185,11 +185,6 @@ function chatLaneFixture(url: string): Response | null {
   if (url.includes("/api/v1/sessions")) {
     return jsonResponse({ sessions: [] });
   }
-  // A worktree opening in Chat asks for a running structured chat to attach to; none is running.
-  // Answered by URL so the probe never consumes a response a test queued for its own sequence.
-  if (/\/api\/v1\/structured-chat\/sessions(?:\?|$)/.test(url)) {
-    return jsonResponse({ sessions: [] });
-  }
   if (url.includes("/reference-chat/") && url.includes("/history")) {
     return jsonResponse({
       source: "claude-transcript",
@@ -426,21 +421,36 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-// The panes live in the terminal tab strip above the terminal; it renders before the workspace
-// state lands, so pane queries wait for its tabs. Fake-timer suites already hold their tabs.
-async function openWorktreeSheet(): Promise<HTMLElement> {
-  const existing = screen.queryByRole("tablist", { name: /terminal tabs/i });
-  if (existing && within(existing).queryAllByRole("tab").length > 0) return existing;
-  return waitFor(() => {
-    const strip = screen.getByRole("tablist", { name: /terminal tabs/i });
-    expect(within(strip).queryAllByRole("tab").length).toBeGreaterThan(0);
-    return strip;
-  });
+function stubDesktopMatchMedia() {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query.includes("min-width: 768px") || query.includes("min-width: 1024px") || query.includes("pointer: fine"),
+    media: query,
+    onchange: null,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    dispatchEvent: vi.fn(() => false),
+  }));
 }
 
-// A tab captured before a selection re-renders the strip may be stale, so look it up again.
-async function sheetTab(name: string): Promise<HTMLElement> {
-  return within(await openWorktreeSheet()).getByRole("tab", { name });
+// On the phone, session switching lives in the top bar's Sessions sheet; act() opens it without
+// touching timers, which several selection-lifetime tests fake.
+async function openWorktreeSheet(): Promise<HTMLElement> {
+  const existing = screen.queryByTestId("mobile-session-switcher-sheet");
+  if (existing && existing.getAttribute("aria-hidden") !== "true") return existing;
+  await act(async () => {
+    const trigger =
+      screen.queryByRole("button", { name: /^Sessions \(/ }) ??
+      screen.getByTestId("mobile-topbar-session-switcher");
+    fireEvent.click(trigger);
+  });
+  return screen.getByTestId("mobile-session-switcher-sheet");
+}
+
+// A row captured before a pick may be unmounted when the pick closes the sheet, so look it up again.
+async function sheetTab(name: string | RegExp): Promise<HTMLElement> {
+  return within(await openWorktreeSheet()).getByRole("button", { name });
 }
 
 // The worktree drawer: the sidebar rows and the Machines entry. act() flushes it open without
@@ -583,7 +593,7 @@ describe("selection request lifetime", () => {
     try {
       const host = await mountSelectionHost();
       await switchToTerminalMode();
-      const target = within(await openWorktreeSheet()).getByRole("tab", { name: "dev" });
+      const target = within(await openWorktreeSheet()).getByRole("button", { name: "dev" });
       await act(async () => {
         fireEvent.click(target);
         await host.postA.promise;
@@ -600,10 +610,9 @@ describe("selection request lifetime", () => {
       expect(await sheetTab("dev")).toBeDisabled();
       await act(async () => { await vi.advanceTimersByTimeAsync(1); });
       expect(await sheetTab("dev")).toBeEnabled();
-      await openWorktreeSheet();
-      expect(screen.getByRole("button", { name: "Next terminal tab" })).toBeEnabled();
+      expect(within(await openWorktreeSheet()).getByTestId("session-switcher-new-terminal")).toBeEnabled();
       expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-editor");
-      expect(within(await openWorktreeSheet()).getByRole("tab", { name: "editor" })).toHaveAttribute("aria-selected", "true");
+      expect(within(await openWorktreeSheet()).getByRole("button", { name: "editor" })).toHaveAttribute("aria-current", "true");
       expect(host.readCount()).toBe(1);
       host.unmount();
       expect(vi.getTimerCount()).toBe(0);
@@ -627,7 +636,7 @@ describe("selection request lifetime", () => {
       await switchToTerminalMode();
       const sheet = await openWorktreeSheet();
       await act(async () => {
-        fireEvent.click(within(sheet).getByRole("tab", { name: "dev" }));
+        fireEvent.click(within(sheet).getByRole("button", { name: "dev" }));
         await host.postA.promise;
       });
       // Desktop replaces A with tests, releasing the picker before A settles.
@@ -636,7 +645,7 @@ describe("selection request lifetime", () => {
         host.publish("tests");
         await host.refresh.promise;
       });
-      const targetB = within(await openWorktreeSheet()).getByRole("tab", { name: "editor" });
+      const targetB = within(await openWorktreeSheet()).getByRole("button", { name: "editor" });
       expect(targetB).toBeEnabled();
       try {
         expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-tests");
@@ -659,8 +668,8 @@ describe("selection request lifetime", () => {
         await host.responseA.promise;
       });
       expect(await sheetTab("editor")).toBeDisabled();
+      expect(await sheetTab("editor")).toHaveAttribute("aria-current", "true");
       expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-editor");
-      expect(within(await openWorktreeSheet()).getByRole("tab", { name: "tests" })).toHaveAttribute("aria-selected", "true");
       if (!acceptedB) {
         // A's success must not accept B. Only B's own headers may start the
         // event-triggered refresh; a stale snapshot still cannot confirm B.
@@ -691,6 +700,7 @@ describe("selection request lifetime", () => {
 
 describe("Remote UI Components", () => {
   it("creates a terminal in an empty selected worktree and waits for desktop publication", async () => {
+    stubDesktopMatchMedia();
     localStorage.setItem("ferryx_remote_token", "test-token");
     vi.stubGlobal("WebSocket", EventWebSocket);
     let snapshot: { activeContext: { workspaceId: string; worktreeSlug: string; worktreeLabel: string; activeTerminal: { sessionId: string; running: boolean } | null } } = { ...confirmedNoFocusState };
@@ -720,6 +730,7 @@ describe("Remote UI Components", () => {
   });
 
   it("does not confirm creation from an unchanged terminal and reports rejected requests", async () => {
+    stubDesktopMatchMedia();
     localStorage.setItem("ferryx_remote_token", "test-token");
     vi.stubGlobal("WebSocket", EventWebSocket);
     const response = deferred<Response>();
@@ -785,9 +796,9 @@ describe("Remote UI Components", () => {
     const headerLabel = within(header).getByText(workspaceId);
     expect(headerLabel).toHaveClass("truncate");
     expect(headerLabel.parentElement).toHaveClass("min-w-0", "flex-1");
-    // The phone keeps the tab strip, and its New terminal tab button, beside the terminal.
+    // The phone renders its New terminal action inside the empty terminal view when no session is open.
     await switchToTerminalMode();
-    expect(screen.getByRole("button", { name: "New terminal tab" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "New terminal" })).toBeEnabled();
   });
 
   it("keeps the hook order stable when a session token is cleared", async () => {
@@ -1334,6 +1345,7 @@ describe("Remote UI Components", () => {
   });
 
   it("allows sequential traversal using previous and next terminal tab controls and ordinal indicator", async () => {
+    stubDesktopMatchMedia();
     localStorage.setItem("ferryx_remote_token", "test-token");
     const multiTabState1 = {
       ...focusedState,
@@ -1405,12 +1417,10 @@ describe("Remote UI Components", () => {
     expect(terminal).toHaveAttribute("data-session-id", "session-tab-1");
 
     // Ordinal indicator
-    await openWorktreeSheet();
+    await screen.findByRole("tablist", { name: /terminal tabs/i });
     expect(screen.getByText("1 / 3")).toBeInTheDocument();
 
-    await openWorktreeSheet();
     const prevBtn = screen.getByRole("button", { name: /Previous terminal tab/i });
-    await openWorktreeSheet();
     const nextBtn = screen.getByRole("button", { name: /Next terminal tab/i });
     expect(prevBtn).toBeDisabled();
     expect(nextBtn).toBeEnabled();
@@ -1456,7 +1466,6 @@ describe("Remote UI Components", () => {
         "session-tab-2",
       );
     });
-    await openWorktreeSheet();
     expect(screen.getByText("2 / 3")).toBeInTheDocument();
     expect(prevBtn).toBeEnabled();
     expect(nextBtn).toBeEnabled();
@@ -1539,7 +1548,6 @@ describe("Remote UI Components", () => {
         "session-tab-2",
       );
     });
-    await openWorktreeSheet();
     expect(screen.getByText("2 / 3")).toBeInTheDocument();
     expect(prevBtn).toBeEnabled();
     expect(nextBtn).toBeEnabled();
@@ -1569,16 +1577,16 @@ describe("Remote UI Components", () => {
 
     await screen.findByTestId("remote-terminal");
 
-    const tablist = await openWorktreeSheet();
-    expect(tablist).toBeInTheDocument();
+    const sheet = await openWorktreeSheet();
+    expect(sheet).toBeInTheDocument();
 
-    const editorTab = within(tablist).getByRole("tab", { name: /editor/i });
-    const devServerTab = within(tablist).getByRole("tab", { name: /dev server/i });
-    expect(editorTab).toHaveAttribute("aria-selected", "true");
-    expect(devServerTab).toHaveAttribute("aria-selected", "false");
+    const editorTab = within(sheet).getByRole("button", { name: /editor/i });
+    const devServerTab = within(sheet).getByRole("button", { name: /dev server/i });
+    expect(editorTab).toHaveAttribute("aria-current", "true");
+    expect(devServerTab).not.toHaveAttribute("aria-current");
 
-    expect(within(tablist).queryByText("/Users/secret/path/run")).not.toBeInTheDocument();
-    expect(within(tablist).getByText("Terminal")).toBeInTheDocument();
+    expect(within(sheet).queryByText("/Users/secret/path/run")).not.toBeInTheDocument();
+    expect(within(sheet).getByText("Terminal")).toBeInTheDocument();
 
     fireEvent.click(devServerTab);
 
@@ -1598,6 +1606,7 @@ describe("Remote UI Components", () => {
   });
 
   it("cycles published terminal tabs only after Desktop confirms the selected tab", async () => {
+    stubDesktopMatchMedia();
     localStorage.setItem("ferryx_remote_token", "test-token");
     const editorState = {
       ...focusedState,
@@ -1653,10 +1662,9 @@ describe("Remote UI Components", () => {
       "data-session-id",
       "focused-terminal",
     );
-    await openWorktreeSheet();
+    await screen.findByRole("tablist", { name: /terminal tabs/i });
     expect(screen.getByLabelText("Terminal position: Tab 1 of 3")).toHaveTextContent("1 / 3");
 
-    await openWorktreeSheet();
     fireEvent.click(screen.getByRole("button", { name: "Next terminal tab" }));
 
     await waitFor(() => {
@@ -1693,10 +1701,8 @@ describe("Remote UI Components", () => {
         "dev-server-terminal",
       );
     });
-    await openWorktreeSheet();
     expect(screen.getByLabelText("Terminal position: Tab 2 of 3")).toHaveTextContent("2 / 3");
 
-    await openWorktreeSheet();
     fireEvent.click(screen.getByRole("button", { name: "Previous terminal tab" }));
 
     await waitFor(() => {
@@ -1729,7 +1735,6 @@ describe("Remote UI Components", () => {
         "focused-terminal",
       );
     });
-    await openWorktreeSheet();
     expect(screen.getByLabelText("Terminal position: Tab 1 of 3")).toHaveTextContent("1 / 3");
   });
 
@@ -1883,6 +1888,7 @@ describe("Remote UI Components", () => {
   });
 
   it("tab strip renders state indicators for waiting and working tabs discoverable by accessible name", async () => {
+    stubDesktopMatchMedia();
     localStorage.setItem("ferryx_remote_token", "test-token");
     const stateWithActivity = {
       ...focusedState,
@@ -1904,7 +1910,7 @@ describe("Remote UI Components", () => {
 
     await screen.findByTestId("remote-terminal");
 
-    const tablist = await openWorktreeSheet();
+    const tablist = await screen.findByRole("tablist", { name: /terminal tabs/i });
     expect(tablist).toBeInTheDocument();
 
     const workingTab = within(tablist).getByRole("tab", { name: /editor.*working/i });
@@ -1933,10 +1939,11 @@ describe("Remote UI Components", () => {
     render(<RemoteApp />);
     await switchToTerminalMode();
 
-    const tablist = await openWorktreeSheet();
+    const sheet = await openWorktreeSheet();
     // One entry is enough to render the list, and no mirrored terminal is required to browse it.
-    expect(within(tablist).getAllByRole("tab")).toHaveLength(1);
-    expect(within(tablist).getByRole("tab", { name: /editor/i })).toBeInTheDocument();
+    const rows = within(sheet).getAllByRole("button").filter((el) => el.dataset.testid?.startsWith("session-switcher-tab-"));
+    expect(rows).toHaveLength(1);
+    expect(within(sheet).getByRole("button", { name: /editor/i })).toBeInTheDocument();
     expect(screen.queryByTestId("remote-terminal")).not.toBeInTheDocument();
     expect(screen.getByText("No focused terminal")).toBeInTheDocument();
   });
@@ -1964,11 +1971,10 @@ describe("Remote UI Components", () => {
     vi.stubGlobal("WebSocket", EventWebSocket);
 
     render(<RemoteApp />);
-    // The phone keeps the tab strip beside the terminal only.
     await switchToTerminalMode();
 
-    const tablist = await openWorktreeSheet();
-    fireEvent.click(within(tablist).getByRole("tab", { name: /build.*feature\/remote-safe/i }));
+    const sheet = await openWorktreeSheet();
+    fireEvent.click(within(sheet).getByRole("button", { name: /build.*feature\/remote-safe/i }));
 
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
@@ -1987,6 +1993,7 @@ describe("Remote UI Components", () => {
   });
 
   it("tab strip renders brand logo image for supported agentType and fallback terminal icon for unknown/missing agentType", async () => {
+    stubDesktopMatchMedia();
     localStorage.setItem("ferryx_remote_token", "test-token");
     const stateWithAgents = {
       ...focusedState,
@@ -2008,7 +2015,7 @@ describe("Remote UI Components", () => {
 
     await screen.findByTestId("remote-terminal");
 
-    const tablist = await openWorktreeSheet();
+    const tablist = await screen.findByRole("tablist", { name: /terminal tabs/i });
     const claudeTab = within(tablist).getByRole("tab", { name: /claude agent/i });
     const unknownTab = within(tablist).getByRole("tab", { name: /unknown agent/i });
     const plainTab = within(tablist).getByRole("tab", { name: /plain terminal/i });
@@ -2114,8 +2121,8 @@ describe("Remote UI Components", () => {
     const terminal = await screen.findByTestId("remote-terminal");
     expect(terminal).toHaveAttribute("data-session-id", "session-editor");
 
-    const tablist = await openWorktreeSheet();
-    const devTab = within(tablist).getByRole("tab", { name: /dev server/i });
+    const sheet = await openWorktreeSheet();
+    const devTab = within(sheet).getByRole("button", { name: /dev server/i });
 
     // Click dev server tab
     fireEvent.click(devTab);
@@ -2195,7 +2202,7 @@ describe("Remote UI Components", () => {
     render(<RemoteApp />);
     await switchToTerminalMode();
     await screen.findByTestId("remote-terminal");
-    fireEvent.click(within(await openWorktreeSheet()).getByRole("tab", { name: /dev server/i }));
+    fireEvent.click(within(await openWorktreeSheet()).getByRole("button", { name: /dev server/i }));
 
     const optimisticTerminal = screen.getByTestId("remote-terminal");
     const optimisticInstanceId = optimisticTerminal.getAttribute("data-instance-id");
@@ -2251,7 +2258,7 @@ describe("Remote UI Components", () => {
     render(<RemoteApp />);
     await switchToTerminalMode();
     await screen.findByTestId("remote-terminal");
-    fireEvent.click(within(await openWorktreeSheet()).getByRole("tab", { name: /dev server/i }));
+    fireEvent.click(within(await openWorktreeSheet()).getByRole("button", { name: /dev server/i }));
 
     const optimisticTerminal = screen.getByTestId("remote-terminal");
     const optimisticInstanceId = optimisticTerminal.getAttribute("data-instance-id");
@@ -2307,7 +2314,7 @@ describe("Remote UI Components", () => {
     render(<RemoteApp />);
     await switchToTerminalMode();
     await screen.findByTestId("remote-terminal");
-    fireEvent.click(within(await openWorktreeSheet()).getByRole("tab", { name: /dev server/i }));
+    fireEvent.click(within(await openWorktreeSheet()).getByRole("button", { name: /dev server/i }));
 
     const optimisticTerminal = screen.getByTestId("remote-terminal");
     const optimisticInstanceId = optimisticTerminal.getAttribute("data-instance-id");
@@ -2320,7 +2327,7 @@ describe("Remote UI Components", () => {
       }));
     });
 
-    const devServerPane = within(await openWorktreeSheet()).getByRole("tab", { name: /dev server/i });
+    const devServerPane = within(await openWorktreeSheet()).getByRole("button", { name: /dev server/i });
     await waitFor(() => {
       expect(devServerPane).toBeEnabled();
     });
@@ -2376,7 +2383,7 @@ describe("Remote UI Components", () => {
     render(<RemoteApp />);
     await switchToTerminalMode();
     await screen.findByTestId("remote-terminal");
-    fireEvent.click(within(await openWorktreeSheet()).getByRole("tab", { name: /dev server/i }));
+    fireEvent.click(within(await openWorktreeSheet()).getByRole("button", { name: /dev server/i }));
     const firstInstanceId = screen.getByTestId("remote-terminal").getAttribute("data-instance-id");
 
     act(() => {
@@ -2387,7 +2394,7 @@ describe("Remote UI Components", () => {
         }),
       }));
     });
-    const devServerPaneInList = within(await openWorktreeSheet()).getByRole("tab", { name: /dev server/i });
+    const devServerPaneInList = within(await openWorktreeSheet()).getByRole("button", { name: /dev server/i });
     await waitFor(() => expect(devServerPaneInList).toBeEnabled());
 
     fireEvent.click(screen.getByTestId("remote-terminal"));
@@ -2443,8 +2450,8 @@ describe("Remote UI Components", () => {
     expect(stateReads(fetchMock)).toHaveLength(1);
     expect(selectCalls(fetchMock)).toHaveLength(0);
 
-    const tablist = await openWorktreeSheet();
-    fireEvent.click(within(tablist).getByRole("tab", { name: /dev server/i }));
+    const sheet = await openWorktreeSheet();
+    fireEvent.click(within(sheet).getByRole("button", { name: /dev server/i }));
 
     // Wait for POST to complete
     await waitFor(() => {
@@ -2516,8 +2523,8 @@ describe("Remote UI Components", () => {
         await vi.advanceTimersByTimeAsync(0);
       });
 
-      const tablist = await openWorktreeSheet();
-      fireEvent.click(within(tablist).getByRole("tab", { name: /dev server/i }));
+      const sheet = await openWorktreeSheet();
+      fireEvent.click(within(sheet).getByRole("button", { name: /dev server/i }));
 
       // Optimistically shows session-dev
       expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-dev");
@@ -2529,7 +2536,7 @@ describe("Remote UI Components", () => {
 
       // Optimistic override should clear and revert to authoritative session-editor
       expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-editor");
-      expect(within(tablist).getByRole("tab", { name: /dev server/i })).toBeEnabled();
+      expect(await sheetTab(/dev server/i)).toBeEnabled();
     } finally {
       vi.useRealTimers();
     }
@@ -2566,8 +2573,8 @@ describe("Remote UI Components", () => {
     const terminal = await screen.findByTestId("remote-terminal");
     expect(terminal).toHaveAttribute("data-session-id", "session-editor");
 
-    const tablist = await openWorktreeSheet();
-    const devTab = within(tablist).getByRole("tab", { name: /dev server/i });
+    const sheet = await openWorktreeSheet();
+    const devTab = within(sheet).getByRole("button", { name: /dev server/i });
 
     fireEvent.click(devTab);
 
@@ -2610,8 +2617,8 @@ describe("Remote UI Components", () => {
 
     await screen.findByTestId("remote-terminal");
 
-    const tablist = await openWorktreeSheet();
-    fireEvent.click(within(tablist).getByRole("tab", { name: /dev server/i }));
+    const sheet = await openWorktreeSheet();
+    fireEvent.click(within(sheet).getByRole("button", { name: /dev server/i }));
 
     expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-dev");
 
@@ -2728,9 +2735,9 @@ describe("Remote UI Components", () => {
 
     await screen.findByTestId("remote-terminal");
 
-    const tablist = await openWorktreeSheet();
+    const sheet = await openWorktreeSheet();
     // User requested tab-2 (session-dev)
-    fireEvent.click(within(tablist).getByRole("tab", { name: /dev server/i }));
+    fireEvent.click(within(sheet).getByRole("button", { name: /dev server/i }));
 
     expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-dev");
 
@@ -2935,8 +2942,8 @@ describe("Remote UI Components", () => {
       const initialTerminal = await screen.findByTestId("remote-terminal");
       expect(initialTerminal).toHaveAttribute("data-session-id", "session-editor");
 
-      const tablist = await openWorktreeSheet();
-      const devTab = within(tablist).getByRole("tab", { name: /dev server/i });
+      const sheet = await openWorktreeSheet();
+      const devTab = within(sheet).getByRole("button", { name: /dev server/i });
 
       // Optimistically select dev server
       fireEvent.click(devTab);
@@ -2951,8 +2958,8 @@ describe("Remote UI Components", () => {
       // 1. Retained selection: terminal continues to point to session-dev
       expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-dev");
 
-      // 2. Retained activity: Dev Server tab in sheet retains working state indicator
-      expect(within(await openWorktreeSheet()).getByTestId("tab-working-indicator")).toBeInTheDocument();
+      // 2. Retained activity: Dev Server row in sheet retains working state label
+      expect(within(await sheetTab(/dev server/i)).getByText("Working")).toBeInTheDocument();
 
       // 3. Retained chat mode transition: can switch to chat mode and back without losing selection
       fireEvent.click(screen.getByTestId("remote-view-mode-chat"));
@@ -3005,11 +3012,11 @@ describe("Remote UI Components", () => {
       // 1. Retained selection: terminal stays mounted and retains session-dev identity
       expect(screen.getByTestId("remote-terminal")).toHaveAttribute("data-session-id", "session-dev");
 
-      // 2. Retained activity: worktree sheet tab remains selected and displays working indicator
-      const tablist = await openWorktreeSheet();
-      const devTab = within(tablist).getByRole("tab", { name: /dev server/i });
-      expect(devTab).toHaveAttribute("aria-selected", "true");
-      expect(within(devTab).getByTestId("tab-working-indicator")).toBeInTheDocument();
+      // 2. Retained activity: Sessions sheet row remains selected and displays working label
+      const sheet = await openWorktreeSheet();
+      const devTab = within(sheet).getByRole("button", { name: /dev server/i });
+      expect(devTab).toHaveAttribute("aria-current", "true");
+      expect(within(devTab).getByText("Working")).toBeInTheDocument();
 
       // 3. Retained chat mode: switching to chat preserves accessible context surface state
       fireEvent.click(screen.getByTestId("remote-view-mode-chat"));

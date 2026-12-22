@@ -685,7 +685,8 @@ pub(super) fn published_create_provider_session_for_startup(
     startup: &crate::remote::machine_protocol::Startup,
 ) -> Option<crate::daemon::protocol::AgentProviderSession> {
     match startup {
-        crate::remote::machine_protocol::Startup::Shell => None,
+        crate::remote::machine_protocol::Startup::Shell
+        | crate::remote::machine_protocol::Startup::AgentLaunch { .. } => None,
         crate::remote::machine_protocol::Startup::AgentResume {
             provider_session, ..
         } => published_create_provider_session(None, provider_session),
@@ -694,6 +695,19 @@ pub(super) fn published_create_provider_session_for_startup(
             mode,
             ..
         } => published_create_provider_session(Some(*mode), provider_session),
+    }
+}
+
+fn launched_agent_for_startup(
+    startup: &crate::remote::machine_protocol::Startup,
+) -> Option<String> {
+    match startup {
+        crate::remote::machine_protocol::Startup::AgentLaunch { agent_type, .. } => Some(
+            crate::agent_detect::registry::by_id(agent_type)
+                .map(|spec| spec.id.to_string())
+                .unwrap_or_else(|| agent_type.trim().to_ascii_lowercase()),
+        ),
+        _ => None,
     }
 }
 
@@ -2059,6 +2073,7 @@ impl DaemonSessionService {
             "working" => Some("working".to_string()),
             "waiting" | "blocked" => Some("waiting".to_string()),
             "done" => Some("done".to_string()),
+            "idle" => Some("idle".to_string()),
             _ => None,
         }
     }
@@ -2242,6 +2257,87 @@ impl DaemonSessionService {
         session_id: &str,
     ) -> Option<crate::daemon::protocol::AgentProviderSession> {
         self.agent_states.current(session_id)?.provider_session
+    }
+
+    /// Fill the labels an inventory listing reads live and never journals: the screen's OSC
+    /// title where the record has none, the agent or program in the pane's foreground, and an
+    /// agent conversation's first prompt. Every source that cannot answer leaves its field empty,
+    /// so a client falls back exactly as it does for an older host. One process listing serves the
+    /// pass.
+    pub(crate) fn label_inventory_sessions(
+        &self,
+        sessions: &mut [crate::remote::machine_protocol::Session],
+    ) {
+        let mut listing: Option<Option<crate::terminal::foreground::ProcessSnapshot>> = None;
+        for session in sessions.iter_mut().filter(|session| session.running) {
+            let id = session.target.session_id.clone();
+            if session.title.is_none() {
+                session.title = self
+                    .terminal_service
+                    .output_hub()
+                    .screen_title(&id)
+                    .map(|(_, title)| title.trim().to_owned())
+                    .filter(|title| !title.is_empty());
+            }
+            if let Some(pty) = self.terminal_service.get_session(&id) {
+                let snapshot = listing.get_or_insert_with(|| {
+                    crate::terminal::foreground::capture_process_snapshot().ok()
+                });
+                match snapshot.as_ref().and_then(|snapshot| {
+                    crate::terminal::foreground::foreground_label(&pty, snapshot)
+                }) {
+                    // The listing is positive process evidence: an agent pane the observer has
+                    // not sampled since this daemon started (an idle pane) is still that agent.
+                    Some(crate::terminal::foreground::ForegroundLabel::Agent(agent)) => {
+                        session.agent_type.get_or_insert(agent);
+                    }
+                    Some(crate::terminal::foreground::ForegroundLabel::Program(program)) => {
+                        session.foreground = Some(program);
+                    }
+                    None => {}
+                }
+            }
+            if let Some(agent) = session.agent_type.clone() {
+                session.thread_title = self.agent_thread_title(session, &agent);
+            }
+        }
+    }
+
+    /// The first prompt of the conversation `agent` holds in this pane, read from the same store
+    /// the reference-chat history route resolves. A conversation's first prompt never changes, so
+    /// a found title is kept per provider session and the store is read once.
+    fn agent_thread_title(
+        &self,
+        session: &crate::remote::machine_protocol::Session,
+        agent: &str,
+    ) -> Option<String> {
+        static TITLES: std::sync::OnceLock<Mutex<HashMap<(String, String), String>>> =
+            std::sync::OnceLock::new();
+        let provider = self.session_provider_session(&session.target.session_id)?;
+        let key = (agent.to_owned(), provider.id.clone());
+        let titles = TITLES.get_or_init(Default::default);
+        if let Some(title) = titles.lock().get(&key) {
+            return Some(title.clone());
+        }
+        use crate::remote::reference_chat::{history, ReferenceTargetRef};
+        let target = ReferenceTargetRef::with_provider_session(
+            crate::scoped_contracts::TargetRef {
+                host_id: crate::remote::reference_chat::files::reference_host_id(),
+                owner_id: String::new(),
+                epoch: session.target.daemon_epoch,
+                backend_session_id: session.target.session_id.clone(),
+            },
+            provider.id.clone(),
+        );
+        let mut identity = history::ReferenceHistoryIdentity::new(target, agent)
+            .with_agent_session_id(provider.id.clone());
+        if let Some(path) = provider.transcript_path {
+            identity = identity.with_provider_transcript_path(path);
+        }
+        let home = crate::ipc::file_link::home_dir()?;
+        let title = history::reference_history_first_prompt(&home, &identity)?;
+        titles.lock().insert(key, title.clone());
+        Some(title)
     }
 
     /// Durable store of paired-host sessions, keyed by `descriptor.backendSessionId`.
@@ -2602,6 +2698,8 @@ impl DaemonSessionService {
                     .paired()
                     .live_state(session_id)
                     .and_then(|live| live.remote_pid),
+                thread_title: None,
+                foreground: None,
             });
         }
 
@@ -2631,6 +2729,8 @@ impl DaemonSessionService {
                 start_sequence,
                 end_sequence,
                 pid: details.pid,
+                thread_title: None,
+                foreground: None,
             });
         }
 
@@ -2726,6 +2826,8 @@ impl DaemonSessionService {
                     start_sequence,
                     end_sequence,
                     pid: None,
+                    thread_title: None,
+                    foreground: None,
                 });
             }
         };
@@ -2748,6 +2850,8 @@ impl DaemonSessionService {
             start_sequence,
             end_sequence,
             pid: pty.pid().map(crate::ssh::bridge::RemotePid),
+            thread_title: None,
+            foreground: None,
         })
     }
 
@@ -3021,6 +3125,25 @@ impl DaemonSessionService {
                     mode: *mode,
                 })
             }
+            Startup::AgentLaunch {
+                agent_type,
+                model,
+                effort,
+                permission_mode,
+            } => {
+                let plan = crate::terminal::launch_startup::resolve_agent_launch_plan(
+                    agent_type,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    permission_mode.as_deref(),
+                )
+                .map_err(str::to_string)?;
+                Some(TerminalStartup::AgentLaunch {
+                    command: plan.command,
+                    args: plan.args,
+                    account_id: None,
+                })
+            }
         };
         let worktree = request.worktree.as_ref().map(|w| WorktreeIdentity {
             ws_id: w.ws_id.clone(),
@@ -3105,6 +3228,8 @@ impl DaemonSessionService {
                 | "OPERATION_OUTCOME_UNKNOWN"
                 | "REQUEST_CONFLICT"
                 | "AGENT_RESUME_UNSUPPORTED"
+                | "AGENT_LAUNCH_UNSUPPORTED"
+                | "AGENT_NOT_INSTALLED"
                 | "AGENT_TRANSCRIPT_UNVERIFIED"
                 | "AGENT_CWD_MISMATCH"
                 | "DAEMON_RETIRING" => code,
@@ -4982,6 +5107,18 @@ impl DaemonSessionService {
                 } else {
                     cwd
                 };
+                if machine.is_some() {
+                    if let Some(TerminalStartup::AgentLaunch { command, .. }) = &spawn_startup {
+                        if !crate::terminal::launch_startup::is_launch_command_installed_in(
+                            command,
+                            &crate::terminal::shell::legacy_search_paths(),
+                        ) {
+                            return Err(SpawnError::Other(
+                                crate::terminal::launch_startup::AGENT_NOT_INSTALLED.to_string(),
+                            ));
+                        }
+                    }
+                }
                 let resume_cwd = if machine.is_some() {
                     if let Some((agent_type, provider_session, continue_mode)) = match &spawn_startup {
                         Some(TerminalStartup::AgentResume {
@@ -5295,6 +5432,9 @@ impl DaemonSessionService {
                     .output_hub()
                     .session_sequence_range(&session_id)
                     .unwrap_or_default();
+                let launched_agent = machine
+                    .as_ref()
+                    .and_then(|machine| launched_agent_for_startup(&machine.request.startup));
                 let durable = machine.as_ref().map(|machine| {
                     crate::remote::machine_operation_journal::MachineSession {
                         creator_device: machine.device.clone(),
@@ -5317,6 +5457,9 @@ impl DaemonSessionService {
                                     agent_type,
                                     ..
                                 } => Some(agent_type.clone()),
+                                crate::remote::machine_protocol::Startup::AgentLaunch { .. } => {
+                                    launched_agent.clone()
+                                }
                             },
                             provider_session: published_create_provider_session_for_startup(
                                 &machine.request.startup,
@@ -5326,6 +5469,8 @@ impl DaemonSessionService {
                             ),
                             end_sequence: crate::scoped_contracts::Epoch(end_sequence.unwrap_or(0)),
                             pid: None,
+                            thread_title: None,
+                            foreground: None,
                         },
                         exit: None,
                         agent_stamps: None,
@@ -5351,7 +5496,7 @@ impl DaemonSessionService {
                     session_id.clone(),
                     StoredSessionMeta {
                         lineage: None,
-                        spawned_agent: None,
+                        spawned_agent: launched_agent,
                         client_request_id: client_request_id.to_string(),
                         machine_session: durable.as_ref().map(|r| r.session.clone()),
                         workspace_id: workspace_id_owned.clone(),

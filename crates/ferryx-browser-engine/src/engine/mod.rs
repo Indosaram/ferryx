@@ -1436,6 +1436,10 @@ wrap_client! {
             Some(EngineDisplayHandler::new())
         }
 
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(EngineFocusHandler::new())
+        }
+
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(EngineKeyboardHandler::new())
         }
@@ -1515,6 +1519,19 @@ fn take_accelerator(browser: Option<&mut Browser>, event: Option<&KeyEvent>) -> 
     }
     emit(Event::Accelerator { tab, chord });
     true
+}
+
+wrap_focus_handler! {
+    struct EngineFocusHandler;
+
+    impl FocusHandler {
+        fn on_got_focus(&self, browser: Option<&mut Browser>) {
+            let Some(browser) = browser else { return };
+            if let Some(Key::Tab(tab)) = key_of(browser) {
+                emit(Event::Focused { tab });
+            }
+        }
+    }
 }
 
 wrap_keyboard_handler! {

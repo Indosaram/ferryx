@@ -384,7 +384,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
             capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
             capabilities.push(crate::remote::server::GIT_ROOT_CHECKOUT_CAPABILITY);
-            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
+            if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
             // DAG streaming is advertised whenever the catalog that resolves remote
             // roots is readable, independent of terminal readiness.
             if server.remote_state.machine_services.as_ref().is_some_and(|services| services.workspaces.catalog().is_ok()) {
@@ -408,7 +408,6 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.
             capabilities.push(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
-            capabilities.push(crate::remote::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY);
             if crate::hub_runtime::supervisor_available() {
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_CAPABILITY);
                 capabilities.push(crate::remote::server::supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);

@@ -1,0 +1,265 @@
+import { useSyncExternalStore } from "react";
+
+export const MAX_THEME_BACKGROUND_BYTES = 16 * 1024 * 1024;
+export const ALLOWED_THEME_BACKGROUND_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+]);
+
+const DB_NAME = "ferryx.themeBackgrounds";
+const DB_VERSION = 1;
+const STORE_NAME = "backgrounds";
+const FETCH_TIMEOUT_MS = 15_000;
+
+export type StoredThemeBackground = {
+  themeId: string;
+  mimeType: string;
+  fileName: string;
+  blob: Blob;
+  updatedAt: number;
+};
+
+const memoryStore = new Map<string, StoredThemeBackground>();
+const objectUrlCache = new Map<string, { blob: Blob; url: string }>();
+const listeners = new Set<() => void>();
+let storeVersion = 0;
+
+function notifyListeners(): void {
+  storeVersion += 1;
+  for (const listener of listeners) listener();
+}
+
+export function subscribeThemeBackgrounds(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function getThemeBackgroundStoreVersion(): number {
+  return storeVersion;
+}
+
+export function useThemeBackgroundStoreVersion(): number {
+  return useSyncExternalStore(
+    subscribeThemeBackgrounds,
+    getThemeBackgroundStoreVersion,
+    getThemeBackgroundStoreVersion,
+  );
+}
+
+export function extensionForBackgroundMime(mimeType: string): string {
+  if (mimeType === "image/webp") return "webp";
+  if (mimeType === "image/jpeg") return "jpg";
+  return "png";
+}
+
+export function mimeForBackgroundFileName(fileName: string): string | null {
+  const lower = fileName.trim().toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  return null;
+}
+
+export function isSupportedBackgroundFile(file: Pick<File, "name" | "type" | "size">): {
+  ok: true;
+  mimeType: string;
+} | { ok: false; message: string } {
+  if (file.size <= 0) return { ok: false, message: "Background image file is empty." };
+  if (file.size > MAX_THEME_BACKGROUND_BYTES) {
+    return { ok: false, message: "Background image exceeds the 16 MB limit." };
+  }
+  const mime = (file.type && ALLOWED_THEME_BACKGROUND_MIMES.has(file.type.toLowerCase())
+    ? file.type.toLowerCase()
+    : mimeForBackgroundFileName(file.name));
+  if (!mime || !ALLOWED_THEME_BACKGROUND_MIMES.has(mime)) {
+    return { ok: false, message: "Background image must be a PNG, JPEG, or WebP file." };
+  }
+  return { ok: true, mimeType: mime };
+}
+
+function openDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME, { keyPath: "themeId" });
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function revokeCachedUrl(themeId: string): void {
+  const cached = objectUrlCache.get(themeId);
+  if (!cached) return;
+  if (cached.url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      URL.revokeObjectURL(cached.url);
+    } catch {
+      return;
+    }
+  }
+  objectUrlCache.delete(themeId);
+}
+
+async function blobToRenderableUrl(themeId: string, blob: Blob, mimeType: string): Promise<string> {
+  const cached = objectUrlCache.get(themeId);
+  if (cached && cached.blob === blob) return cached.url;
+  revokeCachedUrl(themeId);
+  if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+    const url = URL.createObjectURL(blob);
+    objectUrlCache.set(themeId, { blob, url });
+    return url;
+  }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);
+  const url = `data:${mimeType};base64,${btoa(binary)}`;
+  objectUrlCache.set(themeId, { blob, url });
+  return url;
+}
+
+export async function saveThemeBackground(
+  themeId: string,
+  blob: Blob,
+  options?: { fileName?: string; mimeType?: string },
+): Promise<{ ok: true; record: StoredThemeBackground } | { ok: false; message: string }> {
+  const mime = (options?.mimeType ?? blob.type ?? "").toLowerCase()
+    || (options?.fileName ? mimeForBackgroundFileName(options.fileName) ?? "" : "");
+  if (!ALLOWED_THEME_BACKGROUND_MIMES.has(mime)) {
+    return { ok: false, message: "Background image must be a PNG, JPEG, or WebP file." };
+  }
+  if (blob.size <= 0 || blob.size > MAX_THEME_BACKGROUND_BYTES) {
+    return { ok: false, message: "Background image must be between 1 byte and 16 MB." };
+  }
+  const normalizedBlob = blob.type === mime ? blob : new Blob([blob], { type: mime });
+  const ext = extensionForBackgroundMime(mime);
+  const record: StoredThemeBackground = {
+    themeId,
+    mimeType: mime,
+    fileName: options?.fileName?.trim() || `${themeId}.${ext}`,
+    blob: normalizedBlob,
+    updatedAt: Date.now(),
+  };
+  memoryStore.set(themeId, record);
+  revokeCachedUrl(themeId);
+
+  const db = await openDb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+  notifyListeners();
+  return { ok: true, record };
+}
+
+export type ThemeBackgroundFetch = (
+  url: string,
+  init?: { signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; headers?: { get(name: string): string | null }; blob: () => Promise<Blob> }>;
+
+export async function saveThemeBackgroundFromUrl(
+  themeId: string,
+  url: string,
+  options?: { fileName?: string; fetchImpl?: ThemeBackgroundFetch },
+): Promise<{ ok: true; record: StoredThemeBackground } | { ok: false; message: string }> {
+  const fetchImpl = options?.fetchImpl ?? (fetch as unknown as ThemeBackgroundFetch);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(url, { signal: controller.signal });
+    if (!response.ok) {
+      return { ok: false, message: `Background image download failed with HTTP ${response.status}.` };
+    }
+    const blob = await response.blob();
+    const headerMime = response.headers?.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+    const fallbackMime = mimeForBackgroundFileName(options?.fileName ?? url);
+    const mimeType = (blob.type && ALLOWED_THEME_BACKGROUND_MIMES.has(blob.type.toLowerCase()) ? blob.type.toLowerCase() : null)
+      ?? (headerMime && ALLOWED_THEME_BACKGROUND_MIMES.has(headerMime) ? headerMime : null)
+      ?? fallbackMime
+      ?? undefined;
+    return await saveThemeBackground(themeId, blob, {
+      fileName: options?.fileName,
+      mimeType,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      message: `Could not download theme background: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function loadThemeBackgroundRecord(themeId: string): Promise<StoredThemeBackground | null> {
+  const mem = memoryStore.get(themeId);
+  if (mem) return mem;
+  const db = await openDb();
+  if (!db) return null;
+  const loaded = await new Promise<StoredThemeBackground | null>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).get(themeId);
+      req.onsuccess = () => resolve((req.result as StoredThemeBackground | undefined) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  if (loaded) memoryStore.set(themeId, loaded);
+  return loaded;
+}
+
+export async function loadThemeBackgroundUrl(themeId: string): Promise<string | null> {
+  const record = await loadThemeBackgroundRecord(themeId);
+  if (!record) return null;
+  return blobToRenderableUrl(themeId, record.blob, record.mimeType);
+}
+
+export function hasCachedThemeBackground(themeId: string): boolean {
+  return memoryStore.has(themeId);
+}
+
+export async function deleteThemeBackground(themeId: string): Promise<void> {
+  memoryStore.delete(themeId);
+  revokeCachedUrl(themeId);
+  const db = await openDb();
+  if (db) {
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).delete(themeId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+  notifyListeners();
+}
+
+export function _resetThemeBackgroundStoreForTest(): void {
+  for (const themeId of [...objectUrlCache.keys()]) revokeCachedUrl(themeId);
+  memoryStore.clear();
+  notifyListeners();
+}

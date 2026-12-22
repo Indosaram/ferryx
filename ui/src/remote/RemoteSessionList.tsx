@@ -8,7 +8,7 @@ import type { DictationSubmit, HostSttOption } from "./chat/useMultiDictation";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
 import { normalizeRemotePath } from "./remoteSessionInventory";
-import { RemoteSidebar, type RemoteSidebarTarget } from "./RemoteSidebar";
+import { RemoteSidebar, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { useOverlayHistory } from "./home/usePhoneNavigation";
@@ -19,6 +19,8 @@ export type RemoteTerminalTabInfo = {
   id: string;
   label: string;
   activityState?: "working" | "waiting" | "done";
+  /** True when the wire tab explicitly reported `activityState: "idle"` (distinct from omitted). */
+  explicitIdle?: boolean;
   agentType?: string;
   worktreeSlug?: string | null;
   worktreeLabel?: string;
@@ -89,6 +91,8 @@ export type RemoteContextOption = {
    * desktop-published Inbox row, which names an existing pane, so a stale row cannot spawn a shell.
    */
   attachOnly?: boolean;
+  /** Land on terminal view when opening this choice (e.g., picking a plain shell footer). */
+  preferTerminal?: boolean;
 };
 
 export type RemoteWorkspaceModel = {
@@ -208,7 +212,9 @@ function tabItem(value: unknown): RemoteTerminalTabInfo | null {
   const rawLabel = item?.label ?? item?.tabLabel ?? item?.title;
   const label = safeContextText(rawLabel) ?? "Terminal";
   if (!id) return null;
-  const activityState = parseActivityState(item?.activityState ?? item?.activity_state ?? item?.state);
+  const rawActivity = item?.activityState ?? item?.activity_state ?? item?.state;
+  const activityState = parseActivityState(rawActivity);
+  const explicitIdle = activityState === undefined && rawActivity === "idle";
   const agentType = safeContextText(item?.agentType ?? item?.agent_type) ?? undefined;
   const worktreeSlug = safeContextText(item?.worktreeSlug ?? item?.worktree_slug) ?? undefined;
   const worktreeLabel = safeContextText(item?.worktreeLabel ?? item?.worktree_label) ?? undefined;
@@ -220,6 +226,7 @@ function tabItem(value: unknown): RemoteTerminalTabInfo | null {
     id,
     label,
     ...(activityState ? { activityState } : {}),
+    ...(explicitIdle ? { explicitIdle: true } : {}),
     ...(agentType ? { agentType } : {}),
     ...(worktreeSlug ? { worktreeSlug } : {}),
     ...(worktreeLabel ? { worktreeLabel } : {}),
@@ -816,6 +823,22 @@ export function sidebarRowOption(model: RemoteWorkspaceModel, target: RemoteSide
  * owner is the sidebar's `ownerMachineId` on the SSH member (never a hostname guess), and it is
  * used only while the owner's own section is loaded and online; the row is matched by its path.
  */
+/** The option that opens one session a sidebar row lists; a plain shell opens in the terminal. */
+export function sidebarSessionOption(
+  model: RemoteWorkspaceModel,
+  sections: Parameters<typeof sshOwnerTarget>[0],
+  target: RemoteSidebarSessionTarget,
+): RemoteContextOption {
+  const { session, node } = target;
+  const owned = sshOwnerTarget(sections, target.machineId, node.workspaceId, node.worktreeSlug, node.path);
+  return {
+    ...sidebarRowOption(model, owned ?? target),
+    sessionId: session.sessionId,
+    ...(session.daemonEpoch ? { daemonEpoch: session.daemonEpoch } : {}),
+    ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),
+  };
+}
+
 export function sshOwnerTarget(
   sections: readonly RemoteSidebarSection[],
   sectionMachineId: string,
@@ -1043,15 +1066,7 @@ export const RemoteWorkspaceMirror: React.FC<RemoteWorkspaceMirrorProps> = ({
           }}
           onSelectSession={(target) => {
             onSelectorOpenChange(false);
-            const owned = sidebarSections
-              ? sshOwnerTarget(sidebarSections, target.machineId, target.node.workspaceId, target.node.worktreeSlug, target.node.path)
-              : null;
-            const base = sidebarRowOption(model, owned ?? target);
-            selectOption({
-              ...base,
-              sessionId: target.session.sessionId,
-              ...(target.session.daemonEpoch ? { daemonEpoch: target.session.daemonEpoch } : {}),
-            });
+            selectOption(sidebarSessionOption(model, sidebarSections ?? [], target));
           }}
           {...(onNewChatInWorktree ? {
             onNewChat: (target) => {

@@ -51,12 +51,12 @@ class CapturingResizeObserver {
   disconnect() {}
 }
 
-function renderToolbar(width: number, props: Partial<BrowserTab> = {}) {
+function renderToolbar(width: number, props: Partial<BrowserTab> = {}, openTabs?: Array<{ browserId: string; url: string; title: string | null }>) {
   toolbarWidth = width;
-  return render(<BrowserToolbar tab={{ ...tab, ...props }} onNavigate={vi.fn()} onReload={vi.fn()} />);
+  return render(<BrowserToolbar tab={{ ...tab, ...props }} openTabs={openTabs} onNavigate={vi.fn()} onReload={vi.fn()} />);
 }
 
-const SECONDARY_LABELS = ["Zoom out", "Zoom in", "Focus webview", "Sync browser state", "DevTools", "Select element"];
+const SECONDARY_LABELS = ["Zoom out", "Zoom in", "DevTools", "Select element"];
 const ALWAYS_VISIBLE_LABELS = ["Back", "Forward", "Reload", "URL address bar", "History", "Extensions", "Open in external browser"];
 
 beforeEach(() => {
@@ -92,7 +92,7 @@ describe("BrowserToolbar responsive layout", () => {
     }
   });
 
-  it("collapses zoom, focus, sync, devtools and picker into More below the compact width", async () => {
+  it("collapses zoom, devtools and picker into More below the compact width", async () => {
     await act(async () => { renderToolbar(BROWSER_TOOLBAR_COMPACT_WIDTH - 1); });
 
     expect(screen.getByTestId("browser-toolbar-root")).toHaveAttribute("data-compact", "true");
@@ -114,6 +114,8 @@ describe("BrowserToolbar responsive layout", () => {
     fireEvent.click(more);
     expect(more).toHaveAttribute("aria-expanded", "true");
     const row = screen.getByTestId("browser-toolbar-more-row");
+    expect(row.className).toContain("max-h-32");
+    expect(row.className).toContain("overflow-y-auto");
     for (const label of SECONDARY_LABELS) {
       expect(within(row).getByRole("button", { name: label })).toHaveTextContent(label);
     }
@@ -121,6 +123,33 @@ describe("BrowserToolbar responsive layout", () => {
     fireEvent.click(more);
     expect(more).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByTestId("browser-toolbar-more-row")).toBeNull();
+  });
+
+  it("keeps omnibox suggestions at a stable bounded height with internal scroll and scrolls highlighted row into view", async () => {
+    const scrollSpy = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollSpy;
+    try {
+      await act(async () => {
+        renderToolbar(1000, {}, [
+          { browserId: "b-2", url: "https://example.com/one", title: "Example One" },
+          { browserId: "b-3", url: "https://example.com/two", title: "Example Two" },
+        ]);
+      });
+      const address = screen.getByRole("combobox", { name: "URL address bar" });
+      fireEvent.focus(address);
+      fireEvent.change(address, { target: { value: "example" } });
+
+      const listbox = await screen.findByRole("listbox", { name: "Address bar suggestions" });
+      expect(listbox.className).toContain("max-h-48");
+      expect(listbox.className).not.toMatch(/(?:^|\s)h-48(?:\s|$)/);
+      expect(listbox.className).toContain("overflow-y-auto");
+
+      fireEvent.keyDown(address, { key: "ArrowDown" });
+      expect(scrollSpy).toHaveBeenCalledWith({ block: "nearest" });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
   });
 
   it("re-measures from the ResizeObserver callback", async () => {

@@ -19,7 +19,6 @@ import {
   SquareTerminal,
 } from "lucide-react";
 import { GIT_ACTION_LABEL, type GitLandingAction } from "../../lib/gitWriteTypes";
-import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 import { formatMailUnread, remoteMailLabels } from "../RemoteMailSurface";
 
@@ -44,6 +43,8 @@ export interface MobileOverflowSheetProps {
   onOpenSwitcher?: () => void;
   onOpenChat?: () => void;
   onOpenTerminal?: () => void;
+  /** Receives the element the open terminal draws its own options into; absent outside the terminal. */
+  terminalOptionsRef?: (element: HTMLDivElement | null) => void;
   onNewTerminal?: () => void;
   onNewWorktree?: () => void;
   onOpenMachines?: () => void;
@@ -59,8 +60,6 @@ export interface MobileOverflowSheetProps {
   onOpenAppearance?: () => void;
   /** Opens the chat preferences sheet. */
   onOpenChatPreferences?: () => void;
-  /** Switches the chat between the terminal's own transcript and a structured session. */
-  structuredChat?: { label: string; disabled: boolean; onSelect: () => void };
   /** Starts a confirmed git write (commit, push, PR create, squash merge, Land) on the current worktree. */
   onGitAction?: (action: GitLandingAction) => void;
   onSignOut?: () => void;
@@ -76,6 +75,7 @@ export function MobileOverflowSheet({
   onOpenSwitcher,
   onOpenChat,
   onOpenTerminal,
+  terminalOptionsRef,
   onNewTerminal,
   onNewWorktree,
   onOpenMachines,
@@ -87,7 +87,6 @@ export function MobileOverflowSheet({
   onOpenPreview,
   onOpenAppearance,
   onOpenChatPreferences,
-  structuredChat,
   onGitAction,
   onSignOut,
   connectionLabel,
@@ -100,7 +99,6 @@ export function MobileOverflowSheet({
     if (!next) setConfirmingSignOut(false);
     onOpenChange(next);
   };
-  useOverlayHistory(open, () => changeOpen(false));
   const mailLabels = remoteMailLabels();
 
   return (
@@ -158,6 +156,8 @@ export function MobileOverflowSheet({
           testId="overflow-action-open-terminal"
         />
       ) : null}
+
+      {terminalOptionsRef ? <div ref={terminalOptionsRef} data-testid="overflow-terminal-options" /> : null}
 
       {onNewTerminal ? (
         <MobileSheetItem
@@ -272,19 +272,6 @@ export function MobileOverflowSheet({
             changeOpen(false);
           }}
           testId="overflow-action-chat-preferences"
-        />
-      ) : null}
-
-      {structuredChat ? (
-        <MobileSheetItem
-          icon={ArrowLeftRight}
-          label={structuredChat.label}
-          disabled={structuredChat.disabled}
-          onSelect={() => {
-            structuredChat.onSelect();
-            changeOpen(false);
-          }}
-          testId="overflow-action-structured-chat"
         />
       ) : null}
 

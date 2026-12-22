@@ -8,7 +8,12 @@ use crate::worktree::{WorkspaceRegistry, WorktreeManager};
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+
+/// First delay before an unreadable catalog is loaded again; it doubles up to the cap.
+const CATALOG_RELOAD_BACKOFF_MIN: Duration = Duration::from_millis(250);
+const CATALOG_RELOAD_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// Internal invalidation only; A12 owns any future authenticated stream projection.
 #[derive(Clone, Debug)]
@@ -24,6 +29,8 @@ pub struct DaemonWorkspaceService {
     pub(crate) registry: WorkspaceRegistry,
     pub(crate) mutation_gate: parking_lot::Mutex<()>,
     pub(crate) catalog: parking_lot::Mutex<Result<Catalog, String>>,
+    /// While `catalog` is an error: when the file may be loaded again, and the delay after that.
+    catalog_reload: parking_lot::Mutex<Option<(Instant, Duration)>>,
     pub(crate) catalog_path: PathBuf,
     pub(crate) sidebar: super::sidebar_snapshot::SidebarSnapshotStore,
     worktree_gates: parking_lot::Mutex<
@@ -90,17 +97,10 @@ impl DaemonWorkspaceService {
     /// that no longer resolve. Requests in between resolve managers from the catalog row
     /// (`worktree_manager`), and inventory reads probe roots themselves.
     pub(crate) fn load(registry: WorkspaceRegistry, catalog_path: PathBuf) -> Self {
-        let mut catalog = workspace_catalog::load(&catalog_path);
         let journal = crate::remote::machine_operation_journal::MachineOperationJournal::open(
             catalog_path.with_file_name("machine-operations.v1.json"),
         );
-        if let Ok(c) = &catalog {
-            if let Some(receipt) = &c.transaction {
-                if let Err(error) = journal.recover_catalog(receipt) {
-                    catalog = Err(error);
-                }
-            }
-        }
+        let catalog = Self::read_catalog(&catalog_path, &journal);
         let boot_scan_pending = catalog.as_ref().is_ok_and(|c| !c.workspaces.is_empty());
         if let Ok(c) = &catalog {
             for (id, row) in &c.workspaces {
@@ -126,9 +126,69 @@ impl DaemonWorkspaceService {
             registry,
             mutation_gate: parking_lot::Mutex::new(()),
             catalog: parking_lot::Mutex::new(catalog),
+            catalog_reload: parking_lot::Mutex::new(None),
             catalog_path,
             worktree_gates: parking_lot::Mutex::new(Default::default()),
         }
+    }
+
+    /// The committed catalog file, with a transaction it still names settled through the
+    /// journal exactly as a daemon start settles it.
+    fn read_catalog(
+        catalog_path: &Path,
+        journal: &crate::remote::machine_operation_journal::MachineOperationJournal,
+    ) -> Result<Catalog, String> {
+        let catalog = workspace_catalog::load(catalog_path)?;
+        if let Some(receipt) = &catalog.transaction {
+            journal.recover_catalog(receipt)?;
+        }
+        Ok(catalog)
+    }
+
+    /// The catalog, loaded again from its file when a failed open or write left it unavailable.
+    ///
+    /// A write whose outcome is unknown (a full disk, an I/O error, a failed directory sync)
+    /// fences the catalog so the failing call publishes nothing. The file is the store of record
+    /// and is replaced atomically, so reading it back yields what a daemon restart would load:
+    /// the fence lifts as soon as the file can be read, and mirror rows it holds are published
+    /// the way [`Self::load`] publishes them. While it stays unreadable the load is retried with
+    /// backoff instead of on every call.
+    fn catalog_state(&self) -> parking_lot::MutexGuard<'_, Result<Catalog, String>> {
+        let mut state = self.catalog.lock();
+        if state.is_err() {
+            let mut reload = self.catalog_reload.lock();
+            let now = Instant::now();
+            if reload.is_none_or(|(at, _)| now >= at) {
+                match Self::read_catalog(&self.catalog_path, &self.journal) {
+                    Ok(catalog) => {
+                        for (id, row) in &catalog.workspaces {
+                            if row.mirror_exposed
+                                && row.availability == Availability::Ready
+                                && !self.registry.contains(id)
+                            {
+                                let manager =
+                                    WorktreeManager::from_catalog_root(row.repo_root.clone());
+                                self.registry.publish(id.clone(), manager);
+                            }
+                        }
+                        tracing::info!(
+                            path = %self.catalog_path.display(),
+                            "machine workspace catalog recovered"
+                        );
+                        *state = Ok(catalog);
+                        *reload = None;
+                    }
+                    Err(error) => {
+                        let delay = reload.map_or(CATALOG_RELOAD_BACKOFF_MIN, |(_, delay)| {
+                            delay.saturating_mul(2).min(CATALOG_RELOAD_BACKOFF_MAX)
+                        });
+                        tracing::warn!(%error, ?delay, "machine workspace catalog is still unreadable");
+                        *reload = Some((now + delay, delay));
+                    }
+                }
+            }
+        }
+        state
     }
     /// Whether [`Self::resolve_boot_availability`] still has rows to resolve.
     pub(crate) fn boot_scan_pending(&self) -> bool {
@@ -149,7 +209,7 @@ impl DaemonWorkspaceService {
         {
             return;
         }
-        let rows: Vec<(String, CatalogRow)> = match &*self.catalog.lock() {
+        let rows: Vec<(String, CatalogRow)> = match &*self.catalog_state() {
             Ok(catalog) => catalog
                 .workspaces
                 .iter()
@@ -163,7 +223,7 @@ impl DaemonWorkspaceService {
             let (availability, manager) = probe_catalog_row(&probed);
             let _gate = self.mutation_gate.lock();
             {
-                let mut state = self.catalog.lock();
+                let mut state = self.catalog_state();
                 let Ok(catalog) = state.as_mut() else {
                     return;
                 };
@@ -351,7 +411,7 @@ impl DaemonWorkspaceService {
         if !top_level {
             return false;
         }
-        let state = self.catalog.lock();
+        let state = self.catalog_state();
         let Ok(catalog) = state.as_ref() else {
             return false;
         };
@@ -401,7 +461,7 @@ impl DaemonWorkspaceService {
                 manager.repo_root().display()
             ));
         }
-        let mut state = self.catalog.lock();
+        let mut state = self.catalog_state();
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         if let Some(existing) = candidate.workspaces.get(workspace_id) {
             if existing.repo_root != canonical {
@@ -534,7 +594,7 @@ impl DaemonWorkspaceService {
     }
 
     pub fn catalog(&self) -> Result<Catalog, String> {
-        self.catalog.lock().clone()
+        self.catalog_state().clone()
     }
 
     /// Blocking: stores the desktop sidebar model and announces its new revision once.
@@ -609,7 +669,7 @@ impl DaemonWorkspaceService {
         }
         let manager =
             WorktreeManager::try_new(PathBuf::from(repo_root)).map_err(|e| e.to_string())?;
-        let mut state = self.catalog.lock();
+        let mut state = self.catalog_state();
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         if let Some((id, _)) = candidate
             .workspaces
@@ -673,7 +733,7 @@ impl DaemonWorkspaceService {
         let _gate = self.mutation_gate.lock();
         let workspace_id =
             WorkspaceRegistry::validate_workspace_id(workspace_id).map_err(|e| e.to_string())?;
-        let mut state = self.catalog.lock();
+        let mut state = self.catalog_state();
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         let mut removed = candidate.workspaces.remove(workspace_id).is_some();
         if let Some(projects) = &mut candidate.desktop_local_projects {
@@ -1211,14 +1271,21 @@ mod catalog_tests {
         assert!(error.contains("post-rename"));
         assert!(!registry.contains("ambiguous"));
         assert_eq!(registry.revision(), revision);
-        assert!(service.catalog().is_err());
-        assert!(service.register("fenced", plain.to_str().unwrap()).is_err());
         let disk = workspace_catalog::load(&path).unwrap();
         assert!(disk.workspaces.contains_key("ambiguous"));
-        assert!(!disk.workspaces.contains_key("fenced"));
-        eprintln!(
-            "SYNC_FAILURE after rename: candidate on disk, no success/publication, mutation fenced"
-        );
+        // The fence lasts only until the committed file is read back: the catalog then holds what
+        // a daemon restart would load, and the next mutation commits without a restart.
+        let recovered = service
+            .catalog()
+            .expect("the catalog reloads from its file");
+        assert!(recovered.workspaces.contains_key("ambiguous"));
+        service
+            .register("after", plain.to_str().unwrap())
+            .expect("a write after the failure commits");
+        assert!(registry.contains("after"));
+        let disk = workspace_catalog::load(&path).unwrap();
+        assert!(disk.workspaces.contains_key("after"));
+        eprintln!("SYNC_FAILURE after rename: no success/publication, catalog reloaded from disk");
         let receipt = root.path().to_owned();
         root.close().unwrap();
         eprintln!(

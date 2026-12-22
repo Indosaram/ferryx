@@ -15,7 +15,7 @@ import {
 import { getOrCreateAttachKey, type AttachKeyPair } from "./accountAttach";
 import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attachTunnel";
 import { suggestDeviceName } from "./deviceIdentity";
-import { userFacingCode, userFacingError } from "./userFacingError";
+import { HOST_UNKNOWN, isHostUnknownError, userFacingCode, userFacingError } from "./userFacingError";
 import { getOrCreateInstallationId } from "../lib/storageKeys";
 import { isOpaqueMachineId, machineDisplayLabel } from "../lib/machineLabel";
 import { type RemoteContextOption } from "./RemoteSessionList";
@@ -228,6 +228,14 @@ export interface MachineDiscoveryStatus {
   memberWorkspaceIds?: string[];
 }
 
+/** How often computers that did not answer are asked again while the app is on screen. */
+const DOWN_MACHINE_RECHECK_MS = 60_000;
+
+/** A computer the relay no longer knows (removed, or a stale name) is offline, never an error. */
+function unknownHostStatus(machine: AccountMachineView): MachineDiscoveryStatus {
+  return { machine, status: "offline", error: userFacingError({ code: HOST_UNKNOWN }), errorCode: HOST_UNKNOWN, options: [] };
+}
+
 export interface UseAccountWorktreesResult {
   loading: boolean;
   initialized: boolean;
@@ -353,6 +361,8 @@ export function useAccountWorktrees(
   const activeGenerationRef = useRef(0);
   const machinesRef = useRef<AccountMachineView[]>([]);
   machinesRef.current = machines;
+  const machineStatusesRef = useRef(machineStatuses);
+  machineStatusesRef.current = machineStatuses;
   // The caller's callback identity changes with its connection state; keeping it out of
   // the discovery effect deps stops every connection change from restarting discovery.
   const onUnauthorizedRef = useRef(onUnauthorized);
@@ -463,6 +473,8 @@ export function useAccountWorktrees(
       machine: AccountMachineView,
       attachKey: AttachKeyPair,
       isGenerationAlive: () => boolean,
+      /** A background re-check: a computer that still does not answer keeps the row it had. */
+      quiet = false,
     ) => {
       const isOnline = machine.online !== false;
       if (!isOnline) {
@@ -475,7 +487,7 @@ export function useAccountWorktrees(
         return;
       }
 
-      if (isGenerationAlive()) {
+      if (!quiet && isGenerationAlive()) {
         // A re-probe of a computer that is already up (pull to refresh) keeps its rows usable
         // while the tunnel round trip runs; only a computer that was not ready greys them out.
         setMachineStatuses((prev) => ({
@@ -788,9 +800,9 @@ export function useAccountWorktrees(
             : undefined;
           const limitState = planLimitStateFromError(err);
           if (limitState) onPlanLimitRef.current?.(limitState);
-          setMachineStatuses((prev) => ({
+          if (!quiet) setMachineStatuses((prev) => ({
             ...prev,
-            [machine.machineId]: {
+            [machine.machineId]: isHostUnknownError(err) ? unknownHostStatus(machine) : {
               ...prev[machine.machineId],
               machine,
               status: "error",
@@ -887,6 +899,46 @@ export function useAccountWorktrees(
     };
   }, [accountSessionToken, closeAllExcept, enabled, probeMachine, relayUrl]);
 
+  // A computer that was off, or between relay connections, when the list loaded comes back on its
+  // own: its presence is read again when the app returns to the screen and once a minute there.
+  useEffect(() => {
+    if (!enabled || !accountSessionToken) return;
+    let cancelled = false;
+    let running = false;
+    const recheck = async () => {
+      const isDown = (machineId: string) => {
+        const status = machineStatusesRef.current[machineId]?.status;
+        return status === "offline" || status === "error";
+      };
+      if (running || document.hidden || !machinesRef.current.some((machine) => isDown(machine.machineId))) return;
+      running = true;
+      const generation = activeGenerationRef.current;
+      const isAlive = () => !cancelled && activeGenerationRef.current === generation;
+      try {
+        const listed = await listMachines(relayUrl, accountSessionToken);
+        const attachKey = await getOrCreateAttachKey();
+        if (!attachKey || !isAlive()) return;
+        const reachable = listed.filter((machine) => machine.online !== false && isDown(machine.machineId));
+        if (reachable.length === 0) return;
+        const byId = new Map(reachable.map((machine) => [machine.machineId, machine]));
+        setMachines((prev) => prev.map((machine) => byId.get(machine.machineId) ?? machine));
+        await Promise.allSettled(reachable.map((machine) => probeMachine(machine, attachKey, isAlive, true)));
+      } catch (err) {
+        console.warn("Could not re-check offline computers", err);
+      } finally {
+        running = false;
+      }
+    };
+    const onVisible = () => void recheck();
+    const timer = window.setInterval(onVisible, DOWN_MACHINE_RECHECK_MS);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [accountSessionToken, enabled, probeMachine, relayUrl]);
+
   const applyParsedInventoryEvent = useCallback((machineId: string, event: InventoryEvent) => {
     if (event.kind !== "inventory") return;
     setSessionInventories((prev) => ({
@@ -943,7 +995,7 @@ export function useAccountWorktrees(
         if (isRetryAlive()) {
           setMachineStatuses((prev) => ({
             ...prev,
-            [machine.machineId]: {
+            [machine.machineId]: isHostUnknownError(err) ? unknownHostStatus(machine) : {
               ...prev[machine.machineId],
               machine,
               status: "error",
@@ -1030,7 +1082,9 @@ export function useAccountWorktrees(
           onPlanLimitRef.current?.(limitState);
           return { ok: false, code: "PLAN_LIMIT", message: userFacingError({ code: "PLAN_LIMIT" }) };
         }
-        const code = err instanceof AccountSessionError || err instanceof TunnelError ? err.code : userFacingCode(err);
+        const code = isHostUnknownError(err)
+          ? HOST_UNKNOWN
+          : err instanceof AccountSessionError || err instanceof TunnelError ? err.code : userFacingCode(err);
         const message = userFacingError(err, { action: "connect to this computer" });
         if (isRateLimitedError(err)) {
           const retryAfterSeconds = retryAfterSecondsFrom(err);
@@ -1049,8 +1103,8 @@ export function useAccountWorktrees(
           case "MISSING_MACHINE":
           case "DIRECT_ROUTE_UNAVAILABLE":
             return { ok: false, code, message };
-          case "MACHINE_NOT_FOUND":
-            return { ok: false, code: "MISSING_MACHINE", message: userFacingError({ code: "NOT_FOUND" }) };
+          case HOST_UNKNOWN:
+            return { ok: false, code: "MISSING_MACHINE", message: userFacingError({ code: HOST_UNKNOWN }) };
           default:
             return { ok: false, code: "TRANSPORT_ERROR", message };
         }

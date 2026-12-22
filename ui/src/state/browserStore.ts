@@ -113,6 +113,8 @@ export type BrowserStoreState = {
   mru: readonly string[];
   activeSpaceId: string;
   activeBrowserIdBySpace: Readonly<Record<string, string | null>>;
+  splitSecondaryBySpace?: Readonly<Record<string, string | null>>;
+  focusedBrowserIdBySpace?: Readonly<Record<string, string | null>>;
   miniBrowserId: string | null;
   /** browserId -> the split pane currently showing it. */
   splitAttachments: Readonly<Record<string, BrowserSplitAttachment>>;
@@ -197,6 +199,10 @@ export type BrowserStoreActions = {
   restoreFromArchive: (browserId: string) => BrowserStoreResult<BrowserStoreTab>;
 
   touch: (browserId: string) => BrowserStoreResult<BrowserStoreTab>;
+  openSplit: (spaceId?: string, browserId?: string) => string | null;
+  closeSplit: (spaceId?: string) => void;
+  swapSplit: (spaceId?: string) => boolean;
+  focusSplitPane: (browserId: string) => BrowserStoreResult<BrowserStoreTab>;
   setMini: (browserId: string | null) => BrowserStoreResult<string | null>;
   promoteMini: (spaceId?: string) => BrowserStoreResult<BrowserStoreTab>;
 
@@ -614,11 +620,27 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
     for (const [spaceId, browserId] of Object.entries(activeBrowserIdBySpace)) {
       if (browserId === tab.browserId) activeBrowserIdBySpace[spaceId] = null;
     }
+    const splitSecondaryBySpace = prev.splitSecondaryBySpace ? { ...prev.splitSecondaryBySpace } : undefined;
+    if (splitSecondaryBySpace) {
+      for (const [spaceId, browserId] of Object.entries(splitSecondaryBySpace)) {
+        if (browserId === tab.browserId) splitSecondaryBySpace[spaceId] = null;
+      }
+    }
+    const focusedBrowserIdBySpace = prev.focusedBrowserIdBySpace ? { ...prev.focusedBrowserIdBySpace } : undefined;
+    if (focusedBrowserIdBySpace) {
+      for (const [spaceId, browserId] of Object.entries(focusedBrowserIdBySpace)) {
+        if (browserId === tab.browserId) {
+          focusedBrowserIdBySpace[spaceId] = activeBrowserIdBySpace[spaceId] ?? null;
+        }
+      }
+    }
     return {
       ...prev,
       tabs,
       splitAttachments,
       activeBrowserIdBySpace,
+      ...(splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
+      ...(focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
       mru: prev.mru.filter((browserId) => browserId !== tab.browserId),
       miniBrowserId: prev.miniBrowserId === tab.browserId ? null : prev.miniBrowserId,
     };
@@ -678,12 +700,18 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       }
       const activeBrowserIdBySpace = { ...prev.activeBrowserIdBySpace };
       delete activeBrowserIdBySpace[spaceId];
+      const splitSecondaryBySpace = prev.splitSecondaryBySpace ? { ...prev.splitSecondaryBySpace } : undefined;
+      if (splitSecondaryBySpace) delete splitSecondaryBySpace[spaceId];
+      const focusedBrowserIdBySpace = prev.focusedBrowserIdBySpace ? { ...prev.focusedBrowserIdBySpace } : undefined;
+      if (focusedBrowserIdBySpace) delete focusedBrowserIdBySpace[spaceId];
       commit({
         ...prev,
         spaces,
         folders,
         tabs,
         activeBrowserIdBySpace,
+        ...(splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
+        ...(focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
         activeSpaceId: prev.activeSpaceId === spaceId ? fallback.id : prev.activeSpaceId,
       });
       return success(space);
@@ -723,12 +751,32 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       if (!tab) return failure("unknown-tab");
       const next = { ...withoutLiveState(tab), suspended };
       const activeBrowserIdBySpace = { ...prev.activeBrowserIdBySpace };
+      const splitSecondaryBySpace = prev.splitSecondaryBySpace ? { ...prev.splitSecondaryBySpace } : undefined;
+      const focusedBrowserIdBySpace = prev.focusedBrowserIdBySpace ? { ...prev.focusedBrowserIdBySpace } : undefined;
       if (suspended) {
         for (const spaceId of Object.keys(activeBrowserIdBySpace)) {
           if (activeBrowserIdBySpace[spaceId] === browserId) activeBrowserIdBySpace[spaceId] = null;
         }
+        if (splitSecondaryBySpace) {
+          for (const spaceId of Object.keys(splitSecondaryBySpace)) {
+            if (splitSecondaryBySpace[spaceId] === browserId) splitSecondaryBySpace[spaceId] = null;
+          }
+        }
+        if (focusedBrowserIdBySpace) {
+          for (const spaceId of Object.keys(focusedBrowserIdBySpace)) {
+            if (focusedBrowserIdBySpace[spaceId] === browserId) {
+              focusedBrowserIdBySpace[spaceId] = activeBrowserIdBySpace[spaceId] ?? null;
+            }
+          }
+        }
       }
-      commit({ ...prev, tabs: { ...prev.tabs, [browserId]: next }, activeBrowserIdBySpace });
+      commit({
+        ...prev,
+        tabs: { ...prev.tabs, [browserId]: next },
+        activeBrowserIdBySpace,
+        ...(splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
+        ...(focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
+      });
       return success(next);
     },
 
@@ -837,7 +885,31 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
           tabs[candidate.browserId] = { ...candidate, order: index };
         });
       }
-      commit({ ...prev, tabs });
+      let splitSecondaryBySpace = prev.splitSecondaryBySpace;
+      let focusedBrowserIdBySpace = prev.focusedBrowserIdBySpace;
+      let activeBrowserIdBySpace = prev.activeBrowserIdBySpace;
+      if (spaceId !== tab.spaceId) {
+        if (activeBrowserIdBySpace[tab.spaceId] === browserId) {
+          // The Space it leaves shows its other split pane, or picks its next tab.
+          activeBrowserIdBySpace = { ...activeBrowserIdBySpace, [tab.spaceId]: selectSplitSecondaryId(prev, tab.spaceId) };
+          splitSecondaryBySpace = { ...splitSecondaryBySpace, [tab.spaceId]: null };
+        } else if (splitSecondaryBySpace?.[tab.spaceId] === browserId) {
+          splitSecondaryBySpace = { ...splitSecondaryBySpace, [tab.spaceId]: null };
+        }
+        if (focusedBrowserIdBySpace?.[tab.spaceId] === browserId) {
+          focusedBrowserIdBySpace = {
+            ...focusedBrowserIdBySpace,
+            [tab.spaceId]: activeBrowserIdBySpace[tab.spaceId] ?? null,
+          };
+        }
+      }
+      commit({
+        ...prev,
+        tabs,
+        activeBrowserIdBySpace,
+        ...(splitSecondaryBySpace !== prev.splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
+        ...(focusedBrowserIdBySpace !== prev.focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
+      });
       return success(tabs[browserId]);
     },
 
@@ -922,11 +994,27 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       for (const [candidateSpaceId, browserId] of Object.entries(prev.activeBrowserIdBySpace)) {
         activeBrowserIdBySpace[candidateSpaceId] = browserId && removedIds.has(browserId) ? null : browserId;
       }
+      const splitSecondaryBySpace = prev.splitSecondaryBySpace ? { ...prev.splitSecondaryBySpace } : undefined;
+      if (splitSecondaryBySpace) {
+        for (const [candidateSpaceId, browserId] of Object.entries(splitSecondaryBySpace)) {
+          if (browserId && removedIds.has(browserId)) splitSecondaryBySpace[candidateSpaceId] = null;
+        }
+      }
+      const focusedBrowserIdBySpace = prev.focusedBrowserIdBySpace ? { ...prev.focusedBrowserIdBySpace } : undefined;
+      if (focusedBrowserIdBySpace) {
+        for (const [candidateSpaceId, browserId] of Object.entries(focusedBrowserIdBySpace)) {
+          if (browserId && removedIds.has(browserId)) {
+            focusedBrowserIdBySpace[candidateSpaceId] = activeBrowserIdBySpace[candidateSpaceId] ?? null;
+          }
+        }
+      }
       commit({
         ...prev,
         tabs,
         splitAttachments,
         activeBrowserIdBySpace,
+        ...(splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
+        ...(focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
         mru: prev.mru.filter((browserId) => !removedIds.has(browserId)),
         miniBrowserId: prev.miniBrowserId && removedIds.has(prev.miniBrowserId) ? null : prev.miniBrowserId,
         archive: [
@@ -967,13 +1055,104 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       const tab = prev.tabs[browserId];
       if (!tab) return failure("unknown-tab");
       const touched = { ...tab, lastActiveAt: now() };
+      setState((current) => {
+        const splitSecondary = current.splitSecondaryBySpace?.[tab.spaceId] === browserId
+          ? { ...current.splitSecondaryBySpace, [tab.spaceId]: null }
+          : current.splitSecondaryBySpace;
+        return {
+          ...current,
+          tabs: { ...current.tabs, [browserId]: touched },
+          mru: [browserId, ...current.mru.filter((id) => id !== browserId)].slice(0, MAX_MRU_ENTRIES),
+          activeBrowserIdBySpace: { ...current.activeBrowserIdBySpace, [tab.spaceId]: browserId },
+          // Picking the mini page as a tab moves it out of its card: one page is never shown twice.
+          miniBrowserId: current.miniBrowserId === browserId ? null : current.miniBrowserId,
+          ...(splitSecondary ? { splitSecondaryBySpace: splitSecondary } : {}),
+          focusedBrowserIdBySpace: { ...current.focusedBrowserIdBySpace, [tab.spaceId]: browserId },
+        };
+      });
+      return success(touched);
+    },
+
+    openSplit(spaceId, browserId) {
+      const prev = getState();
+      const targetSpaceId = spaceId ?? prev.activeSpaceId;
+      if (!prev.spaces[targetSpaceId]) return null;
+      const primaryId = selectActiveBrowserId(prev, targetSpaceId);
+      if (!primaryId || !prev.tabs[primaryId]) return null;
+      const existingSecondary = selectSplitSecondaryId(prev, targetSpaceId);
+      if (existingSecondary && !browserId) return null;
+      const candidateId = browserId ?? selectSplitCandidate(prev, targetSpaceId)?.browserId ?? null;
+      if (!candidateId || candidateId === primaryId || candidateId === prev.miniBrowserId) return null;
+      const candidate = prev.tabs[candidateId];
+      if (!candidate || candidate.spaceId !== targetSpaceId) return null;
       setState((current) => ({
         ...current,
-        tabs: { ...current.tabs, [browserId]: touched },
-        mru: [browserId, ...current.mru.filter((id) => id !== browserId)].slice(0, MAX_MRU_ENTRIES),
-        activeBrowserIdBySpace: { ...current.activeBrowserIdBySpace, [tab.spaceId]: browserId },
+        splitSecondaryBySpace: { ...current.splitSecondaryBySpace, [targetSpaceId]: candidateId },
+        focusedBrowserIdBySpace: {
+          ...current.focusedBrowserIdBySpace,
+          [targetSpaceId]: selectFocusedBrowserId(current, targetSpaceId) ?? primaryId,
+        },
       }));
-      return success(touched);
+      return candidateId;
+    },
+
+    closeSplit(spaceId) {
+      const prev = getState();
+      const targetSpaceId = spaceId ?? prev.activeSpaceId;
+      const primaryId = selectActiveBrowserId(prev, targetSpaceId);
+      const secondaryId = selectSplitSecondaryId(prev, targetSpaceId);
+      setState((current) => ({
+        ...current,
+        // On screen until now, so its idle time starts here, not at its last activation.
+        ...(secondaryId && current.tabs[secondaryId]
+          ? { tabs: { ...current.tabs, [secondaryId]: { ...current.tabs[secondaryId], lastActiveAt: now() } } }
+          : {}),
+        ...(current.splitSecondaryBySpace
+          ? { splitSecondaryBySpace: { ...current.splitSecondaryBySpace, [targetSpaceId]: null } }
+          : {}),
+        focusedBrowserIdBySpace: { ...current.focusedBrowserIdBySpace, [targetSpaceId]: primaryId },
+      }));
+    },
+
+    swapSplit(spaceId) {
+      const prev = getState();
+      const targetSpaceId = spaceId ?? prev.activeSpaceId;
+      const primaryId = selectActiveBrowserId(prev, targetSpaceId);
+      const secondaryId = selectSplitSecondaryId(prev, targetSpaceId);
+      if (!primaryId || !secondaryId) return false;
+      const focusedId = selectFocusedBrowserId(prev, targetSpaceId);
+      setState((current) => ({
+        ...current,
+        mru: [secondaryId, ...current.mru.filter((id) => id !== secondaryId)].slice(0, MAX_MRU_ENTRIES),
+        activeBrowserIdBySpace: { ...current.activeBrowserIdBySpace, [targetSpaceId]: secondaryId },
+        splitSecondaryBySpace: { ...current.splitSecondaryBySpace, [targetSpaceId]: primaryId },
+        focusedBrowserIdBySpace: {
+          ...current.focusedBrowserIdBySpace,
+          [targetSpaceId]: focusedId === primaryId || focusedId === secondaryId ? focusedId : secondaryId,
+        },
+      }));
+      return true;
+    },
+
+    focusSplitPane(browserId) {
+      const prev = getState();
+      const tab = prev.tabs[browserId];
+      if (!tab) return failure("unknown-tab");
+      const spaceId = tab.spaceId;
+      const primaryId = selectActiveBrowserId(prev, spaceId);
+      const secondaryId = selectSplitSecondaryId(prev, spaceId);
+      if (browserId === primaryId || browserId === secondaryId) {
+        if (selectFocusedBrowserId(prev, spaceId) !== browserId) {
+          setState((current) => ({
+            ...current,
+            focusedBrowserIdBySpace: { ...current.focusedBrowserIdBySpace, [spaceId]: browserId },
+          }));
+        }
+        return success(tab);
+      }
+      // The mini page has its own card; touching it would open the same page in the main canvas.
+      if (browserId === prev.miniBrowserId) return success(tab);
+      return actions.touch(browserId);
     },
 
     setMini(browserId) {
@@ -1111,6 +1290,30 @@ export function selectMruTabs(state: BrowserStoreState): BrowserStoreTab[] {
 
 export function selectActiveBrowserId(state: BrowserStoreState, spaceId: string = state.activeSpaceId): string | null {
   return state.activeBrowserIdBySpace[spaceId] ?? null;
+}
+
+export function selectSplitSecondaryId(state: BrowserStoreState, spaceId: string = state.activeSpaceId): string | null {
+  const primaryId = selectActiveBrowserId(state, spaceId);
+  const candidateId = state.splitSecondaryBySpace?.[spaceId] ?? null;
+  if (!candidateId || candidateId === primaryId || candidateId === state.miniBrowserId) return null;
+  const candidate = state.tabs[candidateId];
+  return candidate && candidate.spaceId === spaceId ? candidateId : null;
+}
+
+export function selectFocusedBrowserId(state: BrowserStoreState, spaceId: string = state.activeSpaceId): string | null {
+  const primaryId = selectActiveBrowserId(state, spaceId);
+  const secondaryId = selectSplitSecondaryId(state, spaceId);
+  const candidate = state.focusedBrowserIdBySpace?.[spaceId] ?? null;
+  if (candidate && (candidate === primaryId || candidate === secondaryId)) return candidate;
+  return primaryId ?? secondaryId;
+}
+
+export function selectSplitCandidate(state: BrowserStoreState, spaceId: string = state.activeSpaceId): BrowserStoreTab | null {
+  const primaryId = selectActiveBrowserId(state, spaceId);
+  const secondaryId = selectSplitSecondaryId(state, spaceId);
+  return selectMruTabs(state).find(
+    (tab) => tab.spaceId === spaceId && tab.browserId !== state.miniBrowserId && tab.browserId !== primaryId && tab.browserId !== secondaryId,
+  ) ?? null;
 }
 
 /** The single global store every browser surface reads from. */

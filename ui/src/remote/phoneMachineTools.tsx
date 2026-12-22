@@ -17,6 +17,7 @@ import { RemoteGitConfirmSheet } from "./RemoteGitConfirmSheet";
 import { remoteFetchE2E } from "./relayE2E";
 import { remoteFetch } from "./remoteClient";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
+import { userFacingError } from "./userFacingError";
 
 export const RESOURCES_PATH = "/api/v1/resources";
 export const ACCOUNT_LIST_PATH = "/api/v1/agent-accounts";
@@ -65,11 +66,9 @@ export function agentControlSendResult(request: AgentControlRequest<unknown>, re
   const reply = recordOf(bodyJson(res));
   if (!ok(res.status)) {
     const error = recordOf(reply?.error);
-    return {
-      ok: false,
-      code: textOf(error?.code) ?? `HTTP_${res.status}`,
-      message: textOf(error?.message) ?? "",
-    };
+    const code = textOf(error?.code) ?? `HTTP_${res.status}`;
+    // The host's own text is diagnostics; the phone shows one plain sentence for the refusal.
+    return { ok: false, code, message: userFacingError({ code, status: res.status, message: textOf(error?.message) ?? "" }) };
   }
   if (reply && "undo" in reply) return { ok: true, undo: reply.undo as UndoHandle | null };
   if (request.op !== "triage" || recordOf(request.body)?.state === "open") return { ok: true };
@@ -222,7 +221,7 @@ export async function readRemoteWorktreeHead(
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = (await res.json().catch(() => null)) as { worktrees?: unknown } | null;
-  if (!res.ok) throw new Error(`The worktree could not be read (${refusalCode(data, res.status)}).`);
+  if (!res.ok) throw { ...coded(refusalCode(data, res.status), "The worktree could not be read."), status: res.status };
   const listed = data?.worktrees;
   const rows: unknown[] = Array.isArray(listed) ? listed : [];
   for (const raw of rows) {
@@ -237,7 +236,7 @@ export async function readRemoteWorktreeHead(
     const branch = typeof row.branch === "string" ? row.branch.replace(/^refs\/heads\//, "") : null;
     return { head: { head: row.head, branch }, worktreePath: row.path };
   }
-  throw new Error("This worktree is not on the computer anymore.");
+  throw coded("NOT_FOUND", "This worktree is not on the computer anymore.");
 }
 
 export interface PhoneGitActionSheetProps {
@@ -273,7 +272,8 @@ export function PhoneGitActionSheet({ baseUrl, token, workspaceId, slug, action,
         if (!cancelled) setState({ kind: "ready", worktree });
       },
       (error: unknown) => {
-        if (!cancelled) setState({ kind: "failed", message: error instanceof Error ? error.message : "The worktree could not be read." });
+        console.warn("git sheet: the worktree could not be read", error);
+        if (!cancelled) setState({ kind: "failed", message: userFacingError(error, { action: "read the worktree" }) });
       },
     );
     return () => {

@@ -314,3 +314,84 @@ for (const version of ["v2026.1112.3", "2026..3", "../secret", "2026.3-dev"]) {
     expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
   });
 }
+
+test("installer retries via stdout redirection when curl -o fails with exit 23", async () => {
+  const binary = fakeLinuxAmd64Binary();
+  const box = sandbox({
+    arch: "x86_64",
+    binary,
+    sums: `${sha256(binary)}  ${ARTIFACT}\n`,
+  });
+  // Simulate a snap-confined curl that rejects -o with exit 23 but succeeds writing to stdout.
+  writeFileSync(
+    join(box.bin, "curl"),
+    [
+      "#!/bin/sh",
+      "out=''",
+      "url=''",
+      "while [ \"$#\" -gt 0 ]; do",
+      "  case \"$1\" in",
+      "    -o) out=\"$2\"; shift 2 ;;",
+      "    -*) shift ;;",
+      "    *) url=\"$1\"; shift ;;",
+      "  esac",
+      "done",
+      'url="${url%%\\?*}"',
+      'if [ -n "$out" ]; then',
+      "  echo 'curl: (23) Failure writing output to destination' >&2",
+      "  exit 23",
+      "fi",
+      `exec /usr/bin/curl -fsS "file://${join(box.root, "fixtures")}/\${url##*/}"`,
+      "",
+    ].join("\n"),
+  );
+  chmodSync(join(box.bin, "curl"), 0o755);
+
+  const result = await runInstaller(box);
+  expect(result.code).toBe(0);
+  expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(true);
+});
+
+test("installer falls back to $HOME/.ferryx when default mktemp fails", async () => {
+  const binary = fakeLinuxAmd64Binary();
+  const box = sandbox({
+    arch: "x86_64",
+    binary,
+    sums: `${sha256(binary)}  ${ARTIFACT}\n`,
+  });
+  const home = join(box.root, "home");
+  mkdirSync(home, { recursive: true });
+  // Refuse default mktemp -d (as a full/unwritable /tmp would) and allow only templates under $HOME/.ferryx.
+  writeFileSync(
+    join(box.bin, "mktemp"),
+    [
+      "#!/bin/sh",
+      'for arg in "$@"; do',
+      `  case "$arg" in "${home}/.ferryx/"*) exec /usr/bin/mktemp "$@" ;; esac`,
+      "done",
+      "exit 1",
+      "",
+    ].join("\n"),
+  );
+  chmodSync(join(box.bin, "mktemp"), 0o755);
+
+  const proc = Bun.spawn(["sh", INSTALL_SH, "--no-up"], {
+    env: {
+      PATH: `${box.bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
+      HOME: home,
+      FERRYX_INSTALL_DIR: box.installDir,
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  expect(code).toBe(0);
+  expect(stderr).toBe("");
+  expect(stdout).toContain(`SHA256 verified: ${sha256(binary)}`);
+  expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(true);
+});

@@ -120,6 +120,8 @@ export type LocalRecoveryAdmissionResult =
   | { kind: "ready"; session: TerminalSession }
   | { kind: "blocked"; reason: LocalRecoveryBlockReason }
   | { kind: "exited" }
+  /** The session now carries its owner's current identity; the pane re-attaches under that binding. */
+  | { kind: "rebound" }
   | { kind: "cancelled" };
 /**
  * Map an owner's raw block code onto a block reason. A code this build does not know is still a
@@ -5832,7 +5834,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         return settleActivityForDeadSessions({ ...state, sessions: { ...state.sessions, [session.id]: {
           ...session, lifecycle: "exited", reconnectLifecycle: "idle",
           remoteConnectionState: "disconnected", backendUnavailableReason: action.reason ?? null,
-          recoveryState: { phase: "exited", reason: action.reason ?? null },
+          recoveryState: { phase: "startFailed", reason: action.reason },
         } } }, [session.id]);
       }
       if (action.backendSessionId !== null) {
@@ -6098,6 +6100,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
               ...(session.remoteReplayGap != null ? { remoteReplayGap: null } : {}),
             }),
       };
+      if (isSshBackendReplaced || isPairedBackendReplaced) delete nextRebind.remoteAutoRetryPaused;
       if (!isStandbyBackendSessionId(action.backendSessionId)) delete nextRebind.lastBackendSessionId;
       return {
         ...state,

@@ -36,6 +36,7 @@ export interface BrowserDownloadRowProps {
   /** The finished file is gone from disk. */
   missing?: boolean;
   actionError?: string;
+  onClearError?: (id: string) => void;
   onCancel: (id: string) => void;
   /** Pause (true) or resume (false). */
   onPause: (id: string, pause: boolean) => void;
@@ -51,6 +52,7 @@ export function BrowserDownloadRow({
   record: item,
   missing: isMissing = false,
   actionError,
+  onClearError,
   onCancel,
   onPause,
   onOpen,
@@ -125,7 +127,21 @@ export function BrowserDownloadRow({
           </div>
         ) : null}
 
-        {actionError ? <div className="text-[10px] text-destructive mt-0.5">{actionError}</div> : null}
+        {actionError ? (
+          <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] text-destructive">
+            <span>{actionError}</span>
+            {onClearError ? (
+              <button
+                type="button"
+                aria-label={`Dismiss error for ${name}`}
+                onClick={() => onClearError(item.id)}
+                className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <X className="size-2.5" aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       <div className="flex items-center gap-1 shrink-0">

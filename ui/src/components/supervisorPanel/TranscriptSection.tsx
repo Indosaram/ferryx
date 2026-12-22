@@ -80,7 +80,7 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
           type="button"
           disabled={exporting}
           onClick={() => void exportNow()}
-          className={cn(LINK, touch ? 'min-h-11 px-2' : 'min-h-8', 'disabled:opacity-50')}
+          className={cn(LINK, touch ? 'min-h-11' : 'min-h-8', 'disabled:opacity-50')}
         >
           Export transcript
         </button>
@@ -88,7 +88,7 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
       {messages.length > shown.length ? (
         <p className="text-muted-foreground">{`Latest ${shown.length} of ${messages.length}. The export has all of them.`}</p>
       ) : null}
-      <ol className="flex flex-col gap-1.5">
+      <ol className={cn('flex flex-col gap-1.5', hideHeading && '-mx-2')}>
         {shown.map((message) => (
           <Row key={message.id} message={message} touch={touch} onOpenReport={() => setViewing(message)} />
         ))}

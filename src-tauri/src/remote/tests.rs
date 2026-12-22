@@ -4434,6 +4434,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                                 serde_json::to_string(&DaemonResponse::RemoteSessionDetailsOk {
                                     details: None,
                                     legacy_direct_ssh: false,
+                                    paired: None,
                                 })
                                 .unwrap()
                                     + "\n";
@@ -4772,6 +4773,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                                 serde_json::to_string(&DaemonResponse::RemoteSessionDetailsOk {
                                     details: None,
                                     legacy_direct_ssh: false,
+                                    paired: None,
                                 })
                                 .unwrap()
                                     + "\n";

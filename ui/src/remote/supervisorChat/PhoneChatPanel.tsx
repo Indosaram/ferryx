@@ -20,6 +20,7 @@ import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import { publishPhoneChatPresence } from "./phoneChatPresence";
+import { userFacingError } from "../userFacingError";
 import { usePhoneChatTransport, type PhoneChatRoute, type PhoneChatRouting } from "./usePhoneChatTransport";
 
 /** What the phone needs to reach supervisor chat on the account's machines. */
@@ -139,7 +140,12 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
     setHarnesses(null);
     void client.listHarnesses().then((result) => {
       if (cancelled) return;
-      setHarnesses(result.ok ? { list: result.value.harnesses, error: null } : { list: [], error: result.error.message });
+      if (!result.ok) console.warn("supervisor chat: the harness list could not be read", result.error);
+      setHarnesses(
+        result.ok
+          ? { list: result.value.harnesses, error: null }
+          : { list: [], error: userFacingError(result.error, { action: "load the harnesses" }) },
+      );
     });
     return () => {
       cancelled = true;
@@ -251,7 +257,6 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
         headerActions={fill ? (
           <>
             {harnessButton}
-            {memoryButton}
             {childrenButton}
           </>
         ) : undefined}
@@ -291,9 +296,7 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
         </div>
       </MobileSheet>
 
-      <MobileSheet open={sheet === "memory"} onOpenChange={closeSheet} title="Memory" ariaLabel="Memory" testId="phone-chat-memory-sheet" fullHeight>
-        <SyncedMemoryDrawer client={client} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
-      </MobileSheet>
+      <SyncedMemoryDrawer client={client} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
 
       <MobileSheet open={sheet === "children"} onOpenChange={closeSheet} title="Sub-threads" ariaLabel="Sub-threads" testId="phone-chat-children-sheet">
         <FoldedChildrenSection

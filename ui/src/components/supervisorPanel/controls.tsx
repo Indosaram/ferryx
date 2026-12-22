@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 
 import { cn } from '../../lib/cn';
+import { useOverlayHistory } from '../../remote/home/usePhoneNavigation';
 import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import { stoppedNotice, SUPERVISOR_COPY } from './copy';
 
@@ -61,6 +62,7 @@ export function OverflowMenu({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
+  useOverlayHistory(open && touch === true, () => setOpen(false));
   if (items.length === 0) return null;
   return (
     <div ref={ref} className="relative shrink-0">
@@ -83,8 +85,10 @@ export function OverflowMenu({
           role="menu"
           aria-label={label}
           className={cn(
-            'absolute right-0 top-full z-30 mt-1 overflow-hidden border border-border bg-popover p-1 shadow-elevation-4',
-            touch ? 'min-w-[210px] rounded-xl' : 'min-w-[180px] rounded-lg',
+            'absolute right-0 top-full z-30 mt-1 overflow-hidden border p-1 shadow-elevation-4',
+            touch
+              ? 'min-w-[250px] rounded-xl border-chat-border bg-chat-surface-raised [&_svg]:text-chat-foreground-secondary'
+              : 'min-w-[180px] rounded-lg border-border bg-popover',
           )}
         >
           {items.map((item) => (

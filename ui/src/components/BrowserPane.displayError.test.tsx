@@ -73,7 +73,9 @@ describe("BrowserPane display error banner and retry", () => {
 
     const banner = await screen.findByTestId("browser-pane-error");
     expect(banner).toBeInTheDocument();
-    expect(banner).toHaveTextContent("Couldn't show the page: WEBVIEW_NOT_FOUND (bounds)");
+    expect(banner).toHaveTextContent("Couldn't show the page: This tab is no longer open.");
+    expect(banner).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    expect(banner).toHaveAttribute("data-error-code", "WEBVIEW_NOT_FOUND");
 
     const retryButton = screen.getByTestId("browser-retry-bounds");
     expect(retryButton).toBeInTheDocument();
@@ -131,7 +133,8 @@ describe("BrowserPane display error banner and retry", () => {
     expect(browserMocks.setBrowserBounds).toHaveBeenCalledTimes(3);
 
     const banner = screen.getByTestId("browser-pane-error");
-    expect(banner).toHaveTextContent("Couldn't show the page: WEBVIEW_NOT_FOUND (bounds)");
+    expect(banner).toHaveTextContent("Couldn't show the page: This tab is no longer open.");
+    expect(banner).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
   });
 
   it("renders error banner with visibility operation if setBrowserVisible rejects", async () => {
@@ -146,6 +149,8 @@ describe("BrowserPane display error banner and retry", () => {
 
     const banner = await screen.findByTestId("browser-pane-error");
     expect(banner).toBeInTheDocument();
-    expect(banner).toHaveTextContent("Couldn't show the page: SURFACE_LOST (visibility)");
+    expect(banner).toHaveTextContent("Couldn't show the page: The page surface was interrupted.");
+    expect(banner).not.toHaveTextContent("SURFACE_LOST");
+    expect(banner).toHaveAttribute("data-error-code", "SURFACE_LOST");
   });
 });

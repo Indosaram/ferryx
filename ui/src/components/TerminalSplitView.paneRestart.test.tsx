@@ -106,6 +106,18 @@ describe("TerminalSplitView pane restart", () => {
     await waitFor(() => expect(screen.queryByTestId("pane-restart-error")).toBeNull());
   });
 
+  it("leaves a failed start to the pane's own status bar when no process exists", async () => {
+    const onRestartPane = vi.fn().mockRejectedValue(new Error("install failed"));
+    const unstarted = { ...sessions, "session-1": { ...session("session-1"), backendSessionId: null } };
+    render(<TerminalSplitView layout={splitLayout()} sessions={unstarted} onRestartPane={onRestartPane} />);
+
+    fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
+
+    await waitFor(() => expect(screen.getAllByTestId("pane-restart")[0].hasAttribute("disabled")).toBe(false));
+    expect(onRestartPane).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId("pane-restart-error")).toBeNull();
+  });
+
   it("shows the message of a structured rejection instead of [object Object]", async () => {
     // The restart path rejects with the structured { code, message, details } shape, which is not
     // an Error instance. Stringifying it rendered "[object Object]" and hid the real reason.

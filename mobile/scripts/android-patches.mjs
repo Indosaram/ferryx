@@ -56,11 +56,17 @@ export const HAPTICS_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.HapticsBr
 // Native Android extensions (FCM E2EE push, inbound Share, Android 16 Live Updates).
 export const ANDROID_EXTENSION_FILES = [
   { template: "android-templates/PushPayloadDecoder.kt", target: "app/src/main/java/com/ferryx/mobile/PushPayloadDecoder.kt" },
-  { template: "android-templates/FerryxMessagingService.kt", target: "app/src/main/java/com/ferryx/mobile/FerryxMessagingService.kt" },
   { template: "android-templates/ReceivedShareStore.kt", target: "app/src/main/java/com/ferryx/mobile/ReceivedShareStore.kt" },
   { template: "android-templates/ShareReceiveActivity.kt", target: "app/src/main/java/com/ferryx/mobile/ShareReceiveActivity.kt" },
   { template: "android-templates/LiveUpdateManager.kt", target: "app/src/main/java/com/ferryx/mobile/LiveUpdateManager.kt" },
 ];
+// Firebase config the app/build.gradle.kts guard reads. The FCM service compiles only against the
+// firebase-messaging dependency that guard adds, so it is installed only when this file exists.
+export const GOOGLE_SERVICES_TARGET = "app/google-services.json";
+export const FCM_EXTENSION_FILE = {
+  template: "android-templates/FerryxMessagingService.kt",
+  target: "app/src/main/java/com/ferryx/mobile/FerryxMessagingService.kt",
+};
 export const FIREBASE_MESSAGING_DEPENDENCY = "com.google.firebase:firebase-messaging:24.1.0";
 export const POST_PROMOTED_NOTIFICATIONS_PERMISSION = "android.permission.POST_PROMOTED_NOTIFICATIONS";
 // Release builds allow cleartext only to the loopback preview listener; debug builds keep the
@@ -330,11 +336,11 @@ export function patchAppGradleFirebaseGuard(source) {
 }
 
 /**
- * AndroidManifest.xml: idempotently inject POST_PROMOTED_NOTIFICATIONS permission,
- * `firebase_messaging_auto_init_enabled = false`, FerryxMessagingService, and ShareReceiveActivity
- * (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`).
+ * AndroidManifest.xml: idempotently inject POST_PROMOTED_NOTIFICATIONS permission, ShareReceiveActivity
+ * (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`) and, with `fcm`, `firebase_messaging_auto_init_enabled = false`
+ * plus FerryxMessagingService.
  */
-export function patchManifestExtensions(source) {
+export function patchManifestExtensions(source, { fcm }) {
   let s = source;
   if (!s.includes(POST_PROMOTED_NOTIFICATIONS_PERMISSION)) {
     s = replaceRequired(
@@ -344,7 +350,7 @@ export function patchManifestExtensions(source) {
       "AndroidManifest root element for POST_PROMOTED_NOTIFICATIONS",
     );
   }
-  if (!s.includes('android:name="firebase_messaging_auto_init_enabled"')) {
+  if (fcm && !s.includes('android:name="firebase_messaging_auto_init_enabled"')) {
     const meta = [
       "        <meta-data",
       '            android:name="firebase_messaging_auto_init_enabled"',
@@ -352,7 +358,7 @@ export function patchManifestExtensions(source) {
     ].join("\n");
     s = replaceRequired(s, /<\/application>/, `${meta}\n    </application>`, "AndroidManifest application close for firebase auto-init");
   }
-  if (!s.includes('android:name=".FerryxMessagingService"')) {
+  if (fcm && !s.includes('android:name=".FerryxMessagingService"')) {
     const service = [
       "        <service",
       '            android:name=".FerryxMessagingService"',
@@ -400,10 +406,10 @@ export function installHapticsBridge(mobileRoot, genRoot) {
   });
 }
 
-/** Copies Android extension Kotlin templates (FCM, Share, Live Updates) into the generated project. */
-export function installAndroidExtensions(mobileRoot, genRoot) {
+/** Copies Android extension Kotlin templates (Share, Live Updates and, with `fcm`, FCM) into the generated project. */
+export function installAndroidExtensions(mobileRoot, genRoot, { fcm }) {
   const installed = [];
-  for (const entry of ANDROID_EXTENSION_FILES) {
+  for (const entry of fcm ? [...ANDROID_EXTENSION_FILES, FCM_EXTENSION_FILE] : ANDROID_EXTENSION_FILES) {
     const source = readFileSync(path.join(mobileRoot, entry.template), "utf8");
     if (!/^package com\.ferryx\.mobile$/m.test(source)) {
       throw new Error(`android patch anchor missing: ${entry.template} package`);

@@ -53,6 +53,7 @@ import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/u
 import { useVoiceConversation } from "../../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { useFocusedDecision } from "../decisionDeepLink";
+import { HOME_HEADER_ICON, PhoneHomeHeader } from "../home/PhoneHomeHeader";
 import { PullToRefreshIndicator } from "../home/PullToRefreshIndicator";
 import { useOverlayHistory } from "../home/usePhoneNavigation";
 import type { SealedSecretEnvelope } from "../secretSeal";
@@ -61,6 +62,13 @@ import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import type { SupervisorNotice } from "./leaseFeed";
 import type { PanelState } from "./usePhonePanel";
+import { isHostUnknownError, userFacingError } from "../userFacingError";
+
+/** The panel's error sentence; a computer the relay no longer knows never shows the relay's text. */
+export function panelErrorText(state: PanelState): string {
+  if (state.kind !== "error") return "The supervisor is not available on your computer yet.";
+  return isHostUnknownError(state) ? userFacingError(state) : state.message;
+}
 
 export type PhoneSupervisorHomeProps = {
   readonly state: PanelState;
@@ -111,7 +119,6 @@ const ROW_BUTTON =
 const INSET_DIVIDER = "relative before:pointer-events-none before:absolute before:left-[52px] before:right-0 before:top-0 before:h-px before:bg-chat-border/50";
 const PLAIN_DIVIDER = "relative before:pointer-events-none before:absolute before:left-4 before:right-0 before:top-0 before:h-px before:bg-chat-border/50";
 const GROUP_HEADING = "flex items-center justify-between px-3.5 text-phone-label uppercase tracking-[0.02em] text-chat-foreground-secondary";
-const HEADER_ICON = "grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 /** Subviews slide in from the right; reduced motion shows them at once. */
 const SUBVIEW_ENTER = "animate-in fade-in slide-in-from-right-4 duration-200 motion-reduce:animate-none";
 
@@ -119,7 +126,7 @@ function SubviewHeader({ title, onBack, action }: { title: string; onBack: () =>
   return (
     <header className="flex min-h-11 items-center justify-between gap-2">
       <div className="-ml-2 flex min-w-0 flex-1 items-center gap-0.5">
-        <button type="button" aria-label="Back to Supervisor" onClick={onBack} className={HEADER_ICON}>
+        <button type="button" aria-label="Back to Supervisor" onClick={onBack} className={HOME_HEADER_ICON}>
           <ChevronLeft aria-hidden className="size-6" />
         </button>
         <h1 className="min-w-0 truncate text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">{title}</h1>
@@ -145,8 +152,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     const snap = state.kind === "ready" ? state.snapshot : null;
     const keys: string[] = (props.notices ?? []).map((item) => item.key);
     if (state.kind === "error" || (state.kind !== "loading" && !snap)) {
-      const msg = state.kind === "error" ? state.message : "The supervisor is not available on your computer yet.";
-      keys.push("panel-error:" + msg);
+      keys.push("panel-error:" + panelErrorText(state));
     }
     if (snap && !props.suppressSetupCard) keys.push("setup");
     if (snap) keys.push("paused");
@@ -467,7 +473,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           className="flex flex-col gap-3 rounded-xl bg-status-warning-container px-4 py-3 text-sm text-status-warning-on"
         >
           <p>
-            {state.kind === "error" ? state.message : "The supervisor is not available on your computer yet."} You can also
+            {panelErrorText(state)} You can also
             pull down to refresh.
           </p>
           <button
@@ -656,64 +662,54 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
 
 
   const headerBlock = (
-    <header className="flex flex-col gap-0.5" data-testid="supervisor-status-line">
-                  <div className="flex min-h-11 items-center justify-between gap-2">
-                    <h1 className="min-w-0 truncate pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
-                      {SUPERVISOR_COPY.title}
-                    </h1>
-                    <div className="-mr-1 flex shrink-0 items-center gap-0.5">
-                      {ready ? (
-                        <SupervisorCallButton
-                          variant="mobile"
-                          view={props.voice?.view ?? null}
-                          client={props.voice?.client ?? null}
-                          projectId={props.voice?.projectId ?? null}
-                          port={props.voice ? () => props.voice!.port : null}
-                          onConverse={converseText}
-                        />
-                      ) : null}
-                      <OverflowMenu
-                        label="More supervisor actions"
-                        touch
-                        triggerTestId="phone-supervisor-more"
-                        triggerClassName={HEADER_ICON}
-                        trigger={
-                          <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
-                            <Ellipsis aria-hidden className="size-4" />
-                          </span>
-                        }
-                        items={supervisorMenu}
-                      />
-                      {profileMenu.length === 1 && onOpenAccount && !onOpenAppearance ? (
-                        <button
-                          type="button"
-                          data-testid="account-open"
-                          aria-label="Account"
-                          onClick={onOpenAccount}
-                          className={HEADER_ICON}
-                        >
-                          <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
-                            <UserRound aria-hidden className="size-4" />
-                          </span>
-                        </button>
-                      ) : (
-                        <OverflowMenu
-                          label="Profile and settings"
-                          touch
-                          triggerTestId="phone-profile-menu"
-                          triggerClassName={HEADER_ICON}
-                          trigger={
-                            <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
-                              <UserRound aria-hidden className="size-4" />
-                            </span>
-                          }
-                          items={profileMenu}
-                        />
-                      )}
-                      {headerAction}
-                    </div>
-                  </div>
-                </header>
+    <div data-testid="supervisor-status-line">
+      <PhoneHomeHeader
+        title={SUPERVISOR_COPY.title}
+        trailing={
+          <>
+          {ready ? (
+            <SupervisorCallButton
+              variant="mobile"
+              view={props.voice?.view ?? null}
+              client={props.voice?.client ?? null}
+              projectId={props.voice?.projectId ?? null}
+              port={props.voice ? () => props.voice!.port : null}
+              onConverse={converseText}
+            />
+          ) : null}
+          <OverflowMenu
+            label="More supervisor actions"
+            touch
+            triggerTestId="phone-supervisor-more"
+            triggerClassName={HOME_HEADER_ICON}
+            trigger={<Ellipsis aria-hidden className="size-[19px]" />}
+            items={supervisorMenu}
+          />
+          {profileMenu.length === 1 && onOpenAccount && !onOpenAppearance ? (
+            <button
+              type="button"
+              data-testid="account-open"
+              aria-label="Account"
+              onClick={onOpenAccount}
+              className={HOME_HEADER_ICON}
+            >
+              <UserRound aria-hidden className="size-[19px]" />
+            </button>
+          ) : (
+            <OverflowMenu
+              label="Profile and settings"
+              touch
+              triggerTestId="phone-profile-menu"
+              triggerClassName={HOME_HEADER_ICON}
+              trigger={<UserRound aria-hidden className="size-[19px]" />}
+              items={profileMenu}
+            />
+          )}
+          {headerAction}
+          </>
+        }
+      />
+    </div>
   );
 
   if (props.chat && subview === "home") {
@@ -816,7 +812,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       "inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50";
     const notices: ChatFeedEntry[] = (props.notices ?? []).map((item) => notice(item.key, item.body, item.tone));
     if (state.kind === "error" || (state.kind !== "loading" && !view)) {
-      const message = state.kind === "error" ? state.message : "The supervisor is not available on your computer yet.";
+      const message = panelErrorText(state);
       notices.push(
         notice(
           "panel-error:" + message,
@@ -865,7 +861,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     }
     const resumeBar = resume ? (
       <aside aria-label="Open session" className="shrink-0 border-t border-chat-border bg-chat-header">
-        <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-4")}>
+        <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-5")}>
           <span className="min-w-0 flex-1 truncate text-sm">
             <span className="text-chat-foreground-secondary">Back to </span>
             <span className="font-medium text-chat-foreground">{resume.title}</span>
@@ -877,7 +873,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     ) : null;
     return (
       <div data-testid="phone-supervisor-home" data-subview="home" data-layout="chat" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
-        <div className="shrink-0 px-4 pt-1">{headerBlock}</div>
+        {headerBlock}
         {chatFirst ? (
           <PhoneChatPanel
             fill
@@ -890,9 +886,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           />
         ) : (
           // No supervisor to talk to yet (still loading, off, or unreadable): only its messages.
-          <div data-testid="phone-supervisor-notices" className="min-h-0 flex-1 overflow-y-auto px-3 scrollbar-sleek">
-            {state.kind === "loading" && notices.length === 0 ? (
-              <p data-testid="phone-panel-loading" role="status" className="px-1 py-4 text-sm text-chat-foreground-secondary">
+          <div data-testid="phone-supervisor-notices" className="min-h-0 flex-1 overflow-y-auto px-5 scrollbar-none">
+            {state.kind === "loading" ? (
+              <p data-testid="phone-panel-loading" role="status" className="py-4 text-sm text-chat-foreground-secondary">
                 Checking your computers…
               </p>
             ) : null}
@@ -917,10 +913,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       <main className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div ref={scrollRef} className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-y-contain scrollbar-sleek">
           <PullToRefreshIndicator {...pull} />
-          <div className={cn("flex w-full flex-col gap-4 px-4 pb-6 pt-1", pullContent.className)} style={pullContent.style}>
+          <div className={cn("flex w-full flex-col gap-4 px-5 pb-6", pullContent.className)} style={pullContent.style}>
             {subview === "home" ? (
               <>
-                {headerBlock}
+                <div className="-mx-5">{headerBlock}</div>
 
                 {props.notices?.map((item) => <div key={item.key}>{item.body}</div>)}
                 <FeedbackLine feedback={feedback} touch />
@@ -933,7 +929,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   onBack={back}
                   action={
                     onStartSession ? (
-                      <button type="button" aria-label="Start a session" onClick={onStartSession} className={cn(HEADER_ICON, "-mr-1")}>
+                      <button type="button" aria-label="Start a session" onClick={onStartSession} className={cn(HOME_HEADER_ICON, "-mr-1")}>
                         <span className="grid size-[34px] place-items-center rounded-full bg-chat-surface-raised">
                           <Plus aria-hidden className="size-[18px]" />
                         </span>
@@ -1004,7 +1000,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   </section>
                 ) : null}
                 <section aria-label="Earlier today" className="flex flex-col gap-1.5">
-                  <h2 className={GROUP_HEADING}>Earlier today</h2>
+                  {view.log.all.length > 0 ? <h2 className={GROUP_HEADING}>Earlier today</h2> : null}
                   {view.log.all.length === 0 ? (
                     <p className="rounded-xl bg-chat-surface-raised px-4 py-4 text-sm text-chat-foreground-secondary">
                       {SUPERVISOR_COPY.doneTodayEmpty}
@@ -1067,7 +1063,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       ) : null}
       {resume ? (
         <aside aria-label="Open session" className="shrink-0 border-t border-chat-border bg-chat-header">
-          <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-4")}>
+          <button type="button" data-testid="mobile-home-resume" onClick={resume.onOpen} className={cn(ROW_BUTTON, "min-h-11 rounded-none px-5")}>
             <span className="min-w-0 flex-1 truncate text-sm">
               <span className="text-chat-foreground-secondary">Back to </span>
               <span className="font-medium text-chat-foreground">{resume.title}</span>

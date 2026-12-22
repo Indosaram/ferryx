@@ -12,6 +12,7 @@ import { loadRemoteSidebar, SIDEBAR_OFFLINE, type RemoteSidebarResult, type Side
 import { normalizeRemotePath, type RemoteSessionInventory, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { LaneLifecycleModel } from "../lib/sidebarPersistence";
 import { isResyncBoundaryFrame } from "./remoteSupervisor";
+import { HOST_UNKNOWN, isHostUnknownError, userFacingError } from "./userFacingError";
 import { applyLaneLifecycleModel, parsePanelFrame } from "./supervisorPanel/panelModel";
 
 export const SIDEBAR_CHANGED_FRAME = "sidebarChanged";
@@ -98,6 +99,10 @@ function settle(previous: Settled | undefined, result: RemoteSidebarResult): Set
     case "ok":
       return { state: "ok", model: result.model, error: null };
     case "error":
+      // A computer the relay no longer knows is offline; its raw refusal text is never kept.
+      if (isHostUnknownError(result)) {
+        return { state: "offline", model: previous?.model ?? null, error: { code: HOST_UNKNOWN, message: userFacingError(result) } };
+      }
       return { state: result.code === SIDEBAR_OFFLINE ? "offline" : "error", model: previous?.model ?? null, error: result };
     default: {
       const unreachable: never = result;

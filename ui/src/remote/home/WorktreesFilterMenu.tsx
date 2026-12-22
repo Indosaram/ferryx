@@ -27,18 +27,18 @@ export function WorktreesFilterButton({ open, hasActiveFilter, onToggle }: Workt
       aria-haspopup="dialog"
       onClick={onToggle}
       className={cn(
-        "relative grid size-10 shrink-0 place-items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        "relative grid size-11 shrink-0 place-items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         open || hasActiveFilter
           ? "bg-chat-surface-raised text-chat-foreground"
           : "text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground",
       )}
     >
-      <SlidersHorizontal aria-hidden="true" className="size-[18px]" />
+      <SlidersHorizontal aria-hidden="true" className="size-[19px]" />
       {hasActiveFilter ? (
         <span
           aria-hidden="true"
           data-testid="worktrees-filter-active-dot"
-          className="absolute right-2 top-2 size-2 rounded-full bg-status-working ring-2 ring-chat-screen"
+          className="absolute right-2.5 top-2.5 size-2 rounded-full bg-status-working ring-2 ring-chat-screen"
         />
       ) : null}
     </button>
@@ -142,7 +142,7 @@ export function WorktreesFilterPopover({
                 aria-selected={selectedMachineId === "all"}
                 onClick={() => onSelectedMachineChange("all")}
                 className={cn(
-                  "flex min-h-10 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  "flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   selectedMachineId === "all"
                     ? "bg-chat-row-hover font-medium text-chat-foreground"
                     : "text-chat-foreground-secondary hover:bg-chat-row-hover/60",
@@ -163,7 +163,7 @@ export function WorktreesFilterPopover({
                     aria-selected={selected}
                     onClick={() => onSelectedMachineChange(machine.machineId)}
                     className={cn(
-                      "flex min-h-10 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      "flex min-h-11 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                       selected
                         ? "bg-chat-row-hover font-medium text-chat-foreground"
                         : "text-chat-foreground-secondary hover:bg-chat-row-hover/60",
@@ -189,31 +189,18 @@ export function WorktreesFilterPopover({
           </div>
         ) : null}
 
-        <div className="mt-3 flex items-center justify-between border-t border-chat-border/50 pt-2">
-          {hasActiveFilter ? (
-            <button
-              type="button"
-              onClick={() => {
-                onQueryChange("");
-                onSelectedMachineChange("all");
-              }}
-              className="inline-flex min-h-11 items-center rounded-lg px-3 text-xs font-medium text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
-            >
-              Clear filters
-            </button>
-          ) : (
-            <span className="px-1 text-xs text-chat-foreground-tertiary">
-              {machines.length <= 1 ? "Filter by name or branch" : "Search or pick a computer"}
-            </span>
-          )}
+        {hasActiveFilter ? (
           <button
             type="button"
-            onClick={onClose}
-            className="inline-flex min-h-11 items-center rounded-lg bg-chat-row-hover px-3.5 text-xs font-medium text-chat-foreground hover:bg-chat-surface-hover"
+            onClick={() => {
+              onQueryChange("");
+              onSelectedMachineChange("all");
+            }}
+            className="mt-2 inline-flex min-h-11 w-full items-center rounded-xl px-2.5 text-sm text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
-            Done
+            Clear filters
           </button>
-        </div>
+        ) : null}
       </div>
     </>
   );

@@ -789,16 +789,11 @@ mod paired_host_compatibility_tests {
             assert_eq!(count, 0, "an older daemon must never receive the forward");
         };
         let client = DaemonClient::new_with_socket(socket);
-        let action = client.send_pane_chat_forward(DaemonRequest::StructuredChatForward {
-            route: crate::daemon::protocol::StructuredChatRoute::Host {
-                host_id: "host-1".into(),
+        let action = client.send_pane_chat_forward(DaemonRequest::ReferenceChatFile {
+            session_id: "daemon-session:abc".into(),
+            op: crate::daemon::protocol::ReferenceChatFileOp::Remove {
+                attachment_id: "att-1".into(),
             },
-            request: serde_json::from_value(serde_json::json!({
-                "op": "turn",
-                "sessionId": "sc-1",
-                "body": { "text": "hi" },
-            }))
-            .expect("a structured-chat request"),
         });
         let (_, result) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
@@ -867,6 +862,264 @@ mod paired_host_compatibility_tests {
         eprintln!(
             "A13 old_daemon_unavailable=true no_upgrade=true no_secret_sent=true cleanup={}",
             !path.exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn paired_host_operation_transfers_full_32kib_paste_upload_chunk_over_uds() {
+        use crate::paired_host::client::{
+            Operation, OperationRequest, OperationResponse, OperationResult,
+        };
+        use crate::paired_host::upload::UPLOAD_CHUNK_BYTES;
+        use crate::remote::machine_protocol as m;
+        use base64::Engine as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("paired-upload.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let raw_chunk = vec![0xABu8; UPLOAD_CHUNK_BYTES];
+        let encoded_chunk = base64::engine::general_purpose::STANDARD.encode(&raw_chunk);
+        let expected_len = encoded_chunk.len();
+        assert!(
+            expected_len > 32 * 1024,
+            "full 32 KiB base64 chunk must exceed the old 32 KiB frame cap"
+        );
+
+        let peer = async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(matches!(
+                serde_json::from_str::<DaemonRequest>(&line).unwrap(),
+                DaemonRequest::Handshake { .. }
+            ));
+            let hs = DaemonResponse::HandshakeOk {
+                version: DAEMON_PROTOCOL_VERSION,
+                pid: 1,
+                epoch: 1,
+                binary_path: None,
+                binary_mtime_ms: None,
+                daemon_version: Some("test".into()),
+                capabilities: vec!["pairedHostInventoryV1".into(), "pairedDaemonProxyV1".into()],
+                admission_time_unix_ms: None,
+            };
+            let mut hs_bytes = serde_json::to_vec(&hs).unwrap();
+            hs_bytes.push(b'\n');
+            writer.write_all(&hs_bytes).await.unwrap();
+            writer.flush().await.unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let received = serde_json::from_str::<DaemonRequest>(&line).unwrap();
+            let DaemonRequest::PairedHostOperation { request } = received else {
+                panic!("expected PairedHostOperation");
+            };
+            let Operation::PasteUploadChunk { request: chunk } = request.operation else {
+                panic!("expected PasteUploadChunk");
+            };
+            assert_eq!(chunk.chunk_index, 2);
+            assert_eq!(chunk.data.len(), expected_len);
+
+            let reply = DaemonResponse::PairedHostOperationOk {
+                response: OperationResponse {
+                    host_id: request.host_id,
+                    generation: request.generation,
+                    result: OperationResult::PasteUploadChunk(m::PasteUploadChunkResult {
+                        remote_path: None,
+                        chunk_index: 2,
+                    }),
+                },
+            };
+            let mut reply_bytes = serde_json::to_vec(&reply).unwrap();
+            reply_bytes.push(b'\n');
+            writer.write_all(&reply_bytes).await.unwrap();
+            writer.flush().await.unwrap();
+        };
+
+        let client = DaemonClient::new_with_socket(socket);
+        let action = client.paired_host_operation(OperationRequest {
+            host_id: "https://relay.example/host/m1".into(),
+            generation: crate::scoped_contracts::Epoch(1),
+            operation: Operation::PasteUploadChunk {
+                request: m::PasteUploadChunkRequest {
+                    request_id: "00000000-0000-4000-8000-000000000002".into(),
+                    upload_id: "upload-1".into(),
+                    file_name: "clipboard.png".into(),
+                    chunk_index: 2,
+                    total_chunks: 4,
+                    data: encoded_chunk.clone(),
+                    offset: Some((2 * UPLOAD_CHUNK_BYTES) as u64),
+                    total_bytes: Some((4 * UPLOAD_CHUNK_BYTES) as u64),
+                },
+            },
+        });
+
+        let (_, result) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
+                .await
+                .unwrap();
+        let response = result.expect("32 KiB raw paste chunk (~44 KiB JSON) must cross UDS");
+        match response.result {
+            OperationResult::PasteUploadChunk(ack) => {
+                assert_eq!(ack.chunk_index, 2);
+                assert_eq!(ack.remote_path, None);
+            }
+            other => panic!("unexpected operation result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_host_operation_accepts_response_above_1mib_up_to_2mib() {
+        use crate::paired_host::client::{
+            Operation, OperationRequest, OperationResponse, OperationResult,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("paired-large-resp.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let big_payload = "x".repeat(1200 * 1024);
+
+        let peer = {
+            let big_payload = big_payload.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let hs = DaemonResponse::HandshakeOk {
+                    version: DAEMON_PROTOCOL_VERSION,
+                    pid: 1,
+                    epoch: 1,
+                    binary_path: None,
+                    binary_mtime_ms: None,
+                    daemon_version: Some("test".into()),
+                    capabilities: vec![
+                        "pairedHostInventoryV1".into(),
+                        "pairedDaemonProxyV1".into(),
+                    ],
+                    admission_time_unix_ms: None,
+                };
+                let mut hs_bytes = serde_json::to_vec(&hs).unwrap();
+                hs_bytes.push(b'\n');
+                writer.write_all(&hs_bytes).await.unwrap();
+                writer.flush().await.unwrap();
+
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                let reply = DaemonResponse::PairedHostOperationOk {
+                    response: OperationResponse {
+                        host_id: "https://relay.example/host/m1".into(),
+                        generation: crate::scoped_contracts::Epoch(1),
+                        result: OperationResult::Supervisor(
+                            serde_json::json!({ "blob": big_payload }),
+                        ),
+                    },
+                };
+                let mut reply_bytes = serde_json::to_vec(&reply).unwrap();
+                reply_bytes.push(b'\n');
+                assert!(reply_bytes.len() > 1024 * 1024);
+                writer.write_all(&reply_bytes).await.unwrap();
+                writer.flush().await.unwrap();
+            }
+        };
+
+        let client = DaemonClient::new_with_socket(socket);
+        let action = client.paired_host_operation(OperationRequest {
+            host_id: "https://relay.example/host/m1".into(),
+            generation: crate::scoped_contracts::Epoch(1),
+            operation: Operation::SupervisorPeerMemorySync {
+                exchange: serde_json::json!({ "page": 1 }),
+            },
+        });
+        let (_, result) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
+                .await
+                .unwrap();
+        let response = result.expect(">1 MiB paired response must decode within 2 MiB limit");
+        match response.result {
+            OperationResult::Supervisor(value) => {
+                assert_eq!(
+                    value["blob"].as_str().map(str::len),
+                    Some(big_payload.len())
+                );
+            }
+            other => panic!("unexpected operation result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_host_operation_oversized_request_returns_non_ambiguous_payload_too_large() {
+        use crate::paired_host::client::{Operation, OperationRequest};
+        use crate::paired_host::upload::is_retryable_client_error;
+        use crate::remote::machine_protocol as m;
+
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("paired-oversized.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let peer = async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let hs = DaemonResponse::HandshakeOk {
+                version: DAEMON_PROTOCOL_VERSION,
+                pid: 1,
+                epoch: 1,
+                binary_path: None,
+                binary_mtime_ms: None,
+                daemon_version: Some("test".into()),
+                capabilities: vec!["pairedHostInventoryV1".into(), "pairedDaemonProxyV1".into()],
+                admission_time_unix_ms: None,
+            };
+            let mut hs_bytes = serde_json::to_vec(&hs).unwrap();
+            hs_bytes.push(b'\n');
+            writer.write_all(&hs_bytes).await.unwrap();
+            writer.flush().await.unwrap();
+
+            line.clear();
+            assert_eq!(
+                reader.read_line(&mut line).await.unwrap(),
+                0,
+                "oversized request must be rejected before writing to the daemon socket"
+            );
+        };
+
+        let client = DaemonClient::new_with_socket(socket);
+        let oversized = "A".repeat(DaemonClient::PAIRED_HOST_REQUEST_LIMIT + 1024);
+        let action = client.paired_host_operation(OperationRequest {
+            host_id: "https://relay.example/host/m1".into(),
+            generation: crate::scoped_contracts::Epoch(1),
+            operation: Operation::PasteUploadChunk {
+                request: m::PasteUploadChunkRequest {
+                    request_id: "00000000-0000-4000-8000-000000000003".into(),
+                    upload_id: "upload-1".into(),
+                    file_name: "huge.png".into(),
+                    chunk_index: 0,
+                    total_chunks: 1,
+                    data: oversized,
+                    offset: Some(0),
+                    total_bytes: None,
+                },
+            },
+        });
+        let (_, result) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
+                .await
+                .unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.code, "PAYLOAD_TOO_LARGE");
+        assert!(
+            !err.ambiguous,
+            "unsent request must never be marked ambiguous"
+        );
+        assert!(
+            !is_retryable_client_error(&err),
+            "unsent oversized payload must not be retried"
         );
     }
 }
@@ -1877,7 +2130,6 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::AgentMemoryBlock { .. } => "agentMemoryBlock",
         DaemonRequest::ReferenceChat { .. } => "referenceChat",
         DaemonRequest::ReferenceChatFile { .. } => "referenceChatFile",
-        DaemonRequest::StructuredChatForward { .. } => "structuredChatForward",
         DaemonRequest::Browser { .. } => "browser",
         DaemonRequest::HostCapabilities { .. } => "hostCapabilities",
         DaemonRequest::AgentGuardRulesGet { .. } => "agentGuardRulesGet",
@@ -2372,16 +2624,6 @@ const SSH_DAEMON_ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_
 const REFERENCE_CHAT_FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
     crate::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT.as_secs() * 2 + 15,
 );
-/// A forwarded Structured Chat op runs at most two paired exchanges (`openForPane` reads the
-/// owner's capability document, then opens), each bounded by `VAULT_SYNC_REQUEST_TIMEOUT`, so the
-/// daemon reports a slow open or turn that landed rather than this client calling it unknown.
-const STRUCTURED_CHAT_FORWARD_REQUEST_TIMEOUT: std::time::Duration =
-    REFERENCE_CHAT_FILE_REQUEST_TIMEOUT;
-/// A forwarded `events` long-poll is bounded by the daemon's own forward timeout; the client
-/// waits 5 s more so the daemon's answer, an empty page included, always arrives first.
-const STRUCTURED_CHAT_EVENTS_REQUEST_TIMEOUT: std::time::Duration =
-    crate::remote::structured_chat_forward::EVENTS_FORWARD_TIMEOUT
-        .saturating_add(std::time::Duration::from_secs(5));
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
 const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
@@ -2438,10 +2680,6 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
         DaemonRequest::ReferenceChatFile { .. } => REFERENCE_CHAT_FILE_REQUEST_TIMEOUT,
-        DaemonRequest::StructuredChatForward { request, .. } if request.op == "events" => {
-            STRUCTURED_CHAT_EVENTS_REQUEST_TIMEOUT
-        }
-        DaemonRequest::StructuredChatForward { .. } => STRUCTURED_CHAT_FORWARD_REQUEST_TIMEOUT,
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
         // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
         DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
@@ -4115,6 +4353,26 @@ impl DaemonClient {
         }
     }
 
+    /// Upper bound on a single JSON-line `DaemonRequest` sent to the local daemon for paired-host
+    /// operations. Covers the largest valid paired-host request body (`EXCHANGE_BODY_MAX` = 2 MiB
+    /// for `SupervisorPeerMemorySync`, plus `MACHINE_JSON_MAX_BYTES` = 64 KiB for chunked uploads
+    /// like `PasteUploadChunk` where 32 KiB raw bytes base64-encode to ~44 KiB) with envelope room.
+    const PAIRED_HOST_REQUEST_LIMIT: usize = ferryx_hub::sync::EXCHANGE_BODY_MAX + 64 * 1024;
+
+    /// Upper bound on a single JSON-line `DaemonResponse` read back from the local daemon for
+    /// paired-host operations. Covers both `SUPERVISOR_READ_JSON_MAX_BYTES` and
+    /// `EXCHANGE_BODY_MAX` (2 MiB each) with envelope room.
+    const PAIRED_HOST_RESPONSE_LIMIT: usize = {
+        let max_body = if crate::remote::machine_protocol::SUPERVISOR_READ_JSON_MAX_BYTES
+            > ferryx_hub::sync::EXCHANGE_BODY_MAX
+        {
+            crate::remote::machine_protocol::SUPERVISOR_READ_JSON_MAX_BYTES
+        } else {
+            ferryx_hub::sync::EXCHANGE_BODY_MAX
+        };
+        max_body + 64 * 1024
+    };
+
     async fn paired_host_exchange(
         connection: &mut ActiveConnection,
         request: &DaemonRequest,
@@ -4122,8 +4380,15 @@ impl DaemonClient {
         use crate::paired_host::service::ServiceError;
         use tokio::io::AsyncReadExt;
         let mut bytes = serde_json::to_vec(request).map_err(|_| ServiceError::unavailable())?;
-        if bytes.len() > 32 * 1024 {
-            return Err(ServiceError::unavailable());
+        if bytes.len() > Self::PAIRED_HOST_REQUEST_LIMIT {
+            return Err(ServiceError::new(
+                "PAYLOAD_TOO_LARGE",
+                format!(
+                    "paired host request ({} bytes) exceeds local daemon frame limit ({} bytes)",
+                    bytes.len(),
+                    Self::PAIRED_HOST_REQUEST_LIMIT
+                ),
+            ));
         }
         bytes.push(b'\n');
         connection
@@ -4137,7 +4402,7 @@ impl DaemonClient {
             .await
             .map_err(|_| ServiceError::unavailable())?;
         let mut response = Vec::new();
-        const LIMIT: usize = 1024 * 1024;
+        const LIMIT: usize = DaemonClient::PAIRED_HOST_RESPONSE_LIMIT;
         (&mut connection.reader)
             .take((LIMIT + 1) as u64)
             .read_until(b'\n', &mut response)
@@ -4613,9 +4878,11 @@ impl DaemonClient {
             | Operation::VaultRevocationPage { .. } => None,
         };
         let transport_error = |error: crate::paired_host::service::ServiceError| ClientError {
+            // A local payload-size rejection happens before writing to the daemon socket, so the
+            // remote mutation definitively did not run and must not be marked ambiguous/retryable.
+            ambiguous: request_id.is_some() && error.code != "PAYLOAD_TOO_LARGE",
             code: error.code,
             machine_error: None,
-            ambiguous: request_id.is_some(),
             request_id: request_id.clone(),
         };
         // IPC cannot establish whether the remote mutation committed. In particular,
@@ -8156,11 +8423,10 @@ impl DaemonClient {
         }
     }
 
-    /// Sends a pane-chat forward (`ReferenceChatFile` or `StructuredChatForward`) exactly as
-    /// [`Self::send_request_one_shot`] does, but only to a daemon that advertises
-    /// `paneChatForwardV1`.
+    /// Sends a pane-chat forward (`ReferenceChatFile`) exactly as [`Self::send_request_one_shot`]
+    /// does, but only to a daemon that advertises `paneChatForwardV1`.
     ///
-    /// A daemon older than this GUI cannot decode either request and would answer with a raw
+    /// A daemon older than this GUI cannot decode the request and would answer with a raw
     /// `Malformed request: unknown variant`. It receives no frame; the caller gets
     /// [`local_daemon_too_old_for_chat`] instead. The daemon is never restarted for this: it
     /// owns every PTY, and it serves the forward once it is updated in its own time.
@@ -8593,6 +8859,7 @@ mod local_control_isolation_tests {
                         DaemonResponse::RemoteSessionDetailsOk {
                             details: None,
                             legacy_direct_ssh: false,
+                            paired: None,
                         }
                     }
                     (
@@ -8723,6 +8990,7 @@ mod local_control_isolation_tests {
                         DaemonResponse::RemoteSessionDetailsOk {
                             details: None,
                             legacy_direct_ssh: false,
+                            paired: None,
                         }
                     }
                     (
@@ -8816,6 +9084,7 @@ mod local_control_isolation_tests {
             let response = DaemonResponse::RemoteSessionDetailsOk {
                 details: None,
                 legacy_direct_ssh: false,
+                paired: None,
             };
             writer
                 .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
@@ -8923,6 +9192,7 @@ mod local_control_isolation_tests {
             let details_resp = DaemonResponse::RemoteSessionDetailsOk {
                 details: None,
                 legacy_direct_ssh: false,
+                paired: None,
             };
             writer
                 .write_all(
@@ -8973,6 +9243,7 @@ mod local_control_isolation_tests {
             let details_resp = DaemonResponse::RemoteSessionDetailsOk {
                 details: None,
                 legacy_direct_ssh: false,
+                paired: None,
             };
             writer
                 .write_all(
@@ -9150,6 +9421,7 @@ mod local_control_isolation_tests {
                     let resp = DaemonResponse::RemoteSessionDetailsOk {
                         details: Some(Box::new(details)),
                         legacy_direct_ssh: false,
+                        paired: None,
                     };
                     writer
                         .write_all(
@@ -11444,38 +11716,6 @@ mod tests {
         assert_eq!(
             details.get("sessionId").and_then(|v| v.as_str()),
             Some("test-id")
-        );
-    }
-
-    #[test]
-    fn a_forwarded_structured_chat_op_is_never_blindly_resent_and_outlasts_the_daemon() {
-        let forward = |op: &str| DaemonRequest::StructuredChatForward {
-            route: crate::daemon::protocol::StructuredChatRoute::Host {
-                host_id: "host-1".into(),
-            },
-            request: serde_json::from_value(serde_json::json!({
-                "op": op,
-                "sessionId": "sc-1",
-                "body": { "after": 0 },
-            }))
-            .expect("a structured-chat request"),
-        };
-        let events = forward("events");
-        // A long-poll that lost its reply is asked again by the lane, never replayed here, and a
-        // mutation may already have run on the owner.
-        for request in [forward("events"), forward("turn"), forward("history")] {
-            assert!(!request_is_retry_safe(&request));
-            assert_eq!(request_type_name(&request), "structuredChatForward");
-        }
-        let daemon_side = crate::remote::structured_chat_forward::EVENTS_FORWARD_TIMEOUT;
-        assert!(daemon_side > crate::structured_chat::store::EVENTS_LONG_POLL_TIMEOUT);
-        assert_eq!(
-            request_timeout(&events),
-            daemon_side + std::time::Duration::from_secs(5)
-        );
-        assert!(
-            request_timeout(&forward("turn"))
-                > crate::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT * 2
         );
     }
 

@@ -75,6 +75,7 @@ const {
   PROJECTS_STORAGE_KEY,
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
+  SIDEBAR_SHOW_WORKTREES_STORAGE_KEY,
   SIDEBAR_WORKTREE_ORDER_STORAGE_KEY,
 } = await import("./lib/storageKeys");
 
@@ -588,6 +589,7 @@ const FIXTURE_ROW_ORDER = ["/repo/main", "/repo/feature", "/repo/bugfix", "/repo
  * Tests that address worktrees by their store index pin the sidebar order to the listed order.
  */
 function pinSidebarRowOrder(order: Record<string, readonly string[]>) {
+  localStorage.setItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY, "true");
   localStorage.setItem(SIDEBAR_WORKTREE_ORDER_STORAGE_KEY, JSON.stringify(order));
 }
 
@@ -2947,20 +2949,16 @@ describe("App project workspace flow", () => {
       cleanup();
       workspace.ensureTabForWorktree.mockClear();
 
-      // Collapsing "alpha" hides its rows but must not renumber them: the same digits keep
-      // meaning the same worktrees, and "beta" keeps its slots after them.
+      // Collapsing "alpha" hides its rows from the sidebar, so Cmd+1..2 move to "beta"'s visible rows.
       localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify(["alpha"]));
       render(<App />);
 
-      fireEvent.keyDown(window, { key: "2", metaKey: true });
-      expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(workspace.storeState.worktrees[1]);
-      expect(screen.queryByText("Active project beta")).not.toBeInTheDocument();
+      fireEvent.keyDown(window, { key: "1", metaKey: true });
+      await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
+      await waitFor(() => expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(betaFeature));
 
       workspace.ensureTabForWorktree.mockClear();
-      fireEvent.keyDown(window, { key: "6", metaKey: true });
-
-      // Crossing projects still works through the digit that owns the other project's row.
-      await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
+      fireEvent.keyDown(window, { key: "2", metaKey: true });
       await waitFor(() => expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(betaDocs));
     } finally {
       workspace.storeState.worktrees.length = 4;
@@ -2968,7 +2966,7 @@ describe("App project workspace flow", () => {
     }
   });
 
-  it("keeps a collapsed project's rows on their Cmd+N positions", async () => {
+  it("excludes collapsed projects and hidden child worktrees from Cmd+1..9", async () => {
     seedSidebarBrowserTab("beta");
     const projects = [
       { workspaceId: "alpha", repoRoot: "/repos/alpha", gitRoot: "/repos/alpha" },
@@ -2984,30 +2982,52 @@ describe("App project workspace flow", () => {
       gitRoot: `/repos/${workspaceId}`,
     }));
 
-    // A branch-less row living under beta's root: only path-based ownership
-    // attributes it to beta. Branch-only logic hands it to the active project.
-    const betaRoot = { path: "/repos/beta/nested", branch: null };
-    workspace.storeState.worktrees.push(betaRoot);
+    const betaCheckout = { path: "/repos/beta", branch: "refs/heads/main" };
+    // A branch-less child row living under beta's root: only path-based / sidebar-group ownership
+    // attributes it to beta.
+    const betaNested = { path: "/repos/beta/nested", branch: null };
+    workspace.storeState.worktrees.push(betaCheckout, betaNested);
     pinSidebarRowOrder({ alpha: FIXTURE_ROW_ORDER });
 
     try {
       render(<App />);
 
-      // Cmd+1 stays on alpha's first row even though alpha is collapsed; beta's nested row
-      // keeps the position after alpha's rows instead of sliding up to digit 1.
-      fireEvent.keyDown(window, { key: "1", metaKey: true });
-      expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(workspace.storeState.worktrees[0]);
-
+      // alpha is collapsed and showWorktrees is true, so beta's two rows take Cmd+1 and Cmd+2.
       const handler = native.selectWorktreeMenuHandler;
       if (!handler) throw new Error("Expected selectWorktreeMenuHandler to be registered");
       await waitFor(() => expect(native.listWorktrees).toHaveBeenCalledWith("beta"));
       act(() => {
-        handler(5);
+        handler(2);
       });
 
+      await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
       await waitFor(() =>
         expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(
           expect.objectContaining({ path: "/repos/beta/nested" }),
+        ),
+      );
+
+      cleanup();
+      workspace.ensureTabForWorktree.mockClear();
+
+      // With both projects expanded and showWorktrees disabled, alpha shows only its active row
+      // (/repo/main) at Cmd+1 while hiding its inactive child rows behind `> N worktrees`; beta
+      // likewise shows only its root checkout (/repos/beta) at Cmd+2 and hides /repos/beta/nested.
+      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "alpha");
+      localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
+      localStorage.setItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY, "false");
+      render(<App />);
+      await waitFor(() => expect(native.listWorktrees).toHaveBeenCalledWith("beta"));
+
+      // Cmd+3 is out of range because both projects' inactive child worktrees are hidden.
+      fireEvent.keyDown(window, { key: "3", metaKey: true });
+      expect(workspace.ensureTabForWorktree).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(window, { key: "2", metaKey: true });
+      await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(
+          expect.objectContaining({ path: "/repos/beta" }),
         ),
       );
     } finally {
@@ -3132,6 +3152,7 @@ describe("App project workspace flow", () => {
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "alpha");
     localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
+    localStorage.setItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY, "true");
 
     native.registerProject.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({
       workspaceId,

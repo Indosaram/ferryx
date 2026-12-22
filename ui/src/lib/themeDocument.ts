@@ -1,4 +1,13 @@
-import { createVividThemeColors, getDefaultThemeColors, parseT3ThemeFile, toCanonicalThemeColor, type ThemeAppearance, type ThemeColorOverrides, type ThemeCollection } from "./themePalettes";
+import {
+  createVividThemeColors,
+  getDefaultThemeColors,
+  parseT3ThemeFile,
+  toCanonicalThemeColor,
+  type ThemeAppearance,
+  type ThemeColorOverrides,
+  type ThemeCollection,
+  type ThemeSyntax,
+} from "./themePalettes";
 
 /** Canonical pinned T3 ThemeFile v1; authored role maps never contain Ferryx tokens. */
 export type T3ThemeDocument = {
@@ -10,6 +19,8 @@ export type T3ThemeDocument = {
   variants?: Partial<Record<ThemeAppearance, ThemeColorOverrides>>;
   css?: string;
   collection?: ThemeCollection;
+  managed?: boolean;
+  syntax?: Readonly<Partial<Record<ThemeAppearance, ThemeSyntax>>>;
   author?: string;
   description?: string;
   seed?: { canvas: string; accent: string };

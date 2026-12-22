@@ -2727,7 +2727,7 @@ async fn reference_attachment_cleanup_case(outcome: &str, delete_first: bool) {
     let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let screen = if outcome == "refused" {
-        include_str!("fixtures/claude/prompt/approval-command.screen")
+        include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen")
             .as_bytes()
             .to_vec()
     } else {
@@ -2915,7 +2915,9 @@ async fn a_chat_submit_is_refused_when_the_screen_cannot_be_read_whole() {
         screen.extend_from_slice("x".repeat(usize::from(cols) - 1).as_bytes());
         screen.extend_from_slice(b"\r\n");
     }
-    let menu = include_str!("fixtures/claude/prompt/approval-command.screen");
+    let menu = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     screen.extend_from_slice(menu.trim_end().replace('\n', "\r\n").as_bytes());
     let backend = Arc::new(ScreenStubBackend {
         session_id: session_id.clone(),
@@ -3622,7 +3624,9 @@ async fn an_answer_whose_caller_leaves_after_navigation_still_finishes_its_keys(
     let session_id = "reference-route-answer-caller-left";
     let home = tempfile::tempdir().expect("isolated transcript root");
     let (written_tx, mut written) = tokio::sync::mpsc::unbounded_channel();
-    let menu = include_str!("fixtures/claude/prompt/approval-command.screen");
+    let menu = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     let screen = menu.trim_end().replace('\n', "\r\n").into_bytes();
     // The approval redraws its highlight as each Down lands, as Claude does.
     let moved = crate::test_support::highlight_moved_down(
@@ -3882,7 +3886,9 @@ async fn a_chat_submit_is_refused_when_the_screen_history_has_a_replay_gap() {
     let hub = crate::terminal::TerminalOutputHub::default();
     hub.register_session(&session_id);
     hub.record_initial_size(&session_id, 80, 24);
-    let menu = include_str!("fixtures/claude/prompt/approval-command.screen");
+    let menu = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     hub.publish(
         &session_id,
         menu.trim_end().replace('\n', "\r\n").into_bytes(),
@@ -5610,7 +5616,9 @@ async fn a_phone_answer_replays_its_receipt_after_a_restart_and_types_nothing() 
     let root = tempfile::tempdir().expect("root");
     let home = tempfile::tempdir().expect("isolated transcript root");
     let session_id = "reference_route_durable_phone_retry";
-    let screen = include_str!("fixtures/claude/prompt/approval-command.screen");
+    let screen = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     let prompt_path = format!("{REFERENCE_CHAT_ROUTE_PREFIX}/{session_id}/prompt");
     let answer_path = format!("{REFERENCE_CHAT_ROUTE_PREFIX}/{session_id}/answer");
 
@@ -5715,7 +5723,9 @@ async fn a_generic_answer_replays_the_phones_receipt_and_types_nothing() {
     let root = tempfile::tempdir().expect("root");
     let home = tempfile::tempdir().expect("isolated transcript root");
     let session_id = "reference_route_durable_phone_cross_surface";
-    let screen = include_str!("fixtures/claude/prompt/approval-command.screen");
+    let screen = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
 
     let (typed, state, control) =
         durable_phone_pane(root.path(), home.path(), session_id, screen).await;
@@ -5800,7 +5810,9 @@ async fn a_phone_read_and_answer_refuse_two_open_occurrences_of_one_card() {
     let root = tempfile::tempdir().expect("root");
     let home = tempfile::tempdir().expect("isolated transcript root");
     let session_id = "reference_route_two_open_occurrences";
-    let screen = include_str!("fixtures/claude/prompt/approval-command.screen");
+    let screen = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     let prompt_path = format!("{REFERENCE_CHAT_ROUTE_PREFIX}/{session_id}/prompt");
     let answer_path = format!("{REFERENCE_CHAT_ROUTE_PREFIX}/{session_id}/answer");
 
@@ -5979,7 +5991,9 @@ async fn a_phone_first_answer_is_admitted_by_the_reader_the_phone_named() {
     // A whole OmO form: its question box names both questions of the call, the submit line says
     // where they stand, and OmO's own footer sits under the hint. Nothing here is a Claude card,
     // a Codex menu or any other family's screen, so only an OmO reader reads it.
-    let screen = include_str!("fixtures/prompt-omo/form-tabbed.screen");
+    let screen = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/form-tabbed.screen"
+    );
     let answer_path = format!("{REFERENCE_CHAT_ROUTE_PREFIX}/{session_id}/answer");
 
     // Given: one pane showing that form, and the daemon's own journal behind it. No agent state
@@ -6124,7 +6138,9 @@ async fn a_phone_first_answer_on_a_claude_pane_needs_the_provider_wait_not_the_p
     let root = tempfile::tempdir().expect("root");
     let home = tempfile::tempdir().expect("isolated transcript root");
     let session_id = "reference_route_provider_wait";
-    let screen = include_str!("fixtures/prompt-omo/form-tabbed.screen");
+    let screen = include_str!(
+        "../../../../crates/ferryx-remote-chat/src/fixtures/prompt-omo/form-tabbed.screen"
+    );
     let answer_path = format!("{REFERENCE_CHAT_ROUTE_PREFIX}/{session_id}/answer");
 
     let (typed, state, control) =
