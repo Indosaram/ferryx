@@ -1191,8 +1191,7 @@ impl Operation {
                 );
             }
             Self::SupervisorRequest { envelope: body }
-            | Self::SupervisorObserve { observation: body }
- => {
+            | Self::SupervisorObserve { observation: body } => {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,

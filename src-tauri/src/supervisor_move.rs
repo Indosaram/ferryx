@@ -510,13 +510,16 @@ pub async fn move_supervisor_here(
     let hub_dir = crate::hub_runtime::open_hub_dir().ok_or_else(unavailable)?;
     // Read once: the checkpoint store, hub directory and importer must belong to one bot.
     let bot = crate::hub_runtime::hosted_bot();
-    let dir = bot.as_ref().and_then(cp::checkpoint_dir_for).ok_or_else(|| {
-        MoveError::new(
-            503,
-            "SUPERVISOR_UNAVAILABLE",
-            "the Ferryx data directory cannot be resolved",
-        )
-    })?;
+    let dir = bot
+        .as_ref()
+        .and_then(cp::checkpoint_dir_for)
+        .ok_or_else(|| {
+            MoveError::new(
+                503,
+                "SUPERVISOR_UNAVAILABLE",
+                "the Ferryx data directory cannot be resolved",
+            )
+        })?;
     let machine_id = crate::hub_runtime::lease_machine_id().await;
     let paired = hosts
         .list()

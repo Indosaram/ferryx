@@ -543,7 +543,11 @@ async fn a_generation_without_a_store_serves_no_memory_from_hub_sqlite() {
         .await
         .is_ok());
 
-    let served = on_generation_open(&hub_pool, &ferryx_hub::supervisor_home::SupervisorId::default()).await;
+    let served = on_generation_open(
+        &hub_pool,
+        &ferryx_hub::supervisor_home::SupervisorId::default(),
+    )
+    .await;
 
     let read = sync::query_memories(&served, &Default::default()).await;
     assert!(read.is_err(), "an unavailable store reads nothing");
@@ -607,7 +611,11 @@ async fn a_new_generation_is_handed_this_machines_store() {
     set_active_bot(Some(default_bot.clone()));
     let hub_pool = ferryx_hub::storage::memory().await.unwrap();
 
-    let served = on_generation_open(&hub_pool, &ferryx_hub::supervisor_home::SupervisorId::default()).await;
+    let served = on_generation_open(
+        &hub_pool,
+        &ferryx_hub::supervisor_home::SupervisorId::default(),
+    )
+    .await;
     set_store_for(&default_bot, None);
     set_active_bot(None);
 
@@ -1170,7 +1178,11 @@ async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
     assert_eq!(refused.status, 409);
 
     let hub_pool = ferryx_hub::storage::memory().await.unwrap();
-    let gen_store = on_generation_open(&hub_pool, &ferryx_hub::supervisor_home::SupervisorId::default()).await;
+    let gen_store = on_generation_open(
+        &hub_pool,
+        &ferryx_hub::supervisor_home::SupervisorId::default(),
+    )
+    .await;
     assert!(sync::get_memory(&gen_store, "anything").await.is_err());
 
     // Re-open default by deleting supervisors.json, set outdated status, then corrupt the file.
@@ -1202,7 +1214,11 @@ async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, super::super::SUPERVISOR_NOT_HOSTED);
-    let gen_store = on_generation_open(&hub_pool, &ferryx_hub::supervisor_home::SupervisorId::default()).await;
+    let gen_store = on_generation_open(
+        &hub_pool,
+        &ferryx_hub::supervisor_home::SupervisorId::default(),
+    )
+    .await;
     assert!(sync::get_memory(&gen_store, "anything").await.is_err());
 
     use_test_paths(None);
@@ -1348,7 +1364,10 @@ async fn an_unhosted_machine_in_a_sync_group_reloads_that_groups_store() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     use_test_paths(Some((home.clone(), root.path().join("data"))));
-    write_supervisors(&home, json!({ "hostedBot": null, "memorySyncGroup": "alpha" }));
+    write_supervisors(
+        &home,
+        json!({ "hostedBot": null, "memorySyncGroup": "alpha" }),
+    );
 
     reload_active_bot().await.unwrap();
 
