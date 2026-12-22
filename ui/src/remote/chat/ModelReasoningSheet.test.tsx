@@ -2,7 +2,11 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { StructuredModelInfo } from "../../lib/structuredChatTypes";
+import {
+  buildSessionAgentLaunchStartup,
+  LAUNCHABLE_CHAT_AGENTS,
+  type ChatModelInfo,
+} from "../../lib/chatLaunchTypes";
 import { ModelReasoningSheet } from "./ModelReasoningSheet";
 
 beforeEach(() => {
@@ -11,7 +15,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function makeModels(count: number): StructuredModelInfo[] {
+function makeModels(count: number): ChatModelInfo[] {
   return Array.from({ length: count }, (_, i) => ({
     id: `provider/model-${String(i).padStart(4, "0")}`,
     label: `provider/model-${String(i).padStart(4, "0")}`,
@@ -94,5 +98,150 @@ describe("ModelReasoningSheet", () => {
     const search = screen.getByLabelText("Search mhc models");
     fireEvent.change(search, { target: { value: "model-2199" } });
     expect(screen.getByText("provider/model-2199")).toBeInTheDocument();
+  });
+
+  it("hides permission mode for agents without confirmed launch permission flags", () => {
+    for (const harness of ["omo", "maho", "copilot"] as const) {
+      cleanup();
+      render(
+        <ModelReasoningSheet
+          open
+          onClose={vi.fn()}
+          selectedHarness={harness}
+          selectedModelId={null}
+          selectedEffort="standard"
+          selectedPermissionMode="full-access"
+          onSelectHarness={vi.fn()}
+          onSelectModel={vi.fn()}
+          onSelectEffort={vi.fn()}
+          onSelectPermissionMode={vi.fn()}
+        />,
+      );
+      expect(screen.queryByTestId("model-sheet-permission-button")).not.toBeInTheDocument();
+    }
+  });
+
+  it("restricts permission mode choices to confirmed launch flags per agent", () => {
+    const { rerender } = render(
+      <ModelReasoningSheet
+        open
+        onClose={vi.fn()}
+        selectedHarness="codex"
+        selectedModelId={null}
+        selectedEffort="standard"
+        selectedPermissionMode="auto"
+        onSelectHarness={vi.fn()}
+        onSelectModel={vi.fn()}
+        onSelectEffort={vi.fn()}
+        onSelectPermissionMode={vi.fn()}
+      />,
+    );
+
+    const codexPermBtn = screen.getByTestId("model-sheet-permission-button");
+    expect(codexPermBtn).toHaveTextContent("Supervised");
+    fireEvent.click(codexPermBtn);
+    const codexOptions = screen.getAllByRole("menuitemradio").map((el) => el.textContent);
+    expect(codexOptions).toEqual(["Full access", "Supervised"]);
+
+    rerender(
+      <ModelReasoningSheet
+        open
+        onClose={vi.fn()}
+        selectedHarness="claude"
+        selectedModelId={null}
+        selectedEffort="standard"
+        selectedPermissionMode="auto"
+        onSelectHarness={vi.fn()}
+        onSelectModel={vi.fn()}
+        onSelectEffort={vi.fn()}
+        onSelectPermissionMode={vi.fn()}
+      />,
+    );
+    const claudePermBtn = screen.getByTestId("model-sheet-permission-button");
+    expect(claudePermBtn).toHaveTextContent("Auto");
+    const claudeOptions = screen.getAllByRole("menuitemradio").map((el) => el.textContent);
+    expect(claudeOptions).toEqual(["Full access", "Auto", "Auto-accept edits", "Supervised"]);
+  });
+
+  it("hides reasoning effort slider for agents without confirmed effort flags", () => {
+    render(
+      <ModelReasoningSheet
+        open
+        onClose={vi.fn()}
+        selectedHarness="opencode"
+        selectedModelId={null}
+        selectedEffort="high"
+        selectedPermissionMode="supervised"
+        onSelectHarness={vi.fn()}
+        onSelectModel={vi.fn()}
+        onSelectEffort={vi.fn()}
+        onSelectPermissionMode={vi.fn()}
+      />,
+    );
+    expect(screen.queryByLabelText("Reasoning effort")).not.toBeInTheDocument();
+    expect(screen.getByTestId("model-sheet-permission-button")).toBeInTheDocument();
+  });
+
+  it("excludes agents without explicit idle rules and strips unconfirmed launch options", () => {
+    expect(LAUNCHABLE_CHAT_AGENTS.has("droid")).toBe(false);
+    expect(LAUNCHABLE_CHAT_AGENTS.has("claude")).toBe(true);
+    expect(LAUNCHABLE_CHAT_AGENTS.has("codex")).toBe(true);
+    expect(LAUNCHABLE_CHAT_AGENTS.has("omo")).toBe(true);
+    expect(LAUNCHABLE_CHAT_AGENTS.has("maho")).toBe(true);
+    expect(buildSessionAgentLaunchStartup({ agentType: "droid" })).toBeNull();
+
+    expect(
+      buildSessionAgentLaunchStartup({
+        agentType: "omo",
+        model: "gpt-5",
+        effort: "high",
+        permissionMode: "full-access",
+      }),
+    ).toEqual({
+      kind: "agentLaunch",
+      agentType: "omo",
+      model: "gpt-5",
+      effort: "high",
+    });
+
+    expect(
+      buildSessionAgentLaunchStartup({
+        agentType: "codex",
+        model: "o3",
+        effort: "max",
+        permissionMode: "auto",
+      }),
+    ).toEqual({
+      kind: "agentLaunch",
+      agentType: "codex",
+      model: "o3",
+      effort: "xhigh",
+    });
+
+    expect(
+      buildSessionAgentLaunchStartup({
+        agentType: "opencode",
+        model: "claude-sonnet",
+        effort: "high",
+        permissionMode: "full-access",
+      }),
+    ).toEqual({
+      kind: "agentLaunch",
+      agentType: "opencode",
+      model: "claude-sonnet",
+      permissionMode: "full-access",
+    });
+
+    expect(
+      buildSessionAgentLaunchStartup({
+        agentType: "claude",
+        effort: "standard",
+        permissionMode: "auto-accept-edits",
+      }),
+    ).toEqual({
+      kind: "agentLaunch",
+      agentType: "claude",
+      permissionMode: "auto-accept-edits",
+    });
   });
 });

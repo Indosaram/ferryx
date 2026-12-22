@@ -153,17 +153,17 @@ describe("relay end-to-end encryption", () => {
     });
     unregister.push(registerRelayE2E(BASE, connection), () => connection.close());
 
-    const poll = remoteFetchHeld(BASE, "/api/v1/structured-chat/sessions/s1/events?after=0", {}, 40_000);
+    const poll = remoteFetchHeld(BASE, "/api/v1/reference-chat/s1/events?after=0", {}, 40_000);
     // The send answers while the poll is still held: it never waited behind it.
-    const send = await remoteFetch(BASE, "/api/v1/structured-chat/sessions/s1/turns", { method: "POST", body: "{}" });
+    const send = await remoteFetch(BASE, "/api/v1/reference-chat/s1/submit", { method: "POST", body: "{}" });
     expect(send.status).toBe(200);
     releasePoll();
     expect((await poll).status).toBe(200);
 
     const paths = [...bySession.values()];
     expect(paths).toHaveLength(2);
-    expect(paths).toContainEqual(["/api/v1/structured-chat/sessions/s1/events?after=0"]);
-    expect(paths).toContainEqual(["/api/v1/structured-chat/sessions/s1/turns"]);
+    expect(paths).toContainEqual(["/api/v1/reference-chat/s1/events?after=0"]);
+    expect(paths).toContainEqual(["/api/v1/reference-chat/s1/submit"]);
     // The held poll carries its own deadline; the ordinary request keeps the tunnel default.
     expect(timeouts).toContain(40_000);
     expect(timeouts).toContain(undefined);
