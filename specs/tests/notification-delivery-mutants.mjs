@@ -35,6 +35,8 @@ const MUTANTS = {
   M12_trusts_poll_order: [
     "NoNewDispatchDropped",
     [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent ==", "Newer(a, b) == a.q > b.q\n\nNoIntent =="]],
+    "tla",
+    ["NoBannerAfterWithdraw"],
   ],
   M13_compares_seq_across_pages: [
     "NoNewDispatchDropped",
@@ -76,7 +78,7 @@ function runTlcSpec(tlaPath) {
 }
 
 const failures = [];
-for (const [name, [property, edits, target = "tla"]] of Object.entries(MUTANTS)) {
+for (const [name, [property, edits, target = "tla", dropped = []]] of Object.entries(MUTANTS)) {
   const files = { tla: spec, cfg };
   const missing = edits.filter(([from]) => files[target].split(from).length !== 2);
   if (missing.length > 0) {
@@ -84,6 +86,8 @@ for (const [name, [property, edits, target = "tla"]] of Object.entries(MUTANTS))
     continue;
   }
   for (const [from, to] of edits) files[target] = files[target].replace(from, () => to);
+  // Invariants the mutant also breaks, dropped so the guarding one is what gets named.
+  for (const invariant of dropped) files.cfg = files.cfg.replace(`INVARIANT ${invariant}\n`, "");
   const dir = mkdtempSync(join(tmpdir(), `notification-delivery-${name}-`));
   try {
     const tlaPath = join(dir, "NotificationDelivery.tla");

@@ -355,10 +355,10 @@ Show(o) ==
        /\ live' = IF shown THEN [live EXCEPT ![o.p] = o.c] ELSE live
        /\ edge' = IF shown /\ Owes(o.p, o)
                   THEN [edge EXCEPT ![o.p].owed = "shown",
-                                       \* A duplicate is a second banner over one still on screen: a banner a
-                                       \* late cross-window recall removed is announced again, not twice.
+                                       \* A duplicate is the same banner shown again while it is on screen. One
+                                       \* that a late cross-window command removed or replaced is announced again.
                                        ![o.p].n = IF o.c # edge[o.p].c THEN @
-                                                  ELSE IF visible[o.p] = {} THEN 1 ELSE @ + 1]
+                                                  ELSE IF live[o.p] # o.c THEN 1 ELSE @ + 1]
                   ELSE edge
     /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, lastSub, lastWd, flagVars>>
 
