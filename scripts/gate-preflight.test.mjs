@@ -428,7 +428,7 @@ for (const noPreflight of ["0", "1"]) {
     expect(touched(b.at("vendored"))).toBe(false);
 
     // Without preflight, so nothing succeeds before the failing test after the checkout change.
-    await run(a, "cargo test --manifest-path src-tauri/Cargo.toml", { FAKE_TEST_EXIT: "7", FERRYX_NO_PREFLIGHT: "1" });
+    await run(a, "cargo test --manifest-path src-tauri/Cargo.toml", { FAKE_TEST_EXIT: "137", FERRYX_NO_PREFLIGHT: "1" });
     await run(a, build);
     expect(touched(a.at("vendored"))).toBe(true);
 
@@ -530,7 +530,7 @@ test("a wrapper installed inside another wrapper still reaches the real cargo", 
   expect(readFileSync(log, "utf8")).toContain("build --manifest-path");
 });
 
-test("a failing run keeps the record of its own checkout and records nothing after a change", async () => {
+test("a failing run records its checkout, a signalled one does not", async () => {
   const { root, bin, log } = makeFixtureRepo("record");
   const a = makeCheckout(root, "A", true);
   const b = makeCheckout(root, "B", true);
@@ -541,17 +541,17 @@ test("a failing run keeps the record of its own checkout and records nothing aft
       CARGO_CALL_LOG: log,
       CARGO_TARGET_DIR: join(root, "target"),
       FERRYX_NO_PREFLIGHT: "1",
-      FAKE_TEST_EXIT: failing ? "7" : "0",
+      FAKE_TEST_EXIT: failing || "0",
     });
     return touched(checkout.at("vendored"));
   };
-  await run(a, false);
-  expect(await run(a, true)).toBe(false);
-  expect(await run(a, false)).toBe(false);
-  expect(await run(b, true)).toBe(true);
-  expect(await run(a, false)).toBe(true);
-  expect(await run(b, true)).toBe(true);
-  expect(await run(b, false)).toBe(true);
+  await run(a);
+  expect(await run(a, "101")).toBe(false);
+  expect(await run(a)).toBe(false);
+  expect(await run(b, "101")).toBe(true);
+  expect(await run(b)).toBe(false);
+  expect(await run(a, "137")).toBe(true);
+  expect(await run(a)).toBe(true);
 });
 
 for (const [name, extra, expected] of [
@@ -691,3 +691,66 @@ test.skipIf(noCargo)("real cargo: the record follows a target-dir set in a cargo
   expect(t.output(a, configured)).toBe(of("A"));
   expect(existsSync(join(t.root, "configured/.fx-checkout.src-tauri"))).toBe(true);
 }, 120_000);
+
+for (const command of ["fix", "llvm-cov", "tauri build", "install --path src-tauri", "some-alias"]) {
+  test(`cargo ${command} recompiles after a checkout change`, async () => {
+    const { root, bin, log } = makeFixtureRepo("unknown-subcommand");
+    const b = makeCheckout(root, "B", true);
+    b.ageAll();
+    const env = { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log, CARGO_TARGET_DIR: join(root, "target") };
+    const install = `. '${PREFLIGHT_LIB}' && fx_preflight_install_shim`;
+    const cwd = command.startsWith("tauri") || command.startsWith("install") ? "." : "src-tauri";
+    await runBash(`${install} && cd ${cwd} && cargo metadata`, b.repo, env);
+    expect(touched(b.at("vendored"))).toBe(false);
+    await runBash(`${install} && cd ${cwd} && cargo ${command}`, b.repo, env);
+    expect(touched(b.at("vendored"))).toBe(true);
+  });
+}
+
+test.skipIf(noCargo)("real cargo: rerunning a red test in a new checkout compiles the root crate once", () => {
+  const t = sharedTarget();
+  const a = t.checkout("A");
+  expect(t.output(a)).toBe(of("A"));
+  const b = t.checkout("B");
+  const runs = [1, 2, 3].map(() => t.recorded(b, "test"));
+  expect(runs.map(r => r.code !== 0)).toEqual([true, true, true]);
+  expect(runs.map(r => /Compiling app /.test(r.err))).toEqual([true, false, false]);
+}, 120_000);
+
+test.skipIf(noCargo)("real cargo: a compile error halfway leaves neither checkout stale", () => {
+  const t = sharedTarget();
+  for (const [first, second] of [["A", "B"], ["B", "A"]]) {
+    const before = t.checkout(first);
+    expect(t.output(before)).toBe(of(first));
+    const broken = t.checkout(second, { old: true });
+    const main = join(broken, "src-tauri/src/main.rs");
+    const source = readFileSync(main, "utf8");
+    writeFileSync(main, "fn main() { nope }\n");
+    age(main);
+    expect(t.recorded(broken, "build -q").code).toBe(101);
+    writeFileSync(main, source);
+    expect(t.output(broken)).toBe(of(second));
+    expect(t.recorded(broken, "build -q").code).toBe(0);
+    writeFileSync(main, "fn main() { nope }\n");
+    expect(t.recorded(broken, "build -q").code).toBe(101);
+    expect(t.output(before)).toBe(of(first));
+    writeFileSync(main, source);
+  }
+}, 240_000);
+
+for (const [name, flag] of [
+  ["--config build.target-dir", root => `--config 'build.target-dir="${root}/flagged"'`],
+  ["an inline build table", root => `--config 'build = { target-dir = "${root}/flagged" }'`],
+]) {
+  test.skipIf(noCargo)(`real cargo: the record follows ${name}`, () => {
+    const t = sharedTarget();
+    const command = `run -q ${flag(t.root)}`;
+    const env = { CARGO_TARGET_DIR: undefined };
+    const a = t.checkout("A");
+    expect(t.recorded(a, command, env).out).toBe(of("A"));
+    const b = t.checkout("B", { old: true });
+    expect(t.recorded(b, command, env).out).toBe(of("B"));
+    expect(t.recorded(a, command, env).out).toBe(of("A"));
+    expect(existsSync(join(t.root, "flagged/.fx-checkout.src-tauri"))).toBe(true);
+  }, 120_000);
+}

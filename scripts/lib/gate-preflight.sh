@@ -144,8 +144,10 @@ EOF
 # metadata hash (a path crate inside its workspace root) would otherwise link each other's build.
 # The target records which checkout last built each workspace; when that differs, the in-root
 # sources are touched so cargo recompiles them. On such a change the record is removed first and
-# written only after the build succeeds, so a failed or killed build never claims anything. A failing
-# run of the recorded checkout keeps it: the artifacts are still only that checkout's.
+# written after any run cargo finished itself, failed ones included: once the touch succeeded every
+# artifact of another checkout is older than the sources, so it is rebuilt before it is used. A run
+# ended by a signal records nothing. Known limit: what another cargo writes into the target while
+# our run is going is not noticed (one claim per build slot).
 fx_checkout_workspace_root() {
   local d="$1" top="$1"
   while [ -n "$d" ] && [ "$d" != "/" ]; do
@@ -189,18 +191,23 @@ fx_checkout_trusted() {
   [ "$(cat "$2" 2>/dev/null)" = "$3" ] && [ -z "$(fx_checkout_fingerprints "$1" "$3" -newer "$2" -print | head -n 1)" ]
 }
 
+# True when config file $1 sets target-dir: dotted, under [build], or in an inline table.
+fx_checkout_names_target_dir() {
+  grep -Eq '^[^#]*target-dir[[:space:]]*=' "$1"
+}
+
 # Whether a cargo config that applies from directory $1 names a target directory.
 fx_checkout_config_sets_target() {
   local d="$1" f
   while :; do
     for f in "$d/.cargo/config.toml" "$d/.cargo/config"; do
-      [ -f "$f" ] && grep -Eq '^[[:space:]]*(build\.)?target-dir[[:space:]]*=' "$f" && return 0
+      [ -f "$f" ] && fx_checkout_names_target_dir "$f" && return 0
     done
     [ -n "$d" ] && [ "$d" != "/" ] || break
     d=$(dirname "$d")
   done
   for f in "${CARGO_HOME:-$HOME/.cargo}/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config"; do
-    [ -f "$f" ] && grep -Eq '^[[:space:]]*(build\.)?target-dir[[:space:]]*=' "$f" && return 0
+    [ -f "$f" ] && fx_checkout_names_target_dir "$f" && return 0
   done
   return 1
 }
@@ -245,7 +252,8 @@ fx_rustc_wrapper() {
 }
 
 fx_fresh_cargo() {
-  local real="$1" a prev="" sub="" manifest="" tdir="" wd="$PWD"
+  local real="$1" a prev="" sub="" manifest="" tdir="" wd="$PWD" config_target=0
+  local -a config_args=()
   shift
   fx_rustc_wrapper
   for a in "$@"; do
@@ -253,22 +261,40 @@ fx_fresh_cargo() {
       --manifest-path) manifest="$a"; prev=""; continue ;;
       --target-dir) tdir="$a"; prev=""; continue ;;
       -C) wd=$(cd "$wd" && cd "$a" && pwd); prev=""; continue ;;
+      --config) config_args+=(--config "$a"); prev=""; continue ;;
+      --path) [ "$sub" != "install" ] || manifest="$a/Cargo.toml"; prev=""; continue ;;
       ?*) prev=""; continue ;;
     esac
     case "$a" in
       --) break ;;
-      --manifest-path|--target-dir|-C|--config|--color|-Z) prev="$a" ;;
+      --manifest-path|--target-dir|-C|--config|--color|-Z|--path) prev="$a" ;;
+      --config=*) config_args+=(--config "${a#*=}") ;;
+      --path=*) [ "$sub" != "install" ] || manifest="${a#*=}/Cargo.toml" ;;
       --manifest-path=*) manifest="${a#*=}" ;;
       --target-dir=*) tdir="${a#*=}" ;;
       +*|-*) ;;
       *) [ -n "$sub" ] || sub="$a" ;;
     esac
   done
+  # Only subcommands known not to build are passed through; anything else may (tauri, llvm-cov,
+  # install, fix, an alias).
   case "$sub" in
-    b|build|c|check|t|test|r|run|d|doc|bench|clippy|rustc|nextest) ;;
-    *) "$real" "$@"; return ;;
+    ""|add|clean|config|fetch|fmt|generate-lockfile|help|info|init|locate-project|login|logout|metadata|new|owner|pkgid|read-manifest|remove|report|search|tree|update|vendor|verify-project|version|yank)
+      "$real" "$@"; return ;;
   esac
+  for a in ${config_args[@]+"${config_args[@]}"}; do
+    case "$a" in
+      *target-dir*=*) config_target=1 ;;
+      --config) ;;
+      *) [ -f "$wd/$a" ] && fx_checkout_names_target_dir "$wd/$a" && config_target=1
+         [ "${a#/}" != "$a" ] && [ -f "$a" ] && fx_checkout_names_target_dir "$a" && config_target=1 ;;
+    esac
+  done
 
+  if [ -z "$manifest" ]; then
+    # `cargo tauri` also runs from the repository root.
+    [ "$sub" != "tauri" ] || [ ! -f "$wd/src-tauri/Cargo.toml" ] || manifest="$wd/src-tauri/Cargo.toml"
+  fi
   if [ -z "$manifest" ]; then
     manifest=$(fx_preflight_find_manifest "$wd") || { "$real" "$@"; return; }
   elif [ "${manifest#/}" = "$manifest" ]; then
@@ -282,12 +308,13 @@ fx_fresh_cargo() {
   repo=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || repo=$(dirname "$root")
   rel=${root#"$repo"/}
   [ "$rel" != "$root" ] || rel="."
-  tdir=${tdir:-${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-}}}
-  if [ -z "$tdir" ] && fx_checkout_config_sets_target "$wd"; then
-    tdir=$(cd "$wd" && "$real" metadata --no-deps --format-version 1 --manifest-path "$manifest" 2>/dev/null |
-      sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+  # --target-dir, then --config, then the environment, then config files: cargo's own order.
+  [ -n "$tdir" ] || [ "$config_target" -eq 1 ] || tdir=${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-}}
+  if [ -z "$tdir" ] && { [ "$config_target" -eq 1 ] || fx_checkout_config_sets_target "$wd"; }; then
+    tdir=$(cd "$wd" && "$real" metadata --no-deps --format-version 1 --manifest-path "$manifest" \
+      ${config_args[@]+"${config_args[@]}"} 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
     if [ -z "$tdir" ]; then
-      echo "preflight: a cargo config sets target-dir and cargo metadata could not resolve it; pass --target-dir or CARGO_TARGET_DIR" >&2
+      echo "preflight: a cargo config sets target-dir and cargo metadata could not resolve it; pass --target-dir" >&2
       return 1
     fi
   fi
@@ -316,10 +343,10 @@ fx_fresh_cargo() {
     case "$other" in "$repo"|"$repo"/*) fx_checkout_trusted "$tdir" "$m" "$other" && siblings+=("$m") ;; esac
   done
   FERRYX_CHECKOUT_HELD="${FERRYX_CHECKOUT_HELD:-}:$marker=$root" "$real" "$@" || rc=$?
-  if [ "$rc" -eq 0 ]; then
+  if [ "$rc" -lt 128 ]; then
     mkdir -p "$tdir" && printf '%s\n' "$root" >"$marker"
   else
-    # Kept only if it named this checkout: what the failed run wrote is this checkout's too.
+    # Kept only if it named this checkout: what the ended run wrote is this checkout's too.
     touch -c "$marker"
   fi
   [ ${#siblings[@]} -eq 0 ] || touch -c "${siblings[@]}"
@@ -726,6 +753,7 @@ fx_preflight_install_shim() {
     fx_checkout_packages
     fx_checkout_fingerprints
     fx_checkout_trusted
+    fx_checkout_names_target_dir
     fx_checkout_config_sets_target
     fx_checkout_touch
     fx_rustc_wrapper
