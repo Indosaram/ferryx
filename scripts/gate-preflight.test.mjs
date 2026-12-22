@@ -523,3 +523,27 @@ test("a wrapper installed inside another wrapper still reaches the real cargo", 
   expect(r.code).toBe(0);
   expect(readFileSync(log, "utf8")).toContain("build --manifest-path");
 });
+
+test("a failing run keeps the record of its own checkout and records nothing after a change", async () => {
+  const { root, bin, log } = makeFixtureRepo("record");
+  const a = makeCheckout(root, "A", true);
+  const b = makeCheckout(root, "B", true);
+  const run = async (checkout, failing) => {
+    checkout.ageAll();
+    await runBash(`. '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml`, checkout.repo, {
+      PATH: `${bin}:${process.env.PATH}`,
+      CARGO_CALL_LOG: log,
+      CARGO_TARGET_DIR: join(root, "target"),
+      FERRYX_NO_PREFLIGHT: "1",
+      FAKE_TEST_EXIT: failing ? "7" : "0",
+    });
+    return touched(checkout.at("vendored"));
+  };
+  await run(a, false);
+  expect(await run(a, true)).toBe(false);
+  expect(await run(a, false)).toBe(false);
+  expect(await run(b, true)).toBe(true);
+  expect(await run(a, false)).toBe(true);
+  expect(await run(b, true)).toBe(true);
+  expect(await run(b, false)).toBe(true);
+});

@@ -143,8 +143,9 @@ EOF
 # Cargo decides freshness by mtime. In a shared target, two checkouts that give a crate the same
 # metadata hash (a path crate inside its workspace root) would otherwise link each other's build.
 # The target records which checkout last built each workspace; when that differs, the in-root
-# sources are touched so cargo recompiles them. The record is removed before the build and written
-# only after it succeeds, so a failed or killed build never claims anything.
+# sources are touched so cargo recompiles them. On such a change the record is removed first and
+# written only after the build succeeds, so a failed or killed build never claims anything. A failing
+# run of the recorded checkout keeps it: the artifacts are still only that checkout's.
 fx_checkout_workspace_root() {
   local d="$1" top="$1"
   while [ -n "$d" ] && [ "$d" != "/" ]; do
@@ -218,12 +219,12 @@ fx_fresh_cargo() {
     *":$marker=$root:"*) "$real" "$@"; return ;;
   esac
   if [ "$(cat "$marker" 2>/dev/null)" != "$root" ]; then
+    rm -f "$marker"
     fx_checkout_touch "$root" "$rel" "$tdir" || {
       echo "preflight: could not touch sources under $root; refusing to build a possibly stale target" >&2
       return 1
     }
   fi
-  rm -f "$marker"
   FERRYX_CHECKOUT_HELD="${FERRYX_CHECKOUT_HELD:-}:$marker=$root" "$real" "$@" || rc=$?
   if [ "$rc" -eq 0 ]; then
     mkdir -p "$tdir" && printf '%s\n' "$root" >"$marker"
