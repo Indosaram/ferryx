@@ -1929,7 +1929,7 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                 Ok(mut events) => {
                     let _ = app.emit("desktop_local_projects_resync", ());
                     let opened = std::time::Instant::now();
-                    let relay = |event: crate::remote::server::RemoteEvent| {
+                    let relay = |event: crate::daemon::protocol::DaemonRemoteEvent| {
                         crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
                         if let Err(error) = app.emit(event.event.as_str(), event.payload) {
                             tracing::debug!("Failed to relay remote event: {error}");

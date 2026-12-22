@@ -206,9 +206,9 @@ fn mic_guests(payload: &serde_json::Value) -> Vec<String> {
 /// Every event is also handed to `relay`.
 pub async fn follow_mic_stream(
     snapshot: impl std::future::Future<Output = Vec<String>>,
-    mut events: tokio::sync::mpsc::Receiver<crate::remote::server::RemoteEvent>,
+    mut events: tokio::sync::mpsc::Receiver<crate::daemon::protocol::DaemonRemoteEvent>,
     guests: &tokio::sync::mpsc::UnboundedSender<Vec<String>>,
-    mut relay: impl FnMut(crate::remote::server::RemoteEvent),
+    mut relay: impl FnMut(crate::daemon::protocol::DaemonRemoteEvent),
 ) {
     // A send fails only when the app is shutting down and the follower is gone.
     let show = |current| {
@@ -479,8 +479,8 @@ mod tests {
         assert!(value["error"].is_null());
     }
 
-    fn event(name: &str, guests: &[&str]) -> crate::remote::server::RemoteEvent {
-        crate::remote::server::RemoteEvent {
+    fn event(name: &str, guests: &[&str]) -> crate::daemon::protocol::DaemonRemoteEvent {
+        crate::daemon::protocol::DaemonRemoteEvent {
             event: name.into(),
             payload: serde_json::json!({ "activeGuests": guests }),
         }
