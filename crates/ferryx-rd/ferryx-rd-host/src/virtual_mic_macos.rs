@@ -7,6 +7,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::{atomic::AtomicBool, Arc};
 
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::number::CFNumber;
@@ -17,7 +18,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::warn;
 
 use crate::virtual_mic::{
-    samples_duration, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
+    samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
 };
 
 pub const MIC_UID: &str = "dev.ferryx.mic";
@@ -209,6 +210,7 @@ pub struct HalMicSink {
     running: Option<Running>,
     state: MicSinkState,
     underruns: UnderrunLog,
+    overflowed: Arc<AtomicBool>,
 }
 
 impl HalMicSink {
@@ -240,6 +242,7 @@ impl HalMicSink {
         let (producer, consumer) = RingBuffer::new(RING_SAMPLES);
         let feed = SinkFeed::default();
         let underruns = feed.underruns();
+        let overflowed = feed.overflowed();
         let consumer = Box::into_raw(Box::new((consumer, feed)));
         let mut proc_id = None;
         // SAFETY: `consumer` stays valid until `Running` (or the failure path
@@ -269,6 +272,7 @@ impl HalMicSink {
             running: Some(running),
             state: MicSinkState::Ready,
             underruns: UnderrunLog::new(underruns),
+            overflowed,
         }
     }
 
@@ -278,6 +282,7 @@ impl HalMicSink {
             running: None,
             state,
             underruns: UnderrunLog::default(),
+            overflowed: Arc::default(),
         }
     }
 }
@@ -293,13 +298,7 @@ impl VirtualMicSink for HalMicSink {
         let Some(producer) = self.producer.as_mut() else {
             return;
         };
-        // The only producer, so the free space can only grow while we push.
-        if producer.slots() < MIC_BLOCK_SAMPLES {
-            return;
-        }
-        for &sample in pcm {
-            let _ = producer.push(sample);
-        }
+        write_block(producer, pcm, &self.overflowed);
         self.underruns.tick();
     }
 

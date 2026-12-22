@@ -7,7 +7,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -79,10 +79,17 @@ pub(crate) struct SinkFeed {
     /// Silent samples since `last`, saturating at the end of the fade.
     faded_out: usize,
     underruns: Arc<AtomicU64>,
+    /// Set by [`write_block`] when it had to drop a block.
+    overflowed: Arc<AtomicBool>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 impl SinkFeed {
+    /// The flag to hand [`write_block`].
+    pub(crate) fn overflowed(&self) -> Arc<AtomicBool> {
+        self.overflowed.clone()
+    }
+
     /// Cycles that found too little audio while the sink was playing.
     pub(crate) fn underruns(&self) -> Arc<AtomicU64> {
         self.underruns.clone()
@@ -96,6 +103,14 @@ impl SinkFeed {
         frames: usize,
         mut put: impl FnMut(f32),
     ) {
+        // A full ring means this callback had stopped: what is queued is from
+        // before the writer started dropping, so none of it is played.
+        if self.overflowed.swap(false, Ordering::AcqRel) {
+            if let Ok(stale) = consumer.read_chunk(consumer.slots()) {
+                stale.commit_all();
+            }
+            self.primed = false;
+        }
         discard_backlog(consumer, frames);
         let queued = consumer.slots();
         if !self.primed && queued >= frames {
@@ -138,9 +153,27 @@ impl SinkFeed {
     }
 }
 
+/// Queues one mixer block without blocking. A block that does not fit is
+/// dropped and reported through `overflowed`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn write_block(
+    producer: &mut rtrb::Producer<f32>,
+    pcm: &[f32; MIC_BLOCK_SAMPLES],
+    overflowed: &AtomicBool,
+) {
+    // This is the only producer, so the free space can only grow while we push.
+    if producer.slots() < MIC_BLOCK_SAMPLES {
+        overflowed.store(true, Ordering::Release);
+        return;
+    }
+    for &sample in pcm {
+        let _ = producer.push(sample);
+    }
+}
+
 /// Logs a sink's underrun count when it has grown, at most once a second.
 /// Driven from the writer's side: the device callback must not log.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
 pub(crate) struct UnderrunLog {
     count: Arc<AtomicU64>,
@@ -148,7 +181,7 @@ pub(crate) struct UnderrunLog {
     blocks: u32,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl UnderrunLog {
     pub(crate) fn new(count: Arc<AtomicU64>) -> Self {
         Self {
@@ -424,7 +457,7 @@ impl std::error::Error for MicInstallError {}
 mod tests {
     use super::{
         discard_backlog, reported_sink_state, samples_duration, MicInstallError, MicSinkState,
-        SinkFeed, MIC_BLOCK_SAMPLES,
+        write_block, SinkFeed, MIC_BLOCK_SAMPLES,
     };
     use std::sync::atomic::Ordering;
 
@@ -485,6 +518,52 @@ mod tests {
             assert!(step <= 0.5 / 48.0 + 1e-6, "cycle {cycle}: step {step}");
             assert_eq!(out[out.len() - 1], 0.5, "cycle {cycle}");
         }
+    }
+
+    fn cycle_of(feed: &mut SinkFeed, consumer: &mut rtrb::Consumer<f32>) -> Vec<f32> {
+        let mut out = Vec::new();
+        feed.fill(consumer, 256, |sample| out.push(sample));
+        out
+    }
+
+    #[test]
+    fn mic_sink_waits_for_a_whole_cycle_before_it_starts() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(MIC_BLOCK_SAMPLES * 5);
+        let mut feed = SinkFeed::default();
+        for _ in 0..100 {
+            producer.push(0.5).unwrap();
+        }
+        assert!(cycle_of(&mut feed, &mut consumer).iter().all(|&s| s == 0.0));
+        assert_eq!(consumer.slots(), 100);
+        assert_eq!(feed.underruns().load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn mic_sink_drops_a_backlog_before_it_plays() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(MIC_BLOCK_SAMPLES * 5);
+        let mut feed = SinkFeed::default();
+        for _ in 0..MIC_BLOCK_SAMPLES * 5 {
+            producer.push(0.5).unwrap();
+        }
+        cycle_of(&mut feed, &mut consumer);
+        assert!(consumer.slots() <= MIC_BLOCK_SAMPLES + 48, "{}", consumer.slots());
+    }
+
+    #[test]
+    fn mic_sink_plays_nothing_stale_after_its_callback_stopped() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(MIC_BLOCK_SAMPLES * 5);
+        let mut feed = SinkFeed::default();
+        let overflowed = feed.overflowed();
+        // The device stops while the mixer keeps writing old audio.
+        for _ in 0..100 {
+            write_block(&mut producer, &[0.25; MIC_BLOCK_SAMPLES], &overflowed);
+        }
+        assert!(cycle_of(&mut feed, &mut consumer).iter().all(|&s| s == 0.0));
+        write_block(&mut producer, &[0.5; MIC_BLOCK_SAMPLES], &overflowed);
+        let resumed = cycle_of(&mut feed, &mut consumer);
+        // Past the margin and the fade in, only audio written since.
+        assert!(resumed[96..].iter().all(|&s| s == 0.5), "{resumed:?}");
+        assert_eq!(feed.underruns().load(Ordering::Relaxed), 0);
     }
 
     #[test]
