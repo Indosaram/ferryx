@@ -28,7 +28,13 @@ const MUTANTS = {
     ],
   ],
   M3_stale_recall_applies: ["WithdrawNeverClosesNewer", [["IF lastSub[o.p] > o.s", "IF FALSE"]]],
-  M4_no_delivery_lock: ["WithdrawNeverClosesNewer", [["DeliveryLock = TRUE", "DeliveryLock = FALSE"]], "cfg"],
+  // Without the lock the older-banner window also opens (NoBannerAfterWithdraw); that invariant is
+  // dropped here so the recall closing a newer banner is what gets named.
+  M4_no_delivery_lock: [
+    "WithdrawNeverClosesNewer",
+    [["DeliveryLock = TRUE", "DeliveryLock = FALSE"], ["INVARIANT NoBannerAfterWithdraw\n", ""]],
+    "cfg",
+  ],
   M5_live_banner_repeated: ["NoDuplicatePerEdge", [["IF live[o.p] = o.c", "IF FALSE"]]],
   M6_primary_always_passes: [
     "SingleNotifier",
@@ -79,11 +85,10 @@ for (const [name, [property, edits, target = "tla"]] of Object.entries(MUTANTS))
     writeFileSync(tlaPath, files.tla);
     writeFileSync(join(dir, "NotificationDelivery.cfg"), files.cfg);
     const { exitCode, output } = runTlcSpec(tlaPath);
-    // TLC names a violated invariant; a temporal violation is only "Temporal properties were
-    // violated", and NoMissedEdge is the single temporal property of this model.
     const violated =
       output.match(/Invariant (\w+) is violated/)?.[1] ??
-      (/Temporal properties were violated/.test(output) ? "NoMissedEdge" : null);
+      output.match(/Temporal property (\w+) was violated/)?.[1] ??
+      null;
     const verdict = exitCode !== 0 && violated === property ? "caught" : "NOT CAUGHT";
     console.log(`${name}: expected ${property}, TLC exit ${exitCode}, violated ${violated ?? "none"} -> ${verdict}`);
     if (verdict !== "caught") {

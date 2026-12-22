@@ -305,7 +305,10 @@ ChainStep(w, p) ==
 
 LockFree(p) == ~DeliveryLock \/ lock[p] = 0
 
-Owes(p, o) == edge[p].owed # "none" /\ edge[p].s # 0 /\ o.s >= edge[p].s /\ o.c = edge[p].c
+\* Any banner for the pane at least as new as the edge's dispatch discharges it: a later bell that
+\* overtakes a not-yet-delivered completion is what the user sees instead. Only the edge's own
+\* content counts towards duplicates.
+Owes(p, o) == edge[p].owed # "none" /\ edge[p].s # 0 /\ o.s >= edge[p].s
 
 \* dispatch_sequenced: watermark check, the claim of last_submitted_seq, then the check for an
 \* identical banner already on screen.
@@ -347,7 +350,8 @@ Show(o) ==
        /\ visible' = IF shown THEN [visible EXCEPT ![o.p] = @ \cup {o.s}] ELSE visible
        /\ live' = IF shown THEN [live EXCEPT ![o.p] = o.c] ELSE live
        /\ edge' = IF shown /\ Owes(o.p, o)
-                  THEN [edge EXCEPT ![o.p].owed = "shown", ![o.p].n = @ + 1]
+                  THEN [edge EXCEPT ![o.p].owed = "shown",
+                                       ![o.p].n = IF o.c = edge[o.p].c THEN @ + 1 ELSE @]
                   ELSE edge
     /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lastWd, flagVars>>
 
