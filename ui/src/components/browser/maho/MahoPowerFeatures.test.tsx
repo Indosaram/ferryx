@@ -482,6 +482,23 @@ describe("tabs shown in one place only", () => {
     expect(state.focusedBrowserIdBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
   });
 
+  it("keeps the split when the switcher picks its second pane", () => {
+    const store = makeStore();
+    addTab(store, "tab-main", {});
+    addTab(store, "tab-side", {});
+    store.touch("tab-side");
+    store.touch("tab-main");
+    store.openSplit(DEFAULT_SPACE_ID, "tab-side");
+    const tabs = selectMruTabs(store.getState());
+    render(<MahoTabSwitcher open tabs={tabs} selectedIndex={tabs.findIndex((tab) => tab.browserId === "tab-side")}
+      onSelect={(browserId) => store.focusSplitPane(browserId)} onClose={vi.fn()} store={store} />);
+    fireEvent.keyUp(window, { key: "Control" });
+    const state = store.getState();
+    expect(state.focusedBrowserIdBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+    expect(state.activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("tab-main");
+    expect(state.splitSecondaryBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+  });
+
   it("leaves the other split pane showing when the main tab moves to another Space", () => {
     const store = makeStore();
     addTab(store, "tab-main", {});

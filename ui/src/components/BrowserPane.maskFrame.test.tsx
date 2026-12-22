@@ -2,7 +2,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
-import { resetNativeTerminalVisibilityForTests } from "../lib/nativeTerminalVisibility";
+import { NativeTerminalVisibilityProvider, resetNativeTerminalVisibilityForTests } from "../lib/nativeTerminalVisibility";
 import { notePageFocused } from "../lib/browserPageFocus";
 import { browserStore, createDefaultBrowserState } from "../state/browserStore";
 import { BrowserPane } from "./BrowserPane";
@@ -109,6 +109,20 @@ describe("BrowserPane masked still frame fallback", () => {
     cleanup();
     resetNativeTerminalVisibilityForTests();
     document.body.innerHTML = "";
+  });
+
+  it("hides the page at once, without a still frame, when its mode goes off screen", async () => {
+    stubPaneAndOverlayRects({ default: makeRect(0, 40, 800, 600) }, new WeakMap());
+    const pane = (visible: boolean) => (
+      <NativeTerminalVisibilityProvider visible={visible}>
+        <BrowserPane tab={tab} onNavigate={vi.fn()} onReload={vi.fn()} />
+      </NativeTerminalVisibilityProvider>
+    );
+    const view = render(pane(true));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true));
+    view.rerender(pane(false));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, false));
+    expect(browserMocks.captureBrowserStill).not.toHaveBeenCalled();
   });
 
   it("captures a still frame before hiding when overlapped by a toast and drops it on reveal", async () => {

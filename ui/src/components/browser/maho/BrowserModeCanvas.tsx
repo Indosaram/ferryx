@@ -341,7 +341,8 @@ export function BrowserModeCanvas({
     );
   }
 
-  if (!activeTab && spaceTabs.length === 0) {
+  // The mini page has its own card, so a Space holding only that one is empty here too.
+  if (!activeTab && spaceTabs.every((tab) => tab.browserId === state.miniBrowserId)) {
     return (
       <section
         data-testid="browser-mode-canvas"

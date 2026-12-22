@@ -757,7 +757,7 @@ export function MahoCommandBar({
     const matchesTypedAddress = typedAddressKey !== null
       && normalizeSuggestionUrl(row.url) === typedAddressKey;
     const resolved = target === "current"
-      && (matchesTypedAddress || (row.source === "action" && mode === "new-tab"))
+      && (matchesTypedAddress || (row.source !== "tab" && mode === "new-tab"))
       ? "new-tab"
       : target;
     navigatedRef.current = true;

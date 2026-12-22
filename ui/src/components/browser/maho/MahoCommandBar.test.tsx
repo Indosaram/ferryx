@@ -671,6 +671,17 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).toHaveBeenLastCalledWith("https://github.com", "new-tab");
   });
 
+  it("opens a history row in a new tab in new-tab mode, never over the current page", async () => {
+    ipc.invoke.mockImplementation(async (command: string) => (
+      command === "cmd_browser_history_list" ? [visit("https://github.com/indosaram", "Indosaram", 10)] : null
+    ));
+    const { onNavigate } = renderBar({ open: true, mode: "new-tab" });
+    const field = screen.getByTestId("maho-command-bar-input");
+    fireEvent.change(field, { target: { value: "github.com/ind" } });
+    fireEvent.click(await screen.findByText("Indosaram"));
+    expect(onNavigate).toHaveBeenLastCalledWith("https://github.com/indosaram", "new-tab");
+  });
+
   it("opens a new tab rather than switching when tab, bookmark, and history share one URL in new-tab mode", async () => {
     browserStore.upsertTab({ browserId: "tab-shared", url: "https://example.com/", title: "Example" });
     ipc.invoke.mockImplementation(async (command: string) => {

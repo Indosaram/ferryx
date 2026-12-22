@@ -19,6 +19,7 @@ import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { onBrowserShortcutRequested } from "../../../lib/browserTauri";
 import {
   browserStore,
+  selectSplitSecondaryId,
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
@@ -132,8 +133,9 @@ export function MahoTabSwitcher({
     const tab = tabs[clampIndex(index, visibleCount)];
     if (tab) {
       onSelect(tab.browserId);
-      // Committing is a use: it moves the tab to the head of the MRU list.
-      store.touch(tab.browserId);
+      // Committing is a use: it moves the tab to the head of the MRU list. Touching the second
+      // split pane would close the split it was just focused in.
+      if (tab.browserId !== selectSplitSecondaryId(store.getState(), tab.spaceId)) store.touch(tab.browserId);
     }
     onClose();
   }, [hasMore, onClose, onSelect, onShowAllTabs, store, tabs, visibleCount]);

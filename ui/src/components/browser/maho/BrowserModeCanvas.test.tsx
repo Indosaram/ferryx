@@ -420,6 +420,15 @@ describe("BrowserModeCanvas tab ownership", () => {
     expect(store.getState().tabs["browser-a"]).toBeUndefined();
   });
 
+  it("renders the empty state when the mini page is the Space's only tab", () => {
+    const store = makeStore();
+    store.upsertTab({ browserId: "mini:1", url: "https://mini.test/", title: "Mini" });
+    store.setMini("mini:1");
+    render(canvas(store, {}));
+    expect(screen.getByRole("button", { name: "New Tab" })).toBeInTheDocument();
+    expect(paneProps.calls).toEqual([]);
+  });
+
   it("renders the Maho empty state for a Space without tabs", () => {
     const store = makeStore();
     const onNewTab = vi.fn();

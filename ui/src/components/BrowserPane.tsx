@@ -52,7 +52,7 @@ import {
   type BrowserViewportHandle,
   type BrowserViewportOperation,
 } from "../lib/browserViewportCoordinator";
-import { useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
+import { useNativeSurfaceOwnerVisible, useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
@@ -340,8 +340,12 @@ export function BrowserPane({
   const failedRestoreAttemptRef = useRef<{ browserId: string; attempt: number } | null>(null);
   // The reader view, like the Library, replaces the page view while open (per tab).
   const readerOpen = useBrowserReaderOpen(tab.browserId);
+  // A pane whose whole mode went off screen is hidden, not masked: its page goes at once, without
+  // waiting for a still frame, and a focus it held is not given back on return.
+  const ownerVisible = useNativeSurfaceOwnerVisible();
+  const shown = visible && ownerVisible;
   const maskedByOverlay =
-    visible &&
+    shown &&
     !surfaceVisible &&
     !pageFailed &&
     !sessionFailure &&
@@ -380,10 +384,10 @@ export function BrowserPane({
   }, [tab.browserId, liveTab.url]);
 
   useEffect(() => {
-    if (!visible || pageFailed || sessionFailure || readerOpen || libraryView !== null || sessionPending || storeSuspended) {
+    if (!shown || pageFailed || sessionFailure || readerOpen || libraryView !== null || sessionPending || storeSuspended) {
       setMaskFrame(null);
     }
-  }, [visible, pageFailed, sessionFailure, readerOpen, libraryView, sessionPending, storeSuspended]);
+  }, [shown, pageFailed, sessionFailure, readerOpen, libraryView, sessionPending, storeSuspended]);
 
   useEffect(() => {
     if (liveTab.loadError && isRawBrowserErrorCode(liveTab.loadError)) {
@@ -401,16 +405,16 @@ export function BrowserPane({
         pageFocusUnobstructedRef.current &&
         lastFocusedPageId() === tab.browserId;
       appTookFocusSinceMaskRef.current = false;
-    } else if (!visible || !ownsSurface || pageFailed || readerOpen || libraryView !== null) {
+    } else if (!shown || !ownsSurface || pageFailed || readerOpen || libraryView !== null) {
       pageHeldFocusWhenMaskedRef.current = false;
       appTookFocusSinceMaskRef.current = false;
     }
-  }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, tab.browserId, visible]);
+  }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, shown, tab.browserId]);
 
   useEffect(() => trackPageFocus(), []);
 
   useEffect(() => {
-    if (!visible || !ownsSurface || pageFailed || readerOpen || libraryView !== null) return;
+    if (!shown || !ownsSurface || pageFailed || readerOpen || libraryView !== null) return;
     if (!maskedByOverlay) {
       pageFocusUnobstructedRef.current = didPageHoldFocus(containerRef.current);
       const onFocusChange = (event: FocusEvent) => {
@@ -438,7 +442,7 @@ export function BrowserPane({
       document.removeEventListener("focusin", onMaskedFocusIn, true);
       document.removeEventListener("pointerdown", onMaskedFocusIn, true);
     };
-  }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, visible]);
+  }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, shown]);
   const showBrandedChrome = chromeMode !== "maho-minimal";
   const showBrandedChromeRef = useRef(showBrandedChrome);
   showBrandedChromeRef.current = showBrandedChrome;
