@@ -276,8 +276,8 @@ async fn peer_chat_accepts_memory_ops_for_hosted_bot_and_refuses_foreign_bot_409
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
         &ops,
         Some(crate::remote::protocol::SupervisorBotHolder {
-            holder_machine_id: "mach-ops".into(),
-            holder_label: Some("Ops Box".into()),
+            machine_id: "mach-ops".into(),
+            label: Some("Ops Box".into()),
             fence: 5,
             expires_in_secs: 60,
         }),

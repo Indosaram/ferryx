@@ -1404,7 +1404,7 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
     )
     .unwrap();
     let work_path = remote.path().join("supervisor-lease-work.json");
-    assert!(!mcp_lease_configured_for(
+    assert!(mcp_lease_configured_for(
         Some(home.path()),
         Some(remote.path())
     ));
@@ -1418,10 +1418,10 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
         work_path
     );
 
-    // A default lease file alone does not configure MCP for a host running only `work`.
+    // A default lease file alone still resolves `work`'s lease file and keeps `work` lease-configured.
     let remote_default_only = tempfile::tempdir().unwrap();
     write_persisted(&remote_default_only.path().join(LEASE_FILE), &lease).unwrap();
-    assert!(!mcp_lease_configured_for(
+    assert!(mcp_lease_configured_for(
         Some(home.path()),
         Some(remote_default_only.path())
     ));
@@ -1432,8 +1432,12 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
             .join("supervisor-lease-work.json")
     );
 
-    // Missing supervisors.json keeps default behaviour.
+    // Missing supervisors.json keeps default behaviour (only `default` depends on its lease file).
     let default_home = tempfile::tempdir().unwrap();
+    assert!(!mcp_lease_configured_for(
+        Some(default_home.path()),
+        Some(remote.path())
+    ));
     assert!(mcp_lease_configured_for(
         Some(default_home.path()),
         Some(remote_default_only.path())
@@ -1535,8 +1539,8 @@ fn require_hosted_bot_against_enforces_hosted_default_unhosted_and_preserves_hol
     HOLDER_LOOKUP.cache_holder_for_test(
         &ops,
         Some(crate::remote::protocol::SupervisorBotHolder {
-            holder_machine_id: "mach-ops".to_owned(),
-            holder_label: Some("Ops Box".to_owned()),
+            machine_id: "mach-ops".to_owned(),
+            label: Some("Ops Box".to_owned()),
             fence: 4,
             expires_in_secs: 60,
         }),
@@ -1558,10 +1562,10 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
     let prev = set_hosted_state_for_test(None);
     let root = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
-    let server = crate::daemon::server::DaemonServer::new_with_paths(
+    let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
         Some(root.path().join("config")),
         Some(root.path().join("auth")),
-    );
+    ));
     let opened = Arc::new(std::sync::Mutex::new(
         Vec::<Option<std::path::PathBuf>>::new(),
     ));
@@ -1624,6 +1628,7 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
 
 #[test]
 fn require_hosted_bot_refuses_absent_id_when_unhosted_or_unreadable() {
+    use ferryx_hub::supervisor_home::SupervisorId;
     for hosted in [
         HostedBot::Unhosted,
         HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
@@ -1642,4 +1647,174 @@ fn require_hosted_bot_refuses_absent_id_when_unhosted_or_unreadable() {
     let peer_err = require_hosted_bot_against(&bot_hosted, None, AbsentBot::Default)
         .expect_err("paired peer omitting supervisorId targets default, refused on work host");
     assert_eq!(peer_err.code, SUPERVISOR_NOT_HOSTED);
+}
+
+
+#[tokio::test]
+async fn boot_checkpoint_resolves_hosted_bot_first_and_never_seeds_default_for_other_bot() {
+    use crate::supervisor_checkpoint::{checkpoint_id_of, shared, CheckpointStore};
+    use ferryx_hub::supervisor_home::{
+        save_supervisors_in, supervisors_file_in, MachineSupervisors, SupervisorId,
+    };
+
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_hosted_state_for_test(None);
+            shared().set_local(None);
+        }
+    }
+    let _reset = Reset;
+
+    set_hosted_state_for_test(None);
+    shared().set_local(None);
+    assert!(
+        crate::hub_runtime::hosted_bot().is_none(),
+        "unread settings must not silently answer default"
+    );
+    assert!(
+        crate::supervisor_checkpoint::checkpoint_dir().is_none(),
+        "checkpoint_dir must stay None before hosted bot is read"
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let default_dir = remote.path().join("supervisor-checkpoint");
+    let work_dir = remote.path().join("supervisor-checkpoint-work");
+    let default_bytes = b"old-default-checkpoint";
+    let default_id = checkpoint_id_of(default_bytes);
+    CheckpointStore::new(&default_dir)
+        .save(&default_id, default_bytes, 100, false)
+        .unwrap();
+
+    let work = SupervisorId::parse("work").unwrap();
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors {
+            hosted_bot: Some(work.clone()),
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+
+    // Restart while hosting `work` with an old `default` checkpoint and no `work` checkpoint:
+    // `hosted_bot()` resolves to `work` first, so `default`'s checkpoint is never seeded.
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert_eq!(crate::hub_runtime::hosted_bot(), Some(work.clone()));
+    assert_eq!(
+        crate::supervisor_checkpoint::checkpoint_dir_with(Some(remote.path())),
+        Some(work_dir.clone())
+    );
+    assert!(
+        shared().local().is_none(),
+        "work host must not seed default's old checkpoint"
+    );
+
+    // Once `work` has its own checkpoint, restarting seeds `work`'s checkpoint only.
+    let work_bytes = b"work-bot-checkpoint";
+    let work_id = checkpoint_id_of(work_bytes);
+    CheckpointStore::new(&work_dir)
+        .save(&work_id, work_bytes, 200, false)
+        .unwrap();
+    set_hosted_state_for_test(None);
+    shared().set_local(None);
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert_eq!(
+        shared().local().map(|entry| entry.id),
+        Some(work_id),
+        "restart hosting work must seed work's checkpoint"
+    );
+
+    // Unhosted and unreadable settings resolve hosted_bot() to None and clear local seed.
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors {
+            hosted_bot: None,
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert!(crate::hub_runtime::hosted_bot().is_none());
+    assert!(crate::supervisor_checkpoint::checkpoint_dir_with(Some(remote.path())).is_none());
+    assert!(shared().local().is_none());
+
+    std::fs::write(supervisors_file_in(home.path()), "{not json").unwrap();
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert!(crate::hub_runtime::hosted_bot().is_none());
+    assert!(shared().local().is_none());
+
+    // Missing supervisors.json still resolves to `default` and seeds `default`'s checkpoint.
+    let missing_home = tempfile::tempdir().unwrap();
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(missing_home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert_eq!(
+        crate::hub_runtime::hosted_bot(),
+        Some(SupervisorId::default())
+    );
+    assert_eq!(shared().local().map(|entry| entry.id), Some(default_id));
+}
+
+#[tokio::test]
+async fn mcp_for_non_default_bot_without_lease_file_refuses_when_daemon_is_stopped() {
+    use ferryx_hub::supervisor_home::{save_supervisors_in, MachineSupervisors, SupervisorId};
+
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    let db_path = hub_dir.path().join("hub.sqlite");
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors {
+            hosted_bot: Some(SupervisorId::parse("work").unwrap()),
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+
+    // No `supervisor-lease-work.json` exists yet, and daemon is stopped (`daemon_role = None`).
+    let lease_configured = mcp_lease_configured_for(Some(home.path()), Some(remote.path()));
+    assert!(
+        lease_configured,
+        "a non-default bot always counts as lease-configured even without a lease file"
+    );
+    let (opened, standby) =
+        crate::hub_runtime::mcp::open_mcp_pool_for(&db_path, lease_configured, None).await;
+    assert_eq!(
+        standby.as_ref().map(|failure| failure.code.as_str()),
+        Some("SUPERVISOR_UNAVAILABLE"),
+        "stopped daemon must refuse unleased MCP access for a non-default bot"
+    );
+    assert!(opened.is_ok(), "standby falls back to empty memory store");
+    assert!(
+        !db_path.exists(),
+        "stopped daemon must not open or create the on-disk hub store unleased"
+    );
+
+    // Only `default` with missing lease file stays unleased.
+    let default_home = tempfile::tempdir().unwrap();
+    assert!(!mcp_lease_configured_for(
+        Some(default_home.path()),
+        Some(remote.path())
+    ));
 }

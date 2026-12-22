@@ -2308,7 +2308,11 @@ pub enum DaemonRequest {
         supervisor_fence: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supervisor_account: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// The Settings card: the agent-control switch, excluded devices and the newest audit lines.
@@ -7445,5 +7449,57 @@ mod tests {
             decoded,
             DaemonResponse::VaultOwnerV1Ok { result } if result["entries"] == 3
         ));
+    }
+
+    #[test]
+    fn agent_control_request_enforces_one_supervisor_id_wire_rule() {
+        let base = serde_json::json!({
+            "type": "agentControl",
+            "request": {
+                "op": "stop",
+                "sessionId": "s-1",
+                "requestId": "r-1"
+            }
+        });
+        let absent: DaemonRequest = serde_json::from_value(base.clone()).unwrap();
+        assert!(matches!(
+            absent,
+            DaemonRequest::AgentControl {
+                supervisor_id: None,
+                ..
+            }
+        ));
+
+        let mut with_work = base.clone();
+        with_work["supervisorId"] = serde_json::json!("work");
+        let work: DaemonRequest = serde_json::from_value(with_work).unwrap();
+        assert!(matches!(
+            work,
+            DaemonRequest::AgentControl {
+                supervisor_id: Some(ref id),
+                ..
+            } if id == "work"
+        ));
+
+        let overlong = "a".repeat(33);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
+        ] {
+            let mut payload = base.clone();
+            payload["supervisorId"] = bad.clone();
+            assert!(
+                serde_json::from_value::<DaemonRequest>(payload).is_err(),
+                "DaemonRequest::AgentControl must refuse supervisorId {bad}"
+            );
+        }
     }
 }

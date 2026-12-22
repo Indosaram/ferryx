@@ -341,7 +341,7 @@ pub(super) async fn read_holder_snapshot(
 ) -> Result<HolderSeen, RequestFailure> {
     let read = Operation::SupervisorRead {
         request: SupervisorReadAction::Snapshot,
-        supervisor_id: Some(crate::hub_runtime::hosted_bot().to_string()),
+        supervisor_id: Some(crate::hub_runtime::hosted_bot_or_default().to_string()),
     };
     let mut snapshot = route
         .link
@@ -392,7 +392,7 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
             .to_holder_host(host)
             .map_err(|code| unmapped(code, host))
     };
-    let bot = Some(crate::hub_runtime::hosted_bot().to_string());
+    let bot = Some(crate::hub_runtime::hosted_bot_or_default().to_string());
     Ok(match call {
         HolderCall::Read(request) => Operation::SupervisorRead {
             request,

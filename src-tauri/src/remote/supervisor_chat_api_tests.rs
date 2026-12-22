@@ -650,8 +650,8 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
         &ops,
         Some(crate::remote::protocol::SupervisorBotHolder {
-            holder_machine_id: "mach-ops".into(),
-            holder_label: Some("Ops Box".into()),
+            machine_id: "mach-ops".into(),
+            label: Some("Ops Box".into()),
             fence: 4,
             expires_in_secs: 60,
         }),

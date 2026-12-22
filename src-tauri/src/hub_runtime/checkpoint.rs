@@ -15,7 +15,7 @@ pub fn hub_database_path() -> std::path::PathBuf {
     match supervisor_launch() {
         Some(launch) => hub_database(&launch.config),
         None => {
-            let bot = hosted_bot();
+            let bot = hosted_bot_or_default();
             hub_database(&load_hub_config_for(&bot).unwrap_or_default())
         }
     }
@@ -238,7 +238,7 @@ pub(super) async fn adopt_send(
         let mut envelope = envelope;
         if let Some(obj) = envelope.as_object_mut() {
             obj.entry("supervisorId".to_owned())
-                .or_insert_with(|| Value::String(hosted_bot().as_str().to_owned()));
+                .or_insert_with(|| Value::String(hosted_bot_or_default().as_str().to_owned()));
         }
         return holder_link::LINK
             .forward(
@@ -281,7 +281,7 @@ pub(super) fn hub_dir(launch: &HubLaunch) -> std::path::PathBuf {
         .config
         .database_path
         .clone()
-        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot()));
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot_or_default()));
     database
         .parent()
         .map(std::path::Path::to_path_buf)

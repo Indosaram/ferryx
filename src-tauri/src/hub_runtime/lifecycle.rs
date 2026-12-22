@@ -134,7 +134,7 @@ pub(super) fn hub_database(config: &HubConfig) -> std::path::PathBuf {
     config
         .database_path
         .clone()
-        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot()))
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot_or_default()))
 }
 
 /// The database of the hub `start` parked.
@@ -507,7 +507,7 @@ pub(super) async fn promote_generation() -> Option<Generation> {
         .config
         .database_path
         .clone()
-        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot()));
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot_or_default()));
     // A takeover granted against a pulled checkpoint stages it first (todo 7's import).
     if let Some(dir) = database.parent() {
         crate::supervisor_move::import_pending(dir).await;
@@ -667,6 +667,7 @@ where
     match target {
         Some(bot) => {
             set_hosted_state(HostedBot::Bot(bot.clone()));
+            seed_local_checkpoint(crate::remote::auth::canonical_remote_dir().as_deref()).await;
             let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, &bot);
             let config = HubConfig::load_for(&bot_home, &bot).map_err(|error| error.to_string())?;
             slot_set(
@@ -681,6 +682,7 @@ where
         None => {
             let hosted = HostedBot::Unhosted;
             set_hosted_state(hosted.clone());
+            crate::supervisor_checkpoint::shared().set_local(None);
             let (gate, _) = unleased_bot_gate(&hosted);
             set_lease_gate(Some(gate));
             slot_set(
@@ -697,6 +699,40 @@ where
     }
 }
 
+pub(super) async fn seed_local_checkpoint_for_boot() -> HostedBot {
+    seed_local_checkpoint_for_boot_in(
+        ferryx_hub::hub_env::home_dir(),
+        crate::remote::auth::canonical_remote_dir(),
+    )
+    .await
+}
+
+pub(super) async fn seed_local_checkpoint_for_boot_in(
+    home: Option<std::path::PathBuf>,
+    remote_dir: Option<std::path::PathBuf>,
+) -> HostedBot {
+    // Resolve the hosted bot before reading the checkpoint store so a non-default bot is never
+    // seeded with `default`'s checkpoint (and unhosted/unreadable settings clear any local seed).
+    let hosted = read_hosted_bot_for_home(home).await;
+    seed_local_checkpoint(remote_dir.as_deref()).await;
+    hosted
+}
+
+/// Replaces the local checkpoint with the hosted bot's newest one, or none.
+async fn seed_local_checkpoint(remote_dir: Option<&std::path::Path>) {
+    let dir = crate::supervisor_checkpoint::checkpoint_dir_with(remote_dir);
+    let newest = if let Some(dir) = dir {
+        let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
+        tokio::task::spawn_blocking(move || store.newest())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    crate::supervisor_checkpoint::shared().set_local(newest);
+}
+
 /// Opens the hub after the daemon has announced ready. Failures are returned to the caller,
 /// which logs them and leaves the daemon up. A hub the owner stopped is parked: only the
 /// control listener runs, and nothing else (login PATH, database, checkpoint publisher, lease
@@ -705,7 +741,7 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     if std::env::var("FERRYX_HUB").ok().as_deref() == Some("off") {
         return Ok(());
     }
-    let hosted = read_hosted_bot().await;
+    let hosted = seed_local_checkpoint_for_boot().await;
     let Some(active_bot) = hosted.bot().cloned() else {
         // Unhosted or unreadable supervisors.json: never open `default`'s database or preempt
         // another daemon's control socket. Park with a non-running gate so callers receive
@@ -728,14 +764,6 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
         return Ok(());
     };
     let config = load_hub_config_for(&active_bot)?;
-    if let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() {
-        let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
-        let newest = tokio::task::spawn_blocking(move || store.newest())
-            .await
-            .ok()
-            .flatten();
-        crate::supervisor_checkpoint::shared().set_local(newest);
-    }
     // This daemon owns the hub from here; a later handover commit ends it again.
     server.handover_manager.on_commit(retire_for_handover);
     let database = hub_database(&config);

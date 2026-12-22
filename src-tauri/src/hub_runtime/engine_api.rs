@@ -569,7 +569,7 @@ pub(super) async fn forward_lane_lifecycle_with(
     let mut body = body;
     if let Some(obj) = body.as_object_mut() {
         obj.entry("supervisorId".to_owned())
-            .or_insert_with(|| Value::String(super::hosted_bot().as_str().to_owned()));
+            .or_insert_with(|| Value::String(super::hosted_bot_or_default().as_str().to_owned()));
     }
     let envelope = link
         .forward(

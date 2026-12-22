@@ -246,16 +246,22 @@ pub(crate) fn set_hosted_state_for_test(next: Option<HostedBot>) -> Option<Hoste
     )
 }
 
-/// The bot this daemon hosts; `default` until boot read `supervisors.json` and on a machine
-/// that hosts none (whose lease gate never runs a generation).
-pub(crate) fn hosted_bot() -> ferryx_hub::supervisor_home::SupervisorId {
+/// [`hosted_bot`] for per-bot paths that only run for a hosted hub: `default` when no bot is
+/// named or `supervisors.json` was not read yet.
+pub(crate) fn hosted_bot_or_default() -> ferryx_hub::supervisor_home::SupervisorId {
+    hosted_bot_or_default().unwrap_or_default()
+}
+
+/// The bot this daemon hosts; `None` until boot read `supervisors.json`, when the machine
+/// hosts no bot (`Unhosted`), or when `supervisors.json` cannot be read (`Unreadable`).
+/// A missing `supervisors.json` resolves to `Some("default")`.
+pub(crate) fn hosted_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
     HOSTED_BOT
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(HostedBot::bot)
         .cloned()
-        .unwrap_or_default()
 }
 
 /// Builds a 409 `SUPERVISOR_NOT_HOSTED` refusal preserving any cached holder details for
@@ -278,7 +284,7 @@ pub(crate) fn not_hosted_failure(
     let mut failure =
         ferryx_hub::supervisor::request::RequestFailure::new(SUPERVISOR_NOT_HOSTED, message);
     if let Some(holder) = HOLDER_LOOKUP.cached(requested) {
-        failure.holder = Some((Some(holder.holder_machine_id), holder.holder_label));
+        failure.holder = Some((Some(holder.machine_id), holder.label));
     }
     failure
 }
@@ -357,7 +363,7 @@ pub(crate) async fn require_hosted_bot_async(
     )
     .await
     {
-        failure.holder = Some((Some(holder.holder_machine_id), holder.holder_label));
+        failure.holder = Some((Some(holder.machine_id), holder.label));
     }
     Err(failure)
 }
@@ -384,11 +390,11 @@ pub(crate) fn read_hosted_bot_in(home: Option<&std::path::Path>) -> HostedBot {
 /// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O on a
 /// blocking thread). No home directory hosts `default`, as a missing file does.
 pub(crate) async fn read_hosted_bot() -> HostedBot {
-    let read = crate::ipc::run_blocking(|| {
-        let home = ferryx_hub::hub_env::home_dir();
-        Ok(read_hosted_bot_in(home.as_deref()))
-    })
-    .await;
+    read_hosted_bot_for_home(ferryx_hub::hub_env::home_dir()).await
+}
+
+pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -> HostedBot {
+    let read = crate::ipc::run_blocking(move || Ok(read_hosted_bot_in(home.as_deref()))).await;
     let hosted = match read {
         Ok(hosted) => hosted,
         Err(error) => {
@@ -967,7 +973,7 @@ pub(super) fn holder_observe(mut observation: Value) -> crate::paired_host::clie
     if let Some(object) = observation.as_object_mut() {
         object
             .entry("supervisorId".to_owned())
-            .or_insert_with(|| Value::String(hosted_bot().as_str().to_owned()));
+            .or_insert_with(|| Value::String(hosted_bot_or_default().as_str().to_owned()));
     }
     crate::paired_host::client::Operation::SupervisorObserve { observation }
 }

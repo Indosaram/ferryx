@@ -2048,8 +2048,8 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
         &ops,
         Some(crate::remote::protocol::SupervisorBotHolder {
-            holder_machine_id: "mach-ops".into(),
-            holder_label: Some("Ops Box".into()),
+            machine_id: "mach-ops".into(),
+            label: Some("Ops Box".into()),
             fence: 7,
             expires_in_secs: 60,
         }),
@@ -2162,8 +2162,8 @@ async fn snapshot_refusal_re_resolves_holder_and_succeeds_via_peer_read() {
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
         &default_bot,
         Some(crate::remote::protocol::SupervisorBotHolder {
-            holder_machine_id: "mach-stale".into(),
-            holder_label: Some("Stale".into()),
+            machine_id: "mach-stale".into(),
+            label: Some("Stale".into()),
             fence: 1,
             expires_in_secs: 60,
         }),
@@ -2190,8 +2190,8 @@ async fn snapshot_refusal_re_resolves_holder_and_succeeds_via_peer_read() {
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
         &default_bot,
         Some(crate::remote::protocol::SupervisorBotHolder {
-            holder_machine_id: "mach-def".into(),
-            holder_label: Some("Default Host".into()),
+            machine_id: "mach-def".into(),
+            label: Some("Default Host".into()),
             fence: 2,
             expires_in_secs: 60,
         }),

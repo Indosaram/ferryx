@@ -191,7 +191,11 @@ pub struct WsBridgeReady {
 pub struct SupervisorLeaseAcquire {
     pub request_id: String,
     /// The supervisor bot (`supervisorLeaseV2`); absent means [`DEFAULT_SUPERVISOR_ID`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     pub supervisor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_id: Option<String>,
@@ -204,7 +208,11 @@ pub struct SupervisorLeaseAcquire {
 pub struct SupervisorLeaseRenew {
     pub request_id: String,
     /// The supervisor bot (`supervisorLeaseV2`); absent means [`DEFAULT_SUPERVISOR_ID`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     pub supervisor_id: Option<String>,
     pub fence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,7 +226,11 @@ pub struct SupervisorLeaseRenew {
 pub struct SupervisorLeaseRelease {
     pub request_id: String,
     /// The supervisor bot (`supervisorLeaseV2`); absent means [`DEFAULT_SUPERVISOR_ID`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     pub supervisor_id: Option<String>,
     pub fence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,7 +244,11 @@ pub struct SupervisorLeaseRelease {
 pub struct SupervisorLeaseQuery {
     pub request_id: String,
     /// The supervisor bot (`supervisorLeaseV2`); absent means [`DEFAULT_SUPERVISOR_ID`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     pub supervisor_id: Option<String>,
     /// The asking machine told the owner that no machine holds the lease, for the free span
     /// the relay last showed it: the relay records the first such reporter of the span
@@ -294,6 +310,7 @@ pub struct SupervisorBotCreate {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotRename {
     pub request_id: String,
+    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
 }
@@ -303,6 +320,7 @@ pub struct SupervisorBotRename {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotDelete {
     pub request_id: String,
+    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
 }
 
@@ -311,6 +329,7 @@ pub struct SupervisorBotDelete {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorHolderLookup {
     pub request_id: String,
+    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
 }
 
@@ -329,6 +348,7 @@ pub struct SupervisorTokenFingerprint {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorTokenClaim {
     pub request_id: String,
+    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     #[serde(default)]
     pub fingerprints: Vec<SupervisorTokenFingerprint>,
@@ -376,6 +396,7 @@ pub struct SupervisorBotHolder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotEntry {
+    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
     /// `None` for [`DEFAULT_SUPERVISOR_ID`] until it is renamed.
@@ -389,6 +410,7 @@ pub struct SupervisorBotEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorTokenConflict {
+    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
     pub platform: String,
@@ -1573,5 +1595,121 @@ mod tests {
         let malformed =
             serde_json::from_str::<ClientControlMessage>(r#"{"type":"scroll","rows":"abc"}"#);
         assert!(malformed.is_err());
+    }
+
+    #[test]
+    fn every_protocol_struct_enforces_one_supervisor_id_wire_rule() {
+        use serde_json::json;
+
+        let overlong = "a".repeat(33);
+        let bad_ids = [
+            json!(null),
+            json!(123),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("Work"),
+            json!("../x"),
+            json!("1abc"),
+            json!(overlong),
+        ];
+
+        // Optional supervisorId fields: absent = None (default), valid = Some("work").
+        let acquire_absent: SupervisorLeaseAcquire =
+            serde_json::from_value(json!({"requestId": "r1", "force": false})).unwrap();
+        assert_eq!(acquire_absent.supervisor_id, None);
+        let renew_absent: SupervisorLeaseRenew =
+            serde_json::from_value(json!({"requestId": "r2", "fence": 1})).unwrap();
+        assert_eq!(renew_absent.supervisor_id, None);
+        let release_absent: SupervisorLeaseRelease =
+            serde_json::from_value(json!({"requestId": "r3", "fence": 1})).unwrap();
+        assert_eq!(release_absent.supervisor_id, None);
+        let query_absent: SupervisorLeaseQuery =
+            serde_json::from_value(json!({"requestId": "r4"})).unwrap();
+        assert_eq!(query_absent.supervisor_id, None);
+
+        assert_eq!(
+            serde_json::from_value::<SupervisorLeaseAcquire>(
+                json!({"requestId": "r1", "supervisorId": "work", "force": false})
+            )
+            .unwrap()
+            .supervisor_id
+            .as_deref(),
+            Some("work")
+        );
+
+        for bad in &bad_ids {
+            assert!(
+                serde_json::from_value::<SupervisorLeaseAcquire>(json!({
+                    "requestId": "r1", "supervisorId": bad, "force": false
+                }))
+                .is_err(),
+                "SupervisorLeaseAcquire refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorLeaseRenew>(json!({
+                    "requestId": "r2", "supervisorId": bad, "fence": 1
+                }))
+                .is_err(),
+                "SupervisorLeaseRenew refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorLeaseRelease>(json!({
+                    "requestId": "r3", "supervisorId": bad, "fence": 1
+                }))
+                .is_err(),
+                "SupervisorLeaseRelease refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorLeaseQuery>(json!({
+                    "requestId": "r4", "supervisorId": bad
+                }))
+                .is_err(),
+                "SupervisorLeaseQuery refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorBotRename>(json!({
+                    "requestId": "r5", "supervisorId": bad, "name": "Work"
+                }))
+                .is_err(),
+                "SupervisorBotRename refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorBotDelete>(json!({
+                    "requestId": "r6", "supervisorId": bad
+                }))
+                .is_err(),
+                "SupervisorBotDelete refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorHolderLookup>(json!({
+                    "requestId": "r7", "supervisorId": bad
+                }))
+                .is_err(),
+                "SupervisorHolderLookup refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorTokenClaim>(json!({
+                    "requestId": "r8", "supervisorId": bad, "fingerprints": []
+                }))
+                .is_err(),
+                "SupervisorTokenClaim refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorBotEntry>(json!({
+                    "supervisorId": bad, "name": "Work"
+                }))
+                .is_err(),
+                "SupervisorBotEntry refused {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SupervisorTokenConflict>(json!({
+                    "supervisorId": bad, "name": "Work", "platform": "slack"
+                }))
+                .is_err(),
+                "SupervisorTokenConflict refused {bad}"
+            );
+        }
     }
 }

@@ -224,7 +224,7 @@ fn hub_workspace(configured_root: Option<String>, home: &Path) -> PathBuf {
 }
 
 fn default_workspace(home: &Path) -> PathBuf {
-    ferryx_hub::supervisor_home::supervisor_home_in(home, &super::hosted_bot())
+    ferryx_hub::supervisor_home::supervisor_home_in(home, &super::hosted_bot_or_default())
         .join(ferryx_hub::supervisor_home::WORKSPACE_DIR)
 }
 

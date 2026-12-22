@@ -28,8 +28,9 @@ pub(super) async fn ask_daemon_role() -> Option<Value> {
     }
 }
 
-/// Whether this machine runs a supervisor lease client for its hosted bot: its persisted lease
-/// state exists. Fails closed when `supervisors.json` cannot be read or the machine is unhosted.
+/// Whether this machine runs a supervisor lease client for its hosted bot. Only `default`
+/// depends on a persisted lease file (`supervisor-lease.json`); any other hosted bot always
+/// counts as lease-configured, and an unhosted or unreadable `supervisors.json` fails closed.
 pub(super) fn mcp_lease_configured() -> bool {
     let home = ferryx_hub::hub_env::home_dir();
     let remote_dir = crate::remote::auth::canonical_remote_dir();
@@ -41,7 +42,7 @@ pub(super) fn mcp_lease_configured_for(
     remote_dir: Option<&std::path::Path>,
 ) -> bool {
     match read_hosted_bot_in(home) {
-        HostedBot::Bot(bot) => remote_dir
+        HostedBot::Bot(bot) if bot.is_default() => remote_dir
             .map(|dir| {
                 dir.join(crate::daemon::supervisor_lease_client::lease_file_name(
                     &bot,
@@ -49,7 +50,7 @@ pub(super) fn mcp_lease_configured_for(
             })
             .and_then(|path| crate::daemon::supervisor_lease_client::read_persisted(&path))
             .is_some(),
-        HostedBot::Unhosted | HostedBot::Unreadable(_) => true,
+        HostedBot::Bot(_) | HostedBot::Unhosted | HostedBot::Unreadable(_) => true,
     }
 }
 
@@ -214,35 +215,33 @@ pub fn run_mcp() -> i32 {
         let lease_configured = tokio::task::spawn_blocking(mcp_lease_configured)
             .await
             .unwrap_or(true);
-        let standby = match hosted.bot() {
-            Some(_) => mcp_refusal(ask_daemon_role().await.as_ref(), lease_configured),
-            None => Some(not_hosted_failure(
-                &ferryx_hub::supervisor_home::SupervisorId::default(),
-                &hosted,
-            )),
-        };
-        let started_on_standby = standby.is_some();
         let config = match hosted.bot() {
             Some(bot) => load_hub_config_for(bot).unwrap_or_default(),
             None => HubConfig::default(),
         };
-        let opened = if standby.is_some() {
-            ferryx_hub::storage::memory().await
-        } else {
-            // The same database the daemon's hub opened: the config file path wins, then
-            // FERRYX_HUB_DB, then the hosted bot's default.
-            let bot = hosted.bot().cloned().unwrap_or_default();
-            let path = config
-                .database_path
-                .clone()
-                .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        let (opened, standby) = match hosted.bot() {
+            Some(bot) => {
+                // The same database the daemon's hub opened: the config file path wins, then
+                // FERRYX_HUB_DB, then the hosted bot's default.
+                let path = config
+                    .database_path
+                    .clone()
+                    .unwrap_or_else(|| ferryx_hub::hub::database_path_for(bot));
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let role = ask_daemon_role().await;
+                open_mcp_pool_for(&path, lease_configured, role.as_ref()).await
             }
-            // A plain open: only the daemon's hub open swaps in a staged checkpoint import.
-            // This process runs beside the daemon, whose pool may hold the database.
-            open_mcp_pool(&path).await
+            None => (
+                ferryx_hub::storage::memory().await,
+                Some(not_hosted_failure(
+                    &ferryx_hub::supervisor_home::SupervisorId::default(),
+                    &hosted,
+                )),
+            ),
         };
+        let started_on_standby = standby.is_some();
         ferryx_hub::holder::set_standby(standby);
         let pool = match opened {
             Ok(pool) => pool,
@@ -279,6 +278,28 @@ pub fn run_mcp() -> i32 {
             () = follower => 0,
         }
     })
+}
+
+/// Resolves the MCP store given `lease_configured` and the daemon's `role` reply (`None` when
+/// the daemon is stopped/unreachable). When refused (standby/unavailable), opens an empty
+/// in-memory store instead of touching the on-disk hub database.
+pub(super) async fn open_mcp_pool_for(
+    path: &std::path::Path,
+    lease_configured: bool,
+    daemon_role: Option<&Value>,
+) -> (
+    Result<ferryx_hub::goals::SqlitePool, HubError>,
+    Option<ferryx_hub::supervisor::request::RequestFailure>,
+) {
+    let standby = mcp_refusal(daemon_role, lease_configured);
+    let opened = if standby.is_some() {
+        ferryx_hub::storage::memory().await
+    } else {
+        // A plain open: only the daemon's hub open swaps in a staged checkpoint import.
+        // This process runs beside the daemon, whose pool may hold the database.
+        open_mcp_pool(path).await
+    };
+    (opened, standby)
 }
 
 /// The `ferryx-cli mcp` database open: a plain open that leaves a staged checkpoint import

@@ -312,7 +312,13 @@ impl cp::MoveImport for HubMoveImport {
         })?;
         // A move carries only the hosted bot's home (D11): `default` keeps its configured env
         // file, any other bot writes only `~/.ferryx/hubs/<id>/env`.
-        let bot = crate::hub_runtime::hosted_bot();
+        let Some(bot) = crate::hub_runtime::hosted_bot() else {
+            return Err(MoveError::new(
+                503,
+                "SUPERVISOR_UNAVAILABLE",
+                "the hosted supervisor bot is not configured",
+            ));
+        };
         let env_file = move_env_file(&home, &bot, ferryx_hub::hub_env::env_file_path());
         let options = || ferryx_hub::checkpoint_import::ImportOptions {
             memory_root: home.join(".omo").join("memory").join("agents"),

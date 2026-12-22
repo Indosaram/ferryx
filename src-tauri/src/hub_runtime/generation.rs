@@ -674,7 +674,7 @@ pub(super) async fn spawn_generation(
     };
     let mhc_supervisor = mhc_config.map(|config| {
         ferryx_hub::meta::mhc_supervisor::install_with(|| {
-            let bot = hosted_bot();
+            let bot = hosted_bot_or_default();
             let data_dir = ferryx_hub::hub_env::home_dir()
                 .map(|home| ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot))
                 .unwrap_or_else(|| {
@@ -1128,7 +1128,7 @@ pub(super) async fn spawn_generation(
             let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
                 return;
             };
-            let marker = ferryx_hub::supervisor_home::supervisor_home_in(&home, &hosted_bot())
+            let marker = ferryx_hub::supervisor_home::supervisor_home_in(&home, &hosted_bot_or_default())
                 .join("fda-dm-marker");
             if let Err(error) = ferryx_hub::owner_alert::alert_missing_full_disk_access(
                 &pool, &owner, denied, &marker, &identity,
