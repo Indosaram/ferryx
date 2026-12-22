@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ferryx_rd_proto::{MicFrame, MicSinkState, MicStats, MicStatus};
-use ferryx_rd_voice::{VoiceDecoder, VoiceStats};
+use ferryx_rd_voice::{FrameKind, VoiceDecoder, VoiceStats};
 use tracing::warn;
 
 use crate::virtual_mic::{VirtualMicSink, MIC_BLOCK_SAMPLES};
@@ -93,7 +93,8 @@ struct Arrival {
 #[derive(Debug, Clone, Copy)]
 pub struct Playout {
     pub stats: VoiceStats,
-    /// When that frame went to the sink.
+    /// When host programs get that frame: written to the sink, plus what the
+    /// sink already had queued ahead of it.
     pub played_at: Instant,
 }
 
@@ -460,11 +461,20 @@ fn run_pacer(shared: Arc<Shared>, previous: Option<JoinHandle<()>>) {
             for sample in &mut mix {
                 *sample = soft_clip(*sample);
             }
+            let queued = sink.queued();
             sink.write_10ms(&mix);
-            let played_at = Instant::now();
+            let played_at = Instant::now() + queued;
             for (slot, stats) in played {
-                *slot.playout.lock().expect("mic playout poisoned") =
-                    Some(Playout { stats, played_at });
+                let mut playout = slot.playout.lock().expect("mic playout poisoned");
+                // `stats` names the last frame decoded from its own packet.
+                // While concealing or silent that frame is an old one, so its
+                // playout time stays the one it was really played at.
+                let at = if stats.last_pull == FrameKind::Decoded {
+                    Some(played_at)
+                } else {
+                    playout.map(|last| last.played_at)
+                };
+                *playout = at.map(|played_at| Playout { stats, played_at });
             }
         } else {
             // Nothing can hear it: discard, and restart every timeline once
@@ -559,6 +569,8 @@ pub(crate) mod test_support {
     pub(crate) struct FakeSink {
         pub(crate) log: Log,
         pub(crate) state: MicSinkState,
+        /// Audio the sink claims to hold ahead of the next block.
+        pub(crate) queued: Duration,
     }
 
     impl VirtualMicSink for FakeSink {
@@ -572,6 +584,10 @@ pub(crate) mod test_support {
 
         fn state(&self) -> MicSinkState {
             self.state
+        }
+
+        fn queued(&self) -> Duration {
+            self.queued
         }
     }
 
@@ -590,6 +606,7 @@ pub(crate) mod test_support {
                 Box::new(FakeSink {
                     log: factory_log.clone(),
                     state,
+                    queued: Duration::ZERO,
                 })
             }),
             Arc::new(move || state),
@@ -685,6 +702,32 @@ mod tests {
         assert!(level > 0.12 && level < 0.25, "decoded tone RMS {level}");
         let playout = guest.playout().expect("played frames are reported");
         assert!(playout.stats.last_frame_seq >= 100);
+    }
+
+    #[test]
+    fn mic_hub_playout_time_includes_what_the_sink_has_queued() {
+        const QUEUED: Duration = Duration::from_secs(5);
+        let log = Log::new();
+        let factory_log = log.clone();
+        let hub = MicMixerHub::new(
+            Arc::new(move || {
+                Box::new(FakeSink {
+                    log: factory_log.clone(),
+                    state: MicSinkState::Ready,
+                    queued: QUEUED,
+                })
+            }),
+            Arc::new(|| MicSinkState::Ready),
+        );
+        let mut guest = hub.join("guest-queued");
+        guest.set_active(true);
+        let start = Instant::now();
+        feed_in_step(&log, &mut [(&mut guest, tone_frames(20, 0.25))], 20);
+        let playout = guest.playout().expect("a decoded frame was played");
+        assert!(
+            playout.played_at >= start + QUEUED,
+            "playout time ignores the sink's queue"
+        );
     }
 
     #[test]
@@ -826,6 +869,7 @@ mod tests {
                 Box::new(FakeSink {
                     log: factory_log.clone(),
                     state: MicSinkState::Failed,
+                    queued: Duration::ZERO,
                 })
             }),
             Arc::new(|| MicSinkState::Ready),

@@ -16,7 +16,9 @@ use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::warn;
 
-use crate::virtual_mic::{VirtualMicSink, MIC_BLOCK_SAMPLES};
+use crate::virtual_mic::{
+    discard_backlog, samples_duration, VirtualMicSink, MIC_BLOCK_SAMPLES,
+};
 
 pub const MIC_UID: &str = "dev.ferryx.mic";
 pub const WRITER_UID: &str = "dev.ferryx.mic.writer";
@@ -296,6 +298,14 @@ impl VirtualMicSink for HalMicSink {
             _ => self.state,
         }
     }
+
+    fn queued(&self) -> std::time::Duration {
+        self.producer
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |producer| {
+                samples_duration(RING_SAMPLES - producer.slots())
+            })
+    }
 }
 
 /// The writer's IOProc: fills the (mono) output from the ring, silence on
@@ -329,6 +339,9 @@ unsafe extern "C" fn play_into_writer(
                 buffer.mData.cast::<f32>(),
                 buffer.mDataByteSize as usize / size_of::<f32>(),
             );
+            if index == 0 {
+                discard_backlog(consumer, samples.len());
+            }
             for sample in samples {
                 *sample = if index == 0 {
                     consumer.pop().unwrap_or(0.0)

@@ -2764,7 +2764,14 @@ impl ClientSession {
                                 "truncated audio source time",
                             )
                         })?;
-                        state.receiver.record_audio_source(capture_us);
+                        let now = std::time::Instant::now();
+                        let client_us = now.duration_since(state.parity.epoch).as_micros() as u64;
+                        state.receiver.record_audio_source(
+                            capture_us,
+                            now,
+                            client_us,
+                            &*self.clock.lock().map_err(|_| SessionError::Poisoned)?,
+                        );
                         Ok(state
                             .audio_playback
                             .decode_frame(frame_id, data.to_vec(), opus)?

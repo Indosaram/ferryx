@@ -101,6 +101,8 @@ pub struct ReceiverSnapshot {
     pub input_to_draw_submit_us: Option<LatencyStats>,
     pub capture_to_present_us: Option<LatencyStats>,
     pub network_us: Option<LatencyStats>,
+    /// Audio source capture to reassembled packet, on the correlated host clock.
+    pub audio_capture_to_receive_us: Option<LatencyStats>,
 }
 
 #[derive(Default)]
@@ -127,6 +129,7 @@ pub(crate) struct ReceiverStats {
     assembly: LatencyRecorder,
     capture_to_present: LatencyRecorder,
     network: LatencyRecorder,
+    audio_network: LatencyRecorder,
     frame_times: HashMap<u32, (TimestampStats, Instant)>,
     frame_arrivals: HashMap<u32, (u64, Instant)>,
 }
@@ -179,8 +182,20 @@ impl ReceiverStats {
         }
     }
 
-    pub(crate) fn record_audio_source(&mut self, capture_us: Option<u64>) {
+    pub(crate) fn record_audio_source(
+        &mut self,
+        capture_us: Option<u64>,
+        now: Instant,
+        client_us: u64,
+        clock: &crate::clock::ClockCorrelation,
+    ) {
         self.audio_source_us = capture_us;
+        if let Some(duration) = capture_us
+            .and_then(|capture| clock.client_time(capture))
+            .and_then(|capture| client_us.checked_sub(capture))
+        {
+            self.audio_network.record_us_at(duration, now);
+        }
     }
 
     pub(crate) fn present(
@@ -328,6 +343,7 @@ impl ReceiverStats {
             input_to_frame_received_us: self.input_received.stats_at(now, RECEIVER_STATS_WINDOW),
             input_to_draw_submit_us: self.input_draw.stats_at(now, RECEIVER_STATS_WINDOW),
             capture_to_present_us: self.capture_to_present.stats_at(now, RECEIVER_STATS_WINDOW),
+            audio_capture_to_receive_us: self.audio_network.stats_at(now, RECEIVER_STATS_WINDOW),
             network_us: self.network.stats_at(now, RECEIVER_STATS_WINDOW),
             abr_target_bitrate: None,
             udp_authenticated_datagrams: self.datagrams,
@@ -616,11 +632,11 @@ mod tests {
         let mut stats = ReceiverStats::default();
         stats.record_host(host(1), now);
         assert_eq!(stats.snapshot(now).audio_video_source_offset_us, None);
-        stats.record_audio_source(Some(140));
+        stats.record_audio_source(Some(140), now, 0, &Default::default());
         assert_eq!(stats.snapshot(now).audio_video_source_offset_us, Some(40));
-        stats.record_audio_source(Some(80));
+        stats.record_audio_source(Some(80), now, 0, &Default::default());
         assert_eq!(stats.snapshot(now).audio_video_source_offset_us, Some(-20));
-        stats.record_audio_source(None);
+        stats.record_audio_source(None, now, 0, &Default::default());
         assert_eq!(stats.snapshot(now).audio_video_source_offset_us, None);
     }
 

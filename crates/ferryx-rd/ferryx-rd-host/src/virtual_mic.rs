@@ -5,6 +5,8 @@
 //! OS has its own sink; any other target gets [`UnsupportedSink`], so callers
 //! never need a `cfg` of their own.
 
+use std::time::Duration;
+
 use ferryx_rd_proto::MicSinkState;
 
 /// Samples in one 10 ms block at 48 kHz mono.
@@ -19,6 +21,35 @@ pub trait VirtualMicSink: Send {
     fn write_10ms(&mut self, pcm: &[f32; MIC_BLOCK_SAMPLES]);
     /// Current state; anything but `Ready` means host programs hear nothing.
     fn state(&self) -> MicSinkState;
+    /// Audio written but not yet handed to host programs: how long the next
+    /// block waits in the sink. Zero for a sink that cannot tell (the Windows
+    /// driver does not report its ring).
+    fn queued(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// How long `samples` of a virtual microphone last.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn samples_duration(samples: usize) -> Duration {
+    Duration::from_micros(samples as u64 * 1_000_000 / u64::from(MIC_SAMPLE_RATE))
+}
+
+/// Called by a sink's device callback before it takes `requested` samples:
+/// keeps the backlog it leaves behind bounded. The mixer and the device run at
+/// the same rate, so whatever queued up while nothing was recording would
+/// otherwise delay every later block for as long as the sink lives.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn discard_backlog(consumer: &mut rtrb::Consumer<f32>, requested: usize) {
+    let queued = consumer.slots();
+    // Two blocks of slack absorb the phase between the mixer's tick and the
+    // device's cycle; past that the oldest audio goes, down to one block.
+    if queued <= requested + 2 * MIC_BLOCK_SAMPLES {
+        return;
+    }
+    if let Ok(stale) = consumer.read_chunk(queued - requested - MIC_BLOCK_SAMPLES) {
+        stale.commit_all();
+    }
 }
 
 /// The sink for a target that has no virtual microphone (yet).
@@ -268,7 +299,33 @@ impl std::error::Error for MicInstallError {}
 
 #[cfg(test)]
 mod tests {
-    use super::{reported_sink_state, MicInstallError, MicSinkState};
+    use super::{
+        discard_backlog, reported_sink_state, samples_duration, MicInstallError, MicSinkState,
+        MIC_BLOCK_SAMPLES,
+    };
+
+    #[test]
+    fn mic_sink_backlog_is_bounded_and_keeps_the_newest_audio() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(MIC_BLOCK_SAMPLES * 5);
+        for sample in 0..MIC_BLOCK_SAMPLES * 5 {
+            producer.push(sample as f32).unwrap();
+        }
+        discard_backlog(&mut consumer, MIC_BLOCK_SAMPLES);
+        // What this cycle takes plus one block stays; the rest was 30 ms stale.
+        assert_eq!(consumer.slots(), MIC_BLOCK_SAMPLES * 2);
+        assert_eq!(consumer.pop(), Ok((MIC_BLOCK_SAMPLES * 3) as f32));
+        assert_eq!(samples_duration(MIC_BLOCK_SAMPLES).as_millis(), 10);
+    }
+
+    #[test]
+    fn mic_sink_backlog_within_the_slack_is_left_alone() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(MIC_BLOCK_SAMPLES * 5);
+        for _ in 0..MIC_BLOCK_SAMPLES * 3 {
+            producer.push(0.0).unwrap();
+        }
+        discard_backlog(&mut consumer, MIC_BLOCK_SAMPLES);
+        assert_eq!(consumer.slots(), MIC_BLOCK_SAMPLES * 3);
+    }
 
     #[test]
     fn mic_without_a_bundled_driver_is_unsupported_until_one_is_installed() {

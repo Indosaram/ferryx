@@ -125,6 +125,19 @@ impl RdAudioPlayer {
         }
     }
 
+    /// How long a sample pushed now waits before the listener hears it: the
+    /// queued audio plus the output device's own latency. `None` until a
+    /// device is playing.
+    pub fn buffered_latency(&self) -> Option<std::time::Duration> {
+        let status = self.output.as_ref()?.status().ok()?;
+        let frames = self.queue.queued_samples().ok()? as u64
+            / u64::from(ferryx_rd_render::AUDIO_CHANNELS);
+        let queued_us = frames * 1_000_000 / u64::from(ferryx_rd_render::AUDIO_SAMPLE_RATE);
+        Some(std::time::Duration::from_micros(
+            queued_us + u64::from(status.playback_latency_us),
+        ))
+    }
+
     pub fn set_audio(&mut self, muted: bool, volume: f32) {
         let clamped = if volume.is_finite() {
             volume.clamp(0.0, 1.0)

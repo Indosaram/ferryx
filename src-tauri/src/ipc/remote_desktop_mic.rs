@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ferryx_rd_app::{ClientSession, SessionError};
-use ferryx_rd_proto::{ControlMessage, MicFrame, MicSinkState, MicState, MicStatus};
+use ferryx_rd_proto::{ControlMessage, MicFrame, MicSinkState, MicState, MicStats, MicStatus};
 use ferryx_rd_render::{
     AudioError, AudioInputEvent, AudioQueue, CpalAudioInput, VoiceProcessor, MIC_FRAME_SAMPLES,
 };
@@ -51,6 +51,16 @@ pub enum MicUnavailable {
     OtherPaneActive,
 }
 
+/// The host's receive-side readings from its latest `MicStats`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdMicStats {
+    pub loss_permille: u16,
+    pub fec_frames: u32,
+    pub plc_frames: u32,
+    pub buffered_ms: u16,
+}
+
 /// What the viewer shows for its microphone.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +72,8 @@ pub struct RdMicState {
     pub level_db: Option<f32>,
     /// Capture-to-host-playout latency from the host's latest `MicStats`.
     pub latency_ms: Option<f32>,
+    /// Loss and concealment at the host, while capturing.
+    pub stats: Option<RdMicStats>,
 }
 
 /// Where microphone frames and state go: the remote desktop session.
@@ -364,6 +376,7 @@ pub struct RdMicUplink {
     /// `f32` dBFS bits; NaN while no reading exists.
     level: Arc<AtomicU32>,
     latency_us: Option<u64>,
+    stats: Option<RdMicStats>,
 }
 
 impl RdMicUplink {
@@ -391,6 +404,7 @@ impl RdMicUplink {
             capture_latency_us: Arc::new(AtomicU32::new(0)),
             level: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
             latency_us: None,
+            stats: None,
         })
     }
 
@@ -436,8 +450,14 @@ impl RdMicUplink {
         self.reconcile(Instant::now());
     }
 
-    pub fn on_stats(&mut self, latency_us: Option<u64>) {
+    pub fn on_stats(&mut self, stats: &MicStats, latency_us: Option<u64>) {
         self.latency_us = latency_us;
+        self.stats = Some(RdMicStats {
+            loss_permille: stats.loss_permille,
+            fec_frames: stats.fec_frames,
+            plc_frames: stats.plc_frames,
+            buffered_ms: stats.buffered_ms,
+        });
     }
 
     /// The link to the host dropped (`peer_supported == false` while reconnecting) or came back.
@@ -504,6 +524,7 @@ impl RdMicUplink {
                 .latency_us
                 .filter(|_| self.capture.is_some())
                 .map(|us| us as f32 / 1000.0),
+            stats: self.stats.filter(|_| self.capture.is_some()),
         }
     }
 
@@ -630,6 +651,7 @@ impl RdMicUplink {
         self.capture_latency_us.store(0, Ordering::Relaxed);
         self.level.store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.latency_us = None;
+        self.stats = None;
     }
 
     /// Stopping a stream joins its capture thread, which can take a while, so it never runs on
@@ -1285,8 +1307,18 @@ pub(crate) mod tests {
     #[test]
     fn remote_desktop_mic_reports_latency_and_stays_off_after_a_reconnect() {
         let (mut uplink, host, mic, now) = running();
-        uplink.on_stats(Some(35_000));
+        let stats = MicStats {
+            last_frame_seq: 9,
+            last_capture_us: 1,
+            host_playout_us: 2,
+            loss_permille: 50,
+            fec_frames: 3,
+            plc_frames: 2,
+            buffered_ms: 20,
+        };
+        uplink.on_stats(&stats, Some(35_000));
         assert_eq!(uplink.state().latency_ms, Some(35.0));
+        assert_eq!(uplink.state().stats.map(|s| s.fec_frames), Some(3));
 
         uplink.reset_link(false);
         uplink.settle(now);
@@ -1294,6 +1326,7 @@ pub(crate) mod tests {
         assert!(!uplink.enabled());
         assert_eq!(uplink.state().reason, Some(MicUnavailable::PeerUnsupported));
         assert_eq!(uplink.state().latency_ms, None);
+        assert_eq!(uplink.state().stats, None);
         uplink.reset_link(true);
         assert_eq!(uplink.state().reason, Some(MicUnavailable::NotGranted));
 

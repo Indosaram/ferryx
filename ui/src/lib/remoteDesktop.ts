@@ -1048,6 +1048,15 @@ export type RdMicState = {
   /** Input level in dBFS while capturing. */
   levelDb: number | null;
   latencyMs: number | null;
+  /** The host's receive-side readings while capturing. */
+  stats: RdMicStats | null;
+};
+
+export type RdMicStats = {
+  lossPermille: number;
+  fecFrames: number;
+  plcFrames: number;
+  bufferedMs: number;
 };
 
 export const RD_MIC_STATE_EVENT = "rd-mic-state";

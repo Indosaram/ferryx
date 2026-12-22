@@ -2962,8 +2962,8 @@ pub mod viewer {
                     Ok(SessionEvent::MicStatus(status)) => {
                         shared.mic.with(|mic| mic.on_status(status));
                     }
-                    Ok(SessionEvent::MicStats { latency_us, .. }) => {
-                        shared.mic.with(|mic| mic.on_stats(latency_us));
+                    Ok(SessionEvent::MicStats { stats, latency_us }) => {
+                        shared.mic.with(|mic| mic.on_stats(&stats, latency_us));
                     }
                     Ok(SessionEvent::Clipboard(text)) => {
                         remote_clipboard_writer.push(RemoteClipboardWrite::Text(text.clone()));

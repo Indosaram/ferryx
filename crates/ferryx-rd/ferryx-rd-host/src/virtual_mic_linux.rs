@@ -19,7 +19,9 @@ use ferryx_rd_proto::MicSinkState;
 use pipewire::{self as pw, properties::properties, spa};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::virtual_mic::{VirtualMicSink, MIC_BLOCK_SAMPLES, MIC_SAMPLE_RATE};
+use crate::virtual_mic::{
+    discard_backlog, samples_duration, VirtualMicSink, MIC_BLOCK_SAMPLES, MIC_SAMPLE_RATE,
+};
 
 pub const NODE_NAME: &str = "ferryx_mic";
 pub const NODE_DESCRIPTION: &str = "Ferryx Microphone";
@@ -129,6 +131,12 @@ impl VirtualMicSink for PipeWireMicSink {
 
     fn state(&self) -> MicSinkState {
         MicSinkState::try_from(self.state.load(Ordering::Acquire)).unwrap_or(MicSinkState::Failed)
+    }
+
+    fn queued(&self) -> Duration {
+        self.producer.as_ref().map_or(Duration::ZERO, |producer| {
+            samples_duration(RING_SAMPLES - producer.slots())
+        })
     }
 }
 
@@ -266,6 +274,7 @@ fn fill_buffer(stream: &pw::stream::Stream, consumer: &mut Consumer<f32>) {
                 0 => capacity.min(MIC_BLOCK_SAMPLES),
                 requested => capacity.min(requested),
             };
+            discard_backlog(consumer, frames);
             for out in bytes[..frames * SAMPLE_BYTES].chunks_exact_mut(SAMPLE_BYTES) {
                 out.copy_from_slice(&consumer.pop().unwrap_or(0.0).to_le_bytes());
             }

@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 
 import { cn } from "../lib/cn";
-import { rdStats, type RdLatencyStats, type RdSessionStats } from "../lib/remoteDesktop";
+import { rdStats, useRdMicState, type RdLatencyStats, type RdMicState, type RdSessionStats } from "../lib/remoteDesktop";
 
 /**
  * Delay between one settled `cmd_rd_stats` and the next ask. Deliberately a chained timeout and
@@ -76,6 +76,19 @@ function Metric({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/** The uplink's own readings, shown only while the viewer's microphone is on. */
+function MicSection({ mic }: { mic: RdMicState }) {
+  const { latencyMs, stats } = mic;
+  return (
+    <div data-testid="remote-desktop-stats-mic" className="mt-2 flex flex-col gap-0.5 border-t border-border/60 pt-2">
+      <Metric label="Mic latency">{latencyMs === null ? "—" : `${latencyMs.toFixed(1)} ms`}</Metric>
+      <Metric label="Mic loss">{stats ? `${(stats.lossPermille / 10).toFixed(1)}%` : "—"}</Metric>
+      <Metric label="Mic FEC / PLC">{stats ? `${stats.fecFrames} / ${stats.plcFrames}` : "—"}</Metric>
+      <Metric label="Mic buffered">{stats ? `${stats.bufferedMs} ms` : "—"}</Metric>
+    </div>
+  );
+}
+
 export type RemoteDesktopStatsOverlayProps = {
   rdSessionId: string | null;
   /** Toggled by the viewer toolbar or its stats keyboard shortcut. */
@@ -95,6 +108,7 @@ export type RemoteDesktopStatsOverlayProps = {
 export function RemoteDesktopStatsOverlay({ rdSessionId, open, visible, className }: RemoteDesktopStatsOverlayProps) {
   const [reading, setReading] = useState<OverlayReading | null>(null);
   const active = open && visible && Boolean(rdSessionId);
+  const mic = useRdMicState(active ? rdSessionId : null);
 
   useEffect(() => {
     if (!open || !visible || !rdSessionId) return;
@@ -185,6 +199,8 @@ export function RemoteDesktopStatsOverlay({ rdSessionId, open, visible, classNam
               {`${stats.audioActive ? "On" : "Off"} · ${stats.audioUnderruns} underruns · ${stats.audioDrops} drops`}
             </Metric>
           </div>
+
+          {mic?.enabled ? <MicSection mic={mic} /> : null}
         </>
       ) : (
         <span className="text-muted-foreground">

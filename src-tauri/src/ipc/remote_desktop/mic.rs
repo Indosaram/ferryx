@@ -306,6 +306,7 @@ mod tests {
                     enabled,
                     level_db,
                     latency_ms,
+                    stats: None,
                 },
             })
             .unwrap()
