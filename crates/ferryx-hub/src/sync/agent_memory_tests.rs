@@ -40,6 +40,22 @@ fn tombstone(key: &str, content: &str, origin: &str, at: u32) -> AgentMemoryRow 
     }
 }
 
+/// The harness takes the row as it is.
+fn taken(row: &AgentMemoryRow) -> RowOutcome {
+    RowOutcome::Landed {
+        holds: (!row.deleted).then(|| row.content_sha256.clone()),
+        contains: true,
+    }
+}
+
+/// The harness keeps `own` and puts the row beside it.
+fn beside(own: &'static str) -> impl Fn(&AgentMemoryRow) -> RowOutcome {
+    move |_| RowOutcome::Landed {
+        holds: Some(sha256_hex(own)),
+        contains: false,
+    }
+}
+
 /// One machine of a group: its store and the harness-side of it.
 struct Machine {
     id: &'static str,
@@ -62,6 +78,7 @@ impl Machine {
         let export = AgentExport {
             cursor: "c1".into(),
             rows,
+            ..AgentExport::default()
         };
         append_export(
             &self.store,
@@ -88,10 +105,13 @@ impl Machine {
         .unwrap()
     }
 
-    /// The harness takes every waiting row with `outcome`; returns them.
-    async fn hand_over(&self, outcome: RowOutcome) -> Vec<AgentMemoryRow> {
+    /// The harness answers every waiting row with `outcome`; returns them.
+    async fn hand_over(
+        &self,
+        outcome: impl Fn(&AgentMemoryRow) -> RowOutcome,
+    ) -> Vec<AgentMemoryRow> {
         let rows = self.pending().await;
-        let outcomes: Vec<_> = rows.iter().map(|row| (row.clone(), outcome)).collect();
+        let outcomes: Vec<_> = rows.iter().map(|row| (row.clone(), outcome(row))).collect();
         record_outcomes(&self.store, &self.group, MHC, &outcomes)
             .await
             .unwrap();
@@ -196,7 +216,7 @@ async fn concurrent_versions_are_both_kept_and_both_handed_over_until_one_joins_
         .await;
     sync(&a, &hub).await;
     sync(&b, &hub).await;
-    b.hand_over(RowOutcome::Held).await;
+    b.hand_over(taken).await;
 
     a.export(vec![file("notes/x.md", "from a", Some("base"), "a", 2)])
         .await;
@@ -213,14 +233,18 @@ async fn concurrent_versions_are_both_kept_and_both_handed_over_until_one_joins_
         "the hub keeps the head and the version written beside it"
     );
     for handed in ["from a", "from b"] {
-        let rows = hub.hand_over(RowOutcome::Kept).await;
+        let rows = hub.hand_over(beside("the hub's own")).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].content, handed);
     }
     assert!(hub.pending().await.is_empty());
 
     // B's harness merges A's version into its own; the result ends the conflict everywhere.
-    let theirs = b.hand_over(RowOutcome::Kept).await;
+    let merged = |_: &AgentMemoryRow| RowOutcome::Landed {
+        holds: Some(sha256_hex("both")),
+        contains: true,
+    };
+    let theirs = b.hand_over(merged).await;
     assert_eq!(theirs.len(), 1);
     assert_eq!(theirs[0].content, "from a");
     b.export(vec![file("notes/x.md", "both", Some("from a"), "b", 3)])
@@ -243,7 +267,7 @@ async fn an_edit_made_twice_while_a_machine_was_away_is_no_conflict_there() {
         .await;
     sync(&a, &hub).await;
     sync(&b, &hub).await;
-    b.hand_over(RowOutcome::Held).await;
+    b.hand_over(taken).await;
     a.export(vec![file("notes/x.md", "two", Some("one"), "a", 2)])
         .await;
     a.export(vec![file("notes/x.md", "three", Some("two"), "a", 3)])
@@ -255,14 +279,19 @@ async fn an_edit_made_twice_while_a_machine_was_away_is_no_conflict_there() {
     assert_eq!(row.parent_sha256, Some(sha256_hex("one")));
 }
 
-/// After "both kept, the greater hash is the content", the next edit is handed over with the
-/// version this harness really holds as its parent.
+/// A harness that keeps both versions under two ids and the greater hash under this one settles the
+/// conflict without a new version: it ends in the store too, and the next edit is handed over with
+/// the version this harness really holds as its parent.
 #[tokio::test]
-async fn the_greater_hash_is_held_when_the_harness_says_so() {
+async fn a_conflict_the_harness_settled_by_itself_ends() {
     let contents = {
         let mut both = ["from a", "from b"];
         both.sort_by_key(|text| sha256_hex(text));
         both
+    };
+    let greater = |_: &AgentMemoryRow| RowOutcome::Landed {
+        holds: Some(sha256_hex(contents[1])),
+        contains: true,
     };
     for (local, peer) in [(contents[0], contents[1]), (contents[1], contents[0])] {
         let machine = Machine::new("a", "work").await;
@@ -270,8 +299,15 @@ async fn the_greater_hash_is_held_when_the_harness_says_so() {
         let hub = Machine::new("hub", "work").await;
         hub.export(vec![file("m1", peer, None, "hub", 1)]).await;
         sync(&machine, &hub).await;
-        machine.hand_over(RowOutcome::GreaterHashHeld).await;
-        hub.hand_over(RowOutcome::GreaterHashHeld).await;
+        machine.hand_over(greater).await;
+        hub.hand_over(greater).await;
+        sync(&machine, &hub).await;
+        for store in [&machine, &hub] {
+            assert_eq!(
+                store.versions("m1").await,
+                [(contents[1].to_owned(), false, false)]
+            );
+        }
         hub.export(vec![file("m1", "next", Some(contents[1]), "hub", 2)])
             .await;
         sync(&machine, &hub).await;
@@ -309,7 +345,7 @@ async fn a_delete_reaches_every_machine_and_loses_to_a_concurrent_edit() {
     .await;
     sync(&a, &hub).await;
     sync(&b, &hub).await;
-    b.hand_over(RowOutcome::Held).await;
+    b.hand_over(taken).await;
 
     a.export(vec![
         tombstone("notes/gone.md", "gone", "a", 2),
@@ -344,7 +380,7 @@ async fn a_received_row_is_never_sent_back() {
     a.export(vec![row.clone()]).await;
     sync(&a, &hub).await;
     sync(&b, &hub).await;
-    b.hand_over(RowOutcome::Held).await;
+    b.hand_over(taken).await;
 
     let before = b.newest().await;
     let again = AgentMemoryRow {
@@ -399,6 +435,7 @@ async fn rows_of_a_harness_the_peer_does_not_list_stay_here() {
     let other = AgentExport {
         cursor: "c1".into(),
         rows: vec![file("MEMORY.md", "claude", None, "a", 1)],
+        ..AgentExport::default()
     };
     append_export(
         &a.store,
@@ -590,4 +627,353 @@ async fn a_replaced_store_is_filled_again() {
 fn a_row_never_prints_its_content() {
     let row = file("notes/x.md", "private words", None, "a", 1);
     assert!(!format!("{row:?}").contains("private"));
+}
+
+/// A machine whose harness keeps files the way mhc does: a row replaces the file only when it
+/// names the file's text as its parent, everything else is put beside it.
+struct Files {
+    machine: Machine,
+    text: BTreeMap<String, String>,
+    /// What the last export or taken row left at each file: its hash, `None` for a deleted one.
+    synced: BTreeMap<String, Option<String>>,
+    /// Versions kept beside a file.
+    copies: Vec<AgentMemoryRow>,
+    settled: BTreeMap<String, Vec<Ancestor>>,
+    clock: u32,
+}
+
+const NOTE: &str = "notes/x.md";
+
+impl Files {
+    async fn new(id: &'static str) -> Self {
+        Self {
+            machine: Machine::new(id, "work").await,
+            text: BTreeMap::new(),
+            synced: BTreeMap::new(),
+            copies: Vec::new(),
+            settled: BTreeMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn write(&mut self, text: Option<&str>) {
+        match text {
+            Some(text) => self.text.insert(NOTE.into(), text.into()),
+            None => self.text.remove(NOTE),
+        };
+    }
+
+    /// The owner writes `text` from both versions and removes the copies.
+    fn resolve(&mut self, text: &str) {
+        self.write(Some(text));
+        for copy in self.copies.drain(..) {
+            self.settled
+                .entry(copy.id.key.clone())
+                .or_default()
+                .push(copy.version());
+        }
+    }
+
+    fn note(&self) -> Option<&str> {
+        self.text.get(NOTE).map(String::as_str)
+    }
+
+    async fn export(&mut self) {
+        let mut rows = Vec::new();
+        let keys: BTreeSet<String> = self
+            .text
+            .keys()
+            .chain(self.synced.keys())
+            .cloned()
+            .collect();
+        for key in keys {
+            let now = self.text.get(&key).map(|text| sha256_hex(text));
+            let before = self.synced.get(&key).cloned();
+            if before.as_ref() == Some(&now) {
+                continue;
+            }
+            self.clock += 1;
+            let before = before.flatten();
+            let mut row = file(&key, "", None, self.machine.id, self.clock);
+            row.parent_sha256.clone_from(&before);
+            row.supersedes = self.settled.get(&key).cloned().unwrap_or_default();
+            match self.text.get(&key) {
+                Some(text) => {
+                    row.content.clone_from(text);
+                    row.content_sha256 = sha256_hex(text);
+                }
+                None => {
+                    row.deleted = true;
+                    row.content_sha256 = before.unwrap();
+                }
+            }
+            self.synced.insert(key, now);
+            rows.push(row);
+        }
+        self.machine.export(rows).await;
+    }
+
+    fn apply(&mut self, row: &AgentMemoryRow) -> RowOutcome {
+        self.clock = self.clock.max(row.hlc[..13].parse().unwrap());
+        let key = &row.id.key;
+        let held = self.text.get(key).map(|text| sha256_hex(text));
+        let contains = if row.deleted {
+            if held.as_ref() == Some(&row.content_sha256) {
+                self.text.remove(key);
+            }
+            !self.text.contains_key(key)
+        } else if held.is_none() || held == row.parent_sha256 {
+            self.text.insert(key.clone(), row.content.clone());
+            true
+        } else {
+            held.as_ref() == Some(&row.content_sha256)
+        };
+        let holds = self.text.get(key).map(|text| sha256_hex(text));
+        if contains {
+            self.synced.insert(key.clone(), holds.clone());
+        } else if !row.deleted {
+            self.copies.push(row.clone());
+        }
+        RowOutcome::Landed { holds, contains }
+    }
+
+    /// What the driver does, then one exchange with the hub, then what arrived.
+    async fn step(&mut self, hub: &Machine) {
+        for exchange in [true, false] {
+            self.export().await;
+            loop {
+                let rows = self.machine.pending().await;
+                if rows.is_empty() {
+                    break;
+                }
+                let outcomes: Vec<_> = rows
+                    .into_iter()
+                    .map(|row| {
+                        let outcome = self.apply(&row);
+                        (row, outcome)
+                    })
+                    .collect();
+                record_outcomes(&self.machine.store, &self.machine.group, MHC, &outcomes)
+                    .await
+                    .unwrap();
+            }
+            if exchange {
+                sync(&self.machine, hub).await;
+            }
+        }
+    }
+}
+
+async fn settle(hub: &Machine, machines: &mut [&mut Files]) {
+    for _ in 0..3 {
+        for machine in machines.iter_mut() {
+            machine.step(hub).await;
+        }
+    }
+}
+
+async fn conflicts(machine: &Machine) -> i64 {
+    summary(&machine.store, &machine.group).await.unwrap()[0].conflicts
+}
+
+#[tokio::test]
+async fn a_revert_and_a_recreated_file_reach_every_machine() {
+    let hub = Machine::new("hub", "work").await;
+    let (mut a, mut b) = (Files::new("a").await, Files::new("b").await);
+    for text in [
+        Some("one"),
+        Some("two"),
+        Some("one"),
+        None,
+        Some("one"),
+        Some("three"),
+    ] {
+        a.write(text);
+        settle(&hub, &mut [&mut a, &mut b]).await;
+        assert_eq!(b.note(), text);
+        assert_eq!(conflicts(&hub).await, 0);
+    }
+    // And back, from the machine that only received them.
+    b.write(Some("one"));
+    settle(&hub, &mut [&mut a, &mut b]).await;
+    assert_eq!(a.note(), Some("one"));
+    assert!(a.copies.is_empty() && b.copies.is_empty());
+}
+
+/// Every machine starts with the same seed text; one has written in it since.
+#[tokio::test]
+async fn a_machine_that_joins_with_the_seed_text_blocks_and_hides_nothing() {
+    let hub = Machine::new("hub", "work").await;
+    let (mut a, mut b) = (Files::new("a").await, Files::new("b").await);
+    a.write(Some("seed"));
+    settle(&hub, &mut [&mut a]).await;
+    a.write(Some("the owner"));
+    settle(&hub, &mut [&mut a]).await;
+
+    // Its seed is newer by the clock.
+    b.clock = 100;
+    b.write(Some("seed"));
+    settle(&hub, &mut [&mut b, &mut a]).await;
+    assert_eq!(b.note(), Some("the owner"));
+
+    b.write(Some("the owner, more"));
+    settle(&hub, &mut [&mut b, &mut a]).await;
+    assert_eq!(a.note(), Some("the owner, more"));
+    a.write(Some("the owner, and more"));
+    settle(&hub, &mut [&mut a, &mut b]).await;
+    assert_eq!(b.note(), Some("the owner, and more"));
+    assert_eq!(hub.contents(NOTE).await, ["the owner, and more"]);
+}
+
+/// A and B hold a version each, with the other's beside it.
+async fn conflicted() -> (Machine, Files, Files) {
+    let hub = Machine::new("hub", "work").await;
+    let (mut a, mut b) = (Files::new("a").await, Files::new("b").await);
+    a.write(Some("base"));
+    settle(&hub, &mut [&mut a, &mut b]).await;
+    a.write(Some("from a"));
+    b.write(Some("from b"));
+    a.export().await;
+    b.export().await;
+    settle(&hub, &mut [&mut a, &mut b]).await;
+    assert_eq!((a.note(), b.note()), (Some("from a"), Some("from b")));
+    (hub, a, b)
+}
+
+#[tokio::test]
+async fn an_edit_on_one_side_of_a_conflict_replaces_only_its_own_version() {
+    let (hub, mut a, mut b) = conflicted().await;
+    a.write(Some("from a, again"));
+    settle(&hub, &mut [&mut a, &mut b]).await;
+
+    assert_eq!(b.note(), Some("from b"));
+    assert_eq!(b.copies.last().unwrap().content, "from a, again");
+    for store in [&hub, &a.machine, &b.machine] {
+        let mut contents = store.contents(NOTE).await;
+        contents.sort();
+        assert_eq!(contents, ["from a, again", "from b"]);
+        assert_eq!(conflicts(store).await, 1, "the owner can see it");
+    }
+
+    // Until one machine resolves it.
+    a.resolve("both");
+    settle(&hub, &mut [&mut a, &mut b]).await;
+    assert_eq!(b.note(), Some("both"));
+    assert_eq!(hub.contents(NOTE).await, ["both"]);
+    assert_eq!(conflicts(&a.machine).await, 0);
+}
+
+#[tokio::test]
+async fn a_delete_on_one_side_of_a_conflict_removes_only_its_own_version() {
+    let (hub, mut a, mut b) = conflicted().await;
+    a.write(None);
+    settle(&hub, &mut [&mut a, &mut b]).await;
+
+    assert_eq!(b.note(), Some("from b"));
+    assert_eq!(a.note(), Some("from b"), "the version that is left");
+    let mut later = Files::new("c").await;
+    settle(&hub, &mut [&mut later]).await;
+    assert_eq!(later.note(), Some("from b"));
+    assert_eq!(
+        hub.versions(NOTE).await,
+        [("from b".to_owned(), false, false)]
+    );
+}
+
+/// B was away for more edits than a row names ancestors, then edits what it still has.
+#[tokio::test]
+async fn an_edit_older_than_the_lineage_replaces_nothing() {
+    let hub = Machine::new("hub", "work").await;
+    let (mut a, mut b) = (Files::new("a").await, Files::new("b").await);
+    a.write(Some("version 0"));
+    settle(&hub, &mut [&mut a, &mut b]).await;
+    let last = format!("version {}", MAX_SUPERSEDES + 5);
+    for n in 1..=MAX_SUPERSEDES + 5 {
+        a.write(Some(&format!("version {n}")));
+        a.export().await;
+    }
+    b.write(Some("an edit of version 0"));
+    settle(&hub, &mut [&mut b, &mut a]).await;
+
+    assert_eq!(a.note(), Some(last.as_str()));
+    let contents = hub.contents(NOTE).await;
+    assert!(contents.contains(&last), "{contents:?}");
+    assert!(contents.contains(&"an edit of version 0".to_owned()));
+}
+
+/// mhc copies a project's old, path-keyed store into the one keyed by its remote. The copy is a new
+/// identity, but its memory is still the old group's.
+#[tokio::test]
+async fn memory_taken_over_from_another_identity_stays_in_the_group_it_was_in() {
+    let old = AgentMemoryKey {
+        identity_key: "path-1".into(),
+        kind: "file".into(),
+        key: NOTE.into(),
+    };
+    let row_of = |identity: &str, key: &str, at: u32| {
+        let mut row = file(key, key, None, "a", at);
+        row.id.identity_key = identity.into();
+        row
+    };
+    let export = async |machine: &Machine, identity: &str, rows: Vec<AgentMemoryRow>| {
+        let shared_with = rows
+            .iter()
+            .filter(|_| identity != "path-1")
+            .map(|row| (row.id.clone(), vec!["path-1".to_owned()]))
+            .collect();
+        let export = AgentExport {
+            cursor: "c".into(),
+            rows,
+            shared_with,
+        };
+        append_export(
+            &machine.store,
+            &machine.group,
+            MHC,
+            identity,
+            &export,
+            &machine.foreign,
+        )
+        .await
+        .unwrap()
+    };
+    let default = Machine::new("a", "default").await;
+    export(&default, "path-1", vec![row_of("path-1", NOTE, 1)]).await;
+
+    let mut work = Machine::new("a", "work").await;
+    work.foreign.add(&default.store, &work.group).await.unwrap();
+    // The adoption also brought a file nobody exported in the old group.
+    let adopted = ["notes/late.md", NOTE].map(|key| row_of("remote-1", key, 2));
+    let report = export(&work, "remote-1", adopted.to_vec()).await;
+    assert_eq!((report.stored, report.withheld), (0, 2));
+    assert_eq!(work.newest().await, 0);
+    let shown = summary(&work.store, &work.group).await.unwrap();
+    assert_eq!(shown[0].withheld, 2, "the owner can see it");
+
+    // Once the old store was looked at in this group too, what is new in it is this group's.
+    let late = vec![row_of("path-1", NOTE, 1), row_of("path-1", "notes/late.md", 2)];
+    export(&work, "path-1", late).await;
+    let report = export(
+        &work,
+        "remote-1",
+        vec![row_of("remote-1", "notes/new.md", 3), adopted[1].clone()],
+    )
+    .await;
+    assert_eq!((report.stored, report.withheld), (1, 1));
+
+    // A peer's version of a withheld memory is not merged into the old group's text either.
+    let hub = Machine::new("hub", "work").await;
+    export(&hub, "remote-1", vec![row_of("remote-1", NOTE, 9)]).await;
+    sync(&work, &hub).await;
+    let pending = pending_rows(
+        &work.store,
+        &work.group,
+        MHC,
+        "remote-1",
+        &work.foreign,
+        usize::MAX,
+    );
+    assert!(pending.await.unwrap().is_empty());
+    assert!(!work.foreign.names(MHC, &adopted[0].id));
+    assert!(work.foreign.names(MHC, &old));
 }

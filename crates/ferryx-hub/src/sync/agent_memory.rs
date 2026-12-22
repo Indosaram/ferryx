@@ -6,13 +6,21 @@
 //!
 //! - Key: (group, harness, identity, kind, key). The group is the bot whose memory a machine
 //!   shares; every query here names it, so rows of one group are never read for another.
-//! - Compare-and-append: a version replaces the stored ones it descends from, which are its
-//!   `parent_sha256` and the `supersedes` list it carries. A version that descends from none of them
-//!   was written concurrently: both are kept, and both reach every harness of the group.
-//! - `supersedes` exists because a machine sends only its current version. Without it an edit made
-//!   twice while a machine was offline would look like a conflict to every other machine.
-//! - A version whose hash the lineage already replaced at the same or a later `hlc` is an old copy
-//!   and is dropped. An `hlc` compares as text.
+//! - Compare-and-append: a version replaces the stored ones it descends from: the content its
+//!   `parent_sha256` names and the versions in `supersedes`, which it carries because a machine sends
+//!   only its current version. A version that descends from none of them was written concurrently:
+//!   both are kept, and both reach every harness of the group.
+//! - An ancestor is a version (content hash, deleted, `hlc`), not only a content: a memory that goes
+//!   back to an earlier content, or is deleted and written again, is a new version of it.
+//! - What descends from what is never guessed from what a harness was given. After every apply it
+//!   says which content it holds and whether that contains the row ([`RowOutcome`]), and only
+//!   contained versions are ancestors of what it exports next. A version it kept beside its own
+//!   stays live, and shown as a conflict, until a version that contains both arrives.
+//! - A live version wins over a tombstone that does not name it, on every machine.
+//! - A version some stored one descends from is an old copy and is dropped. So is content the group
+//!   has replaced when it comes without any ancestor: a machine that joins with an earlier state
+//!   gets the current one. Ancestors are cut at [`MAX_SUPERSEDES`]; what falls off is then kept as a
+//!   conflict, never replaced.
 //! - Echoes: a version already stored is not taken again, takes no new revision, and is never
 //!   sent back to the machine it came from.
 //! - A machine that changes its group keeps what it shared before apart ([`ForeignMemory`]).
@@ -37,13 +45,14 @@ pub const AGENT_ROW_MAX_BYTES: usize = 256 * 1024;
 /// ancestors a store adds to it on the way.
 const ROW_WIRE_MAX_BYTES: usize = EXCHANGE_PAGE_BYTES - 64 * 1024;
 /// Ancestors a version names at most, nearest first.
-const MAX_SUPERSEDES: usize = 64;
+const MAX_SUPERSEDES: usize = 200;
 const MAX_KEY_BYTES: usize = 4 * 1024;
 const MAX_NAME_BYTES: usize = 512;
+/// Bounds what the ancestors of a row take on the wire with [`MAX_SUPERSEDES`].
+const MAX_HLC_BYTES: usize = 160;
 
 const PENDING: &str = "pending";
 const OFFERED: &str = "offered";
-const HELD: &str = "held";
 const REFUSED: &str = "refused";
 
 /// Which memory of a harness a row is a version of.
@@ -55,6 +64,44 @@ pub struct AgentMemoryKey {
     /// What the harness calls this sort of row (mhc: `file` or `recall`).
     pub kind: String,
     pub key: String,
+}
+
+/// A version of a memory by name: its content, whether it is the tombstone of it, and when it was
+/// written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ancestor {
+    pub content_sha256: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    pub hlc: String,
+}
+
+impl Ancestor {
+    fn names(&self, other: &Self) -> bool {
+        self.content_sha256 == other.content_sha256 && self.deleted == other.deleted
+    }
+}
+
+/// Whether `known` holds `version` or a later one of the same content, unless `version` itself
+/// (by its own ancestors, `own`) comes after that one: clocks of machines may disagree.
+fn covers(known: &[Ancestor], version: &Ancestor, own: &[Ancestor]) -> bool {
+    known.iter().any(|seen| {
+        seen.names(version)
+            && seen.hlc >= version.hlc
+            && !own
+                .iter()
+                .any(|before| before.names(seen) && before.hlc >= seen.hlc)
+    })
+}
+
+/// Adds `version` to `list`, which names each content once with its latest version.
+fn note(list: &mut Vec<Ancestor>, version: Ancestor) {
+    match list.iter_mut().find(|known| known.names(&version)) {
+        Some(known) if known.hlc < version.hlc => known.hlc = version.hlc,
+        Some(_) => {}
+        None => list.push(version),
+    }
 }
 
 /// One version of one memory of a harness.
@@ -72,9 +119,9 @@ pub struct AgentMemoryRow {
     pub origin_machine: String,
     /// The harness's logical clock; later versions compare greater as text.
     pub hlc: String,
-    /// Every content this version replaces, as far as its senders know.
+    /// Every version this one replaces, as far as its senders know, nearest first.
     #[serde(default)]
-    pub supersedes: Vec<String>,
+    pub supersedes: Vec<Ancestor>,
     /// The sending store's change sequence.
     #[serde(default)]
     pub revision: i64,
@@ -94,6 +141,14 @@ impl std::fmt::Debug for AgentMemoryRow {
 }
 
 impl AgentMemoryRow {
+    fn version(&self) -> Ancestor {
+        Ancestor {
+            content_sha256: self.content_sha256.clone(),
+            deleted: self.deleted,
+            hlc: self.hlc.clone(),
+        }
+    }
+
     /// Whether the row may be stored: bounded names, a hash that matches the content, and nothing
     /// in it that looks like a secret.
     fn check(&self) -> std::result::Result<(), Unfit> {
@@ -103,11 +158,14 @@ impl AgentMemoryRow {
             || !named(&self.id.kind, MAX_NAME_BYTES)
             || !named(&self.id.key, MAX_KEY_BYTES)
             || !named(&self.origin_machine, MAX_NAME_BYTES)
-            || !named(&self.hlc, MAX_NAME_BYTES)
+            || !named(&self.hlc, MAX_HLC_BYTES)
             || !sha(&self.content_sha256)
             || !self.parent_sha256.iter().all(|parent| sha(parent))
             || self.supersedes.len() > MAX_SUPERSEDES
-            || !self.supersedes.iter().all(|old| sha(old))
+            || !self
+                .supersedes
+                .iter()
+                .all(|old| sha(&old.content_sha256) && named(&old.hlc, MAX_HLC_BYTES))
         {
             return Err(Unfit::Malformed);
         }
@@ -191,7 +249,7 @@ enum Source<'a> {
     Peer(&'a str),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Merged {
     Stored,
     Unchanged,
@@ -199,21 +257,10 @@ enum Merged {
 
 /// A stored version, without its content.
 struct Version {
-    sha: String,
-    deleted: bool,
-    hlc: String,
-    supersedes: Vec<String>,
+    id: Ancestor,
+    supersedes: Vec<Ancestor>,
     conflict: bool,
-    state: String,
-    base: Option<String>,
     revision: i64,
-}
-
-impl Version {
-    /// Whether the harness here was given this version or wrote it.
-    fn known_here(&self) -> bool {
-        self.state == HELD || self.state == OFFERED
-    }
 }
 
 /// The rows one statement is about.
@@ -223,21 +270,9 @@ struct Scope<'a> {
     harness: &'a str,
 }
 
-type VersionRow = (
-    String,
-    bool,
-    String,
-    String,
-    bool,
-    String,
-    Option<String>,
-    i64,
-);
-
 async fn versions_of(tx: &mut Tx, scope: Scope<'_>, id: &AgentMemoryKey) -> Result<Vec<Version>> {
-    let rows: Vec<VersionRow> = sqlx::query_as(
-        "SELECT content_sha256, deleted, hlc, supersedes, conflict, local_state, base_sha256,
-                revision
+    let rows: Vec<(String, bool, String, String, bool, i64)> = sqlx::query_as(
+        "SELECT content_sha256, deleted, hlc, supersedes, conflict, revision
            FROM agent_memory
           WHERE group_id = ? AND harness = ? AND identity_key = ? AND kind = ? AND row_key = ?
           ORDER BY revision ASC",
@@ -252,31 +287,191 @@ async fn versions_of(tx: &mut Tx, scope: Scope<'_>, id: &AgentMemoryKey) -> Resu
     rows.into_iter()
         .map(|row| {
             Ok(Version {
-                sha: row.0,
-                deleted: row.1,
-                hlc: row.2,
-                supersedes: parse_supersedes(&row.3)?,
+                id: Ancestor {
+                    content_sha256: row.0,
+                    deleted: row.1,
+                    hlc: row.2,
+                },
+                supersedes: parse_ancestors(&row.3)?,
                 conflict: row.4,
-                state: row.5,
-                base: row.6,
-                revision: row.7,
+                revision: row.5,
             })
         })
         .collect()
 }
 
-fn parse_supersedes(json: &str) -> Result<Vec<String>> {
+fn parse_ancestors(json: &str) -> Result<Vec<Ancestor>> {
     serde_json::from_str(json)
         .map_err(|_| HubError::message("a stored agent memory version has a malformed lineage"))
 }
 
-/// Records that the harness's current content is the version with `revision`.
-async fn hold(tx: &mut Tx, scope: Scope<'_>, id: &AgentMemoryKey, revision: i64) -> Result<()> {
+fn ancestors_json(ancestors: &[Ancestor]) -> Result<String> {
+    serde_json::to_string(ancestors)
+        .map_err(|_| HubError::message("an agent memory lineage does not serialize"))
+}
+
+/// What this machine's harness has of one memory.
+#[derive(Default)]
+struct Local {
+    /// The hash of its content; `None` when it has none.
+    holds: Option<String>,
+    /// The versions its content contains or came after.
+    contained: Vec<Ancestor>,
+}
+
+/// `None` for a memory the harness never exported and was never given.
+async fn local_of(tx: &mut Tx, scope: Scope<'_>, id: &AgentMemoryKey) -> Result<Option<Local>> {
+    let row: Option<(Option<String>, String)> = sqlx::query_as(
+        "SELECT holds_sha256, contained FROM agent_memory_local
+          WHERE group_id = ? AND harness = ? AND identity_key = ? AND kind = ? AND row_key = ?",
+    )
+    .bind(scope.group)
+    .bind(scope.harness)
+    .bind(&id.identity_key)
+    .bind(&id.kind)
+    .bind(&id.key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|(holds, contained)| {
+        Ok(Local {
+            holds,
+            contained: parse_ancestors(&contained)?,
+        })
+    })
+    .transpose()
+}
+
+async fn save_local(
+    tx: &mut Tx,
+    scope: Scope<'_>,
+    id: &AgentMemoryKey,
+    local: &Local,
+) -> Result<()> {
     sqlx::query(
-        "UPDATE agent_memory
-            SET local_state = CASE WHEN revision = ? THEN 'held' ELSE 'offered' END
-          WHERE group_id = ? AND harness = ? AND identity_key = ? AND kind = ? AND row_key = ?
-            AND (revision = ? OR local_state = 'held')",
+        "INSERT INTO agent_memory_local
+            (group_id, harness, identity_key, kind, row_key, holds_sha256, contained)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO UPDATE SET
+            holds_sha256 = excluded.holds_sha256, contained = excluded.contained",
+    )
+    .bind(scope.group)
+    .bind(scope.harness)
+    .bind(&id.identity_key)
+    .bind(&id.kind)
+    .bind(&id.key)
+    .bind(&local.holds)
+    .bind(ancestors_json(&local.contained)?)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Every version the group replaced of one memory.
+async fn lineage_of(tx: &mut Tx, scope: Scope<'_>, id: &AgentMemoryKey) -> Result<Vec<Ancestor>> {
+    let rows: Vec<(String, bool, String)> = sqlx::query_as(
+        "SELECT content_sha256, deleted, hlc FROM agent_memory_lineage
+          WHERE group_id = ? AND harness = ? AND identity_key = ? AND kind = ? AND row_key = ?",
+    )
+    .bind(scope.group)
+    .bind(scope.harness)
+    .bind(&id.identity_key)
+    .bind(&id.kind)
+    .bind(&id.key)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(content_sha256, deleted, hlc)| Ancestor {
+            content_sha256,
+            deleted,
+            hlc,
+        })
+        .collect())
+}
+
+async fn add_lineage(
+    tx: &mut Tx,
+    scope: Scope<'_>,
+    id: &AgentMemoryKey,
+    ancestors: &[Ancestor],
+) -> Result<()> {
+    let known = lineage_of(tx, scope, id).await?;
+    for ancestor in ancestors {
+        if covers(&known, ancestor, &[]) {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO agent_memory_lineage
+                (group_id, harness, identity_key, kind, row_key, content_sha256, deleted, hlc)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET hlc = MAX(hlc, excluded.hlc)",
+        )
+        .bind(scope.group)
+        .bind(scope.harness)
+        .bind(&id.identity_key)
+        .bind(&id.kind)
+        .bind(&id.key)
+        .bind(&ancestor.content_sha256)
+        .bind(ancestor.deleted)
+        .bind(&ancestor.hlc)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn set_state(tx: &mut Tx, revision: i64, state: &str) -> Result<()> {
+    sqlx::query("UPDATE agent_memory SET local_state = ? WHERE revision = ?")
+        .bind(state)
+        .bind(revision)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Makes `keeper` the version that replaced `gone` and what those descend from, and sends it on to
+/// every machine: the versions in `gone` are resolved in it.
+async fn absorb(
+    tx: &mut Tx,
+    scope: Scope<'_>,
+    id: &AgentMemoryKey,
+    keeper: &Version,
+    gone: &[&Version],
+    extra: &[Ancestor],
+) -> Result<()> {
+    let mut added: Vec<Ancestor> = extra.to_vec();
+    for version in gone {
+        note(&mut added, version.id.clone());
+        for ancestor in &version.supersedes {
+            note(&mut added, ancestor.clone());
+        }
+        sqlx::query("DELETE FROM agent_memory WHERE revision = ?")
+            .bind(version.revision)
+            .execute(&mut **tx)
+            .await?;
+    }
+    for ancestor in &keeper.supersedes {
+        note(&mut added, ancestor.clone());
+    }
+    added.truncate(MAX_SUPERSEDES);
+    add_lineage(tx, scope, id, &added).await?;
+    let revision = newest_revision(tx).await? + 1;
+    sqlx::query(
+        "UPDATE agent_memory SET supersedes = ?, revision = ?, received_from = NULL
+          WHERE revision = ?",
+    )
+    .bind(ancestors_json(&added)?)
+    .bind(revision)
+    .bind(keeper.revision)
+    .execute(&mut **tx)
+    .await?;
+    // The head may have been among the resolved ones.
+    sqlx::query(
+        "UPDATE agent_memory SET conflict = 0
+          WHERE revision = ? AND NOT EXISTS (
+            SELECT 1 FROM agent_memory
+             WHERE group_id = ? AND harness = ? AND identity_key = ? AND kind = ? AND row_key = ?
+               AND conflict = 0)",
     )
     .bind(revision)
     .bind(scope.group)
@@ -284,7 +479,6 @@ async fn hold(tx: &mut Tx, scope: Scope<'_>, id: &AgentMemoryKey, revision: i64)
     .bind(&id.identity_key)
     .bind(&id.kind)
     .bind(&id.key)
-    .bind(revision)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -298,6 +492,16 @@ async fn newest_revision(tx: &mut Tx) -> Result<i64> {
     )
 }
 
+/// The versions a harness's row names by content only, as the versions the store knows of them.
+fn known_version(name: &Ancestor, versions: &[Version], lineage: &[Ancestor]) -> Option<Ancestor> {
+    versions
+        .iter()
+        .map(|version| &version.id)
+        .chain(lineage)
+        .find(|known| known.names(name))
+        .cloned()
+}
+
 /// Merges one checked version (the module docs' compare-and-append).
 async fn merge_version(
     tx: &mut Tx,
@@ -306,158 +510,211 @@ async fn merge_version(
     row: &AgentMemoryRow,
 ) -> Result<Merged> {
     let versions = versions_of(tx, scope, &row.id).await?;
-    let local = matches!(source, Source::Harness);
-    let same = versions
-        .iter()
-        .find(|v| v.sha == row.content_sha256 && v.deleted == row.deleted);
-    if let Some(same) = same.filter(|same| row.hlc <= same.hlc) {
-        if local && same.state != HELD {
-            hold(tx, scope, &row.id, same.revision).await?;
+    let lineage = lineage_of(tx, scope, &row.id).await?;
+    let local = local_of(tx, scope, &row.id).await?;
+    let exported = matches!(source, Source::Harness);
+    let me = row.version();
+
+    // What this version descends from.
+    let mut ancestors: Vec<Ancestor> = Vec::new();
+    let parent = row.parent_sha256.as_ref().map(|sha| Ancestor {
+        content_sha256: sha.clone(),
+        deleted: false,
+        hlc: row.hlc.clone(),
+    });
+    let holds_me = local.as_ref().is_some_and(|local| match &local.holds {
+        Some(sha) => !me.deleted && *sha == me.content_sha256,
+        None => me.deleted,
+    });
+    if exported {
+        if let Some(parent) = &parent {
+            note(
+                &mut ancestors,
+                known_version(parent, &versions, &lineage).unwrap_or_else(|| parent.clone()),
+            );
         }
-        return Ok(Merged::Unchanged);
+        for contained in local.iter().flat_map(|local| &local.contained) {
+            // Unless the harness went back to this content, its own version is no ancestor.
+            if !(holds_me && contained.names(&me)) {
+                note(&mut ancestors, contained.clone());
+            }
+        }
+    }
+    for ancestor in &row.supersedes {
+        note(&mut ancestors, ancestor.clone());
     }
 
-    // What this version descends from. The content a harness exports descends from everything it
-    // was given, whatever parent it names.
-    let mut ancestors: Vec<String> = Vec::new();
-    let known_here = versions.iter().filter(|v| local && v.known_here());
-    for sha in row
-        .parent_sha256
-        .iter()
-        .chain(known_here.map(|v| &v.sha))
-        .chain(&row.supersedes)
-    {
-        if !ancestors.contains(sha) {
-            ancestors.push(sha.clone());
+    let same = versions.iter().find(|v| v.id.names(&me));
+    // Content the group replaced that names no ancestor is an earlier state, whenever its machine
+    // first wrote it down. A deleted memory is not brought down to that: the live copy wins.
+    let earlier_state = parent.is_none()
+        && ancestors.is_empty()
+        && (local.is_none() || holds_me)
+        && lineage.iter().any(|old| old.names(&me))
+        && versions.iter().any(|v| !v.id.deleted);
+    if same.is_none() && (earlier_state || covers(&lineage, &me, &ancestors)) {
+        if exported {
+            let mut local = local.unwrap_or_default();
+            local.holds = (!me.deleted).then(|| me.content_sha256.clone());
+            note(
+                &mut local.contained,
+                known_version(&me, &[], &lineage).unwrap_or(me),
+            );
+            save_local(tx, scope, &row.id, &local).await?;
         }
-    }
-
-    let replaced_at: Option<String> = sqlx::query_scalar(
-        "SELECT hlc FROM agent_memory_lineage
-          WHERE group_id = ? AND harness = ? AND identity_key = ? AND kind = ? AND row_key = ?
-            AND content_sha256 = ?",
-    )
-    .bind(scope.group)
-    .bind(scope.harness)
-    .bind(&row.id.identity_key)
-    .bind(&row.id.kind)
-    .bind(&row.id.key)
-    .bind(&row.content_sha256)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if same.is_none() && replaced_at.as_ref().is_some_and(|at| *at >= row.hlc) {
         return Ok(Merged::Unchanged);
     }
 
     let is_same = |v: &Version| same.is_some_and(|same| same.revision == v.revision);
-    let replaced: Vec<&Version> = versions
+    // An edit of a content replaces it even when it was written again meanwhile: both changed the
+    // same text, and one of them left it as it was. And it replaces a copy of an earlier state.
+    let edits = |v: &Version| {
+        !me.deleted
+            && (parent.as_ref().is_some_and(|parent| parent.names(&v.id))
+                || (v.supersedes.is_empty() && ancestors.iter().any(|old| old.names(&v.id))))
+    };
+    let (mut replaced, remaining): (Vec<&Version>, Vec<&Version>) = versions
         .iter()
-        .filter(|v| !is_same(v) && ancestors.contains(&v.sha))
-        .collect();
-    if replaced.is_empty() {
-        if let Some(same) = same {
-            if local && same.state != HELD {
-                hold(tx, scope, &row.id, same.revision).await?;
+        .filter(|v| !is_same(v))
+        .partition(|v| edits(v) || covers(&ancestors, &v.id, &v.supersedes));
+
+    if let Some(same) = same {
+        let known = same.supersedes.len() >= MAX_SUPERSEDES
+            || ancestors
+                .iter()
+                .all(|ancestor| ancestor.names(&me) || covers(&same.supersedes, ancestor, &[]));
+        if replaced.is_empty() && known {
+            if exported {
+                save_exported(tx, scope, row, same.id.clone()).await?;
+                set_state(tx, same.revision, OFFERED).await?;
             }
-            return Ok(Merged::Unchanged);
-        }
-        // An edit wins over a delete of the version it was made from.
-        if row.deleted && !versions.is_empty() && replaced_at.is_some() {
             return Ok(Merged::Unchanged);
         }
     }
 
-    let heads = versions
-        .iter()
-        .any(|v| !v.conflict && !is_same(v) && !ancestors.contains(&v.sha));
-    let held = versions.iter().find(|v| v.state == HELD);
-    let (state, base) = match (source, held) {
-        (Source::Harness, _) => (HELD, None),
-        (Source::Peer(_), Some(held)) if is_same(held) => (HELD, None),
-        (Source::Peer(_), Some(held)) => (
-            PENDING,
-            (!held.deleted && ancestors.contains(&held.sha)).then(|| held.sha.clone()),
-        ),
-        (Source::Peer(_), None) => (PENDING, replaced.iter().find_map(|v| v.base.clone())),
-    };
-    for version in &replaced {
-        for sha in std::iter::once(&version.sha).chain(&version.supersedes) {
-            if !ancestors.contains(sha) {
-                ancestors.push(sha.clone());
+    if me.deleted {
+        // A live version this delete does not name wins over it; the one with the greater hash
+        // carries the delete on, so machines that kept what it deletes learn of it.
+        let live = remaining.iter().filter(|v| !v.id.deleted);
+        if let Some(keeper) = live.max_by(|a, b| a.id.content_sha256.cmp(&b.id.content_sha256)) {
+            let news = !replaced.is_empty() || !covers(&keeper.supersedes, &me, &[]);
+            if news {
+                note(&mut ancestors, me.clone());
+                absorb(tx, scope, &row.id, keeper, &replaced, &ancestors).await?;
             }
+            if exported {
+                save_exported(tx, scope, row, me).await?;
+                // The harness has nothing now, so what it kept beside comes back.
+                sqlx::query(
+                    "UPDATE agent_memory SET local_state = 'pending'
+                      WHERE group_id = ? AND harness = ? AND identity_key = ? AND kind = ?
+                        AND row_key = ?",
+                )
+                .bind(scope.group)
+                .bind(scope.harness)
+                .bind(&row.id.identity_key)
+                .bind(&row.id.kind)
+                .bind(&row.id.key)
+                .execute(&mut **tx)
+                .await?;
+            }
+            return Ok(if news { Merged::Stored } else { Merged::Unchanged });
         }
     }
-    ancestors.truncate(MAX_SUPERSEDES);
-    let revision = newest_revision(tx).await? + 1;
+    // The other half of that rule: this live version wins over tombstones that do not name it.
+    let mut learned = false;
+    for tombstone in remaining.iter().filter(|v| v.id.deleted && !me.deleted) {
+        replaced.push(tombstone);
+        note(&mut ancestors, tombstone.id.clone());
+        learned = true;
+    }
+    let conflict = remaining
+        .iter()
+        .any(|v| !v.conflict && !replaced.iter().any(|gone| gone.revision == v.revision));
     for version in replaced.iter().copied().chain(same) {
+        if !is_same(version) {
+            note(&mut ancestors, version.id.clone());
+        }
+        for ancestor in &version.supersedes {
+            learned |= is_same(version) && !covers(&ancestors, ancestor, &[]);
+            note(&mut ancestors, ancestor.clone());
+        }
         sqlx::query("DELETE FROM agent_memory WHERE revision = ?")
             .bind(version.revision)
             .execute(&mut **tx)
             .await?;
     }
-    for sha in &ancestors {
-        let hlc = replaced
-            .iter()
-            .filter(|v| v.sha == *sha)
-            .map(|v| v.hlc.as_str())
-            .fold(row.hlc.as_str(), Ord::max);
-        sqlx::query(
-            "INSERT INTO agent_memory_lineage
-                (group_id, harness, identity_key, kind, row_key, content_sha256, hlc)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT DO UPDATE SET hlc = MAX(hlc, excluded.hlc)",
-        )
-        .bind(scope.group)
-        .bind(scope.harness)
-        .bind(&row.id.identity_key)
-        .bind(&row.id.kind)
-        .bind(&row.id.key)
-        .bind(sha)
-        .bind(hlc)
-        .execute(&mut **tx)
-        .await?;
-    }
-    let supersedes = serde_json::to_string(&ancestors)
-        .map_err(|_| HubError::message("an agent memory lineage does not serialize"))?;
+    ancestors.truncate(MAX_SUPERSEDES);
+    add_lineage(tx, scope, &row.id, &ancestors).await?;
+    let version = Ancestor {
+        hlc: same.map_or(&me.hlc, |same| (&same.id.hlc).max(&me.hlc)).clone(),
+        ..me
+    };
+    let holds = local.as_ref().and_then(|local| local.holds.as_ref());
+    let given = exported || (!version.deleted && holds == Some(&version.content_sha256));
+    let revision = newest_revision(tx).await? + 1;
     sqlx::query(
         "INSERT INTO agent_memory
             (group_id, harness, identity_key, kind, row_key, content_sha256, deleted, content,
-             parent_sha256, supersedes, origin_machine, hlc, conflict, local_state, base_sha256,
-             revision, received_from)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             parent_sha256, supersedes, origin_machine, hlc, conflict, local_state, revision,
+             received_from)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(scope.group)
     .bind(scope.harness)
     .bind(&row.id.identity_key)
     .bind(&row.id.kind)
     .bind(&row.id.key)
-    .bind(&row.content_sha256)
-    .bind(row.deleted)
+    .bind(&version.content_sha256)
+    .bind(version.deleted)
     .bind(&row.content)
     .bind(&row.parent_sha256)
-    .bind(&supersedes)
+    .bind(ancestors_json(&ancestors)?)
     .bind(&row.origin_machine)
-    .bind(&row.hlc)
-    .bind(heads)
-    .bind(state)
-    .bind(&base)
+    .bind(&version.hlc)
+    .bind(conflict)
+    .bind(if given { OFFERED } else { PENDING })
     .bind(revision)
     .bind(match source {
-        Source::Harness => None,
-        Source::Peer(peer) => Some(peer),
+        Source::Peer(peer) if !learned => Some(peer),
+        _ => None,
     })
     .execute(&mut **tx)
     .await?;
+    if exported {
+        save_exported(tx, scope, row, version).await?;
+    } else if let Some(mut local) = local.filter(|_| given) {
+        note(&mut local.contained, version);
+        save_local(tx, scope, &row.id, &local).await?;
+    }
     Ok(Merged::Stored)
+}
+
+/// The harness holds exactly `version` now, whose ancestors the store has.
+async fn save_exported(
+    tx: &mut Tx,
+    scope: Scope<'_>,
+    row: &AgentMemoryRow,
+    version: Ancestor,
+) -> Result<()> {
+    let local = Local {
+        holds: (!version.deleted).then(|| version.content_sha256.clone()),
+        contained: vec![version],
+    };
+    save_local(tx, scope, &row.id, &local).await
 }
 
 /// What this machine shared in groups other than the one it is in now. A machine that changes its
 /// bot keeps one local memory per harness, so without this the next group would receive the rows
 /// of the last one:
 ///
-/// - a memory another group's rows name here is left alone in both directions, and
+/// - a memory another group's harness here had is left alone in both directions,
 /// - when another group exported an identity after this one did, whatever that harness holds that
-///   this group does not know was written or merged there, so it is withheld for good.
+///   this group does not know was written or merged there, so it is withheld for good, and
+/// - a memory the harness took over from another identity of this machine ([`AgentExport::shared_with`])
+///   is withheld when that one would be, or while that one was not exported in this group since.
+///
+/// Rather too much is withheld than a memory leaked; [`summary`] counts it.
 #[derive(Debug, Clone, Default)]
 pub struct ForeignMemory {
     keys: BTreeSet<(String, AgentMemoryKey)>,
@@ -468,8 +725,8 @@ impl ForeignMemory {
     /// Adds what `store` records of groups other than `group`.
     pub async fn add(&mut self, store: &MemoryStore, group: &SupervisorId) -> Result<()> {
         let keys: Vec<(String, String, String, String)> = sqlx::query_as(
-            "SELECT DISTINCT harness, identity_key, kind, row_key FROM agent_memory
-              WHERE group_id <> ? AND local_state IN ('held', 'offered')",
+            "SELECT DISTINCT harness, identity_key, kind, row_key FROM agent_memory_local
+              WHERE group_id <> ?",
         )
         .bind(group.as_str())
         .fetch_all(store.pool())
@@ -516,7 +773,10 @@ impl ForeignMemory {
 pub struct AgentExport {
     /// Where the next export resumes.
     pub cursor: String,
+    /// A row's `supersedes` names versions the harness merged into it since the last export.
     pub rows: Vec<AgentMemoryRow>,
+    /// Rows whose memory came from, or is shared with, other identities on this machine.
+    pub shared_with: BTreeMap<AgentMemoryKey, Vec<String>>,
 }
 
 /// What [`append_export`] did with the rows.
@@ -564,32 +824,43 @@ pub async fn append_export(
     };
     let mut report = AppendReport::default();
     let mut tx = store.pool().begin_write().await?;
-    let epoch: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(epoch), 0) FROM agent_memory_exports
-          WHERE group_id = ? AND harness = ? AND identity_key = ?",
+    let epochs: BTreeMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+        "SELECT identity_key, epoch FROM agent_memory_exports
+          WHERE group_id = ? AND harness = ?",
     )
     .bind(scope.group)
     .bind(harness)
-    .bind(identity)
-    .fetch_one(&mut *tx)
-    .await?;
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    let epoch_of = |identity: &str| epochs.get(identity).copied().unwrap_or_default();
+    let epoch = epoch_of(identity);
     let foreign_epoch = foreign.epoch(harness, identity);
     let from_another_group = foreign_epoch > epoch;
-    let mut withheld = withheld_keys(&mut tx, scope, identity).await?;
+    let mut withheld = withheld_keys(&mut tx, scope).await?;
     for row in &export.rows {
         if row.id.identity_key != identity || row.check().is_err() {
             report.refused += 1;
             continue;
         }
-        if foreign.names(harness, &row.id) || withheld.contains(&row.id) {
+        if withheld.contains(&row.id) {
             report.withheld += 1;
             continue;
         }
-        if from_another_group
-            && !versions_of(&mut tx, scope, &row.id)
-                .await?
-                .iter()
-                .any(Version::known_here)
+        let taken_over = export.shared_with.get(&row.id).into_iter().flatten();
+        let from_foreign_identity = taken_over.into_iter().any(|source| {
+            let there = AgentMemoryKey {
+                identity_key: source.clone(),
+                ..row.id.clone()
+            };
+            foreign.names(harness, &there)
+                || withheld.contains(&there)
+                || foreign.epoch(harness, source) > epoch_of(source)
+        });
+        if from_foreign_identity
+            || foreign.names(harness, &row.id)
+            || (from_another_group && local_of(&mut tx, scope, &row.id).await?.is_none())
         {
             sqlx::query(
                 "INSERT INTO agent_memory_withheld
@@ -631,24 +902,19 @@ pub async fn append_export(
     Ok(report)
 }
 
-async fn withheld_keys(
-    tx: &mut Tx,
-    scope: Scope<'_>,
-    identity: &str,
-) -> Result<BTreeSet<AgentMemoryKey>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT kind, row_key FROM agent_memory_withheld
-          WHERE group_id = ? AND harness = ? AND identity_key = ?",
+async fn withheld_keys(tx: &mut Tx, scope: Scope<'_>) -> Result<BTreeSet<AgentMemoryKey>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT identity_key, kind, row_key FROM agent_memory_withheld
+          WHERE group_id = ? AND harness = ?",
     )
     .bind(scope.group)
     .bind(scope.harness)
-    .bind(identity)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(kind, key)| AgentMemoryKey {
-            identity_key: identity.to_owned(),
+        .map(|(identity_key, kind, key)| AgentMemoryKey {
+            identity_key,
             kind,
             key,
         })
@@ -668,16 +934,14 @@ type FullRow = (
     String,
     i64,
     Option<String>,
-    Option<String>,
 );
 
 const SELECT_ROW: &str = "SELECT identity_key, kind, row_key, content, content_sha256,
-        parent_sha256, deleted, origin_machine, hlc, supersedes, revision, received_from,
-        base_sha256
+        parent_sha256, deleted, origin_machine, hlc, supersedes, revision, received_from
    FROM agent_memory";
 
-/// A stored version with the peer it came from and the base its harness holds.
-fn split_row(row: FullRow) -> Result<(AgentMemoryRow, Option<String>, Option<String>)> {
+/// A stored version with the peer it came from.
+fn split_row(row: FullRow) -> Result<(AgentMemoryRow, Option<String>)> {
     Ok((
         AgentMemoryRow {
             id: AgentMemoryKey {
@@ -691,18 +955,18 @@ fn split_row(row: FullRow) -> Result<(AgentMemoryRow, Option<String>, Option<Str
             deleted: row.6,
             origin_machine: row.7,
             hlc: row.8,
-            supersedes: parse_supersedes(&row.9)?,
+            supersedes: parse_ancestors(&row.9)?,
             revision: row.10,
         },
         row.11,
-        row.12,
     ))
 }
 
 /// The next versions of `identity` this machine's harness has not been given, oldest first, one of
-/// each memory at a time and at most `max_bytes` of content (one row at least). `parent_sha256` names the version that harness
-/// holds when the row replaces it, so an edit that crossed several machines still applies as one.
-/// Rows of memories that belong to another group here stay pending.
+/// each memory at a time and at most `max_bytes` of content (one row at least). `parent_sha256`
+/// names the content the harness holds when the row replaces it, so an edit that crossed several
+/// machines still applies as one, and a tombstone names that content as the one it deletes. A row
+/// that does not replace it names no parent. Rows of memories that belong to another group here stay pending.
 pub async fn pending_rows(
     store: &MemoryStore,
     group: &SupervisorId,
@@ -716,7 +980,7 @@ pub async fn pending_rows(
         harness,
     };
     let mut tx = store.pool().begin().await?;
-    let withheld = withheld_keys(&mut tx, scope, identity).await?;
+    let withheld = withheld_keys(&mut tx, scope).await?;
     let waiting: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT kind, row_key, revision FROM agent_memory
           WHERE group_id = ? AND harness = ? AND identity_key = ? AND local_state = 'pending'
@@ -745,13 +1009,35 @@ pub async fn pending_rows(
             .bind(revision)
             .fetch_one(&mut *tx)
             .await?;
-        let (mut row, _, base) = split_row(row)?;
+        let (mut row, _) = split_row(row)?;
         bytes += row.content.len();
         if !rows.is_empty() && bytes > max_bytes {
             break;
         }
-        if base.is_some() {
-            row.parent_sha256 = base;
+        let local = local_of(&mut tx, scope, &row.id).await?.unwrap_or_default();
+        if let Some(holds) = local.holds {
+            let hlc = local
+                .contained
+                .iter()
+                .find(|version| !version.deleted && version.content_sha256 == holds)
+                .map(|version| version.hlc.clone())
+                .unwrap_or_default();
+            let held = Ancestor {
+                content_sha256: holds,
+                deleted: false,
+                hlc,
+            };
+            let live = versions_of(&mut tx, scope, &row.id)
+                .await?
+                .iter()
+                .any(|version| version.id.names(&held));
+            let replaces = !live
+                && (row.parent_sha256.as_ref() == Some(&held.content_sha256)
+                    || covers(&row.supersedes, &held, &[]));
+            if replaces && row.deleted {
+                row.content_sha256.clone_from(&held.content_sha256);
+            }
+            row.parent_sha256 = replaces.then_some(held.content_sha256);
         }
         rows.push(row);
     }
@@ -760,21 +1046,23 @@ pub async fn pending_rows(
 }
 
 /// What a harness did with a row it was given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowOutcome {
-    /// The row is its content now.
-    Held,
-    /// It merged the row or kept it beside its own content.
-    Kept,
-    /// It kept both, and the version with the greater hash is its content for this key (a rule
-    /// that needs no word between machines).
-    GreaterHashHeld,
-    /// It does not take the row.
+    /// It looked at the row.
+    Landed {
+        /// The hash of the content it holds for the memory now, whichever that is; `None` when it
+        /// holds none.
+        holds: Option<String>,
+        /// Whether that takes the row into account: it is the row, was merged with it, or came
+        /// after it. `false`: the row was left out or only kept beside it, so what the harness
+        /// writes next does not replace the row.
+        contains: bool,
+    },
+    /// It did not take the row; it is offered again later.
     Refused,
 }
 
-/// Records what this machine's harness did with rows of [`pending_rows`], by their revision. A
-/// version replaced in the meantime is gone and is passed over.
+/// Records what this machine's harness did with rows of [`pending_rows`], by their revision.
 pub async fn record_outcomes(
     store: &MemoryStore,
     group: &SupervisorId,
@@ -787,37 +1075,54 @@ pub async fn record_outcomes(
     };
     let mut tx = store.pool().begin_write().await?;
     for (row, outcome) in outcomes {
-        let takes_over = match outcome {
-            RowOutcome::Held => true,
-            RowOutcome::GreaterHashHeld => versions_of(&mut tx, scope, &row.id)
-                .await?
+        let versions = versions_of(&mut tx, scope, &row.id).await?;
+        // Replaced in the meantime: what the harness did with it still says what it holds.
+        let given = versions.iter().find(|v| v.revision == row.revision);
+        let RowOutcome::Landed { holds, contains } = outcome else {
+            if let Some(given) = given {
+                set_state(&mut tx, given.revision, REFUSED).await?;
+            }
+            continue;
+        };
+        if let Some(given) = given {
+            set_state(&mut tx, given.revision, OFFERED).await?;
+        }
+        let mut local = local_of(&mut tx, scope, &row.id).await?.unwrap_or_default();
+        local.holds.clone_from(holds);
+        if *contains {
+            note(
+                &mut local.contained,
+                given.map_or_else(|| row.version(), |given| given.id.clone()),
+            );
+        }
+        let extra = local.contained.len().saturating_sub(MAX_SUPERSEDES);
+        local.contained.drain(..extra);
+        save_local(&mut tx, scope, &row.id, &local).await?;
+
+        // The harness settled a conflict without writing anything new: it holds one version and
+        // that contains others. Two machines may settle it each their own way, so only a version
+        // with a greater hash takes another in.
+        let held = versions
+            .iter()
+            .find(|v| !v.id.deleted && Some(&v.id.content_sha256) == holds.as_ref());
+        if let Some(held) = held {
+            let settled: Vec<&Version> = versions
                 .iter()
-                .all(|v| v.state != HELD || v.sha < row.content_sha256),
-            RowOutcome::Kept | RowOutcome::Refused => false,
-        };
-        let state = match outcome {
-            RowOutcome::Held | RowOutcome::GreaterHashHeld | RowOutcome::Kept => OFFERED,
-            RowOutcome::Refused => REFUSED,
-        };
-        let updated = sqlx::query(
-            "UPDATE agent_memory SET local_state = ?
-              WHERE group_id = ? AND harness = ? AND revision = ? AND local_state = 'pending'",
-        )
-        .bind(state)
-        .bind(scope.group)
-        .bind(harness)
-        .bind(row.revision)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() > 0 && takes_over {
-            hold(&mut tx, scope, &row.id, row.revision).await?;
+                .filter(|v| {
+                    v.id.content_sha256 < held.id.content_sha256
+                        && covers(&local.contained, &v.id, &v.supersedes)
+                })
+                .collect();
+            if !settled.is_empty() {
+                absorb(&mut tx, scope, &row.id, held, &settled, &[]).await?;
+            }
         }
     }
     tx.commit().await?;
     Ok(())
 }
 
-/// Offers rows a harness refused once more (a new start may have a harness that takes them).
+/// Offers rows a harness refused once more (a locked recall bank, a new version).
 pub async fn retry_refused(store: &MemoryStore, group: &SupervisorId, harness: &str) -> Result<()> {
     sqlx::query(
         "UPDATE agent_memory SET local_state = 'pending'
@@ -967,7 +1272,7 @@ async fn page_for(
         .await?;
         let last = (batch.len() as i64) < SCAN_ROWS;
         for row in batch {
-            let (row, received_from, _) = split_row(row)?;
+            let (row, received_from) = split_row(row)?;
             if received_from.as_deref() == Some(peer) || looks_like_secret(&row.content) {
                 through = row.revision;
                 continue;

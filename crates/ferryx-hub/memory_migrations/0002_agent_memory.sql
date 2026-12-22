@@ -13,16 +13,15 @@ CREATE TABLE IF NOT EXISTS agent_memory (
     deleted INTEGER NOT NULL DEFAULT 0,
     content TEXT NOT NULL,
     parent_sha256 TEXT,
-    -- JSON array of the content hashes this version replaces, across every machine it passed.
+    -- JSON array of the versions this one replaces ({contentSha256, deleted, hlc}), across every
+    -- machine it passed.
     supersedes TEXT NOT NULL DEFAULT '[]',
     origin_machine TEXT NOT NULL,
     hlc TEXT NOT NULL,
     conflict INTEGER NOT NULL DEFAULT 0,
-    -- What the local harness knows of this version: 'pending' (not handed over yet), 'offered'
-    -- (handed over and kept beside its own), 'held' (its current content) or 'refused'.
-    local_state TEXT NOT NULL CHECK(local_state IN ('pending', 'offered', 'held', 'refused')),
-    -- The version the local harness holds that this one replaces: the parent it is handed with.
-    base_sha256 TEXT,
+    -- Whether the local harness was handed this version: 'pending' (not yet), 'offered' (it was,
+    -- or it wrote it) or 'refused'. What it holds is in agent_memory_local.
+    local_state TEXT NOT NULL CHECK(local_state IN ('pending', 'offered', 'refused')),
     revision INTEGER NOT NULL,
     received_from TEXT,
     PRIMARY KEY (group_id, harness, identity_key, kind, row_key, content_sha256, deleted)
@@ -34,7 +33,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_memory_head
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_memory_revision
     ON agent_memory(revision ASC);
 
--- Content hashes a stored version replaced, so an older copy that arrives late is recognized.
+-- What the local harness has of a memory: the hash of its content (NULL: none) and, as a JSON array
+-- like supersedes, the versions that content contains. Only those are ancestors of its next export.
+CREATE TABLE IF NOT EXISTS agent_memory_local (
+    group_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    identity_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    row_key TEXT NOT NULL,
+    holds_sha256 TEXT,
+    contained TEXT NOT NULL,
+    PRIMARY KEY (group_id, harness, identity_key, kind, row_key)
+);
+
+-- Versions a stored version replaced, so an older copy that arrives late is recognized. `hlc` is
+-- that of the latest replaced version with this content.
 CREATE TABLE IF NOT EXISTS agent_memory_lineage (
     group_id TEXT NOT NULL,
     harness TEXT NOT NULL,
@@ -42,8 +55,9 @@ CREATE TABLE IF NOT EXISTS agent_memory_lineage (
     kind TEXT NOT NULL,
     row_key TEXT NOT NULL,
     content_sha256 TEXT NOT NULL,
+    deleted INTEGER NOT NULL,
     hlc TEXT NOT NULL,
-    PRIMARY KEY (group_id, harness, identity_key, kind, row_key, content_sha256)
+    PRIMARY KEY (group_id, harness, identity_key, kind, row_key, content_sha256, deleted)
 );
 
 -- Local memories that were on this machine under another group: never exchanged in this one.
