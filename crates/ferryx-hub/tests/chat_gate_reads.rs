@@ -112,7 +112,7 @@ fn only_a_confirmed_token_of_the_active_bot_posts() {
             tracker_token: "t".into(),
             owner_route: None,
         };
-        let session = SessionKey::new("slack", None::<String>, "C1", None, "cron");
+        let session = SessionKey::new("slack", None::<String>, "C1", None::<String>, "cron");
 
         // Unconfirmed: the reply stays queued and `ferryx-cli mcp` posts nothing.
         assert!(ferryx_hub::secret_from_env("SLACK_BOT_TOKEN").is_none());
