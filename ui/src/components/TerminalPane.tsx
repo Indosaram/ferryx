@@ -890,11 +890,12 @@ export function TerminalPane({
                 ) : isRecoveryExited ? (
                   <>
                     <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground">The remote owner confirmed this session exited.</p>
-                    {onOpenNewShell && canReplaceShellSession(session) ? (
+                    {onOpenNewShell && (canReplaceShellSession(session) || session.backendSessionId === null) ? (
                       <Button
                         type="button"
                         size="sm"
                         variant="secondary"
+                        disabled={pendingLocal}
                         aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"

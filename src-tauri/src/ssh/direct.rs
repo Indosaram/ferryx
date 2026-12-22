@@ -2,6 +2,7 @@
 use super::{SshAuthMethod, SshHost};
 use crate::ipc::{IpcError, IpcErrorCode};
 use crate::terminal::shell::ShellCommandPlan;
+pub use ferryx_foundation::util::quote_posix;
 use std::process::Stdio;
 use std::time::Duration;
 #[cfg(not(windows))]
@@ -137,10 +138,6 @@ pub fn validate_remote_path(path: &str) -> Result<(), IpcError> {
         ));
     }
     Ok(())
-}
-
-pub fn quote_posix(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// `local-split-qa` only: the known_hosts file of the QA harness's private sshd. Production builds

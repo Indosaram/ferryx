@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-// Mirrors `CanonicalProvider` in `src-tauri/src/scoped_contracts.rs`; every entry has a history
+// Mirrors `CanonicalProvider` in `crates/ferryx-foundation/src/scoped_contracts.rs`; every entry has a history
 // root in `provider_history_roots` and a reader in `ferryx_scope/history/`.
 export const AGENT_HISTORY_PROVIDERS = [
   "claude",

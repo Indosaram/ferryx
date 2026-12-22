@@ -1229,7 +1229,16 @@ async fn dispatch_with_runtime(
 ) -> Result<serde_json::Value, ScopeError> {
     match op {
         AgentControlOp::List => {
-            let ids = state.session_backend.list_sessions().await;
+            // Paired-host proxy sessions (`daemon-session:*`) mirror panes owned by another
+            // machine that already reports them in the fleet under its own host id; listing
+            // proxies here would surface every paired pane twice in the panel and Inbox.
+            let ids: Vec<String> = state
+                .session_backend
+                .list_sessions()
+                .await
+                .into_iter()
+                .filter(|id| !crate::terminal::paired_runtime::Runtime::owns(id))
+                .collect();
             let entries: Vec<serde_json::Value> = stream::iter(ids)
                 .map(|id| async move {
                     match observe_with_line(state, &id).await {
@@ -4981,7 +4990,7 @@ mod tests {
     fn a_multi_select_card_has_no_desktop_view_and_a_single_choice_card_does() {
         let multi = reference_prompts::detect_reference_prompt(
             "claude",
-            include_str!("reference_chat/fixtures/claude/prompt/question-tabs-multiselect.screen"),
+            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question-tabs-multiselect.screen"),
         )
         .expect("the multi-select fixture is a card");
         assert!(multi.multi_select);
@@ -4989,7 +4998,9 @@ mod tests {
 
         let single = reference_prompts::detect_reference_prompt(
             "claude",
-            include_str!("reference_chat/fixtures/claude/prompt/question.screen"),
+            include_str!(
+                "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+            ),
         )
         .expect("the question fixture is a card");
         assert!(!single.multi_select);
@@ -5688,6 +5699,29 @@ mod tests {
         .await
         .expect("read");
         assert!(read["session"].get("lastAssistantLine").is_some(), "{read}");
+    }
+
+    #[tokio::test]
+    async fn list_excludes_paired_proxy_sessions() {
+        let proxy_id = "daemon-session:paired-proxy-1";
+        let (_proxy_backend, proxy_state) = pane(proxy_id, CLAUDE_APPROVAL);
+        let listed_proxy = handle(&proxy_state, AgentControlOp::List)
+            .await
+            .expect("list");
+        let proxy_sessions = listed_proxy["sessions"].as_array().expect("sessions array");
+        assert!(
+            proxy_sessions.is_empty(),
+            "paired proxy sessions must not appear in local AgentControlOp::List: {listed_proxy}"
+        );
+
+        let local_id = "local-pane-1";
+        let (_local_backend, local_state) = pane(local_id, CLAUDE_APPROVAL);
+        let listed_local = handle(&local_state, AgentControlOp::List)
+            .await
+            .expect("list");
+        let local_sessions = listed_local["sessions"].as_array().expect("sessions array");
+        assert_eq!(local_sessions.len(), 1, "{listed_local}");
+        assert_eq!(local_sessions[0]["sessionId"], local_id);
     }
 
     fn reading(
@@ -6984,8 +7018,9 @@ mod tests {
         }
     }
 
-    const CLAUDE_APPROVAL: &str =
-        include_str!("reference_chat/fixtures/claude/prompt/approval-command.screen");
+    const CLAUDE_APPROVAL: &str = include_str!(
+        "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     /// A finished Claude turn that fits the 100x30 test pane whole: user echo, reply, timing line,
     /// input box and footer.
     const CLAUDE_TURN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
@@ -8399,7 +8434,8 @@ mod tests {
         assert!(!tail["events"].as_array().unwrap().is_empty());
     }
 
-    const CODEX_APPROVAL: &str = include_str!("reference_chat/fixtures/codex/approval-command.txt");
+    const CODEX_APPROVAL: &str =
+        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/approval-command.txt");
 
     /// A Slack approval click answers the card that is on the pane. The click carries the
     /// prompt id and the screen revision the owner saw, and the answer goes through the
@@ -8449,7 +8485,8 @@ mod tests {
         }
     }
 
-    const CODEX_MENU: &str = include_str!("reference_chat/fixtures/codex/menu.txt");
+    const CODEX_MENU: &str =
+        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/menu.txt");
 
     async fn desktop_prompt(
         state: &Arc<RemoteGatewayState>,
@@ -9109,8 +9146,9 @@ mod tests {
         );
     }
 
-    const CLAUDE_QUESTION: &str =
-        include_str!("reference_chat/fixtures/claude/prompt/question.screen");
+    const CLAUDE_QUESTION: &str = include_str!(
+        "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+    );
 
     /// Answer the claude question card, which takes typed text on its "Type something." row,
     /// with `text`. Each call is its own pane, so the single-use ledger never decides it.

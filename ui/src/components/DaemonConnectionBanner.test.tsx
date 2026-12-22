@@ -12,7 +12,7 @@ import {
 } from "./DaemonConnectionBanner";
 
 function daemonConnectionErrorCodes(): string[] {
-  const source = readFileSync(resolve(process.cwd(), "../src-tauri/src/ipc/error.rs"), "utf8");
+  const source = readFileSync(resolve(process.cwd(), "../crates/ferryx-foundation/src/ipc_error.rs"), "utf8");
   const body = source.slice(source.indexOf("pub enum IpcErrorCode {"));
   const variants = body.slice(0, body.indexOf("\n}")).match(/^\s{4}([A-Z][A-Za-z0-9]*),/gm) ?? [];
   return variants

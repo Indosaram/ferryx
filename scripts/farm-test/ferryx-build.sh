@@ -4,7 +4,12 @@ set -euo pipefail
 # shellcheck source=lib.sh
 source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
-need_tools curl unzip git xz
+if [ "$(os)" = windows ]; then
+  need_tools curl git
+else
+  need_tools curl unzip git xz
+fi
+ensure_windows_toolchain_env
 ensure_rustup
 ensure_bun
 ensure_zig 0.17.0
@@ -19,6 +24,10 @@ fi
 bun install --frozen-lockfile || bun install
 bun install --cwd ui --frozen-lockfile || bun install --cwd ui
 bun run --cwd ui build
+if [ "$(os)" != linux ]; then
+  bun scripts/fetch-ffmpeg.mjs
+  ensure_windows_toolchain_env
+fi
 if [ "$BUILD_PROFILE" = release ]; then
   cargo build --manifest-path src-tauri/Cargo.toml --release -j "$(build_jobs)"; out=src-tauri/target/release
 else

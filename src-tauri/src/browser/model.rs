@@ -404,6 +404,12 @@ pub struct BrowserShortcutRequestedPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BrowserPageFocusedPayload {
+    pub browser_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BrowserElementPickedPayload {
     pub browser_id: String,
 }

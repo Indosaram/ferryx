@@ -79,7 +79,7 @@ import {
   handleWorktreeDeletedForBrowsers,
   resolveBrowserTabSwitch,
 } from "./lib/worktreeBrowserBridge";
-import { browserStore, selectActiveBrowserId, useBrowserStore } from "./state/browserStore";
+import { browserStore, selectFocusedBrowserId, useBrowserStore } from "./state/browserStore";
 import {
   BROWSER_MODE_SHORTCUT_EVENT,
   MahoBrowserMiniPane,
@@ -92,7 +92,7 @@ import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentCont
 import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
 import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
 import { safeRandomUUID } from "./lib/uuid";
-import { activateMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
+import { activateMahoTab, landOnMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
 import { loadRevealOnWorktreeCreate, loadSidebarShowWorktrees, useGeneralSettings } from "./lib/generalSettings";
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
@@ -1269,6 +1269,15 @@ function selectLocalWorkspacesAttention(
     const tabBySessionId = new Map<string, WorkspaceTab>();
     const allTabs: WorkspaceTab[] = [];
     const tabsWithActivity = new Set<string>();
+    const resolveRefBackendId = (sid: string, raw: string | null | undefined): string | null => {
+      const published = publishableBackendSessionId(raw);
+      if (!published) return null;
+      if (isPairedProxySessionId(published) && sid.startsWith("layout-sync:")) {
+        const remoteId = sid.slice("layout-sync:".length);
+        if (remoteId) return remoteId;
+      }
+      return published;
+    };
     for (const ownerLayout of [wsState.layout, ...Object.values(wsState.worktreeLayouts ?? {})]) {
       if (!ownerLayout) continue;
       for (const tab of ownerLayout.tabs ?? []) {
@@ -1278,14 +1287,14 @@ function selectLocalWorkspacesAttention(
         for (const sid of leafSessionIds) {
           if (sid && !tabBySessionId.has(sid)) tabBySessionId.set(sid, tab);
           if (sid) {
-            const backendId = publishableBackendSessionId(wsState.sessions?.[sid]?.backendSessionId);
+            const backendId = resolveRefBackendId(sid, wsState.sessions?.[sid]?.backendSessionId);
             const hasDaemonStatus = Boolean(backendId && views.sessionStatus.sessionsByRef.has(`${hostId}:${backendId}`));
             if (wsState.activityBySessionId?.[sid] || hasDaemonStatus) tabsWithActivity.add(tab.id);
           }
         }
         if ("sessionId" in tab && tab.sessionId) {
           if (!tabBySessionId.has(tab.sessionId)) tabBySessionId.set(tab.sessionId, tab);
-          const backendId = publishableBackendSessionId(wsState.sessions?.[tab.sessionId]?.backendSessionId);
+          const backendId = resolveRefBackendId(tab.sessionId, wsState.sessions?.[tab.sessionId]?.backendSessionId);
           const hasDaemonStatus = Boolean(backendId && views.sessionStatus.sessionsByRef.has(`${hostId}:${backendId}`));
           if (wsState.activityBySessionId?.[tab.sessionId] || hasDaemonStatus) tabsWithActivity.add(tab.id);
         }
@@ -1298,7 +1307,7 @@ function selectLocalWorkspacesAttention(
       const tab = tabBySessionId.get(sessionId);
       const worktreePath = session.worktreePath ?? session.cwd ?? null;
       const worktree = worktreePath ? worktreesByPath.get(worktreePath) : undefined;
-      const backendSessionId = publishableBackendSessionId(session.backendSessionId) ?? null;
+      const backendSessionId = resolveRefBackendId(sessionId, session.backendSessionId);
       const sessionRef = backendSessionId ? `${hostId}:${backendSessionId}` : null;
       const daemonTitle = sessionRef ? views.sessionStatus.sessionsByRef.get(sessionRef)?.title?.trim() || undefined : undefined;
       const title = (wsState.activityBySessionId?.[sessionId]?.title?.trim() || undefined)
@@ -1645,7 +1654,7 @@ function routeActionToBrowserMode(action: string, mode: ActivityMode): boolean {
 /** App-focused Cmd/Ctrl+D in Browser mode bookmarks the Maho tab on screen, the same as the
  * page-focused chord; the Maho pane (minimal chrome) answers the bookmark event itself. */
 function bookmarkActiveMahoTab(): void {
-  const browserId = selectActiveBrowserId(browserStore.getState());
+  const browserId = selectFocusedBrowserId(browserStore.getState());
   if (!browserId) return;
   window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, {
     detail: { browserId, action: "bookmark-page" },
@@ -2967,7 +2976,7 @@ function WorkspaceApp({
           });
           await persistSessionStrict(activeProject.workspaceId, activeProject.repoRoot, nextState);
         },
-      }, { clearAgent: isAgent }).then(() => undefined);
+      }, { clearAgent: isAgent, allowSshEscape: true }).then(() => undefined);
     },
     [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict],
   );
@@ -5984,9 +5993,7 @@ function WorkspaceApp({
   /** Context menu "Open in Browser fullscreen": the same browserId, no reload. */
   const handleOpenBrowserFullscreen = useCallback(
     (browserId: string) => {
-      const tab = browserStore.getState().tabs[browserId];
-      browserStore.touch(browserId);
-      if (tab) browserStore.setActiveSpace(tab.spaceId);
+      landOnMahoTab(browserStore, browserId);
       selectActivityMode("browser");
     },
     [selectActivityMode],
@@ -6019,9 +6026,10 @@ function WorkspaceApp({
 
   const handleReloadBrowserTab = useCallback(
     (tabId: string, browserId?: string, options?: BrowserReloadOptions) => {
-      void reloadBrowserTab(tabId, browserId, options).catch(reportRuntimeError);
+      // The pane that asked shows its own reload failure, so the rejection goes back to it.
+      return reloadBrowserTab(tabId, browserId, options);
     },
-    [reloadBrowserTab, reportRuntimeError],
+    [reloadBrowserTab],
   );
 
   const handleSplitPane = useCallback(
@@ -7012,6 +7020,9 @@ function WorkspaceApp({
     selectActivityMode,
   ]);
 
+  const hasActiveWorkspaceBrowser = state.layout.tabs.some((tab) => tab.kind === "browser")
+    || Object.values(state.layout.layoutsByTabId ?? {}).some((layout) =>
+      Object.values(layout?.contentsByLeafId ?? {}).some((content) => content?.kind === "browser"));
   const activeShortcutTab = state.layout.tabs.find((tab) => tab.id === state.layout.activeTabId) ?? null;
   const shortcutLayout = activeShortcutTab ? state.layout.layoutsByTabId?.[activeShortcutTab.id] : undefined;
   const shortcutLeafId = shortcutLayout?.activeLeafId ?? (shortcutLayout ? collectLeafIds(shortcutLayout.root)[0] : undefined);
@@ -7020,8 +7031,8 @@ function WorkspaceApp({
   const layoutBrowserId = shortcutContent
     ? shortcutContent.kind === "browser" ? shortcutContent.browser?.browserId ?? shortcutContent.browserId : undefined
     : activeShortcutTab?.kind === "browser" ? activeShortcutTab.browserId : undefined;
-  // The Maho tab on screen in Browser mode. Also the agent chip's notion of the visible tab.
-  const visibleBrowserId = useBrowserStore((snapshot) => selectActiveBrowserId(snapshot), browserStore);
+  // The Maho tab on screen in Browser mode (focused pane when split). Also the agent chip's notion of the visible tab.
+  const visibleBrowserId = useBrowserStore((snapshot) => selectFocusedBrowserId(snapshot), browserStore);
   // Browser mode hides the worktree layout behind the Maho tab, so app-focused browser chords
   // (history, pick, suggestions, reader, reload, zoom, ...) act on that tab, the same as the
   // page-focused ones; elsewhere they act on the layout's focused browser pane.
@@ -7060,6 +7071,12 @@ function WorkspaceApp({
     void onBrowserShortcutRequested((payload) => {
       if (activeRemoteHostRef.current) return;
       const action = payload.action;
+      if (activityModeRef.current === "browser" && payload.browserId) {
+        const current = browserStore.getState();
+        if (current.tabs[payload.browserId] && current.miniBrowserId !== payload.browserId) {
+          browserStore.focusSplitPane(payload.browserId);
+        }
+      }
       // In Browser mode the tab chords belong to the Maho tabs on screen, never to the hidden
       // worktree layout (a page-focused Cmd+W must not close a terminal pane), and layout-only
       // chords (split, new terminal, Cmd+1..9) are dropped instead of changing the hidden layout.
@@ -7068,7 +7085,7 @@ function WorkspaceApp({
       if (mahoAction) {
         if (isBrowserModeBlockedByModal()) return;
         window.dispatchEvent(new CustomEvent<BrowserModeShortcutDetail>(BROWSER_MODE_SHORTCUT_EVENT, {
-          detail: { action: mahoAction },
+          detail: { action: mahoAction, ...(payload.browserId ? { browserId: payload.browserId } : {}) },
         }));
         return;
       }
@@ -7564,6 +7581,7 @@ function WorkspaceApp({
     // A tab closed in Browser mode ends its session, so no worktree layout may keep (and persist)
     // a pane for it.
     onSessionClosed: (browserId) => dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId }),
+    onToggleSidebar: toggleSidebar,
     // The chip's Details reveals the Agent Tasks section, which lives in the drawer. Opening it
     // also persists the drawer, the way selecting a mode with a drawer does.
     onOpenDrawer: isSidebarOpen ? undefined : () => {
@@ -8064,7 +8082,10 @@ function WorkspaceApp({
           beside the terminal, in the same right split a worktree browser pane uses. Browser mode
           renders the mini inside its own canvas overlay instead, so one `browserId` is only ever
           on one surface. */}
-      <MahoBrowserMiniPane visible={workspaceSurfaceVisible} />
+      <MahoBrowserMiniPane
+        visible={workspaceSurfaceVisible}
+        onOpenInSpace={() => selectActivityMode("browser")}
+      />
 
       {mahoBrowser.canvas}
       {/* Mounted in every mode: switching to a worktree or the browser only hides the canvas, so a
@@ -8127,6 +8148,7 @@ function WorkspaceApp({
           }
         >
           <SettingsDialog open initialSection={settingsInitialSection} onClose={handleCloseSettings}
+            hasActiveWorkspaceBrowser={hasActiveWorkspaceBrowser}
             onOpenSshProject={handleOpenSshProject} onOpenMachineProject={handleOpenMachineProject}
             onOpenRemoteDesktop={handleOpenRemoteDesktop}
             remoteContext={settingsRemoteContext} globalHotkeyStatus={globalHotkeyStatus} />

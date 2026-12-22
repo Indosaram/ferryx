@@ -2376,8 +2376,9 @@ mod tests {
 
     #[test]
     fn a_prompt_on_the_screen_stays_blocked_through_the_quiet_timer() {
-        let screen =
-            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        let screen = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+        );
         let reading = classify_screen(None, 100, 30, screen, "", true);
         assert_eq!(reading.state, AgentControlState::Blocked);
         assert!(reading.prompt_id.is_some(), "the approval card has an id");

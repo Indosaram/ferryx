@@ -1,0 +1,35 @@
+[package]
+name = "ferryx-browser"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Browser stores, wire protocol and pure policy for Ferryx"
+license = "MIT"
+publish = false
+
+[dependencies]
+aes-gcm = "0.10.3"
+base64 = "0.23"
+chacha20poly1305 = "0.10"
+ferryx-foundation = { path = "../ferryx-foundation" }
+futures-util = "0.3"
+hmac = "=0.12.1"
+parking_lot = "0.12"
+rand = "0.8"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sha2 = "0.10"
+tempfile = "3.17"
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["sync", "time"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1.26", features = ["v4"] }
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
+
+[dev-dependencies]
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "test-util"] }
+
+[workspace]

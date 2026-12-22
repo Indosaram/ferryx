@@ -7,6 +7,10 @@ const host = vi.hoisted(() => ({
   emit: vi.fn(async () => {}),
   stateChanged: null as ((event: BrowserStateChangedPayload) => void) | null,
 }));
+const shellCaptured = vi.hoisted(() => ({
+  canvasProps: null as Record<string, unknown> | null,
+  sidebarProps: null as Record<string, unknown> | null,
+}));
 vi.mock("@tauri-apps/api/core", async (original) => ({
   ...(await original<typeof import("@tauri-apps/api/core")>()), invoke: host.invoke,
 }));
@@ -18,15 +22,42 @@ vi.mock("../../../lib/browserTauri", async (original) => ({
     return () => { host.stateChanged = null; };
   }),
 }));
-vi.mock("./BrowserModeCanvas", () => ({ BrowserModeCanvas: () => null }));
-vi.mock("./MahoBrowserSidebar", () => ({ MahoBrowserSidebar: () => null }));
+vi.mock("./BrowserModeCanvas", () => ({
+  BrowserModeCanvas: (props: Record<string, unknown>) => {
+    shellCaptured.canvasProps = props;
+    return null;
+  },
+}));
+// The mini card mounts a real `BrowserPane` otherwise; these cases are about the shell around it,
+// and the pane's own suite covers the native page surface.
+vi.mock("../../BrowserPane", () => ({ BrowserPane: () => null }));
+vi.mock("./MahoBrowserSidebar", () => ({
+  MahoBrowserSidebar: (props: Record<string, unknown>) => {
+    shellCaptured.sidebarProps = props;
+    return null;
+  },
+}));
 vi.mock("./mahoAutoArchive", () => ({ useBrowserAutoArchive: () => {} }));
 vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 
-import { BROWSER_MODE_SHORTCUT_EVENT, createMahoBrowserTab, useMahoBrowserShell } from "./MahoBrowserShell";
-import { onBrowserShortcutRequested, resolveCreateRequest, type BrowserShortcutRequestedPayload } from "../../../lib/browserTauri";
+import { isValidElement, type ReactElement } from "react";
+import {
+  BROWSER_MODE_SHORTCUT_EVENT,
+  MAHO_AGENT_PANEL_WIDTH,
+  MahoBrowserMiniPane,
+  createMahoBrowserTab,
+  openMiniBrowserTab,
+  useMahoBrowserShell,
+} from "./MahoBrowserShell";
+import { OPEN_SETTINGS_EVENT } from "../../../lib/browserExtensions";
+import { browserTabNavigation } from "../../../lib/browserTabNavigation";
+import { BROWSER_SHORTCUT_EVENT, onBrowserShortcutRequested, resolveCreateRequest, type BrowserShortcutRequestedPayload } from "../../../lib/browserTauri";
 import { saveBrowserSettings } from "../../../lib/browserSettings";
-import { browserStore } from "../../../state/browserStore";
+import {
+  browserStore,
+  selectFocusedBrowserId,
+  selectSplitSecondaryId,
+} from "../../../state/browserStore";
 import { toast } from "../../ui/sonner";
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
@@ -41,8 +72,25 @@ const activity: BrowserAgentActivity = {
   takeOver: async () => {}, doneHandoff: async () => {}, respondToHelp: async () => {},
   revokeController: async () => {}, resolveApproval: async () => {},
 };
-function Shell({ store, drawerOpen = true, onSessionClosed }: { store: BrowserStore; drawerOpen?: boolean; onSessionClosed?: (browserId: string) => void }) {
-  return useMahoBrowserShell({ active: true, drawerOpen, activity, store, onSessionClosed }).overlays;
+function Shell({
+  store,
+  drawerOpen = true,
+  onSessionClosed,
+  onToggleSidebar,
+}: {
+  store: BrowserStore;
+  drawerOpen?: boolean;
+  onSessionClosed?: (browserId: string) => void;
+  onToggleSidebar?: () => void;
+}) {
+  const elements = useMahoBrowserShell({ active: true, drawerOpen, activity, store, onSessionClosed, onToggleSidebar });
+  return (
+    <>
+      {elements.drawer}
+      {elements.canvas}
+      {elements.overlays}
+    </>
+  );
 }
 function seed(count: number) {
   const store = createBrowserStore({ storage: null, now: () => 1 });
@@ -51,12 +99,17 @@ function seed(count: number) {
   }
   return store;
 }
-function shortcut(action: string) {
-  act(() => window.dispatchEvent(new CustomEvent(BROWSER_MODE_SHORTCUT_EVENT, { detail: { action } })));
+function shortcut(action: string, browserId?: string) {
+  act(() => window.dispatchEvent(new CustomEvent(BROWSER_MODE_SHORTCUT_EVENT, {
+    detail: { action, ...(browserId ? { browserId } : {}) },
+  })));
 }
 
 beforeEach(() => {
   window.localStorage.clear();
+  browserTabNavigation.clear();
+  shellCaptured.canvasProps = null;
+  shellCaptured.sidebarProps = null;
   host.emit.mockClear();
   host.invoke.mockReset();
   host.invoke.mockResolvedValue(null);
@@ -92,18 +145,41 @@ describe("Maho browser shell parity wiring", () => {
     expect(document.querySelectorAll(".maho-switcher-thumbnail")).toHaveLength(2);
   });
 
-  it("routes split commands to the app's real shortcut handler", async () => {
+  it("drives the real Browser-mode split from the command bar, disables Split right without a second tab, and removes Split down", async () => {
     const store = seed(1);
-    const appHandler = vi.fn();
-    const unlisten = await onBrowserShortcutRequested(appHandler);
+    store.touch("tab-0");
     render(<Shell store={store} />);
     await act(async () => {});
+
     shortcut("command-bar");
-    const input = screen.getByRole("combobox");
+    let input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">split down" } });
+    expect(screen.queryByRole("option", { name: /Split down/i })).toBeNull();
+    fireEvent.change(input, { target: { value: ">split right" } });
+    expect(screen.queryByRole("option", { name: /Split right/ })).toBeNull();
+    fireEvent.keyDown(input, { key: "Escape" });
+
+    act(() => {
+      store.upsertTab({ browserId: "tab-1", title: "Page 1", url: "https://page-1.test" });
+    });
+    shortcut("command-bar");
+    input = screen.getByRole("combobox");
     fireEvent.change(input, { target: { value: ">split right" } });
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(appHandler).toHaveBeenCalledWith(expect.objectContaining({ action: "split-right" }));
-    unlisten();
+    expect(selectSplitSecondaryId(store.getState())).toBe("tab-1");
+
+    shortcut("command-bar");
+    input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">swap split" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(store.getState().activeBrowserIdBySpace[store.getState().activeSpaceId]).toBe("tab-1");
+    expect(selectSplitSecondaryId(store.getState())).toBe("tab-0");
+
+    shortcut("command-bar");
+    input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">close split" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(selectSplitSecondaryId(store.getState())).toBeNull();
   });
 
   // Another app window hears this one only through a Tauri emit, which reaches every window.
@@ -382,7 +458,7 @@ describe("Maho browser shell parity wiring", () => {
     await act(async () => {
       shortcut("close-tab");
     });
-    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Close tab failed", { description: "BROWSER_CLOSE_FAILED" }));
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Close tab failed", { description: "This tab could not be closed." }));
     // The session is still running: its row comes back as the page, so Mod+W can close it again.
     expect(store.getState().tabs["tab-0"]).toBeDefined();
     expect(store.getState().activeBrowserIdBySpace[store.getState().activeSpaceId]).toBe("tab-0");
@@ -587,7 +663,7 @@ describe("Maho browser shell parity wiring", () => {
     render(<Shell store={store} />);
     await act(async () => {});
     await act(async () => { shortcut("close-tab"); });
-    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("Giving the keyboard on after closing a tab failed", expect.anything()));
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("Giving the keyboard to the page in front failed", expect.anything()));
     expect(toast.error).not.toHaveBeenCalled();
     warn.mockRestore();
   });
@@ -616,5 +692,344 @@ describe("Maho browser shell parity wiring", () => {
     } finally {
       browserStore.closeTab(browserId!);
     }
+  });
+
+  it("navigates the pane the Command Bar was opened for even after focus changes, and closes focused secondary leaving primary", async () => {
+    const store = seed(2);
+    store.touch("tab-1");
+    store.touch("tab-0");
+    store.openSplit(store.getState().activeSpaceId, "tab-1");
+    store.focusSplitPane("tab-1");
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    shortcut("command-bar", "tab-1");
+    const input = screen.getByRole("combobox");
+    act(() => { store.focusSplitPane("tab-0"); });
+    fireEvent.change(input, { target: { value: "https://secondary.test" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(host.invoke).toHaveBeenCalledWith("cmd_browser_navigate", { browserId: "tab-1", url: "https://secondary.test" });
+
+    await act(async () => {
+      shortcut("close-tab", "tab-1");
+    });
+    expect(store.getState().tabs["tab-1"]).toBeUndefined();
+    expect(store.getState().tabs["tab-0"]).toBeDefined();
+    expect(selectFocusedBrowserId(store.getState())).toBe("tab-0");
+  });
+
+  it("renders both agent panel and mini pane together, notifies onOpenInSpace when mini promotes, and reports openMiniBrowserTab failures", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    store.upsertTab({ browserId: "mini:1", title: "Mini", url: "https://mini.test/" });
+    store.setMini("mini:1");
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    shortcut("command-bar");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">ask agent" } });
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+
+    const overlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement<{ children?: unknown[] }> | null;
+    expect(isValidElement(overlay)).toBe(true);
+    const children = Array.isArray(overlay?.props.children) ? (overlay.props.children.filter(Boolean) as ReactElement<Record<string, unknown>>[]) : [];
+    expect(children).toHaveLength(2);
+    expect(children[0].props["data-testid"]).toBe("maho-agent-panel-slot");
+    expect((children[0].props.style as Record<string, string>)["--maho-agent-panel-width"]).toBe(`${MAHO_AGENT_PANEL_WIDTH}px`);
+    expect(children[1].props.rightOffset).toBe(MAHO_AGENT_PANEL_WIDTH);
+
+    vi.mocked(toast.error).mockClear();
+    host.invoke.mockRejectedValueOnce({ code: "BROWSER_CREATE_FAILED", message: "boom" });
+    await expect(openMiniBrowserTab("https://fail.test/", store)).rejects.toEqual({ code: "BROWSER_CREATE_FAILED", message: "boom" });
+    expect(toast.error).toHaveBeenCalledWith("Mini browser failed", { description: "This tab's page could not be started." });
+
+    const onOpenInSpace = vi.fn();
+    const space = store.createSpace({ name: "Work" });
+    expect(space.ok).toBe(true);
+    render(<MahoBrowserMiniPane visible store={store} onOpenInSpace={onOpenInSpace} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Open in / }));
+    expect(onOpenInSpace).toHaveBeenCalledWith("mini:1");
+    expect(selectFocusedBrowserId(store.getState())).toBe("mini:1");
+  });
+
+  it("uses restored browserTabNavigation for Go back and reports Go back failure via reportMahoActionFailure", async () => {
+    vi.mocked(toast.error).mockClear();
+    saveBrowserSettings({ restoreTabsOnLaunch: true, rememberBrowsingHistory: true });
+    browserTabNavigation.record("tab-0", "https://first.test/", "First", "default");
+    browserTabNavigation.record("tab-0", "https://page-0.test/", "Page 0", "default");
+    browserTabNavigation.restore("tab-0", "https://page-0.test/", false);
+
+    const store = seed(1);
+    store.touch("tab-0");
+    host.invoke.mockImplementation(async (command) => {
+      if (command === "cmd_browser_navigate") throw { code: "BROWSER_NOT_FOUND", message: "gone" };
+      return null;
+    });
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    shortcut("command-bar");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">go back" } });
+    const option = screen.getByRole("option", { name: /Go back/ });
+    expect(option).not.toHaveAttribute("aria-disabled", "true");
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Back failed", { description: "This tab is no longer open." }));
+  });
+
+  it("exposes Command Bar entries for find, zoom, print, bookmark, pick element, DevTools, extensions, and external browser", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    const paneEvents: Array<{ browserId: string; action: string }> = [];
+    const settingsEvents: unknown[] = [];
+    const onShortcut = (event: Event) => paneEvents.push((event as CustomEvent<{ browserId: string; action: string }>).detail);
+    const onSettings = (event: Event) => settingsEvents.push((event as CustomEvent).detail);
+    window.addEventListener(BROWSER_SHORTCUT_EVENT, onShortcut);
+    window.addEventListener(OPEN_SETTINGS_EVENT, onSettings);
+    try {
+      render(<Shell store={store} />);
+      await act(async () => {});
+
+      const run = async (query: string) => {
+        shortcut("command-bar");
+        const input = screen.getByRole("combobox");
+        fireEvent.change(input, { target: { value: query } });
+        await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+      };
+
+      await run(">find in page");
+      await run(">bookmark page");
+      await run(">pick element");
+      expect(paneEvents).toEqual([
+        { browserId: "tab-0", action: "find" },
+        { browserId: "tab-0", action: "bookmark-page" },
+        { browserId: "tab-0", action: "pick-element" },
+      ]);
+
+      await run(">zoom in");
+      await run(">zoom out");
+      await run(">reset zoom");
+      await run(">print page");
+      await run(">developer tools");
+      await run(">open in system browser");
+      await run(">manage extensions");
+
+      expect(host.invoke).toHaveBeenCalledWith("cmd_browser_zoom_step", { browserId: "tab-0", direction: "in" });
+      expect(host.invoke).toHaveBeenCalledWith("cmd_browser_zoom_step", { browserId: "tab-0", direction: "out" });
+      expect(host.invoke).toHaveBeenCalledWith("cmd_browser_zoom_step", { browserId: "tab-0", direction: "reset" });
+      expect(host.invoke).toHaveBeenCalledWith("cmd_browser_print", { browserId: "tab-0" });
+      expect(host.invoke).toHaveBeenCalledWith("cmd_browser_open_devtools", { browserId: "tab-0" });
+      expect(host.invoke).toHaveBeenCalledWith("cmd_browser_open_external", { url: "https://page-0.test" });
+      expect(settingsEvents).toEqual([{ section: "browser", anchor: "browser-engine" }]);
+    } finally {
+      window.removeEventListener(BROWSER_SHORTCUT_EVENT, onShortcut);
+      window.removeEventListener(OPEN_SETTINGS_EVENT, onSettings);
+    }
+  });
+
+  it("never captures or stores thumbnails for private tabs and forwards thumbnails to MahoLibraryMode", async () => {
+    const store = seed(1);
+    store.upsertTab({ browserId: "secret", title: "Secret", url: "https://secret.test/", private: true });
+    store.touch("tab-0");
+    host.invoke.mockImplementation(async (command, args) => command === "cmd_browser_capture_thumbnail"
+      ? `data:image/png;base64,${(args as { browserId: string }).browserId}` : null);
+
+    render(<Shell store={store} />);
+    await act(async () => {});
+    await act(async () => { store.touch("secret"); });
+
+    expect(host.invoke).not.toHaveBeenCalledWith("cmd_browser_capture_thumbnail", { browserId: "secret" });
+    const libraryEl = shellCaptured.sidebarProps?.libraryContent as ReactElement<{ thumbnails?: Record<string, string> }> | undefined;
+    expect(libraryEl?.props.thumbnails).toEqual({ "tab-0": "data:image/png;base64,tab-0" });
+  });
+
+  it("offsets the docked mini by the real measured agent panel width when rendered in the canvas overlay", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    store.upsertTab({ browserId: "mini:1", title: "Mini", url: "https://mini.test/" });
+    store.setMini("mini:1");
+
+    const observers: Array<{ target: Element | null; callback: ResizeObserverCallback }> = [];
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    vi.stubGlobal("ResizeObserver", class {
+      private record: { target: Element | null; callback: ResizeObserverCallback };
+      constructor(callback: ResizeObserverCallback) {
+        this.record = { target: null, callback };
+        observers.push(this.record);
+      }
+      observe(target: Element) { this.record.target = target; }
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      render(<Shell store={store} />);
+      await act(async () => {});
+
+      shortcut("command-bar");
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: ">ask agent" } });
+      await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+
+      const overlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement;
+      const { container, rerender: rerenderOverlay } = render(overlay);
+      const slot = container.querySelector('[data-testid="maho-agent-panel-slot"]') as HTMLElement;
+      expect(slot).not.toBeNull();
+      expect(slot.style.getPropertyValue("--maho-agent-panel-width")).toBe(`${MAHO_AGENT_PANEL_WIDTH}px`);
+
+      // Simulate real panel layout width (e.g. narrow window or resized panel) and trigger ResizeObserver.
+      slot.getBoundingClientRect = () => ({ width: 356, height: 600, top: 0, left: 644, right: 1000, bottom: 600, x: 644, y: 0, toJSON: () => ({}) } as DOMRect);
+      await act(async () => {
+        for (const entry of observers) {
+          if (entry.target === slot) entry.callback([], {} as ResizeObserver);
+        }
+      });
+      const updatedOverlay = shellCaptured.canvasProps?.rightOverlayPane as ReactElement<{ children?: unknown[] }>;
+      const children = (updatedOverlay.props.children ?? []).filter(Boolean) as ReactElement<Record<string, unknown>>[];
+      expect(children[1].props.rightOffset).toBe(356);
+      rerenderOverlay(updatedOverlay);
+      expect(screen.getByTestId("maho-mini-pane").style.right).toBe("368px");
+    } finally {
+      vi.stubGlobal("ResizeObserver", OriginalResizeObserver);
+    }
+  });
+
+  it("gives the keyboard to the page left on screen when the split closes", async () => {
+    const store = seed(2);
+    store.touch("tab-0");
+    store.openSplit(undefined, "tab-1");
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    shortcut("command-bar", "tab-1");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">Close split" } });
+    host.invoke.mockClear();
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    const focused = host.invoke.mock.calls.filter(([command]) => command === "cmd_browser_focus");
+    expect(focused.map(([, args]) => (args as { browserId: string }).browserId)).toEqual(["tab-0"]);
+  });
+
+  it("runs commands on the mini page the Command Bar was opened from", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    store.upsertTab({ browserId: "mini:1", title: "Mini", url: "https://mini.test/" });
+    store.setMini("mini:1");
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    shortcut("command-bar", "mini:1");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">Reload tab" } });
+    host.invoke.mockClear();
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    const reloads = host.invoke.mock.calls.filter(([command]) => command === "cmd_browser_reload");
+    expect(reloads).toHaveLength(1);
+    expect(reloads[0][1]).toMatchObject({ browserId: "mini:1" });
+  });
+
+  it("disables Find, Pick element, Bookmark, Zoom, Print, and DevTools when tab is errored, suspended, unmounted, in library view, or pick capability is false", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    const expectDisabledCommands = (expectedDisabled: string[]) => {
+      shortcut("command-bar");
+      const input = screen.getByRole("combobox");
+      for (const name of expectedDisabled) {
+        fireEvent.change(input, { target: { value: `>${name}` } });
+        expect(screen.queryByRole("option", { name: new RegExp(`^${name}$`, "i") })).toBeNull();
+      }
+      // The first Escape clears the command query, the second closes the bar: each check opens it
+      // afresh, which is when the shell re-reads the page's DOM.
+      fireEvent.keyDown(input, { key: "Escape" });
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(screen.queryByRole("combobox")).toBeNull();
+    };
+    const pageCommands = ["Find in page", "Pick element", "Bookmark page", "Zoom in", "Zoom out", "Reset zoom", "Print page", "Developer Tools"];
+
+    // 1. hydrationError
+    store.setState((prev) => ({
+      ...prev,
+      tabs: { ...prev.tabs, "tab-0": { ...prev.tabs["tab-0"], hydrationError: "SESSION_FAILED" } },
+    }));
+    render(<Shell store={store} />);
+    await act(async () => {});
+    expectDisabledCommands(pageCommands);
+
+    // 2. suspended
+    act(() => {
+      store.setState((prev) => {
+        const nextTab = { ...prev.tabs["tab-0"] };
+        delete nextTab.hydrationError;
+        return { ...prev, tabs: { ...prev.tabs, "tab-0": nextTab } };
+      });
+      store.setSuspended("tab-0", true);
+    });
+    expectDisabledCommands(pageCommands);
+
+    // 3. no mounted pane when canvas is present without matching pane
+    act(() => {
+      store.setSuspended("tab-0", false);
+      store.touch("tab-0");
+    });
+    const fakeCanvas = document.createElement("div");
+    fakeCanvas.setAttribute("data-testid", "browser-mode-canvas");
+    document.body.appendChild(fakeCanvas);
+    try {
+      expectDisabledCommands(pageCommands);
+
+      // 4. library mode showing instead of the page inside the focused pane
+      const fakePane = document.createElement("div");
+      fakePane.setAttribute("data-testid", "browser-canvas-pane");
+      fakePane.setAttribute("data-browser-id", "tab-0");
+      const fakeLibrary = document.createElement("div");
+      fakeLibrary.setAttribute("data-testid", "browser-library");
+      fakePane.appendChild(fakeLibrary);
+      fakeCanvas.appendChild(fakePane);
+      expectDisabledCommands(pageCommands);
+
+      // Removing library makes page actions available again, except Pick element when pick=false.
+      fakeLibrary.remove();
+      host.invoke.mockImplementation(async (command) => (
+        command === "cmd_browser_snapshot_capability" ? { supported: true, formats: ["png"], pick: false } : null
+      ));
+      act(() => {
+        store.upsertTab({ browserId: "tab-1", title: "Page 1", url: "https://page-1.test/" });
+        store.touch("tab-1");
+        fakePane.setAttribute("data-browser-id", "tab-1");
+      });
+      await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_snapshot_capability", { browserId: "tab-1" }));
+      // Let the capability answer reach the shell's state.
+      await act(async () => {});
+      shortcut("command-bar");
+      const input = screen.getByRole("combobox");
+      fireEvent.change(input, { target: { value: ">Find in page" } });
+      expect(screen.getByRole("option", { name: "Find in page" })).toBeInTheDocument();
+      fireEvent.change(input, { target: { value: ">Pick element" } });
+      expect(screen.queryByRole("option", { name: "Pick element" })).toBeNull();
+      fireEvent.keyDown(input, { key: "Escape" });
+    } finally {
+      fakeCanvas.remove();
+    }
+  });
+
+  it("reports reload failures from sidebar and canvas header exactly once each", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    host.invoke.mockRejectedValue(new Error("reload-boom"));
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    vi.mocked(toast.error).mockClear();
+    const sidebarOnReload = shellCaptured.sidebarProps?.onReload as (() => void) | undefined;
+    sidebarOnReload?.();
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
+
+    vi.mocked(toast.error).mockClear();
+    const canvasOnReload = shellCaptured.canvasProps?.onReload as ((browserId: string) => void) | undefined;
+    canvasOnReload?.("tab-0");
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
   });
 });

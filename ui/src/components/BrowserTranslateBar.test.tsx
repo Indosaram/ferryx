@@ -197,7 +197,9 @@ describe("BrowserTranslateBar", () => {
     const props = { browserId: "b1", url: "https://de.example/katze", sessionReady: true, onClose: vi.fn() };
     const { rerender } = render(<BrowserTranslateBar {...props} loading />);
     await act(async () => {});
-    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("Translation failed: BROWSER_NOT_FOUND");
+    const status = screen.getByTestId("browser-translate-status");
+    expect(status).toHaveTextContent("Translation failed: This tab is no longer open.");
+    expect(status).not.toHaveTextContent("BROWSER_NOT_FOUND");
 
     session.exists = true;
     rerender(<BrowserTranslateBar {...props} loading={false} />);
@@ -234,6 +236,17 @@ describe("BrowserTranslateBar", () => {
 
     expect(ops()).toEqual(["detect", "detect"]);
     expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("This page is in German.");
+  });
+
+  it("drops the previous page's failure as soon as the page changes", async () => {
+    page.runPageTranslation.mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "boom" });
+    const bar = (url: string) => <BrowserTranslateBar browserId="b1" url={url} loading={false} sessionReady onClose={vi.fn()} />;
+    const view = render(bar("https://example.de/a"));
+    expect(await screen.findByText(/Translation failed/)).toBeInTheDocument();
+
+    page.runPageTranslation.mockReturnValueOnce(new Promise(() => undefined));
+    view.rerender(bar("https://example.de/b"));
+    expect(screen.queryByText(/Translation failed/)).toBeNull();
   });
 
   it("closes from its close button", async () => {

@@ -221,6 +221,96 @@ export function recordBrowserHistory(
   return next;
 }
 
+function decodeUriSafe(value: string): string {
+  try {
+    return decodeURI(value);
+  } catch {
+    return value;
+  }
+}
+
+function parsesAsHttpHost(auth: string): boolean {
+  try {
+    new URL(`http://${auth}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isCompleteTypedHost(auth: string): boolean {
+  if (!auth) return false;
+  if (/^(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/i.test(auth)) return parsesAsHttpHost(auth);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?$/.test(auth)) return parsesAsHttpHost(auth);
+  if (/^\[[0-9a-fA-F:.]+\](?::\d{1,5})?$/.test(auth)) return parsesAsHttpHost(auth);
+  if (/^[a-zA-Z0-9-]+:\d{1,5}$/.test(auth) && !/^(?:tel|sms|mailto|about|file|ftp):/i.test(auth)) {
+    return parsesAsHttpHost(auth);
+  }
+  if (/^([a-zA-Z0-9-]+\.)+([a-zA-Z]{2,}|xn--[a-zA-Z0-9-]+)(?::\d{1,5})?$/.test(auth)) {
+    return parsesAsHttpHost(auth);
+  }
+  return false;
+}
+
+function splitUrlParts(raw: string): { scheme: string | null; auth: string; rest: string } {
+  const schemeMatch = raw.match(/^([a-z][a-z0-9+.-]*:\/\/)/i);
+  const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : null;
+  const body = scheme ? raw.slice(scheme.length) : raw;
+  const sepIdx = body.search(/[/?#]/);
+  const auth = (sepIdx < 0 ? body : body.slice(0, sepIdx)).toLowerCase();
+  const rest = sepIdx < 0 ? "" : body.slice(sepIdx);
+  return { scheme, auth, rest };
+}
+
+/**
+ * Returns true when `query` is a purposeful URL/host prefix for `url` (after stripping scheme and
+ * optional `www.`), rather than a loose substring, title, or subsequence hit. Scheme and host are
+ * compared case-insensitively while path/query/hash are compared case-sensitively. A complete typed
+ * host requires a host boundary and does not preselect deeper pages.
+ */
+export function isStrongUrlMatch(query: string, url: string): boolean {
+  const q = query.trim().normalize("NFC");
+  if (!q || /\s/.test(q)) return false;
+
+  const { scheme: qScheme, auth: qAuth, rest: qRest } = splitUrlParts(q);
+  if (qScheme !== null && !qAuth && !qRest) return false;
+  if (qScheme === null && (qAuth === "www" || qAuth === "www.") && !qRest) return false;
+
+  const completeHost = isCompleteTypedHost(qAuth);
+  const candidates = [url.trim().normalize("NFC"), decodeUriSafe(url).trim().normalize("NFC")];
+  for (const candidate of candidates) {
+    const { scheme: cScheme, auth: cAuth, rest: cRest } = splitUrlParts(candidate);
+    if (!cScheme) continue;
+    if (qScheme !== null && qScheme !== cScheme) continue;
+
+    const authOptions = qScheme !== null || qAuth.startsWith("www.")
+      ? [cAuth]
+      : (() => {
+        const stripped = cAuth.replace(/^www\./, "");
+        return stripped !== cAuth ? [cAuth, stripped] : [cAuth];
+      })();
+
+    if (qRest !== "") {
+      if (!authOptions.includes(qAuth)) continue;
+      if (qRest === "/") {
+        if (cRest === "" || cRest === "/") return true;
+        continue;
+      }
+      if (
+        cRest.startsWith(qRest)
+        || (cRest.startsWith("/") && (qRest.startsWith("?") || qRest.startsWith("#")) && cRest.slice(1).startsWith(qRest))
+      ) {
+        return true;
+      }
+    } else if (completeHost) {
+      if (authOptions.includes(qAuth) && (cRest === "" || cRest === "/")) return true;
+    } else if (authOptions.some((auth) => auth.startsWith(qAuth))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Computes a fuzzy relevance score for matching an omnibox query against a candidate string.
  * Higher scores reflect closer matches:
@@ -232,8 +322,8 @@ export function recordBrowserHistory(
  * - 0: no match
  */
 export function fuzzyMatchScore(query: string, candidate: string): number {
-  const q = query.trim().toLowerCase();
-  const c = candidate.toLowerCase();
+  const q = query.trim().normalize("NFC").toLowerCase();
+  const c = candidate.normalize("NFC").toLowerCase();
   if (!q) return 1;
   if (!c) return 0;
   if (c === q) return 100;
@@ -264,7 +354,7 @@ export function searchBrowserHistory(
   query: string,
   limit = 8,
 ): BrowserHistoryEntry[] {
-  const q = query.trim().toLowerCase();
+  const q = query.trim().normalize("NFC").toLowerCase();
   if (!q) {
     return entries.slice(0, limit);
   }
@@ -273,11 +363,13 @@ export function searchBrowserHistory(
 
   for (const entry of entries) {
     const url = entry.url;
+    const decodedUrl = decodeUriSafe(url);
     const compactUrl = url.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
+    const decodedCompactUrl = decodedUrl.replace(/^https?:\/\//i, "").replace(/^file:\/\/\/?/i, "");
     const title = entry.title ?? "";
 
-    const urlScore = fuzzyMatchScore(q, url);
-    const compactScore = fuzzyMatchScore(q, compactUrl);
+    const urlScore = Math.max(fuzzyMatchScore(q, url), fuzzyMatchScore(q, decodedUrl));
+    const compactScore = Math.max(fuzzyMatchScore(q, compactUrl), fuzzyMatchScore(q, decodedCompactUrl));
     const titleScore = title ? fuzzyMatchScore(q, title) : 0;
 
     const maxScore = Math.max(urlScore, compactScore, titleScore);

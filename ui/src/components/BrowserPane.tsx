@@ -6,6 +6,7 @@ import { isMacHost } from "../lib/platform";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { save } from "@tauri-apps/plugin-dialog";
 import { ArrowLeft, ArrowRight, BookOpen, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { lastFocusedPageId, trackPageFocus } from "../lib/browserPageFocus";
 import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
 import { BrowserReaderView } from "./browser/BrowserReaderView";
 import { setBrowserReaderOpen, toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
@@ -14,6 +15,7 @@ import { useEngineDrawsChrome } from "./browser/useEngineDrawsChrome";
 import {
   BROWSER_SHORTCUT_EVENT,
   browserDownloadErrorRegistered,
+  captureBrowserStill,
   clearBrowserFind,
   downloadBrowserUrlToFolder,
   downloadBrowserUrlWithSession,
@@ -50,7 +52,7 @@ import {
   type BrowserViewportHandle,
   type BrowserViewportOperation,
 } from "../lib/browserViewportCoordinator";
-import { useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
+import { useNativeSurfaceOwnerOccluded, useNativeSurfaceOwnerVisible, useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
@@ -65,7 +67,7 @@ import { openInSystemEngine, switchTabEngine, type EngineSwitchScope, type SiteE
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
 import { BrowserChallengeBar } from "./BrowserChallengeBar";
 import { onBrowserFindResult } from "../lib/browserSystem";
-import { browserErrorText } from "../lib/browserErrorText";
+import { browserErrorText, describeBrowserError, isRawBrowserErrorCode, logBrowserError } from "../lib/browserErrorText";
 import { BrowserVaultBar } from "./BrowserVaultBar";
 import { recoverBrowserSession, useBrowserSessionFailure } from "../state/browserSessionFailures";
 import { browserSessionPendingOnShow, ensureBrowserSessionOnShow } from "../state/browserSessionHydration";
@@ -78,7 +80,7 @@ interface BrowserPaneProps {
   workspaceId?: string;
   visible?: boolean;
   onNavigate: (url: string) => void;
-  onReload: (options?: BrowserReloadOptions) => void;
+  onReload: (options?: BrowserReloadOptions) => void | Promise<void>;
   designFeedbackTargets?: DesignFeedbackTarget[];
   /** Who wins the native surface when several panes render the same browser: the last claim wins,
    * and a claim is made on mount (or when `tab.browserId` changes). A host that switches this
@@ -148,6 +150,52 @@ function extractDroppedHttpUrl(dataTransfer: DataTransfer): string | null {
   }
 }
 
+const MASK_CAPTURE_TIMEOUT_MS = 120;
+
+const MODAL_OR_FULL_OCCLUDER_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [role="search"], [data-native-terminal-force-yield="true"]';
+const NON_MODAL_ANCHOR_SELECTOR =
+  '[data-radix-popper-content-wrapper], [data-native-terminal-occlusion="rect"]';
+const APP_INPUT_OR_TERMINAL_SELECTOR =
+  'input, textarea, select, [contenteditable="true"], [role="textbox"], [data-native-terminal-pane], [data-terminal-surface], .xterm';
+const MASK_OVERLAY_FOCUS_SELECTOR =
+  '[role="dialog"], [role="alertdialog"], [role="search"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper], [data-sonner-toast], [data-native-browser-occlusion="rect"]';
+
+function hasImmediateModalOrViewportOccluder(): boolean {
+  if (typeof document === "undefined") return false;
+  for (const surface of document.querySelectorAll(MODAL_OR_FULL_OCCLUDER_SELECTOR)) {
+    if (surface.closest('[data-native-terminal-yield="off"]')) continue;
+    if (surface.matches('[data-native-terminal-keep-visible="true"]')) continue;
+    const forced = Boolean(surface.closest('[data-native-terminal-force-yield="true"]'));
+    if (!forced && surface.closest('[aria-hidden="true"], [hidden]')) continue;
+    if (
+      forced ||
+      surface.matches('[role="alertdialog"], [role="dialog"][aria-modal="true"], [role="search"]') ||
+      !surface.closest(NON_MODAL_ANCHOR_SELECTOR)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAppInputOrTerminalFocused(): boolean {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) return false;
+  return Boolean(active.closest(APP_INPUT_OR_TERMINAL_SELECTOR));
+}
+
+function didPageHoldFocus(viewportEl: HTMLElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  if (isAppInputOrTerminalFocused()) return false;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) {
+    return true;
+  }
+  return Boolean(viewportEl && viewportEl.contains(active));
+}
+
 function parseErrorCode(err: unknown): string {
   return extractBrowserErrorCode(err);
 }
@@ -180,12 +228,16 @@ export function BrowserPane({
   // Whether this pane owns the tab's surface. Another pane showing the same tab can take it, and
   // hand it back when it leaves; the geometry effect places and shows the surface again then.
   const [ownsSurface, setOwnsSurface] = useState(true);
+  // A pane whose whole mode is off screen is hidden, whatever its own layout says: it must not take
+  // the page from the pane that shows it, and its page goes at once, without a still frame.
+  const ownerVisible = useNativeSurfaceOwnerVisible();
+  const shown = visible && ownerVisible;
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
   // Several panes can render one tab (the hidden Worktrees layout behind Browser mode); only the
-  // owner of its surface answers the tab's chords, here and in the chrome it renders.
-  const ownsChords = useCallback(() => viewportRef.current?.isOwner() !== false, []);
-  // Read only when this pane claims (mount, or a different `tab.browserId`): a re-claim of the
-  // same browser would release the old handle first, and that release would hide the surface
-  // this pane is about to re-assert. A host that changes priority remounts the pane.
+  // visible owner of its surface answers the tab's chords, here and in the chrome it renders.
+  const ownsChords = useCallback(() => shownRef.current && viewportRef.current?.isOwner() !== false, []);
+  // Read only when this pane claims (mount, or a different `tab.browserId`).
   const surfacePriorityRef = useRef(surfacePriority);
   surfacePriorityRef.current = surfacePriority;
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -218,16 +270,41 @@ export function BrowserPane({
   const [findResult, setFindResult] = useState<BrowserFindResult>({ matchCount: 0, found: false });
   const [findError, setFindError] = useState<string | null>(null);
   // Registration and find-clear failures are not find-bar content (the bar can be closed), so they
-  // surface in a pane-level alert row instead of being discarded. Each action clears only its own
-  // failure, so a later success never erases an unrelated one.
-  const [paneAlert, setPaneAlert] = useState<{ action: string; code: string } | null>(null);
+  // surface in a pane-level alert row instead of being discarded. Each action carries a sequence so
+  // an older resolution never clears or overwrites a newer alert.
+  const [paneAlert, setPaneAlert] = useState<{ seq: number; action: string; message: string } | null>(null);
+  const paneActionSeqRef = useRef(0);
+  const paneLastSuccessSeqRef = useRef<Record<string, number>>({});
+  // Actions up to this sequence were started for the tab this pane showed before.
+  const paneActionFloorRef = useRef(0);
+  const isPrivatePane = isPrivateBrowserProfileId(tab.profileId);
+  const isPrivatePaneRef = useRef(isPrivatePane);
+  isPrivatePaneRef.current = isPrivatePane;
+  const beginPaneAction = useCallback(() => ++paneActionSeqRef.current, []);
+  const succeedPaneAction = useCallback((action: string, seq: number) => {
+    paneLastSuccessSeqRef.current[action] = Math.max(paneLastSuccessSeqRef.current[action] ?? 0, seq);
+    setPaneAlert((current) => (current && current.action === action && seq > current.seq ? null : current));
+  }, []);
+  const failPaneAction = useCallback((action: string, error: unknown, seq?: number) => {
+    const effectiveSeq = seq ?? ++paneActionSeqRef.current;
+    if (effectiveSeq <= paneActionFloorRef.current || effectiveSeq < (paneLastSuccessSeqRef.current[action] ?? 0)) return;
+    const message = describeBrowserError(error, { context: action, privateTab: isPrivatePaneRef.current });
+    setPaneAlert((current) => (current && current.seq > effectiveSeq ? current : { seq: effectiveSeq, action, message }));
+  }, []);
+  useEffect(() => {
+    setPaneAlert(null);
+    paneLastSuccessSeqRef.current = {};
+    paneActionFloorRef.current = paneActionSeqRef.current;
+  }, [tab.browserId]);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
   const [downloadPhase, setDownloadPhase] = useState<DownloadPhase>("offer");
   // A request the host could not attribute to the user (no trusted bridge): nothing is fetched
   // until the user confirms with Save.
   const [downloadNeedsConfirmation, setDownloadNeedsConfirmation] = useState(false);
-  const [displayError, setDisplayError] = useState<BrowserDisplayError | null>(null);
+  const [displayError, setDisplayError] = useState<(BrowserDisplayError & { seq: number }) | null>(null);
+  const displaySeqRef = useRef(0);
+  const displayLastSuccessSeqRef = useRef(0);
   const [downloadsShelfOpen, setDownloadsShelfOpen] = useState(true);
   // The download registry emits no lifecycle event of its own, so every shelf refresh is driven
   // by an explicit signal: the page's `browser_download_requested` event, or a finished save.
@@ -267,27 +344,131 @@ export function BrowserPane({
   const failedRestoreAttemptRef = useRef<{ browserId: string; attempt: number } | null>(null);
   // The reader view, like the Library, replaces the page view while open (per tab).
   const readerOpen = useBrowserReaderOpen(tab.browserId);
+  const ownerOccluded = useNativeSurfaceOwnerOccluded();
+  const maskedByOverlay =
+    shown &&
+    !surfaceVisible &&
+    !pageFailed &&
+    !sessionFailure &&
+    !readerOpen &&
+    libraryView === null &&
+    !sessionPending &&
+    !storeSuspended;
   const maskAwareVisible = visible && surfaceVisible && libraryView === null && !readerOpen && !sessionPending;
+  // Local-only still frame captured right before an overlay hides the native surface; never
+  // written to shared stores or disk so private tabs stay in this pane's memory alone.
+  const [maskFrame, setMaskFrame] = useState<{ browserId: string; url: string; dataUrl: string } | null>(null);
+  const hadShownNativeSurfaceRef = useRef(false);
+  const liveUrlRef = useRef(liveTab.url);
+  liveUrlRef.current = liveTab.url;
+  const liveBrowserIdRef = useRef(tab.browserId);
+  liveBrowserIdRef.current = tab.browserId;
+  const maskedByOverlayRef = useRef(maskedByOverlay);
+  maskedByOverlayRef.current = maskedByOverlay;
+  const pageFocusUnobstructedRef = useRef(false);
+  const pageHeldFocusWhenMaskedRef = useRef(false);
+  const appTookFocusSinceMaskRef = useRef(false);
+  const wasMaskedByOverlayRef = useRef(false);
+  const activeMaskFrame =
+    maskFrame && maskFrame.browserId === tab.browserId && maskFrame.url === liveTab.url ? maskFrame.dataUrl : null;
+
+  useEffect(() => {
+    hadShownNativeSurfaceRef.current = false;
+    pageFocusUnobstructedRef.current = false;
+    pageHeldFocusWhenMaskedRef.current = false;
+    appTookFocusSinceMaskRef.current = false;
+    wasMaskedByOverlayRef.current = false;
+  }, [tab.browserId]);
+
+  useEffect(() => {
+    setMaskFrame(null);
+  }, [tab.browserId, liveTab.url]);
+
+  useEffect(() => {
+    if (!shown || pageFailed || sessionFailure || readerOpen || libraryView !== null || sessionPending || storeSuspended) {
+      setMaskFrame(null);
+    }
+  }, [shown, pageFailed, sessionFailure, readerOpen, libraryView, sessionPending, storeSuspended]);
+
+  useEffect(() => {
+    if (liveTab.loadError && isRawBrowserErrorCode(liveTab.loadError)) {
+      logBrowserError("page-load", liveTab.loadError, { privateTab: isPrivatePane });
+    }
+  }, [isPrivatePane, liveTab.loadError]);
+
+  useEffect(() => {
+    const previouslyMasked = wasMaskedByOverlayRef.current;
+    wasMaskedByOverlayRef.current = maskedByOverlay;
+    if (!previouslyMasked && maskedByOverlay) {
+      pageHeldFocusWhenMaskedRef.current =
+        hadShownNativeSurfaceRef.current &&
+        ownsSurface &&
+        pageFocusUnobstructedRef.current &&
+        lastFocusedPageId() === tab.browserId;
+      appTookFocusSinceMaskRef.current = false;
+    } else if (!shown || !ownsSurface || pageFailed || readerOpen || libraryView !== null) {
+      pageHeldFocusWhenMaskedRef.current = false;
+      appTookFocusSinceMaskRef.current = false;
+    }
+  }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, shown, tab.browserId]);
+
+  useEffect(() => trackPageFocus(), []);
+
+  useEffect(() => {
+    if (!shown || !ownsSurface || pageFailed || readerOpen || libraryView !== null) return;
+    if (!maskedByOverlay) {
+      pageFocusUnobstructedRef.current = didPageHoldFocus(containerRef.current);
+      const onFocusChange = (event: FocusEvent) => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (target && target.closest(MASK_OVERLAY_FOCUS_SELECTOR)) return;
+        pageFocusUnobstructedRef.current = didPageHoldFocus(containerRef.current);
+      };
+      document.addEventListener("focusin", onFocusChange, true);
+      document.addEventListener("focusout", onFocusChange, true);
+      return () => {
+        document.removeEventListener("focusin", onFocusChange, true);
+        document.removeEventListener("focusout", onFocusChange, true);
+      };
+    }
+    const onMaskedFocusIn = (event: Event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || target.closest(MASK_OVERLAY_FOCUS_SELECTOR)) return;
+      if (containerRef.current?.contains(target)) return;
+      appTookFocusSinceMaskRef.current = true;
+    };
+    // A press on app UI that takes no DOM focus (a row, a WebKit button) moves the user there too.
+    document.addEventListener("focusin", onMaskedFocusIn, true);
+    document.addEventListener("pointerdown", onMaskedFocusIn, true);
+    return () => {
+      document.removeEventListener("focusin", onMaskedFocusIn, true);
+      document.removeEventListener("pointerdown", onMaskedFocusIn, true);
+    };
+  }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, shown]);
   const showBrandedChrome = chromeMode !== "maho-minimal";
   const showBrandedChromeRef = useRef(showBrandedChrome);
   showBrandedChromeRef.current = showBrandedChrome;
+  const hasFerryxToolbar = !chromiumDrawsChrome && showBrandedChrome;
+  const hasFerryxToolbarRef = useRef(hasFerryxToolbar);
+  hasFerryxToolbarRef.current = hasFerryxToolbar;
+  const onReloadRef = useRef(onReload);
+  onReloadRef.current = onReload;
   const toggleBookmarkRef = useRef(async () => undefined as void);
   toggleBookmarkRef.current = async () => {
     if (!/^(https?|file):/i.test(liveTab.url)) return;
+    const seq = beginPaneAction();
     const existing = findBookmarkByUrl(bookmarkTree, liveTab.url);
     try {
       if (existing) await deleteBookmark(existing.id);
       else await addBookmark(liveTab.title?.trim() || liveTab.url, liveTab.url);
+      succeedPaneAction("Bookmark", seq);
     } catch (error) {
-      setPaneAlert({ action: "Bookmark", code: parseErrorCode(error) });
+      failPaneAction("Bookmark", error, seq);
     }
   };
   // A Chromium tab draws its own toolbar, whose back/forward only knows the engine's history.
   // After a restart that history is empty, so the tab's saved stack is offered here and the
   // back/forward shortcuts (which the hidden Ferryx toolbar would handle) are served by the pane.
   const chromiumEngine = chromiumDrawsChrome;
-  const chromiumEngineRef = useRef(chromiumEngine);
-  chromiumEngineRef.current = chromiumEngine;
   const navigation = useBrowserTabNavigation(tab.browserId, Boolean(liveTab.canGoBack), Boolean(liveTab.canGoForward));
   // The reader shows the page it was opened on: navigating the tab closes it.
   const readerPageRef = useRef({ browserId: tab.browserId, url: liveTab.url });
@@ -296,10 +477,37 @@ export function BrowserPane({
     readerPageRef.current = { browserId: tab.browserId, url: liveTab.url };
     if (previous.browserId === tab.browserId && previous.url !== liveTab.url) setBrowserReaderOpen(tab.browserId, false);
   }, [tab.browserId, liveTab.url]);
+  const runReload = (options?: BrowserReloadOptions) => {
+    const seq = beginPaneAction();
+    try {
+      const result = options ? onReloadRef.current(options) : onReloadRef.current();
+      if (result) {
+        void result
+          .then(() => {
+            succeedPaneAction("Reload", seq);
+          })
+          .catch((error: unknown) => {
+            failPaneAction("Reload", error, seq);
+          });
+      } else {
+        succeedPaneAction("Reload", seq);
+      }
+    } catch (error) {
+      failPaneAction("Reload", error, seq);
+    }
+  };
+  const runReloadRef = useRef(runReload);
+  runReloadRef.current = runReload;
   const runHistoryStep = (forward: boolean) => {
-    void (forward ? goForwardInBrowserTab(tab.browserId) : goBackInBrowserTab(tab.browserId)).catch((error: unknown) => {
-      setPaneAlert({ action: forward ? "Forward" : "Back", code: parseErrorCode(error) });
-    });
+    const action = forward ? "Forward" : "Back";
+    const seq = beginPaneAction();
+    void (forward ? goForwardInBrowserTab(tab.browserId) : goBackInBrowserTab(tab.browserId))
+      .then(() => {
+        succeedPaneAction(action, seq);
+      })
+      .catch((error: unknown) => {
+        failPaneAction(action, error, seq);
+      });
   };
   const runHistoryStepRef = useRef(runHistoryStep);
   runHistoryStepRef.current = runHistoryStep;
@@ -367,13 +575,13 @@ export function BrowserPane({
         else cleanup = unlisten;
       })
       .catch((error: unknown) => {
-        if (!disposed) setPaneAlert({ action: "Find listener", code: parseErrorCode(error) });
+        if (!disposed) failPaneAction("Find listener", error);
       });
     return () => {
       disposed = true;
       cleanup?.();
     };
-  }, [tab.browserId]);
+  }, [failPaneAction, tab.browserId]);
 
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
@@ -409,14 +617,14 @@ export function BrowserPane({
     }).catch((error: unknown) => {
       // Without this subscription the pane stops tracking the native tab (url, title, loading,
       // navigation state) and silently freezes at whatever it last saw.
-      if (!disposed) setPaneAlert({ action: "Live state updates", code: parseErrorCode(error) });
+      if (!disposed) failPaneAction("Live state updates", error);
     });
 
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, [tab.browserId]);
+  }, [failPaneAction, tab.browserId]);
 
   useEffect(() => {
     let disposed = false;
@@ -428,20 +636,28 @@ export function BrowserPane({
       if (disposed) cleanup();
       else unlisten = cleanup;
     }).catch((error: unknown) => {
-      if (!disposed) setPaneAlert({ action: "Chromium crash updates", code: parseErrorCode(error) });
+      if (!disposed) failPaneAction("Chromium crash updates", error);
     });
     return () => {
       disposed = true;
       unlisten?.();
     };
-  }, [tab.browserId]);
+  }, [failPaneAction, tab.browserId]);
 
   useEffect(() => {
     const openFind = (action: BrowserShortcutAction) => {
       if (!ownsChords()) return;
-      if ((action === "back" || action === "forward") && chromiumEngineRef.current) {
-        runHistoryStepRef.current(action === "forward");
-        return;
+      // When the Ferryx toolbar is not mounted (maho-minimal chrome, Chromium engine chrome, or
+      // mini pane), the pane answers reload and history-step chords once for its own browserId.
+      if (!hasFerryxToolbarRef.current) {
+        if (action === "reload" || action === "reload-hard") {
+          runReloadRef.current(action === "reload-hard" ? { ignoreCache: true } : undefined);
+          return;
+        }
+        if (action === "back" || action === "forward") {
+          runHistoryStepRef.current(action === "forward");
+          return;
+        }
       }
       if (action === "reader-toggle") {
         toggleBrowserReader(tab.browserId);
@@ -464,9 +680,14 @@ export function BrowserPane({
       // card focuses its own Address field outside it.
       if (!showBrandedChromeRef.current) return;
       if (!isChromiumRef.current) return;
-      void focusBrowser(tab.browserId, { address: true }).catch((error: unknown) => {
-        setPaneAlert({ action: "Focus address bar", code: parseErrorCode(error) });
-      });
+      const seq = beginPaneAction();
+      void focusBrowser(tab.browserId, { address: true })
+        .then(() => {
+          succeedPaneAction("Focus address bar", seq);
+        })
+        .catch((error: unknown) => {
+          failPaneAction("Focus address bar", error, seq);
+        });
     };
     const handleDomShortcut = (event: Event) => {
       const detail = (event as BrowserShortcutDomEvent).detail;
@@ -490,7 +711,7 @@ export function BrowserPane({
       if (disposed) cleanup();
       else shortcutCleanup = cleanup;
     }).catch((error: unknown) => {
-      if (!disposed) setPaneAlert({ action: "Shortcut listener", code: parseErrorCode(error) });
+      if (!disposed) failPaneAction("Shortcut listener", error);
     });
     void onBrowserDownloadRequested((payload) => {
       if (payload.browserId !== tab.browserId) return;
@@ -513,7 +734,7 @@ export function BrowserPane({
       if (disposed) cleanup();
       else downloadCleanup = cleanup;
     }).catch((error: unknown) => {
-      if (!disposed) setPaneAlert({ action: "Download listener", code: parseErrorCode(error) });
+      if (!disposed) failPaneAction("Download listener", error);
     });
     void onBrowserDownloadUpdated((record) => {
       if (record.browserId !== tab.browserId || record.createdAtMs < mountedAtMsRef.current) return;
@@ -524,7 +745,7 @@ export function BrowserPane({
       if (disposed) cleanup();
       else downloadUpdateCleanup = cleanup;
     }).catch((error: unknown) => {
-      if (!disposed) setPaneAlert({ action: "Download listener", code: parseErrorCode(error) });
+      if (!disposed) failPaneAction("Download listener", error);
     });
 
     return () => {
@@ -534,7 +755,7 @@ export function BrowserPane({
       downloadUpdateCleanup?.();
       window.removeEventListener(BROWSER_SHORTCUT_EVENT, handleDomShortcut);
     };
-  }, [ownsChords, tab.browserId]);
+  }, [beginPaneAction, failPaneAction, ownsChords, succeedPaneAction, tab.browserId]);
 
   useEffect(() => {
     const openLibrary = (event: Event) => {
@@ -547,7 +768,6 @@ export function BrowserPane({
   }, [tab.browserId]);
 
   // Open tabs for the omnibox "switch to tab" rows; private tabs are never offered elsewhere.
-  const isPrivatePane = isPrivateBrowserProfileId(tab.profileId);
   useEffect(() => {
     if (!visible) return;
     let disposed = false;
@@ -600,7 +820,7 @@ export function BrowserPane({
         const paths = event.payload.paths ?? [];
         if (paths.length === 0) return;
         void invoke("cmd_browser_drop_paths", { paths, x, y }).catch((error: unknown) => {
-          if (!disposed) setPaneAlert({ action: "Drop files", code: parseErrorCode(error) });
+          if (!disposed) failPaneAction("Drop files", error);
         });
       },
     )
@@ -613,7 +833,7 @@ export function BrowserPane({
       disposed = true;
       unlisten?.();
     };
-  }, [visible]);
+  }, [failPaneAction, visible]);
 
 
   useEffect(() => {
@@ -647,18 +867,15 @@ export function BrowserPane({
   }, [tab.browserId, visible, storeSuspended, storeHydrationError, restoreAttempt]);
 
   useEffect(() => {
-    // Claiming happens before the geometry effect runs, so the geometry below always drives the
-    // surface this pane owns. A successor's claim supersedes this one, and releasing an already
-    // superseded handle emits nothing: that is what keeps a split <-> fullscreen <-> mini move
-    // from hiding the webview the new owner just revealed.
     const handle = browserViewportCoordinator.claim(
       tab.browserId,
       surfaceIdRef.current ?? "",
       surfacePriorityRef.current,
       setOwnsSurface,
+      { visible: shownRef.current },
     );
     viewportRef.current = handle;
-    setOwnsSurface(true);
+    setOwnsSurface(handle.isOwner());
     return () => {
       if (viewportRef.current === handle) viewportRef.current = null;
       handle.release();
@@ -666,23 +883,109 @@ export function BrowserPane({
   }, [tab.browserId]);
 
   useEffect(() => {
+    viewportRef.current?.setClaimState({ visible: shown, priority: surfacePriority });
+  }, [shown, surfacePriority]);
+
+  useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     let disposed = false;
 
-    const reportFailure = (error: unknown, operation: BrowserViewportOperation) => {
+    const reportFailure = (error: unknown, operation: BrowserViewportOperation, seq?: number) => {
       if (disposed) return;
-      setDisplayError({
-        operation,
-        code: parseErrorCode(error),
-      });
+      const effectiveSeq = seq ?? ++displaySeqRef.current;
+      if (effectiveSeq < displayLastSuccessSeqRef.current) return;
+      logBrowserError(`display:${operation}`, error, { privateTab: isPrivatePaneRef.current });
+      setDisplayError((current) =>
+        current && current.seq > effectiveSeq
+          ? current
+          : { operation, code: parseErrorCode(error), seq: effectiveSeq },
+      );
     };
 
-    if (!maskAwareVisible || pageFailed) {
+    if (!maskAwareVisible || pageFailed || !ownsSurface) {
+      // A drag moves the pane or draws its drop targets over it now, so the page cannot stay for a capture.
+      const captureFirst = maskedByOverlay && !ownerOccluded && !hasImmediateModalOrViewportOccluder();
+      if (captureFirst && ownsSurface && hadShownNativeSurfaceRef.current) {
+        let hidden = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let modalObserver: MutationObserver | null = null;
+        const hideOnce = () => {
+          if (hidden || disposed) return;
+          hidden = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (modalObserver) {
+            modalObserver.disconnect();
+            modalObserver = null;
+          }
+          hadShownNativeSurfaceRef.current = false;
+          const handle = viewportRef.current;
+          if (handle) {
+            const seq = ++displaySeqRef.current;
+            void handle.hide((err, op) => reportFailure(err, op, seq));
+          }
+        };
+        updateBoundsRef.current = hideOnce;
+        if (typeof MutationObserver !== "undefined" && document.body) {
+          modalObserver = new MutationObserver(() => {
+            if (hasImmediateModalOrViewportOccluder()) hideOnce();
+          });
+          modalObserver.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["role", "aria-modal", "aria-hidden", "hidden", "data-native-terminal-force-yield", "data-native-terminal-yield"],
+          });
+        }
+        const captureId = tab.browserId;
+        const captureUrl = liveUrlRef.current;
+        // Read before the promise: the box can change once the overlay settles.
+        const { width, height } = el.getBoundingClientRect();
+        const scale = window.devicePixelRatio || 1;
+        timer = setTimeout(hideOnce, MASK_CAPTURE_TIMEOUT_MS);
+        void Promise.resolve()
+          .then(() => captureBrowserStill(captureId, Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))))
+          .then((dataUrl) => {
+            if (
+              disposed ||
+              !maskedByOverlayRef.current ||
+              liveBrowserIdRef.current !== captureId ||
+              liveUrlRef.current !== captureUrl
+            ) {
+              return;
+            }
+            if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
+              setMaskFrame({ browserId: captureId, url: captureUrl, dataUrl });
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            hideOnce();
+          });
+        return () => {
+          disposed = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (modalObserver) {
+            modalObserver.disconnect();
+            modalObserver = null;
+          }
+          updateBoundsRef.current = () => undefined;
+        };
+      }
       const hideCurrent = () => {
+        hadShownNativeSurfaceRef.current = false;
         const handle = viewportRef.current;
-        if (handle) void handle.hide(reportFailure);
+        if (handle) {
+          const seq = ++displaySeqRef.current;
+          void handle.hide((err, op) => reportFailure(err, op, seq));
+        }
       };
       updateBoundsRef.current = hideCurrent;
       hideCurrent();
@@ -723,6 +1026,7 @@ export function BrowserPane({
         return;
       }
       lastSentBounds = nextBounds;
+      const seq = ++displaySeqRef.current;
 
       // On macOS the child webview is a sibling NSView stacked above the app WKWebView, and
       // the native terminal surface sits below that webview. An opaque child shown before its
@@ -730,14 +1034,31 @@ export function BrowserPane({
       // occupies the stale rect, which no DOM z-index can undo. The coordinator reveals it only
       // after the backend acknowledged this frame, and only if this pane still owns the surface.
       void handle
-        .syncBoundsAndShow(nextBounds, reportFailure)
+        .syncBoundsAndShow(nextBounds, (err, op) => reportFailure(err, op, seq))
         .then((shown) => {
           if (disposed) return;
           if (!shown) {
             if (lastSentBounds === nextBounds) lastSentBounds = null;
             return;
           }
-          setDisplayError(null);
+          hadShownNativeSurfaceRef.current = true;
+          setMaskFrame(null);
+          displayLastSuccessSeqRef.current = Math.max(displayLastSuccessSeqRef.current, seq);
+          setDisplayError((current) => (current && current.seq <= seq ? null : current));
+          if (
+            pageHeldFocusWhenMaskedRef.current &&
+            !appTookFocusSinceMaskRef.current &&
+            // An app surface that opened over the page may hold focus by now; another page must not lose it.
+            (lastFocusedPageId() ?? tab.browserId) === tab.browserId &&
+            didPageHoldFocus(containerRef.current)
+          ) {
+            pageHeldFocusWhenMaskedRef.current = false;
+            appTookFocusSinceMaskRef.current = false;
+            void focusBrowser(tab.browserId).catch(() => undefined);
+          } else {
+            pageHeldFocusWhenMaskedRef.current = false;
+            appTookFocusSinceMaskRef.current = false;
+          }
         });
     };
 
@@ -768,7 +1089,7 @@ export function BrowserPane({
       // Hiding is the owner's release, not this effect's cleanup: an effect re-run must never
       // hide a surface another pane already claimed.
     };
-  }, [pageFailed, tab.browserId, maskAwareVisible, ownsSurface]);
+  }, [pageFailed, tab.browserId, maskAwareVisible, maskedByOverlay, ownerOccluded, ownsSurface]);
 
   // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
   // failure can outlive the session it described.
@@ -780,6 +1101,7 @@ export function BrowserPane({
       setRestoreAttempt((current) => current + 1);
       return;
     }
+    const seq = beginPaneAction();
     void recoverBrowserSession(browserStore, tab.browserId, () => ensureBrowser({
       browserId: tab.browserId,
       url: liveTab.url || tab.url,
@@ -788,8 +1110,8 @@ export function BrowserPane({
       worktreePath: tab.worktreePath,
       visible: false,
     }))
-      .then(() => setPaneAlert((current) => (current?.action === "Reopen tab" ? null : current)))
-      .catch((error: unknown) => setPaneAlert({ action: "Reopen tab", code: parseErrorCode(error) }));
+      .then(() => succeedPaneAction("Reopen tab", seq))
+      .catch((error: unknown) => failPaneAction("Reopen tab", error, seq));
   };
 
   // An engine change (the codec fallback bar, the engine menu): the host keeps the choice and
@@ -828,7 +1150,10 @@ export function BrowserPane({
       try {
         await clearBrowserFind(tab.browserId);
       } catch (error) {
-        if (seq === findRequestSeqRef.current) setFindError(parseErrorCode(error));
+        if (seq === findRequestSeqRef.current) {
+          logBrowserError("find-clear", error, { privateTab: isPrivatePaneRef.current });
+          setFindError(parseErrorCode(error));
+        }
       }
       return;
     }
@@ -839,6 +1164,7 @@ export function BrowserPane({
       if (seq === findRequestSeqRef.current) {
         // The find bar is the context, so it shows the backend's structured code instead of a
         // generic fallback that hides which failure occurred.
+        logBrowserError("find", error, { privateTab: isPrivatePaneRef.current });
         setFindError(parseErrorCode(error));
       }
     }
@@ -865,6 +1191,7 @@ export function BrowserPane({
       setDownloadPhase("offer");
       setDownloadStatus("Cancelled");
     } else {
+      logBrowserError("download", error, { privateTab: isPrivatePaneRef.current });
       setDownloadPhase("failed");
       setDownloadStatus(browserErrorText(code));
     }
@@ -931,9 +1258,10 @@ export function BrowserPane({
   }, [downloadPhase, downloadUrl, liveTab.url]);
 
   const openDownloadExternally = (url: string) => {
+    const seq = beginPaneAction();
     void Promise.resolve(openExternalUrl(url))
-      .then(() => setPaneAlert((current) => (current?.action === "Open in system browser" ? null : current)))
-      .catch((error: unknown) => setPaneAlert({ action: "Open in system browser", code: parseErrorCode(error) }));
+      .then(() => succeedPaneAction("Open in system browser", seq))
+      .catch((error: unknown) => failPaneAction("Open in system browser", error, seq));
   };
 
   return (
@@ -952,9 +1280,9 @@ export function BrowserPane({
         ) : null}
         {/* A Chromium tab draws its own toolbar (address bar, extensions, menu) inside the pane;
             a minimal-chrome host draws its own chrome around it. */}
-        {chromiumDrawsChrome || !showBrandedChrome ? null : (
+        {hasFerryxToolbar ? (
           <BrowserToolbar tab={liveTab} onNavigate={onNavigate} onReload={onReload} designFeedbackTargets={designFeedbackTargets} openTabs={openTabs} ownsChords={ownsChords} />
-        )}
+        ) : null}
         {chromiumDrawsChrome || !showBrandedChrome || !browserSettings.showBookmarkBar ? null : (
           <BrowserBookmarkBar tree={bookmarkTree} onOpen={onNavigate} />
         )}
@@ -993,7 +1321,7 @@ export function BrowserPane({
             engine={liveTab.engine === "chromium" ? "chromium" : "system"}
             onSwitch={reopenOnChosenEngine}
           />
-          <BrowserMediaCaptureIndicator browserId={tab.browserId} />
+          <BrowserMediaCaptureIndicator browserId={tab.browserId} privateTab={isPrivatePane} />
         </div>
         {/* The Chromium tab's own toolbar has no entry for Ferryx's history, element pick and
             suggestions; the pane offers them (and further pane actions) from its overflow. Maho's
@@ -1015,13 +1343,13 @@ export function BrowserPane({
               pressed: readerOpen,
               onSelect: () => toggleBrowserReader(tab.browserId),
             }]}
-            onFailure={(failure) => setPaneAlert((current) => {
-              if (failure) return { action: failure.action, code: parseErrorCode(failure.error) };
-              return current?.action.startsWith("Element pick") ? null : current;
-            })}
+            onFailure={(failure) => {
+              if (failure) failPaneAction(failure.action, failure.error);
+              else setPaneAlert((current) => (current?.action.startsWith("Element pick") ? null : current));
+            }}
           />
         ) : null}
-        <BrowserPermissionPrompts browserId={tab.browserId} />
+        <BrowserPermissionPrompts browserId={tab.browserId} privateTab={isPrivatePane} />
         <BrowserChallengeBar browserId={tab.browserId} />
         <BrowserSignInHandoffBar tab={liveTab} />
         {translateOpen ? (
@@ -1030,6 +1358,7 @@ export function BrowserPane({
             url={liveTab.url}
             loading={Boolean(liveTab.loading)}
             sessionReady={!sessionPending}
+            privateTab={isPrivatePane}
             onClose={() => setTranslateOpen(false)}
           />
         ) : null}
@@ -1058,7 +1387,23 @@ export function BrowserPane({
             <button type="button" aria-label="Previous match" onClick={() => void runFind(findQuery, true)} className="rounded p-1 hover:bg-accent"><ChevronUp className="size-3.5" /></button>
             <button type="button" aria-label="Next match" onClick={() => void runFind(findQuery, false)} className="rounded p-1 hover:bg-accent"><ChevronDown className="size-3.5" /></button>
             <button type="button" aria-label="Close find" onClick={closeFind} className="rounded p-1 hover:bg-accent"><X className="size-3.5" /></button>
-            {findError ? <span className="text-[10px] text-destructive" data-error-code={findError}>{browserErrorText(findError)}</span> : null}
+            {findError ? (
+              <span
+                role="alert"
+                className="inline-flex items-center gap-1 text-[10px] text-destructive"
+                data-error-code={findError}
+              >
+                {browserErrorText(findError)}
+                <button
+                  type="button"
+                  aria-label="Dismiss find error"
+                  onClick={() => setFindError(null)}
+                  className="rounded p-0.5 text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
+                >
+                  <X className="size-3" aria-hidden="true" />
+                </button>
+              </span>
+            ) : null}
           </div>
         ) : null}
         {downloadUrl ? (
@@ -1120,7 +1465,7 @@ export function BrowserPane({
                 type="button"
                 onClick={() => {
                   setEngineCrash(null);
-                  onReload();
+                  runReload();
                 }}
                 className="flex items-center gap-1 rounded border border-destructive/30 px-2 py-0.5 text-xs hover:bg-destructive/20"
                 data-testid="browser-engine-crashed-reload"
@@ -1152,18 +1497,28 @@ export function BrowserPane({
           >
             <CircleAlert className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate">
-              {paneAlert.action} failed: {browserErrorText(paneAlert.code)}
+              {paneAlert.action} failed: {paneAlert.message}
             </span>
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={() => setPaneAlert(null)}
+              className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <X className="size-3" aria-hidden="true" />
+            </button>
           </div>
         ) : null}
         {displayError ? (
           <div
+            role="alert"
             className="flex items-center gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
             data-testid="browser-pane-error"
+            data-error-code={displayError.code}
           >
             <CircleAlert className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate">
-              Couldn't show the page: {displayError.code} ({displayError.operation})
+              Couldn't show the page: {browserErrorText(displayError.code)}
             </span>
             <button
               type="button"
@@ -1172,6 +1527,14 @@ export function BrowserPane({
               data-testid="browser-retry-bounds"
             >
               <RefreshCw className="size-3" /> Retry
+            </button>
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={() => setDisplayError(null)}
+              className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <X className="size-3" aria-hidden="true" />
             </button>
           </div>
         ) : null}
@@ -1200,10 +1563,30 @@ export function BrowserPane({
         }}
       >
         {offscreen ? <BrowserOffscreenInput browserId={tab.browserId} /> : null}
+        {maskedByOverlay ? (
+          activeMaskFrame ? (
+            <img
+              src={activeMaskFrame}
+              alt={liveTab.title?.trim() || liveTab.url || "Browser page"}
+              data-testid="browser-mask-frame"
+              className="pointer-events-none absolute inset-0 h-full w-full bg-card object-contain"
+            />
+          ) : (
+            <div
+              data-testid="browser-mask-placeholder"
+              className="pointer-events-none absolute inset-0 flex items-center justify-center bg-card px-6 text-center"
+            >
+              <span className="max-w-md truncate text-xs text-muted-foreground">
+                {liveTab.title?.trim() || liveTab.url || "Browser tab"}
+              </span>
+            </div>
+          )
+        ) : null}
         {readerOpen && ownsSurface && !libraryView ? (
           <BrowserReaderView
             browserId={tab.browserId}
             pageUrl={liveTab.url}
+            privateTab={isPrivatePane}
             onClose={() => setBrowserReaderOpen(tab.browserId, false)}
             onOpenLink={(url) => {
               setBrowserReaderOpen(tab.browserId, false);
@@ -1258,9 +1641,9 @@ export function BrowserPane({
               {loadErrorCode && LOAD_ERROR_TEXT[loadErrorCode] ? (
                 <div className="mt-2 break-words text-xs text-muted-foreground">{LOAD_ERROR_TEXT[loadErrorCode].hint}</div>
               ) : null}
-              {liveTab.loadError ? <div className="mt-2 break-words text-xs text-destructive">{liveTab.loadError}</div> : null}
+              {liveTab.loadError ? <div className="mt-2 break-words text-xs text-destructive">{browserErrorText(liveTab.loadError)}</div> : null}
               <div className="mt-4 flex flex-wrap items-center gap-2">
-                <button type="button" onClick={() => onReload()} className="flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <button type="button" onClick={() => runReload()} className="flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                   <RefreshCw className="size-3.5" /> Retry
                 </button>
                 <button

@@ -6100,6 +6100,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
               ...(session.remoteReplayGap != null ? { remoteReplayGap: null } : {}),
             }),
       };
+      if (isSshBackendReplaced || isPairedBackendReplaced) delete nextRebind.remoteAutoRetryPaused;
       if (!isStandbyBackendSessionId(action.backendSessionId)) delete nextRebind.lastBackendSessionId;
       return {
         ...state,

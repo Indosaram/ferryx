@@ -4,6 +4,7 @@ pub const BROWSER_SESSION_CREATED_EVENT: &str = "browser_session_created";
 pub const BROWSER_OPEN_REQUESTED_EVENT: &str = "browser_open_requested";
 pub const BROWSER_DOWNLOAD_REQUESTED_EVENT: &str = "browser_download_requested";
 pub const BROWSER_SHORTCUT_REQUESTED_EVENT: &str = "browser_shortcut_requested";
+pub const BROWSER_PAGE_FOCUSED_EVENT: &str = "browser_page_focused";
 pub const BROWSER_ELEMENT_PICKED_EVENT: &str = "browser_element_picked";
 pub const BROWSER_LINK_CLICKED_EVENT: &str = "browser_link_clicked";
 pub const BROWSER_CLOSE_REQUESTED_EVENT: &str = "browser_close_requested";

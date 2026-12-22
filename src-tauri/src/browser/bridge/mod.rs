@@ -54,7 +54,7 @@
 
 // macOS, Linux and Windows each have a real platform module; only the catch-all target
 // uses the fallback, and the bridge tests exercise it on every target.
-pub mod cdp_order;
+pub use ferryx_browser::browser::bridge::cdp_order;
 #[cfg(all(
     feature = "desktop",
     any(
@@ -63,12 +63,12 @@ pub mod cdp_order;
     )
 ))]
 pub mod fallback;
-pub mod keys;
+pub use ferryx_browser::browser::bridge::keys;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos;
-pub mod menu_table;
+pub use ferryx_browser::browser::bridge::menu_table;
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 pub mod windows;
 
