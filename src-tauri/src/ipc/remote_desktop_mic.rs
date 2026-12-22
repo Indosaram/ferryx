@@ -584,7 +584,8 @@ impl RdMicUplink {
                 self.enabled,
                 self.link.load(Ordering::SeqCst),
             ))
-            .is_err() {
+            .is_err()
+        {
             tracing::debug!(enabled = self.enabled, "microphone state not sent");
         }
     }
