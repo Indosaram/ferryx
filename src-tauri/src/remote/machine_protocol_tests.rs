@@ -480,6 +480,21 @@ fn agent_continue_roundtrips_and_refuses_unknown_keys_and_client_argv() {
             "{extra}"
         );
     }
+    // A paired desktop keeps the launcher in the startup it forwards, so an `mhc` pane resumes
+    // through `mhc` on the host.
+    let resume = json!({
+        "kind": "agentResume",
+        "agentType": "maho",
+        "providerSession": {"key": "session_id", "id": "sess-1", "launcher": "mhc"}
+    });
+    let mut continued = value.clone();
+    continued["agentType"] = json!("maho");
+    continued["providerSession"]["launcher"] = json!("mhc");
+    for launched in [resume, continued] {
+        assert_eq!(validate_create_startup(&launched), Ok(()), "{launched}");
+        let parsed: Startup = serde_json::from_value(launched.clone()).expect("launcher startup");
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), launched);
+    }
     let mut nested = value.clone();
     nested["providerSession"]["transcriptPath"] = json!("/tmp/secret");
     assert_eq!(validate_create_startup(&nested), Err("INVALID_REQUEST"));

@@ -1238,13 +1238,13 @@ export function attentionBySessionIdFor(
 ): AttentionBySessionId {
   const entries = { ...attentionBySessionIdOf(sessionStatus.sessions) };
   // Keep backend-id entries for callers, but all workspace selectors use scoped entries.
+  // The store's rows are already derived; their group is not judged again here.
   for (const session of sessionStatus.sessions) {
     const backendId = backendSessionIdOf(session.sessionRef);
     const entry = attentionBySessionIdOf([session])[backendId];
     if (!entry) continue;
-    const effectiveEntry = { ...entry, group: effectiveSessionAttentionGroup(session) };
-    entries[backendId] = effectiveEntry;
-    entries[`${session.hostId}\0${backendId}`] = effectiveEntry;
+    entries[backendId] = entry;
+    entries[`${session.hostId}\0${backendId}`] = entry;
   }
   for (const project of registeredProjects) {
     const hostId = workspaceHostId(project.workspaceId, registeredProjects);
@@ -5834,7 +5834,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         return settleActivityForDeadSessions({ ...state, sessions: { ...state.sessions, [session.id]: {
           ...session, lifecycle: "exited", reconnectLifecycle: "idle",
           remoteConnectionState: "disconnected", backendUnavailableReason: action.reason ?? null,
-          recoveryState: { phase: "exited", reason: action.reason ?? null },
+          recoveryState: { phase: "startFailed", reason: action.reason },
         } } }, [session.id]);
       }
       if (action.backendSessionId !== null) {

@@ -670,6 +670,8 @@ pub struct AgentEventBus {
     /// takes the stamps, so the journal keeps one writer.
     observation_sink: Mutex<Option<ObservationSink>>,
     removal_sink: Mutex<Option<RemovalSink>>,
+    /// Per session: held by one reader from its first content read until it takes its stamp.
+    observations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     tx: broadcast::Sender<AgentObservation>,
     /// The id of every session [`Self::remove_session`] removed, with [`Self::head`] at its
     /// removal, so machine sockets can tell their peers the session is gone and drop its older
@@ -890,6 +892,7 @@ impl AgentEventBus {
             stamp_sink: Mutex::new(None),
             observation_sink: Mutex::new(None),
             removal_sink: Mutex::new(None),
+            observations: Mutex::new(HashMap::new()),
             tx,
             removed_tx,
             history_tx,
@@ -1110,6 +1113,14 @@ impl AgentEventBus {
             .as_deref()?
             .strip_prefix(DONE_EPISODE)?;
         Some(since.parse().ok())
+    }
+
+    /// The lock a reader of `session_id` holds while it reads the session's content and until
+    /// [`Self::attention_record`] stamps it, so that stamp order is content order.
+    pub fn observation_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.observations.lock();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(session_id.to_owned()).or_default().clone()
     }
 
     /// The session's episode, completion, last-seen time and read state, read under one lock

@@ -259,7 +259,9 @@ export type RemoteConnectionState = "connected" | "reconnecting" | "disconnected
 export type SessionRecoveryState =
   | { phase: "recovering"; reason: string }
   | { phase: "blocked"; reason: string }
-  | { phase: "exited"; reason: string | null };
+  | { phase: "exited"; reason: string | null }
+  /** The pane's process never started, so nothing exited and there is nothing to recover. */
+  | { phase: "startFailed"; reason: string };
 export type RemoteFailure = {
   kind: "network" | "transport" | "authentication" | "missing" | "expired" | "protocol" | "busy" | "staleGeneration" | "disconnected";
   message: string;
@@ -326,7 +328,11 @@ export type RemoteSessionStatusResponse = {
   type: "remoteSessionDetailsOk";
   details: RemoteSessionDetails | null;
   legacyDirectSsh: boolean;
+  /** Set instead of `details` for a pane on its SSH target's own daemon. Older daemons omit it. */
+  paired?: PairedSessionStatus | null;
 };
+/** Connection of a paired proxy; generation 0 means it holds no controller right now. */
+export type PairedSessionStatus = Pick<TerminalRemoteStatus, "state" | "generation" | "failure">;
 export type SshRecoveryStatus = Omit<TerminalRemoteStatus, "state"> & {
   state: RemoteConnectionState | "missing" | "legacyLost";
 };

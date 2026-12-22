@@ -1,5 +1,5 @@
 import type { TerminalActivity } from "./activity";
-import { backendSessionIdOf, groupOf, isDemandLive, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
+import { backendSessionIdOf, groupOf, isDemandLive, isLocalHostId, sessionLeaseExpiresAtMs, withAttention, type SessionAttention } from "./attentionGroup";
 import type { TriageState } from "./scopedContracts";
 import { effectiveSessionAttentionGroup, isEpisodeOptimisticallyAcked } from "./sessionStatusStore";
 import type { PanelSnapshot } from "./supervisorPanel/contract";
@@ -202,7 +202,8 @@ export function selectUnifiedInboxItems(input: UnifiedInboxInput): UnifiedInboxI
       const daemon = ref ? fleet.get(ref) : undefined;
       const judged = daemon?.attention ? { ...daemon.attention, episodeId: daemon.episodeId,
         completedAtMs: daemon.completedAtMs, lastSeenAtMs: daemon.lastSeenAtMs,
-        leaseExpiresAtMs: sessionLeaseExpiresAtMs(daemon), read: daemon.attention.axes?.read === "read" } : undefined;
+        leaseExpiresAtMs: sessionLeaseExpiresAtMs(daemon), read: daemon.attention.axes?.read === "read",
+        pairedClock: !isLocalHostId(daemon.hostId) } : undefined;
       // An unreachable paired host can't be answered: its demand counts nowhere, like the sidebar.
       if (daemon && !isDemandLive(daemon, nowMs)
         && (groupOf(daemon) === "working" || groupOf(daemon) === "needsYou")) continue;

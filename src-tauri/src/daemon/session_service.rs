@@ -685,7 +685,8 @@ pub(super) fn published_create_provider_session_for_startup(
     startup: &crate::remote::machine_protocol::Startup,
 ) -> Option<crate::daemon::protocol::AgentProviderSession> {
     match startup {
-        crate::remote::machine_protocol::Startup::Shell => None,
+        crate::remote::machine_protocol::Startup::Shell
+        | crate::remote::machine_protocol::Startup::AgentLaunch { .. } => None,
         crate::remote::machine_protocol::Startup::AgentResume {
             provider_session, ..
         } => published_create_provider_session(None, provider_session),
@@ -694,6 +695,19 @@ pub(super) fn published_create_provider_session_for_startup(
             mode,
             ..
         } => published_create_provider_session(Some(*mode), provider_session),
+    }
+}
+
+fn launched_agent_for_startup(
+    startup: &crate::remote::machine_protocol::Startup,
+) -> Option<String> {
+    match startup {
+        crate::remote::machine_protocol::Startup::AgentLaunch { agent_type, .. } => Some(
+            crate::agent_detect::registry::by_id(agent_type)
+                .map(|spec| spec.id.to_string())
+                .unwrap_or_else(|| agent_type.trim().to_ascii_lowercase()),
+        ),
+        _ => None,
     }
 }
 
@@ -2053,10 +2067,15 @@ impl DaemonSessionService {
         )
     }
 
-    /// The activity word a remote client is shown for this session (kernel whitelist).
+    /// The activity word a remote client is shown for this session: the kernel whitelist, plus
+    /// `idle`, which the daemon knows first-hand (a word handed in by a peer stays filtered).
     pub fn session_activity_state(&self, session_id: &str) -> Option<String> {
         let current = self.agent_states.current(session_id)?;
-        ferryx_core::protocol_kernels::sanitize_activity_state(&current.state).map(str::to_string)
+        let state = current.state.trim();
+        if state.eq_ignore_ascii_case("idle") {
+            return Some("idle".to_string());
+        }
+        ferryx_core::protocol_kernels::sanitize_activity_state(state).map(str::to_string)
     }
 
     /// The agent the daemon knows runs in this PTY: one that reported itself, or one the process
@@ -3106,6 +3125,25 @@ impl DaemonSessionService {
                     mode: *mode,
                 })
             }
+            Startup::AgentLaunch {
+                agent_type,
+                model,
+                effort,
+                permission_mode,
+            } => {
+                let plan = crate::terminal::launch_startup::resolve_agent_launch_plan(
+                    agent_type,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    permission_mode.as_deref(),
+                )
+                .map_err(str::to_string)?;
+                Some(TerminalStartup::AgentLaunch {
+                    command: plan.command,
+                    args: plan.args,
+                    account_id: None,
+                })
+            }
         };
         let worktree = request.worktree.as_ref().map(|w| WorktreeIdentity {
             ws_id: w.ws_id.clone(),
@@ -3190,6 +3228,8 @@ impl DaemonSessionService {
                 | "OPERATION_OUTCOME_UNKNOWN"
                 | "REQUEST_CONFLICT"
                 | "AGENT_RESUME_UNSUPPORTED"
+                | "AGENT_LAUNCH_UNSUPPORTED"
+                | "AGENT_NOT_INSTALLED"
                 | "AGENT_TRANSCRIPT_UNVERIFIED"
                 | "AGENT_CWD_MISMATCH"
                 | "DAEMON_RETIRING" => code,
@@ -5067,6 +5107,18 @@ impl DaemonSessionService {
                 } else {
                     cwd
                 };
+                if machine.is_some() {
+                    if let Some(TerminalStartup::AgentLaunch { command, .. }) = &spawn_startup {
+                        if !crate::terminal::launch_startup::is_launch_command_installed_in(
+                            command,
+                            &crate::terminal::shell::legacy_search_paths(),
+                        ) {
+                            return Err(SpawnError::Other(
+                                crate::terminal::launch_startup::AGENT_NOT_INSTALLED.to_string(),
+                            ));
+                        }
+                    }
+                }
                 let resume_cwd = if machine.is_some() {
                     if let Some((agent_type, provider_session, continue_mode)) = match &spawn_startup {
                         Some(TerminalStartup::AgentResume {
@@ -5380,6 +5432,9 @@ impl DaemonSessionService {
                     .output_hub()
                     .session_sequence_range(&session_id)
                     .unwrap_or_default();
+                let launched_agent = machine
+                    .as_ref()
+                    .and_then(|machine| launched_agent_for_startup(&machine.request.startup));
                 let durable = machine.as_ref().map(|machine| {
                     crate::remote::machine_operation_journal::MachineSession {
                         creator_device: machine.device.clone(),
@@ -5402,6 +5457,9 @@ impl DaemonSessionService {
                                     agent_type,
                                     ..
                                 } => Some(agent_type.clone()),
+                                crate::remote::machine_protocol::Startup::AgentLaunch { .. } => {
+                                    launched_agent.clone()
+                                }
                             },
                             provider_session: published_create_provider_session_for_startup(
                                 &machine.request.startup,
@@ -5438,7 +5496,7 @@ impl DaemonSessionService {
                     session_id.clone(),
                     StoredSessionMeta {
                         lineage: None,
-                        spawned_agent: None,
+                        spawned_agent: launched_agent,
                         client_request_id: client_request_id.to_string(),
                         machine_session: durable.as_ref().map(|r| r.session.clone()),
                         workspace_id: workspace_id_owned.clone(),

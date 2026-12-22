@@ -60,8 +60,6 @@ export interface MobileOverflowSheetProps {
   onOpenAppearance?: () => void;
   /** Opens the chat preferences sheet. */
   onOpenChatPreferences?: () => void;
-  /** Switches the chat between the terminal's own transcript and a structured session. */
-  structuredChat?: { label: string; disabled: boolean; onSelect: () => void };
   /** Starts a confirmed git write (commit, push, PR create, squash merge, Land) on the current worktree. */
   onGitAction?: (action: GitLandingAction) => void;
   onSignOut?: () => void;
@@ -89,7 +87,6 @@ export function MobileOverflowSheet({
   onOpenPreview,
   onOpenAppearance,
   onOpenChatPreferences,
-  structuredChat,
   onGitAction,
   onSignOut,
   connectionLabel,
@@ -275,19 +272,6 @@ export function MobileOverflowSheet({
             changeOpen(false);
           }}
           testId="overflow-action-chat-preferences"
-        />
-      ) : null}
-
-      {structuredChat ? (
-        <MobileSheetItem
-          icon={ArrowLeftRight}
-          label={structuredChat.label}
-          disabled={structuredChat.disabled}
-          onSelect={() => {
-            structuredChat.onSelect();
-            changeOpen(false);
-          }}
-          testId="overflow-action-structured-chat"
         />
       ) : null}
 

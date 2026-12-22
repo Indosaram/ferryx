@@ -753,10 +753,14 @@ jobs:
         working-directory: ui
         run: |
           bun install --frozen-lockfile
-          bun run test src/lib/attentionGroup.trace src/lib/attentionProjection.trace
+          bun run test src/lib/attentionGroup.trace src/lib/attentionProjection.trace src/lib/notificationCoordinator.trace
 
       - name: Check spec mutants are caught by their named property
-        run: bun specs/tests/agent-state-mutants.mjs
+        run: |
+          bun specs/tests/agent-state-mutants.mjs
+          bun specs/tests/attention-group-mutants.mjs
+          bun specs/tests/badge-consistency-mutants.mjs
+          bun specs/tests/notification-delivery-mutants.mjs
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
         run: |
@@ -773,6 +777,8 @@ jobs:
           bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.ui.valid.ndjson
           bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_count.valid.ndjson
           bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_order.valid.ndjson
+          bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_coordinator.valid.ndjson
+          bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_fence.valid.ndjson
 
       # Each mutated trace must be rejected as an invariant violation (TLC exit 12), and on
       # the invariant it was written to break; "-" accepts any violated invariant.
@@ -820,12 +826,20 @@ jobs:
           AttentionGroupTrace attention_group.ui.negative.NoResurrectedSeen.ndjson NoResurrectedSeen
           AttentionGroupTrace attention_group.ui.negative.NoStaleFrameAccepted.ndjson NoStaleFrameAccepted
           AttentionGroupTrace attention_group.ui.negative.StaleNeverLive.ndjson StaleNeverLive
+          AttentionGroupTrace attention_group.ui.negative.StaleFollowsHost.ndjson StaleFollowsHost
+          AttentionGroupTrace attention_group.ui.negative.SupervisorSnapshotNeverPings.ndjson SupervisorSnapshotNeverPings
           AttentionGroupTrace attention_group.ui.negative.SummaryMatchesModel.ndjson SummaryMatchesModel
           BadgeConsistencyTrace badge_count.stale_counted.negative.ndjson ProjectionMatchesDefinition
           BadgeConsistencyTrace badge_count.stale_decision.negative.ndjson DecisionCountMatchesDefinition
           BadgeConsistencyTrace badge_order.stale_shown.negative.ndjson NonNewerWriteDropped
           BadgeConsistencyTrace badge_order.recorded_as_shown.negative.ndjson WriteDecisionsMatch
           BadgeConsistencyTrace badge_order.follower_on_dock.negative.ndjson DockShowsLeaderCount
+          BadgeConsistencyTrace badge_order.old_page_shown.negative.ndjson OldPageWriteDropped
+          BadgeConsistencyTrace badge_order.close_keeps_count.negative.ndjson ClosedLeaderFallsBack
+          NotificationDeliveryTrace notification_coordinator.negative_double_dispatch.ndjson NoDuplicatePerEdge
+          NotificationDeliveryTrace notification_coordinator.negative_dropped_withdraw.ndjson RecallReachesOs
+          NotificationDeliveryTrace notification_fence.negative_resurrected_dispatch.ndjson NoStaleResurrection
+          NotificationDeliveryTrace notification_fence.negative_dropped_withdraw.ndjson NoBannerAfterWithdraw
           PAIRS
           [ "$fail" -eq 0 ] || exit 1
           echo "All negative traces rejected as expected."

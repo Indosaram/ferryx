@@ -4,10 +4,18 @@ import { T3ThemeStoreSection } from "../../components/settings/T3ThemeStoreSecti
 import { ThemeImportDialog } from "../../components/settings/ThemeImportDialog";
 import { cycleAppearanceTheme, openAppearanceSurface } from "../../lib/appearanceCommands";
 import {
+  appearanceModeOf,
   clearThemeDraftPreview,
+  DEFAULT_APPEARANCE_CONTRAST,
+  DEFAULT_GLASS_OPACITY,
+  MAX_APPEARANCE_CONTRAST,
+  MAX_GLASS_OPACITY,
+  MIN_APPEARANCE_CONTRAST,
+  MIN_GLASS_OPACITY,
   useAppearanceSettings,
   usePublishedEnvironmentThemes,
-  type AppearanceTheme,
+  type AppearanceMode,
+  type AppearanceSettingsState,
 } from "../../lib/appearanceSettings";
 import { cn } from "../../lib/cn";
 import type { ThemeDocumentV1 } from "../../lib/themeDocument";
@@ -15,7 +23,7 @@ import { CURATED_THEMES } from "../../lib/themePalettes";
 import { MobileSheet } from "../chat/MobileSheet";
 
 const CONTROL = "min-h-11 w-full rounded-lg border border-chat-border bg-chat-surface px-3 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
-const THEMES: AppearanceTheme[] = ["charcoal", "dark", "light", "system"];
+const MODES: AppearanceMode[] = ["dark", "light", "system"];
 
 export function RemoteAppearanceButton({ open, onOpen }: { open: boolean; onOpen: () => void }) {
   return (
@@ -56,19 +64,36 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
 
   useEffect(() => () => clearThemeDraftPreview(), []);
 
+  function selectDefaultTheme() {
+    clearThemeDraftPreview();
+    updateSettings({
+      activeCustomThemeId: null,
+      themeHalves: undefined,
+      ...(settings.theme === "dark" ? { theme: "charcoal" } : {}),
+    });
+  }
+
   function selectTheme(id: string) {
     clearThemeDraftPreview();
     updateSettings({ activeCustomThemeId: id, themeHalves: undefined });
   }
 
-  function installThemes(docs: ThemeDocumentV1[]) {
+  function installThemes(docs: ThemeDocumentV1[]): boolean {
     clearThemeDraftPreview();
-    updateSettings({
+    const last = docs[docs.length - 1];
+    const persisted = updateSettings({
       customThemes: [...settings.customThemes.filter((theme) => !docs.some((doc) => doc.id === theme.id)), ...docs],
-      activeCustomThemeId: docs[docs.length - 1].id,
-      themeHalves: undefined,
-    });
+      ...(last ? { activeCustomThemeId: last.id, themeHalves: undefined } : {}),
+    }) as AppearanceSettingsState | undefined;
+    if (last && persisted && !persisted.customThemes.some((theme) => theme.id === last.id)) {
+      return false;
+    }
+    return true;
   }
+
+  const appearanceMode = appearanceModeOf(settings.theme);
+  const glassOpacity = settings.glassOpacity ?? DEFAULT_GLASS_OPACITY;
+  const appearanceContrast = settings.appearanceContrast ?? DEFAULT_APPEARANCE_CONTRAST;
 
   return (
     <div className="space-y-4 px-2 pb-3 [&_button]:min-h-11 [&_input]:min-h-11 [&_textarea]:min-h-11">
@@ -80,18 +105,59 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
         <select
           aria-label="Theme"
           className={CONTROL}
-          value={settings.theme}
+          value={appearanceMode}
           onChange={(event) => {
             clearThemeDraftPreview();
-            updateSettings({ theme: event.target.value as AppearanceTheme, activeCustomThemeId: null, themeHalves: undefined });
+            const nextMode = event.target.value as AppearanceMode;
+            const nextTheme =
+              nextMode === "dark" && settings.activeCustomThemeId === null && settings.theme === "charcoal"
+                ? "charcoal"
+                : nextMode;
+            updateSettings({ theme: nextTheme, themeHalves: undefined });
           }}
         >
-          {THEMES.map((theme) => <option key={theme} value={theme}>{theme === "system" ? "System (Follow OS)" : theme === "light" ? "Light" : theme === "charcoal" ? "Charcoal" : "Dark"}</option>)}
+          {MODES.map((mode) => (
+            <option key={mode} value={mode}>
+              {mode === "system" ? "System (Follow OS)" : mode === "light" ? "Light" : "Dark"}
+            </option>
+          ))}
         </select>
       </label>
 
       {compact ? null : (
         <>
+          <label className="block space-y-1 text-sm text-chat-foreground">
+            <span className="flex items-center justify-between">
+              <span>Glass opacity</span>
+              <span className="font-mono text-xs text-chat-foreground-secondary">{glassOpacity}%</span>
+            </span>
+            <input
+              type="range"
+              aria-label="Glass opacity"
+              min={MIN_GLASS_OPACITY}
+              max={MAX_GLASS_OPACITY}
+              step={1}
+              value={glassOpacity}
+              onChange={(event) => updateSettings({ glassOpacity: Number(event.target.value) })}
+              className="min-h-11 w-full accent-primary"
+            />
+          </label>
+          <label className="block space-y-1 text-sm text-chat-foreground">
+            <span className="flex items-center justify-between">
+              <span>Contrast</span>
+              <span className="font-mono text-xs text-chat-foreground-secondary">{appearanceContrast}%</span>
+            </span>
+            <input
+              type="range"
+              aria-label="Contrast"
+              min={MIN_APPEARANCE_CONTRAST}
+              max={MAX_APPEARANCE_CONTRAST}
+              step={5}
+              value={appearanceContrast}
+              onChange={(event) => updateSettings({ appearanceContrast: Number(event.target.value) })}
+              className="min-h-11 w-full accent-primary"
+            />
+          </label>
           <button type="button" className={CONTROL} onClick={() => cycleAppearanceTheme(settings, updateSettings)}>Cycle theme</button>
           <button type="button" className={CONTROL} onClick={() => { clearThemeDraftPreview(); resetSettings(); }}>Reset to default theme</button>
         </>
@@ -100,6 +166,11 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
       <section aria-label="Curated T3 Code themes" className="space-y-1.5">
         <h3 className="text-sm text-chat-foreground">T3 Code themes</h3>
         <div className="grid grid-cols-2 gap-2">
+          <ThemeButton
+            label="Default"
+            selected={settings.activeCustomThemeId === null && !settings.themeHalves}
+            onSelect={selectDefaultTheme}
+          />
           {CURATED_THEMES.map((theme) => (
             <ThemeButton key={theme.id} label={theme.label} selected={settings.activeCustomThemeId === theme.id} onSelect={() => selectTheme(theme.id)} />
           ))}
@@ -122,9 +193,14 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
 
       {compact ? null : (
         <>
-          <T3ThemeStoreSection activeThemeId={settings.activeCustomThemeId} installedIds={existingIds} onInstallThemes={installThemes} />
+          <T3ThemeStoreSection
+            activeThemeId={settings.activeCustomThemeId}
+            installedIds={existingIds}
+            onInstallThemes={installThemes}
+            onSelectTheme={selectTheme}
+          />
           <button type="button" className={CONTROL} aria-haspopup="dialog" onClick={() => setImportOpen(true)}>Import T3 / VS Code</button>
-          <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} existingIds={existingIds} onImport={(doc) => installThemes([doc])} />
+          <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} existingIds={existingIds} onImport={(doc) => { installThemes([doc]); }} />
         </>
       )}
 

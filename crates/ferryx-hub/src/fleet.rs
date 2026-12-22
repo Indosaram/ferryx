@@ -406,17 +406,12 @@ pub fn overlay_attention(
         .iter()
         .filter(|entry| entry.live)
         .any(|entry| entry.session_ref.as_ref().is_some_and(ours));
-    let before = attention.axes.ownership;
     if handled && !decided {
         attention.axes.ownership = AttentionOwnership::Supervisor;
     } else if attention.axes.ownership == AttentionOwnership::Supervisor {
         attention.axes.ownership = AttentionOwnership::Owner;
     }
     attention.group = attention_group(&attention.axes);
-    // Clients drop a frame no newer than the row they hold; a hand-over is a newer frame.
-    if attention.axes.ownership != before {
-        session.updated_at_ms = session.updated_at_ms.saturating_add(1);
-    }
 }
 
 async fn load_attention_sources(
@@ -1203,6 +1198,11 @@ mod tests {
         };
         let panel = assemble_panel(&sources, sessions(), false, true, 0).await;
         let s1 = panel.sessions[0].attention.unwrap();
+        assert_eq!(
+            panel.sessions[0].updated_at_ms,
+            sessions()[0].updated_at_ms,
+            "a hand-over keeps the read's stamp, so the owner row read with it replaces it again"
+        );
         assert_eq!(s1.axes.ownership, AttentionOwnership::Supervisor);
         assert_eq!(s1.group, AttentionGroup::Seen);
         let s2 = panel.sessions[1].attention.unwrap();

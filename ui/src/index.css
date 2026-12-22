@@ -23,6 +23,15 @@
 :root {
   color-scheme: dark;
 
+  --glass-blur: 16px;
+  --glass-opacity: 80%;
+  --glass-saturation: 1.08;
+  --appearance-contrast-base: 100%;
+  --appearance-contrast-boost: 0%;
+  --appearance-contrast-border-boost: 0%;
+  --appearance-contrast-target: white;
+  --contrast-foreground: color-mix(in srgb, var(--foreground) var(--appearance-contrast-base), var(--appearance-contrast-target));
+
   --radius: 0.5rem;
 
   /* Radius ramp ends (2px). sm/md/lg already derive from --radius; xl/2xl/3xl keep
@@ -233,6 +242,10 @@
 }
 
 :root[data-theme="light"] {
+  --glass-blur: 12px;
+  --glass-saturation: 1.14;
+  --appearance-contrast-target: black;
+
   /* Mobile chat surface (remote phone client; light T3-style palette) */
   --chat-screen: #ffffff;
   --chat-screen-rgb: 255 255 255;

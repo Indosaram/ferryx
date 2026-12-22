@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   advanceFollowUpIdleClock,
   followUpHistoryAnswerKey,
+  referenceChatObservedIdle,
+  referencePaneExplicitlyIdle,
+  referencePanePositivelyIdle,
   type FollowUpIdleClock,
 } from "./referenceFollowUpIdle";
 import type { ReferenceTurn } from "./referenceTypes";
@@ -131,5 +134,88 @@ describe("follow-up idle clock", () => {
       ],
     };
     expect(followUpHistoryAnswerKey([user("q"), toolThenAnswer])).toBeTruthy();
+  });
+
+  it("treats missing activity as idle for existing panes, but requires explicit idle/done for freshly launched panes", () => {
+    expect(referencePanePositivelyIdle(null)).toBe(true);
+    expect(referencePanePositivelyIdle("idle")).toBe(true);
+    expect(referencePanePositivelyIdle("done")).toBe(true);
+    expect(referencePanePositivelyIdle("working")).toBe(false);
+    expect(referencePanePositivelyIdle("waiting")).toBe(false);
+
+    expect(referencePaneExplicitlyIdle(null)).toBe(false);
+    expect(referencePaneExplicitlyIdle("working")).toBe(false);
+    expect(referencePaneExplicitlyIdle("waiting")).toBe(false);
+    expect(referencePaneExplicitlyIdle("idle")).toBe(true);
+    expect(referencePaneExplicitlyIdle("done")).toBe(true);
+
+    expect(
+      referenceChatObservedIdle({
+        tabPresent: true,
+        activity: null,
+        promptPresent: false,
+        promptKnown: true,
+      }),
+    ).toBe(true);
+
+    expect(
+      referenceChatObservedIdle({
+        tabPresent: true,
+        activity: null,
+        promptPresent: false,
+        promptKnown: true,
+        requireExplicitIdle: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      referenceChatObservedIdle({
+        tabPresent: true,
+        activity: "waiting",
+        promptPresent: true,
+        promptKnown: true,
+        requireExplicitIdle: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      referenceChatObservedIdle({
+        tabPresent: true,
+        activity: "idle",
+        promptPresent: true,
+        promptKnown: true,
+        requireExplicitIdle: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      referenceChatObservedIdle({
+        tabPresent: true,
+        activity: "idle",
+        promptPresent: false,
+        promptKnown: false,
+        requireExplicitIdle: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      referenceChatObservedIdle({
+        tabPresent: true,
+        activity: "idle",
+        promptPresent: false,
+        promptKnown: true,
+        requireExplicitIdle: true,
+      }),
+    ).toBe(true);
+
+    expect(
+      referenceChatObservedIdle({
+        tabPresent: true,
+        activity: "done",
+        promptPresent: false,
+        promptKnown: true,
+        requireExplicitIdle: true,
+      }),
+    ).toBe(true);
   });
 });

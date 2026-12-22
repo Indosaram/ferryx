@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, BookA, ChevronDown, CornerDownRight, ListPlus, Mic, Square, Users } from "lucide-react";
+import { ArrowUp, BookA, ChevronDown, CornerDownRight, ListPlus, Loader2, Mic, Square, Users } from "lucide-react";
 import { cn } from "../../../lib/cn";
+import { chatDensityClasses, type ChatDensity } from "../ChatDensityContext";
 import { DESKTOP_CHAT_SEND_CHOICES, type DesktopChatSendChoice } from "../../../lib/desktopChat";
 import { VoiceConversationButton, type VoiceConversationProps } from "../../../components/supervisor/VoiceConversationButton";
 import { conversationAvailability } from "../../../lib/voiceConversation";
@@ -8,17 +9,17 @@ import { coarsePointer, SEND_LONG_PRESS_MS, STOP_ARM_MS } from "./composerText";
 import type { ComposerMultiTargetVoice } from "./composerTypes";
 
 /** The round icon button classes of the composer toolbar, sized for the chat density. */
-export function composerToolButtonClass(desktop: boolean): string {
+export function composerToolButtonClass(density: ChatDensity): string {
   return cn(
     "flex shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:pointer-events-none disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-    desktop ? "size-8" : "size-11",
+    chatDensityClasses(density).composerToolButton,
   );
 }
 
-function roundActionClass(desktop: boolean): string {
+function roundActionClass(density: ChatDensity): string {
   return cn(
     "flex shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-    desktop ? "size-8" : "size-11",
+    chatDensityClasses(density).composerActionButton,
   );
 }
 
@@ -49,9 +50,10 @@ export function useArmedStop(isRunning: boolean, onStop: (() => void) | undefine
 export const ComposerStopButton: React.FC<{
   readonly stopArmed: boolean;
   readonly handleStop: () => void;
-  readonly desktop: boolean;
-}> = ({ stopArmed, handleStop, desktop }) => {
-  const roundAction = roundActionClass(desktop);
+  readonly density: ChatDensity;
+}> = ({ stopArmed, handleStop, density }) => {
+  const dc = chatDensityClasses(density);
+  const roundAction = roundActionClass(density);
   return (
     <button
       type="button"
@@ -67,13 +69,13 @@ export const ComposerStopButton: React.FC<{
           : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
       )}
     >
-      <Square aria-hidden="true" className={cn(desktop ? "size-3" : "size-3.5", "fill-current")} />
+      <Square aria-hidden="true" className={cn(dc.composerStopIcon, "fill-current")} />
     </button>
   );
 };
 
 export interface ComposerPrimaryControlsProps {
-  readonly desktop: boolean;
+  readonly density: ChatDensity;
   readonly disabled: boolean;
   readonly canSubmit: boolean;
   readonly answersWaitingPrompt: boolean;
@@ -101,6 +103,10 @@ export interface ComposerPrimaryControlsProps {
   readonly multiTargetVoice?: ComposerMultiTargetVoice;
   readonly onOpenVoiceSheet: () => void;
   readonly voiceConversation?: VoiceConversationProps;
+  readonly sendTestId?: string;
+  readonly submitting?: boolean;
+  readonly textEmpty?: boolean;
+  readonly emptyPrimaryAction?: React.ReactNode;
 }
 
 /**
@@ -108,7 +114,7 @@ export interface ComposerPrimaryControlsProps {
  * for (Send, Queue, Steer, Interrupt or Stop).
  */
 export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = ({
-  desktop,
+  density,
   disabled,
   canSubmit,
   answersWaitingPrompt,
@@ -135,6 +141,10 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
   multiTargetVoice,
   onOpenVoiceSheet,
   voiceConversation,
+  sendTestId = "send-button",
+  submitting = false,
+  textEmpty = false,
+  emptyPrimaryAction,
 }) => {
   const [sendMenuOpen, setSendMenuOpen] = useState(false);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -158,14 +168,34 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
     onScheduledChoice(choice);
   };
 
-  const toolButton = composerToolButtonClass(desktop);
-  const roundAction = roundActionClass(desktop);
+  const dc = chatDensityClasses(density);
+  const toolButton = composerToolButtonClass(density);
+  const roundAction = roundActionClass(density);
   // Without a scheduled-send menu, Send sits directly in the justify-between row, at the edge
   // opposite Stop.
-  const sendButton = (
+  const sendButton = submitting ? (
     <button
       type="button"
-      data-testid="send-button"
+      data-testid={sendTestId}
+      aria-label="Sending"
+      title="Sending"
+      disabled
+      className={cn(roundAction, "bg-chat-primary text-chat-primary-foreground opacity-60")}
+    >
+      <Loader2 aria-hidden="true" className="size-4 animate-spin motion-reduce:animate-none" />
+    </button>
+  ) : textEmpty && emptyPrimaryAction && !disabled ? (
+    <span
+      data-voice="primary"
+      className="group/voice flex shrink-0"
+      style={{ ["--voice-size" as string]: density === "desktop" ? "2rem" : "2.5rem" }}
+    >
+      {emptyPrimaryAction}
+    </span>
+  ) : (
+    <button
+      type="button"
+      data-testid={sendTestId}
       aria-label="Send message"
       title="Send message"
       disabled={!canSubmit}
@@ -194,7 +224,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
             : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
       )}
     >
-      <ArrowUp aria-hidden="true" className={cn(desktop ? "size-4" : "size-5", "stroke-[2.5]")} />
+      <ArrowUp aria-hidden="true" className={cn(dc.composerIcon, "stroke-[2.5]")} />
     </button>
   );
 
@@ -211,7 +241,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   onClick={toggleDictation}
                   className={toolButton}
                 >
-                  <Mic aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
+                  <Mic aria-hidden="true" className={dc.composerIcon} />
                 </button>
               )}
               {showDictionaryHints && dictationAvailable ? (
@@ -223,7 +253,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   onClick={onOpenHints}
                   className={toolButton}
                 >
-                  <BookA aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
+                  <BookA aria-hidden="true" className={dc.composerIcon} />
                 </button>
               ) : null}
               {multiTargetVoice && multiTargetVoice.sessions.length > 0 ? (
@@ -236,7 +266,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   onClick={onOpenVoiceSheet}
                   className={toolButton}
                 >
-                  <Users aria-hidden="true" className={desktop ? "size-4" : "size-5"} />
+                  <Users aria-hidden="true" className={dc.composerIcon} />
                 </button>
               ) : null}
               {/* One mic: with dictation on offer, a talk button that cannot run (voice not set up on
@@ -253,7 +283,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   aria-label="Interrupt the running turn"
                   title="Interrupt the running turn"
                   onClick={() => onInterrupt?.()}
-                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full border border-chat-border px-4 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
+                  className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full border border-chat-border px-4 font-medium text-chat-foreground hover:bg-chat-surface-hover transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring")}
                 >
                   <Square aria-hidden="true" className="size-3.5 fill-current" />
                   <span>Interrupt</span>
@@ -267,7 +297,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   title="Steer the running turn now"
                   disabled={!canSubmit}
                   onClick={handleSteer}
-                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center rounded-full px-3 text-sm font-medium text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
+                  className={cn(dc.composerActionPill, "flex shrink-0 items-center rounded-full px-3 font-medium text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   Steer
                 </button>
@@ -306,7 +336,10 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                           role="menuitem"
                           data-testid={`send-mode-${choice.id}`}
                           onClick={() => handleScheduledSend(choice.id)}
-                          className="flex min-h-11 items-center rounded-lg px-3 text-left text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                          className={cn(
+                            "flex items-center rounded-lg px-3 text-left text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                            dc.suggestionRow,
+                          )}
                         >
                           {choice.id === "inMinutes" ? `In ${scheduledSendMinutes} min` : choice.label}
                         </button>
@@ -324,7 +357,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   title="Queue message to send when the turn ends"
                   disabled={!canSubmit}
                   onClick={handleQueue}
-                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
+                  className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   <ListPlus aria-hidden="true" className="size-4" />
                   <span>Queue</span>
@@ -338,7 +371,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   title="Steer the running turn now"
                   disabled={!canSubmit}
                   onClick={handleSteer}
-                  className={cn(desktop ? "h-8" : "h-11", "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
+                  className={cn(dc.composerActionPill, "flex shrink-0 items-center gap-1.5 rounded-full bg-chat-primary px-4 font-medium text-chat-primary-foreground hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40")}
                 >
                   <CornerDownRight aria-hidden="true" className="size-4" />
                   <span>Steer</span>

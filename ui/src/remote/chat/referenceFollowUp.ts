@@ -23,6 +23,11 @@ export interface FollowUpMessage {
   readonly epoch: string;
   readonly phase: FollowUpPhase;
   readonly requestId: string | null;
+  readonly requireExplicitIdle?: boolean;
+}
+
+export interface AdmitFollowUpOptions {
+  readonly requireExplicitIdle?: boolean;
 }
 
 type FollowUpStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
@@ -67,6 +72,10 @@ export class ReferenceFollowUpStore {
     return this.read(target).some((row) => row.phase === "unknown");
   }
 
+  requiresExplicitIdle(target: ReferenceTargetRef): boolean {
+    return this.read(target).some((row) => row.phase === "queued" && row.requireExplicitIdle === true);
+  }
+
   refreshStorageKey(storageKey: string): void {
     if (!storageKey.startsWith(REFERENCE_FOLLOW_UP_STORAGE_PREFIX)) return;
     const key = storageKey.slice(REFERENCE_FOLLOW_UP_STORAGE_PREFIX.length);
@@ -93,7 +102,7 @@ export class ReferenceFollowUpStore {
   }
 
   /** Explicit admission. One new row; nothing is posted. */
-  admit(target: ReferenceTargetRef, text: string): FollowUpMessage {
+  admit(target: ReferenceTargetRef, text: string, options?: AdmitFollowUpOptions): FollowUpMessage {
     const key = referenceDraftKey(target);
     const message: FollowUpMessage = {
       id: newId(),
@@ -102,6 +111,7 @@ export class ReferenceFollowUpStore {
       epoch: target.target.epoch,
       phase: "queued",
       requestId: null,
+      ...(options?.requireExplicitIdle ? { requireExplicitIdle: true } : {}),
     };
     this.write(key, [...this.read(target), message]);
     return message;
@@ -252,6 +262,7 @@ function parseFollowUps(raw: string | null): FollowUpMessage[] | null {
         epoch: row.epoch,
         phase: row.phase,
         requestId: row.requestId,
+        ...(row.requireExplicitIdle === true ? { requireExplicitIdle: true } : {}),
       });
     }
     return messages;

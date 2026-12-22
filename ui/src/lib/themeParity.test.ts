@@ -15,6 +15,7 @@ import {
 import { applyAppThemeCss, clearAppThemeCss, themeCssLoadsRemoteFiles, themeCssValueFetches } from "./themeCss";
 import { parseThemeColor, parseThemeDocument, parseLegacyThemeDocument } from "./themeDocument";
 import {
+  APP_THEME_VARIABLES,
   buildThemePreviewGradient,
   contrastRatio,
   createVividThemeColors,
@@ -23,6 +24,7 @@ import {
   getThemeColorsForMode,
   resolveDocumentRoles,
   themeColorsToTerminalPalette,
+  themeIdFromName,
   themeTokensWithCompanions,
   toCanonicalThemeColor,
   THEME_COLOR_ROLES,
@@ -34,6 +36,12 @@ import {
   themeColorsToFerryxTokens,
   themeDefinitionToDocument,
 } from "./themePalettes";
+import {
+  _resetThemeBackgroundStoreForTest,
+  deleteThemeBackground,
+  loadThemeBackgroundUrl,
+  saveThemeBackground,
+} from "./themeBackgroundStore";
 import { parseAnyThemeImport } from "./vscodeThemeImport";
 
 afterEach(() => {
@@ -206,7 +214,7 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
   it.each([
     [{ ...full, version: undefined }, "version"],
     [{ ...full, version: 2 }, "version"],
-    [{ ...full, id: undefined }, "id"],
+    [{ ...full, id: "" }, "id"],
     [{ ...full, appearance: undefined }, "appearance"],
     [{ ...full, colors: {} }, "colors"],
     [{ ...full, colors: { foo: "red" } }, "colors.foo"],
@@ -289,5 +297,82 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
     expect(p3).toMatch(/^oklch\(/);
     expect(p3).not.toBe(toCanonicalThemeColor("rgb(255 0 0 / 25%)"));
     expect(parseThemeColor(p3)?.[3]).toBe(.25);
+  });
+  it("applies all 61 --app-theme-* variables, data-theme-id, alpha companions, and glass/contrast vars", () => {
+    const alphaTheme = parsed({
+      version: 1,
+      id: "liquid-parity",
+      name: "Liquid Parity",
+      appearance: "dark",
+      colors: {
+        canvas: "#101218cc",
+        sidebar: "#14161e80",
+        accent: "#409cff",
+        border: "#ffffff1a",
+      },
+      syntax: { dark: { keyword: { color: "#ff79c6", font_style: "italic" } } },
+      managed: true,
+    });
+    saveAppearanceSettings({
+      customThemes: [alphaTheme.doc],
+      activeCustomThemeId: alphaTheme.doc.id,
+      glassOpacity: 62,
+      appearanceContrast: 140,
+    });
+    applyAppearanceSettings(loadAppearanceSettings());
+
+    expect(document.documentElement.dataset.themeId).toBe("liquid-parity");
+    expect(document.documentElement.style.getPropertyValue("--glass-opacity")).toBe("62%");
+    expect(document.documentElement.style.getPropertyValue("--glass-blur")).toBe("16px");
+    expect(document.documentElement.style.getPropertyValue("--appearance-contrast-base")).toBe("100%");
+    expect(document.documentElement.style.getPropertyValue("--appearance-contrast-boost")).toBe("40%");
+    expect(document.documentElement.style.getPropertyValue("--appearance-contrast-border-boost")).toBe("10%");
+    expect(document.documentElement.style.getPropertyValue("--background-alpha")).toBe("0.8");
+    expect(document.documentElement.style.getPropertyValue("--sidebar-alpha")).toBe("0.502");
+    for (const variable of Object.values(APP_THEME_VARIABLES)) {
+      expect(document.documentElement.style.getPropertyValue(variable)).not.toBe("");
+    }
+    const serialized = serializeToT3ThemeFile(alphaTheme.doc);
+    expect(serialized.endsWith("\n")).toBe(true);
+    const reparsed = JSON.parse(serialized);
+    expect(reparsed).not.toHaveProperty("seed");
+    expect(reparsed.managed).toBe(true);
+    expect(reparsed.syntax).toEqual({ dark: { keyword: { color: "#ff79c6", font_style: "italic" } } });
+
+    applyAppearanceSettings(DEFAULT_APPEARANCE_SETTINGS);
+    expect(document.documentElement.dataset.themeId).toBeUndefined();
+    expect(document.documentElement.style.getPropertyValue("--app-theme-accent")).toBe("");
+  });
+  it("accepts version 1 theme files with omitted id and hashes non-Latin theme names", () => {
+    const noId = parsed({
+      version: 1,
+      name: "Inkgrid",
+      appearance: "dark",
+      colors: { canvas: "#111318", accent: "#5e6ad2" },
+    });
+    expect(noId.doc.id).toBe("inkgrid");
+    const koA = themeIdFromName("한글 테마");
+    const koB = themeIdFromName("다른 테마");
+    expect(koA).toMatch(/^theme-[a-z0-9]+$/);
+    expect(koA).not.toBe(koB);
+    expect(parseT3ThemeFile({ ...full, variants: { light: {} } }).ok).toBe(false);
+  });
+  it("persists and previews theme background images cleanly", async () => {
+    _resetThemeBackgroundStoreForTest();
+    const blob = new Blob(["fake-webp-bytes"], { type: "image/webp" });
+    const saved = await saveThemeBackground("aurora-watch", blob, { fileName: "aurora-watch.webp" });
+    expect(saved.ok).toBe(true);
+    const url = await loadThemeBackgroundUrl("aurora-watch");
+    expect(url).toBeTruthy();
+
+    const doc = themeDefinitionToDocument(CURATED_THEMES[0]);
+    setThemeDraftPreview(doc, "dark", "https://example.invalid/preview.webp");
+    applyAppearanceSettings(loadAppearanceSettings());
+    expect(document.documentElement.dataset.themeId).toBe("__preview");
+    expect(document.documentElement.style.getPropertyValue("--theme-background-image")).toContain("preview.webp");
+    clearThemeDraftPreview();
+
+    await deleteThemeBackground("aurora-watch");
+    expect(await loadThemeBackgroundUrl("aurora-watch")).toBeNull();
   });
 });

@@ -155,6 +155,8 @@ export function createRoutedChatTransport(source: PhoneChatInputs | (() => Phone
         last = result;
         continue;
       }
+      // An older Ferryx has no such route: it queues nothing, so it is not the one to wait on.
+      if (!result.ok && result.error.status === 404 && op.op !== "outboxDiscard" && op.op !== "forgetMemory") continue;
       if (queueMachineId !== standby.machineId) update({ queueMachineId: standby.machineId, queued: 0 });
       const value = result.ok ? (result.value as unknown as { status?: unknown }) : null;
       if (op.op === "sendTurn" && value?.status === "queued") update({ queued: queued + 1 });
@@ -244,6 +246,8 @@ export function usePhoneChatTransport(chat: PhoneChatInputs): PhoneChatRouting {
   useEffect(() => transport.onRouteChange(() => setRoute(transport.route())), [transport]);
   useEffect(() => {
     transport.refresh();
+    // New machines may bring the holder back: one read finds out, and the chat reloads on its answer.
+    if (!transport.route().holderReachable) void transport.run({ op: "listHarnesses" });
     // Hears every source machine's events (outbox counts stay live) until the machines change.
     return transport.subscribe(() => {});
   }, [transport, chat.machines, chat.holderMachineId, chat.fetchFor, chat.bus]);

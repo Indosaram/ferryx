@@ -10,9 +10,9 @@ use crate::ipc::{run_blocking, IpcError};
 use crate::notification::format_badge_label;
 use crate::notification::{
     open_system_notification_settings, open_system_notification_settings_with_launcher,
-    picked_audio_file, BadgeWriteDecision, BadgeWriteOrder, DispatchNotificationRequest,
-    DispatchNotificationResult, NativeNotificationBackend, NotificationActivations,
-    NotificationAudioPlayer, NotificationContent, NotificationOrderFence,
+    picked_audio_file, BadgeStamp, BadgeWriteDecision, BadgeWriteOrder,
+    DispatchNotificationRequest, DispatchNotificationResult, NativeNotificationBackend,
+    NotificationActivations, NotificationAudioPlayer, NotificationContent, NotificationOrderFence,
     NotificationPermissionRequestDto, NotificationPermissionStatusDto, NotificationPlatform,
     NotificationProbeResult, NotificationService, NotificationSound, NotificationTarget,
     OpenSystemSettingsResult, PickedAudioFile, PlaySoundResult, SetBadgeCountResult,
@@ -427,6 +427,9 @@ struct BadgeOrderState {
 
 struct BadgeOrderController {
     state: parking_lot::Mutex<BadgeOrderState>,
+    /// Stands in for the Dock in write-order tests, which run off the macOS main thread.
+    #[cfg(test)]
+    fake_dock: Option<parking_lot::Mutex<tests::FakeDock>>,
 }
 
 impl BadgeOrderController {
@@ -439,6 +442,8 @@ impl BadgeOrderController {
                 pump_epoch: 0,
                 done_tx,
             }),
+            #[cfg(test)]
+            fake_dock: None,
         })
     }
 }
@@ -458,30 +463,35 @@ fn badge_write_order() -> &'static Arc<BadgeOrderController> {
 /// reports `traySupported = false` with a reason. User-controlled strings are
 /// never accepted over IPC.
 ///
-/// Every window sends its count with `clientSeq`, stamped when it sends; [`BadgeWriteOrder`]
-/// drops a write that is not newer than that window's last one and shows the badge leader's
-/// count.
+/// Every window sends its count with its page's `pageGeneration` and a `clientSeq` stamped when
+/// it sends; [`BadgeWriteOrder`] drops a write that is not newer than that window's last one and
+/// shows the badge leader's count. A failed Dock update is returned to the write that shows it.
 #[tauri::command]
 pub async fn cmd_notification_set_badge_count<R: Runtime>(
     app: AppHandle<R>,
     window: tauri::Window<R>,
     count: u32,
+    page_generation: u64,
     client_seq: u64,
 ) -> Result<BadgeCountSyncResult, IpcError> {
     let label = window.label().to_owned();
-    set_badge_count_from(app, badge_write_order(), &label, client_seq, count).await
+    let stamp = BadgeStamp {
+        page_generation,
+        client_seq,
+    };
+    set_badge_count_from(app, badge_write_order(), &label, stamp, count).await
 }
 
 async fn set_badge_count_from<R: Runtime>(
     app: AppHandle<R>,
     ctrl: &Arc<BadgeOrderController>,
     label: &str,
-    client_seq: u64,
+    stamp: BadgeStamp,
     count: u32,
 ) -> Result<BadgeCountSyncResult, IpcError> {
     let (decision, target_gen, start, mut rx, start_epoch) = {
         let mut state = ctrl.state.lock();
-        let decision = state.order.write(label, client_seq, count);
+        let decision = state.order.write(label, stamp, count);
         if decision == BadgeWriteDecision::Stale {
             return Ok(BadgeCountSyncResult::superseded(count));
         }
@@ -545,9 +555,9 @@ fn spawn_badge_pump<R: Runtime>(
         };
         let mut next = Some(first);
         while let Some((gen, count)) = next {
-            let outcome = apply_badge_count(app.clone(), count).await;
+            let outcome = apply_badge_count(app.clone(), &ctrl, count).await;
             let mut state = ctrl.state.lock();
-            state.order.finish_apply(gen);
+            state.order.finish_apply(gen, outcome.is_ok());
             state.last_result = Some(outcome);
             state.pump_epoch += 1;
             let applied = state.order.applied_gen();
@@ -591,11 +601,19 @@ async fn wait_for_badge_gen(
 
 async fn apply_badge_count<R: Runtime>(
     app: AppHandle<R>,
+    ctrl: &BadgeOrderController,
     count: u32,
 ) -> Result<BadgeCountSyncResult, IpcError> {
     // The tray is updated first so its count stays in sync even when the Dock update fails.
     let tray_app = app.clone();
     let tray = run_blocking(move || Ok(crate::tray::set_attention_count(&tray_app, count))).await?;
+    #[cfg(test)]
+    if let Some(fake) = &ctrl.fake_dock {
+        let dock = fake.lock().set(count)?;
+        return Ok(BadgeCountSyncResult::new(dock, tray));
+    }
+    #[cfg(not(test))]
+    let _ = ctrl;
     let dock = set_dock_badge_count(app, count).await?;
     Ok(BadgeCountSyncResult::new(dock, tray))
 }
@@ -604,7 +622,7 @@ async fn apply_badge_count<R: Runtime>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeWindowEvent {
     Focused(bool),
-    Reloaded,
+    Opened,
     Closed,
 }
 
@@ -614,23 +632,16 @@ fn note_badge_window_event(
     event: BadgeWindowEvent,
 ) -> Option<(u64, u32)> {
     let mut state = ctrl.state.lock();
-    let changed = match event {
+    match event {
         BadgeWindowEvent::Focused(focused) => state.order.focus(label, focused),
-        BadgeWindowEvent::Reloaded => {
-            state.order.reload(label);
-            false
-        }
+        BadgeWindowEvent::Opened => state.order.open(label),
         BadgeWindowEvent::Closed => state.order.close(label),
-    };
-    if changed {
-        state.order.begin_apply()
-    } else {
-        None
     }
+    state.order.begin_apply()
 }
 
 /// Feeds an app window's native focus change, page load or close to the badge write order, and
-/// re-applies the badge when the shown count changes with it.
+/// re-applies the badge when the shown count changes with it or the last apply failed.
 pub fn observe_badge_window_event<R: Runtime>(
     app: &AppHandle<R>,
     label: &str,
@@ -650,18 +661,26 @@ async fn set_dock_badge_count<R: Runtime>(
     {
         let label = format_badge_label(count);
         let label_clone = label.clone();
+        let (applied_tx, applied_rx) = tokio::sync::oneshot::channel();
         app.run_on_main_thread(move || {
-            if let Err(error) = crate::notification::badge::macos_impl::apply_dock_badge_label(
+            let applied = crate::notification::badge::macos_impl::apply_dock_badge_label(
                 label_clone.as_deref(),
-            ) {
-                tracing::warn!("failed to apply macOS dock badge: {error}");
-            }
+            );
+            // The receiver is gone only when the app is shutting down.
+            let _ = applied_tx.send(applied);
         })
         .map_err(|error| {
             IpcError::internal(format!(
                 "failed to schedule badge update on main thread: {error}"
             ))
         })?;
+        applied_rx
+            .await
+            .map_err(|_| IpcError::internal("failed to schedule badge update: task dropped"))?
+            .map_err(|error| {
+                tracing::warn!("failed to apply macOS dock badge: {error}");
+                IpcError::internal(format!("failed to apply macOS dock badge: {error}"))
+            })?;
 
         Ok(SetBadgeCountResult::macos(count, label))
     }
@@ -1096,7 +1115,43 @@ mod tests {
         count: u32,
     ) -> Result<BadgeCountSyncResult, IpcError> {
         let order = BadgeOrderController::new("main");
-        set_badge_count_from(app.handle().clone(), &order, "main", 1, count).await
+        set_badge_count_from(app.handle().clone(), &order, "main", stamp(1, 1), count).await
+    }
+
+    fn stamp(page_generation: u64, client_seq: u64) -> BadgeStamp {
+        BadgeStamp {
+            page_generation,
+            client_seq,
+        }
+    }
+
+    /// A Dock that records what it shows and refuses the next `failures` updates.
+    #[derive(Default)]
+    pub(super) struct FakeDock {
+        failures: u32,
+        shown: Vec<u32>,
+    }
+
+    impl FakeDock {
+        pub(super) fn set(&mut self, count: u32) -> Result<SetBadgeCountResult, IpcError> {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Err(IpcError::internal("dock refused the badge"));
+            }
+            self.shown.push(count);
+            Ok(SetBadgeCountResult::unsupported(count))
+        }
+    }
+
+    fn faked_order() -> Arc<BadgeOrderController> {
+        let mut order = BadgeOrderController::new("main");
+        Arc::get_mut(&mut order).expect("unshared").fake_dock = Some(Default::default());
+        order
+    }
+
+    fn dock_count(order: &BadgeOrderController) -> u32 {
+        let dock = order.fake_dock.as_ref().expect("faked dock").lock();
+        dock.shown.last().copied().unwrap_or(0)
     }
 
     fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
@@ -1126,7 +1181,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 app: mock_app(),
-                order: BadgeOrderController::new("main"),
+                order: faked_order(),
                 events: Vec::new(),
             }
         }
@@ -1136,17 +1191,18 @@ mod tests {
             self.events.push(event);
         }
 
-        /// Sends `writes` (window, clientSeq, count) and polls them first in `poll_order`.
-        async fn writes(&mut self, writes: &[(&str, u64, u32)], poll_order: &[usize]) {
+        /// Sends `writes` (window, (page, clientSeq), count) and polls them first in
+        /// `poll_order`.
+        async fn writes(&mut self, writes: &[(&str, (u64, u64), u32)], poll_order: &[usize]) {
             let handle = self.app.handle().clone();
             let mut futures: Vec<_> = writes
                 .iter()
-                .map(|&(label, seq, count)| {
+                .map(|&(label, (page, seq), count)| {
                     Box::pin(set_badge_count_from(
                         handle.clone(),
                         &self.order,
                         label,
-                        seq,
+                        stamp(page, seq),
                         count,
                     ))
                 })
@@ -1165,8 +1221,8 @@ mod tests {
             drop(futures);
             for &index in poll_order {
                 let result = results[index].take().expect("each write resolves once");
-                let (label, seq, count) = writes[index];
-                let event = json!({ "event": "write", "window": label, "seq": seq,
+                let (label, (page, seq), count) = writes[index];
+                let event = json!({ "event": "write", "window": label, "page": page, "seq": seq,
                     "count": count, "decision": decision_word(&result) });
                 self.record(event);
             }
@@ -1178,11 +1234,14 @@ mod tests {
                 (state.done_tx.subscribe(), state.pump_epoch)
             };
             let start = note_badge_window_event(&self.order, label, event);
-            let target_gen = self.order.state.lock().order.wanted_gen();
+            let (target_gen, applying) = {
+                let state = self.order.state.lock();
+                (state.order.wanted_gen(), state.order.is_applying())
+            };
             if let Some(first) = start {
                 spawn_badge_pump(self.app.handle().clone(), Arc::clone(&self.order), first);
             }
-            if target_gen > 0 {
+            if applying {
                 wait_for_badge_gen(&self.order, &mut rx, target_gen, start_epoch)
                     .await
                     .expect("re-apply resolves");
@@ -1191,13 +1250,13 @@ mod tests {
                 BadgeWindowEvent::Focused(focused) => {
                     json!({ "event": "focus", "window": label, "focused": focused })
                 }
-                BadgeWindowEvent::Reloaded => unreachable!("the trace model has no page load"),
+                BadgeWindowEvent::Opened => json!({ "event": "open", "window": label }),
                 BadgeWindowEvent::Closed => json!({ "event": "close", "window": label }),
             });
         }
 
         fn settled(&mut self) -> u32 {
-            let badge = crate::tray::tray_status(self.app.handle()).count;
+            let badge = dock_count(&self.order);
             self.record(json!({ "event": "settled", "badge": badge }));
             badge
         }
@@ -1219,7 +1278,7 @@ mod tests {
 
         // When: the runtime polls seq 2 first
         trace
-            .writes(&[("main", 1, 3), ("main", 2, 5)], &[1, 0])
+            .writes(&[("main", (1, 1), 3), ("main", (1, 2), 5)], &[1, 0])
             .await;
 
         // Then: seq 1 is reported stale and the tray keeps 5
@@ -1231,12 +1290,12 @@ mod tests {
     async fn badge_write_order_does_not_wedge_when_an_invoke_future_is_dropped() {
         // Given: an in-flight write whose caller future is dropped after its first poll
         let app = mock_app();
-        let order = BadgeOrderController::new("main");
+        let order = faked_order();
         let mut dropped = Box::pin(set_badge_count_from(
             app.handle().clone(),
             &order,
             "main",
-            1,
+            stamp(1, 1),
             3,
         ));
         let _ = poll_once(&mut dropped);
@@ -1245,7 +1304,7 @@ mod tests {
         drop(dropped);
 
         // When: a newer write arrives afterwards
-        let next = set_badge_count_from(app.handle().clone(), &order, "main", 2, 6)
+        let next = set_badge_count_from(app.handle().clone(), &order, "main", stamp(1, 2), 6)
             .await
             .expect("subsequent write resolves");
 
@@ -1256,19 +1315,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn badge_write_order_accepts_a_reloaded_page_that_restarts_its_sequence() {
+    async fn badge_write_order_accepts_a_reloaded_page_and_drops_the_old_pages_late_write() {
         // Given: a window whose page had sent up to seq 9
         let mut trace = BadgeTrace::new();
-        trace.writes(&[("main", 9, 3)], &[0]).await;
+        trace.writes(&[("main", (1, 9), 3)], &[0]).await;
 
-        // When: its webview reloads and the new page numbers from 1
-        assert!(
-            note_badge_window_event(&trace.order, "main", BadgeWindowEvent::Reloaded).is_none()
-        );
-        trace.writes(&[("main", 1, 5)], &[0]).await;
+        // When: its webview reloads, and the old page's write arrives after the new page's
+        trace.window("main", BadgeWindowEvent::Opened).await;
+        trace
+            .writes(&[("main", (2, 1), 5), ("main", (1, 10), 8)], &[0, 1])
+            .await;
 
-        // Then: the write is shown, not dropped as stale
-        assert_eq!(trace.events.last().unwrap()["decision"], "shown");
+        // Then: the new page is shown and the old one dropped
+        assert_eq!(trace.events[2]["decision"], "shown");
+        assert_eq!(trace.events[3]["decision"], "stale");
         assert_eq!(trace.settled(), 5);
     }
 
@@ -1277,14 +1337,14 @@ mod tests {
         // Given: two windows that reported different counts
         let mut trace = BadgeTrace::new();
         trace
-            .writes(&[("main", 1, 2), ("win2", 1, 4)], &[0, 1])
+            .writes(&[("main", (1, 1), 2), ("win2", (2, 1), 4)], &[0, 1])
             .await;
         assert_eq!(trace.settled(), 2);
 
         // When: win2 gains focus, then the old leader's late count arrives
         trace.window("win2", BadgeWindowEvent::Focused(true)).await;
         trace.window("main", BadgeWindowEvent::Focused(false)).await;
-        trace.writes(&[("main", 2, 9)], &[0]).await;
+        trace.writes(&[("main", (1, 2), 9)], &[0]).await;
 
         // Then: the Dock shows the leader's count, never the follower's late one
         assert_eq!(trace.events.last().unwrap()["decision"], "recorded");
@@ -1293,6 +1353,48 @@ mod tests {
         // And: closing the leader falls back to the primary window's newest count
         trace.window("win2", BadgeWindowEvent::Closed).await;
         assert_eq!(trace.settled(), 9);
+
+        // And: closing the last counted window clears the Dock
+        trace.window("main", BadgeWindowEvent::Closed).await;
+        assert_eq!(trace.settled(), 0);
+    }
+
+    #[tokio::test]
+    async fn badge_write_order_reports_a_failed_dock_update_and_retries_it() {
+        // Given: a Dock that refuses the next update
+        let app = mock_app();
+        let order = faked_order();
+        order.fake_dock.as_ref().unwrap().lock().failures = 1;
+        let write =
+            |seq| set_badge_count_from(app.handle().clone(), &order, "main", stamp(1, seq), 3);
+
+        // When: a count is written
+        let refused = write(1).await;
+
+        // Then: the caller learns of the failure, and an identical write applies it
+        assert!(refused.is_err());
+        assert_eq!(dock_count(&order), 0);
+        assert!(write(2).await.expect("retried write").shown);
+        assert_eq!(dock_count(&order), 3);
+    }
+
+    #[tokio::test]
+    async fn badge_write_order_retries_a_failed_dock_update_on_focus() {
+        let mut trace = BadgeTrace::new();
+        trace.order.fake_dock.as_ref().unwrap().lock().failures = 1;
+        let refused = set_badge_count_from(
+            trace.app.handle().clone(),
+            &trace.order,
+            "main",
+            stamp(1, 1),
+            3,
+        )
+        .await;
+        assert!(refused.is_err());
+
+        trace.window("main", BadgeWindowEvent::Focused(true)).await;
+
+        assert_eq!(dock_count(&trace.order), 3);
     }
 
     #[tokio::test]
@@ -1300,52 +1402,78 @@ mod tests {
         let mut trace = BadgeTrace::new();
         trace.window("main", BadgeWindowEvent::Focused(true)).await;
         trace
-            .writes(&[("main", 1, 2), ("win2", 1, 2)], &[0, 1])
+            .writes(&[("main", (1, 1), 2), ("win2", (2, 1), 2)], &[0, 1])
             .await;
         // Writes from one window polled out of order: the older is dropped.
         trace
-            .writes(&[("main", 2, 4), ("main", 3, 1)], &[1, 0])
+            .writes(&[("main", (1, 2), 4), ("main", (1, 3), 1)], &[1, 0])
             .await;
         trace.settled();
         // Leadership moves while both windows send; the old leader's lagging count arrives last.
         trace.window("win2", BadgeWindowEvent::Focused(true)).await;
         trace.window("main", BadgeWindowEvent::Focused(false)).await;
         trace
-            .writes(&[("win2", 2, 0), ("main", 4, 7)], &[0, 1])
+            .writes(&[("win2", (2, 2), 0), ("main", (1, 4), 7)], &[0, 1])
             .await;
         let follower_settle = trace.events.len();
         assert_eq!(trace.settled(), 0);
+        // The primary reloads; the old page's write arrives after the new page's.
+        trace.window("main", BadgeWindowEvent::Opened).await;
+        let old_page = trace.events.len() + 1;
+        trace
+            .writes(&[("main", (3, 1), 6), ("main", (1, 5), 7)], &[0, 1])
+            .await;
+        // The leader closes: the Dock falls back to the reloaded primary.
         trace.window("win2", BadgeWindowEvent::Closed).await;
-        trace.writes(&[("main", 5, 0)], &[0]).await;
+        let close_settle = trace.events.len();
+        assert_eq!(trace.settled(), 6);
+        trace.writes(&[("main", (3, 2), 0)], &[0]).await;
         assert_eq!(trace.settled(), 0);
         write_badge_trace("badge_order.valid.ndjson", &trace.events);
 
-        let stale_index = trace
-            .events
-            .iter()
-            .position(|event| event["decision"] == "stale")
-            .expect("the trace drops a stale write");
-        let mut stale_shown = trace.events.clone();
-        stale_shown[stale_index]["decision"] = json!("shown");
-        write_badge_trace("badge_order.stale_shown.negative.ndjson", &stale_shown);
-
-        let recorded_index = trace
-            .events
-            .iter()
-            .position(|event| event["decision"] == "recorded")
-            .expect("the trace records a follower write");
-        let mut recorded_as_shown = trace.events.clone();
-        recorded_as_shown[recorded_index]["decision"] = json!("shown");
-        write_badge_trace(
-            "badge_order.recorded_as_shown.negative.ndjson",
-            &recorded_as_shown,
+        let mutated = |name: &str, index: usize, field: &str, value: serde_json::Value| {
+            let mut events = trace.events.clone();
+            events[index][field] = value;
+            write_badge_trace(name, &events);
+        };
+        let first = |decision: &str| {
+            trace
+                .events
+                .iter()
+                .position(|event| event["decision"] == decision)
+                .unwrap_or_else(|| panic!("the trace has a {decision} write"))
+        };
+        assert_eq!(trace.events[old_page]["decision"], "stale");
+        mutated(
+            "badge_order.stale_shown.negative.ndjson",
+            first("stale"),
+            "decision",
+            json!("shown"),
         );
-
-        let mut follower_on_dock = trace.events.clone();
-        follower_on_dock[follower_settle]["badge"] = json!(7);
-        write_badge_trace(
+        mutated(
+            "badge_order.old_page_shown.negative.ndjson",
+            old_page,
+            "decision",
+            json!("shown"),
+        );
+        mutated(
+            "badge_order.recorded_as_shown.negative.ndjson",
+            first("recorded"),
+            "decision",
+            json!("shown"),
+        );
+        mutated(
             "badge_order.follower_on_dock.negative.ndjson",
-            &follower_on_dock,
+            follower_settle,
+            "badge",
+            json!(7),
+        );
+        // The Dock still holds the closed leader's count.
+        mutated(
+            "badge_order.close_keeps_count.negative.ndjson",
+            close_settle,
+            "badge",
+            json!(0),
         );
     }
 

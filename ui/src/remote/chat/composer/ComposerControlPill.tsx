@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import { cn } from "../../../lib/cn";
-import { useChatDensity } from "../ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { MobileSheet } from "../MobileSheet";
 
 export interface ComposerPillOption {
@@ -54,6 +54,7 @@ export function ComposerControlPill({
 }: ComposerControlPillProps) {
   const density = useChatDensity();
   const desktop = density === "desktop";
+  const dc = chatDensityClasses(density);
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -129,7 +130,7 @@ export function ComposerControlPill({
                 }}
                 className={cn(
                   "flex items-center justify-between gap-3 rounded-lg px-2.5 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:bg-chat-surface-hover focus-visible:outline-none",
-                  desktop ? "min-h-8 text-[13px]" : "min-h-11 text-[15px]",
+                  dc.optionRow,
                 )}
               >
                 <span className="truncate">{option.label}</span>
@@ -156,9 +157,9 @@ export function ComposerControlPill({
         title={label}
         onClick={() => setOpen((prev) => !prev)}
         className={cn(
-          "relative flex min-w-0 items-center gap-1 whitespace-nowrap rounded-full bg-chat-surface-raised text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          desktop ? "h-7 px-2.5 text-[12.5px]" : "min-h-11 px-3.5 text-[13.5px]",
-          open && "bg-chat-surface-hover",
+          "relative flex min-w-0 items-center gap-1 whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          dc.pill,
+          open && "bg-chat-surface-hover text-chat-foreground",
         )}
       >
         {icon}

@@ -19,7 +19,7 @@ export type SidebarFooterProps = {
 export function SidebarFooter({ summary, syncStatus, onOpenResources, onOpenSettings, settingsShortcut, density = "compact" }: SidebarFooterProps) {
   const textSize = density === "touch" ? "text-xs" : "text-[10px]";
   const row = (
-    <div className={cn("flex shrink-0 items-center justify-end gap-1 px-2 py-1.5", !syncStatus && "border-t border-worktree-sidebar-border")}>
+    <div data-slot={syncStatus ? undefined : "sidebar-footer"} className={cn("flex shrink-0 items-center justify-end gap-1 px-2 py-1.5", !syncStatus && "border-t border-worktree-sidebar-border")}>
       <span data-testid="sidebar-status-footer" className={cn("mr-auto min-w-0 truncate pl-0.5 text-muted-foreground", textSize)}>
         {summary}
       </span>
@@ -38,7 +38,7 @@ export function SidebarFooter({ summary, syncStatus, onOpenResources, onOpenSett
   if (!syncStatus) return row;
   const text = sidebarSyncText(syncStatus);
   return (
-    <div className="shrink-0 border-t border-worktree-sidebar-border">
+    <div data-slot="sidebar-footer" className="shrink-0 border-t border-worktree-sidebar-border">
       <p
         role="status"
         data-testid="sidebar-sync-status"

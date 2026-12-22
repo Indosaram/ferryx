@@ -4,6 +4,7 @@ import {
   applyAppearanceSettings,
   applyThemeBackgroundUrl,
   getPublishedEnvironmentThemes,
+  getThemeDraftPreview,
   loadAppearanceSettings,
   prefersLightColorScheme,
   resolveActiveTerminalPalette,
@@ -27,6 +28,12 @@ import {
 import { setBrowserAppearance } from "./browserTauri";
 import { themeColorToHex } from "./themePalettes";
 import { parseAnyThemeImport } from "./vscodeThemeImport";
+import {
+  getThemeBackgroundStoreVersion,
+  hasCachedThemeBackground,
+  loadThemeBackgroundUrl,
+  subscribeThemeBackgrounds,
+} from "./themeBackgroundStore";
 
 import { isPrimaryWindow } from "./windowIdentity";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
@@ -153,16 +160,49 @@ function pushBrowserAppearance(settings: AppearanceSettingsState) {
 }
 
 function syncThemeBackground(settings: AppearanceSettingsState) {
+  const preview = getThemeDraftPreview();
+  if (preview) {
+    backgroundRequest++;
+    lastBackgroundKey = `preview:${preview.doc.id}:${preview.backgroundUrl ?? ""}`;
+    applyThemeBackgroundUrl(preview.backgroundUrl);
+    return;
+  }
   const { doc } = resolveActiveThemeChoice(settings);
-  const isSavedOverride = Boolean(doc && settings.customThemes.some((t) => t.id === doc.id));
-  const published =
-    doc && !isSavedOverride
-      ? getPublishedEnvironmentThemes().find((item) => item.doc.id === doc.id && item.hasBackground)
-      : undefined;
-  const key = published ? `${published.doc.id}:${published.backgroundRevision ?? ""}` : null;
+  if (!doc) {
+    if (lastBackgroundKey !== null) {
+      backgroundRequest++;
+      lastBackgroundKey = null;
+      applyThemeBackgroundUrl(null);
+    }
+    return;
+  }
+  const isSavedOverride = settings.customThemes.some((t) => t.id === doc.id);
+  const published = !isSavedOverride
+    ? getPublishedEnvironmentThemes().find((item) => item.doc.id === doc.id && item.hasBackground)
+    : undefined;
+  const hasLocalBg = hasCachedThemeBackground(doc.id);
+  const storeVer = getThemeBackgroundStoreVersion();
+  const key = `${doc.id}:store=${storeVer}:pub=${published?.backgroundRevision ?? ""}`;
   if (key === lastBackgroundKey) return;
   const request = ++backgroundRequest;
   lastBackgroundKey = key;
+
+  if (hasLocalBg || isSavedOverride) {
+    void loadThemeBackgroundUrl(doc.id).then(
+      (localUrl) => {
+        if (request !== backgroundRequest) return;
+        applyThemeBackgroundUrl(localUrl);
+      },
+      () => {
+        if (request === backgroundRequest) {
+          lastBackgroundKey = null;
+          applyThemeBackgroundUrl(null);
+        }
+      },
+    );
+    return;
+  }
+
   if (!published || !isDesktopShell() || typeof readEnvironmentThemeBackground !== "function") {
     applyThemeBackgroundUrl(null);
     return;
@@ -288,6 +328,7 @@ export function installSettingsRuntimeBridge() {
     coordinate(current);
   };
   const unsubscribePreview = subscribeThemeDraftPreview(() => coordinate(loadAppearanceSettings()));
+  const unsubscribeBackgrounds = subscribeThemeBackgrounds(() => syncThemeBackground(loadAppearanceSettings()));
   const handleStorage = (event: StorageEvent) => {
     if (event.key === null || event.key === APPEARANCE_SETTINGS_STORAGE_KEY) coordinate(loadAppearanceSettings());
   };
@@ -301,6 +342,7 @@ export function installSettingsRuntimeBridge() {
   uninstallListeners = () => {
     unsubscribeSystemTheme();
     unsubscribePreview();
+    unsubscribeBackgrounds();
     window.removeEventListener("storage", handleStorage);
     window.removeEventListener("focus", refreshEnvironmentThemes);
     document.removeEventListener("visibilitychange", handleVisibility);
