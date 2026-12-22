@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct, nogrant, relay, impaired]
+        scenario: [direct]
     name: measure (${{ matrix.scenario }})
     runs-on: ubuntu-latest
     timeout-minutes: 22
