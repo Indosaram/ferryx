@@ -2528,8 +2528,7 @@ mod tests {
             Some(abort_root.path().join("config")),
             Some(abort_root.path().join("auth")),
         ));
-        let abort_host =
-            start_with_identity(&abort_home, &abort_runtime, memory_identity()).await;
+        let abort_host = start_with_identity(&abort_home, &abort_runtime, memory_identity()).await;
         abort_server.vault.publish(abort_host).await;
         let epoch = match exchange(&abort_server, DaemonRequest::VaultStatusV1).await {
             DaemonResponse::VaultStatusV1Ok { status } => {
@@ -2614,12 +2613,8 @@ mod tests {
             Some(commit_root.path().join("config")),
             Some(commit_root.path().join("auth")),
         ));
-        let commit_host = start_with_identity(
-            &commit_home,
-            &commit_runtime,
-            Arc::clone(&commit_identity),
-        )
-        .await;
+        let commit_host =
+            start_with_identity(&commit_home, &commit_runtime, Arc::clone(&commit_identity)).await;
         commit_server.vault.publish(commit_host).await;
         let commit_epoch = commit_server.vault.status().writer_epoch;
         commit_server
