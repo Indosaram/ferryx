@@ -675,8 +675,7 @@ async fn merge_version(
                 && !covers(&local.contained, &gone.id, &gone.supersedes)
         })
     });
-    let given =
-        exported || (!version.deleted && holds == Some(&version.content_sha256) && !beside);
+    let given = exported || (!version.deleted && holds == Some(&version.content_sha256) && !beside);
     sqlx::query(
         "INSERT INTO agent_memory
             (group_id, harness, identity_key, kind, row_key, content_sha256, deleted, content,

@@ -181,6 +181,12 @@ impl AgentMemoryPort for FakePort {
                     return RowOutcome::Refused { permanent: false };
                 }
                 self.applied.lock().unwrap().push(row.content.clone());
+                if !row.deleted {
+                    self.beside.lock().unwrap().retain(|text| {
+                        let kept = sha(text.clone());
+                        !row.supersedes.iter().any(|old| old.content_sha256 == kept)
+                    });
+                }
                 let held = self.text(&row.id.key).map(sha);
                 // A version it knows is passed over, unless it replaces what is here.
                 let follows = held.is_some() && held == row.parent_sha256;
@@ -446,7 +452,7 @@ async fn an_edit_after_a_conflict_leaves_the_other_version_alone() {
     pair.settle().await;
 
     assert_eq!(pair.port_h.text(NOTE).as_deref(), Some("from h"));
-    assert_eq!(pair.port_h.beside(), ["from a", "from a, again"]);
+    assert_eq!(pair.port_h.beside(), ["from a, again"]);
     for machine in [&pair.a, &pair.holder] {
         let shown = sync::summary(&machine.store, &bot("work")).await.unwrap();
         assert_eq!(shown[0].conflicts, 1, "the owner can see it");
