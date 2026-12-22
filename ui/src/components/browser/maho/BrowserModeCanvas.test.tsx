@@ -616,11 +616,14 @@ describe("BrowserModeCanvas in-browser split", () => {
     const store = makeStore();
     addTab(store, "browser-a");
     addTab(store, "browser-b");
+    addTab(store, "browser-c");
     store.touch("browser-b");
     store.touch("browser-a");
 
     const first = render(canvas(store));
     fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    // A split already open has its own swap and close buttons, so this one has nothing left to do.
+    expect(screen.getByRole("button", { name: "Split view" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("separator", { name: "Resize split" }), { key: "End" });
 
     expect(screen.getByRole("separator", { name: "Resize split" })).toHaveAttribute("aria-valuenow", "75");
@@ -629,7 +632,6 @@ describe("BrowserModeCanvas in-browser split", () => {
     first.unmount();
 
     render(canvas(store));
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     expect(screen.getByRole("separator", { name: "Resize split" })).toHaveAttribute("aria-valuenow", "75");
   });
 

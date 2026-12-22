@@ -741,6 +741,16 @@ export function useMahoBrowserShell({
     void reloadBrowser(browserId, options).catch(reportMahoActionFailure("Reload"));
   }, []);
 
+  /** Gives the keyboard to the page now in front, or to the app webview when no page can take it. */
+  const focusPageInFront = useCallback(() => {
+    const current = store.getState();
+    const nextId = selectFocusedBrowserId(current);
+    const next = nextId ? current.tabs[nextId] : undefined;
+    // What removed the old page did work: a focus step that fails is not its failure.
+    void (next && !tabNeedsSession(next) ? focusBrowser(next.browserId) : focusAppWebview())
+      .catch((error: unknown) => console.warn("Giving the keyboard to the page in front failed", error));
+  }, [store]);
+
   const closeActiveTab = useCallback((targetBrowserId?: string) => {
     const currentId = targetBrowserId ?? selectFocusedBrowserId(store.getState());
     if (!currentId) return;
@@ -756,18 +766,12 @@ export function useMahoBrowserShell({
       return;
     }
     void closing.then(() => {
-      if (keyboardMoved()) return;
-      const current = store.getState();
-      const nextId = selectFocusedBrowserId(current);
-      const next = nextId ? current.tabs[nextId] : undefined;
-      // The tab did close: a focus step that fails is not a close failure.
-      void (next && !tabNeedsSession(next) ? focusBrowser(next.browserId) : focusAppWebview())
-        .catch((error: unknown) => console.warn("Giving the keyboard on after closing a tab failed", error));
+      if (!keyboardMoved()) focusPageInFront();
     }, (error: unknown) => {
       keyboardMoved();
       reportMahoActionFailure("Close tab")(error);
     });
-  }, [store]);
+  }, [focusPageInFront, store]);
 
   /** The active Space's tabs in drawer order: favorites, pinned, top-level folders, today. */
   const drawerTabOrder = useCallback(() => {
@@ -1063,7 +1067,7 @@ export function useMahoBrowserShell({
           { id: "split-right", title: "Split right", run: () => { store.openSplit(state.activeSpaceId); }, disabled: Boolean(splitSecondaryId) || !splitCandidate },
           ...(splitSecondaryId
             ? [
-                { id: "close-split", title: "Close split", run: () => { store.closeSplit(state.activeSpaceId); } },
+                { id: "close-split", title: "Close split", run: () => { store.closeSplit(state.activeSpaceId); focusPageInFront(); }, movesFocus: true },
                 { id: "swap-split", title: "Swap split panes", run: () => { store.swapSplit(state.activeSpaceId); } },
               ]
             : []),

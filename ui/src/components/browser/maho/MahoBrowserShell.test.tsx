@@ -895,6 +895,22 @@ describe("Maho browser shell parity wiring", () => {
     }
   });
 
+  it("gives the keyboard to the page left on screen when the split closes", async () => {
+    const store = seed(2);
+    store.touch("tab-0");
+    store.openSplit(undefined, "tab-1");
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    shortcut("command-bar", "tab-1");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">Close split" } });
+    host.invoke.mockClear();
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    const focused = host.invoke.mock.calls.filter(([command]) => command === "cmd_browser_focus");
+    expect(focused.map(([, args]) => (args as { browserId: string }).browserId)).toEqual(["tab-0"]);
+  });
+
   it("runs commands on the mini page the Command Bar was opened from", async () => {
     const store = seed(1);
     store.touch("tab-0");

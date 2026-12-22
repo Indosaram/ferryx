@@ -464,9 +464,9 @@ export function BrowserModeCanvas({
                           <button
                             type="button"
                             onClick={startSplit}
-                            disabled={!splitCandidate}
+                            disabled={Boolean(secondaryPane) || !splitCandidate}
                             aria-label="Split view"
-                            title={splitCandidate ? "Split view" : "Open another tab to split"}
+                            title={secondaryPane || splitCandidate ? "Split view" : "Open another tab to split"}
                             aria-pressed={secondaryPane ? "true" : "false"}
                             className="maho-contents-header__button"
                           >

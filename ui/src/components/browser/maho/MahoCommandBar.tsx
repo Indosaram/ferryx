@@ -761,7 +761,9 @@ export function MahoCommandBar({
       ? "new-tab"
       : target;
     navigatedRef.current = true;
-    if (row.source === "tab" && row.browserId && resolved === "current") {
+    // Entering the shown page's own address loads it again, as in any address bar.
+    const reentersPage = mode === "navigate" && row.browserId === activeBrowserId && query.trim() !== "";
+    if (row.source === "tab" && row.browserId && resolved === "current" && !reentersPage) {
       onSelectOpenTab(row.browserId);
       onClose();
       return;
@@ -774,7 +776,7 @@ export function MahoCommandBar({
     if (profileId) onNavigate(row.url, resolved, profileId);
     else onNavigate(row.url, resolved);
     onClose();
-  }, [askMentions, commands, mode, onAskPage, onClose, onNavigate, onSelectOpenTab, privateContext, tabs, typedAddressKey]);
+  }, [askMentions, commands, mode, onAskPage, onClose, onNavigate, onSelectOpenTab, privateContext, query, activeBrowserId, tabs, typedAddressKey]);
 
   const handleKeyDown = useCallback((event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (isImeKeyEvent(event, isComposingRef.current)) return;

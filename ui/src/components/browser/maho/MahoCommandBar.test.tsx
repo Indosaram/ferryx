@@ -326,6 +326,17 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).toHaveBeenCalledTimes(1);
   });
 
+  it("loads the page again when its own address is entered", () => {
+    browserStore.upsertTab({ browserId: "tab-1", url: "https://own.test/", title: "Own" });
+    const onNavigate = vi.fn();
+    const onSelectOpenTab = vi.fn();
+    render(<MahoCommandBar open activeBrowserId="tab-1" initialQuery="https://own.test/"
+      onClose={vi.fn()} onNavigate={onNavigate} onSelectOpenTab={onSelectOpenTab} />);
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledWith("https://own.test/", "current");
+  });
+
   it("runs a command matched by a later word of its title on Enter", () => {
     const run = vi.fn();
     render(<MahoCommandBar open commands={[{ id: "devtools", title: "Developer Tools", run }]}
