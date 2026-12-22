@@ -184,13 +184,17 @@ for (const width of WIDTHS) {
           await page.evaluate(waitFor(`document.querySelector('select[aria-label="Microphone input device"]').matches(":open")`));
           // The popup is its own X window and paints after the page says it is open, so grab
           // until the pixels under the picker hold its option text.
+          // The popup also fades in, so two grabs in a row must hold the same pixels.
           let painted = false;
+          let previous = "";
           for (let attempt = 0; attempt < 50 && !painted; attempt += 1) {
             const grab = Bun.spawn(["import", "-window", "root", "-crop", `${width}x1000+0+0`, file]);
             if ((await grab.exited) !== 0) break;
             const top = Math.round(at.screenTop + at.bottom + 4);
-            const count = Bun.spawn(["convert", file, "-crop", `${Math.round(at.width)}x50+${Math.round(at.screenLeft + at.left)}+${top}`, "-format", "%k", "info:"], { stdout: "pipe" });
-            painted = Number(await new Response(count.stdout).text()) > 8;
+            const count = Bun.spawn(["convert", file, "-crop", `${Math.round(at.width)}x50+${Math.round(at.screenLeft + at.left)}+${top}`, "-format", "%k %#", "info:"], { stdout: "pipe" });
+            const pixels = await new Response(count.stdout).text();
+            painted = Number(pixels.split(" ")[0]) > 8 && pixels === previous;
+            previous = pixels;
           }
           if (!painted) failures.push("the picker popup never painted");
         } else {
