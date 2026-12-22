@@ -103,11 +103,13 @@ struct ProbeMic {
     status_seen: bool,
     live: bool,
     last_poll: Instant,
-    /// Capture-to-host-playout latency of every `MicStats`, as (ms into the run, us).
-    latency: Vec<(u64, u64)>,
+    session: Arc<ClientSession>,
+    /// Every `MicStats` with a latency: (Unix ms, capture-to-host-playout us, buffered ms).
+    latency: Vec<(u64, u64, u16)>,
     stats: Option<ferryx_rd_proto::MicStats>,
-    /// How long decoded host audio waited for the speaker, sampled with `latency`.
-    playout_us: Vec<u64>,
+    /// The downlink at the same moments: (Unix ms, host audio capture to speaker us), as the
+    /// receive latency of the last few seconds plus what still waits to be played.
+    downlink: Vec<(u64, u64)>,
 }
 
 impl ProbeMic {
@@ -127,9 +129,10 @@ impl ProbeMic {
             status_seen: false,
             live: false,
             last_poll: started,
+            session: Arc::clone(session),
             latency: Vec::new(),
             stats: None,
-            playout_us: Vec::new(),
+            downlink: Vec::new(),
         })
     }
 
@@ -153,11 +156,16 @@ impl ProbeMic {
                 self.uplink.on_stats(&stats, latency_us);
                 self.stats = Some(stats);
                 if let Some(us) = latency_us {
-                    let at = self.started.elapsed().as_millis() as u64;
-                    self.latency.push((at, us));
+                    self.latency.push((now_unix_ms(), us, stats.buffered_ms));
                 }
-                if let Some(waiting) = self.audio.buffered_latency() {
-                    self.playout_us.push(waiting.as_micros() as u64);
+                let received = self
+                    .session
+                    .receiver_snapshot()
+                    .map_err(|error| error.to_string())?
+                    .audio_capture_to_receive_us;
+                if let Some((received, waiting)) = received.zip(self.audio.buffered_latency()) {
+                    self.downlink
+                        .push((now_unix_ms(), received.p50_us + waiting.as_micros() as u64));
                 }
             }
             _ => {}
@@ -200,8 +208,8 @@ impl ProbeMic {
 
     fn report(&self) -> serde_json::Value {
         json!({
-            "latency": self.latency.iter().map(|(at, us)| json!([at, us])).collect::<Vec<_>>(),
-            "playoutUs": self.playout_us,
+            "latency": self.latency,
+            "downlink": self.downlink,
             "lossPermille": self.stats.map(|s| s.loss_permille),
             "fecFrames": self.stats.map(|s| s.fec_frames),
             "plcFrames": self.stats.map(|s| s.plc_frames),

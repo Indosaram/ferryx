@@ -1,0 +1,150 @@
+// Signal generation and analysis for the microphone loopback harness.
+export const RATE = 48_000;
+
+const CHIRP_S = 0.08;
+const CHIRP = Float32Array.from({ length: CHIRP_S * RATE }, (_, i) => {
+  const t = i / RATE;
+  const window = Math.sin((Math.PI * t) / CHIRP_S) ** 2;
+  return 0.5 * window * Math.sin(2 * Math.PI * (400 * t + (3600 / (2 * CHIRP_S)) * t * t));
+});
+
+/** `count` chirps one second apart, after half a second of silence. */
+export function chirpTrain(count) {
+  const out = new Float32Array((count + 1) * RATE);
+  for (let k = 0; k < count; k += 1) out.set(CHIRP, RATE / 2 + k * RATE);
+  return out;
+}
+
+/** Continuous speech-like noise (syllable-rate envelope), so any silence in its copy is a gap. */
+export function babble(seconds) {
+  let seed = 1;
+  let low = 0;
+  return Float32Array.from({ length: seconds * RATE }, (_, i) => {
+    seed = (seed * 48271) % 2147483647;
+    low += 0.25 * ((seed / 2147483647) * 2 - 1 - low);
+    return 0.5 * low * (0.75 + 0.25 * Math.sin((2 * Math.PI * 4 * i) / RATE));
+  });
+}
+
+export function wav(samples) {
+  const data = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength);
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(3, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(RATE, 24);
+  header.writeUInt32LE(RATE * 4, 28);
+  header.writeUInt16LE(4, 32);
+  header.writeUInt16LE(32, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(data.length, 40);
+  return Buffer.concat([header, data]);
+}
+
+/** The channels of a float32 WAV file, including one whose writer was stopped before patching sizes. */
+export function readWav(buffer) {
+  let at = 12;
+  let channels = 0;
+  while (at + 8 <= buffer.length) {
+    const id = buffer.toString("ascii", at, at + 4);
+    const size = buffer.readUInt32LE(at + 4);
+    if (id === "fmt ") channels = buffer.readUInt16LE(at + 10);
+    if (id === "data") {
+      const bytes = buffer.subarray(at + 8);
+      const frames = Math.floor(bytes.length / (4 * channels));
+      return Array.from({ length: channels }, (_, c) =>
+        Float32Array.from({ length: frames }, (_, i) => bytes.readFloatLE((i * channels + c) * 4)),
+      );
+    }
+    at += 8 + size + (size % 2);
+  }
+  throw new Error("WAV file has no data");
+}
+
+export function rms(samples, from = 0, to = samples.length) {
+  let sum = 0;
+  for (let i = from; i < to; i += 1) sum += samples[i] ** 2;
+  return Math.sqrt(sum / Math.max(1, to - from));
+}
+
+export const db = (ratio) => 20 * Math.log10(Math.max(ratio, 1e-9));
+
+export function percentile(values, p) {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.round((sorted.length - 1) * p))];
+}
+
+/** Where the chirp best matches `signal` in [from, to): normalized correlation and start sample. */
+function findChirp(signal, from, to) {
+  let best = { at: -1, score: 0 };
+  const end = Math.min(to, signal.length - CHIRP.length);
+  let template = 0;
+  for (const value of CHIRP) template += value * value;
+  for (let start = Math.max(0, from); start < end; start += 1) {
+    let dot = 0;
+    for (let i = 0; i < CHIRP.length; i += 4) dot += CHIRP[i] * signal[start + i];
+    if (dot <= best.dot) continue;
+    let energy = 0;
+    for (let i = 0; i < CHIRP.length; i += 4) energy += signal[start + i] ** 2;
+    const score = (4 * dot) / Math.sqrt(template * 4 * energy || 1);
+    best = { at: start, score, dot };
+  }
+  return best;
+}
+
+/** Start samples of the chirps in `signal`, one per second from the first. */
+export function chirpStarts(signal, count) {
+  let peak = 0;
+  for (const value of signal) peak = Math.max(peak, Math.abs(value));
+  const onset = signal.findIndex((value) => Math.abs(value) > peak / 8);
+  if (onset < 0 || peak < 1e-3) return [];
+  const starts = [];
+  let expected = onset - RATE / 20;
+  for (let k = 0; k < count; k += 1) {
+    const found = findChirp(signal, expected, expected + RATE / 8);
+    if (found.score > 0.5) starts.push(found.at);
+    expected = (found.score > 0.5 ? found.at - RATE / 20 : expected) + RATE;
+  }
+  return starts;
+}
+
+/** Delay of each sent chirp's copy in `received` within 700 ms, in milliseconds. */
+export function delaysMs(sent, received, count) {
+  return chirpStarts(sent, count).flatMap((start) => {
+    const found = findChirp(received, start, start + Math.round(0.7 * RATE));
+    return found.score > 0.3 ? [((found.at - start) * 1000) / RATE] : [];
+  });
+}
+
+/** Signal-to-noise of the chirps at the received side: chirp windows against the quiet between them. */
+export function chirpSnrDb(received, count) {
+  const starts = chirpStarts(received, count);
+  const signal = starts.map((at) => rms(received, at, at + CHIRP.length));
+  const noise = starts.map((at) => rms(received, at + RATE / 2, at + RATE / 2 + CHIRP.length));
+  if (starts.length === 0) return null;
+  return db(percentile(signal, 0.5) / Math.max(percentile(noise, 0.5), 1e-6));
+}
+
+/** Longest stretch of 5 ms windows far below the typical level, between the first and last sound. */
+export function longestGapMs(samples) {
+  const step = RATE / 200;
+  const levels = [];
+  for (let at = 0; at + step <= samples.length; at += step) levels.push(rms(samples, at, at + step));
+  const typical = percentile(levels.filter((level) => level > 1e-4), 0.5);
+  if (typical === null) return null;
+  const loud = levels.map((level) => level > typical / 10);
+  // Skip the onset and tail of the recording: neither is a gap in the stream.
+  const first = loud.indexOf(true) + 40;
+  const last = loud.lastIndexOf(true) - 40;
+  let longest = 0;
+  let run = 0;
+  for (let i = first; i <= last; i += 1) {
+    run = loud[i] ? 0 : run + 1;
+    longest = Math.max(longest, run);
+  }
+  return longest * 5;
+}
