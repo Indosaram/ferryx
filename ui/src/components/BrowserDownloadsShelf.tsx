@@ -144,7 +144,8 @@ export function useBrowserDownloads(refreshToken = 0) {
   return { downloads, loadErrorCode: loadErrorCode ?? listenerErrorCode, clearLoadError, loading };
 }
 
-/** Cancel, pause/resume, open and reveal for download rows, with each row's last error. */
+/** Cancel, pause/resume, open and reveal for download rows, with each row's last error. A row can
+ * belong to a private tab and its errors name the file, so every failure is logged by code only. */
 export function useBrowserDownloadActions() {
   const [missingFileIds, setMissingFileIds] = useState<Set<string>>(() => new Set());
   const [actionErrors, setActionErrors] = useState<Record<string, { seq: number; message: string }>>({});
@@ -178,7 +179,7 @@ export function useBrowserDownloadActions() {
       lastSuccessSeqRef.current[id] = Math.max(lastSuccessSeqRef.current[id] ?? 0, seq);
       clearActionError(id, seq);
     } catch (error) {
-      setActionError(id, seq, describeBrowserError(error, { context: "Cancel download" }));
+      setActionError(id, seq, describeBrowserError(error, { context: "Cancel download", privateTab: true }));
     }
   };
 
@@ -189,7 +190,7 @@ export function useBrowserDownloadActions() {
       lastSuccessSeqRef.current[id] = Math.max(lastSuccessSeqRef.current[id] ?? 0, seq);
       clearActionError(id, seq);
     } catch (error) {
-      setActionError(id, seq, describeBrowserError(error, { context: pause ? "Pause download" : "Resume download" }));
+      setActionError(id, seq, describeBrowserError(error, { context: pause ? "Pause download" : "Resume download", privateTab: true }));
     }
   };
 
@@ -206,10 +207,10 @@ export function useBrowserDownloadActions() {
     } catch (error) {
       if (isMissingFilePathError(error)) {
         setMissingFileIds((prev) => new Set(prev).add(record.id));
-        logBrowserError("open-download", error);
+        logBrowserError("open-download", error, { privateTab: true });
         setActionError(record.id, seq, "File missing on disk");
       } else {
-        setActionError(record.id, seq, describeBrowserError(error, { context: "Open download" }));
+        setActionError(record.id, seq, describeBrowserError(error, { context: "Open download", privateTab: true }));
       }
     }
   };
@@ -221,7 +222,7 @@ export function useBrowserDownloadActions() {
       lastSuccessSeqRef.current[record.id] = Math.max(lastSuccessSeqRef.current[record.id] ?? 0, seq);
       clearActionError(record.id, seq);
     } catch (error) {
-      setActionError(record.id, seq, describeBrowserError(error, { context: "Reveal download" }));
+      setActionError(record.id, seq, describeBrowserError(error, { context: "Reveal download", privateTab: true }));
     }
   };
 

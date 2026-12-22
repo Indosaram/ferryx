@@ -1321,7 +1321,7 @@ export function BrowserPane({
             engine={liveTab.engine === "chromium" ? "chromium" : "system"}
             onSwitch={reopenOnChosenEngine}
           />
-          <BrowserMediaCaptureIndicator browserId={tab.browserId} />
+          <BrowserMediaCaptureIndicator browserId={tab.browserId} privateTab={isPrivatePane} />
         </div>
         {/* The Chromium tab's own toolbar has no entry for Ferryx's history, element pick and
             suggestions; the pane offers them (and further pane actions) from its overflow. Maho's
