@@ -2721,7 +2721,8 @@ export const RemoteHostConnection: React.FC<{
     const result = resolveAccountContinuity(continuityPointer, accountDiscovery);
     if (result.kind !== "session-alive") {
       // A last session that is simply gone needs no notice: the home list is the choice.
-      if (result.kind !== "absent" && !SILENT_RESTORE_OUTCOMES.has(result.kind)) setContinuityNotice(continuityRestoreMessages[result.kind]);
+      // Such an outcome also takes back the "Finding your last session" an earlier pass published.
+      setContinuityNotice(result.kind === "absent" || SILENT_RESTORE_OUTCOMES.has(result.kind) ? null : continuityRestoreMessages[result.kind]);
       /* Only a pointer that names a target this account can no longer reach justifies spending
          the attempt on the device-local target. A listing that is still in flight, a partial
          listing, or a transport error says nothing about the target being gone: falling back
