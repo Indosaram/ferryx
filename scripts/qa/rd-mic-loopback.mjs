@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { babble, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, longestGapMs, percentile, readFloats, readWav, rms, wav } from "./rd-mic-signal.mjs";
+import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, longestGapMs, percentile, readFloats, readWav, rms, wav } from "./rd-mic-signal.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -347,7 +347,10 @@ async function main() {
   // Latency pass: chirps go in, come back through the host, and are timed on one clock.
   const chirpPass = async (name, count) => {
     const stop = await record(work, name, sources);
-    if (name === "latency") log(`links:\n${await run("pw-link", ["-l"])}`);
+    if (name === "latency") {
+      log(`links:\n${await run("pw-link", ["-l"])}`);
+      log(`graph:\n${await run("pw-top", ["-b", "-n", "2"], { allowFailure: true })}`);
+    }
     const from = Date.now();
     await play(work, `${name}-chirps`, chirpTrain(count));
     const until = Date.now();
@@ -432,10 +435,14 @@ async function main() {
     if (uplink.length < count / 2) failures.push(`${name}: only ${uplink.length} of ${count} chirps arrived`);
     const p50 = median(uplink);
     const agreement = statsMs === null || p50 === null ? null : statsMs - p50;
+    const holes = args["same-graph"] ? chirpHoles(sent, direct, count) : null;
+    // Only the latency pass runs on a clean link.
+    if (name === "latency" && holes?.holes > 0) failures.push(`${name}: ${holes.holes} silent holes in ${holes.chirps} chirps`);
     const edge = Math.min(10, Math.floor(uplink.length / 2));
     return {
       chirps_sent: count,
       chirps: uplink.length,
+      silent_holes: holes,
       uplink_latency_ms: { p50: round(p50), p95: round(percentile(uplink, 0.95)), max: round(percentile(uplink, 1)) },
       stats_samples: stats.length,
       stats_latency_ms: round(statsMs),

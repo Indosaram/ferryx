@@ -126,6 +126,29 @@ export function delaysMs(sent, received, count) {
   });
 }
 
+/** 1 ms of exact zeros: live audio through the codec never holds that; a padded buffer does. */
+const HOLE_SAMPLES = RATE / 1000;
+
+/** Stretches of exact silence inside the copies of the sent chirps (a chirp's fade ends excluded). */
+export function chirpHoles(sent, received, count) {
+  let holes = 0;
+  let chirps = 0;
+  const edge = RATE / 100;
+  for (const start of chirpStarts(sent, count)) {
+    const found = findChirp(received, start, start + Math.round(0.7 * RATE));
+    if (!(found.score > 0.3)) continue;
+    let run = 0;
+    let inChirp = 0;
+    for (let i = found.at + edge; i < found.at + CHIRP.length - edge; i += 1) {
+      run = received[i] === 0 ? run + 1 : 0;
+      if (run === HOLE_SAMPLES) inChirp += 1;
+    }
+    holes += inChirp;
+    chirps += inChirp > 0 ? 1 : 0;
+  }
+  return { holes, chirps };
+}
+
 /** Signal-to-noise of the chirps at the received side: chirp windows against the quiet between them. */
 export function chirpSnrDb(received, count) {
   const starts = chirpStarts(received, count);

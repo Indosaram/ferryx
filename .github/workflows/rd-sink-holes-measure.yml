@@ -1,35 +1,12 @@
-name: rd-mic-t13 measure (temporary)
+name: rd-sink-holes measure (temporary)
 # Temporary: build once, then measure each scenario on its own runner so a lost runner costs one scenario.
 on:
   push:
-    branches: [feat/rd-mic-t13]
+    branches: [fix/rd-sink-holes]
 permissions:
   contents: read
   actions: read
 jobs:
-  visual:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: |
-          set -e
-          source scripts/farm-test/lib.sh; ensure_bun
-          bun install --cwd ui --frozen-lockfile >/dev/null
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb imagemagick >/dev/null
-          OUT="$PWD/qa-out"; mkdir -p "$OUT"
-          (cd ui && FERRYX_DEV_PORT=43921 exec bun --bun vite >"$OUT/vite.log" 2>&1) & VITE=$!
-          curl -sf -o /dev/null --retry 120 --retry-delay 1 --retry-connrefused http://127.0.0.1:43921/remote-desktop-qa.html
-          CHROME_PATH=$(command -v google-chrome) xvfb-run -a -s "-screen 0 1280x1000x24" bun scripts/qa/rd-mic-visual.mjs --out "$OUT"
-          kill $VITE
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: visual
-          path: qa-out
-          retention-days: 7
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -69,8 +46,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct, relay, impaired]
-        attempt: [1, 2, 3]
+        scenario: [direct, relay]
+        attempt: [1, 2, 3, 4, 5]
     name: measure (${{ matrix.scenario }} ${{ matrix.attempt }})
     runs-on: ubuntu-latest
     timeout-minutes: 50
