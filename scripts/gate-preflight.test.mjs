@@ -500,7 +500,8 @@ function splitFixture(name) {
 test("split crates run through a symlinked checkout path", async () => {
   const { root, repo, splitCall } = splitFixture("split-link");
   symlinkSync(repo, join(root, "link"));
-  expect(await splitCall("cargo test --manifest-path src-tauri/Cargo.toml", join(root, "link"))).toBeDefined();
+  // cd inside the shell: a spawned cwd is already resolved, and the logical path is the bug.
+  expect(await splitCall(`cd '${join(root, "link")}' && cargo test --manifest-path src-tauri/Cargo.toml`)).toBeDefined();
 });
 
 test("nextest runs split crates too", async () => {
