@@ -6265,7 +6265,7 @@ impl DaemonServer {
             });
         }));
         // Remote desktop consent prompts and session changes reach the GUI the same way; the
-        // GUI re-emits `rd-host-consent` and `rd-host-state-changed` as Tauri events.
+        // GUI re-emits `rd-host-consent`, `rd-host-state-changed` and `rd-host-mic` as Tauri events.
         #[cfg(feature = "remote-desktop")]
         {
             let rd_tx = remote_event_tx.clone();
@@ -6620,7 +6620,7 @@ impl DaemonServer {
         &self.session_service
     }
 
-    /// Serves `RemoteDesktopHost{Get,Set,Respond}`. The host may block (disk, capture probe,
+    /// Serves `RemoteDesktopHost{Get,Set,MicRefresh,Respond}`. The host may block (disk, capture probe,
     /// thread join), so every call runs on a blocking worker.
     #[cfg(feature = "remote-desktop")]
     async fn handle_remote_desktop(&self, request: DaemonRequest) -> DaemonResponse {
@@ -6652,7 +6652,9 @@ impl DaemonServer {
                 enabled,
                 allow_input,
                 allow_clipboard,
-            } => host.set(enabled, allow_input, allow_clipboard),
+                allow_microphone,
+            } => host.set(enabled, allow_input, allow_clipboard, allow_microphone),
+            DaemonRequest::RemoteDesktopHostMicRefresh => Ok(host.refresh_mic()),
             DaemonRequest::RemoteDesktopHostRespond {
                 request_id,
                 approve,
@@ -6776,6 +6778,8 @@ impl DaemonServer {
         }
         #[cfg(feature = "remote-desktop")]
         capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY.into());
+        #[cfg(feature = "remote-desktop")]
+        capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_MIC_CAPABILITY.into());
         // Advertised only while this generation holds the broker's writer lock, so a
         // client that sees it can act on the vault instead of retrying.
         if self.vault.is_ready() {
@@ -12098,6 +12102,7 @@ impl DaemonServer {
                 },
                 Ok(request @ (DaemonRequest::RemoteDesktopHostGet
                     | DaemonRequest::RemoteDesktopHostSet { .. }
+                    | DaemonRequest::RemoteDesktopHostMicRefresh
                     | DaemonRequest::RemoteDesktopHostRespond { .. }
                     | DaemonRequest::RemoteDesktopLocalPair { .. })) => {
                     self.handle_remote_desktop(request).await

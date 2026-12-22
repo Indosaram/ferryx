@@ -913,6 +913,7 @@ export type NotificationSource =
   | "mailArrival"
   | "mailReminder"
   | "mailSnooze"
+  | "remoteMicrophone"
   | "test";
 export type NotificationAuthorization = "not-determined" | "denied" | "authorized" | "provisional" | "unknown";
 export type NotificationPlatform = "macos" | "windows" | "linux" | "unknown";

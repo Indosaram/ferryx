@@ -105,6 +105,11 @@ pub const BINARY_STREAM_CAPABILITY: &str = "binaryStreamV1";
 /// serves `RemoteDesktopHost{Get,Set,Respond}`. Consent prompts reach the GUI as the remote event
 /// `rd-host-consent` `{requestId, clientName}`.
 pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
+/// Advertised beside [`REMOTE_DESKTOP_CAPABILITY`] by a daemon whose host takes the guest
+/// microphone grant (`allowMicrophone` on `RemoteDesktopHostSet`), reports `mic` in
+/// [`RdHostState`] and serves `RemoteDesktopHostMicRefresh`. Without it the GUI asks the owner to
+/// update the background service instead of sending a grant the daemon would drop.
+pub const REMOTE_DESKTOP_MIC_CAPABILITY: &str = "remoteDesktopMicV1";
 
 // Team-machine capabilities. Each is advertised in `GetCapabilities` only by a daemon that serves
 // the matching requests, so a client negotiates the name on the connection that would carry them
@@ -2346,13 +2351,19 @@ pub enum DaemonRequest {
     SupervisorHubStart,
     /// The remote desktop host's settings and live state. Gated by `remoteDesktopV1`.
     RemoteDesktopHostGet,
-    /// Turns the remote desktop host on or off and sets its input/clipboard policy.
+    /// Turns the remote desktop host on or off and sets its input/clipboard/microphone policy.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostSet {
         enabled: bool,
         allow_input: bool,
         allow_clipboard: bool,
+        /// Sent only to a daemon with `remoteDesktopMicV1`; absent means not granted.
+        #[serde(default)]
+        allow_microphone: bool,
     },
+    /// Probes the host's virtual microphone again, after the GUI installed, updated or removed
+    /// it. Gated by `remoteDesktopMicV1`; answered `RemoteDesktopHostState`.
+    RemoteDesktopHostMicRefresh,
     /// Answers a pending remote desktop consent prompt.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostRespond {
@@ -2577,6 +2588,50 @@ pub struct RdHostState {
     pub sessions: Vec<RdHostSession>,
     pub pending: Vec<RdHostPending>,
     pub error: Option<String>,
+    /// Whether guests may talk into this host's virtual microphone. Off unless the owner turns
+    /// it on; a daemon without `remoteDesktopMicV1` omits it.
+    #[serde(default)]
+    pub allow_microphone: bool,
+    /// The host's virtual microphone; absent from a daemon without `remoteDesktopMicV1`.
+    #[serde(default)]
+    pub mic: Option<RdHostMicState>,
+}
+
+/// Readiness of the host's virtual microphone (the wire `MicSinkState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RdHostMicSink {
+    Ready,
+    NotInstalled,
+    Unsupported,
+    Failed,
+    NeedsUpdate,
+}
+
+/// The host's virtual microphone as host settings show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdHostMicState {
+    pub sink: RdHostMicSink,
+    /// Device names of the guests talking into it now.
+    #[serde(default)]
+    pub active_guests: Vec<String>,
+    /// Contract version of the installed driver, where the microphone is a driver.
+    #[serde(default)]
+    pub installed_version: Option<u32>,
+    /// Contract version this build needs, where the microphone is a driver.
+    #[serde(default)]
+    pub bundled_version: Option<u32>,
+    /// Whether host settings can install, update or remove the driver from this build. Filled
+    /// by the GUI, which owns the bundle and the administrator prompt.
+    #[serde(default)]
+    pub installable: bool,
+    /// Why the driver cannot be managed here, when it cannot.
+    #[serde(default)]
+    pub notice: Option<String>,
+    /// The background service predates microphones and must be updated first.
+    #[serde(default)]
+    pub daemon_outdated: bool,
 }
 
 /// What a prompt asks for: pick one of its options, approve or reject an action, or type text.
@@ -7156,9 +7211,37 @@ mod tests {
             DaemonRequest::RemoteDesktopHostSet {
                 enabled: true,
                 allow_input: false,
-                allow_clipboard: true
+                allow_clipboard: true,
+                // An older GUI never sends it: the microphone stays ungranted.
+                allow_microphone: false,
             }
         ));
+        let set_mic: DaemonRequest = serde_json::from_str(
+            r#"{"type":"remoteDesktopHostSet","enabled":true,"allowInput":true,"allowClipboard":true,"allowMicrophone":true}"#,
+        )
+        .expect("parse RemoteDesktopHostSet with allowMicrophone");
+        assert!(matches!(
+            set_mic,
+            DaemonRequest::RemoteDesktopHostSet {
+                allow_microphone: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_string(&DaemonRequest::RemoteDesktopHostMicRefresh).expect("serialize"),
+            r#"{"type":"remoteDesktopHostMicRefresh"}"#
+        );
+        // A state from a daemon without `remoteDesktopMicV1` has no microphone fields.
+        let old_state: RdHostState = serde_json::from_str(
+            r#"{"enabled":true,"running":true,"allowInput":true,"allowClipboard":true,"sessions":[],"pending":[],"error":null}"#,
+        )
+        .expect("parse an older RdHostState");
+        assert!(!old_state.allow_microphone);
+        assert_eq!(old_state.mic, None);
+        let mic_state: RdHostMicState =
+            serde_json::from_str(r#"{"sink":"notInstalled"}"#).expect("parse a sparse mic state");
+        assert_eq!(mic_state.sink, RdHostMicSink::NotInstalled);
+        assert!(mic_state.active_guests.is_empty() && !mic_state.installable);
         let respond: DaemonRequest = serde_json::from_str(
             r#"{"type":"remoteDesktopHostRespond","requestId":"r-1","approve":false}"#,
         )
@@ -7183,12 +7266,26 @@ mod tests {
                     client_name: "Laptop".into(),
                 }],
                 error: Some("capture denied".into()),
+                allow_microphone: false,
+                mic: Some(RdHostMicState {
+                    sink: RdHostMicSink::Ready,
+                    active_guests: vec!["Laptop".into()],
+                    installed_version: Some(1),
+                    bundled_version: Some(1),
+                    installable: true,
+                    notice: None,
+                    daemon_outdated: false,
+                }),
             },
         };
         let rd_json: serde_json::Value =
             serde_json::to_value(&rd_state).expect("serialize RD state");
         assert_eq!(rd_json["type"], "remoteDesktopHostState");
         assert_eq!(rd_json["state"]["allowClipboard"], false);
+        assert_eq!(rd_json["state"]["allowMicrophone"], false);
+        assert_eq!(rd_json["state"]["mic"]["sink"], "ready");
+        assert_eq!(rd_json["state"]["mic"]["activeGuests"][0], "Laptop");
+        assert_eq!(rd_json["state"]["mic"]["installedVersion"], 1);
         assert_eq!(rd_json["state"]["pending"][0]["clientName"], "Laptop");
 
         let snapshot = crate::dag::journal::DagRunSnapshot {

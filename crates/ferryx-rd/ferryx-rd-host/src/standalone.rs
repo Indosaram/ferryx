@@ -132,6 +132,26 @@ where
     }
 }
 
+/// Ends a `--install-mic-driver` / `--uninstall-mic-driver` run. The process
+/// that asked for it usually started it elevated and can read nothing but the
+/// exit status, so a failure exits with its kind's
+/// [`crate::virtual_mic::MicInstallError::exit_code`].
+#[cfg(target_os = "windows")]
+fn finish_mic_driver_change(
+    outcome: std::result::Result<String, crate::virtual_mic::MicInstallError>,
+) -> ! {
+    match outcome {
+        Ok(text) => {
+            println!("{text}");
+            std::process::exit(0)
+        }
+        Err(error) => {
+            eprintln!("{} ({error})", error.code());
+            std::process::exit(error.exit_code())
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn init_windows_dpi() {
     use windows::Win32::UI::HiDpi::{
@@ -185,14 +205,16 @@ where
             return Ok(());
         }
         if let Some(inf) = cli.install_mic_driver.as_deref() {
-            let outcome = crate::virtual_mic_windows::install_mic_driver(inf)?;
-            println!("{}", outcome.describe());
-            return Ok(());
+            finish_mic_driver_change(
+                crate::virtual_mic_windows::install_mic_driver(inf)
+                    .map(|outcome| outcome.describe()),
+            );
         }
         if cli.uninstall_mic_driver {
-            let outcome = crate::virtual_mic_windows::uninstall_mic_driver()?;
-            println!("{}", outcome.describe());
-            return Ok(());
+            finish_mic_driver_change(
+                crate::virtual_mic_windows::uninstall_mic_driver()
+                    .map(|outcome| outcome.describe()),
+            );
         }
     }
 
@@ -347,6 +369,7 @@ where
             config.host_name.clone(),
             std::sync::Arc::clone(&config.allow_input),
             std::sync::Arc::clone(&config.allow_clipboard),
+            std::sync::Arc::clone(&config.allow_microphone),
         )
     });
 
@@ -375,6 +398,7 @@ where
         control_host_name,
         control_allow_input,
         control_allow_clipboard,
+        control_allow_microphone,
     )) = control_inputs
     {
         let session_id = crate::service_windows::current_process_session_id()
@@ -388,6 +412,10 @@ where
             server.guest_registry(),
             control_allow_input,
             control_allow_clipboard,
+            Some(crate::worker_control::WorkerControlMic {
+                allow_microphone: control_allow_microphone,
+                hub: std::sync::Arc::clone(server.mic_hub()),
+            }),
         )
         .context("binding session worker control server")?;
         let endpoint = control_server.endpoint();

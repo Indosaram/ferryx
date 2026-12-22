@@ -410,6 +410,7 @@ windows-sys = { version = "0.59", default-features = false, features = [
     "Wdk_System_Threading",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
     "Win32_Security_Cryptography",
 ] }
 # Trusted browser bridge (src/browser/bridge/windows.rs). Same versions wry 0.55 already

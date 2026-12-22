@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toIpcError } from "./tauri";
@@ -331,6 +331,23 @@ export type RdDownloadedFile = {
 export type RdHostSession = { sessionId: string; clientName: string };
 export type RdHostPending = { requestId: string; clientName: string };
 
+/** Readiness of the host's virtual microphone ("Ferryx Microphone"). */
+export type RdHostMicSink = "ready" | "notInstalled" | "unsupported" | "failed" | "needsUpdate";
+
+export type RdHostMicState = {
+  sink: RdHostMicSink;
+  /** Device names of the guests talking into the microphone now. */
+  activeGuests: string[];
+  installedVersion: number | null;
+  bundledVersion: number | null;
+  /** Host settings can install, update or remove the driver from this build. */
+  installable: boolean;
+  /** Why the driver cannot be managed here, when it cannot. */
+  notice: string | null;
+  /** The background service predates microphones and must be updated first. */
+  daemonOutdated: boolean;
+};
+
 export type RdHostState = {
   enabled: boolean;
   running: boolean;
@@ -339,13 +356,25 @@ export type RdHostState = {
   sessions: RdHostSession[];
   pending: RdHostPending[];
   error: string | null;
+  /** Off unless the owner turns it on; absent from an older backend. */
+  allowMicrophone?: boolean;
+  mic?: RdHostMicState | null;
 };
 
-export type RdHostSettings = { enabled: boolean; allowInput: boolean; allowClipboard: boolean };
+export type RdHostSettings = {
+  enabled: boolean;
+  allowInput: boolean;
+  allowClipboard: boolean;
+  allowMicrophone: boolean;
+};
+
+export type RdHostMicDriverAction = "install" | "uninstall";
 
 export type RdHostConsentRequest = { requestId: string; clientName: string };
 
 export const RD_HOST_CONSENT_EVENT = "rd-host-consent";
+/** `{activeGuests: string[]}` whenever the guests talking into the virtual microphone change. */
+export const RD_HOST_MIC_EVENT = "rd-host-mic";
 
 const CONNECTION_STATES: readonly RdConnectionState[] = ["connecting", "connected", "reconnecting", "ended"];
 
@@ -974,7 +1003,13 @@ export function rdHostSet(settings: RdHostSettings): Promise<RdHostState> {
     enabled: settings.enabled,
     allowInput: settings.allowInput,
     allowClipboard: settings.allowClipboard,
+    allowMicrophone: settings.allowMicrophone,
   });
+}
+
+/** Installs, updates (`install` again) or removes the virtual microphone behind the admin prompt. */
+export function rdHostMicDriver(action: RdHostMicDriverAction): Promise<RdHostState> {
+  return rdInvoke<RdHostState>("cmd_rd_host_mic_driver", { action });
 }
 
 export function rdHostRespond(requestId: string, approve: boolean): Promise<void> {
@@ -994,6 +1029,77 @@ export function rdSetAudioDevice(rdSessionId: string, deviceName: string | null)
   return rdInvoke<void>("cmd_rd_set_audio_device", { rdSessionId, deviceName });
 }
 
+/** Why the viewer cannot use its microphone; mirrors `MicUnavailable` in the backend. */
+export type RdMicReason =
+  | "peer_unsupported"
+  | "not_granted"
+  | "not_installed"
+  | "needs_update"
+  | "host_unsupported"
+  | "permission_denied"
+  | "device_error"
+  | "other_pane_active";
+
+export type RdMicState = {
+  rdSessionId: string;
+  available: boolean;
+  reason: RdMicReason | null;
+  enabled: boolean;
+  /** Input level in dBFS while capturing. */
+  levelDb: number | null;
+  latencyMs: number | null;
+};
+
+export const RD_MIC_STATE_EVENT = "rd-mic-state";
+
+export function rdSetMic(rdSessionId: string, enabled: boolean): Promise<void> {
+  return rdInvoke<void>("cmd_rd_set_mic", { rdSessionId, enabled });
+}
+
+export function rdListMicDevices(): Promise<RdAudioDeviceInfo[]> {
+  return rdInvoke<RdAudioDeviceInfo[]>("cmd_rd_list_mic_devices");
+}
+
+export function rdSetMicDevice(rdSessionId: string, deviceName: string | null): Promise<void> {
+  return rdInvoke<void>("cmd_rd_set_mic_device", { rdSessionId, deviceName });
+}
+
+// The level meter changes 20 times a second, so microphone state lives outside the pane's React
+// state: only the controls that show it subscribe, per session.
+const micStates = new Map<string, RdMicState>();
+const micSubscribers = new Set<() => void>();
+let micUnlisten: Promise<UnlistenFn> | null = null;
+
+function subscribeRdMic(onChange: () => void): () => void {
+  micSubscribers.add(onChange);
+  if (isTauri()) {
+    micUnlisten ??= listen<RdMicState>(RD_MIC_STATE_EVENT, ({ payload }) => {
+      micStates.set(payload.rdSessionId, payload);
+      for (const notify of micSubscribers) notify();
+    });
+  }
+  return () => {
+    micSubscribers.delete(onChange);
+    if (micSubscribers.size > 0 || !micUnlisten) return;
+    void micUnlisten.then(
+      (stop) => stop?.(),
+      () => undefined,
+    );
+    micUnlisten = null;
+  };
+}
+
+/** The backend's latest microphone state for a session, or `null` before the first one. */
+export function useRdMicState(rdSessionId: string | null): RdMicState | null {
+  return useSyncExternalStore(subscribeRdMic, () => (rdSessionId ? (micStates.get(rdSessionId) ?? null) : null));
+}
+
+export function __resetRdMicForTests(): void {
+  micStates.clear();
+  micSubscribers.clear();
+  micUnlisten = null;
+}
+
 export function rdWakeOnLan(macAddress: string, broadcastAddr?: string): Promise<void> {
   return rdInvoke<void>("cmd_rd_wake_on_lan", { macAddress, broadcastAddr: broadcastAddr ?? null });
 }
@@ -1005,6 +1111,14 @@ export async function onRdHostConsent(handler: (request: RdHostConsentRequest) =
     if (payload && typeof payload.requestId === "string") {
       handler({ requestId: payload.requestId, clientName: typeof payload.clientName === "string" ? payload.clientName : "" });
     }
+  });
+}
+
+export async function onRdHostMic(handler: (activeGuests: string[]) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<{ activeGuests?: unknown }>(RD_HOST_MIC_EVENT, (event) => {
+    const guests = event.payload?.activeGuests;
+    handler(Array.isArray(guests) ? guests.filter((guest): guest is string => typeof guest === "string") : []);
   });
 }
 
