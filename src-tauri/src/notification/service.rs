@@ -1443,7 +1443,7 @@ mod tests {
                 key,
                 TargetFence {
                     last_submitted: Intent::from(index as u64 + 1),
-                    recalls: VecDeque::from([Intent::from(index as u64 + 1)]),
+                    recalls: VecDeque::from([Intent::from(index as u64 + 2)]),
                     floor: 0,
                     shown: None,
                 },
@@ -1475,7 +1475,7 @@ mod tests {
                 (format!("ws-{index}"), "fe".to_string()),
                 TargetFence {
                     last_submitted: Intent::from(index as u64 + 1),
-                    recalls: VecDeque::from([Intent::from(index as u64 + 1)]),
+                    recalls: VecDeque::from([Intent::from(index as u64 + 2)]),
                     floor: 0,
                     shown: None,
                 },

@@ -34,11 +34,11 @@ const MUTANTS = {
   ],
   M12_trusts_poll_order: [
     "NoNewDispatchDropped",
-    [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent", "Newer(a, b) == a.q > b.q\n\nNoIntent"]],
+    [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent ==", "Newer(a, b) == a.q > b.q\n\nNoIntent =="]],
   ],
   M13_compares_seq_across_pages: [
     "NoNewDispatchDropped",
-    [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent", "Newer(a, b) == a.r > b.r\n\nNoIntent"]],
+    [["Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q\n\nNoIntent ==", "Newer(a, b) == a.r > b.r\n\nNoIntent =="]],
   ],
   M5_live_banner_repeated: ["NoDuplicatePerEdge", [["IF live[o.p] = o.c", "IF FALSE"]]],
   M6_primary_always_passes: [

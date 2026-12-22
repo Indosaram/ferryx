@@ -55,6 +55,14 @@ ASSUME Primary \in Windows
 ASSUME MaxSeq \in Nat /\ MaxMoves \in Nat
 ASSUME DeliveryLock \in BOOLEAN
 
+\* What "later" means to the user: a page's own count within it, arrival across pages.
+Later(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q
+
+\* Intent::newer_than in service.rs.
+Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q
+
+NoIntent == [w |-> NoWin, r |-> 0, q |-> 0]
+Id(o) == [w |-> o.w, r |-> o.r, q |-> o.q]
 NoEdge == [owed |-> "none", s |-> 0, n |-> 0, c |-> "bell", a |-> {}, f |-> {}, x |-> FALSE]
 
 VARIABLES
@@ -287,14 +295,6 @@ Poll(o) ==
     /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.q = polls + 1]}
     /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, fenceVars, edge, flagVars>>
 
-\* What "later" means to the user: a page's own count within it, arrival across pages.
-Later(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q
-
-\* Intent::newer_than in service.rs.
-Newer(a, b) == IF a.w = b.w THEN a.r > b.r ELSE a.q > b.q
-
-NoIntent == [w |-> NoWin, r |-> 0, q |-> 0]
-Id(o) == [w |-> o.w, r |-> o.r, q |-> o.q]
 Recalled(o) == \E x \in lastWd[o.p] : Newer(x, o)
 
 \* Any banner for the pane at least as new as the edge's dispatch discharges it: a later bell that
