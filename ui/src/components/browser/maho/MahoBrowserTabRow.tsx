@@ -7,9 +7,10 @@
 
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Bot, CircleAlert, Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
+import { Bot, CircleAlert, EyeOff, Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
 import { useEffect, useId, useRef } from "react";
 import { toast } from "sonner";
+import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { openNativePopupMenu } from "../../../lib/nativeMenu";
 import { requestBrowserAgentAction, useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
 
@@ -44,6 +45,7 @@ export function MahoBrowserTabRow({
   useEffect(() => () => menuAbort.current?.abort(), []);
   const unload = tab.section === "pinned" && !tab.suspended;
   const label = tab.title.trim() || displayUrl(tab.url);
+  const isPrivate = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
   const worktree = tab.worktreeTag ? worktreeTagLabel(tab.worktreeTag) : null;
   const errorText = tabErrorText(tab);
   const errorTextId = useId();
@@ -121,6 +123,15 @@ export function MahoBrowserTabRow({
           )}
         </span>
         <span className="maho-tab-row__title">{label}</span>
+        {isPrivate ? (
+          <span
+            className="maho-private-indicator"
+            title="Private tab"
+            data-testid={`maho-private-${tab.browserId}`}
+          >
+            <EyeOff role="img" aria-label="Private tab" />
+          </span>
+        ) : null}
         {worktree ? (
           <span className="maho-worktree-tag" title={`Worktree ${tab.worktreeTag?.worktreePath ?? ""}`}>
             {worktree}

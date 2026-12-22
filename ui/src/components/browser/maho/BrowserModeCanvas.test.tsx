@@ -10,11 +10,15 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { PRIVATE_BROWSER_PROFILE, saveBrowserSettings } from "../../../lib/browserSettings";
+import { browserTabNavigation } from "../../../lib/browserTabNavigation";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
 import { browserViewportCoordinator } from "../../../lib/browserViewportCoordinator";
 import type { BrowserEngine, BrowserTab } from "../../../lib/types";
 import {
   createBrowserStore,
+  selectFocusedBrowserId,
+  selectSplitSecondaryId,
   type BrowserStore,
   type UpsertBrowserTabInput,
 } from "../../../state/browserStore";
@@ -38,10 +42,17 @@ type RecordedPaneProps = {
 };
 
 const paneProps = vi.hoisted(() => ({ calls: [] as RecordedPaneProps[] }));
+const pageFocusListeners = vi.hoisted(() => new Set<(payload: { browserId: string }) => void>());
 
 const browserMocks = vi.hoisted(() => ({
   setBrowserBounds: vi.fn(async () => undefined),
   setBrowserVisible: vi.fn(async (_browserId: string, _visible: boolean) => undefined),
+  onBrowserPageFocused: vi.fn(async (listener: (payload: { browserId: string }) => void) => {
+    pageFocusListeners.add(listener);
+    return () => {
+      pageFocusListeners.delete(listener);
+    };
+  }),
   onBrowserShortcutRequested: vi.fn(async () => () => undefined),
   onBrowserDownloadRequested: vi.fn(async () => () => undefined),
   onBrowserDownloadUpdated: vi.fn(async () => () => undefined),
@@ -50,6 +61,7 @@ const browserMocks = vi.hoisted(() => ({
   openExternalUrl: vi.fn(async () => undefined),
   focusAppWebview: vi.fn(async () => undefined),
   focusBrowser: vi.fn(async () => undefined),
+  navigateBrowser: vi.fn(async () => undefined),
   listBrowsers: vi.fn(async () => []),
   // What the host reports for a tab's session; the address bar reads `certificateOverridden`.
   getBrowserState: vi.fn(async (_browserId: string): Promise<unknown> => {
@@ -145,9 +157,11 @@ function visibilityFor(browserId: string): boolean[] {
 
 beforeEach(() => {
   paneProps.calls = [];
+  pageFocusListeners.clear();
   browserViewportCoordinator.reset();
   browserMocks.setBrowserBounds.mockClear();
   browserMocks.setBrowserVisible.mockClear();
+  browserMocks.onBrowserPageFocused.mockClear();
   window.localStorage.clear();
 });
 
@@ -406,6 +420,15 @@ describe("BrowserModeCanvas tab ownership", () => {
     expect(store.getState().tabs["browser-a"]).toBeUndefined();
   });
 
+  it("renders the empty state when the mini page is the Space's only tab", () => {
+    const store = makeStore();
+    store.upsertTab({ browserId: "mini:1", url: "https://mini.test/", title: "Mini" });
+    store.setMini("mini:1");
+    render(canvas(store, {}));
+    expect(screen.getByRole("button", { name: "New Tab" })).toBeInTheDocument();
+    expect(paneProps.calls).toEqual([]);
+  });
+
   it("renders the Maho empty state for a Space without tabs", () => {
     const store = makeStore();
     const onNewTab = vi.fn();
@@ -423,6 +446,124 @@ describe("BrowserModeCanvas tab ownership", () => {
 });
 
 describe("BrowserModeCanvas in-browser split", () => {
+  it("renders the split divider between both panes and accounts for its width in the primary pane", async () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    store.touch("browser-b");
+    store.touch("browser-a");
+
+    const { container } = render(canvas(store));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+
+    const wrapper = container.querySelector(".maho-canvas__panes");
+    expect(wrapper).not.toBeNull();
+    const children = Array.from(wrapper!.children);
+    expect(children).toHaveLength(3);
+    expect(children[0]).toHaveAttribute("data-browser-id", "browser-a");
+    expect(children[1]).toHaveAttribute("role", "separator");
+    expect(children[2]).toHaveAttribute("data-browser-id", "browser-b");
+    expect((children[0] as HTMLElement).style.flex).toContain("var(--maho-rail-inset-right, 6px)");
+  });
+
+  it("updates focused pane when activating the secondary pane without making it primary or collapsing the split", async () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    store.touch("browser-b");
+    store.touch("browser-a");
+    const onOpenAddress = vi.fn();
+
+    const { container } = render(canvas(store, { onOpenAddress }));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+
+    const allPanes = panes(container);
+    const secondaryHeader = within(allPanes[1]).getByRole("toolbar", { name: "Page" });
+    fireEvent.pointerDown(secondaryHeader);
+
+    expect(selectFocusedBrowserId(store.getState())).toBe("browser-b");
+    expect(selectSplitSecondaryId(store.getState())).toBe("browser-b");
+    expect(paneBrowserIds(container)).toEqual(["browser-a", "browser-b"]);
+    expect(allPanes[1]).toHaveAttribute("data-focused", "true");
+    expect(secondaryHeader).toHaveAttribute("data-active", "true");
+
+    fireEvent.click(within(secondaryHeader).getByRole("button", { name: /^Address:/ }));
+    expect(onOpenAddress).toHaveBeenCalledWith("browser-b");
+  });
+
+  it("focuses the secondary split pane on browser_page_focused without remounting or swapping panes", async () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    store.touch("browser-b");
+    store.touch("browser-a");
+
+    const { container } = render(canvas(store));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    await waitFor(() => {
+      expect(browserViewportCoordinator.getOwner("browser-a")).not.toBeNull();
+      expect(browserViewportCoordinator.getOwner("browser-b")).not.toBeNull();
+      expect(pageFocusListeners.size).toBe(1);
+    });
+    const ownerBeforeA = browserViewportCoordinator.getOwner("browser-a")?.surfaceId;
+    const ownerBeforeB = browserViewportCoordinator.getOwner("browser-b")?.surfaceId;
+    browserMocks.setBrowserVisible.mockClear();
+
+    await act(async () => {
+      for (const listener of pageFocusListeners) {
+        listener({ browserId: "browser-b" });
+      }
+    });
+
+    const allPanes = panes(container);
+    expect(selectFocusedBrowserId(store.getState())).toBe("browser-b");
+    expect(selectSplitSecondaryId(store.getState())).toBe("browser-b");
+    expect(paneBrowserIds(container)).toEqual(["browser-a", "browser-b"]);
+    expect(allPanes[0]).toHaveAttribute("data-focused", "false");
+    expect(allPanes[1]).toHaveAttribute("data-focused", "true");
+    // No remount or surface hide occurred when focus moved into the secondary page.
+    expect(browserViewportCoordinator.getOwner("browser-a")?.surfaceId).toBe(ownerBeforeA);
+    expect(browserViewportCoordinator.getOwner("browser-b")?.surfaceId).toBe(ownerBeforeB);
+    expect(browserMocks.setBrowserVisible.mock.calls.filter(([, visible]) => visible === false)).toEqual([]);
+  });
+
+  it("ignores browser_page_focused for unrelated, mini, or non-split tabs", async () => {
+    const store = makeStore();
+    addTab(store, "browser-a");
+    addTab(store, "browser-b");
+    addTab(store, "browser-mini");
+    addTab(store, "browser-other");
+    store.touch("browser-b");
+    store.touch("browser-a");
+    store.setMini("browser-mini");
+
+    render(canvas(store));
+    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    await waitFor(() => expect(pageFocusListeners.size).toBe(1));
+
+    const focusSpy = vi.spyOn(store, "focusSplitPane");
+    await act(async () => {
+      for (const listener of pageFocusListeners) {
+        listener({ browserId: "browser-mini" });
+        listener({ browserId: "browser-other" });
+        listener({ browserId: "unknown-id" });
+      }
+    });
+
+    expect(focusSpy).not.toHaveBeenCalled();
+    expect(selectFocusedBrowserId(store.getState())).toBe("browser-a");
+    expect(selectSplitSecondaryId(store.getState())).toBe("browser-b");
+
+    // Closing the split stops reacting to single-pane focus events too.
+    fireEvent.click(screen.getByRole("button", { name: "Close split pane" }));
+    await act(async () => {
+      for (const listener of pageFocusListeners) {
+        listener({ browserId: "browser-a" });
+      }
+    });
+    expect(focusSpy).not.toHaveBeenCalled();
+  });
+
   it("renders both panes with distinct native surfaces", async () => {
     const store = makeStore();
     addTab(store, "browser-a");
@@ -475,11 +616,14 @@ describe("BrowserModeCanvas in-browser split", () => {
     const store = makeStore();
     addTab(store, "browser-a");
     addTab(store, "browser-b");
+    addTab(store, "browser-c");
     store.touch("browser-b");
     store.touch("browser-a");
 
     const first = render(canvas(store));
     fireEvent.click(screen.getByRole("button", { name: "Split view" }));
+    // A split already open has its own swap and close buttons, so this one has nothing left to do.
+    expect(screen.getByRole("button", { name: "Split view" })).toBeDisabled();
     fireEvent.keyDown(screen.getByRole("separator", { name: "Resize split" }), { key: "End" });
 
     expect(screen.getByRole("separator", { name: "Resize split" })).toHaveAttribute("aria-valuenow", "75");
@@ -488,7 +632,6 @@ describe("BrowserModeCanvas in-browser split", () => {
     first.unmount();
 
     render(canvas(store));
-    fireEvent.click(screen.getByRole("button", { name: "Split view" }));
     expect(screen.getByRole("separator", { name: "Resize split" })).toHaveAttribute("aria-valuenow", "75");
   });
 
@@ -527,13 +670,71 @@ describe("BrowserModeCanvas in-browser split", () => {
 });
 
 describe("toBrowserPaneTab", () => {
-  it("maps a store tab onto the pane's tab shape", () => {
+  it("maps a store tab onto the pane's tab shape including profileId, private profile, worktreePath, and nav flags", () => {
     const store = makeStore();
-    addTab(store, "cef", { title: "Cef", url: "https://cef.example.com/", engine: "chromium" });
+    addTab(store, "cef", {
+      title: "Cef",
+      url: "https://cef.example.com/",
+      engine: "chromium",
+      profileId: "work",
+      worktreeTag: { workspaceId: "ws-1", worktreePath: "/repo/wt", label: "wt" },
+    });
+    store.setState((prev) => ({
+      ...prev,
+      tabs: {
+        ...prev.tabs,
+        cef: { ...prev.tabs.cef, loading: true, canGoBack: true, canGoForward: false },
+      },
+    }));
     const pane = toBrowserPaneTab(store.getState().tabs.cef);
 
-    expect(pane).toMatchObject({ kind: "browser", id: "cef", browserId: "cef", url: "https://cef.example.com/" });
-    expect(pane.engine).toBe("chromium");
-    expect(pane.label).toBe("Cef");
+    expect(pane).toMatchObject({
+      kind: "browser",
+      id: "cef",
+      browserId: "cef",
+      url: "https://cef.example.com/",
+      engine: "chromium",
+      label: "Cef",
+      profileId: "work",
+      loading: true,
+      canGoBack: true,
+      canGoForward: false,
+      worktreePath: "/repo/wt",
+      worktreeLabel: "wt",
+    });
+
+    addTab(store, "secret", { title: "Secret", url: "https://secret.test/", private: true });
+    expect(toBrowserPaneTab(store.getState().tabs.secret).profileId).toBe(PRIVATE_BROWSER_PROFILE.id);
+  });
+
+  it("shows a private indicator in the contents header and enables restored Back/Forward navigation", async () => {
+    browserTabNavigation.clear();
+    browserMocks.navigateBrowser.mockClear();
+    saveBrowserSettings({ restoreTabsOnLaunch: true, rememberBrowsingHistory: true });
+    browserTabNavigation.record("restored", "https://first.test/", "First", "default");
+    browserTabNavigation.record("restored", "https://second.test/", "Second", "default");
+    browserTabNavigation.restore("restored", "https://second.test/", false);
+
+    const store = makeStore();
+    addTab(store, "restored", { title: "Second", url: "https://second.test/", private: true });
+    store.setState((prev) => ({
+      ...prev,
+      tabs: {
+        ...prev.tabs,
+        restored: { ...prev.tabs.restored, canGoBack: false, canGoForward: false },
+      },
+    }));
+    store.touch("restored");
+
+    render(canvas(store, {
+      onBack: (id) => { void browserTabNavigation.planBack(id); },
+    }));
+
+    const header = screen.getByRole("toolbar", { name: "Page" });
+    expect(within(header).getByRole("img", { name: "Private tab" })).toBeInTheDocument();
+    const back = within(header).getByRole("button", { name: "Back" });
+    expect(back).toBeEnabled();
+    expect(within(header).getByRole("button", { name: "Forward" })).toBeDisabled();
+    browserTabNavigation.clear();
   });
 });

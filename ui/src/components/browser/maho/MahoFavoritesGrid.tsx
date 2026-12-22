@@ -3,8 +3,9 @@
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, rectSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { CircleAlert, Globe, GripVertical, PanelRight, StarOff, WandSparkles, X } from "lucide-react";
+import { CircleAlert, EyeOff, Globe, GripVertical, PanelRight, StarOff, WandSparkles, X } from "lucide-react";
 import { useId, useState, type CSSProperties } from "react";
+import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 
 import {
   browserStore,
@@ -56,6 +57,7 @@ function FavoriteTile({
     id: mahoDragId({ kind: "tab", tabId: tab.browserId }),
   });
   const label = tab.title.trim() || displayUrl(tab.url);
+  const isPrivate = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
   const errorText = tabErrorText(tab);
   const errorTextId = useId();
   return (
@@ -98,6 +100,15 @@ function FavoriteTile({
           )}
         </span>
         <span className="maho-favorite-tile__label">{label}</span>
+        {isPrivate ? (
+          <span
+            className="maho-private-indicator maho-private-indicator--tile"
+            title="Private tab"
+            data-testid={`maho-private-${tab.browserId}`}
+          >
+            <EyeOff role="img" aria-label="Private tab" />
+          </span>
+        ) : null}
         {errorText ? (
           <span className="maho-favorite-tile__error" data-testid={`maho-tab-error-${tab.browserId}`} aria-hidden="true">
             <CircleAlert />

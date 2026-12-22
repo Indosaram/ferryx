@@ -1,0 +1,38 @@
+.maho-canvas__panes {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.maho-canvas__pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.maho-private-indicator,
+.maho-contents-header__private {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  opacity: 0.85;
+}
+
+.maho-private-indicator svg,
+.maho-contents-header__private svg {
+  width: 12px;
+  height: 12px;
+}
+
+.maho-private-indicator--tile {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+}

@@ -153,11 +153,12 @@ describe("BrowserSection installed cookie import", () => {
     fireEvent.click(chromeButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText("Cookie import failed: BROWSER_COOKIE_IMPORT_FAILED")).toBeInTheDocument();
+      expect(screen.getByText("Cookie import failed: Cookies could not be imported.")).toBeInTheDocument();
     });
+    expect(screen.queryByText(/BROWSER_COOKIE_IMPORT_FAILED/)).toBeNull();
   });
 
-  it("falls back to UNKNOWN_ERROR when error payload is empty or null", async () => {
+  it("falls back to readable text when error payload is empty or null", async () => {
     vi.mocked(browserTauri.importInstalledBrowserCookies).mockRejectedValueOnce(null);
 
     render(<BrowserSection />);
@@ -166,8 +167,9 @@ describe("BrowserSection installed cookie import", () => {
     fireEvent.click(chromeButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText("Cookie import failed: UNKNOWN_ERROR")).toBeInTheDocument();
+      expect(screen.getByText("Cookie import failed: Something went wrong.")).toBeInTheDocument();
     });
+    expect(screen.queryByText(/UNKNOWN_ERROR/)).toBeNull();
   });
 
   it("renders skipped count when skippedCount > 0 and omits skipped text when skippedCount is 0", async () => {

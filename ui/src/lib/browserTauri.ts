@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { notePageFocused } from "./browserPageFocus";
 import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable, type BrowserSettingsState } from "./browserSettings";
 import { openClearingLayoutFailure } from "../state/browserSessionFailures";
 import type {
@@ -220,6 +221,11 @@ export async function captureBrowserThumbnail(browserId: string): Promise<string
   return invoke<string>("cmd_browser_capture_thumbnail", { browserId });
 }
 
+/** A page-sized still, in device pixels, for the pane to show while an overlay hides the page. */
+export async function captureBrowserStill(browserId: string, width: number, height: number): Promise<string> {
+  return invoke<string>("cmd_browser_capture_still", { browserId, width, height });
+}
+
 const browserLifecycleQueues = new Map<string, Promise<void>>();
 
 function enqueueBrowserLifecycle(browserId: string, operation: () => Promise<void>): Promise<void> {
@@ -327,11 +333,14 @@ export async function resolveCreateRequest<T extends CreateBrowserRequest>(reque
 
 export async function createBrowser(request: CreateBrowserRequest): Promise<BrowserState> {
   // Tracked from the first await, so a close arriving while the profile resolves waits for it.
-  return trackCreate(request.browserId, async () => {
+  const created = await trackCreate(request.browserId, async () => {
     return invoke<BrowserState>("cmd_browser_create", {
       request: await resolveCreateRequest(request),
     });
   });
+  // The host focuses a page it creates shown and does not report that as a user focus.
+  if (request.browserId && request.visible !== false) notePageFocused(request.browserId);
+  return created;
 }
 
 export async function ensureBrowser(request: CreateBrowserRequest & { browserId: string }): Promise<BrowserState> {
@@ -644,7 +653,8 @@ export function onBrowserEngineCrashed(
 }
 
 export async function focusBrowser(browserId: string, options: { address?: boolean } = {}): Promise<void> {
-  return invoke<void>("cmd_browser_focus", { browserId, address: options.address ?? false });
+  await invoke<void>("cmd_browser_focus", { browserId, address: options.address ?? false });
+  notePageFocused(browserId);
 }
 
 /**
@@ -993,6 +1003,8 @@ export function onBrowserShortcutRequested(
     },
   );
 }
+
+export { onBrowserPageFocused, type BrowserPageFocusedPayload } from "./browserPageFocus";
 
 export function onBrowserElementPicked(
   listener: (payload: BrowserElementPickedPayload) => void,

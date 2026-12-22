@@ -246,4 +246,20 @@ describe("sonner Toaster and useToastTheme", () => {
     await waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="Star Ferryx on GitHub"]')).not.toBeNull());
     expect(isBrowserModeBlockedByModal()).toBe(false);
   });
+
+  it("keeps terminal yield disabled on the toaster wrapper while marking clear-all as a browser-only rect occluder", async () => {
+    const { container } = render(<Toaster />);
+    expect(container.querySelector(".ferryx-toaster")).toHaveAttribute("data-native-terminal-yield", "off");
+
+    act(() => {
+      toast.error("Undo tab close", { duration: Infinity });
+    });
+
+    const clearAll = await waitFor(() => {
+      const el = container.querySelector<HTMLButtonElement>("[data-testid='toast-clear-all']");
+      if (!el) throw new Error("clear-all control not rendered");
+      return el;
+    });
+    expect(clearAll).toHaveAttribute("data-native-browser-occlusion", "rect");
+  });
 });

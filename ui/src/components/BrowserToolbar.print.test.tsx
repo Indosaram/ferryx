@@ -62,7 +62,7 @@ describe("BrowserToolbar print and Save as PDF", () => {
     expect(screen.queryByTestId("browser-toolbar-error")).toBeNull();
   });
 
-  it("shows the host's error code when printing or saving fails", async () => {
+  it("shows plain-words error text when printing or saving fails", async () => {
     host.invoke.mockImplementation(async (command: string) => {
       if (command === "cmd_browser_print") throw { code: "WEBVIEW_NOT_FOUND", message: "gone" };
       if (command === "cmd_browser_save_pdf") throw { code: "BROWSER_NAVIGATION_FAILED", message: "engine stopped" };
@@ -70,11 +70,15 @@ describe("BrowserToolbar print and Save as PDF", () => {
     });
     render(<BrowserToolbar tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
     fireEvent.click(screen.getByRole("button", { name: "Print page" }));
-    expect(await screen.findByTestId("browser-toolbar-error")).toHaveTextContent("Print failed: WEBVIEW_NOT_FOUND");
+    const printError = await screen.findByTestId("browser-toolbar-error");
+    expect(printError).toHaveTextContent("Print failed: This tab is no longer open.");
+    expect(printError).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
     fireEvent.click(screen.getByRole("button", { name: "Save page as PDF" }));
-    await waitFor(() =>
-      expect(screen.getByTestId("browser-toolbar-error")).toHaveTextContent("Save as PDF failed: BROWSER_NAVIGATION_FAILED"),
-    );
+    await waitFor(() => {
+      const pdfError = screen.getByTestId("browser-toolbar-error");
+      expect(pdfError).toHaveTextContent("Save as PDF failed: This page couldn't complete that action.");
+      expect(pdfError).not.toHaveTextContent("BROWSER_NAVIGATION_FAILED");
+    });
   });
 
   it("a successful print clears an earlier failure", async () => {
