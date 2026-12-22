@@ -120,6 +120,14 @@ case "$sub" in
       tail -f /dev/null
     fi
     conclusion="success"
+    # A ci ref of one merged input fails when that input is listed.
+    if [[ "$ref" == ci/* ]]; then
+      echo "$ref" >"$GH_STATE_DIR/dispatched"
+      subjects=$(git -C "$TEST_ORIGIN" log --format=%s "$ref" 2>/dev/null)
+      if [ "$(grep -c '^ci(batch): merge ' <<<"$subjects")" = 1 ]; then
+        ref=$(sed -n 's/^ci(batch): merge //p' <<<"$subjects")
+      fi
+    fi
     if [ -n "\${GH_FAIL_REFS:-}" ]; then
       case ",$GH_FAIL_REFS," in
         *",$ref,"*) conclusion="failure" ;;
@@ -258,16 +266,11 @@ test("batch gate failure reports tested revision without guessing culprit, and -
   expect(rAttr.code).toBe(1);
   expect(rAttr.err).toContain("PASS  feat/a");
   expect(rAttr.err).toContain("FAIL  feat/b");
-  // The merged run and both reruns compare against the exact base commit.
-  const base = git(f.repo, ["rev-parse", "origin/main"]);
-  const sent = readFileSync(`${sshLog}.scripts`, "utf8");
-  expect(sent.match(new RegExp(`export FERRYX_PREFLIGHT_BASE=[^;]*${base}`, "g"))).toHaveLength(3);
-  expect(rAttr.err.match(/merged 1 refs onto/g)).toHaveLength(2);
   const calls = readFileSync(f.callsLog, "utf8").trim().split("\n");
   expect(calls).toHaveLength(3);
-  expect(calls[1]).toContain("ref=feat/a");
+  expect(calls[1]).toContain("ref=ci/batch-");
   expect(calls[1]).toContain("cmd=cargo test --lib -- specific");
-  expect(calls[2]).toContain("ref=feat/b");
+  expect(calls[2]).toContain("ref=ci/batch-");
   expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
 });
 
@@ -414,6 +417,11 @@ fi
   expect(rAttr.err).toContain("PASS  feat/a");
   expect(rAttr.err).toContain("FAIL  feat/b");
   expect(readFileSync(sshLog, "utf8").trim().split("\n")).toHaveLength(3);
+  // The merged run and both reruns compare against the exact base commit.
+  const base = git(f.repo, ["rev-parse", "origin/main"]);
+  const sent = readFileSync(`${sshLog}.scripts`, "utf8");
+  expect(sent.match(new RegExp(`export FERRYX_PREFLIGHT_BASE=[^;]*${base}`, "g"))).toHaveLength(3);
+  expect(rAttr.err.match(/merged 1 refs onto/g)).toHaveLength(2);
   expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
 });
 
