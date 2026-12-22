@@ -7,8 +7,7 @@
  *       handleAgentStateChange: group edges, the DONE_SETTLE_MS settle timer armed in every
  *       window and leadership asked when it fires, bell/agent suppression, leaving attention
  *       withdraws the banner; handleTerminalBell: throttle and suppression;
- *       deliverDesktopNotification / withdrawForTarget: the per-pane chain (an idle chain runs
- *       in the caller's turn) and localSeqByTarget.sent;
+ *       deliverDesktopNotification / withdrawForTarget: both invoke in the caller's turn;
  *   - ui/src/lib/notificationLeader.ts shouldNotifyForSession, over an owner that moves;
  *   - src-tauri/src/notification/service.rs NotificationOrderFence + dispatch_sequenced /
  *     withdraw_sequenced: next_seq stamped when the IPC intent is created, the two watermarks,
@@ -24,12 +23,9 @@
  *     seen the edge. The group and the two ages are therefore shared by the windows.
  *   - DUPLICATE_WINDOW is not timed: a repeat of the live banner is always absorbed. Windows
  *     armed by one broadcast fire within that window.
- *   - The owner may move MaxMoves times. A move that lands between the firings of two windows
- *     for one edge marks the edge `x`: without shared state the windows cannot rule out that
- *     nobody sends it, so NoMissedEdge does not claim it (NoDuplicatePerEdge still does). The
- *     same holds when the new leader was the focused window at the edge, which never arms,
- *     and when a recall queued behind one window's in-flight dispatch is stamped after another
- *     window dispatched a newer edge: the chain orders recalls only within a window.
+ *   - The owner may move MaxMoves times. NoMissedEdge skips (`x`) only a move that hands
+ *     leadership to a window that already fired while the old leader had not, or to the window
+ *     that was focused at the edge (suppressed by design: the user was looking).
  *   - Every group frame carries the daemon's group; `seen` and `working` are both "idle".
  *     The local-working cancel of a grouped frame is covered by the unit tests only.
  *   - Permission is granted; the permission-retry branch and mail notifications are out of
@@ -68,8 +64,6 @@ VARIABLES
     bellAge,        \* [Panes -> 0..2]
     complAge,       \* [Panes -> 0..2]
     timer,          \* [Panes -> SUBSET Windows]: windows with a settle timer armed
-    sent,           \* [Windows -> [Panes -> Nat]]: localSeqByTarget.sent
-    chain,          \* [Windows -> [Panes -> Seq(item)]]: s = 0 is a recall not yet issued
     nextSeq,        \* NotificationOrderFence.next_seq
     ops,            \* in-flight blocking-thread operations
     lastSub,        \* [Panes -> Nat]: last_submitted_seq
@@ -87,7 +81,7 @@ VARIABLES
 
 envVars == <<owner, moves, focusedWin>>
 coordVars == <<grp, bellAge, complAge, timer>>
-queueVars == <<sent, chain, nextSeq, ops>>
+queueVars == <<nextSeq, ops>>
 fenceVars == <<lastSub, lastWd, live, visible, slots, lock>>
 flagVars == <<dupFlag, focusFlag, sameGroupFlag, suppressedFlag, badClose>>
 vars == <<envVars, coordVars, queueVars, fenceVars, edge, flagVars>>
@@ -96,11 +90,7 @@ vars == <<envVars, coordVars, queueVars, fenceVars, edge, flagVars>>
 \*   ownsSession || (isPrimary && !claimedByOtherWindow)
 Gate(w, p) == owner[p] = w \/ (w = Primary /\ owner[p] \in {w, NoWin})
 
-PendingAlloc ==
-    Cardinality(UNION {UNION {{<<w, p, i>> : i \in {j \in 1..Len(chain[w][p]) :
-                                                    chain[w][p][j].s = 0}} :
-                              p \in Panes} : w \in Windows})
-    + Cardinality(UNION {{<<w, p>> : w \in timer[p]} : p \in Panes})
+PendingAlloc == Cardinality(UNION {{<<w, p>> : w \in timer[p]} : p \in Panes})
 
 Budget == nextSeq + PendingAlloc <= MaxSeq
 
@@ -112,7 +102,6 @@ TypeOK ==
     /\ bellAge \in [Panes -> 0..2]
     /\ complAge \in [Panes -> 0..2]
     /\ timer \in [Panes -> SUBSET Windows]
-    /\ sent \in [Windows -> [Panes -> Nat]]
     /\ nextSeq \in Nat \ {0}
     /\ lastSub \in [Panes -> Nat]
     /\ lastWd \in [Panes -> Nat]
@@ -128,8 +117,6 @@ Init ==
     /\ bellAge = [p \in Panes |-> 2]
     /\ complAge = [p \in Panes |-> 2]
     /\ timer = [p \in Panes |-> {}]
-    /\ sent = [w \in Windows |-> [p \in Panes |-> 0]]
-    /\ chain = [w \in Windows |-> [p \in Panes |-> <<>>]]
     /\ nextSeq = 1
     /\ ops = {}
     /\ lastSub = [p \in Panes |-> 0]
@@ -146,30 +133,20 @@ Init ==
     /\ badClose = FALSE
 
 \* deliverDesktopNotification in window w: cmd_notification_dispatch is invoked in the caller's
-\* turn, which stamps the fence sequence; the chain keeps a step waiting on it.
+\* turn, which stamps the fence sequence; nothing else waits on it.
 IssueDispatch(w, p, c) ==
-    /\ sent' = [sent EXCEPT ![w][p] = @ + 1]
     /\ nextSeq' = nextSeq + 1
     /\ ops' = ops \cup {[k |-> "D", p |-> p, s |-> nextSeq, ph |-> "issued", c |-> c]}
-    /\ chain' = [chain EXCEPT ![w][p] = Append(@, [k |-> "D", n |-> sent[w][p] + 1, s |-> nextSeq])]
 
 Recall(p, s) == [k |-> "W", p |-> p, s |-> s, ph |-> "issued", c |-> "bell"]
 
-\* withdrawForTarget in every window of ws: issued at once on an idle chain, else queued.
+\* withdrawForTarget in every window of ws: invoked, and so stamped, in the request's own turn.
 EnqueueWithdraw(ws, p) ==
-    LET idle == {w \in ws : chain[w][p] = <<>>}
-        order == CHOOSE f \in [idle -> 0..(Cardinality(idle) - 1)] :
-                    \A a, b \in idle : a # b => f[a] # f[b]
+    LET order == CHOOSE f \in [ws -> 0..(Cardinality(ws) - 1)] :
+                    \A a, b \in ws : a # b => f[a] # f[b]
     IN
-    /\ chain' = [w \in Windows |->
-                  IF w \in ws
-                  THEN [chain[w] EXCEPT ![p] = Append(@, [k |-> "W", n |-> sent[w][p],
-                                                        s |-> IF w \in idle
-                                                              THEN nextSeq + order[w] ELSE 0])]
-                  ELSE chain[w]]
-    /\ nextSeq' = nextSeq + Cardinality(idle)
-    /\ ops' = ops \cup {Recall(p, nextSeq + order[w]) : w \in idle}
-    /\ UNCHANGED sent
+    /\ nextSeq' = nextSeq + Cardinality(ws)
+    /\ ops' = ops \cup {Recall(p, nextSeq + order[w]) : w \in ws}
 
 ----------------------------------------------------------------------------
 \* Environment
@@ -250,7 +227,11 @@ MoveOwner(p, o) ==
     /\ owner' = [owner EXCEPT ![p] = o]
     /\ moves' = moves + 1
     /\ LET leader == IF o = NoWin THEN Primary ELSE o
-           straddles == timer[p] # {} /\ timer[p] # edge[p].a
+           old == IF owner[p] = NoWin THEN Primary ELSE owner[p]
+           \* The only loss: the new leader already fired (and was not leader then) while the old
+           \* one has yet to fire. Production cannot reach it: App passes ownsSession: true, so
+           \* every window holding the session passes the gate and none of this is consulted.
+           straddles == old \in timer[p] /\ leader \in (edge[p].a \ timer[p])
        IN edge' = IF straddles \/ leader \in edge[p].f
                   THEN [edge EXCEPT ![p].x = TRUE]
                   ELSE edge
@@ -283,27 +264,6 @@ ComplTick(p) ==
     /\ complAge' = [complAge EXCEPT ![p] = IF timer[p] # {} THEN @ + 1 ELSE 2]
     /\ UNCHANGED <<envVars, grp, bellAge, timer, queueVars, fenceVars, edge, flagVars>>
 
-OpDone(s) == ~\E o \in ops : o.s = s
-
-\* enqueueForTarget: the head step runs once everything before it settled. A recall reaching the
-\* head after a newer dispatch was counted is dropped: that dispatch is the recall.
-ChainStep(w, p) ==
-    /\ chain[w][p] # <<>>
-    /\ LET h == Head(chain[w][p]) IN
-       IF h.s = 0
-       THEN IF sent[w][p] > h.n
-            THEN /\ chain' = [chain EXCEPT ![w][p] = Tail(@)]
-                 /\ UNCHANGED <<nextSeq, ops, edge>>
-            ELSE /\ chain' = [chain EXCEPT ![w][p][1].s = nextSeq]
-                 /\ nextSeq' = nextSeq + 1
-                 /\ ops' = ops \cup {Recall(p, nextSeq)}
-                 \* A recall that waited behind this window's own dispatch is stamped now, so it
-                 \* also supersedes a newer dispatch another window has issued meanwhile.
-                 /\ edge' = IF edge[p].s # 0 THEN [edge EXCEPT ![p].x = TRUE] ELSE edge
-       ELSE /\ OpDone(h.s)
-            /\ chain' = [chain EXCEPT ![w][p] = Tail(@)]
-            /\ UNCHANGED <<nextSeq, ops, edge>>
-    /\ UNCHANGED <<envVars, coordVars, sent, fenceVars, flagVars>>
 
 ----------------------------------------------------------------------------
 \* Rust NotificationOrderFence on blocking threads, any completion order
@@ -332,14 +292,14 @@ Claim(o) ==
                ELSE /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.ph = "claimed"]}
                     /\ lock' = IF DeliveryLock THEN [lock EXCEPT ![o.p] = o.s] ELSE lock
                     /\ UNCHANGED edge
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastWd, live, visible, slots, flagVars>>
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, lastWd, live, visible, slots, flagVars>>
 
 \* submit_fenced (Linux): the waiter slot is registered before the banner is shown.
 Register(o) ==
     /\ o.ph = "claimed"
     /\ slots' = [slots EXCEPT ![o.p] = @ \cup {[s |-> o.s, c |-> FALSE]}]
     /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.ph = "registered"]}
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lastWd, live, visible, lock,
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, lastSub, lastWd, live, visible, lock,
                    edge, flagVars>>
 
 \* superseded() re-check, show(), and the cancel check after show().
@@ -358,7 +318,7 @@ Show(o) ==
                   THEN [edge EXCEPT ![o.p].owed = "shown",
                                        ![o.p].n = IF o.c = edge[o.p].c THEN @ + 1 ELSE @]
                   ELSE edge
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lastWd, flagVars>>
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, lastSub, lastWd, flagVars>>
 
 \* backend.withdraw: closes the pane's banners and cancels its registered slots.
 CloseBanners(p, s) ==
@@ -367,21 +327,24 @@ CloseBanners(p, s) ==
     /\ slots' = [slots EXCEPT ![p] = {[s |-> x.s, c |-> TRUE] : x \in @}]
 
 \* withdraw_sequenced: a recall older than an accepted dispatch is dropped.
+Stamp(o) == o.s
+
+\* The watermark uses the stamp; CloseBanners judges against the request (o.s).
 Settle(o) ==
     /\ o.k = "W"
     /\ o.ph = "issued"
     /\ LockFree(o.p)
-    /\ IF lastSub[o.p] > o.s
+    /\ IF lastSub[o.p] > Stamp(o)
        THEN /\ ops' = ops \ {o}
             /\ UNCHANGED <<lastWd, live, visible, slots, badClose>>
-       ELSE /\ lastWd' = [lastWd EXCEPT ![o.p] = Max(@, o.s)]
+       ELSE /\ lastWd' = [lastWd EXCEPT ![o.p] = Max(@, Stamp(o))]
             /\ live' = [live EXCEPT ![o.p] = "none"]
             /\ IF DeliveryLock
                THEN /\ ops' = ops \ {o}
                     /\ CloseBanners(o.p, o.s)
                ELSE /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.ph = "settled"]}
                     /\ UNCHANGED <<visible, slots, badClose>>
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lock, edge, dupFlag,
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, lastSub, lock, edge, dupFlag,
                    focusFlag, sameGroupFlag, suppressedFlag>>
 
 \* Without the delivery lock the backend call runs after the watermark lock is released.
@@ -389,7 +352,7 @@ Close(o) ==
     /\ o.ph = "settled"
     /\ ops' = ops \ {o}
     /\ CloseBanners(o.p, o.s)
-    /\ UNCHANGED <<envVars, coordVars, sent, chain, nextSeq, lastSub, lastWd, live, lock, edge,
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, lastSub, lastWd, live, lock, edge,
                    dupFlag, focusFlag, sameGroupFlag, suppressedFlag>>
 
 RustStep == \E o \in ops : Claim(o) \/ Register(o) \/ Show(o) \/ Settle(o) \/ Close(o)
@@ -405,16 +368,16 @@ Env ==
 
 System ==
     \/ \E p \in Panes : BellTick(p) \/ ComplTick(p)
-    \/ \E w \in Windows, p \in Panes : Fire(w, p) \/ ChainStep(w, p)
+    \/ \E w \in Windows, p \in Panes : Fire(w, p)
     \/ RustStep
 
 Next == Env \/ System
 
-\* Each window's timer and dispatch chain advance on their own, and queued blocking-thread
+\* Each window's timer advances on their own, and queued blocking-thread
 \* operations drain.
 Fairness ==
     /\ \A p \in Panes : WF_vars(ComplTick(p))
-    /\ \A w \in Windows, p \in Panes : WF_vars(Fire(w, p)) /\ WF_vars(ChainStep(w, p))
+    /\ \A w \in Windows, p \in Panes : WF_vars(Fire(w, p))
     /\ WF_vars(RustStep)
 
 Spec == Init /\ [][Next]_vars /\ Fairness

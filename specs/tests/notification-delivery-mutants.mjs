@@ -30,6 +30,7 @@ const MUTANTS = {
   M3_stale_recall_applies: ["WithdrawNeverClosesNewer", [["IF lastSub[o.p] > o.s", "IF FALSE"]]],
   // Without the lock the older-banner window also opens (NoBannerAfterWithdraw); that invariant is
   // dropped here so the recall closing a newer banner is what gets named.
+  M11_recall_stamped_late: ["WithdrawNeverClosesNewer", [["Stamp(o) == o.s", "Stamp(o) == nextSeq"]]],
   M4_no_delivery_lock: [
     "WithdrawNeverClosesNewer",
     [["DeliveryLock = TRUE", "DeliveryLock = FALSE"], ["INVARIANT NoBannerAfterWithdraw\n", ""]],

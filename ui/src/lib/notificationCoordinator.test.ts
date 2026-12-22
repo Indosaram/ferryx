@@ -1153,4 +1153,35 @@ describe("banner withdrawal on leaving attention", () => {
     expect(soundMock).not.toHaveBeenCalled();
     instance.dispose();
   });
+
+  it("recalls at request time, not after this window's own in-flight dispatch", async () => {
+    const calls: string[] = [];
+    let release!: () => void;
+    const held = new Promise<{ submitted: boolean }>((resolve) => {
+      release = () => resolve({ submitted: true });
+    });
+    dispatchMock.mockImplementationOnce(() => {
+      calls.push("dispatch a");
+      return held;
+    });
+    dispatchMock.mockImplementation(async () => {
+      calls.push("dispatch b");
+      return { submitted: true };
+    });
+    withdrawMock.mockImplementation(async () => {
+      calls.push("withdraw a");
+    });
+    const [a, b] = [0, 1].map(() => coordinator({ getSettings: () => settings({ agentTaskComplete: true }) }).instance);
+    const needsYou = attention({ previousGroup: "working", group: "needsYou" });
+
+    a.handleAgentStateChange(needsYou);
+    a.withdrawForTarget(target);
+    b.handleAgentStateChange(needsYou);
+    release();
+    await flush();
+
+    expect(calls).toEqual(["dispatch a", "withdraw a", "dispatch b"]);
+    a.dispose();
+    b.dispose();
+  });
 });
