@@ -2073,6 +2073,7 @@ impl DaemonSessionService {
             "working" => Some("working".to_string()),
             "waiting" | "blocked" => Some("waiting".to_string()),
             "done" => Some("done".to_string()),
+            "idle" => Some("idle".to_string()),
             _ => None,
         }
     }

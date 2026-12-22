@@ -49,6 +49,8 @@ export type RemoteSessionInventoryEntry = {
   readonly agentType: string | null;
   readonly providerSessionId: string | null;
   readonly activityState: SessionActivityState | null;
+  /** True when the host explicitly observed `"idle"` (distinct from omitted/unknown activity). */
+  readonly explicitIdle?: boolean;
   readonly activitySource?: SessionActivitySource;
   readonly activityObservedAt?: number;
   /** Program outcome of an unacknowledged `done`; dropped when the session is opened. */
@@ -73,6 +75,8 @@ export type SessionActivityObservationState = SessionActivityState | "idle";
 export type SessionActivityObservation = {
   sessionId: string;
   state: SessionActivityObservationState;
+  /** True only when the wire source explicitly reported `"idle"`, not when activity was omitted. */
+  explicitIdle?: boolean;
   source: SessionActivitySource;
   machineId?: string | null;
   daemonEpoch?: string | null;
@@ -360,7 +364,7 @@ export function mergeSessionInventory(
 
   const learned = new Map<string, RemoteSessionInventoryEntry>();
   for (const entry of previous.entries) {
-    if (entry.activityState) learned.set(identityKey(entry), entry);
+    if (entry.activityState || entry.explicitIdle) learned.set(identityKey(entry), entry);
   }
 
   const incomingKeys = new Set(incoming.entries.map(identityKey));
@@ -370,10 +374,11 @@ export function mergeSessionInventory(
   const entries: RemoteSessionInventoryEntry[] = incoming.entries.map((entry) => {
     const before = learned.get(identityKey(entry));
     // An exited terminal runs no agent: what was learned about its turn ends with it.
-    if (!entry.running || !before?.activityState || !epochMatches(before.daemonEpoch, entry.daemonEpoch)) return entry;
+    if (!entry.running || (!before?.activityState && !before?.explicitIdle) || !epochMatches(before.daemonEpoch, entry.daemonEpoch)) return entry;
     return {
       ...entry,
       activityState: before.activityState,
+      ...(before.explicitIdle ? { explicitIdle: true } : {}),
       ...(before.activitySource ? { activitySource: before.activitySource } : {}),
       ...(before.activityObservedAt !== undefined ? { activityObservedAt: before.activityObservedAt } : {}),
       ...(before.activityOutcome ? { activityOutcome: before.activityOutcome } : {}),
@@ -546,11 +551,14 @@ export function observationsFromContextTabs(
     const sessionId = text(tab.sessionId ?? tab.session_id);
     // A published tab speaks for its session: one without a state is idle now, which clears a
     // "working" learned earlier. Tabs the desktop did not publish say nothing.
-    const state = activityState(tab.activityState ?? tab.activity_state ?? tab.state) ?? "idle";
+    const rawState = tab.activityState ?? tab.activity_state ?? tab.state;
+    const state = activityState(rawState) ?? "idle";
+    const explicitIdle = state === "idle" && rawState === "idle";
     if (!sessionId) continue;
     observations.push({
       sessionId,
       state,
+      ...(explicitIdle ? { explicitIdle: true } : {}),
       source: "context_tabs",
       machineId: text(tab.machineId ?? tab.machine_id),
       daemonEpoch: epochText(tab.daemonEpoch ?? tab.daemon_epoch),
@@ -596,26 +604,32 @@ export function applySessionActivity(
     }
     if (!matched) return entry;
     if (matched.state === "idle") {
-      if (!entry.activityState) return entry;
+      const nextExplicitIdle = matched.explicitIdle === true ? true : undefined;
+      if (!entry.activityState && entry.explicitIdle === nextExplicitIdle) return entry;
       changed = true;
       const {
-        activityState: _state, activitySource: _source, activityObservedAt: _at,
+        activityState: _state, explicitIdle: _explicitIdle, activitySource: _source, activityObservedAt: _at,
         activityOutcome: _outcome, activityKind: _kind, ...idle
       } = entry;
-      return { ...idle, activityState: null };
+      return {
+        ...idle,
+        activityState: null,
+        ...(nextExplicitIdle ? { explicitIdle: true } : {}),
+      };
     }
     const agentType = matched.agentType ?? entry.agentType;
     const outcome = matched.state === "done" ? matched.outcome ?? undefined : undefined;
     const kind = matched.state === "waiting" ? matched.kind ?? undefined : undefined;
     const same =
       entry.activityState === matched.state &&
+      entry.explicitIdle === undefined &&
       (entry.activitySource ?? null) === matched.source &&
       (entry.agentType ?? null) === (agentType ?? null) &&
       entry.activityOutcome === outcome &&
       entry.activityKind === kind;
     if (same) return entry;
     changed = true;
-    const { activityOutcome: _outcome, activityKind: _kind, ...rest } = entry;
+    const { explicitIdle: _explicitIdle, activityOutcome: _outcome, activityKind: _kind, ...rest } = entry;
     return {
       ...rest,
       agentType,
@@ -655,6 +669,8 @@ export type MachineAgentStateFrame = {
   sessionId: string;
   daemonEpoch: string | null;
   state: SessionActivityObservationState;
+  /** True only when the wire frame explicitly reported `state: "idle"` (not `"exited"`). */
+  explicitIdle?: boolean;
   agent: string | null;
   /** Present only when the frame carried them (absent on older daemons). */
   stateSource?: "protocol";
@@ -699,6 +715,7 @@ export function parseMachineAgentStateFrame(raw: unknown): MachineAgentStateFram
     sessionId,
     daemonEpoch: epochText(target?.daemonEpoch ?? target?.daemon_epoch),
     state,
+    ...(state === "idle" && frame.state === "idle" ? { explicitIdle: true } : {}),
     agent: text(frame.agent),
     ...(stateSource ? { stateSource } : {}),
     ...(state === "done" && outcome ? { outcome } : {}),

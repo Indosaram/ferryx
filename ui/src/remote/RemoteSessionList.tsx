@@ -19,6 +19,8 @@ export type RemoteTerminalTabInfo = {
   id: string;
   label: string;
   activityState?: "working" | "waiting" | "done";
+  /** True when the wire tab explicitly reported `activityState: "idle"` (distinct from omitted). */
+  explicitIdle?: boolean;
   agentType?: string;
   worktreeSlug?: string | null;
   worktreeLabel?: string;
@@ -210,7 +212,9 @@ function tabItem(value: unknown): RemoteTerminalTabInfo | null {
   const rawLabel = item?.label ?? item?.tabLabel ?? item?.title;
   const label = safeContextText(rawLabel) ?? "Terminal";
   if (!id) return null;
-  const activityState = parseActivityState(item?.activityState ?? item?.activity_state ?? item?.state);
+  const rawActivity = item?.activityState ?? item?.activity_state ?? item?.state;
+  const activityState = parseActivityState(rawActivity);
+  const explicitIdle = activityState === undefined && rawActivity === "idle";
   const agentType = safeContextText(item?.agentType ?? item?.agent_type) ?? undefined;
   const worktreeSlug = safeContextText(item?.worktreeSlug ?? item?.worktree_slug) ?? undefined;
   const worktreeLabel = safeContextText(item?.worktreeLabel ?? item?.worktree_label) ?? undefined;
@@ -222,6 +226,7 @@ function tabItem(value: unknown): RemoteTerminalTabInfo | null {
     id,
     label,
     ...(activityState ? { activityState } : {}),
+    ...(explicitIdle ? { explicitIdle: true } : {}),
     ...(agentType ? { agentType } : {}),
     ...(worktreeSlug ? { worktreeSlug } : {}),
     ...(worktreeLabel ? { worktreeLabel } : {}),

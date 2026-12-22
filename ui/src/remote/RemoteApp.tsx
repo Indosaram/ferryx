@@ -2119,6 +2119,7 @@ export function machineTabsFromInventory(
       ...(scope?.worktreePath ? { worktreePath: scope.worktreePath } : {}),
       ...(entry.daemonEpoch ? { daemonEpoch: entry.daemonEpoch } : {}),
       ...(entry.activityState ? { activityState: entry.activityState } : {}),
+      ...(entry.explicitIdle ? { explicitIdle: true } : {}),
       ...(entry.agentType ? { agentType: entry.agentType } : {}),
     }];
   });
@@ -5220,18 +5221,22 @@ export const RemoteHostConnection: React.FC<{
       const observed = entry.activityState ?? null;
       const snapshot = tab.activityState ?? null;
       const nextActivity = observed ?? snapshot;
+      const nextExplicitIdle = nextActivity ? undefined : (entry.explicitIdle ?? tab.explicitIdle);
       const nextAgent = entry.agentType ?? tab.agentType;
       const nextEpoch = entryEpoch ?? tab.daemonEpoch;
       if (
         nextActivity === snapshot &&
+        nextExplicitIdle === tab.explicitIdle &&
         nextAgent === tab.agentType &&
         nextEpoch === tab.daemonEpoch
       ) {
         return tab;
       }
+      const { explicitIdle: _prevExplicitIdle, ...restTab } = tab;
       return {
-        ...tab,
+        ...restTab,
         ...(nextActivity ? { activityState: nextActivity } : {}),
+        ...(nextExplicitIdle ? { explicitIdle: true } : {}),
         ...(nextAgent ? { agentType: nextAgent } : {}),
         ...(nextEpoch !== undefined && nextEpoch !== null ? { daemonEpoch: nextEpoch } : {}),
       };
@@ -5258,7 +5263,7 @@ export const RemoteHostConnection: React.FC<{
       ? activeMachineInventory?.entries.find((entry) => entry.sessionId === activeChatSessionId)?.agentType
       : null)
     ?? null;
-  const chatActivity = activeObservedTab?.activityState ?? null;
+  const chatActivity = activeObservedTab?.activityState ?? (activeObservedTab?.explicitIdle ? "idle" : null);
   // The gateway's own capabilities answer is the exact value the route compares a target
   // against, so it wins for existing sessions; a freshly launched session prefers the epoch
   // returned by POST /api/v1/sessions so a lagging gateway cache never drops its first message.
@@ -5485,6 +5490,7 @@ export const RemoteHostConnection: React.FC<{
     noteSessionActivity(machineId, {
       sessionId: frame.sessionId,
       state: frame.state,
+      ...(frame.explicitIdle ? { explicitIdle: true } : {}),
       source: "agent_state",
       machineId,
       daemonEpoch: frame.daemonEpoch,
