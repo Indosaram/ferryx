@@ -587,8 +587,7 @@ mod tests {
     use super::*;
 
     const CREATE: &str = include_str!("../../tests/fixtures/cloud_host/daytona/create_200.json");
-    const GET_READY: &str =
-        include_str!("../../tests/fixtures/cloud_host/daytona/get_ready.json");
+    const GET_READY: &str = include_str!("../../tests/fixtures/cloud_host/daytona/get_ready.json");
     const GET_STOPPED: &str =
         include_str!("../../tests/fixtures/cloud_host/daytona/get_stopped.json");
     const DELETE: &str = include_str!("../../tests/fixtures/cloud_host/daytona/delete_200.json");
@@ -596,8 +595,7 @@ mod tests {
     const EXEC: &str = include_str!("../../tests/fixtures/cloud_host/daytona/exec_200.json");
     const SSH_ACCESS: &str =
         include_str!("../../tests/fixtures/cloud_host/daytona/ssh_access.json");
-    const ERROR_401: &str =
-        include_str!("../../tests/fixtures/cloud_host/daytona/error_401.json");
+    const ERROR_401: &str = include_str!("../../tests/fixtures/cloud_host/daytona/error_401.json");
 
     #[test]
     fn create_body_names_the_snapshot_only_when_one_is_configured() {

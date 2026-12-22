@@ -492,7 +492,6 @@ pub struct PairingWindowStatus {
 mod tests {
     use super::*;
 
-
     #[test]
     fn test_identity_dir_matches_the_shared_remote_state_dir() {
         // The GUI/daemon gateway and the `ferryx pair` CLI must load the SAME identity

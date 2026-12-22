@@ -23,10 +23,10 @@
 //! The env file is never rewritten or deleted here. Only an explicit `--cleanup` removes the
 //! legacy OS-keyring entry, and only on macOS where that entry can exist at all.
 
+use ferryx_foundation::cloud_secrets::cache_snapshot;
 pub use ferryx_foundation::cloud_secrets::{
     cache_clear, cache_install, cache_is_populated, cached, merge_into_cache,
 };
-use ferryx_foundation::cloud_secrets::cache_snapshot;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -39,8 +39,8 @@ use keyferryx_core::store::{ItemKind, ItemSummary};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use ferryx_foundation::cloud_secrets::ALLOWED_KEYS;
 use crate::device_sync::open_authorized_store;
+use ferryx_foundation::cloud_secrets::ALLOWED_KEYS;
 
 /// Principal the vault policy names for cloud-host reads. No agent session is ever minted with
 /// this identity; it documents the boundary the policy rule below encodes.
@@ -549,9 +549,9 @@ pub fn provider_statuses_from_vault(
     presence: &dyn Presence,
 ) -> Result<Vec<ferryx_foundation::cloud_secrets::ProviderStatus>, CloudSecretsError> {
     let values = cached_or_reveal(broker, presence)?;
-    Ok(ferryx_foundation::cloud_secrets::provider_statuses_with(|key| {
-        values.get(key).cloned()
-    }))
+    Ok(ferryx_foundation::cloud_secrets::provider_statuses_with(
+        |key| values.get(key).cloned(),
+    ))
 }
 
 /// Writes one provider key into its vault item, or reports that no item holds it yet.

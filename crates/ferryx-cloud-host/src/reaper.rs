@@ -231,9 +231,11 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ReaperError> + Send + 'static,
 {
-    ferryx_foundation::blocking::run_blocking(move || Ok::<_, ferryx_foundation::ipc_error::IpcError>(operation()))
-        .await
-        .map_err(|error| ReaperError::failed(action, error.message))?
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(operation())
+    })
+    .await
+    .map_err(|error| ReaperError::failed(action, error.message))?
 }
 
 #[cfg(target_os = "macos")]

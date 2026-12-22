@@ -534,8 +534,7 @@ mod tests {
     use super::*;
 
     const LS_LIVE: &str = include_str!("../../tests/fixtures/cloud_host/instabox/ls_live.json");
-    const GET_LIVE: &str =
-        include_str!("../../tests/fixtures/cloud_host/instabox/get_live.json");
+    const GET_LIVE: &str = include_str!("../../tests/fixtures/cloud_host/instabox/get_live.json");
     const SSH_CONFIG_LIVE: &str =
         include_str!("../../tests/fixtures/cloud_host/instabox/ssh_config_live.txt");
     const QUOTA_ERROR_LIVE: &str =

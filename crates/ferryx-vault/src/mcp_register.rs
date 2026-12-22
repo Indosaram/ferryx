@@ -21,8 +21,8 @@ mod types;
 use std::path::{Path, PathBuf};
 
 pub use auto::{
-    auto_register, load_opted_out, opt_out_path, set_opted_out,
-    AutoRegisterAction, AutoRegisterOutcome, OPT_OUT_FILE,
+    auto_register, load_opted_out, opt_out_path, set_opted_out, AutoRegisterAction,
+    AutoRegisterOutcome, OPT_OUT_FILE,
 };
 pub use cli_runner::{CliOutput, CliRunner, NoCliRunner, SystemCliRunner};
 pub use fs::{stable_ferryx_cli_path, FERRYX_CLI_PATH_ENV};

@@ -16,7 +16,10 @@ pub fn session_dir_override() -> Option<PathBuf> {
 }
 
 #[cfg(feature = "local-split-qa")]
-pub fn transport_qa_isolated_profile(runtime_dir: &Path, data_dir: Option<&std::ffi::OsStr>) -> bool {
+pub fn transport_qa_isolated_profile(
+    runtime_dir: &Path,
+    data_dir: Option<&std::ffi::OsStr>,
+) -> bool {
     let Some(data_dir) = data_dir.filter(|dir| !dir.is_empty()) else {
         return false;
     };

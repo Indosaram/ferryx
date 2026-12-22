@@ -60,11 +60,7 @@ pub fn load_var(key: &str) -> Option<String> {
             return Some(trimmed.to_string());
         }
     }
-    load_var_from_sources(
-        key,
-        cached,
-        secrets_file_path().as_deref(),
-    )
+    load_var_from_sources(key, cached, secrets_file_path().as_deref())
 }
 
 /// Resolves one key from the vault, then the legacy file.

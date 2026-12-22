@@ -1111,9 +1111,8 @@ mod tests {
         include_str!("../../tests/fixtures/cloud_host/e2b/error_404.json");
     const ERROR_401_FIXTURE: &str =
         include_str!("../../tests/fixtures/cloud_host/e2b/error_401.json");
-    const ERROR_IN_PROGRESS_FIXTURE: &str = include_str!(
-        "../../tests/fixtures/cloud_host/e2b/error_409_idempotency_in_progress.json"
-    );
+    const ERROR_IN_PROGRESS_FIXTURE: &str =
+        include_str!("../../tests/fixtures/cloud_host/e2b/error_409_idempotency_in_progress.json");
     const EXEC_STREAM_FIXTURE: &str =
         include_str!("../../tests/fixtures/cloud_host/e2b/exec_stream.b64");
 

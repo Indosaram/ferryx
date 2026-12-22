@@ -990,8 +990,7 @@ fn transport_error(error: &reqwest::Error) -> SandboxError {
 mod tests {
     use super::*;
 
-    const CREATE: &str =
-        include_str!("../../tests/fixtures/cloud_host/freestyle/create_201.json");
+    const CREATE: &str = include_str!("../../tests/fixtures/cloud_host/freestyle/create_201.json");
     const GET_RUNNING: &str =
         include_str!("../../tests/fixtures/cloud_host/freestyle/get_running.json");
     const GET_PAUSED: &str =

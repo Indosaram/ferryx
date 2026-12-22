@@ -6,10 +6,10 @@ use std::time::Duration;
 use keyferryx_core::presence::{Presence, PresenceError, PresenceMethod, ScriptedPresence};
 use serde_json::json;
 
-use ferryx_vault::device_sync::test_fixtures::{fixture, join_for};
-use ferryx_vault::device_sync::{joiner_sas_code, DevicePubkeys, DeviceSyncError};
 use crate::vault::broker_host::{VaultBrokerError, VaultBrokerHost, VaultBrokerSlot};
 use crate::vault::owner_ipc::OwnerError;
+use ferryx_vault::device_sync::test_fixtures::{fixture, join_for};
+use ferryx_vault::device_sync::{joiner_sas_code, DevicePubkeys, DeviceSyncError};
 
 #[cfg(target_os = "linux")]
 async fn harness(

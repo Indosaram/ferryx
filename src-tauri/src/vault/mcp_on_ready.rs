@@ -12,8 +12,10 @@ pub async fn auto_register_on_ready() {
     if cfg!(test) {
         return;
     }
-    let result =
-        ferryx_foundation::blocking::run_blocking(|| Ok(auto_register(None, &SystemCliRunner::default()))).await;
+    let result = ferryx_foundation::blocking::run_blocking(|| {
+        Ok(auto_register(None, &SystemCliRunner::default()))
+    })
+    .await;
     let outcomes = match result {
         Ok(outcomes) => outcomes,
         Err(error) => {
