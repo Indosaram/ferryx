@@ -205,23 +205,19 @@ describe("RemoteDesktopHostSection microphone", () => {
     expect(screen.getByRole("button", { name: "Install" })).toBeEnabled();
   });
 
-  it("hides the installer on a Store install and names the standalone installer", async () => {
+  it.each([
+    ["on a Store install", "notInstalled", "Host microphone needs the standalone Ferryx installer"],
+    ["in a build without a signed driver", "unsupported", "This Ferryx build does not include the virtual microphone driver"],
+  ] as const)("offers no installer %s and shows why", async (_case, sink, notice) => {
     serveHost({
       ...baseState,
       enabled: true,
       running: true,
-      mic: {
-        ...readyMic,
-        sink: "notInstalled",
-        installedVersion: null,
-        installable: false,
-        notice: "Host microphone needs the standalone Ferryx installer",
-      },
+      mic: { ...readyMic, sink, installedVersion: null, bundledVersion: null, installable: false, notice },
     });
     render(<RemoteDesktopHostSection />);
-    expect(await screen.findByTestId("rd-host-mic-notice")).toHaveTextContent(
-      "Host microphone needs the standalone Ferryx installer",
-    );
+    expect(await screen.findByTestId("rd-host-mic-notice")).toHaveTextContent(notice);
+    expect(screen.getByTestId("rd-host-mic-sink")).toHaveAttribute("data-sink", sink);
     expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Uninstall" })).toBeNull();
   });

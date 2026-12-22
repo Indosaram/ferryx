@@ -208,7 +208,7 @@ notarization, stapling, DMG and updater archive all run on this Mac, and the ide
 profile and updater key never reach the build host. The remote workspace is removed afterwards;
 the shared cargo target and FFmpeg cache stay for the next release. Preflight checks the build host
 over SSH (arm64 Darwin, free space under `buildRoot` against `minFreeBytes`, bun, zig, rustc and
-cargo on `path`) and on this Mac only bun and the signing setup. `FERRYX_MACOS_PREBUILT`, when
+cargo on `path`, and the WebRTC build's tools and downloads, see "Preflight all three hosts") and on this Mac only bun and the signing setup. `FERRYX_MACOS_PREBUILT`, when
 set, still wins. Without `buildSsh` the macbook stage compiles locally as before.
 
 With `FERRYX_MACOS_BUILD_RELAY=<paired host>` (the `displayLabel` or `machineId` of a build host
@@ -479,7 +479,13 @@ bun scripts/release-local.mjs preflight \
 
 Require overall `ok: true`. Review host/architecture, SSH reachability, configured free-space
 budget, toolchain probes, Linux WebKitGTK/GTK/ALSA packages, Windows MSVC linker/MakeAppx, and
-macOS signing identity/notary profile. A green preflight proves only these probes; it does not
+macOS signing identity/notary profile. It also checks what the bundled WebRTC echo cancellation
+build needs on every compile host: meson >= 0.63, ninja, `cp` (on Windows a directory holding
+`cp.exe`, such as Git's `usr/bin`, in the host's `path`), `llvm-tools` for the toolchain
+`rust-toolchain.toml` pins (not on Windows), and that the host can download the sources listed in
+"Voice-processing build dependencies and provenance". Each gap is a failure naming the host and
+the missing item; `bun scripts/build-notarized-local.mjs <worktree> --check` checks the same for
+a build on this Mac. A green preflight proves only these probes; it does not
 certify that a package can be built, signed, notarized, installed, or run.
 
 ### 3. Build and collect receipts
@@ -1299,9 +1305,19 @@ git commit -m "build(rd): FerryxMic notarized driver <version>"
 The script re-signs the bundle with `--options runtime --timestamp`, checks it is arm64 only,
 notarizes it, staples the ticket, requires Gatekeeper's "Notarized Developer ID" assessment and
 only then replaces `signed/`. It refuses to run on CI. In the app the driver sits at
-`Contents/Resources/drivers/macos/FerryxMic.driver` next to `install.sh` and `uninstall.sh`;
-`finalizeMacosBundle` leaves its seal untouched (it is not re-signed) and verifies it, and
-`install.sh` copies it to `/Library/Audio/Plug-Ins/HAL/` only after `codesign --verify --strict`.
+`Contents/Resources/drivers/macos/FerryxMic.driver`; `finalizeMacosBundle` leaves its seal
+untouched (it is not re-signed) and verifies it. Host settings install it from there with the
+script compiled into the app (`src-tauri/src/ipc/remote_desktop_host_mic.sh`), which moves its own
+root-owned copy to `/Library/Audio/Plug-Ins/HAL/` only after `codesign --verify --strict --deep`
+accepts it as Ferryx's Developer ID driver. Check a finished app without installing anything:
+
+```bash
+DRIVER="$APP/Contents/Resources/drivers/macos/FerryxMic.driver"
+codesign --verify --deep --strict --verbose=2 "$APP"
+bash src-tauri/src/ipc/remote_desktop_host_mic.sh verify "$DRIVER"   # the installer's own check
+xcrun stapler validate "$DRIVER"
+spctl -a -vv -t install "$DRIVER"                                    # Notarized Developer ID
+```
 
 ### Linux
 
@@ -1316,12 +1332,23 @@ only PipeWire on the host (already a runtime dependency of the Remote Desktop ho
   (the condition is recorded in `crates/ferryx-rd/ferryx-rd-render/Cargo.toml`).
 - Notices for webrtc-audio-processing (BSD-3-Clause plus WebRTC's PATENTS grant), abseil-cpp
   (Apache-2.0) and the driver sources (MS-PL, libASPL MIT) are in `THIRD_PARTY_NOTICES.md`.
+- The host needs meson >= 0.63, ninja, `cp` and, except on Windows, the `llvm-tools` rustup
+  component of the pinned toolchain. Install them with
+  `scripts/provision-linux-build-host.sh` on Linux, `brew install meson ninja` on macOS and
+  `python -m pip install meson ninja` on Windows, plus
+  `rustup component add --toolchain <rust-toolchain.toml channel> llvm-tools`.
+- cargo fetches the mirror from github.com and its `webrtc-audio-processing` submodule from
+  gitlab.freedesktop.org, unless the pinned revision is already checked out under
+  `$CARGO_HOME/git/checkouts`.
 - abseil-cpp 20240722.0 is fetched at build time by meson's wrap from github.com and
   wrapdb.mesonbuild.com (sha256-pinned). Release hosts building with `voice-processing` need
-  access to both, or a pre-seeded meson package cache: copy `abseil-cpp-20240722.0.tar.gz` and
-  `abseil-cpp_20240722.0-3_patch.zip` (the names in the bundled
-  `subprojects/abseil-cpp.wrap`) into `subprojects/packagecache/` of the bundled source tree, or
-  set `MESON_PACKAGE_CACHE_DIR` to a directory holding them.
+  access to both, or a pre-seeded meson package cache: set `MESON_PACKAGE_CACHE_DIR`, in the
+  environment non-interactive SSH commands get, to a directory holding
+  `abseil-cpp-20240722.0.tar.gz` and `abseil-cpp_20240722.0-3_patch.zip` (the names in the
+  bundled `subprojects/abseil-cpp.wrap`).
+- The release preflight checks all of the above. Its abseil URLs live in
+  `scripts/lib/release-platforms.mjs` (`VOICE_ABSEIL`): change them with the wrap when the pinned
+  revision moves.
 - Windows builds of `voice-processing` need the MSVC environment and a short
   `CARGO_TARGET_DIR` (for example `C:\t`); `ferryx-rd-render/build.rs` fails early when the bundled
   abseil path would exceed MAX_PATH.
