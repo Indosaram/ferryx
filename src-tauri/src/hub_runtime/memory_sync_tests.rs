@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ferryx_hub::sync::{MemoryScope, MemoryWriteInput, SyncedMemory};
+use ferryx_hub::supervisor_chat::ops::PutMemoryInput;
+use ferryx_hub::sync::{MemoryQuery, MemoryScope, MemoryWriteInput, SyncedMemory};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -1018,12 +1019,14 @@ async fn switch_a_to_b_evicts_a_store_and_peer_exchange_for_a_gets_409_while_b_w
     let backend = StoreMemoryBackend;
     backend
         .run(ChatOp::PutMemory {
-            memory_id: Some("mem-alpha".into()),
-            scope: MemoryScope::Owner,
-            project: None,
-            thread_id: None,
-            kind: None,
-            content: "alpha only memory".into(),
+            input: PutMemoryInput {
+                memory_id: Some("mem-alpha".into()),
+                scope: MemoryScope::AllProjects,
+                project_binding: None,
+                thread_id: None,
+                content: "alpha only memory".into(),
+                edited_by_user: true,
+            },
         })
         .await
         .unwrap();
@@ -1038,12 +1041,14 @@ async fn switch_a_to_b_evicts_a_store_and_peer_exchange_for_a_gets_409_while_b_w
 
     backend
         .run(ChatOp::PutMemory {
-            memory_id: Some("mem-beta".into()),
-            scope: MemoryScope::Owner,
-            project: None,
-            thread_id: None,
-            kind: None,
-            content: "beta only memory".into(),
+            input: PutMemoryInput {
+                memory_id: Some("mem-beta".into()),
+                scope: MemoryScope::AllProjects,
+                project_binding: None,
+                thread_id: None,
+                content: "beta only memory".into(),
+                edited_by_user: true,
+            },
         })
         .await
         .unwrap();
@@ -1145,9 +1150,7 @@ async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
     let backend = StoreMemoryBackend;
     assert!(backend
         .run(ChatOp::QueryMemories {
-            query: None,
-            project: None,
-            limit: None,
+            query: MemoryQuery::default(),
         })
         .await
         .is_err());
@@ -1213,6 +1216,13 @@ async fn bot_switch_stops_old_driver_before_starting_new_driver() {
         Started(String),
         Round(String),
         Stopped(String),
+    }
+
+    async fn next_driver_event(rx: &mut mpsc::UnboundedReceiver<DriverEvent>) -> DriverEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("driver signal must arrive promptly")
+            .expect("event channel open")
     }
 
     struct BlockingChannel {
@@ -1285,18 +1295,11 @@ async fn bot_switch_stops_old_driver_before_starting_new_driver() {
     });
     use_test_driver_starter(Some(starter));
 
-    let recv = |rx: &mut mpsc::UnboundedReceiver<DriverEvent>| async {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("driver signal must arrive promptly")
-            .expect("event channel open")
-    };
-
     write_supervisors(&home, json!({ "hostedBot": "alpha" }));
     reload_active_bot().await.unwrap();
-    assert_eq!(recv(&mut events_rx).await, DriverEvent::Started("alpha".into()));
+    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Started("alpha".into()));
     // Wait until alpha's driver is actively blocked inside `channel.send`.
-    assert_eq!(recv(&mut events_rx).await, DriverEvent::Round("alpha".into()));
+    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Round("alpha".into()));
 
     // Idempotent reload while alpha is active must not restart its driver.
     reload_active_bot().await.unwrap();
@@ -1305,14 +1308,14 @@ async fn bot_switch_stops_old_driver_before_starting_new_driver() {
     // Switch alpha -> beta while alpha is blocked in flight: alpha stops before beta starts.
     write_supervisors(&home, json!({ "hostedBot": "beta" }));
     reload_active_bot().await.unwrap();
-    assert_eq!(recv(&mut events_rx).await, DriverEvent::Stopped("alpha".into()));
-    assert_eq!(recv(&mut events_rx).await, DriverEvent::Started("beta".into()));
-    assert_eq!(recv(&mut events_rx).await, DriverEvent::Round("beta".into()));
+    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Stopped("alpha".into()));
+    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Started("beta".into()));
+    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Round("beta".into()));
 
     // Switch beta -> none stops beta's driver cleanly.
     write_supervisors(&home, json!({ "hostedBot": null, "memorySyncGroup": null }));
     reload_active_bot().await.unwrap();
-    assert_eq!(recv(&mut events_rx).await, DriverEvent::Stopped("beta".into()));
+    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Stopped("beta".into()));
 
     use_test_driver_starter(None);
     use_test_paths(None);

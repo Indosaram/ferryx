@@ -673,12 +673,11 @@ pub(super) async fn spawn_generation(
         }
     };
     let hosted_bot = match super::read_hosted_bot().await {
-        super::HostedBot::Hosted(bot) => Some(bot),
+        super::HostedBot::Bot(bot) => Some(bot),
         super::HostedBot::Unhosted => None,
-        super::HostedBot::Unreadable { code, message } => {
+        super::HostedBot::Unreadable(code) => {
             tracing::warn!(
                 %code,
-                %message,
                 "supervisors.json cannot be read; mhc supervisor engine stays off"
             );
             None

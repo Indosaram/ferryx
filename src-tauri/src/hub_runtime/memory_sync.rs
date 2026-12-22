@@ -29,9 +29,9 @@
 //! `memory_sync_peers`, and rows pulled from the holder are never pushed back to it.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 #[cfg(not(test))]
-use std::sync::RwLock;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{LazyLock, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;

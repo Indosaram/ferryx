@@ -308,11 +308,13 @@ pub(super) async fn publish_checkpoint_naming(
     request.memory_root =
         ferryx_hub::hub_env::home_dir().map(|home| home.join(".omo").join("memory").join("agents"));
     let hosted_bot = match super::read_hosted_bot().await {
-        super::HostedBot::Hosted(bot) => bot,
+        super::HostedBot::Bot(bot) => bot,
         super::HostedBot::Unhosted => {
             return Err("this machine hosts no supervisor bot".to_owned());
         }
-        super::HostedBot::Unreadable { message, .. } => return Err(message),
+        super::HostedBot::Unreadable(code) => {
+            return Err(format!("supervisors.json cannot be used ({code})"));
+        }
     };
     request.memory_agent = ferryx_hub::supervisor::memory_name_for(&hosted_bot);
     // The archive records the provider whose conversation this hub's filesystem belongs to, so a

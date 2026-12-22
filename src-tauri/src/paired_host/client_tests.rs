@@ -618,7 +618,7 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
         json!("../escape"),
         json!(overlong),
     ] {
-        let err = Operation::SupervisorPeerMemorySync {
+        let route = Operation::SupervisorPeerMemorySync {
             exchange: json!({
                 "fromMachineId": "mach-a",
                 "pushed": [],
@@ -626,8 +626,10 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
                 "supervisorId": bad,
             }),
         }
-        .route()
-        .unwrap_err();
+        .route();
+        let Some(err) = route.err() else {
+            panic!("supervisorId={bad} was routed");
+        };
         assert_eq!(err.code, "INVALID_REQUEST", "must reject supervisorId={bad}");
     }
 
