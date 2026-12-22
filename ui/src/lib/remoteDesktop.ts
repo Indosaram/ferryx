@@ -569,6 +569,8 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
             ? r.packetLossRatio
             : null,
         clipboardAllowed: r.clipboardAllowed === true,
+        inputAllowed: r.inputAllowed !== false,
+        inputUnavailable: r.inputUnavailable === true,
         audioAvailable: r.audioAvailable === true,
         audioMuted: r.audioMuted === true,
         displayModes: parseDisplayModes(r.displayModes),

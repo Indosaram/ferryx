@@ -6494,7 +6494,9 @@ impl HostServer {
                             | ControlMessage::DisplayModeResult(_)
                             | ControlMessage::MicStatus(_)
                             | ControlMessage::MicStats(_)
-                            | ControlMessage::InputUnavailable => return Err(SessionError::PreAuth),
+                            | ControlMessage::InputUnavailable => {
+                                return Err(SessionError::PreAuth)
+                            }
                             ControlMessage::DisplayModeRequest(request) => {
                                 let displays = self.displays();
                                 let outcome = if !(effective_permissions.keyboard
