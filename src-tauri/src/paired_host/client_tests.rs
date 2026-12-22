@@ -742,7 +742,10 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
 
     // Absent supervisorId and explicit "default" both pass MachineClient::execute capability
     // routing and reach the peer without `supervisorBotsV1`.
-    for (idx, payload) in [
+    // The POSTs are session allocations, not deliveries: the refused mux dial falls back to the
+    // legacy tunnel (`secure_http::shared_request`), which allocates again, and neither writes
+    // the exchange. So assert that each id reaches the transport, not how often it allocates.
+    for payload in [
         json!({ "fromMachineId": "mach-a", "pushed": [], "pullSince": 0 }),
         json!({
             "fromMachineId": "mach-a",
@@ -750,10 +753,8 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
             "pullSince": 0,
             "supervisorId": "default"
         }),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
+        let before = alloc_hits.load(Ordering::SeqCst);
         let err = MachineClient::new()
             .execute(
                 &service,
@@ -761,13 +762,9 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
             )
             .await
             .unwrap_err();
-        assert_ne!(
-            err.code,
-            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
-        );
-        assert_ne!(err.code, "PAIRED_HOST_CAPABILITY_UNAVAILABLE");
-        assert_ne!(err.code, "INVALID_REQUEST");
-        assert_eq!(alloc_hits.load(Ordering::SeqCst), idx + 1);
+        // The fixture's 400 to the allocation, so the request got past every local refusal.
+        assert_eq!(err.code, "E2E_UNSUPPORTED");
+        assert!(alloc_hits.load(Ordering::SeqCst) > before);
     }
 
     evict_capabilities_for_host(&host.host_id, host.generation);
