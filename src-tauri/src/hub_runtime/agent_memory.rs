@@ -447,15 +447,18 @@ impl AgentSync {
             if rows.is_empty() {
                 break;
             }
-            let outcomes = port.apply(&identity.key, &rows).await.inspect_err(|error| {
-                // One row is a batch that cannot shrink.
-                if error.code == TIMED_OUT && rows.len() > 1 {
-                    self.halved
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(batch.clone(), halved + 1);
-                }
-            })?;
+            let outcomes = port
+                .apply(&identity.key, &rows)
+                .await
+                .inspect_err(|error| {
+                    // One row is a batch that cannot shrink.
+                    if error.code == TIMED_OUT && rows.len() > 1 {
+                        self.halved
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(batch.clone(), halved + 1);
+                    }
+                })?;
             if outcomes.len() != rows.len() {
                 return Err(PortError::new(
                     "INVALID_ANSWER",

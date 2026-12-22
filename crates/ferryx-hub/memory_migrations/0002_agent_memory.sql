@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS agent_memory (
     hlc TEXT NOT NULL,
     conflict INTEGER NOT NULL DEFAULT 0,
     -- Whether the local harness was handed this version: 'pending' (not yet), 'offered' (it was,
-    -- or it wrote it) or 'refused'. What it holds is in agent_memory_local.
+    -- or it wrote it), 'refused' or 'declined' (refused until the harness is set up differently). What it holds is in agent_memory_local.
     local_state TEXT NOT NULL CHECK(local_state IN ('pending', 'offered', 'refused', 'declined')),
     revision INTEGER NOT NULL,
     received_from TEXT,

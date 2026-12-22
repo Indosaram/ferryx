@@ -605,10 +605,12 @@ async fn merge_version(
                 note(&mut ancestors, me.clone());
                 absorb(tx, scope, &row.id, keeper, &replaced, &ancestors).await?;
                 // The harness here may still hold what was deleted, with this version beside it.
-                if local.as_ref().is_some_and(|local| {
-                    local.holds.as_ref() != Some(&keeper.id.content_sha256)
-                }) {
-                    set_state(tx, newest_revision(tx).await?, PENDING).await?;
+                if local
+                    .as_ref()
+                    .is_some_and(|local| local.holds.as_ref() != Some(&keeper.id.content_sha256))
+                {
+                    let carried_on = newest_revision(tx).await?;
+                    set_state(tx, carried_on, PENDING).await?;
                 }
             }
             if exported {

@@ -749,7 +749,10 @@ impl Files {
         // file that is gone.
         let returns = held.is_none()
             && !row.deleted
-            && self.copies.iter().any(|copy| copy.version().names(&row.version()));
+            && self
+                .copies
+                .iter()
+                .any(|copy| copy.version().names(&row.version()));
         let follows = held.is_some() && held == row.parent_sha256;
         if self.see(row) && !returns && !follows {
             let contains = if row.deleted {

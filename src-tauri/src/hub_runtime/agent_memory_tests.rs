@@ -465,7 +465,10 @@ async fn keeping_the_own_text_of_a_conflict_reaches_the_other_machine() {
 
     // The owner removes the copy beside "from h": the same text, as a new event.
     let mut kept = row(NOTE, "from h", "h", 3);
-    kept.supersedes = vec![row(NOTE, "from a", "a", 2)].iter().map(named).collect();
+    kept.supersedes = vec![row(NOTE, "from a", "a", 2)]
+        .iter()
+        .map(named)
+        .collect();
     pair.port_h.change(kept);
     pair.settle().await;
 
@@ -506,11 +509,7 @@ async fn a_batch_has_a_row_limit_and_is_halved_when_it_takes_too_long() {
 
     let batches = pair.port_h.batches.lock().unwrap().clone();
     assert_eq!(batches, [200, 100, 100, 100, 100, 50]);
-    assert!(pair
-        .holder
-        .harness("fake")
-        .identity_errors
-        .is_empty());
+    assert!(pair.holder.harness("fake").identity_errors.is_empty());
 }
 
 #[tokio::test]
