@@ -10,11 +10,19 @@ fx_batch_setup() {
     PATH="$PATH:$HOME/.bun/bin"
     cd "$2" || exit 1
     if [ -f .gitmodules ] && grep -q 'src-tauri/vendor/ghostty' .gitmodules; then
+      path=src-tauri/vendor/ghostty
       # --reference borrows the canonical clone's objects and fetches only what it lacks.
-      if [ -e "$1/src-tauri/vendor/ghostty/.git" ]; then
-        git submodule update --init --quiet --reference "$1/src-tauri/vendor/ghostty" src-tauri/vendor/ghostty || exit 1
-      else
-        git submodule update --init --quiet src-tauri/vendor/ghostty || exit 1
+      reference=""
+      [ ! -e "$1/$path/.git" ] || reference="--reference=$1/$path"
+      # A canonical clone may name a local path as the submodule URL, which git refuses for
+      # submodules by default; allowed for this command only.
+      if ! git -c protocol.file.allow=always submodule update --init --quiet ${reference:+"$reference"} "$path"; then
+        # That clone lacks the pinned commit: start over from the URL the revision names.
+        url=$(git config -f .gitmodules "submodule.$path.url")
+        gitdir=$(git rev-parse --absolute-git-dir) && [ -n "$gitdir" ] || exit 1
+        rm -rf "$gitdir/modules/$path" || exit 1
+        git -c protocol.file.allow=always -c "submodule.$path.url=$url" \
+          submodule update --init --quiet "$path" || exit 1
       fi
     fi
     if [ -f scripts/fetch-ffmpeg.mjs ]; then

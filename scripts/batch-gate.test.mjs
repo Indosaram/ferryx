@@ -561,11 +561,11 @@ test("every failing batch setup step stops the setup with 13", () => {
   writeFileSync(join(clone, pin), "");
   writeFileSync(join(wt, ".gitmodules"), "path = src-tauri/vendor/ghostty\n");
   for (const tool of ["git", "cp", "bun"]) {
-    writeFileSync(join(bin, tool), `#!/bin/sh\necho "${tool} $*" >>"$STEPS"\ncase "${tool} $*" in "$FAIL_STEP"*) exit 1;; esac\n`);
+    writeFileSync(join(bin, tool), `#!/bin/sh\ncase "$1" in config) exit 0;; rev-parse) echo "$PWD/gitdir"; exit 0;; esac\necho "${tool} $*" >>"$STEPS"\ncase "${tool} $*" in *"$FAIL_STEP"*) exit 1;; esac\n`);
     chmodSync(join(bin, tool), 0o755);
   }
   const steps = [
-    "git submodule update",
+    "submodule update",
     "cp -R",
     "bun scripts/fetch-ffmpeg.mjs",
     "bun install --frozen-lockfile",
@@ -578,6 +578,40 @@ test("every failing batch setup step stops the setup with 13", () => {
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, STEPS: calls, FAIL_STEP: step },
     });
     expect([step, r.exitCode]).toEqual([step, 13]);
-    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(index + 1);
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(index === 0 ? 2 : index + 1); // the submodule step retries once
   }
 });
+
+for (const [name, pinnedInClone] of [["has the pinned commit", true], ["lacks the pinned commit", false]]) {
+  test(`batch setup checks out the submodule when the canonical clone's local-path URL ${name}`, () => {
+    const f = setupBatchGitFixture("local-submodule");
+    const path = "src-tauri/vendor/ghostty";
+    const upstream = join(f.root, "upstream");
+    const clone = join(f.root, "canonical");
+    const wt = join(f.root, "sub-wt");
+    const allow = ["-c", "protocol.file.allow=always"];
+    const commitFile = (repo, file) => {
+      writeFileSync(join(repo, file), file);
+      git(repo, ["add", "-A"]);
+      git(repo, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file]);
+    };
+    mkdirSync(upstream);
+    git(upstream, ["init", "-q"]);
+    commitFile(upstream, "one");
+    mkdirSync(join(clone, "src-tauri"), { recursive: true });
+    git(clone, ["init", "-q"]);
+    git(clone, [...allow, "submodule", "add", "-q", upstream, path]);
+    commitFile(clone, "src-tauri/Cargo.toml");
+    git(clone, ["config", `submodule.${path}.url`, join(clone, path)]);
+    if (!pinnedInClone) {
+      commitFile(upstream, "two");
+      git(clone, ["update-index", "--cacheinfo", `160000,${git(upstream, ["rev-parse", "HEAD"])},${path}`]);
+      git(clone, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "bump"]);
+    }
+    git(clone, ["worktree", "add", "-q", "--detach", wt]);
+
+    const r = Bun.spawnSync(["sh", "-c", `. '${join(SCRIPTS, "lib", "batch-setup.sh")}' && fx_batch_setup '${clone}' '${wt}'`]);
+    expect([r.exitCode, r.stderr.toString()]).toEqual([0, expect.any(String)]);
+    expect(existsSync(join(wt, path, pinnedInClone ? "one" : "two"))).toBe(true);
+  });
+}
