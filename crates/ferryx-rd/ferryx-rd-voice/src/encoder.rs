@@ -52,7 +52,8 @@ impl VoiceEncoder {
 
     /// Counts a tick that produced nothing to encode (its audio could not be
     /// processed): `frame_seq` advances past it and the next packet starts a
-    /// new talkspurt, so the receiver sees the tick as lost.
+    /// new talkspurt, so the receiver plays the skipped tick as a DTX pause:
+    /// silence, not counted as loss.
     pub fn skip_tick(&mut self) {
         self.next_seq = self.next_seq.wrapping_add(1);
         self.after_gap = true;

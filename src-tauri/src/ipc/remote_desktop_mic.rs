@@ -1075,6 +1075,81 @@ mod tests {
         );
     }
 
+    /// Holds the first frame inside the echo canceller until the test releases it.
+    struct HoldFrame {
+        entered: SyncSender<()>,
+        release: Receiver<()>,
+    }
+
+    impl NearEndProcessor for HoldFrame {
+        fn clean(
+            &mut self,
+            _frame: &mut [f32; MIC_FRAME_SAMPLES],
+            _capture_latency: Option<Duration>,
+        ) -> Result<(), AudioError> {
+            // The test listens for the first frame only.
+            if self.entered.try_send(()).is_ok() {
+                self.release.recv().expect("the test releases the frame");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remote_desktop_mic_close_during_a_frame_lets_it_finish_and_stops_the_next() {
+        let host = LoopbackHost::new();
+        let (entered_tx, entered) = mpsc::sync_channel(1);
+        let (release, release_rx) = mpsc::sync_channel(1);
+        let gate = MicGate::new();
+        let mut chain = MicChain {
+            transport: Arc::clone(&host) as Arc<dyn MicTransport>,
+            processor: Box::new(HoldFrame {
+                entered: entered_tx,
+                release: release_rx,
+            }),
+            encoder: Arc::new(Mutex::new(VoiceEncoder::new().unwrap())),
+            epoch: host.epoch,
+            capture_latency_us: Arc::new(AtomicU32::new(0)),
+            level: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
+            level_energy: 0.0,
+            level_frames: 0,
+            gate: Arc::clone(&gate),
+        };
+        let (finished_tx, finished) = mpsc::sync_channel(1);
+        let capture = std::thread::spawn(move || {
+            chain.frame(&tone(0));
+            finished_tx.send(chain).ok();
+        });
+        entered
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the frame is in progress");
+        assert!(
+            gate.0.try_lock().is_none(),
+            "a frame in progress holds the gate, so close() waits for it"
+        );
+
+        let (closed_tx, closed) = mpsc::sync_channel(1);
+        let closer_gate = Arc::clone(&gate);
+        let closer_host = Arc::clone(&host);
+        let closer = std::thread::spawn(move || {
+            closer_gate.close();
+            closed_tx.send(closer_host.frames().len()).ok();
+        });
+        release.send(()).unwrap();
+        let sent_at_close = closed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("close() returns");
+        assert_eq!(sent_at_close, 1, "the frame in progress left before close()");
+
+        let mut chain = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the frame finishes");
+        chain.frame(&tone(1));
+        assert_eq!(host.frames().len(), 1, "nothing leaves after close()");
+        closer.join().unwrap();
+        capture.join().unwrap();
+    }
+
     #[test]
     fn remote_desktop_mic_stays_off_for_a_peer_without_mic_uplink() {
         let (mut uplink, host, mic) = uplink(false);

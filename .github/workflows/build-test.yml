@@ -514,7 +514,8 @@ jobs:
       # On MSVC meson has to find cl.exe, or it builds the bundled C++ with a MinGW gcc the MSVC
       # link cannot use; and cl.exe cannot open the bundled abseil sources, 220 characters below
       # the cargo target directory, under the checkout's target/x86_64-pc-windows-msvc
-      # (ferryx-rd-render/build.rs refuses it), so the target moves to a short path.
+      # (ferryx-rd-render/build.rs refuses it), so the target moves to a short path. It is on D:, the
+      # workspace drive: C: does not have room for this target.
       - name: MSVC environment (Windows)
         if: matrix.os_name == 'windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -522,7 +523,7 @@ jobs:
       - name: Short cargo target directory (Windows)
         if: matrix.os_name == 'windows'
         shell: bash
-        run: echo 'CARGO_TARGET_DIR=C:\t' >> "$GITHUB_ENV"
+        run: echo 'CARGO_TARGET_DIR=D:\t' >> "$GITHUB_ENV"
 
       - name: Check voice-processing build tools
         shell: bash
@@ -530,9 +531,9 @@ jobs:
           meson --version
           ninja --version
 
-      # rust-cache keeps <workspace>/target and the cargo registry. The Windows leg builds in C:\t
+      # rust-cache keeps <workspace>/target and the cargo registry. The Windows leg builds in D:\t
       # (CARGO_TARGET_DIR above), which this step does not cache: its target builds cold on every
-      # run on purpose, with compiled crates still served by sccache below. Caching C:\t whole
+      # run on purpose, with compiled crates still served by sccache below. Caching D:\t whole
       # through cache-directories would store the uncleaned target, several GB per run, against
       # the repository's 10 GB Actions cache.
       - name: Cache Rust dependencies
