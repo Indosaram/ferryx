@@ -1379,12 +1379,12 @@ async fn a_generation_opens_the_memory_store_of_its_own_non_default_bot_only() {
 }
 
 /// Switches the hosted bot while the call is in flight.
-struct SwitchingChannel {
+struct SwitchBotMidSend {
     home: std::path::PathBuf,
 }
 
 #[async_trait::async_trait]
-impl HolderChannel for SwitchingChannel {
+impl HolderChannel for SwitchBotMidSend {
     fn holder(&self) -> Option<Holder> {
         None
     }
@@ -1405,7 +1405,7 @@ async fn an_answer_that_arrives_after_a_bot_switch_is_refused() {
     reload_active_bot().await.unwrap();
     let channel = BotBoundHolderChannel {
         bot: bot("alpha"),
-        inner: std::sync::Arc::new(SwitchingChannel { home }),
+        inner: std::sync::Arc::new(SwitchBotMidSend { home }),
     };
 
     let refused = channel
