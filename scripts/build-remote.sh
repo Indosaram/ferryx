@@ -336,6 +336,7 @@ __FX_SHIM_EOF_9F3A__
 chmod +x \"\$_fx_pf_dir/cargo\"
 export PATH=\"\$_fx_pf_dir:\$PATH\"
 export FERRYX_PREFLIGHT_SHIM_DIR=\"\$_fx_pf_dir\"
+if [ -n \"\${BASH_VERSION:-}\" ]; then cargo() { \"\$FERRYX_PREFLIGHT_SHIM_DIR/cargo\" \"\$@\"; }; export -f cargo; fi
 trap 'rm -rf \"\$_fx_pf_dir\"; $batch_remote_leave' EXIT
 $quoted
 _fx_cmd_rc=\$?

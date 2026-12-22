@@ -33,7 +33,7 @@ fx_preflight_real_cargo() {
     if [ -z "$new_path" ]; then new_path="$d"; else new_path="$new_path:$d"; fi
   done
   IFS="$old_ifs"
-  PATH="$new_path" command -v cargo 2>/dev/null || true
+  PATH="$new_path" type -P cargo 2>/dev/null || true
 }
 
 fx_preflight_find_manifest() {
@@ -609,10 +609,18 @@ SHIM
   chmod +x "$shim_dir/cargo"
   export FERRYX_PREFLIGHT_SHIM_DIR="$shim_dir"
   export PATH="$shim_dir:$PATH"
+  fx_preflight_export_cargo
+}
+
+# A login shell (bash -lc) rebuilds PATH from the profile; an exported function still wins there.
+fx_preflight_export_cargo() {
+  cargo() { "$FERRYX_PREFLIGHT_SHIM_DIR/cargo" "$@"; }
+  export -f cargo
 }
 
 fx_preflight_cleanup_shim() {
   [ -n "${FERRYX_PREFLIGHT_SHIM_DIR:-}" ] || return 0
+  unset -f cargo 2>/dev/null || true
   rm -rf -- "$FERRYX_PREFLIGHT_SHIM_DIR" 2>/dev/null || true
   unset FERRYX_PREFLIGHT_SHIM_DIR
 }

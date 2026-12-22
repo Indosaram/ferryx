@@ -447,3 +447,16 @@ test("a src-tauri without dependencies outside its root also recompiles its root
   expect(r.code).toBe(0);
   expect(touched(b.at("main"))).toBe(true);
 });
+
+test("a login shell still runs the wrapper", async () => {
+  const { root, repo, bin, log } = makeFixtureRepo("login-shell");
+  const home = join(root, "home");
+  mkdirSync(home);
+  writeFileSync(join(home, ".bash_profile"), `export PATH="${bin}:/usr/bin:/bin"\n`);
+  const r = await runBash(
+    `. '${PREFLIGHT_LIB}' && fx_preflight_install_shim && bash -lc 'cargo test --manifest-path src-tauri/Cargo.toml'`,
+    repo,
+    { HOME: home, PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log, FAKE_FMT_FAIL: "1" },
+  );
+  expect(r.code).toBe(10);
+});
