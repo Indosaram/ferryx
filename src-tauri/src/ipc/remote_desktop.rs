@@ -123,6 +123,10 @@ pub mod wire {
         pub rtt_ms: Option<f64>,
         pub packet_loss_ratio: Option<f64>,
         pub clipboard_allowed: bool,
+        /// False while the host refuses this viewer's keyboard or mouse.
+        pub input_allowed: bool,
+        /// The host cannot inject input at all, so allowing it there would change nothing.
+        pub input_unavailable: bool,
         pub audio_available: bool,
         pub audio_muted: bool,
         pub display_modes: Vec<RdDisplayModes>,
@@ -1196,6 +1200,8 @@ pub mod wire {
                 rtt_ms: Some(4.5),
                 packet_loss_ratio: Some(0.0),
                 clipboard_allowed: true,
+                input_allowed: true,
+                input_unavailable: false,
                 audio_available: true,
                 audio_muted: false,
                 display_modes: vec![RdDisplayModes {
@@ -1770,6 +1776,14 @@ pub mod viewer {
                 rtt_ms,
                 packet_loss_ratio,
                 clipboard_allowed: session.clipboard_allowed().unwrap_or(false),
+                input_allowed: session
+                    .effective_permissions()
+                    .ok()
+                    .flatten()
+                    .map_or(true, |p| p.keyboard && p.mouse),
+                input_unavailable: session
+                    .session_info()
+                    .is_ok_and(|info| info.input_unavailable),
                 audio_available: self.shared.audio_available.load(Ordering::Relaxed),
                 audio_muted,
                 display_modes,
@@ -2950,7 +2964,8 @@ pub mod viewer {
                     Ok(SessionEvent::StreamConfig(
                         ControlMessage::HostDisplayList(_)
                         | ControlMessage::GuestPermissions(_)
-                        | ControlMessage::HostPolicy(_),
+                        | ControlMessage::HostPolicy(_)
+                        | ControlMessage::InputUnavailable,
                     )) => {
                         // Host size is known now, so a Fit scale can be computed.
                         send_stream_options(session, shared, false);

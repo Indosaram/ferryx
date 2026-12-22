@@ -119,6 +119,10 @@ export type RdSessionMeta = {
   rttMs: number | null;
   packetLossRatio: number | null;
   clipboardAllowed: boolean;
+  /** False while the host refuses this viewer's keyboard or mouse. */
+  inputAllowed?: boolean;
+  /** The host cannot inject input at all, so allowing it there would change nothing. */
+  inputUnavailable?: boolean;
   audioAvailable: boolean;
   audioMuted: boolean;
   displayModes: RdDisplayModes[];

@@ -3837,6 +3837,7 @@ fn host_guest_capabilities() -> Capabilities {
         | Capabilities::INPUT_ECHO
         | Capabilities::UNICODE_TEXT
         | Capabilities::WHEEL_UNIT
+        | Capabilities::INPUT_STATUS
         | Capabilities::current_host_os();
     #[cfg(target_os = "windows")]
     {
@@ -6217,6 +6218,9 @@ impl HostServer {
                             self.permission_ceiling(host_caps, clipboard_sync),
                         ));
                         send_permissions(&mut stream, peer_caps, effective_permissions)?;
+                        if !input.available && peer_caps.contains(Capabilities::INPUT_STATUS) {
+                            send_tcp_control(&mut stream, ControlMessage::InputUnavailable)?;
+                        }
                         audio_allowed.store(effective_permissions.audio, Ordering::SeqCst);
                         let guest = GuestSession {
                             id: Uuid::new_v4().to_string(),
@@ -6489,7 +6493,8 @@ impl HostServer {
                             | ControlMessage::DisplayModeList(_)
                             | ControlMessage::DisplayModeResult(_)
                             | ControlMessage::MicStatus(_)
-                            | ControlMessage::MicStats(_) => return Err(SessionError::PreAuth),
+                            | ControlMessage::MicStats(_)
+                            | ControlMessage::InputUnavailable => return Err(SessionError::PreAuth),
                             ControlMessage::DisplayModeRequest(request) => {
                                 let displays = self.displays();
                                 let outcome = if !(effective_permissions.keyboard
@@ -11629,7 +11634,8 @@ mod tests {
             scale: 1.0,
             version: PROTOCOL_VERSION,
             capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION
-                | Capabilities::GUEST_PERMISSIONS,
+                | Capabilities::GUEST_PERMISSIONS
+                | Capabilities::INPUT_STATUS,
             pairing_id: grant.pairing_id,
             session_salt: salt,
         };
@@ -11640,28 +11646,58 @@ mod tests {
         tcp.write_frame(&packet).unwrap();
         let mut acknowledged = false;
         let mut permissions = None;
+        let mut unavailable = false;
         for _ in 0..32 {
             let frame = tcp.read_frame().unwrap();
             let (header, payload) = decode_tcp_packet(&frame);
             match header.packet_type {
                 PacketType::HandshakeAck => acknowledged = true,
-                PacketType::Control => {
-                    if let ControlMessage::GuestPermissions(sent) =
-                        ControlMessage::decode(payload).unwrap()
-                    {
-                        permissions = Some(sent);
-                    }
-                }
+                PacketType::Control => match ControlMessage::decode(payload).unwrap() {
+                    ControlMessage::GuestPermissions(sent) => permissions = Some(sent),
+                    ControlMessage::InputUnavailable => unavailable = true,
+                    _ => {}
+                },
                 _ => {}
             }
-            if acknowledged && permissions.is_some() {
+            if acknowledged && permissions.is_some() && (unavailable || !refuse_input) {
                 break;
             }
         }
         assert!(acknowledged);
         let permissions = permissions.expect("host announces its permissions");
+        assert_eq!(unavailable, refuse_input);
         if refuse_input {
             assert!(!permissions.keyboard && !permissions.mouse);
+            // A click on a view-only session is refused outright, not held for later.
+            let click = InputEvent {
+                event_type: ferryx_rd_proto::InputEventType::MouseDown,
+                x: 0.5,
+                y: 0.5,
+                key_code: 0,
+                modifiers: ferryx_rd_proto::Modifiers::empty(),
+                scroll_dx: 0.0,
+                scroll_dy: 0.0,
+            };
+            let mut packet = PacketHeader::new(PacketType::InputEvent, 0, 7, 0)
+                .encode()
+                .unwrap();
+            packet.extend_from_slice(&click.encode().unwrap());
+            tcp.write_frame(&packet).unwrap();
+            let ack = (0..32)
+                .find_map(|_| {
+                    let frame = tcp.read_frame().unwrap();
+                    let (header, payload) = decode_tcp_packet(&frame);
+                    if header.packet_type != PacketType::Control {
+                        return None;
+                    }
+                    match ControlMessage::decode(payload).unwrap() {
+                        ControlMessage::InputAck(ack) => Some(ack),
+                        _ => None,
+                    }
+                })
+                .expect("the host answers a refused click");
+            assert!(!ack.success);
+            assert_eq!(ack.error_code, 2);
         }
 
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();

@@ -342,6 +342,22 @@ describe("RemoteDesktopPane", () => {
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_disconnect", expect.anything());
   });
 
+  it("says why the pane is view-only, and clears when input returns", async () => {
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    act(() => {
+      channels[0].onmessage(statusFrame("connected"));
+      channels[0].onmessage(metaFrame({ inputAllowed: false, inputUnavailable: true }));
+    });
+    expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "unavailable");
+
+    act(() => channels[0].onmessage(metaFrame({ inputAllowed: false, inputUnavailable: false })));
+    expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "not-allowed");
+
+    act(() => channels[0].onmessage(metaFrame({ inputAllowed: true, inputUnavailable: false })));
+    expect(screen.queryByTestId("rd-view-only")).not.toBeInTheDocument();
+  });
+
   it("disconnects only through the explicit Disconnect button", async () => {
     render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_connect", expect.anything()));

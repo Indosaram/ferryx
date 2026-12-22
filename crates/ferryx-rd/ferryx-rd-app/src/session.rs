@@ -101,7 +101,8 @@ impl SessionConfig {
             | Capabilities::DISPLAY_MODE
             | Capabilities::CLIPBOARD_TEXT_CHUNK
             | Capabilities::UNICODE_TEXT
-            | Capabilities::WHEEL_UNIT;
+            | Capabilities::WHEEL_UNIT
+            | Capabilities::INPUT_STATUS;
         if mic_uplink_advertised() {
             capabilities | Capabilities::MIC_UPLINK
         } else {
@@ -2860,6 +2861,10 @@ impl ClientSession {
                         Ok(SessionEvent::StreamConfig(
                             ControlMessage::GuestPermissions(permissions),
                         ))
+                    }
+                    ControlMessage::InputUnavailable => {
+                        state.parity.info.input_unavailable = true;
+                        Ok(SessionEvent::StreamConfig(ControlMessage::InputUnavailable))
                     }
                     ControlMessage::SessionEnded(ended) => {
                         state.parity.info.ended = Some(ended.reason);
