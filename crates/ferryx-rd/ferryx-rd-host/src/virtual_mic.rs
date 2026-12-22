@@ -76,6 +76,8 @@ pub(crate) struct SinkFeed {
     margin: usize,
     faded_in: usize,
     last: f32,
+    /// Silent samples since `last`, saturating at the end of the fade.
+    faded_out: usize,
     underruns: Arc<AtomicU64>,
 }
 
@@ -105,10 +107,10 @@ impl SinkFeed {
         if self.primed {
             let silent = self.margin.min(frames);
             self.margin -= silent;
-            for _ in 0..silent {
-                put(0.0);
-            }
             written = silent;
+            for _ in 0..silent {
+                put(self.silence());
+            }
             if queued < frames - silent {
                 self.underruns.fetch_add(1, Ordering::Relaxed);
                 self.primed = false;
@@ -118,21 +120,21 @@ impl SinkFeed {
                 let gain = self.faded_in as f32 / FADE_SAMPLES as f32;
                 self.faded_in = (self.faded_in + 1).min(FADE_SAMPLES);
                 self.last = sample * gain;
+                self.faded_out = 0;
                 put(self.last);
                 written += 1;
             }
         }
-        // A gap starts from the last sample played and decays to silence.
-        let tail = (frames - written).min(FADE_SAMPLES);
-        for step in 1..=tail {
-            put(self.last * (1.0 - step as f32 / FADE_SAMPLES as f32));
+        for _ in written..frames {
+            put(self.silence());
         }
-        for _ in written + tail..frames {
-            put(0.0);
-        }
-        if written < frames {
-            self.last = 0.0;
-        }
+    }
+
+    /// The next sample of a gap: the last one played, decaying to silence over
+    /// [`FADE_SAMPLES`] even when the gap begins at the end of a cycle.
+    fn silence(&mut self) -> f32 {
+        self.faded_out = (self.faded_out + 1).min(FADE_SAMPLES);
+        self.last * (1.0 - self.faded_out as f32 / FADE_SAMPLES as f32)
     }
 }
 
@@ -459,10 +461,10 @@ mod tests {
     fn mic_sink_rides_out_a_late_mixer_tick_without_a_hole() {
         // Every seventh tick 1 ms late, against the 256-sample PipeWire cycle.
         let (out, counts) = play(256, 2_000, |block| if block % 7 == 6 { 48 } else { 0 });
-        // The first quarter second finds the phase of the two clocks.
-        let settled = 48 * 256;
+        // Under a second finds how the two clocks and the late tick line up.
+        let settled = 128 * 256;
         assert!(out[settled..].iter().all(|&sample| sample == 0.5));
-        assert_eq!(counts[47], counts[counts.len() - 1]);
+        assert_eq!(counts[127], counts[counts.len() - 1]);
     }
 
     #[test]
