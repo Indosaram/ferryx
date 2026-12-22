@@ -251,7 +251,10 @@ impl TargetFence {
 
     fn recalled(&self, dispatch: &Intent) -> bool {
         self.floor > dispatch.arrival
-            || self.recalls.iter().any(|recall| recall.newer_than(dispatch))
+            || self
+                .recalls
+                .iter()
+                .any(|recall| recall.newer_than(dispatch))
     }
 
     fn supersedes(&self, dispatch: &Intent) -> bool {

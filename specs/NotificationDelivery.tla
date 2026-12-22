@@ -293,7 +293,13 @@ Poll(o) ==
     /\ o.q = 0
     /\ polls' = polls + 1
     /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.q = polls + 1]}
-    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, fenceVars, edge, flagVars>>
+    \* Across pages only arrival orders intents (no shared clock exists). So another window's
+    \* command asked before the edge's dispatch but arriving after it wins; NoMissedEdge skips
+    \* exactly that. The window is the delivery delay between two webviews' invocations.
+    /\ edge' = IF \E d \in ops : d.p = o.p /\ d.s = edge[o.p].s /\ d.q # 0 /\ d.w # o.w /\ o.s < d.s
+               THEN [edge EXCEPT ![o.p].x = TRUE]
+               ELSE edge
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, fenceVars, flagVars>>
 
 Recalled(o) == \E x \in lastWd[o.p] : Newer(x, o)
 

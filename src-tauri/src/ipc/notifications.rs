@@ -12,10 +12,10 @@ use crate::notification::{
     open_system_notification_settings, open_system_notification_settings_with_launcher,
     picked_audio_file, BadgeStamp, BadgeWriteDecision, BadgeWriteOrder,
     DispatchNotificationRequest, DispatchNotificationResult, NativeNotificationBackend,
-    NotificationActivations, NotificationAudioPlayer, NotificationContent, NotificationOrderFence, PageOrder,
+    NotificationActivations, NotificationAudioPlayer, NotificationContent, NotificationOrderFence,
     NotificationPermissionRequestDto, NotificationPermissionStatusDto, NotificationPlatform,
     NotificationProbeResult, NotificationService, NotificationSound, NotificationTarget,
-    OpenSystemSettingsResult, PickedAudioFile, PlaySoundResult, SetBadgeCountResult,
+    OpenSystemSettingsResult, PageOrder, PickedAudioFile, PlaySoundResult, SetBadgeCountResult,
     SUPPORTED_AUDIO_EXTENSIONS,
 };
 use std::path::PathBuf;
