@@ -8593,6 +8593,7 @@ mod local_control_isolation_tests {
                         DaemonResponse::RemoteSessionDetailsOk {
                             details: None,
                             legacy_direct_ssh: false,
+                            paired: None,
                         }
                     }
                     (
@@ -8723,6 +8724,7 @@ mod local_control_isolation_tests {
                         DaemonResponse::RemoteSessionDetailsOk {
                             details: None,
                             legacy_direct_ssh: false,
+                            paired: None,
                         }
                     }
                     (
@@ -8816,6 +8818,7 @@ mod local_control_isolation_tests {
             let response = DaemonResponse::RemoteSessionDetailsOk {
                 details: None,
                 legacy_direct_ssh: false,
+                paired: None,
             };
             writer
                 .write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
@@ -8923,6 +8926,7 @@ mod local_control_isolation_tests {
             let details_resp = DaemonResponse::RemoteSessionDetailsOk {
                 details: None,
                 legacy_direct_ssh: false,
+                paired: None,
             };
             writer
                 .write_all(
@@ -8973,6 +8977,7 @@ mod local_control_isolation_tests {
             let details_resp = DaemonResponse::RemoteSessionDetailsOk {
                 details: None,
                 legacy_direct_ssh: false,
+                paired: None,
             };
             writer
                 .write_all(
@@ -9150,6 +9155,7 @@ mod local_control_isolation_tests {
                     let resp = DaemonResponse::RemoteSessionDetailsOk {
                         details: Some(Box::new(details)),
                         legacy_direct_ssh: false,
+                        paired: None,
                     };
                     writer
                         .write_all(

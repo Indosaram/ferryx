@@ -3174,13 +3174,14 @@ function WorkspaceApp({
       } catch (error) {
         console.warn("SSH status read after retry failed; waiting for status event", error);
       }
-      if (cancelled || settled || connectedStatus || current?.details?.state !== "connected") return;
+      const observed = current?.details ?? current?.paired;
+      if (cancelled || settled || connectedStatus || observed?.state !== "connected") return;
       connectedStatus = {
         sessionId: captured.backendSessionId,
         state: "connected",
-        generation: current.details.generation,
-        failure: current.details.failure,
-        replayGap: current.details.replayGap,
+        generation: observed.generation,
+        failure: observed.failure,
+        replayGap: current?.details?.replayGap ?? null,
       };
       settleIfConnected();
     }).catch((error) => {
