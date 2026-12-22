@@ -10109,11 +10109,11 @@ impl DaemonServer {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
-        Box::pin(self.handle_client_on_transport(
+        crate::hub_runtime::with_admission(Box::pin(self.handle_client_on_transport(
             stream,
             super::supervisor_peer::PeerOrigin::Unknown,
             ConnectionTransport::Paired,
-        ))
+        )))
         .await;
     }
 
@@ -10124,8 +10124,12 @@ impl DaemonServer {
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        self.handle_client_on_transport(stream, origin, ConnectionTransport::Local)
-            .await;
+        crate::hub_runtime::with_admission(Box::pin(self.handle_client_on_transport(
+            stream,
+            origin,
+            ConnectionTransport::Local,
+        )))
+        .await;
     }
 
     async fn handle_client_on_transport<S>(
@@ -10377,6 +10381,7 @@ impl DaemonServer {
                     } else { None };
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
                     let mut caller_gone = false;
+                    crate::hub_runtime::reset_admission();
                     let bot_refusal = match req.as_ref().ok().and_then(|r| r.supervisor_bot_scope()) {
                         Some(raw_bot)
                             if busy_refusal.is_none()
@@ -10413,7 +10418,7 @@ impl DaemonServer {
                         }
                         _ => None,
                     };
-                    let resp = match req {
+                    let mut resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),
                 _ if peer_refusal.is_some() => peer_refusal.expect("checked above"),
@@ -13407,6 +13412,13 @@ impl DaemonServer {
             drop(legacy_route_guard);
             if caller_gone {
                 break;
+            }
+            if let Some(failure) = crate::hub_runtime::admission_refusal() {
+                resp = DaemonResponse::Error {
+                    message: failure.message.clone(),
+                    code: Some(failure.code.clone()),
+                    details: Some(failure.to_json()),
+                };
             }
 
             response_buf.clear();

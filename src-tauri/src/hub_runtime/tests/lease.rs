@@ -2058,3 +2058,41 @@ fn an_unhosted_or_switched_daemon_refuses_the_mcp_process() {
         hosted_state().bot().map(|bot| bot.as_str())
     );
 }
+
+#[tokio::test]
+async fn a_request_admitted_before_a_switch_never_reaches_the_new_bots_hub() {
+    use ferryx_hub::supervisor_home::SupervisorId;
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| HostedBot::Bot(SupervisorId::parse(id).unwrap());
+    let prev = set_hosted_state_for_test(Some(bot("work")));
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let effects = CountingEffects::new();
+    let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    slot_set(&HUB_INPUTS, Some(inputs_of(&launch)));
+    let switching = HUB_TRANSITION.lock().await;
+
+    let request = with_admission(async {
+        require_hosted_bot_async(None, Some("work"), AbsentBot::Hosted)
+            .await
+            .expect("admitted while work is hosted");
+        ensure_open_with(false, counting_open(&launch, &opens, Ok(()))).await;
+        (supervisor_view().is_some(), admission_refusal())
+    });
+    tokio::pin!(request);
+    assert!(futures_util::poll!(request.as_mut()).is_pending());
+
+    // The switch: the other bot is hosted and its hub is published.
+    set_hosted_state(bot("ops"));
+    publish_hub(&launch, &Arc::default());
+    drop(switching);
+    let (reached_a_hub, refusal) = request.await;
+
+    assert!(!reached_a_hub);
+    assert_eq!(refusal.expect("refused").code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    slot_set(&HUB_INPUTS, None);
+    set_hosted_state_for_test(prev);
+}

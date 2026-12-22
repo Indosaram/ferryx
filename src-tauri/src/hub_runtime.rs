@@ -196,6 +196,9 @@ hub_slot! {
 
 /// The current hub and running slot, `None` until this daemon opened the hub.
 fn supervisor_view() -> Option<SupervisorView> {
+    if !admitted_is_hosted() {
+        return None;
+    }
     slot_get(&SUPERVISOR_VIEW)
 }
 

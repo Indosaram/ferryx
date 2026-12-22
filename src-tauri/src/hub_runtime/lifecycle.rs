@@ -11,7 +11,7 @@ pub(super) static HUB_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 /// Whether the hub is parked: `start` ran, but nothing (login PATH, database, publisher, lease
 /// client) is open until `hub start` or a supervisor surface needs it.
 pub(super) fn hub_parked() -> bool {
-    supervisor_view().is_none()
+    slot_get(&SUPERVISOR_VIEW).is_none()
         && slot_get(&HUB_INPUTS).is_some()
         && !HUB_TASKS.is_retired()
         && hosted_state().bot().is_some()
@@ -49,6 +49,9 @@ where
         return;
     }
     let _transition = HUB_TRANSITION.lock().await;
+    if !admitted_is_hosted() {
+        return;
+    }
     let Some(inputs) = slot_get(&HUB_INPUTS).filter(|_| hub_parked()) else {
         return;
     };
@@ -668,7 +671,7 @@ where
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    if let Some((_, running)) = supervisor_view() {
+    if let Some((_, running)) = slot_get(&SUPERVISOR_VIEW) {
         let holder = previous_lease
             .as_ref()
             .filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
@@ -702,7 +705,7 @@ where
     holder_link::LINK.note_holder(None);
     let _ = NO_HOLDER_LINE.send_replace(None);
     ferryx_hub::meta::mhc_supervisor::clear_installed();
-    if let Some((hub, _)) = supervisor_view() {
+    if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         forget_cron_pool();
         install_lease_stop(None);
         set_lease_gate(None);

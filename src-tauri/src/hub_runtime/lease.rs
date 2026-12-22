@@ -338,6 +338,59 @@ pub(crate) fn require_hosted_bot_against(
     }
 }
 
+/// The bot one request was admitted for, and the refusal once that bot stopped being hosted.
+#[derive(Default)]
+struct Admission {
+    bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
+    refused: Option<ferryx_hub::supervisor::request::RequestFailure>,
+}
+
+tokio::task_local! {
+    static ADMISSION: std::cell::RefCell<Admission>;
+}
+
+/// Runs a transport's request handling so [`require_hosted_bot_async`] binds the admitted bot
+/// to it. The hub is reached only through `supervisor_view`, which compares that bot again, so a
+/// request that waited across a switch never reaches the new bot's hub.
+pub(crate) async fn with_admission<F: std::future::Future>(request: F) -> F::Output {
+    ADMISSION.scope(Default::default(), request).await
+}
+
+/// Forgets the previous request's bot on a connection that serves several.
+pub(crate) fn reset_admission() {
+    let _outside_a_request = ADMISSION.try_with(|slot| *slot.borrow_mut() = Admission::default());
+}
+
+fn bind_admitted(bot: &ferryx_hub::supervisor_home::SupervisorId) {
+    let _outside_a_request = ADMISSION.try_with(|slot| slot.borrow_mut().bot = Some(bot.clone()));
+}
+
+/// False once the bot this request was admitted for is no longer hosted; records the refusal.
+pub(super) fn admitted_is_hosted() -> bool {
+    ADMISSION
+        .try_with(|slot| {
+            let mut admission = slot.borrow_mut();
+            let Some(bot) = admission.bot.clone() else {
+                return true;
+            };
+            let hosted = hosted_state();
+            if hosted.bot() == Some(&bot) {
+                return true;
+            }
+            admission.refused = Some(not_hosted_failure(&bot, &hosted));
+            false
+        })
+        .unwrap_or(true)
+}
+
+/// The `SUPERVISOR_NOT_HOSTED` a transport answers when this request lost its bot.
+pub(crate) fn admission_refusal() -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+    ADMISSION
+        .try_with(|slot| slot.borrow().refused.clone())
+        .ok()
+        .flatten()
+}
+
 /// Async entry-point guard: like [`require_hosted_bot`], and when `SUPERVISOR_NOT_HOSTED` has
 /// no cached holder details yet and `remote` holds a relay client, looks up the foreign bot's
 /// holder on the relay so the 409 response preserves holder details (D15, D18).
@@ -349,8 +402,12 @@ pub(crate) async fn require_hosted_bot_async(
     ferryx_hub::supervisor_home::SupervisorId,
     ferryx_hub::supervisor::request::RequestFailure,
 > {
-    let Err(mut failure) = require_hosted_bot(raw, absent) else {
-        return require_hosted_bot(raw, absent);
+    let mut failure = match require_hosted_bot(raw, absent) {
+        Ok(bot) => {
+            bind_admitted(&bot);
+            return Ok(bot);
+        }
+        Err(failure) => failure,
     };
     if failure.code != SUPERVISOR_NOT_HOSTED || failure.holder.is_some() {
         return Err(failure);
