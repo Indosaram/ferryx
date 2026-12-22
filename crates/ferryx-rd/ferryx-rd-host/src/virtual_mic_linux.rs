@@ -130,11 +130,6 @@ impl VirtualMicSink for PipeWireMicSink {
         let Some(producer) = self.producer.as_mut() else {
             return;
         };
-        tracing::info!(
-            "mictrace wr t={} queued={}",
-            trace_us(),
-            RING_SAMPLES - producer.slots()
-        );
         // This is the only producer, so the free space can only grow while we push.
         if producer.slots() < MIC_BLOCK_SAMPLES {
             return;
@@ -275,15 +270,6 @@ fn run_node(
     Ok(())
 }
 
-/// Temporary measurement clock.
-fn trace_us() -> u128 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_micros()
-}
-
 /// Fills one graph cycle from the ring.
 fn fill_buffer(stream: &pw::stream::Stream, (consumer, feed): &mut (Consumer<f32>, SinkFeed)) {
     let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -300,11 +286,6 @@ fn fill_buffer(stream: &pw::stream::Stream, (consumer, feed): &mut (Consumer<f32
                 0 => capacity.min(MIC_BLOCK_SAMPLES),
                 requested => capacity.min(requested),
             };
-            tracing::info!(
-                "mictrace cb t={} requested={requested} capacity={capacity} queued={}",
-                trace_us(),
-                consumer.slots()
-            );
             let mut out = bytes[..frames * SAMPLE_BYTES].chunks_exact_mut(SAMPLE_BYTES);
             feed.fill(consumer, frames, |sample| {
                 if let Some(out) = out.next() {

@@ -109,13 +109,33 @@ export function chirpStarts(signal, count) {
   const onset = signal.findIndex((value) => Math.abs(value) > peak / 8);
   if (onset < 0 || peak < 1e-3) return [];
   const starts = [];
+  // A click may cross that level long before the first chirp, so walk on until one matches.
   let expected = onset - RATE / 20;
-  for (let k = 0; k < count; k += 1) {
+  while (expected + CHIRP.length < signal.length) {
     const found = findChirp(signal, expected, expected + RATE / 8);
+    if (found.score > 0.5) {
+      expected = found.at;
+      break;
+    }
+    expected += RATE / 8;
+  }
+  for (let k = 0; k < count; k += 1) {
+    // A recording can skip audio, moving every later chirp. The sent channel also holds a quieter
+    // echo of each chirp, so the window must be wide enough to keep the louder original in it.
+    const found = findChirp(signal, expected - RATE / 4, expected + RATE / 4);
     if (found.score > 0.5) starts.push(found.at);
-    expected = (found.score > 0.5 ? found.at - RATE / 20 : expected) + RATE;
+    expected = (found.score > 0.5 ? found.at : expected) + RATE;
   }
   return starts;
+}
+
+/** Why delays measured from this sent channel cannot be trusted, or null if they can. */
+export function sentFault(sent, count) {
+  const levels = chirpStarts(sent, count).map((at) => rms(sent, at, at + CHIRP.length));
+  if (levels.length < count) return `located only ${levels.length} of ${count} sent chirps`;
+  const typical = percentile(levels, 0.5);
+  const quiet = levels.filter((level) => level < 0.7 * typical).length;
+  return quiet ? `${quiet} of ${count} located sent chirps are far quieter than the rest (an echo, not the chirp)` : null;
 }
 
 /** Delay of each sent chirp's copy in `received` within 700 ms, in milliseconds. */
