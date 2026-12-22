@@ -31,6 +31,13 @@ const MUTANTS = {
   // Without the lock the older-banner window also opens (NoBannerAfterWithdraw); that invariant is
   // dropped here so the recall closing a newer banner is what gets named.
   M11_recall_stamped_late: ["WithdrawNeverClosesNewer", [["Stamp(o) == o.s", "Stamp(o) == nextSeq"]]],
+  // A recall polled before its dispatch then lets the banner appear, and one polled late closes a
+  // newer banner; the older-banner invariant is dropped so the latter is what gets named.
+  M12_trusts_poll_order: [
+    "WithdrawNeverClosesNewer",
+    [["Stamp(o) == o.s", "Stamp(o) == o.q"], ["INVARIANT NoBannerAfterWithdraw\n", ""]],
+    "both",
+  ],
   M4_no_delivery_lock: [
     "WithdrawNeverClosesNewer",
     [["DeliveryLock = TRUE", "DeliveryLock = FALSE"], ["INVARIANT NoBannerAfterWithdraw\n", ""]],
@@ -74,12 +81,14 @@ function runTlcSpec(tlaPath) {
 const failures = [];
 for (const [name, [property, edits, target = "tla"]] of Object.entries(MUTANTS)) {
   const files = { tla: spec, cfg };
-  const missing = edits.filter(([from]) => files[target].split(from).length !== 2);
+  // "both": each edit applies to whichever file holds its text.
+  const fileOf = ([from]) => (target !== "both" ? target : spec.includes(from) ? "tla" : "cfg");
+  const missing = edits.filter((edit) => files[fileOf(edit)].split(edit[0]).length !== 2);
   if (missing.length > 0) {
     failures.push(`${name}: ${missing.map(([from]) => from).join(", ")} does not occur exactly once`);
     continue;
   }
-  for (const [from, to] of edits) files[target] = files[target].replace(from, () => to);
+  for (const edit of edits) files[fileOf(edit)] = files[fileOf(edit)].replace(edit[0], () => edit[1]);
   const dir = mkdtempSync(join(tmpdir(), `notification-delivery-${name}-`));
   try {
     const tlaPath = join(dir, "NotificationDelivery.tla");

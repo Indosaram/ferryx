@@ -188,7 +188,7 @@ fn service_for<R: Runtime>(app: &AppHandle<R>) -> NotificationService {
 static ORDER_FENCE: OnceLock<NotificationOrderFence> = OnceLock::new();
 
 fn notification_order_fence() -> &'static NotificationOrderFence {
-    ORDER_FENCE.get_or_init(NotificationOrderFence::default)
+    ORDER_FENCE.get_or_init(NotificationOrderFence::wall_clock)
 }
 
 /// Raise one native notification for an application event.
@@ -196,13 +196,34 @@ fn notification_order_fence() -> &'static NotificationOrderFence {
 pub async fn cmd_notification_dispatch<R: Runtime>(
     app: AppHandle<R>,
     request: DispatchNotificationRequest,
+    order: Option<u64>,
 ) -> Result<DispatchNotificationResult, IpcError> {
-    // Stamped here, before the blocking hop: workers start and finish in any
-    // order, so a sequence taken inside `run_blocking` would order by thread
-    // scheduling instead of by the order the frontend asked.
-    let seq = notification_order_fence().next_seq();
+    let service = service_for(&app);
+    dispatch_ordered(service, notification_order_fence(), request, order).await
+}
+
+/// Command futures may first be polled in any order, so the sequence is the frontend's `order`.
+async fn dispatch_ordered(
+    service: NotificationService,
+    fence: &'static NotificationOrderFence,
+    request: DispatchNotificationRequest,
+    order: Option<u64>,
+) -> Result<DispatchNotificationResult, IpcError> {
+    let seq = fence.stamp(order);
+    run_blocking(move || Ok(service.dispatch_sequenced(&request, fence, seq))).await
+}
+
+async fn withdraw_ordered(
+    service: NotificationService,
+    fence: &'static NotificationOrderFence,
+    target: NotificationTarget,
+    order: Option<u64>,
+) -> Result<(), IpcError> {
+    let seq = fence.stamp(order);
     run_blocking(move || {
-        Ok(service_for(&app).dispatch_sequenced(&request, notification_order_fence(), seq))
+        service
+            .withdraw_sequenced(&target, fence, seq)
+            .map_err(IpcError::internal)
     })
     .await
 }
@@ -212,22 +233,16 @@ pub async fn cmd_notification_dispatch<R: Runtime>(
 /// Called when the pane leaves the attention state the banner announced (the
 /// user is back on it) or when the frontend acknowledges the session. No
 /// permission preflight runs: the banner is already on screen, and revoking
-/// alerts later does not make it disappear. The sequence is stamped
-/// synchronously for the same reason dispatch stamps its own - the recall is
-/// ordered against the prompt it supersedes, not against whichever blocking
-/// worker happens to finish first.
+/// alerts later does not make it disappear. The recall is ordered against the
+/// prompts it supersedes by when it was asked for, as dispatch is.
 #[tauri::command]
 pub async fn cmd_notification_withdraw<R: Runtime>(
     app: AppHandle<R>,
     target: NotificationTarget,
+    order: Option<u64>,
 ) -> Result<(), IpcError> {
-    let seq = notification_order_fence().next_seq();
-    run_blocking(move || {
-        service_for(&app)
-            .withdraw_sequenced(&target, notification_order_fence(), seq)
-            .map_err(IpcError::internal)
-    })
-    .await
+    let service = service_for(&app);
+    withdraw_ordered(service, notification_order_fence(), target, order).await
 }
 
 /// Atomically drain every pending notification-click activation.
@@ -1723,5 +1738,48 @@ mod tests {
         assert_eq!(stale, DispatchNotificationResult::suppressed());
         assert_eq!(backend.count(), 1);
         assert_eq!(backend.withdrawn_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_recall_polled_before_the_dispatch_it_recalls_still_leaves_no_banner() {
+        let backend = Arc::new(FakeBackend::default());
+        let fence: &'static NotificationOrderFence =
+            Box::leak(Box::new(NotificationOrderFence::wall_clock()));
+        let target = ipc_test_target("polled-first");
+        let request = ipc_test_request(&target);
+        let service = || ipc_test_service(&backend);
+
+        // Asked: dispatch (10), recall (11). Polled: recall first.
+        let dispatch = dispatch_ordered(service(), fence, request, Some(10));
+        let recall = withdraw_ordered(service(), fence, target, Some(11));
+        recall.await.expect("recall");
+        let result = dispatch.await.expect("dispatch");
+
+        assert_eq!(result, DispatchNotificationResult::suppressed());
+        assert_eq!(backend.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_recall_polled_after_a_newer_dispatch_does_not_close_it() {
+        let backend = Arc::new(FakeBackend::default());
+        let fence: &'static NotificationOrderFence =
+            Box::leak(Box::new(NotificationOrderFence::wall_clock()));
+        let target = ipc_test_target("polled-late");
+        let request = ipc_test_request(&target);
+        let service = || ipc_test_service(&backend);
+
+        let recall = withdraw_ordered(service(), fence, target, Some(10));
+        let dispatch = dispatch_ordered(service(), fence, request, Some(11));
+        assert!(dispatch.await.expect("dispatch").submitted);
+        recall.await.expect("recall");
+
+        assert_eq!(backend.count(), 1);
+        assert_eq!(backend.withdrawn_count(), 0);
+
+        // A caller that sends no order is stamped on arrival, after every earlier stamp.
+        withdraw_ordered(service(), fence, ipc_test_target("polled-late"), None)
+            .await
+            .expect("legacy recall");
+        assert_eq!(backend.withdrawn_count(), 1);
     }
 }

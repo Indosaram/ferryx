@@ -16,6 +16,7 @@ import {
   attachTerminal,
   deliverToAgent,
   dispatchNotification,
+  withdrawNotification,
   probeNotificationDelivery,
   createWorktree,
   deleteWorktree,
@@ -1172,7 +1173,23 @@ describe("dispatchNotification", () => {
     await dispatchNotification(payload);
     expect(core.invoke).toHaveBeenCalledWith("cmd_notification_dispatch", {
       request: payload,
+      order: expect.any(Number),
     });
+  });
+
+  it("stamps a dispatch and its recall in the order they were asked", async () => {
+    core.invoke.mockResolvedValue({ submitted: true });
+    core.invoke.mockClear();
+    core.isTauri.mockReturnValue(true);
+    const target = { workspaceId: "w", sessionId: "s" };
+    // Same clock reading for both: the order must still be strict.
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1);
+    const dispatched = dispatchNotification({ source: "agent-task-complete", target });
+    const recalled = withdrawNotification(target);
+    await Promise.all([dispatched, recalled]);
+    clock.mockRestore();
+    const [first, second] = core.invoke.mock.calls.map(([, args]) => (args as { order: number }).order);
+    expect(second).toBeGreaterThan(first);
   });
 });
 

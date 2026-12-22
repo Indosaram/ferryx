@@ -10,7 +10,8 @@
  *       deliverDesktopNotification / withdrawForTarget: both invoke in the caller's turn;
  *   - ui/src/lib/notificationLeader.ts shouldNotifyForSession, over an owner that moves;
  *   - src-tauri/src/notification/service.rs NotificationOrderFence + dispatch_sequenced /
- *     withdraw_sequenced: next_seq stamped when the IPC intent is created, the two watermarks,
+ *     withdraw_sequenced: the sequence taken when the window asks and command futures polled in
+ *     any order, the two watermarks,
  *     the PER-PANE delivery lock, the identical-live-banner check, and the Linux
  *     `submit_fenced` registration window, with every blocking-thread completion order.
  *
@@ -65,7 +66,8 @@ VARIABLES
     complAge,       \* [Panes -> 0..2]
     timer,          \* [Panes -> SUBSET Windows]: windows with a settle timer armed
     nextSeq,        \* NotificationOrderFence.next_seq
-    ops,            \* in-flight blocking-thread operations
+    ops,            \* in-flight operations; q is the poll order of its command, 0 = not polled
+    polls,          \* command futures polled so far
     lastSub,        \* [Panes -> Nat]: last_submitted_seq
     lastWd,         \* [Panes -> Nat]: last_withdrawn_seq
     live,           \* [Panes -> Contents \cup {"none"}]: TargetFence.shown
@@ -84,7 +86,7 @@ coordVars == <<grp, bellAge, complAge, timer>>
 queueVars == <<nextSeq, ops>>
 fenceVars == <<lastSub, lastWd, live, visible, slots, lock>>
 flagVars == <<dupFlag, focusFlag, sameGroupFlag, suppressedFlag, badClose>>
-vars == <<envVars, coordVars, queueVars, fenceVars, edge, flagVars>>
+vars == <<envVars, coordVars, queueVars, polls, fenceVars, edge, flagVars>>
 
 \* notificationLeader.ts shouldNotifyForSession for window w:
 \*   ownsSession || (isPrimary && !claimedByOtherWindow)
@@ -119,6 +121,7 @@ Init ==
     /\ timer = [p \in Panes |-> {}]
     /\ nextSeq = 1
     /\ ops = {}
+    /\ polls = 0
     /\ lastSub = [p \in Panes |-> 0]
     /\ lastWd = [p \in Panes |-> 0]
     /\ live = [p \in Panes |-> "none"]
@@ -136,9 +139,9 @@ Init ==
 \* turn, which stamps the fence sequence; nothing else waits on it.
 IssueDispatch(w, p, c) ==
     /\ nextSeq' = nextSeq + 1
-    /\ ops' = ops \cup {[k |-> "D", p |-> p, s |-> nextSeq, ph |-> "issued", c |-> c]}
+    /\ ops' = ops \cup {[k |-> "D", p |-> p, s |-> nextSeq, ph |-> "issued", c |-> c, q |-> 0]}
 
-Recall(p, s) == [k |-> "W", p |-> p, s |-> s, ph |-> "issued", c |-> "bell"]
+Recall(p, s) == [k |-> "W", p |-> p, s |-> s, ph |-> "issued", c |-> "bell", q |-> 0]
 
 \* withdrawForTarget in every window of ws: invoked, and so stamped, in the request's own turn.
 EnqueueWithdraw(ws, p) ==
@@ -270,6 +273,17 @@ ComplTick(p) ==
 
 LockFree(p) == ~DeliveryLock \/ lock[p] = 0
 
+\* The runtime first polls the command futures in any order.
+Poll(o) ==
+    /\ o.q = 0
+    /\ polls' = polls + 1
+    /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.q = polls + 1]}
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, fenceVars, edge, flagVars>>
+
+\* cmd_notification_*: the fence sequence is the frontend's request order (o.s), not the poll
+\* order (o.q).
+Stamp(o) == o.s
+
 \* Any banner for the pane at least as new as the edge's dispatch discharges it: a later bell that
 \* overtakes a not-yet-delivered completion is what the user sees instead. Only the edge's own
 \* content counts towards duplicates.
@@ -279,12 +293,12 @@ Owes(p, o) == edge[p].owed # "none" /\ edge[p].s # 0 /\ o.s >= edge[p].s
 \* identical banner already on screen.
 Claim(o) ==
     /\ o.k = "D"
-    /\ o.ph = "issued"
+    /\ o.ph = "issued" /\ o.q # 0
     /\ LockFree(o.p)
-    /\ IF o.s <= Max(lastSub[o.p], lastWd[o.p])
+    /\ IF Stamp(o) <= Max(lastSub[o.p], lastWd[o.p])
        THEN /\ ops' = ops \ {o}
             /\ UNCHANGED <<lastSub, lock, edge>>
-       ELSE /\ lastSub' = [lastSub EXCEPT ![o.p] = o.s]
+       ELSE /\ lastSub' = [lastSub EXCEPT ![o.p] = Stamp(o)]
             /\ IF live[o.p] = o.c
                THEN /\ ops' = ops \ {o}
                     /\ edge' = IF Owes(o.p, o) THEN [edge EXCEPT ![o.p].owed = "shown"] ELSE edge
@@ -306,7 +320,7 @@ Register(o) ==
 Show(o) ==
     /\ o.ph = "registered"
     /\ LET cancelled == [s |-> o.s, c |-> TRUE] \in slots[o.p]
-           superseded == lastWd[o.p] >= o.s
+           superseded == lastWd[o.p] >= Stamp(o)
            shown == ~cancelled /\ ~superseded
        IN
        /\ slots' = [slots EXCEPT ![o.p] = {x \in @ : x.s # o.s}]
@@ -327,12 +341,11 @@ CloseBanners(p, s) ==
     /\ slots' = [slots EXCEPT ![p] = {[s |-> x.s, c |-> TRUE] : x \in @}]
 
 \* withdraw_sequenced: a recall older than an accepted dispatch is dropped.
-Stamp(o) == o.s
 
 \* The watermark uses the stamp; CloseBanners judges against the request (o.s).
 Settle(o) ==
     /\ o.k = "W"
-    /\ o.ph = "issued"
+    /\ o.ph = "issued" /\ o.q # 0
     /\ LockFree(o.p)
     /\ IF lastSub[o.p] > Stamp(o)
        THEN /\ ops' = ops \ {o}
@@ -371,14 +384,15 @@ System ==
     \/ \E w \in Windows, p \in Panes : Fire(w, p)
     \/ RustStep
 
-Next == Env \/ System
+Next == (\E o \in ops : Poll(o)) \/ ((Env \/ System) /\ UNCHANGED polls)
 
 \* Each window's timer advances on their own, and queued blocking-thread
 \* operations drain.
 Fairness ==
-    /\ \A p \in Panes : WF_vars(ComplTick(p))
-    /\ \A w \in Windows, p \in Panes : WF_vars(Fire(w, p))
-    /\ WF_vars(RustStep)
+    /\ \A p \in Panes : WF_vars(ComplTick(p) /\ UNCHANGED polls)
+    /\ \A w \in Windows, p \in Panes : WF_vars(Fire(w, p) /\ UNCHANGED polls)
+    /\ WF_vars(RustStep /\ UNCHANGED polls)
+    /\ WF_vars(\E o \in ops : Poll(o))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 

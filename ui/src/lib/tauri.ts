@@ -1949,8 +1949,23 @@ export async function setDirectAutoTrustDisabled(disabled: boolean): Promise<Dir
 }
 
 
+let lastNotificationOrder = 0;
+
+/**
+ * When a banner or its recall was asked for, in microseconds: strictly increasing within a page and
+ * comparable across windows. Rust orders by it, since it may poll the two commands in either order.
+ */
+function takeNotificationOrder(): number {
+  const now = Math.round((performance.timeOrigin + performance.now()) * 1000);
+  lastNotificationOrder = Math.max(lastNotificationOrder + 1, now);
+  return lastNotificationOrder;
+}
+
 export async function dispatchNotification(req: import('./types').DispatchNotificationArgs): Promise<import('./types').DispatchNotificationResult> {
-  return invokeCommand<import('./types').DispatchNotificationResult>('cmd_notification_dispatch', { request: req });
+  return invokeCommand<import('./types').DispatchNotificationResult>('cmd_notification_dispatch', {
+    request: req,
+    order: takeNotificationOrder(),
+  });
 }
 
 /**
@@ -1959,7 +1974,7 @@ export async function dispatchNotification(req: import('./types').DispatchNotifi
  */
 export async function withdrawNotification(target: import('./types').NotificationTarget): Promise<void> {
   if (!isTauri()) return;
-  await invokeCommand<void>('cmd_notification_withdraw', { target });
+  await invokeCommand<void>('cmd_notification_withdraw', { target, order: takeNotificationOrder() });
 }
 
 /**

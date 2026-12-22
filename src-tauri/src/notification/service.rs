@@ -210,6 +210,8 @@ impl TargetFence {
 #[derive(Debug)]
 pub struct NotificationOrderFence {
     next_seq: AtomicU64,
+    /// Floor for stamps: wall-clock microseconds in the app, zero in tests.
+    clock: fn() -> u64,
     targets: parking_lot::Mutex<HashMap<TargetKey, TargetFence>>,
     /// One lock per pane, held from a fenced decision through the backend call it authorises.
     ///
@@ -227,6 +229,7 @@ impl Default for NotificationOrderFence {
             // 1-based: a fresh fence must start above every value a default
             // `TargetFence` holds, or the first dispatch would look stale.
             next_seq: AtomicU64::new(1),
+            clock: || 0,
             targets: parking_lot::Mutex::new(HashMap::new()),
             delivery: parking_lot::Mutex::new(HashMap::new()),
         }
@@ -236,7 +239,33 @@ impl Default for NotificationOrderFence {
 impl NotificationOrderFence {
     /// Allocate the sequence number for one dispatch or withdrawal.
     pub fn next_seq(&self) -> u64 {
-        self.next_seq.fetch_add(1, Ordering::Relaxed)
+        let now = (self.clock)();
+        let next = self
+            .next_seq
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                Some(next.max(now) + 1)
+            });
+        // The closure always returns `Some`, so both arms carry the previous value.
+        next.unwrap_or_else(|next| next).max(now)
+    }
+
+    /// A fence whose own stamps share the frontend's order domain.
+    pub fn wall_clock() -> Self {
+        Self {
+            clock: || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_micros() as u64)
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The sequence of one intent. `order` is the caller's own stamp, taken when it asked, so the
+    /// order survives command futures being polled in any order; a caller that sends none is
+    /// stamped on arrival.
+    pub fn stamp(&self, order: Option<u64>) -> u64 {
+        order.unwrap_or_else(|| self.next_seq())
     }
 
     /// The delivery lock for one pane. Locks nobody holds or waits on are pruned first.
