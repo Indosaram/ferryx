@@ -96,7 +96,8 @@ impl HubConfig {
             Ok(path) => Self::from_file(Path::new(&path))?,
             Err(_) => Self::default(),
         };
-        for (key, value) in config.owner_locale_exports(|key| crate::hub_env::default_var(key).ok()) {
+        for (key, value) in config.owner_locale_exports(|key| crate::hub_env::default_var(key).ok())
+        {
             // Startup, before the locale is first read; the key is unset everywhere, so no
             // other reader can observe a change.
             std::env::set_var(key, value);
@@ -109,10 +110,7 @@ impl HubConfig {
     /// `~/.ferryx/hubs/<id>` otherwise). Only `default` reads the daemon process environment and
     /// `FERRYX_HUB_CONFIG` / `FERRYX_HUB_ENV_FILE`; every other bot reads only `bot_home/config.json`
     /// and `bot_home/env`, and defaults its database to `bot_home/hub.sqlite` (D5).
-    pub fn load_for(
-        bot_home: &Path,
-        id: &crate::supervisor_home::SupervisorId,
-    ) -> Result<Self> {
+    pub fn load_for(bot_home: &Path, id: &crate::supervisor_home::SupervisorId) -> Result<Self> {
         if id.is_default() {
             return Self::load_default();
         }
@@ -573,11 +571,7 @@ pub fn remove_secret_for(
 
 /// Removes the hub secret file of `name`. `Ok(false)` when there was none.
 pub fn remove_secret_at(name: &str, home: &Path) -> Result<bool> {
-    remove_secret_for(
-        name,
-        home,
-        &crate::supervisor_home::SupervisorId::default(),
-    )
+    remove_secret_for(name, home, &crate::supervisor_home::SupervisorId::default())
 }
 
 fn omon_secret_name(name: &str) -> Option<&'static str> {

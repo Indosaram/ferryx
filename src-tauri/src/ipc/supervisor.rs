@@ -831,16 +831,13 @@ fn team_request(
         .and_then(|value| value.as_str().map(str::to_string));
     let supervisor_id = match fields.remove("supervisorId") {
         None => None,
-        Some(value) => {
-            crate::agent_control::fence::deserialize_optional_supervisor_id(value).map_err(
-                |error| {
-                    IpcError::new(
-                        IpcErrorCode::InvalidArgument,
-                        format!("invalid supervisorId: {error}"),
-                    )
-                },
-            )?
-        }
+        Some(value) => crate::agent_control::fence::deserialize_optional_supervisor_id(value)
+            .map_err(|error| {
+                IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    format!("invalid supervisorId: {error}"),
+                )
+            })?,
     };
     fields.insert("op".into(), serde_json::json!(op_name));
     let request = match serde_json::from_value::<AgentControlOp>(body) {

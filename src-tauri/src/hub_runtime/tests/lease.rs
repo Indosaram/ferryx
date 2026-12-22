@@ -1699,7 +1699,6 @@ fn require_hosted_bot_refuses_absent_id_when_unhosted_or_unreadable() {
     assert_eq!(peer_err.code, SUPERVISOR_NOT_HOSTED);
 }
 
-
 #[tokio::test]
 async fn boot_checkpoint_resolves_hosted_bot_first_and_never_seeds_default_for_other_bot() {
     use crate::supervisor_checkpoint::{checkpoint_id_of, shared, CheckpointStore};

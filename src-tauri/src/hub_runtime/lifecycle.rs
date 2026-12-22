@@ -611,15 +611,16 @@ where
     // The new bot's config is loaded before anything changes: a bad one refuses the switch and
     // leaves the running bot and supervisors.json as they are.
     let config = crate::ipc::run_blocking(move || {
-        let config = match &saved_target {
-            Some(bot) => {
-                let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(&home_buf, bot);
-                Some(HubConfig::load_for(&bot_home, bot).map_err(|error| {
-                    crate::ipc::error::IpcError::internal(error.to_string())
-                })?)
-            }
-            None => None,
-        };
+        let config =
+            match &saved_target {
+                Some(bot) => {
+                    let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(&home_buf, bot);
+                    Some(HubConfig::load_for(&bot_home, bot).map_err(|error| {
+                        crate::ipc::error::IpcError::internal(error.to_string())
+                    })?)
+                }
+                None => None,
+            };
         let mut settings = ferryx_hub::supervisor_home::load_supervisors_in(&home_buf)
             .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))?;
         settings.hosted_bot = saved_target.clone();
