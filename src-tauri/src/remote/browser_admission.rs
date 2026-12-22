@@ -123,7 +123,11 @@ impl DriverBroker {
         let mut guard = self.current_lease.lock();
         if let Some(existing) = guard.as_ref() {
             if now < existing.expires_at {
-                if existing.device_id == device_id && existing.subscription_id == subscription_id {
+                if existing.device_id == device_id
+                    && existing.connection_id == connection_id
+                    && existing.subscription_id == subscription_id
+                    && existing.browser_id == browser_id
+                {
                     let renewed = DriverLease {
                         device_id: device_id.to_string(),
                         connection_id: connection_id.to_string(),
@@ -1198,5 +1202,40 @@ pub mod tests {
             .unwrap_err();
         assert_eq!(err, DriverClaimError::DriverBusy);
         assert_eq!(String::from(err), "BROWSER_DRIVER_BUSY");
+    }
+
+    #[test]
+    fn test_driver_claim_renewal_requires_all_four_identity_fields() {
+        let broker = DriverBroker::new();
+        let now = Instant::now();
+        let initial = broker
+            .claim_driver("dev1", "conn1", "sub1", "b1", now)
+            .expect("initial claim");
+
+        // Same device_id + subscription_id with different connection_id must be rejected.
+        let diff_conn = broker.claim_driver("dev1", "conn2", "sub1", "b1", now);
+        assert_eq!(diff_conn, Err(DriverClaimError::DriverBusy));
+
+        // Same device_id + subscription_id with different browser_id must be rejected.
+        let diff_browser = broker.claim_driver("dev1", "conn1", "sub1", "b2", now);
+        assert_eq!(diff_browser, Err(DriverClaimError::DriverBusy));
+
+        // Original lease identity must remain intact.
+        assert!(broker.is_active_driver(
+            "dev1",
+            "conn1",
+            "sub1",
+            "b1",
+            initial.lease_epoch,
+            now
+        ));
+
+        // Exact 4-field match renews in place keeping the same lease_epoch.
+        let renewed = broker
+            .claim_driver("dev1", "conn1", "sub1", "b1", now + Duration::from_secs(5))
+            .expect("same-owner renewal");
+        assert_eq!(renewed.lease_epoch, initial.lease_epoch);
+        assert_eq!(renewed.connection_id, "conn1");
+        assert_eq!(renewed.browser_id, "b1");
     }
 }

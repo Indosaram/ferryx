@@ -1395,6 +1395,34 @@ impl BrowserWsSession {
                                     self.cancel_token.cancel();
                                     return Ok(());
                                 }
+                                // Post-await admission lease revalidation: if admission's lease
+                                // expired or was reclaimed while backend.claim_driver().await was
+                                // in flight, release the backend lease so both brokers agree.
+                                if !admission.broker.is_active_driver(
+                                    &self.device_id,
+                                    &self.connection_id,
+                                    &subscription_id,
+                                    &browser_id,
+                                    lease.lease_epoch,
+                                    Instant::now(),
+                                ) {
+                                    let _ = backend
+                                        .release_driver(&subscription_id, lease.lease_epoch)
+                                        .await;
+                                    if was_renewal {
+                                        self.is_driver = false;
+                                        self.lease_epoch = None;
+                                    }
+                                    let err = browser_error(
+                                        Some(request_id),
+                                        "BROWSER_DRIVER_BUSY",
+                                        "Driver lease expired during claim",
+                                        true,
+                                        Some(1000),
+                                    );
+                                    let _ = out_tx.send(err).await;
+                                    return Ok(());
+                                }
                                 self.is_driver = true;
                                 self.lease_epoch = Some(lease.lease_epoch);
                                 self.pending_release_epoch = None;
@@ -1412,7 +1440,13 @@ impl BrowserWsSession {
                                 Ok(())
                             }
                             Err(e) => {
-                                if !was_renewal {
+                                let backend_rejected_ownership = matches!(
+                                    e,
+                                    RemoteBrowserError::DriverBusy(_)
+                                        | RemoteBrowserError::Forbidden(_)
+                                        | RemoteBrowserError::NotFound(_)
+                                );
+                                if !was_renewal || backend_rejected_ownership {
                                     let _ = admission.broker.release_driver(
                                         &self.device_id,
                                         &self.connection_id,
@@ -1420,6 +1454,10 @@ impl BrowserWsSession {
                                         &browser_id,
                                         lease.lease_epoch,
                                     );
+                                    if was_renewal {
+                                        self.is_driver = false;
+                                        self.lease_epoch = None;
+                                    }
                                 }
                                 let (code, retryable, retry_after_ms) = match e {
                                     RemoteBrowserError::Forbidden(_) => {
@@ -6412,6 +6450,75 @@ mod hardening_tests {
             matches!(resp, Some(ServerMessage::BrowserDriverClaimed { .. })),
             "scope-failed claim leaked its lease: {resp:?}"
         );
+    }
+
+    // Issue #71 (BrowserDriverLease): if admission's lease expires while
+    // backend.claim_driver().await is in flight, release the backend lease so
+    // both brokers agree (admOwner=None, svcOwner=None).
+    #[tokio::test]
+    async fn admission_lease_expired_during_backend_claim_releases_backend_lease() {
+        let scripted = Arc::new(ScriptedBackend::default());
+        let backend: Arc<dyn RemoteBrowserBackend> = scripted.clone();
+        let admission = AdmissionController::new();
+        let mut session = new_session("c-exp", "d-exp", "b-exp");
+        send(&mut session, &backend, &admission, subscribe_msg()).await;
+        let claim = ClientMessage::BrowserDriverClaim {
+            request_id: "r-claim-exp".into(),
+            subscription_id: session.subscription_id.clone().unwrap(),
+            browser_id: session.browser_id.clone(),
+        };
+        let expired_now = Instant::now()
+            - crate::remote::browser_admission::SUBSCRIPTION_TTL
+            - std::time::Duration::from_secs(1);
+        let resp = session
+            .handle_client_message(claim, &backend, &admission, expired_now)
+            .await
+            .unwrap();
+        assert_eq!(error_code(resp), ("BROWSER_DRIVER_BUSY".to_string(), true));
+        assert_eq!(
+            scripted.release_calls.load(Ordering::SeqCst),
+            1,
+            "backend lease must be released when admission lease expired during claim"
+        );
+        assert!(!session.is_driver);
+        assert!(session.lease_epoch.is_none());
+    }
+
+    // Issue #71 (BrowserDriverLease): if a backend re-claim fails with DriverBusy
+    // (ownership rejection), admission.broker must release its lease so both
+    // brokers stay in agreement.
+    #[tokio::test]
+    async fn renewal_rejected_as_driver_busy_releases_admission_lease() {
+        let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(ScriptedBackend {
+            reclaim_err: Some(RemoteBrowserError::DriverBusy(
+                "another device holds the driver lease".into(),
+            )),
+            ..Default::default()
+        });
+        let admission = AdmissionController::new();
+        let mut session = new_session("c-f10-busy", "d-f10-busy", "b-f10-busy");
+        subscribe_and_claim(&mut session, &backend, &admission).await;
+        let epoch = session.lease_epoch.unwrap();
+        let reclaim = ClientMessage::BrowserDriverClaim {
+            request_id: "r-reclaim-busy".into(),
+            subscription_id: session.subscription_id.clone().unwrap(),
+            browser_id: session.browser_id.clone(),
+        };
+        let resp = send(&mut session, &backend, &admission, reclaim).await;
+        assert_eq!(error_code(resp), ("BROWSER_DRIVER_BUSY".to_string(), true));
+        assert!(
+            !admission.broker.is_active_driver(
+                &session.device_id,
+                &session.connection_id,
+                session.subscription_id.as_deref().unwrap(),
+                &session.browser_id,
+                epoch,
+                Instant::now(),
+            ),
+            "admission lease must be released when backend rejects ownership"
+        );
+        assert!(!session.is_driver);
+        assert!(session.lease_epoch.is_none());
     }
 
     // F11: a hung backend call made inline is bounded by BACKEND_CALL_TIMEOUT.
