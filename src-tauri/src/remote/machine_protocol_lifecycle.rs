@@ -167,6 +167,28 @@ pub enum Startup {
         provider_session: crate::daemon::protocol::AgentProviderSession,
         mode: crate::daemon::protocol::ContinueMode,
     },
+    AgentLaunch {
+        #[serde(deserialize_with = "required")]
+        agent_type: String,
+        #[serde(
+            default,
+            deserialize_with = "nullable_text",
+            skip_serializing_if = "Option::is_none"
+        )]
+        model: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "nullable_text",
+            skip_serializing_if = "Option::is_none"
+        )]
+        effort: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "nullable_text",
+            skip_serializing_if = "Option::is_none"
+        )]
+        permission_mode: Option<String>,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
