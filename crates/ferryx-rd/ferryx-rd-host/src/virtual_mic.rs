@@ -458,26 +458,27 @@ mod tests {
     }
 
     #[test]
-    fn mic_sink_rides_out_a_late_mixer_tick_without_a_hole() {
-        // Every seventh tick 1 ms late, against the 256-sample PipeWire cycle.
-        let (out, counts) = play(256, 2_000, |block| if block % 7 == 6 { 48 } else { 0 });
-        // Under a second finds how the two clocks and the late tick line up.
-        let settled = 128 * 256;
-        assert!(out[settled..].iter().all(|&sample| sample == 0.5));
-        assert_eq!(counts[127], counts[counts.len() - 1]);
+    fn mic_sink_rides_out_late_ticks_after_one_underrun() {
+        // One tick 15 ms late, then every third tick 1 ms late for a second,
+        // against the 256-sample PipeWire cycle.
+        let (out, counts) = play(256, 625, |block| match block {
+            100 => 720,
+            200..300 if block % 3 == 0 => 48,
+            _ => 0,
+        });
+        // The cycle of the 190th block: the stall is over, the small lateness
+        // has not begun.
+        let recovered = 190 * MIC_BLOCK_SAMPLES / 256;
+        assert!(out[recovered * 256..].iter().all(|&sample| sample == 0.5));
+        assert_eq!(counts[recovered], counts[counts.len() - 1]);
     }
 
     #[test]
     fn mic_sink_counts_an_underrun_and_does_not_click() {
         for cycle in [256, 480, 1_024] {
             // The mixer stalls for 60 ms once, at its hundredth block.
-            let (out, counts) = play(cycle, 96_000 / cycle, |block| {
-                if block == 100 {
-                    2_880
-                } else {
-                    0
-                }
-            });
+            let stall = |block| if block == 100 { 2_880 } else { 0 };
+            let (out, counts) = play(cycle, 96_000 / cycle, stall);
             let before_stall = counts[90 * MIC_BLOCK_SAMPLES / cycle];
             assert!(counts[counts.len() - 1] > before_stall, "cycle {cycle}");
             let step = largest_step(&out);
