@@ -73,7 +73,8 @@ export function RdMicButton({ rdSessionId, connected, className, onError, afterC
   const state = useRdMicState(rdSessionId);
   const descriptionId = useId();
   const blocked = !connected || !state || (state.reason !== null && BLOCKING.includes(state.reason));
-  const enabled = state?.enabled ?? false;
+  // An ended session sends no further state, so its last "on" must not outlive the connection.
+  const enabled = connected && (state?.enabled ?? false);
   const live = !blocked && enabled && state?.reason === null;
   const level = live && state?.levelDb != null ? Math.min(1, Math.max(0, 1 - state.levelDb / LEVEL_FLOOR_DB)) : null;
   const text = connected ? describe(state) : NOT_READY_TEXT;

@@ -23,11 +23,11 @@ function emit(name: keyof typeof fixtures, overrides: Record<string, unknown> = 
   });
 }
 
-function mount() {
-  return render(
+function toolbar(connected: boolean) {
+  return (
     <RemoteDesktopToolbar
       rdSessionId="rd-1"
-      connected
+      connected={connected}
       playoutMode="immediate"
       scaleMode="fit"
       audioMuted={false}
@@ -39,9 +39,11 @@ function mount() {
       onAudioChange={() => undefined}
       onToggleStats={() => undefined}
       onTogglePointerLock={() => undefined}
-    />,
+    />
   );
 }
+
+const mount = () => render(toolbar(true));
 
 const mic = () => screen.getByTestId("rd-mic-toggle");
 const micCalls = () => invoke.mock.calls.filter(([command]) => command === "cmd_rd_set_mic");
@@ -116,6 +118,14 @@ describe("RemoteDesktopToolbar microphone", () => {
     emit("off");
     expect(mic()).toHaveAttribute("data-mic-live", "false");
     expect(screen.queryByTestId("rd-mic-level")).toBeNull();
+  });
+
+  it("does not stay pressed or live once the session is gone", () => {
+    const view = mount();
+    emit("on");
+    view.rerender(toolbar(false));
+    expect(mic()).toHaveAttribute("aria-pressed", "false");
+    expect(mic()).toHaveAttribute("data-mic-live", "false");
   });
 
   it("opens the OS microphone privacy setting when access is refused", async () => {
