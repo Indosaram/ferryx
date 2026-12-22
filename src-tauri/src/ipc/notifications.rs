@@ -1290,7 +1290,7 @@ mod tests {
     async fn badge_write_order_does_not_wedge_when_an_invoke_future_is_dropped() {
         // Given: an in-flight write whose caller future is dropped after its first poll
         let app = mock_app();
-        let order = BadgeOrderController::new("main");
+        let order = faked_order();
         let mut dropped = Box::pin(set_badge_count_from(
             app.handle().clone(),
             &order,
