@@ -367,9 +367,7 @@ pub(crate) async fn require_hosted_bot_async(
     };
     if let Ok(Ok(Some(holder))) = tokio::time::timeout(
         std::time::Duration::from_millis(800),
-        // Boxed: this runs on the daemon's request-dispatch stack, where an overflow aborts
-        // the process that owns every PTY.
-        Box::pin(HOLDER_LOOKUP.holder(&relay, &requested)),
+        HOLDER_LOOKUP.holder(&relay, &requested),
     )
     .await
     {
