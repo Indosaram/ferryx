@@ -16708,9 +16708,24 @@ mod live_relay_apply_tests {
             .commit_handover_v5(&server.0.terminal_service)
             .expect("commit");
 
+        // A child another test is spawning holds a copy of the listener between its fork and its
+        // exec, so the bind may be refused for that moment. This loop never yields to the runtime,
+        // so a close left to the serve task still fails here.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let rebound = loop {
+            match std::net::TcpListener::bind(address) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                result => break result,
+            }
+        };
         assert!(
-            std::net::TcpListener::bind(address).is_ok(),
-            "the successor must be able to bind {address} as soon as the commit returns"
+            rebound.is_ok(),
+            "the successor must be able to bind {address} once the commit returns: {rebound:?}"
         );
         assert!(server.0.remote_server_handle.lock().is_none());
         assert!(server.0.remote_state.relay_client.read().is_none());
