@@ -189,6 +189,17 @@ describe("BrowserAgentApprovalCard", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("reports a failed answer even when another request refreshed the list meanwhile", async () => {
+    backend([pairing]);
+    let fail!: (error: unknown) => void;
+    agent.resolveBrowserAgentApproval.mockImplementation(() => new Promise((_resolve, reject) => { fail = reject; }));
+    render(<BrowserAgentApprovalCard />);
+    fireEvent.click(await screen.findByRole("button", { name: "Deny" }));
+    await act(async () => agent.listener?.([pairing, grant]));
+    await act(async () => fail({ code: "INTERNAL_ERROR", message: "boom" }));
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+  });
+
   it("makes native page views yield while a request is pending so they cannot paint over the card", async () => {
     backend([grant]);
     render(

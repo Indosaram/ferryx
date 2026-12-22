@@ -29,7 +29,7 @@ export function BrowserAgentApprovalCard() {
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const requestSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -39,7 +39,7 @@ export function BrowserAgentApprovalCard() {
     // no card). Every wake-up and the mount re-read the authoritative overview, so the card
     // tracks the backend's pending list no matter which events arrived.
     const refresh = () => {
-      const seq = ++requestSeqRef.current;
+      const seq = ++refreshSeqRef.current;
       return getBrowserAgentOverview().then(
         (overview) => {
           if (cancelled || !overview) return;
@@ -47,7 +47,7 @@ export function BrowserAgentApprovalCard() {
           setControllers(overview.controllers);
         },
         (failure: unknown) => {
-          if (!cancelled && seq === requestSeqRef.current) {
+          if (!cancelled && seq === refreshSeqRef.current) {
             setError(describeBrowserError(failure, { context: "Agent approvals" }));
           }
         },
@@ -75,19 +75,18 @@ export function BrowserAgentApprovalCard() {
   if (!current) return null;
 
   const resolve = (resolution: ApprovalResolution) => {
-    const seq = ++requestSeqRef.current;
+    // Answers cannot overlap (the buttons are busy), so a failed one is always reported, even when
+    // another request's event refreshed the list meanwhile.
     setBusy(true);
     void resolveBrowserAgentApproval(current.id, resolution)
       .then(
         // The backend's changed event normally replaces the list; drop the card at once anyway.
         () => {
-          if (seq === requestSeqRef.current) setError(null);
+          setError(null);
           setPending((list) => list.filter((item) => item.id !== current.id));
         },
         (failure: unknown) => {
-          if (seq === requestSeqRef.current) {
-            setError(describeBrowserError(failure, { context: "Agent approval response" }));
-          }
+          setError(describeBrowserError(failure, { context: "Agent approval response" }));
         },
       )
       .finally(() => setBusy(false));

@@ -663,7 +663,7 @@ describe("Maho browser shell parity wiring", () => {
     render(<Shell store={store} />);
     await act(async () => {});
     await act(async () => { shortcut("close-tab"); });
-    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("Giving the keyboard on after closing a tab failed", expect.anything()));
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith("Giving the keyboard to the page in front failed", expect.anything()));
     expect(toast.error).not.toHaveBeenCalled();
     warn.mockRestore();
   });
