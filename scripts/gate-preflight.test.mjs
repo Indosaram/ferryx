@@ -148,23 +148,21 @@ test("preflight stops before check and test on rustfmt failure with exit 10", as
   expect(rUnresolved.code).toBe(10);
 });
 
-test("preflight ignores pre-existing rustfmt diff on files unchanged vs origin/main", async () => {
-  const { repo, bin, log } = makeFixtureRepo("fmt-unchanged");
-  const r = await runBash(
-    `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml --lib`,
-    repo,
-    {
-      PATH: `${bin}:${process.env.PATH}`,
-      CARGO_CALL_LOG: log,
-      FAKE_FMT_FAIL: "1",
-      FAKE_FMT_DIFF_FILE: join(repo, "src-tauri", "src", "lib.rs"),
-    },
-  );
-  expect(r.code).toBe(0);
-  expect(r.err).toContain("ignoring pre-existing rustfmt diff on unchanged files");
-  const calls = readFileSync(log, "utf8").trim().split("\n");
-  expect(calls.some(c => c.startsWith("test "))).toBe(true);
-});
+for (const [name, header] of [
+  ["a file unchanged from base, as after a rustfmt.toml change", "Diff in src-tauri/src/lib.rs:1:"],
+  ["a non-ASCII file name", "Diff in src-tauri/src/\u00e9.rs:1:"],
+  ["an internal error beside an old diff", "Diff in src-tauri/src/lib.rs:1:\nerror[internal]: left behind trailing whitespace"],
+]) {
+  test(`any rustfmt violation exits 10: ${name}`, async () => {
+    const { repo, bin, log } = makeFixtureRepo("fmt-any");
+    const r = await runBash(
+      `. '${SPLIT_LIB}' && . '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo test --manifest-path src-tauri/Cargo.toml --lib`,
+      repo,
+      { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log, FAKE_FMT_FAIL: "1", FAKE_FMT_DIFF_HEADER: header },
+    );
+    expect(r.code).toBe(10);
+  });
+}
 
 test("preflight stops before test on cargo check failure with exit 11 and forwards package/features", async () => {
   const { repo, bin, log } = makeFixtureRepo("check-fail");

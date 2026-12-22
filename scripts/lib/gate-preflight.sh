@@ -12,7 +12,7 @@
 #                                     auto (default): runs target-scoped cargo check before
 #                                     test/clippy/nextest; never skips cargo check (fmt still runs)
 #   FERRYX_PREFLIGHT_SKIP_FMT=1       skip fmt inside cargo shim (e.g. after early fmt already ran)
-#   FERRYX_PREFLIGHT_BASE=<ref>       base ref for changed-file fmt fallback (default: origin/main)
+#   FERRYX_PREFLIGHT_BASE=<ref>       base ref that selects extra changed manifests to fmt (default: origin/main)
 
 _fx_preflight_dir=""
 if [ -n "${BASH_SOURCE[0]:-}" ]; then
@@ -57,10 +57,10 @@ fx_preflight_changed_rs() {
   git -C "$repo_root" rev-parse --verify "$base" >/dev/null 2>&1 || return 1
   mb=$(git -C "$repo_root" merge-base HEAD "$base" 2>/dev/null) || mb="$base"
   {
-    git -C "$repo_root" diff --name-only --diff-filter=ACMRTUXB "$mb" -- '*.rs' 2>/dev/null || true
-    git -C "$repo_root" diff --name-only --diff-filter=ACMRTUXB -- '*.rs' 2>/dev/null || true
-    git -C "$repo_root" diff --cached --name-only --diff-filter=ACMRTUXB -- '*.rs' 2>/dev/null || true
-    git -C "$repo_root" ls-files --others --exclude-standard -- '*.rs' 2>/dev/null || true
+    git -C "$repo_root" -c core.quotePath=false diff --name-only --diff-filter=ACMRTUXB "$mb" -- '*.rs' 2>/dev/null || true
+    git -C "$repo_root" -c core.quotePath=false diff --name-only --diff-filter=ACMRTUXB -- '*.rs' 2>/dev/null || true
+    git -C "$repo_root" -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRTUXB -- '*.rs' 2>/dev/null || true
+    git -C "$repo_root" -c core.quotePath=false ls-files --others --exclude-standard -- '*.rs' 2>/dev/null || true
   } | awk 'NF && !seen[$0]++'
 }
 
@@ -88,72 +88,18 @@ $changed
 EOF
 }
 
+# Any violation fails. main is kept rustfmt-clean, and guessing which violations are
+# "pre-existing" let real ones through (config changes, odd file names, internal errors).
 fx_preflight_check_one_fmt() {
-  local real_cargo="$1" manifest="$2" toolchain="${3:-}" base="${FERRYX_PREFLIGHT_BASE:-origin/main}"
-  local m_dir repo_root fmt_out rc=0 changed_rs="" diff_files="" f rel matched=0 unparsed=0
-  m_dir=$(cd "$(dirname "$manifest")" 2>/dev/null && pwd) || m_dir="$PWD"
-  repo_root=$(git -C "$m_dir" rev-parse --show-toplevel 2>/dev/null || true)
-
+  local real_cargo="$1" manifest="$2" toolchain="${3:-}" fmt_out rc=0
   if [ -n "$toolchain" ]; then
     fmt_out=$("$real_cargo" "$toolchain" fmt --manifest-path "$manifest" --all -- --check 2>&1) || rc=$?
   else
     fmt_out=$("$real_cargo" fmt --manifest-path "$manifest" --all -- --check 2>&1) || rc=$?
   fi
   [ "$rc" -eq 0 ] && return 0
-
-  # If origin/main is absent in a shallow checkout, fetch it on demand before deciding
-  # whether the violation is new or pre-existing on base.
-  if [ -n "$repo_root" ] && ! git -C "$repo_root" rev-parse --verify "$base" >/dev/null 2>&1; then
-    case "$base" in
-      origin/*)
-        local branch="${base#origin/}"
-        if git -C "$repo_root" remote get-url origin >/dev/null 2>&1; then
-          git -C "$repo_root" fetch --no-tags --depth=50 origin "$branch:refs/remotes/origin/$branch" >/dev/null 2>&1 || true
-        fi
-        ;;
-    esac
-  fi
-
-  if [ -n "$repo_root" ] && git -C "$repo_root" rev-parse --verify "$base" >/dev/null 2>&1; then
-    changed_rs=$(fx_preflight_changed_rs "$repo_root" "$base" 2>/dev/null || true)
-    diff_files=$(printf '%s\n' "$fmt_out" | sed -n -E 's/^Diff in (.+) at line [0-9]+:$/\1/p; s/^Diff in (.+):[0-9]+:$/\1/p; s/^Diff in (.+):$/\1/p' | awk 'NF && !seen[$0]++')
-    if [ -n "$diff_files" ]; then
-      while IFS= read -r f; do
-        [ -n "$f" ] || continue
-        case "$f" in
-          "$repo_root"/*) rel="${f#$repo_root/}" ;;
-          /*) rel="$f" ;;
-          *)
-            if [ -f "$m_dir/$f" ] && [ "$m_dir" != "$repo_root" ]; then
-              rel="${m_dir#$repo_root/}/$f"
-            else
-              rel="$f"
-            fi
-            ;;
-        esac
-        if [ ! -f "$repo_root/$rel" ]; then
-          matched=1
-          break
-        fi
-        if printf '%s\n' "$changed_rs" | grep -Fxq "$rel"; then
-          matched=1
-          break
-        fi
-      done <<EOF
-$diff_files
-EOF
-      if [ "$matched" -eq 0 ]; then
-        echo "preflight: ignoring pre-existing rustfmt diff on unchanged files relative to $base ($manifest)" >&2
-        return 0
-      fi
-    else
-      unparsed=1
-    fi
-  fi
-
   echo "preflight: rustfmt failed (exit 10) for $manifest" >&2
   printf '%s\n' "$fmt_out" | head -n 30 >&2
-  [ "$unparsed" -eq 1 ] && echo "preflight: rustfmt exited $rc without file diff lines" >&2
   return 10
 }
 
