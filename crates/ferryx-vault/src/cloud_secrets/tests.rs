@@ -331,8 +331,17 @@ async fn a_denied_prompt_returns_no_values_at_all() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The revealed-value cache is one per process, so the tests that fill or clear it take turns.
+fn exclusive_cache() -> std::sync::MutexGuard<'static, ()> {
+    static CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn the_cache_decides_a_synchronous_read_without_touching_the_store() {
+    let _cache = exclusive_cache();
     cache_clear();
     assert_eq!(cached("DAYTONA_API_KEY"), None);
     assert!(!cache_is_populated());
@@ -436,6 +445,7 @@ fn concurrent_first_reads_share_one_reveal() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
+    let _cache = exclusive_cache();
     cache_clear();
     let reveals = Arc::new(AtomicUsize::new(0));
     let start = Arc::new(Barrier::new(4));
