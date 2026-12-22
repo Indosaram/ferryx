@@ -422,7 +422,8 @@ for (const noPreflight of ["0", "1"]) {
     await run(b, "cd src-tauri && cargo build");
     expect(touched(b.at("vendored"))).toBe(false);
 
-    await run(a, "cargo test --manifest-path src-tauri/Cargo.toml", { FAKE_TEST_EXIT: "7" });
+    // Without preflight, so nothing succeeds before the failing test after the checkout change.
+    await run(a, "cargo test --manifest-path src-tauri/Cargo.toml", { FAKE_TEST_EXIT: "7", FERRYX_NO_PREFLIGHT: "1" });
     await run(a, build);
     expect(touched(a.at("vendored"))).toBe(true);
 
