@@ -717,3 +717,22 @@ async fn holder_unreachable_is_refused_without_queuing_in_outbox() {
     )));
     assert_eq!(route.outbox.entries().await.unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn a_delivery_pass_bound_to_another_bot_sends_nothing() {
+    let fixture = Fixture::standby(Link::Down);
+    fixture
+        .send("thr-1", Some("req-bound"))
+        .await
+        .expect("queued");
+    let sent_before = fixture.sent();
+    let other = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+
+    let done = crate::hub_runtime::chat_outbox::drain_for(&fixture.route(), other)
+        .await
+        .expect("pass");
+
+    assert!(done.is_empty());
+    assert_eq!(fixture.sent(), sent_before);
+    assert_eq!(fixture.entries().await.len(), 1);
+}

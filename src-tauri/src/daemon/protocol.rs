@@ -1811,7 +1811,11 @@ pub enum DaemonRequest {
     /// What the supervisor drives and watches, and the input it recently typed.
     #[serde(rename_all = "camelCase")]
     SupervisorSnapshot {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Submit owner work to a chosen pane, or read a goal's dispatches. Gated by
@@ -1819,7 +1823,11 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     SupervisorDispatch {
         request: SupervisorDispatchAction,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// A person pauses or resumes one supervised lane; the supervisor stops typing into it.
@@ -1827,7 +1835,11 @@ pub enum DaemonRequest {
     SupervisorSetPaused {
         lane_key: String,
         paused: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Hand a running pane to the supervisor as one observed goal: the goal watches the pane the
@@ -1838,21 +1850,33 @@ pub enum DaemonRequest {
         host_id: String,
         session_id: String,
         instruction: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Show or steer one lane's goal contract. Gated by `supervisorGoalV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorGoal {
         request: SupervisorGoalAction,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Read or consult the retained mhc supervisor engine. Gated by `supervisorEngineV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorEngine {
         request: SupervisorEngineAction,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// The hosted bot's chat token changes: `sha256` is the hash of a token about to be saved
@@ -1872,7 +1896,11 @@ pub enum DaemonRequest {
         force: bool,
         #[serde(default)]
         replace_local: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// One unified supervisor request envelope `{requestId, projectId?, goalId?,
@@ -1889,7 +1917,11 @@ pub enum DaemonRequest {
         cli: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mcp: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Desktop lane lifecycle surface, using the hub's shared wire contract.
@@ -1897,7 +1929,11 @@ pub enum DaemonRequest {
     LaneLifecycle {
         operation: String,
         body: serde_json::Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// A read-only unified supervisor view (conversation page or memory receipts), served by
@@ -1905,7 +1941,11 @@ pub enum DaemonRequest {
     #[serde(rename = "supervisorReadV1", rename_all = "camelCase")]
     SupervisorReadV1 {
         request: SupervisorReadAction,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// One owner message from the panel composer, answered by the supervisor on the `app`
@@ -1918,7 +1958,11 @@ pub enum DaemonRequest {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// One supervisor chat op (`ferryx_hub::supervisor_chat::ops::ChatOp`), run on the holder,
@@ -1927,14 +1971,22 @@ pub enum DaemonRequest {
     #[serde(rename = "supervisorChatV1", rename_all = "camelCase")]
     SupervisorChatV1 {
         op: ferryx_hub::supervisor_chat::ops::ChatOp,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Automatic supervisor setup. Gated by `supervisorSetupV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorSetup {
         request: SupervisorSetupAction,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Host load and per-session process cost, sampled by the daemon on demand.
@@ -2371,7 +2423,11 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     SupervisorGlobalPause {
         paused: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Read the persisted supervisor settings, or with `enabled` set the owner turns the
@@ -2380,14 +2436,22 @@ pub enum DaemonRequest {
     SupervisorSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Undo one action-log entry through its undo handle. Gated by `supervisorControlV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorActionUndo {
         id: i64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// Start the stopped hub in this daemon, as `ferryx hub start` does on the unix control
@@ -2396,7 +2460,11 @@ pub enum DaemonRequest {
     /// answers an untyped "Malformed request" and the desktop keeps its control-socket path.
     #[serde(rename_all = "camelCase")]
     SupervisorHubStart {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
         supervisor_id: Option<String>,
     },
     /// The remote desktop host's settings and live state. Gated by `remoteDesktopV1`.

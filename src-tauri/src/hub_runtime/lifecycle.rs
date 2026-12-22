@@ -11,7 +11,7 @@ pub(super) static HUB_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 /// Whether the hub is parked: `start` ran, but nothing (login PATH, database, publisher, lease
 /// client) is open until `hub start` or a supervisor surface needs it.
 pub(super) fn hub_parked() -> bool {
-    supervisor_view().is_none()
+    slot_get(&SUPERVISOR_VIEW).is_none()
         && slot_get(&HUB_INPUTS).is_some()
         && !HUB_TASKS.is_retired()
         && hosted_state().bot().is_some()
@@ -49,6 +49,9 @@ where
         return;
     }
     let _transition = HUB_TRANSITION.lock().await;
+    if !admitted_is_hosted() {
+        return;
+    }
     let Some(inputs) = slot_get(&HUB_INPUTS).filter(|_| hub_parked()) else {
         return;
     };
@@ -228,8 +231,15 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Generation>,
 {
+    // Serialised with park and a bot switch. No holder of this lock starts a generation (they
+    // call `open_generation` directly), so this cannot deadlock.
+    let _transition = HUB_TRANSITION.lock().await;
     if HUB_TASKS.is_retired() {
         return Err(HubStartError::HandedOver);
+    }
+    if pool.is_closed() {
+        // The caller's hub was switched away or parked while this start waited.
+        return Err(HubStartError::Unavailable);
     }
     if let Some(lease) = lease {
         if !lease.allows_hub() {
@@ -415,6 +425,22 @@ pub(super) async fn stand_down(running: &tokio::sync::Mutex<Option<Generation>>)
     true
 }
 
+/// [`stand_down`], then the final checkpoint and only then the lease release.
+pub(super) async fn stand_down_then_release<P, PF, R, RF>(
+    running: &tokio::sync::Mutex<Option<Generation>>,
+    publish: P,
+    release: R,
+) -> crate::supervisor_checkpoint::CleanStop
+where
+    P: FnOnce() -> PF,
+    PF: std::future::Future<Output = Result<String, String>>,
+    R: FnOnce() -> RF,
+    RF: std::future::Future<Output = bool>,
+{
+    stand_down(running).await;
+    crate::supervisor_checkpoint::publish_then_release(publish, release).await
+}
+
 /// Follows the lease client's start/stop decisions: `false` stands the generation down,
 /// `true` (promotion) runs `promote` into the empty slot.
 pub(super) async fn follow_lease<F, Fut>(
@@ -556,6 +582,9 @@ pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bo
         return Err(HubStartError::Unavailable);
     };
     let started = start_generation(&running, &launch).await?;
+    if started {
+        mark_committed();
+    }
     tracing::info!(by, started, "supervisor hub start requested");
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
@@ -638,23 +667,48 @@ where
     .map_err(|error| error.message)?;
 
     // End the running generation and stop only hub tasks; HUB_TASKS (control.sock) and all
-    // PTY sessions remain untouched.
+    // PTY sessions remain untouched. The lease follower goes first so nothing restarts it.
+    BOOT_TASKS.abort_all();
+    CRON_TASKS.abort_all();
     let previous_lease = LEASE_HANDLE
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    if let Some(handle) = previous_lease {
+    if let Some((_, running)) = slot_get(&SUPERVISOR_VIEW) {
+        let holder = previous_lease
+            .as_ref()
+            .filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
+        let launch = slot_get(&SUPERVISOR_LAUNCH);
+        match holder.zip(launch.as_ref()) {
+            // As `hub stop`: the final checkpoint holds every write and precedes the release. An
+            // unreachable relay leaves the lease to expire and the switch goes on.
+            Some((handle, launch)) => {
+                stand_down_then_release(
+                    &running,
+                    || publish_checkpoint(launch),
+                    || async move {
+                        tokio::time::timeout(std::time::Duration::from_secs(2), handle.release())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|role| !role.runs_hub())
+                    },
+                )
+                .await;
+            }
+            None => {
+                stand_down(&running).await;
+            }
+        }
+    } else if let Some(handle) = previous_lease {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle.release()).await;
     }
+    // Neither bot is served until the new one is set below.
+    set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));
     holder_link::LINK.note_holder(None);
     let _ = NO_HOLDER_LINE.send_replace(None);
     ferryx_hub::meta::mhc_supervisor::clear_installed();
-    if let Some((hub, running)) = supervisor_view() {
-        if let Some(generation) = running.lock().await.take() {
-            generation.end().await;
-        }
-        BOOT_TASKS.abort_all();
-        CRON_TASKS.abort_all();
+    if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         forget_cron_pool();
         install_lease_stop(None);
         set_lease_gate(None);
@@ -667,8 +721,6 @@ where
         HUB_PUBLISHED.send_replace(false);
         ferryx_hub::storage::close_fully(&hub.pool).await;
     } else {
-        BOOT_TASKS.abort_all();
-        CRON_TASKS.abort_all();
         forget_cron_pool();
         install_lease_stop(None);
         set_lease_gate(None);
@@ -735,6 +787,7 @@ pub(super) async fn seed_local_checkpoint_for_boot_in(
     // Resolve the hosted bot before reading the checkpoint store so a non-default bot is never
     // seeded with `default`'s checkpoint (and unhosted/unreadable settings clear any local seed).
     let hosted = read_hosted_bot_for_home(home).await;
+    set_hosted_state(hosted.clone());
     seed_local_checkpoint(remote_dir.as_deref()).await;
     hosted
 }

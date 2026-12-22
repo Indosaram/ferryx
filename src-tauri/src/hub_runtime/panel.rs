@@ -8,6 +8,12 @@ pub(super) const SUPERVISOR_ACTIONS_MAX: usize = 50;
 /// counts: the hub and agents on this machine's control socket. A phone or browser device
 /// typing over the gateway is a person, not the supervisor.
 pub async fn supervisor_snapshot(state: &RemoteGatewayState) -> Value {
+    let snapshot = read_snapshot(state).await;
+    admitted_is_hosted();
+    snapshot
+}
+
+async fn read_snapshot(state: &RemoteGatewayState) -> Value {
     ensure_open().await;
     let actions: Vec<_> = state
         .agent_control_audit
@@ -325,6 +331,9 @@ pub(super) static PR_LANE: std::sync::RwLock<Option<ferryx_hub::supervisor::pr_l
 
 /// The last fetched pull-request lane (`GET supervisor/prs`); `None` before the first refresh.
 pub fn supervisor_prs() -> Option<ferryx_hub::supervisor::pr_lane::PrLane> {
+    if !admitted_is_hosted() {
+        return None;
+    }
     PR_LANE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -432,7 +441,9 @@ pub async fn supervisor_panel(
         unix_ms() - PANEL_LOG_WINDOW_MS,
     )
     .await;
-    with_pr_lane(snapshot, supervisor_prs().as_ref())
+    let panel = with_pr_lane(snapshot, supervisor_prs().as_ref());
+    admitted_is_hosted();
+    panel
 }
 
 /// The panel snapshot with the pull-request lane's typed feed ([`PrLane::feed`]), every PR's

@@ -15677,6 +15677,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/push/preferences", post(push_preferences))
         .fallback(remote_fallback)
         .method_not_allowed_fallback(remote_method_not_allowed)
+        .layer(axum::middleware::from_fn(bot_admission_middleware))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             token_lifetime_middleware,
@@ -15838,6 +15839,21 @@ tokio::task_local! {
     /// Set only by [`token_lifetime_middleware`] around the handler of a cookie-authenticated
     /// request, so [`authenticate_machine_request`] resolves it to the cookie's device.
     static COOKIE_AUTHENTICATED_DEVICE: CookieAuthenticatedDevice;
+}
+
+/// Binds the bot a supervisor route admits to its request (see `hub_runtime::with_admission`).
+async fn bot_admission_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    crate::hub_runtime::with_admission(async move {
+        let response = next.run(request).await;
+        match crate::hub_runtime::admission_override() {
+            Some(failure) => supervisor_api::service_refusal(&failure),
+            None => response,
+        }
+    })
+    .await
 }
 
 /// Enforces the bearer token's absolute lifetime on every route and rotates it on reconnect.

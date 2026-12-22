@@ -730,3 +730,48 @@ async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or
     crate::hub_runtime::set_hosted_state_for_test(prev);
     gateway.stop().await;
 }
+
+#[tokio::test]
+async fn a_spawned_send_keeps_the_bot_its_request_was_admitted_for() {
+    use crate::hub_runtime::{AbsentBot, HostedBot, SUPERVISOR_NOT_HOSTED};
+
+    /// Re-admits with no id, as `chat_dispatch::handle` does, after a switch.
+    struct SwitchThenAdmit;
+    #[async_trait::async_trait]
+    impl DeviceDispatch for SwitchThenAdmit {
+        async fn run(&self, _op: ChatOp) -> Result<serde_json::Value, RequestFailure> {
+            crate::hub_runtime::set_hosted_state(HostedBot::Bot(
+                ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap(),
+            ));
+            crate::hub_runtime::require_hosted_bot_async(None, None, AbsentBot::Hosted).await?;
+            Ok(json!({ "reachedTheNewBot": true }))
+        }
+    }
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(HostedBot::Bot(
+        ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap(),
+    )));
+
+    let response = crate::hub_runtime::with_admission(async {
+        crate::hub_runtime::require_hosted_bot_async(None, Some("work"), AbsentBot::Hosted)
+            .await
+            .expect("admitted");
+        send_turn(
+            Arc::new(SwitchThenAdmit),
+            ChatOp::QueryMemories {
+                query: Default::default(),
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    })
+    .await;
+
+    assert_eq!(response.status().as_u16(), 409);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], SUPERVISOR_NOT_HOSTED);
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+}

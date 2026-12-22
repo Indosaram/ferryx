@@ -5,6 +5,7 @@
 //! which uses the shared reference-chat input queue and refuses a pane a person just typed in.
 use std::sync::Arc;
 
+pub(crate) mod foreign_bot;
 mod holder_events;
 mod holder_forward;
 pub(crate) mod holder_link;
@@ -197,12 +198,21 @@ hub_slot! {
 
 /// The current hub and running slot, `None` until this daemon opened the hub.
 fn supervisor_view() -> Option<SupervisorView> {
-    slot_get(&SUPERVISOR_VIEW)
+    // Read first, checked after: a switch stops hosting the bot before it swaps this slot.
+    let view = slot_get(&SUPERVISOR_VIEW);
+    if !admitted_is_hosted() {
+        return None;
+    }
+    view
 }
 
 /// What a start needs besides the running slot, swapped together with [`SUPERVISOR_VIEW`].
 fn supervisor_launch() -> Option<HubLaunch> {
-    slot_get(&SUPERVISOR_LAUNCH)
+    let launch = slot_get(&SUPERVISOR_LAUNCH);
+    if !admitted_is_hosted() {
+        return None;
+    }
+    launch
 }
 
 /// Publishes the hub and launch inputs the view, the phone and control.sock act on.

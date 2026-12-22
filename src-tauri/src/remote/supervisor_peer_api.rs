@@ -87,6 +87,29 @@ pub(crate) enum SupervisorPeerControl {
     },
 }
 
+impl SupervisorPeerControl {
+    /// Whether the control changes stored state or types into a pane.
+    pub(crate) fn mutates(&self) -> bool {
+        match self {
+            Self::SetPaused { .. }
+            | Self::GlobalPause { .. }
+            | Self::HandOver { .. }
+            | Self::Answer { .. }
+            | Self::Stop { .. }
+            | Self::Undo { .. } => true,
+            Self::Goal { request } => request.mutates(),
+            Self::Team { operation, .. } => operation.mutates(),
+            Self::Setup { request } => !matches!(
+                request,
+                SupervisorSetupAction::Status | SupervisorSetupAction::ProjectMemory
+            ),
+            Self::Settings { enabled } => enabled.is_some(),
+            Self::Engine { request } => !matches!(request, SupervisorEngineAction::Status),
+            Self::Dispatch { request } => request.mutates(),
+        }
+    }
+}
+
 /// The admitted caller machine and its audit actor, or the refusal: the same-account machine
 /// rule first (before any body is read), then `SUPERVISOR_STANDBY` when this daemon is not
 /// the holder. The machine is the one the account vouched for, else the device's installation.

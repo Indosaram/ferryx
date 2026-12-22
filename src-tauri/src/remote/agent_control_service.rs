@@ -1107,7 +1107,14 @@ pub(crate) async fn handle_as(
     actor: &str,
     authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
 ) -> Result<serde_json::Value, ScopeError> {
-    handle_as_async(state, op, actor, wrap_sync_authorize(authorize)).await
+    // Boxed (as is `dispatch` below): the daemon reaches this from its request-dispatch stack.
+    Box::pin(handle_as_async(
+        state,
+        op,
+        actor,
+        wrap_sync_authorize(authorize),
+    ))
+    .await
 }
 
 async fn handle_as_async(
@@ -1122,7 +1129,10 @@ async fn handle_as_async(
         return handled;
     }
     let owner_answer = crate::hub_runtime::panel_autonomy::owner_answer_of(&op);
-    let result = dispatch(state, op.clone(), actor, authorize).await;
+    let result = Box::pin(dispatch(state, op.clone(), actor, authorize)).await;
+    if result.is_ok() && op.mutates() {
+        crate::hub_runtime::mark_committed();
+    }
     if result.is_ok() && op.is_input_mutation() {
         crate::hub_runtime::note_agent_control_input(&op);
     }
@@ -1143,6 +1153,13 @@ async fn handle_as_async(
     result
 }
 
+/// Whether `op` answers a recovery card, which lives in this machine's hub rather than a pane,
+/// so it needs the hosted-bot check.
+pub(crate) fn is_recovery_card_answer(op: &AgentControlOp) -> bool {
+    matches!(op, AgentControlOp::Answer { prompt_id, .. }
+        if prompt_id.starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX))
+}
+
 /// An owner's tap on a recovery card, answered by the recovery scheduler instead of the pane.
 /// `None` for every other op (including answers to real pane prompts).
 pub(crate) async fn recovery_card_answer(
@@ -1157,6 +1174,9 @@ pub(crate) async fn recovery_card_answer(
     let result =
         crate::hub_runtime::panel_autonomy::answer_recovery_card(prompt_id, answer.option_index)
             .await?;
+    if result.is_ok() {
+        crate::hub_runtime::mark_committed();
+    }
     Some(
         result
             .map(|()| serde_json::json!({ "recovery": "answered" }))
@@ -3901,6 +3921,7 @@ async fn forward_once(
     };
     // A label or machine id reaches the same host; the receipt names it by its host id.
     let host_id = host.host_id.clone();
+    let mutates = op.mutates();
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
         generation: host.generation,
@@ -3917,6 +3938,9 @@ async fn forward_once(
                 // The remote daemon stamps its own reference host, which defaults to "local".
                 // The receipt the caller sees names the paired host this forward was sent to.
                 stamp_remote_receipt_host(&mut value, &host_id);
+                if mutates {
+                    crate::hub_runtime::mark_committed();
+                }
                 Ok(value)
             }
             _ => Err(ForwardFailure {
@@ -4985,6 +5009,11 @@ pub(crate) struct DecisionAnswerBody {
     option_index: u32,
     #[serde(default)]
     request_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 /// The agent-control answer an owner's decision tap becomes: exactly one option, no gate.
@@ -5005,6 +5034,7 @@ pub(crate) async fn http_decision_answer(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_ref): AxumPath<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     body: Result<Json<DecisionAnswerBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match http_device_async(&state, &headers, true).await {
@@ -5020,12 +5050,31 @@ pub(crate) async fn http_decision_answer(
             )
         }
     };
+    let card = body
+        .prompt_id
+        .starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX);
+    let supervisor_id = match crate::remote::supervisor_api::merge_bot_ids(
+        query.get("supervisorId").cloned(),
+        body.supervisor_id.clone(),
+    ) {
+        Ok(supervisor_id) => supervisor_id,
+        Err(response) => return response,
+    };
+    let supervisor_id = supervisor_id.as_deref();
+    if card || supervisor_id.is_some() {
+        if let Err(response) = crate::remote::supervisor_api::require_hosted_bot_http(
+            &state,
+            supervisor_id,
+            crate::hub_runtime::AbsentBot::Hosted,
+        )
+        .await
+        {
+            return response;
+        }
+    }
     // A recovery card belongs to the scheduler, whichever computer its session is on, so it
     // is answered before the session ref is required to be local.
-    if body
-        .prompt_id
-        .starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX)
-    {
+    if card {
         let op = decision_answer_op(session_ref.clone(), body);
         let result = recovery_card_answer(&op).await.unwrap_or_else(|| {
             Err(reference_chat_scope(
@@ -5654,6 +5703,7 @@ mod tests {
                 screen_revision: revision.to_string(),
                 option_index: 0,
                 request_id: None,
+                supervisor_id: None,
             };
             decision_answer_op(session_id.to_string(), body)
         };

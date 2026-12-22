@@ -241,6 +241,15 @@ impl AgentControlOp {
         }
     }
 
+    /// Whether an accepted op changed a pane or stored state; the rest only read.
+    pub fn mutates(&self) -> bool {
+        self.is_input_mutation()
+            || matches!(self, Self::Acknowledge { .. })
+            || self
+                .team_machine_op()
+                .is_some_and(TeamMachineOp::is_state_mutation)
+    }
+
     pub fn mutation_request_id(&self) -> Option<String> {
         let id = match self {
             Self::Send { request_id, .. }

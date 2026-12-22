@@ -392,7 +392,11 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
             .to_holder_host(host)
             .map_err(|code| unmapped(code, host))
     };
-    let bot = Some(crate::hub_runtime::hosted_bot_or_default().to_string());
+    let bot = Some(
+        super::chat_outbox::bound_bot()
+            .unwrap_or_else(crate::hub_runtime::hosted_bot_or_default)
+            .to_string(),
+    );
     Ok(match call {
         HolderCall::Read(request) => Operation::SupervisorRead {
             request,

@@ -2000,3 +2000,158 @@ fn a_serving_answer_for_another_bot_than_the_opened_one_is_refused() {
         Some(SUPERVISOR_NOT_HOSTED)
     );
 }
+
+#[tokio::test]
+async fn a_start_waits_for_a_hub_transition_under_way() {
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let running = tokio::sync::Mutex::new(None);
+    // A refusing lease answers without any I/O, so only the transition lock can hold the start.
+    let lease = FakeLease::new(false, false);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let switching = HUB_TRANSITION.lock().await;
+    let start = gated_start(&running, &pool, Some(&lease as &dyn LeaseGate), || {
+        counting_spawn(&calls)
+    });
+    tokio::pin!(start);
+
+    assert!(futures_util::poll!(start.as_mut()).is_pending());
+    drop(switching);
+    assert!(start.await.is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_switch_publishes_the_final_checkpoint_before_releasing_the_lease() {
+    let running = tokio::sync::Mutex::new(None);
+    let order = std::sync::Mutex::new(Vec::new());
+
+    stand_down_then_release(
+        &running,
+        || async {
+            order.lock().unwrap().push("publish");
+            Ok("checkpoint".to_owned())
+        },
+        || async {
+            order.lock().unwrap().push("release");
+            true
+        },
+    )
+    .await;
+
+    assert_eq!(*order.lock().unwrap(), ["publish", "release"]);
+}
+
+#[test]
+fn an_unhosted_or_switched_daemon_refuses_the_mcp_process() {
+    let reply = crate::daemon::protocol::DaemonResponse::Error {
+        message: "not hosted".to_owned(),
+        code: Some(SUPERVISOR_NOT_HOSTED.to_owned()),
+        details: None,
+    };
+    let role = crate::hub_runtime::mcp::role_of_answer(reply).expect("a refusal is an answer");
+
+    // Even without a lease client, where an unanswered role would keep serving.
+    let refusal = mcp_refusal(Some(&role), false).expect("refused");
+    assert_eq!(refusal.code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(
+        crate::hub_runtime::mcp::opened_bot().as_deref(),
+        hosted_state().bot().map(|bot| bot.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_request_admitted_before_a_switch_never_reaches_the_new_bots_hub() {
+    use ferryx_hub::supervisor_home::SupervisorId;
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| HostedBot::Bot(SupervisorId::parse(id).unwrap());
+    let prev = set_hosted_state_for_test(Some(bot("work")));
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let effects = CountingEffects::new();
+    let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    slot_set(&HUB_INPUTS, Some(inputs_of(&launch)));
+    let switching = HUB_TRANSITION.lock().await;
+
+    let request = with_admission(async {
+        require_hosted_bot_async(None, Some("work"), AbsentBot::Hosted)
+            .await
+            .expect("admitted while work is hosted");
+        ensure_open_with(false, counting_open(&launch, &opens, Ok(()))).await;
+        (supervisor_view().is_some(), admission_refusal())
+    });
+    tokio::pin!(request);
+    assert!(futures_util::poll!(request.as_mut()).is_pending());
+
+    // The switch: the other bot is hosted and its hub is published.
+    set_hosted_state(bot("ops"));
+    publish_hub(&launch, &Arc::default());
+    drop(switching);
+    let (reached_a_hub, refusal) = request.await;
+
+    assert!(!reached_a_hub);
+    assert_eq!(refusal.expect("refused").code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    slot_set(&HUB_INPUTS, None);
+    set_hosted_state_for_test(prev);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_goal_stays_a_success_when_the_switch_lands_before_the_re_read() {
+    use crate::daemon::protocol::{DaemonRequest, DaemonResponse, SupervisorGoalAction};
+    use ferryx_hub::supervisor_home::SupervisorId;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| HostedBot::Bot(SupervisorId::parse(id).unwrap());
+    let prev = set_hosted_state_for_test(Some(bot("work")));
+    let effects = CountingEffects::new();
+    let (launch, _control) = test_launch(lane_pool().await, HubConfig::default(), &effects);
+    publish_hub(&launch, &Arc::default());
+    let request = DaemonRequest::SupervisorGoal {
+        request: SupervisorGoalAction::Set {
+            lane_key: "ledger".into(),
+            requirements: vec![ferryx_hub::goals::contract::RequirementSpec {
+                id: "r1".into(),
+                text: "result.txt contains READY".into(),
+                verifier: "check r1".into(),
+            }],
+            mode: None,
+            turn_limit: None,
+        },
+        supervisor_id: Some("work".into()),
+    };
+    let mut frame = serde_json::to_value(&request).unwrap();
+    if let Some(token) = launch.server.transport_token() {
+        frame["token"] = token.into();
+    }
+    let (client, server_side) = tokio::net::UnixStream::pair().unwrap();
+    switch_at("committed", bot("ops"));
+    let serving = tokio::spawn(Arc::clone(&launch.server).handle_unix_client(server_side));
+    let (read_half, mut write_half) = client.into_split();
+    write_half
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::io::BufReader::new(read_half).read_line(&mut line),
+    )
+    .await
+    .expect("bounded reply")
+    .unwrap();
+    serving.abort();
+
+    let reply: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+    assert!(
+        matches!(reply, DaemonResponse::SupervisorGoalOk { .. }),
+        "the committed change is reported as done: {reply:?}"
+    );
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    slot_set(&HUB_INPUTS, None);
+    set_hosted_state_for_test(prev);
+}

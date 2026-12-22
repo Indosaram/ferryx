@@ -2102,6 +2102,29 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
             "/api/v1/supervisor/converse",
             r#"{"text":"hi","mentions":[],"requestId":"r1","supervisorId":"ops"}"#,
         ),
+        ("/api/v1/supervisor/observe?supervisorId=ops", r#"{}"#),
+        (
+            "/api/v1/supervisor/lane-lifecycle?supervisorId=ops",
+            r#"{"operation":"read"}"#,
+        ),
+        ("/api/v1/supervisor/actions/1/undo?supervisorId=ops", ""),
+        ("/api/v1/supervisor/adopt-all?supervisorId=ops", ""),
+        (
+            "/api/v1/supervisor/adopt-archived?supervisorId=ops",
+            r#"{}"#,
+        ),
+        (
+            "/api/v1/supervisor/release-to?supervisorId=ops",
+            r#"{"targetMachineId":"mach-b"}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer?supervisorId=ops",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":"ops"}"#,
+        ),
     ] {
         let (status, _, answer) = gateway.post_to(path, &token, body).await;
         assert_eq!(status, 409, "{path} {body}: {answer}");
@@ -2110,6 +2133,37 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
             crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
             "{path}"
         );
+    }
+
+    // An explicit null and two different ids are refused outright.
+    for (path, body) in [
+        (
+            "/api/v1/supervisor/pause",
+            r#"{"paused":true,"supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/adopt-archived",
+            r#"{"supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/release-to",
+            r#"{"targetMachineId":"mach-b","supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/pause?supervisorId=work",
+            r#"{"paused":true,"supervisorId":"ops"}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer?supervisorId=work",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":"ops"}"#,
+        ),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &token, body).await;
+        assert_eq!(status, 400, "{path} {body}: {answer}");
     }
 
     for (path, body) in [
@@ -2152,82 +2206,83 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
 }
 
 #[tokio::test]
-async fn snapshot_refusal_re_resolves_holder_and_succeeds_via_peer_read() {
+async fn a_route_that_loses_its_bot_answers_not_hosted_and_a_default_host_refuses_work() {
     let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
-    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
-    let default_bot = ferryx_hub::supervisor_home::SupervisorId::default();
-    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(
-        crate::hub_runtime::HostedBot::Bot(work),
-    ));
-    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
-        &default_bot,
-        Some(crate::remote::protocol::SupervisorBotHolder {
-            machine_id: "mach-stale".into(),
-            label: Some("Stale".into()),
-            fence: 1,
-            expires_in_secs: 60,
-        }),
-    );
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
 
-    let work_gateway = Gateway::start().await;
-    let token = work_gateway.authorized_machine_token();
-    let (status, _, refusal) = work_gateway
-        .get("/api/v1/supervisor?supervisorId=default", &token)
+    crate::hub_runtime::switch_at("admitted", bot("ops"));
+    let (status, _, lost) = gateway
+        .get("/api/v1/supervisor/setup?supervisorId=work", &token)
         .await;
-    assert_eq!(status, 409, "{refusal}");
+    assert_eq!(status, 409, "{lost}");
     assert_eq!(
-        refusal["error"]["code"],
+        lost["error"]["code"],
         crate::hub_runtime::SUPERVISOR_NOT_HOSTED
     );
-    assert_eq!(refusal["error"]["details"]["holderMachineId"], "mach-stale");
 
-    // Client notes refusal so next lookup resolves the real holder of `default`.
-    assert!(crate::hub_runtime::HOLDER_LOOKUP
-        .note_refusal(&default_bot, crate::hub_runtime::SUPERVISOR_NOT_HOSTED));
-    assert!(crate::hub_runtime::HOLDER_LOOKUP
-        .cached(&default_bot)
-        .is_none());
-    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
-        &default_bot,
-        Some(crate::remote::protocol::SupervisorBotHolder {
-            machine_id: "mach-def".into(),
-            label: Some("Default Host".into()),
-            fence: 2,
-            expires_in_secs: 60,
-        }),
-    );
-    work_gateway.stop().await;
-
-    // Now talk to the machine hosting `default` via the existing peer/read route.
-    crate::hub_runtime::set_hosted_state_for_test(Some(crate::hub_runtime::HostedBot::Bot(
-        default_bot.clone(),
-    )));
-    let def_gateway = Gateway::start().await;
-    let peer_token = def_gateway.machine_peer_token("mach-work");
-    let (status, _, snap) = def_gateway
-        .post_to(
-            PEER_READ,
-            &peer_token,
-            r#"{"view":"snapshot","supervisorId":"default"}"#,
-        )
-        .await;
-    assert_eq!(status, 200, "{snap}");
-
-    // Same peer/read route targeting `work` on the `default` host is refused SUPERVISOR_NOT_HOSTED.
-    let (status, _, wrong_bot) = def_gateway
+    crate::hub_runtime::set_hosted_state_for_test(Some(bot("default")));
+    let peer_token = gateway.machine_peer_token("mach-standby");
+    let (status, _, refused) = gateway
         .post_to(
             PEER_READ,
             &peer_token,
             r#"{"view":"snapshot","supervisorId":"work"}"#,
         )
         .await;
-    assert_eq!(status, 409, "{wrong_bot}");
+    assert_eq!(status, 409, "{refused}");
     assert_eq!(
-        wrong_bot["error"]["code"],
+        refused["error"]["code"],
         crate::hub_runtime::SUPERVISOR_NOT_HOSTED
     );
-
-    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&default_bot, None);
     crate::hub_runtime::set_hosted_state_for_test(prev);
-    def_gateway.stop().await;
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_over_http_and_to_a_peer() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+    let peer_token = gateway.machine_peer_token("mach-standby");
+
+    for (path, peer_view) in [
+        ("/api/v1/supervisor?supervisorId=work", None),
+        ("/api/v1/supervisor/panel?supervisorId=work", None),
+        (PEER_READ, Some("snapshot")),
+        (PEER_READ, Some("panel")),
+    ] {
+        crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+        crate::hub_runtime::switch_at("admitted", bot("ops"));
+        let (status, _, answer) = match peer_view {
+            Some(view) => {
+                let body = format!(r#"{{"view":"{view}","supervisorId":"work"}}"#);
+                gateway.post_to(path, &peer_token, &body).await
+            }
+            None => gateway.get(path, &token).await,
+        };
+        assert_eq!(status, 409, "{path} {peer_view:?}: {answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+        );
+        assert!(
+            answer.get("hub").is_none() && answer.get("log").is_none(),
+            "{answer}"
+        );
+    }
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
 }

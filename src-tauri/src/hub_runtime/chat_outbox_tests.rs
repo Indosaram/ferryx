@@ -242,7 +242,8 @@ fn outbox_paths_are_isolated_per_bot_and_unreachable_is_not_transient() {
         ferryx_hub::holder::SUPERVISOR_HOLDER_UNREACHABLE,
         "unreachable"
     )));
-    assert!(!transient(&RequestFailure::new(
+    // A holder that switched bots keeps the send queued for the bot's new holder.
+    assert!(transient(&RequestFailure::new(
         ferryx_hub::holder::SUPERVISOR_NOT_HOSTED,
         "not hosted"
     )));

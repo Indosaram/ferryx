@@ -300,6 +300,7 @@ pub(super) async fn publish_checkpoint_naming(
     launch: &HubLaunch,
 ) -> Result<(String, bool), String> {
     use crate::supervisor_checkpoint as cp;
+    // Only a switch renames the hosted bot, after this generation ends: one bot for the export.
     let dir = cp::checkpoint_dir().ok_or("the Ferryx data directory cannot be resolved")?;
     let machine_id = lease_machine_id().await;
     let tmp = dir.join(format!(".export-{}.partial", uuid::Uuid::new_v4().simple()));
@@ -315,7 +316,7 @@ pub(super) async fn publish_checkpoint_naming(
     request.env_file = ferryx_hub::hub_env::env_file_path();
     request.memory_root =
         ferryx_hub::hub_env::home_dir().map(|home| home.join(".omo").join("memory").join("agents"));
-    let hosted_bot = match super::read_hosted_bot().await {
+    let hosted_bot = match super::hosted_state() {
         super::HostedBot::Bot(bot) => bot,
         super::HostedBot::Unhosted => {
             return Err("this machine hosts no supervisor bot".to_owned());

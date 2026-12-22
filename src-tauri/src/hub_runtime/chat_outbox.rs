@@ -468,13 +468,32 @@ pub(crate) async fn serve(route: &ChatRoute<'_>, op: ChatOp) -> Result<Value, Re
     }
 }
 
+tokio::task_local! {
+    /// The bot a delivery pass is bound to: its outbox, holder stamp and generation.
+    static BOUND_BOT: ferryx_hub::supervisor_home::SupervisorId;
+}
+
+/// The bot the current delivery pass is bound to, `None` outside one.
+pub(super) fn bound_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
+    BOUND_BOT.try_with(Clone::clone).ok()
+}
+
+/// Whether the bound bot (if any) is still the hosted one.
+pub(super) fn bound_bot_is_hosted() -> bool {
+    bound_bot().is_none_or(|bot| super::hosted_state().bot() == Some(&bot))
+}
+
+/// [`drain`] of `bot`'s outbox, stopping as soon as `bot` is no longer hosted.
+pub(crate) async fn drain_for(
+    route: &ChatRoute<'_>,
+    bot: ferryx_hub::supervisor_home::SupervisorId,
+) -> Result<Vec<(String, Delivery)>, RequestFailure> {
+    BOUND_BOT.scope(bot, drain(route)).await
+}
+
 /// A refusal that says nothing about the send itself: the holder could not take it now.
 fn transient(failure: &RequestFailure) -> bool {
-    if matches!(
-        failure.code.as_str(),
-        ferryx_hub::holder::SUPERVISOR_HOLDER_UNREACHABLE
-            | ferryx_hub::holder::SUPERVISOR_NOT_HOSTED
-    ) {
+    if failure.code == ferryx_hub::holder::SUPERVISOR_HOLDER_UNREACHABLE {
         return false;
     }
     matches!(
@@ -483,6 +502,8 @@ fn transient(failure: &RequestFailure) -> bool {
             | "INVENTORY_INCOMPLETE"
             | ops::SUPERVISOR_STANDBY
             | ops::TURN_IN_PROGRESS
+            // The holder switched bots: the send waits for the bot's new holder, one try per pass.
+            | ferryx_hub::holder::SUPERVISOR_NOT_HOSTED
             | ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED
             | ferryx_hub::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED
             | ferryx_hub::supervisor::request::MEMORY_UNAVAILABLE
@@ -517,9 +538,16 @@ pub(crate) async fn drain(
     route: &ChatRoute<'_>,
 ) -> Result<Vec<(String, Delivery)>, RequestFailure> {
     let mut done = Vec::new();
-    while let Some(record) = route.outbox.head().await? {
+    while bound_bot_is_hosted() {
+        let Some(record) = route.outbox.head().await? else {
+            break;
+        };
         let request_id = record.entry.request_id.clone();
-        let (delivery, change) = match attempt(route, &record).await {
+        let answer = attempt(route, &record).await;
+        if let (Err(failure), Some(bot)) = (&answer, bound_bot()) {
+            super::HOLDER_LOOKUP.note_refusal(&bot, &failure.code);
+        }
+        let (delivery, change) = match answer {
             Ok(_) => (Delivery::Delivered, None),
             Err(failure) if transient(&failure) => (
                 Delivery::Waiting(failure.message.clone()),
@@ -557,12 +585,13 @@ pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::Jo
             let Some(state) = gateway.upgrade() else {
                 return;
             };
-            let active_outbox = super::hosted_state().bot().and_then(daemon_outbox_for);
-            if let Some(outbox) = active_outbox {
+            let bot = super::hosted_state().bot().cloned();
+            let active_outbox = bot.as_ref().and_then(daemon_outbox_for);
+            if let (Some(outbox), Some(bot)) = (active_outbox, bot) {
                 let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
                 let machine_id = super::lease_machine_id().await;
                 let route = super::chat_dispatch::ChatRoute::daemon(outbox, machine_id, &events);
-                match drain(&route).await {
+                match drain_for(&route, bot).await {
                     Ok(done) if !done.is_empty() => {
                         tracing::debug!(attempts = done.len(), "supervisor chat outbox pass")
                     }
