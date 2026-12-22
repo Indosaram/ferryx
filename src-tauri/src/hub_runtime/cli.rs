@@ -757,7 +757,8 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
                     return 2;
                 }
             };
-            if let Some(refusal) = claim_telegram_token(Some(ferryx_hub::usage::sha256_hex(token))) {
+            if let Some(refusal) = claim_telegram_token(Some(ferryx_hub::usage::sha256_hex(token)))
+            {
                 eprintln!("{refusal}; nothing was stored");
                 return 2;
             }

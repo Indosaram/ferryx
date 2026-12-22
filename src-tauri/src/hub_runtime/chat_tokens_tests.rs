@@ -134,9 +134,7 @@ impl LeaseTransport for Relay {
         .unwrap();
         let (outcome, conflict) = match result {
             Ok(()) => (SupervisorBotOutcome::Ok, None),
-            Err(BotError::TokenInUse(conflict)) => {
-                (SupervisorBotOutcome::Refused, Some(conflict))
-            }
+            Err(BotError::TokenInUse(conflict)) => (SupervisorBotOutcome::Refused, Some(conflict)),
             Err(error) => panic!("claim: {error}"),
         };
         Ok(SupervisorBotAck {
@@ -207,7 +205,11 @@ async fn changing_or_removing_a_token_frees_it_and_the_same_bot_may_claim_it_aga
     let old = [("SLACK_BOT_TOKEN", "xoxb-old")];
     let new = [("SLACK_BOT_TOKEN", "xoxb-new")];
     relay.arm(relay.check(&default, &old)).await;
-    assert!(relay.arm(relay.check(&default, &old)).await.all().is_empty());
+    assert!(relay
+        .arm(relay.check(&default, &old))
+        .await
+        .all()
+        .is_empty());
     relay.arm(relay.check(&default, &new)).await;
     assert!(relay.arm(relay.check(&work, &old)).await.all().is_empty());
     relay.arm(relay.check(&default, &[])).await;
@@ -270,7 +272,10 @@ async fn an_unreachable_relay_opens_only_the_last_confirmed_tokens_until_it_answ
         .await
         .expect("opens once the relay answers")
         .unwrap();
-    tokio::time::timeout(BOUND, enforcing).await.unwrap().unwrap();
+    tokio::time::timeout(BOUND, enforcing)
+        .await
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(BOUND, waiting).await.unwrap().unwrap();
 }
 

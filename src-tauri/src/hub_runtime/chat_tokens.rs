@@ -15,11 +15,11 @@ use ferryx_hub::usage::sha256_hex;
 use serde_json::{json, Value};
 
 use crate::daemon::supervisor_lease_client::LeaseTransport;
-use crate::remote::relay_client::LeaseCallError;
 use crate::remote::protocol::{
     SupervisorBotOutcome, SupervisorBotRequest, SupervisorTokenClaim, SupervisorTokenConflict,
     SupervisorTokenFingerprint,
 };
+use crate::remote::relay_client::LeaseCallError;
 use crate::remote::state::RemoteGatewayState;
 
 const CACHE_FILE: &str = "token-claims.json";
@@ -45,10 +45,7 @@ fn configured_fingerprints(lookup: impl Fn(&str) -> Option<String>) -> Fingerpri
             chat_gate::DISCORD,
             lookup("DISCORD_BOT_TOKEN").or_else(|| lookup("DISCORD_TOKEN")),
         ),
-        (
-            chat_gate::TELEGRAM,
-            lookup("FERRYX_HUB_TELEGRAM_TOKEN"),
-        ),
+        (chat_gate::TELEGRAM, lookup("FERRYX_HUB_TELEGRAM_TOKEN")),
     ]
     .into_iter()
     .filter_map(|(platform, token)| Some(fingerprint(platform, sha256_hex(&token?))))
@@ -245,10 +242,12 @@ impl Check {
                 return;
             }
             let session_changed = async {
-                match session.as_mut() {
-                    Some(session) if session.changed().await.is_ok() => {}
-                    _ => std::future::pending().await,
+                if let Some(session) = session.as_mut() {
+                    if session.changed().await.is_ok() {
+                        return;
+                    }
                 }
+                std::future::pending::<()>().await;
             };
             tokio::select! {
                 () = session_changed => {}

@@ -135,13 +135,15 @@ fn telegram_setup_stores_the_token_as_a_hub_secret_and_the_owner_in_the_env_file
     let work_path = store_telegram_token(fake, home.path(), &work).unwrap();
     assert_eq!(
         work_path,
-        home.path().join(".ferryx/hubs/work/secrets/telegram-bot-token")
+        home.path()
+            .join(".ferryx/hubs/work/secrets/telegram-bot-token")
     );
     assert!(!home
         .path()
         .join(".ferryx/hub/secrets/telegram-bot-token")
         .exists());
-    let path = store_telegram_token(&format!(" {fake}\n"), home.path(), &Default::default()).unwrap();
+    let path =
+        store_telegram_token(&format!(" {fake}\n"), home.path(), &Default::default()).unwrap();
     assert_eq!(
         path,
         home.path().join(".ferryx/hub/secrets/telegram-bot-token")

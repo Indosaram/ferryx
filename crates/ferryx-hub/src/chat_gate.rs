@@ -107,7 +107,10 @@ mod tests {
         };
         assert_eq!(read("SLACK_BOT_TOKEN"), None);
         assert_eq!(read("SLACK_APP_TOKEN"), None);
-        assert_eq!(read("FERRYX_HUB_TELEGRAM_TOKEN").as_deref(), Some("configured"));
+        assert_eq!(
+            read("FERRYX_HUB_TELEGRAM_TOKEN").as_deref(),
+            Some("configured")
+        );
         assert_eq!(read("OPENAI_API_KEY").as_deref(), Some("configured"));
     }
 
@@ -130,7 +133,10 @@ mod tests {
         assert!(running.try_recv().is_err(), "ran while withheld");
         gate.set(BTreeMap::new());
         let bound = std::time::Duration::from_secs(5);
-        tokio::time::timeout(bound, running.recv()).await.unwrap().unwrap();
+        tokio::time::timeout(bound, running.recv())
+            .await
+            .unwrap()
+            .unwrap();
         gate.set(in_use(SLACK));
         tokio::time::timeout(bound, task).await.unwrap().unwrap();
     }
