@@ -1696,7 +1696,8 @@ function assertNoRetiredPayload(appPath) {
 
 /**
  * The notarized FerryxMic HAL plug-in inside the app (scripts/drivers/stage-mic-drivers.mjs puts it
- * there). finalizeMacosBundle leaves its signature alone and only verifies it.
+ * there). finalizeMacosBundle leaves its signature alone and only verifies it, and refuses a
+ * Developer ID release without it.
  */
 const MAC_MIC_DRIVER = "Contents/Resources/drivers/macos/FerryxMic.driver";
 
@@ -1732,6 +1733,18 @@ export function finalizeMacosBundle({
   const bundleEntitlements = recordedEntitlements && recordedEntitlements.trim() !== "" ? entitlements : null;
 
   assertNoRetiredPayload(appPath);
+
+  // Ad-hoc identities ('-' and nothing else) and unsigned builds are never distributed, so only a
+  // Developer ID release must carry the driver and a notarization ticket.
+  const isDistributable = Boolean(signingIdentity) && signingIdentity !== "-";
+  const micDriver = join(appPath, MAC_MIC_DRIVER);
+  if (isDistributable && !existsSync(micDriver)) {
+    throw new Error(
+      `Refusing to produce a macOS release without the virtual microphone driver: ${micDriver} is missing. ` +
+        "Put the signed package in src-tauri/resources/drivers/macos/signed (scripts/drivers/build-macos-mic.sh) " +
+        "and rebuild the app",
+    );
+  }
 
   // Re-sign inside-out: the loose Mach-O files, the nested helper bundles, and finally the outer
   // app, so the seal covers every byte written above (a later write to any file is what
@@ -1769,7 +1782,6 @@ export function finalizeMacosBundle({
 
   // The FerryxMic driver keeps the Developer ID seal and stapled ticket build-macos-mic.sh gave
   // it: install.sh copies it out of the app, where it must verify on its own.
-  const micDriver = join(appPath, MAC_MIC_DRIVER);
   if (signingIdentity && existsSync(micDriver)) {
     exec("codesign", ["--verify", "--strict", "--deep", micDriver]);
   }
@@ -1796,10 +1808,8 @@ export function finalizeMacosBundle({
 
   // A signed-but-unnotarized macOS build is rejected by Gatekeeper on end-user machines
   // ("Unnotarized Developer ID"), and the updater tar/DMG then ship without a ticket: a green
-  // build whose artifacts are unusable. Ad-hoc identities ('-' and nothing else) mark bundles
-  // that are never distributed -- the daemon-lifetime QA harness and the test fixtures -- so they
-  // keep sealing without a submission; a real Developer ID may not.
-  const isDistributable = Boolean(signingIdentity) && signingIdentity !== "-";
+  // build whose artifacts are unusable. Ad-hoc bundles -- the daemon-lifetime QA harness and the
+  // test fixtures -- keep sealing without a submission; a real Developer ID may not.
   if (approveNotarization && !notaryProfile) {
     throw new Error(
       "approveNotarization is set but no notaryProfile is configured for this host; " +

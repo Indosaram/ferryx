@@ -1205,13 +1205,16 @@ build and `release-macos-prebuilt.sh`). It empties
 - its `sourceTree` equals `git rev-parse HEAD:drivers/windows/FerryxMic` (Windows) or
   `HEAD:drivers/macos` (macOS), so a driver source change needs a new signing round;
 - the OS check passes: Windows `Get-AuthenticodeSignature` Valid with signer
-  `CN=Microsoft Windows Hardware Compatibility Publisher` on the `.cat` and `.sys`; macOS
-  `codesign --verify --strict --deep`, a Developer ID Application authority, the hardened runtime
-  and `xcrun stapler validate`.
+  `CN=Microsoft Windows Hardware Compatibility Publisher` on the `.cat` and `.sys`, and the
+  `.inf` and `.sys` are members of that signed catalog (`signtool verify /pa /c`); macOS
+  `codesign --verify --strict --deep`, a Developer ID Application authority, the hardened runtime,
+  `xcrun stapler validate` and the installer's own requirement
+  (`src-tauri/src/ipc/remote_desktop_host_mic.sh verify`, which pins the signing team).
 
 No signed package: the build logs that it omits the driver and the host shows the virtual
-microphone as unavailable (`host_unsupported`). A package that is present but fails any check
-stops the build. The signed packages are committed (they are Microsoft- or Apple-signed binaries,
+microphone as unavailable (`host_unsupported`). The exception is a Developer ID macOS release:
+its finalize step refuses an app without the driver (local, debug and ad-hoc builds, Windows and
+Linux are unaffected). A package that is present but fails any check stops the build. The signed packages are committed (they are Microsoft- or Apple-signed binaries,
 not secrets); certificates, thumbprints and API secrets never are. The MSIX (Microsoft Store)
 build never includes the driver: the Store edition is a viewer only and its manifest declares
 `<DeviceCapability Name="microphone" />` for the viewer's microphone.
