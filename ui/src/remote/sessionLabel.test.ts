@@ -8,6 +8,14 @@ describe("sessionLabel", () => {
     expect(sessionLabel({ title: "bun dev", foreground: { name: "zsh", shell: true } })).toBe("bun dev");
   });
 
+  it("drops maho code's own name from its titles", () => {
+    expect(sessionLabel({ title: "maho code - Fix the login bug", agentType: "maho" })).toBe("Fix the login bug");
+  });
+
+  it("names a pane by its agent, not by the shell wrapper Ferryx started it with", () => {
+    expect(sessionLabel({ agentType: "maho", foreground: { name: 'sh shell="$1";', shell: true }, cwd: "." }, "main")).toBe("Maho");
+  });
+
   it("names an agent session by its first prompt when its title only names the agent", () => {
     expect(sessionLabel({ title: "⠋ Claude Code", agentType: "claude", threadTitle: "add a retry to the uploader" }))
       .toBe("add a retry to the uploader");
