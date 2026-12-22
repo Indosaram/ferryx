@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const SCRIPTS = import.meta.dir;
 const PREFLIGHT_LIB = join(SCRIPTS, "lib", "gate-preflight.sh");
@@ -373,4 +373,79 @@ test("ci-native-tests runs full gate across split-crates.txt and fails naming mi
   });
   expect(r3.code).not.toBe(0);
   expect(r3.err).toContain("crates/missing-crate/Cargo.toml");
+});
+
+const age = path => utimesSync(path, new Date("2020-01-01"), new Date("2020-01-01"));
+const touched = path => statSync(path).mtimeMs > Date.parse("2021-01-01");
+
+function makeCheckout(root, name, outsideDep) {
+  const repo = join(root, name);
+  const files = {
+    main: "src-tauri/src/main.rs",
+    vendored: "src-tauri/vendor/pp/src/lib.rs",
+    direct: "crates/ext/src/lib.rs",
+  };
+  for (const rel of Object.values(files)) {
+    mkdirSync(dirname(join(repo, rel)), { recursive: true });
+    writeFileSync(join(repo, rel), "");
+  }
+  const dep = outsideDep ? 'ext = { path = "../crates/ext" }\n' : "";
+  writeFileSync(join(repo, "src-tauri/Cargo.toml"), `[package]\nname = "app"\n[dependencies]\npp = { path = "vendor/pp" }\n${dep}[workspace]\n`);
+  writeFileSync(join(repo, "src-tauri/vendor/pp/Cargo.toml"), '[package]\nname = "pp"\n');
+  writeFileSync(join(repo, "crates/ext/Cargo.toml"), '[package]\nname = "ext"\n[workspace]\n');
+  git(repo, ["init", "-q"]);
+  const at = rel => join(repo, files[rel]);
+  return { repo, at, ageAll: () => Object.keys(files).forEach(k => age(at(k))) };
+}
+
+for (const noPreflight of ["0", "1"]) {
+  test(`a shared target recompiles in-root crates when the checkout changes (no-preflight=${noPreflight})`, async () => {
+    const { root, bin, log } = makeFixtureRepo("shared-target");
+    const a = makeCheckout(root, "A", true);
+    const b = makeCheckout(root, "B", true);
+    const target = join(root, "target");
+    const run = (checkout, command, extra = {}) => {
+      checkout.ageAll();
+      return runBash(`. '${PREFLIGHT_LIB}' && fx_preflight_install_shim && ${command}`, checkout.repo, {
+        PATH: `${bin}:${process.env.PATH}`,
+        CARGO_CALL_LOG: log,
+        CARGO_TARGET_DIR: target,
+        FERRYX_NO_PREFLIGHT: noPreflight,
+        ...extra,
+      });
+    };
+    const build = "cargo build --manifest-path src-tauri/Cargo.toml";
+
+    expect((await run(a, build)).code).toBe(0);
+    await run(b, build);
+    expect(touched(b.at("vendored"))).toBe(true);
+    expect(touched(b.at("main"))).toBe(false);
+
+    await run(b, "cd src-tauri && cargo build");
+    expect(touched(b.at("vendored"))).toBe(false);
+
+    await run(a, "cargo test --manifest-path src-tauri/Cargo.toml", { FAKE_TEST_EXIT: "7" });
+    await run(a, build);
+    expect(touched(a.at("vendored"))).toBe(true);
+
+    await run(a, build, { CARGO_TARGET_DIR: join(root, "other-target") });
+    expect(touched(a.at("vendored"))).toBe(true);
+
+    await run(a, "cd crates/ext && cargo build");
+    await run(b, "cargo build --manifest-path crates/ext/Cargo.toml");
+    expect(touched(b.at("direct"))).toBe(true);
+  });
+}
+
+test("a src-tauri without dependencies outside its root also recompiles its root package", async () => {
+  const { root, bin, log } = makeFixtureRepo("in-root");
+  const b = makeCheckout(root, "B", false);
+  b.ageAll();
+  const r = await runBash(`. '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo build --manifest-path src-tauri/Cargo.toml`, b.repo, {
+    PATH: `${bin}:${process.env.PATH}`,
+    CARGO_CALL_LOG: log,
+    CARGO_TARGET_DIR: join(root, "target"),
+  });
+  expect(r.code).toBe(0);
+  expect(touched(b.at("main"))).toBe(true);
 });

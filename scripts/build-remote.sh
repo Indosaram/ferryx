@@ -295,7 +295,7 @@ if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; t
 fi
 
 gate_preflight=""
-if [ "$no_preflight" != "1" ] && [ -f "$HERE/lib/gate-preflight.sh" ]; then
+if [ -f "$HERE/lib/gate-preflight.sh" ]; then
   if [ -f "$HERE/lib/split-crates.sh" ]; then
     gate_preflight=$(cat "$HERE/lib/split-crates.sh"; echo; cat "$HERE/lib/gate-preflight.sh")
   else
@@ -304,6 +304,9 @@ if [ "$no_preflight" != "1" ] && [ -f "$HERE/lib/gate-preflight.sh" ]; then
 fi
 
 preflight_env=""
+if [ "$no_preflight" = "1" ]; then
+  preflight_env="export FERRYX_NO_PREFLIGHT=1; "
+fi
 if [ -n "${FERRYX_PREFLIGHT_CHECK:-}" ]; then
   preflight_env="${preflight_env}export FERRYX_PREFLIGHT_CHECK=$(fx_shquote "$FERRYX_PREFLIGHT_CHECK"); "
 fi

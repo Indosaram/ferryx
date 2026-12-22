@@ -192,6 +192,97 @@ EOF
   return 0
 }
 
+# Cargo decides freshness by mtime. In a shared target, two checkouts that give a crate the same
+# metadata hash (a path crate inside its workspace root) would otherwise link each other's build.
+# The target records which checkout last built each workspace; when that differs, the in-root
+# sources are touched so cargo recompiles them. The record is removed before the build and written
+# only after it succeeds, so a failed or killed build never claims anything.
+fx_checkout_workspace_root() {
+  local d="$1" top="$1"
+  while [ -n "$d" ] && [ "$d" != "/" ]; do
+    if [ -f "$d/Cargo.toml" ] && grep -q '^\[workspace' "$d/Cargo.toml"; then
+      top="$d"
+      break
+    fi
+    d=$(dirname "$d")
+  done
+  printf '%s\n' "$top"
+}
+
+fx_checkout_touch() {
+  local root="$1" rel="$2" tdir="$3" m
+  # src-tauri's own package depends on crates outside its root, so its hash already differs per
+  # checkout and keeps its incremental state; only the crates vendored inside the root collide.
+  if [ "$rel" = "src-tauri" ] && grep -Eq '^[^#]*path *= *"\.\./' "$root/Cargo.toml"; then
+    find "$root" -mindepth 2 \( -name target -o -name node_modules -o -name .git -o -path "$tdir" \) -prune \
+      -o -name Cargo.toml -print | while IFS= read -r m; do
+      find "${m%/Cargo.toml}" \( -name target -o -name .git \) -prune -o -type f -exec touch -c {} + || exit 1
+    done
+  else
+    find "$root" \( -name target -o -name node_modules -o -name .git -o -path "$tdir" \) -prune \
+      -o -type f -exec touch -c {} +
+  fi
+}
+
+fx_fresh_cargo() {
+  local real="$1" a prev="" sub="" manifest="" tdir="" wd="$PWD"
+  shift
+  for a in "$@"; do
+    case "$prev" in
+      --manifest-path) manifest="$a"; prev=""; continue ;;
+      --target-dir) tdir="$a"; prev=""; continue ;;
+      -C) wd=$(cd "$wd" && cd "$a" && pwd); prev=""; continue ;;
+      ?*) prev=""; continue ;;
+    esac
+    case "$a" in
+      --) break ;;
+      --manifest-path|--target-dir|-C|--config|--color|-Z) prev="$a" ;;
+      --manifest-path=*) manifest="${a#*=}" ;;
+      --target-dir=*) tdir="${a#*=}" ;;
+      +*|-*) ;;
+      *) [ -n "$sub" ] || sub="$a" ;;
+    esac
+  done
+  case "$sub" in
+    b|build|c|check|t|test|r|run|d|doc|bench|clippy|rustc|nextest) ;;
+    *) "$real" "$@"; return ;;
+  esac
+
+  if [ -z "$manifest" ]; then
+    manifest=$(fx_preflight_find_manifest "$wd") || { "$real" "$@"; return; }
+  elif [ "${manifest#/}" = "$manifest" ]; then
+    manifest="$wd/$manifest"
+  fi
+  [ -f "$manifest" ] || { "$real" "$@"; return; }
+
+  local root repo rel marker rc=0
+  root=$(cd "$(dirname "$manifest")" && pwd -P) || return 1
+  root=$(fx_checkout_workspace_root "$root")
+  repo=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || repo=$(dirname "$root")
+  rel=${root#"$repo"/}
+  [ "$rel" != "$root" ] || rel="."
+  tdir=${tdir:-${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$root/target}}}
+  [ "${tdir#/}" != "$tdir" ] || tdir="$wd/$tdir"
+  marker="$tdir/.fx-checkout.$(printf '%s' "$rel" | tr '/' '_')"
+
+  # A cargo started by the build or its tests must not touch sources mid-build.
+  case ":${FERRYX_CHECKOUT_HELD:-}:" in
+    *":$marker=$root:"*) "$real" "$@"; return ;;
+  esac
+  if [ "$(cat "$marker" 2>/dev/null)" != "$root" ]; then
+    fx_checkout_touch "$root" "$rel" "$tdir" || {
+      echo "preflight: could not touch sources under $root; refusing to build a possibly stale target" >&2
+      return 1
+    }
+  fi
+  rm -f "$marker"
+  FERRYX_CHECKOUT_HELD="${FERRYX_CHECKOUT_HELD:-}:$marker=$root" "$real" "$@" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    mkdir -p "$tdir" && printf '%s\n' "$root" >"$marker"
+  fi
+  return "$rc"
+}
+
 fx_preflight_cargo_wrapper() {
   local real_cargo
   real_cargo=$(fx_preflight_real_cargo "${FERRYX_PREFLIGHT_SHIM_DIR:-}")
@@ -200,8 +291,12 @@ fx_preflight_cargo_wrapper() {
     return 127
   fi
 
-  if [ "${FERRYX_NO_PREFLIGHT:-0}" = "1" ] || [ "${FERRYX_PREFLIGHT:-1}" = "0" ] || [ "${_FERRYX_IN_PREFLIGHT:-0}" = "1" ] || [ "$#" -eq 0 ]; then
-    exec "$real_cargo" "$@"
+  if [ "$#" -eq 0 ]; then
+    exec "$real_cargo"
+  fi
+  if [ "${FERRYX_NO_PREFLIGHT:-0}" = "1" ] || [ "${FERRYX_PREFLIGHT:-1}" = "0" ] || [ "${_FERRYX_IN_PREFLIGHT:-0}" = "1" ]; then
+    fx_fresh_cargo "$real_cargo" "$@"
+    exit
   fi
 
   local toolchain="" subcmd="" sub_subcmd="" workdir="$PWD"
@@ -379,19 +474,20 @@ fx_preflight_cargo_wrapper() {
   if [ "$has_help" -eq 1 ]; then
     exec "$real_cargo" "$@"
   fi
+  # Every non-preflight path below still goes through the checkout record.
 
   case "$subcmd" in
     test|clippy) ;;
-    nextest) [ "$sub_subcmd" = "run" ] || exec "$real_cargo" "$@" ;;
-    *) exec "$real_cargo" "$@" ;;
+    nextest) [ "$sub_subcmd" = "run" ] || { fx_fresh_cargo "$real_cargo" "$@"; exit; } ;;
+    *) fx_fresh_cargo "$real_cargo" "$@"; exit ;;
   esac
 
   if [ -z "$manifest" ]; then
-    manifest=$(fx_preflight_find_manifest "$workdir") || exec "$real_cargo" "$@"
+    manifest=$(fx_preflight_find_manifest "$workdir") || { fx_fresh_cargo "$real_cargo" "$@"; exit; }
   elif [ "${manifest#/}" = "$manifest" ]; then
     manifest="$workdir/$manifest"
   fi
-  [ -f "$manifest" ] || exec "$real_cargo" "$@"
+  [ -f "$manifest" ] || { fx_fresh_cargo "$real_cargo" "$@"; exit; }
   manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd)/$(basename "$manifest")"
 
   export _FERRYX_IN_PREFLIGHT=1
@@ -442,7 +538,7 @@ fx_preflight_cargo_wrapper() {
 
     local t0_chk t1_chk chk_rc=0
     t0_chk=$(date +%s)
-    "$real_cargo" "${final_check_args[@]}" || chk_rc=$?
+    fx_fresh_cargo "$real_cargo" "${final_check_args[@]}" || chk_rc=$?
     t1_chk=$(date +%s)
     if [ "$chk_rc" -ne 0 ]; then
       echo "preflight: cargo check failed (exit 11; cargo exited $chk_rc) in $((t1_chk - t0_chk))s" >&2
@@ -461,7 +557,7 @@ fx_preflight_cargo_wrapper() {
         [ ${#split_common_args[@]} -gt 0 ] && split_args+=(${split_common_args[@]+"${split_common_args[@]}"})
         chk_rc=0
         t0_chk=$(date +%s)
-        "$real_cargo" "${split_args[@]}" || chk_rc=$?
+        fx_fresh_cargo "$real_cargo" "${split_args[@]}" || chk_rc=$?
         t1_chk=$(date +%s)
         if [ "$chk_rc" -ne 0 ]; then
           echo "preflight: cargo check failed (exit 11; split manifest $rel exited $chk_rc) in $((t1_chk - t0_chk))s" >&2
@@ -477,7 +573,7 @@ EOF
   unset _FERRYX_IN_PREFLIGHT
   if [ "$subcmd" = "test" ] && [ "$has_named_target" -eq 0 ] && [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
     local test_rc=0 split_rc=0
-    "$real_cargo" "$@" || test_rc=$?
+    fx_fresh_cargo "$real_cargo" "$@" || test_rc=$?
     if [ "$test_rc" -ne 0 ]; then
       exit "$test_rc"
     fi
@@ -493,7 +589,7 @@ EOF
       [ ${#pre_filter_args[@]} -gt 0 ] && split_run_args+=(${pre_filter_args[@]+"${pre_filter_args[@]}"})
       [ ${#test_bin_args[@]} -gt 0 ] && split_run_args+=(-- ${test_bin_args[@]+"${test_bin_args[@]}"})
       split_rc=0
-      "$real_cargo" "${split_run_args[@]}" || split_rc=$?
+      fx_fresh_cargo "$real_cargo" "${split_run_args[@]}" || split_rc=$?
       if [ "$split_rc" -ne 0 ]; then
         exit "$split_rc"
       fi
@@ -502,7 +598,8 @@ $split_list
 EOF
     exit 0
   fi
-  exec "$real_cargo" "$@"
+  fx_fresh_cargo "$real_cargo" "$@"
+  exit
 }
 
 fx_preflight_early_fmt() {
@@ -535,9 +632,8 @@ fx_preflight_early_fmt() {
   return 0
 }
 
+# Installed even without preflight: the wrapper also keeps shared targets fresh.
 fx_preflight_install_shim() {
-  [ "${FERRYX_NO_PREFLIGHT:-0}" = "1" ] && return 0
-  [ "${FERRYX_PREFLIGHT:-1}" = "0" ] && return 0
   local shim_dir lib_file
   shim_dir=$(mktemp -d 2>/dev/null || mktemp -d -t fx-preflight) || return 1
   lib_file="$shim_dir/gate-preflight.sh"
@@ -548,6 +644,9 @@ fx_preflight_install_shim() {
     fx_preflight_changed_manifests
     fx_preflight_check_one_fmt
     fx_preflight_run_fmt
+    fx_checkout_workspace_root
+    fx_checkout_touch
+    fx_fresh_cargo
     fx_preflight_cargo_wrapper
   )
   if command -v fx_split_crates_list >/dev/null 2>&1; then
