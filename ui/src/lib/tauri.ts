@@ -2095,10 +2095,6 @@ function getPageGeneration(): Promise<number> {
   return pageGenerationPromise;
 }
 
-if (isTauri()) {
-  void getPageGeneration().catch(() => undefined);
-}
-
 /** This page's own order of a backend write. clientSeq is taken synchronously before awaiting
  * the backend page generation so request order is preserved even across concurrent calls. */
 async function takePageStamp(): Promise<{ pageGeneration: number; clientSeq: number }> {
