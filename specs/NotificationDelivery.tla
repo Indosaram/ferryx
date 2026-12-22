@@ -43,6 +43,7 @@ CONSTANTS
     Primary,       \* the primary window label
     MaxSeq,        \* environment events are taken while allocated + pending sequences fit
     MaxMoves,      \* bound on ownership moves
+    TrustPollOrder, \* FALSE as shipped; TRUE stamps a command when it is first polled
     DeliveryLock   \* the fence serialises each pane's decision with its backend effect
 
 NoWin == "none"
@@ -275,14 +276,17 @@ LockFree(p) == ~DeliveryLock \/ lock[p] = 0
 
 \* The runtime first polls the command futures in any order.
 Poll(o) ==
-    /\ o.q = 0
+    /\ TrustPollOrder /\ o.q = 0
     /\ polls' = polls + 1
     /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.q = polls + 1]}
     /\ UNCHANGED <<envVars, coordVars, nextSeq, fenceVars, edge, flagVars>>
 
 \* cmd_notification_*: the fence sequence is the frontend's request order (o.s), not the poll
 \* order (o.q).
-Stamp(o) == o.s
+\* Claim and Settle already take operations in any order, which is every poll order; as shipped
+\* nothing reads that order, so it is only recorded when TrustPollOrder.
+Stamp(o) == IF TrustPollOrder THEN o.q ELSE o.s
+Polled(o) == ~TrustPollOrder \/ o.q # 0
 
 \* Any banner for the pane at least as new as the edge's dispatch discharges it: a later bell that
 \* overtakes a not-yet-delivered completion is what the user sees instead. Only the edge's own
@@ -293,7 +297,7 @@ Owes(p, o) == edge[p].owed # "none" /\ edge[p].s # 0 /\ o.s >= edge[p].s
 \* identical banner already on screen.
 Claim(o) ==
     /\ o.k = "D"
-    /\ o.ph = "issued" /\ o.q # 0
+    /\ o.ph = "issued" /\ Polled(o)
     /\ LockFree(o.p)
     /\ IF Stamp(o) <= Max(lastSub[o.p], lastWd[o.p])
        THEN /\ ops' = ops \ {o}
@@ -345,7 +349,7 @@ CloseBanners(p, s) ==
 \* The watermark uses the stamp; CloseBanners judges against the request (o.s).
 Settle(o) ==
     /\ o.k = "W"
-    /\ o.ph = "issued" /\ o.q # 0
+    /\ o.ph = "issued" /\ Polled(o)
     /\ LockFree(o.p)
     /\ IF lastSub[o.p] > Stamp(o)
        THEN /\ ops' = ops \ {o}
