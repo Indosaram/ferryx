@@ -1745,7 +1745,7 @@ function referenceChatReadQuery(
   params.set("ownerId", ownerId);
   params.set("epoch", epoch);
   params.set("backendSessionId", backendSessionId);
-  params.set("registryId", canonicalReferenceRegistryId(registryId));
+  params.set("registryId", registryId);
   const providerSessionId = target.providerSessionId;
   if (typeof providerSessionId === "string" && providerSessionId.trim().length > 0) {
     params.set("providerSessionId", providerSessionId);
@@ -1774,8 +1774,7 @@ async function readChatErrorCode(response: Response): Promise<string> {
   return chatStatusErrorCode(response.status);
 }
 
-/** One history read, bound to the target and the registry entry the pane runs. */
-async function readChatHistory(args: {
+type ChatHistoryReadArgs = {
   baseUrl: string;
   sessionId: string;
   token: string;
@@ -1786,11 +1785,39 @@ async function readChatHistory(args: {
   after?: ReferenceHistoryAnchor | null;
   signal?: AbortSignal;
   transport?: Pick<TunnelTransport, "fetchLike"> | null;
-}): Promise<
+};
+
+type ChatHistoryRead =
   | { kind: "page"; page: ReferenceHistoryPage; fence: ReferenceHistoryFence; fingerprints: readonly (string | null)[] }
   | { kind: "delta"; delta: Extract<import("./chat/referenceTypes").ReferenceHistoryDeltaResponse, { mode: "delta" }>; fence: ReferenceHistoryFence }
-  | { kind: "reset"; reason: import("./chat/referenceTypes").ReferenceHistoryResetReason; page: ReferenceHistoryPage; fence: ReferenceHistoryFence }
-> {
+  | { kind: "reset"; reason: import("./chat/referenceTypes").ReferenceHistoryResetReason; page: ReferenceHistoryPage; fence: ReferenceHistoryFence };
+
+/** Daemon incarnations that read an mhc transcript only under its reader's id (`omo`). */
+const readerIdOnlyHosts = new Set<string>();
+
+/**
+ * One history read, bound to the target and the registry entry the pane runs.
+ *
+ * The host lists models by running the CLI this id names, so mhc is read as `maho`: under the
+ * reader's id `omo` a computer without the omo CLI lists none. A host that does not know `maho`
+ * answers with plain scrollback and is read again under the reader's id.
+ */
+async function readChatHistory(args: ChatHistoryReadArgs): Promise<ChatHistoryRead> {
+  const readerId = canonicalReferenceRegistryId(args.registryId);
+  const { ownerId, epoch } = args.target.target;
+  const host = `${ownerId}\u0000${epoch}`;
+  const isMaho = readerId === "omo" && args.registryId.trim().toLowerCase() !== "omo";
+  if (!isMaho || readerIdOnlyHosts.has(host)) {
+    return fetchChatHistory({ ...args, registryId: readerId });
+  }
+  const read = await fetchChatHistory({ ...args, registryId: "maho" });
+  if (read.kind === "delta" || read.page.availability !== "scrollback") return read;
+  const retried = await fetchChatHistory({ ...args, registryId: readerId });
+  if (retried.kind === "delta" || retried.page.availability !== "scrollback") readerIdOnlyHosts.add(host);
+  return retried;
+}
+
+async function fetchChatHistory(args: ChatHistoryReadArgs): Promise<ChatHistoryRead> {
   const path = `${referenceChatRoute(args.sessionId, "history")}?${referenceChatReadQuery(
     args.target,
     args.registryId,
@@ -5679,7 +5706,7 @@ export const RemoteHostConnection: React.FC<{
     ): Promise<ReadonlySet<string>> => {
       const bearer = route.token;
       if (!bearer || files.length === 0) return new Set();
-      const query = referenceChatReadQuery({ target: target.target }, chatAgentTypeRef.current ?? "", undefined, null);
+      const query = referenceChatReadQuery({ target: target.target }, canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""), undefined, null);
       const answers = await Promise.all(
         files.map(async (file) => {
           const id = file.receipt.attachmentId;
@@ -5806,7 +5833,7 @@ export const RemoteHostConnection: React.FC<{
     const signal = chatLaneAbortRef.current.signal;
     const query = referenceChatReadQuery(
       { target: rehydrateTarget.target },
-      chatAgentTypeRef.current ?? "",
+      canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""),
       undefined,
       null,
     );
@@ -6239,7 +6266,7 @@ export const RemoteHostConnection: React.FC<{
         sessionId,
         token: bearer,
         target,
-        registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""),
+        registryId: chatAgentTypeRef.current ?? "",
         limit: CHAT_HISTORY_PAGE_LIMIT,
         cursor,
         signal,
@@ -6650,7 +6677,7 @@ export const RemoteHostConnection: React.FC<{
         if (!sessionId || !bearer) return false;
         const query = referenceChatReadQuery(
           { target },
-          chatAgentTypeRef.current ?? "",
+          canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""),
           undefined,
           null,
         );
@@ -6669,7 +6696,7 @@ export const RemoteHostConnection: React.FC<{
         const sessionId = chatSessionIdRef.current;
         const bearer = chatTokenRef.current;
         if (!sessionId || !bearer) return false;
-        const query = referenceChatReadQuery({ target }, chatAgentTypeRef.current ?? "", undefined, null);
+        const query = referenceChatReadQuery({ target }, canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""), undefined, null);
         try {
           const response = await remoteFetch(
             chatBaseUrlRef.current,
