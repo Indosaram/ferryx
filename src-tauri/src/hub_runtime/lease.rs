@@ -405,7 +405,15 @@ pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -
             HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE")
         }
     };
-    set_hosted_state(hosted.clone());
+    // The first read names a process's bot (CLI, MCP). After that only boot and a switch change
+    // it, so reading the file while a switch is under way never renames a running hub.
+    if HOSTED_BOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+    {
+        set_hosted_state(hosted.clone());
+    }
     hosted
 }
 

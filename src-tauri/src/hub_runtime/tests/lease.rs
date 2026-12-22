@@ -2000,3 +2000,61 @@ fn a_serving_answer_for_another_bot_than_the_opened_one_is_refused() {
         Some(SUPERVISOR_NOT_HOSTED)
     );
 }
+
+#[tokio::test]
+async fn a_start_waits_for_a_hub_transition_under_way() {
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let running = tokio::sync::Mutex::new(None);
+    // A refusing lease answers without any I/O, so only the transition lock can hold the start.
+    let lease = FakeLease::new(false, false);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let switching = HUB_TRANSITION.lock().await;
+    let start = gated_start(&running, &pool, Some(&lease as &dyn LeaseGate), || {
+        counting_spawn(&calls)
+    });
+    tokio::pin!(start);
+
+    assert!(futures_util::poll!(start.as_mut()).is_pending());
+    drop(switching);
+    assert!(start.await.is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_switch_publishes_the_final_checkpoint_before_releasing_the_lease() {
+    let running = tokio::sync::Mutex::new(None);
+    let order = std::sync::Mutex::new(Vec::new());
+
+    stand_down_then_release(
+        &running,
+        || async {
+            order.lock().unwrap().push("publish");
+            Ok("checkpoint".to_owned())
+        },
+        || async {
+            order.lock().unwrap().push("release");
+            true
+        },
+    )
+    .await;
+
+    assert_eq!(*order.lock().unwrap(), ["publish", "release"]);
+}
+
+#[test]
+fn an_unhosted_or_switched_daemon_refuses_the_mcp_process() {
+    let reply = crate::daemon::protocol::DaemonResponse::Error {
+        message: "not hosted".to_owned(),
+        code: Some(SUPERVISOR_NOT_HOSTED.to_owned()),
+        details: None,
+    };
+    let role = crate::hub_runtime::mcp::role_of_answer(reply).expect("a refusal is an answer");
+
+    // Even without a lease client, where an unanswered role would keep serving.
+    let refusal = mcp_refusal(Some(&role), false).expect("refused");
+    assert_eq!(refusal.code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(
+        crate::hub_runtime::mcp::opened_bot().as_deref(),
+        hosted_state().bot().map(|bot| bot.as_str())
+    );
+}

@@ -200,6 +200,13 @@ impl ChatBackend for GenerationChatBackend {
             return Err(refusal);
         }
         let (pool, memory) = generation_stores().await?;
+        // Checked after the stores are taken: a switch drops the old ones before renaming the bot.
+        if !chat_outbox::bound_bot_is_hosted() {
+            return Err(RequestFailure::new(
+                super::SUPERVISOR_NOT_HOSTED,
+                "the hosted bot changed during this delivery",
+            ));
+        }
         let memory_write = op.is_memory() && op.mutates();
         let value = ops::run_op(&pool, &memory, op, caller).await?;
         if memory_write {

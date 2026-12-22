@@ -1143,6 +1143,13 @@ async fn handle_as_async(
     result
 }
 
+/// Whether `op` answers a recovery card, which lives in this machine's hub rather than a pane,
+/// so it needs the hosted-bot check.
+pub(crate) fn is_recovery_card_answer(op: &AgentControlOp) -> bool {
+    matches!(op, AgentControlOp::Answer { prompt_id, .. }
+        if prompt_id.starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX))
+}
+
 /// An owner's tap on a recovery card, answered by the recovery scheduler instead of the pane.
 /// `None` for every other op (including answers to real pane prompts).
 pub(crate) async fn recovery_card_answer(
@@ -5005,6 +5012,7 @@ pub(crate) async fn http_decision_answer(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_ref): AxumPath<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     body: Result<Json<DecisionAnswerBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match http_device_async(&state, &headers, true).await {
@@ -5020,12 +5028,24 @@ pub(crate) async fn http_decision_answer(
             )
         }
     };
+    let card = body
+        .prompt_id
+        .starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX);
+    let supervisor_id = query.get("supervisorId").map(String::as_str);
+    if card || supervisor_id.is_some() {
+        if let Err(response) = crate::remote::supervisor_api::require_hosted_bot_http(
+            &state,
+            supervisor_id,
+            crate::hub_runtime::AbsentBot::Hosted,
+        )
+        .await
+        {
+            return response;
+        }
+    }
     // A recovery card belongs to the scheduler, whichever computer its session is on, so it
     // is answered before the session ref is required to be local.
-    if body
-        .prompt_id
-        .starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX)
-    {
+    if card {
         let op = decision_answer_op(session_ref.clone(), body);
         let result = recovery_card_answer(&op).await.unwrap_or_else(|| {
             Err(reference_chat_scope(

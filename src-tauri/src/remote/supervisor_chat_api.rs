@@ -529,6 +529,7 @@ fn parse_bot_and_body<T: serde::de::DeserializeOwned>(
     };
     let body_bot = super::supervisor_api::extract_supervisor_id_opt(&mut value);
     let combined = match (query_bot, body_bot) {
+        (Ok(Some(q)), Ok(Some(b))) if q != b => Err(()),
         (Ok(q), Ok(b)) => Ok(q.or(b)),
         _ => Err(()),
     };

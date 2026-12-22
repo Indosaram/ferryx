@@ -8,6 +8,7 @@ use std::sync::Arc;
 mod holder_events;
 mod holder_forward;
 pub(crate) mod holder_link;
+pub(crate) mod foreign_bot;
 pub(crate) mod holder_refs;
 
 // Supervisor chat (plan `goat-supervisor-lease-chat-ui` rev 4). `chat_seams` is the frozen

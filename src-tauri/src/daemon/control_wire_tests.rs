@@ -1838,6 +1838,46 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
             body: serde_json::json!({}),
             supervisor_id: Some("ops".into()),
         },
+        DaemonRequest::SupervisorActionUndo {
+            id: 1,
+            supervisor_id: Some("ops".into()),
+        },
+        DaemonRequest::SupervisorChatV1 {
+            op: ferryx_hub::supervisor_chat::ops::ChatOp::PutMemory {
+                input: ferryx_hub::supervisor_chat::ops::PutMemoryInput {
+                    memory_id: None,
+                    scope: ferryx_hub::sync::MemoryScope::AllProjects,
+                    project_binding: None,
+                    thread_id: None,
+                    content: "fact".into(),
+                    edited_by_user: true,
+                },
+            },
+            supervisor_id: Some("ops".into()),
+        },
+        DaemonRequest::SupervisorChatV1 {
+            op: ferryx_hub::supervisor_chat::ops::ChatOp::QueryMemories {
+                query: ferryx_hub::sync::MemoryQuery::default(),
+            },
+            supervisor_id: Some("ops".into()),
+        },
+        // A recovery card answer reaches the hub, not a pane.
+        DaemonRequest::AgentControl {
+            host_id: None,
+            request: crate::agent_control::AgentControlOp::Answer {
+                session_id: "s1".into(),
+                prompt_id: format!(
+                    "{}1",
+                    ferryx_hub::supervisor::recovery::CARD_PREFIX
+                ),
+                screen_revision: "r".into(),
+                answer: Default::default(),
+                request_id: None,
+            },
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: Some("ops".into()),
+        },
     ] {
         match unix_exchange(&server, req).await {
             DaemonResponse::Error { code, details, .. } => {

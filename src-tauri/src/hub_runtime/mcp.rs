@@ -15,15 +15,36 @@ pub(super) async fn ask_daemon_role() -> Option<Value> {
     use crate::daemon::protocol::SupervisorReadAction;
     let request = DaemonRequest::SupervisorReadV1 {
         request: SupervisorReadAction::Role,
-        supervisor_id: None,
+        supervisor_id: opened_bot(),
     };
     let exchange =
         crate::cli::supervisor_goal::exchange_once(SUPERVISOR_READ_CAPABILITY, request, false);
     let answer = tokio::time::timeout(std::time::Duration::from_secs(15), exchange)
         .await
         .ok()?;
+    role_of_answer(answer.ok()?)
+}
+
+/// The bot this process opened (read once from `supervisors.json`). Every request names it,
+/// `default` included, so a daemon that switched or unhosted since refuses; an older daemon
+/// ignores the field.
+pub(super) fn opened_bot() -> Option<String> {
+    super::hosted_state().bot().map(ToString::to_string)
+}
+
+/// A `role` reply as a role value. "Not hosted" is a refusal, not an unanswered question.
+pub(super) fn role_of_answer(answer: DaemonResponse) -> Option<Value> {
     match answer {
-        Ok(DaemonResponse::SupervisorReadV1Ok { value }) => Some(value),
+        DaemonResponse::SupervisorReadV1Ok { value } => Some(value),
+        DaemonResponse::Error { code, message, .. }
+            if code.as_deref() == Some(SUPERVISOR_NOT_HOSTED) =>
+        {
+            Some(json!({
+                "standby": true,
+                "hostedBotChecked": true,
+                "refusal": { "code": SUPERVISOR_NOT_HOSTED, "message": message },
+            }))
+        }
         _ => None,
     }
 }
@@ -208,7 +229,7 @@ pub(super) async fn forward_to_daemon(
             envelope,
             cli: true,
             mcp,
-            supervisor_id: None,
+            supervisor_id: mcp.then(opened_bot).flatten(),
         };
         let exchange = crate::cli::supervisor_goal::exchange_once(
             SUPERVISOR_REQUEST_CAPABILITY,

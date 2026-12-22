@@ -13220,6 +13220,23 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
                     let serve = async {
+                        // A card answer mutates the hosted bot's hub; the fence below keeps
+                        // its own per-pane meaning of `supervisorId`.
+                        if crate::remote::server::agent_control_service::is_recovery_card_answer(&request) {
+                            if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
+                                Some(&self.remote_state),
+                                supervisor_id.as_deref(),
+                                crate::hub_runtime::AbsentBot::Hosted,
+                            )
+                            .await
+                            {
+                                return DaemonResponse::Error {
+                                    message: failure.message,
+                                    code: Some(failure.code),
+                                    details: None,
+                                };
+                            }
+                        }
                         match crate::agent_control::fence::SupervisorFence::from_wire_for(supervisor_fence, supervisor_account, supervisor_id) {
                             Err(refusal) => crate::remote::server::agent_control_service::fence_response(&refusal),
                             Ok(fence) => {

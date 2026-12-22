@@ -59,9 +59,23 @@ pub(crate) fn extract_supervisor_id_opt(
         return Ok(None);
     };
     match raw {
-        serde_json::Value::Null => Ok(None),
+        // An explicit null is not "absent": it is refused like any other non-string.
         serde_json::Value::String(id) => Ok(Some(id)),
         _ => Err(()),
+    }
+}
+
+/// The one bot a request names through its query and body; two different ids are refused.
+pub(crate) fn merge_bot_ids(
+    query: Option<String>,
+    body: Option<String>,
+) -> Result<Option<String>, Response> {
+    match (query, body) {
+        (Some(query), Some(body)) if query != body => Err(reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId in the query and the body differ",
+        )),
+        (query, body) => Ok(query.or(body)),
     }
 }
 
@@ -100,6 +114,7 @@ fn supervisor_id_from_bytes(body: &axum::body::Bytes) -> Result<Option<String>, 
 pub(crate) async fn http_observe(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<SupervisorBotQuery>,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await
@@ -113,11 +128,15 @@ pub(crate) async fn http_observe(
             "the body must be one observation",
         );
     };
-    let Ok(supervisor_id) = extract_supervisor_id_opt(&mut observation) else {
+    let Ok(body_bot) = extract_supervisor_id_opt(&mut observation) else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "supervisorId must be a string",
         );
+    };
+    let supervisor_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
     };
     if let Err(response) = require_hosted_bot_http(
         &state,
@@ -145,7 +164,10 @@ pub(crate) struct LaneLifecycleBody {
     operation: String,
     #[serde(default)]
     body: serde_json::Value,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 
@@ -157,6 +179,7 @@ pub(crate) struct LaneLifecycleBody {
 pub(crate) async fn http_lane_lifecycle(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<SupervisorBotQuery>,
     body: Result<Json<LaneLifecycleBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(response) =
@@ -179,7 +202,12 @@ pub(crate) async fn http_lane_lifecycle(
             );
         }
     };
-    let bot_id = request.supervisor_id.or(body_bot);
+    let bot_id = match merge_bot_ids(request.supervisor_id, body_bot)
+        .and_then(|body| merge_bot_ids(query.supervisor_id, body))
+    {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -437,7 +465,10 @@ pub(crate) async fn http_action_undo(
         Ok(bot) => bot,
         Err(response) => return response,
     };
-    let bot_id = query.supervisor_id.or(body_bot);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -501,7 +532,10 @@ pub(crate) async fn http_start(
         Ok(bot) => bot,
         Err(response) => return response,
     };
-    let bot_id = query.supervisor_id.or(body_bot);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -632,7 +666,10 @@ pub(crate) async fn http_setup_run(
             "supervisorId must be a string",
         );
     };
-    let bot_id = query.supervisor_id.or(body_bot);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -679,7 +716,10 @@ pub(crate) async fn http_adopt_all(
         Ok(bot) => bot,
         Err(response) => return response,
     };
-    let bot_id = query.supervisor_id.or(body_bot);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -760,7 +800,10 @@ pub(crate) async fn http_request(
             "supervisorId must be a string",
         );
     };
-    let bot_id = query.supervisor_id.or(body_bot);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -867,7 +910,10 @@ pub(crate) async fn http_converse(
             "supervisorId must be a string",
         );
     };
-    let bot_id = query.supervisor_id.or(body_bot);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
@@ -1000,7 +1046,10 @@ pub(crate) async fn http_memory_post(
             "supervisorId must be a string",
         );
     };
-    let bot_id = query.supervisor_id.or(body_bot);
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
     if let Err(response) = require_hosted_bot_http(
         &state,
         bot_id.as_deref(),
