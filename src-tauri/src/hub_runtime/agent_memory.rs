@@ -111,7 +111,8 @@ pub(crate) trait AgentMemoryPort: Send + Sync {
     /// `parent_sha256` is not its content must not replace it: the harness merges the two, or keeps
     /// the row beside its own and says so with `contains: false`. It may see a row it already
     /// applied, or once left out: when its content is the row's `parent_sha256` now, the row replaces
-    /// it all the same. A call that takes too long fails with [`TIMED_OUT`] and must leave nothing
+    /// it all the same. A row's `supersedes` are out of date with it: what the harness kept beside
+    /// for them goes, unless the owner wrote in it. A call that takes too long fails with [`TIMED_OUT`] and must leave nothing
     /// half applied for the next call.
     async fn apply(
         &self,

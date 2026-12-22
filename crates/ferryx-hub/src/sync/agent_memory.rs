@@ -604,11 +604,8 @@ async fn merge_version(
             if news {
                 note(&mut ancestors, me.clone());
                 absorb(tx, scope, &row.id, keeper, &replaced, &ancestors).await?;
-                // The harness here may still hold what was deleted, with this version beside it.
-                if local
-                    .as_ref()
-                    .is_some_and(|local| local.holds.as_ref() != Some(&keeper.id.content_sha256))
-                {
+                // The harness here may still hold what was deleted, or have it beside this one.
+                if local.is_some() {
                     let carried_on = newest_revision(tx).await?;
                     set_state(tx, carried_on, PENDING).await?;
                 }
@@ -670,7 +667,16 @@ async fn merge_version(
         ..me
     };
     let holds = local.as_ref().and_then(|local| local.holds.as_ref());
-    let given = exported || (!version.deleted && holds == Some(&version.content_sha256));
+    // The harness has the version, but may have one beside it that this one replaces.
+    let beside = local.as_ref().is_some_and(|local| {
+        replaced.iter().any(|gone| {
+            !gone.id.deleted
+                && local.holds.as_ref() != Some(&gone.id.content_sha256)
+                && !covers(&local.contained, &gone.id, &gone.supersedes)
+        })
+    });
+    let given =
+        exported || (!version.deleted && holds == Some(&version.content_sha256) && !beside);
     sqlx::query(
         "INSERT INTO agent_memory
             (group_id, harness, identity_key, kind, row_key, content_sha256, deleted, content,

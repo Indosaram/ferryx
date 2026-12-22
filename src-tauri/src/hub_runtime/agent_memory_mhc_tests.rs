@@ -279,6 +279,7 @@ async fn an_apply_says_what_mhc_holds_and_a_missing_outcome_is_refused() {
         json!({
             "kind": "file", "key": "taken", "content": "text", "content_sha256": "c0",
             "parent_sha256": null, "deleted": false, "origin_machine": "mach-b", "hlc": "1",
+            "merged": [{"content_sha256": "old", "hlc": "0"}],
         })
     );
 }

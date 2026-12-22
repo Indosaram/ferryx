@@ -175,7 +175,7 @@ struct ExportRow {
     shared_with: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct MergedVersion {
     content_sha256: String,
     hlc: String,
@@ -196,7 +196,15 @@ struct Row {
 #[derive(Serialize)]
 struct ApplyInput<'a> {
     identity_key: &'a str,
-    rows: Vec<Row>,
+    rows: Vec<ApplyRow>,
+}
+
+#[derive(Serialize)]
+struct ApplyRow {
+    #[serde(flatten)]
+    row: Row,
+    /// What it replaces: mhc removes the conflict copies of these that nobody wrote in.
+    merged: Vec<MergedVersion>,
 }
 
 #[derive(Deserialize)]
@@ -395,15 +403,26 @@ impl AgentMemoryPort for MhcPort {
             identity_key: identity,
             rows: rows
                 .iter()
-                .map(|row| Row {
-                    kind: row.id.kind.clone(),
-                    key: row.id.key.clone(),
-                    content: row.content.clone(),
-                    content_sha256: row.content_sha256.clone(),
-                    parent_sha256: row.parent_sha256.clone(),
-                    deleted: row.deleted,
-                    origin_machine: row.origin_machine.clone(),
-                    hlc: row.hlc.clone(),
+                .map(|row| ApplyRow {
+                    merged: row
+                        .supersedes
+                        .iter()
+                        .filter(|version| !version.deleted)
+                        .map(|version| MergedVersion {
+                            content_sha256: version.content_sha256.clone(),
+                            hlc: version.hlc.clone(),
+                        })
+                        .collect(),
+                    row: Row {
+                        kind: row.id.kind.clone(),
+                        key: row.id.key.clone(),
+                        content: row.content.clone(),
+                        content_sha256: row.content_sha256.clone(),
+                        parent_sha256: row.parent_sha256.clone(),
+                        deleted: row.deleted,
+                        origin_machine: row.origin_machine.clone(),
+                        hlc: row.hlc.clone(),
+                    },
                 })
                 .collect(),
         };

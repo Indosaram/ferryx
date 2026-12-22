@@ -746,6 +746,12 @@ impl Files {
 
     fn apply(&mut self, row: &AgentMemoryRow) -> RowOutcome {
         self.clock = self.clock.max(row.hlc[..13].parse().unwrap());
+        if !row.deleted {
+            self.copies.retain(|copy| {
+                copy.version().names(&row.version())
+                    || !row.supersedes.iter().any(|old| old.names(&copy.version()))
+            });
+        }
         let key = &row.id.key;
         let held = self.text.get(key).map(|text| sha256_hex(text));
         // A version it knows is passed over, unless it replaces what is here or was kept beside a
@@ -899,7 +905,8 @@ async fn an_edit_on_one_side_of_a_conflict_replaces_only_its_own_version() {
     settle(&hub, &mut [&mut a, &mut b]).await;
 
     assert_eq!(b.note(), Some("from b"));
-    assert_eq!(b.copies.last().unwrap().content, "from a, again");
+    let beside: Vec<&str> = b.copies.iter().map(|copy| copy.content.as_str()).collect();
+    assert_eq!(beside, ["from a, again"], "the older one is out of date");
     for store in [&hub, &a.machine, &b.machine] {
         let mut contents = store.contents(NOTE).await;
         contents.sort();
@@ -1047,6 +1054,7 @@ async fn a_delete_on_one_side_of_a_conflict_removes_only_its_own_version() {
 
     assert_eq!(b.note(), Some("from b"));
     assert_eq!(a.note(), Some("from b"), "the version that is left");
+    assert!(b.copies.is_empty(), "nothing is left to resolve");
     let mut later = Files::new("c").await;
     settle(&hub, &mut [&mut later]).await;
     assert_eq!(later.note(), Some("from b"));
