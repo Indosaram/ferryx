@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Plus, SlidersHorizontal, X } from "lucide-react";
 import { cn } from "../../../lib/cn";
-import { useChatDensity } from "../ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { isImeConfirmingKey } from "../imeKeys";
 import { REFERENCE_CONTROL_EFFORT_ID, REFERENCE_CONTROL_MODEL_ID } from "../referenceControl";
 import type { ReferenceComposerCapabilities } from "../referenceTypes";
@@ -60,8 +60,7 @@ export function ComposerSessionOptions({
   additionalDirsControl,
   queueModeControl,
 }: ComposerSessionOptionsProps) {
-  const density = useChatDensity();
-  const desktop = density === "desktop";
+  const dc = chatDensityClasses(useChatDensity());
   const models = composerCapabilities?.models ?? null;
   const modelChoices = models?.choices ?? [];
   const selectedModel = modelChoices.find((choice) => choice.id === models?.current) ?? null;
@@ -180,10 +179,9 @@ export function ComposerSessionOptions({
     additionalDirsControl.onAdd(trimmed);
     setNewDir("");
   };
-  const rowHeight = desktop ? "min-h-8" : "min-h-11";
 
   return (
-    <div data-testid="composer-session-options" className={cn("flex items-center", desktop ? "min-w-0 flex-wrap gap-1.5" : "shrink-0 flex-nowrap gap-1")}>
+    <div data-testid="composer-session-options" className={cn("flex items-center", dc.sessionOptionsWrap)}>
       {modelSections.length > 0 && (
         <ComposerControlPill testId="composer-model-pill" label="Model" sections={modelSections} />
       )}
@@ -206,8 +204,7 @@ export function ComposerSessionOptions({
               onClick={() => fastModeControl.onChange(!fastModeControl.enabled)}
               className={cn(
                 "flex items-center justify-between gap-3 rounded-lg px-2.5 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                rowHeight,
-                desktop ? "text-[13px]" : "text-[15px]",
+                dc.optionRow,
               )}
             >
               <span>Fast mode</span>
@@ -247,7 +244,7 @@ export function ComposerSessionOptions({
                     onClick={() => additionalDirsControl.onRemove(dir)}
                     className={cn(
                       "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                      desktop ? "size-7" : "size-11",
+                      dc.iconButton,
                     )}
                   >
                     <X aria-hidden="true" className="size-3.5" />
@@ -269,7 +266,7 @@ export function ComposerSessionOptions({
                   }}
                   className={cn(
                     "min-w-0 flex-1 rounded-md border border-chat-border bg-chat-screen px-2 font-mono text-chat-foreground placeholder:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    desktop ? "h-8 text-xs" : "min-h-11 text-base",
+                    dc.optionInput,
                   )}
                 />
                 <button
@@ -279,7 +276,7 @@ export function ComposerSessionOptions({
                   onClick={addDir}
                   className={cn(
                     "flex shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    desktop ? "size-8" : "size-11",
+                    dc.optionAddButton,
                   )}
                 >
                   <Plus aria-hidden="true" className="size-3.5" />
