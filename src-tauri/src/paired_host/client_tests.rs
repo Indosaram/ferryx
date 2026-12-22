@@ -3108,3 +3108,35 @@ async fn supervisor_peer_operations_serialize_supervisor_id_by_peer_capability()
         legacy_bodies[0]
     );
 }
+
+/// The frontend hands `Operation` to the daemon: an explicit `null` must not fence `default`.
+#[test]
+fn a_fence_push_refuses_a_supervisor_id_that_is_not_a_bot_id() {
+    let push = |id: Option<serde_json::Value>| {
+        let mut body = json!({"kind": "supervisorFence", "account": "user-1", "fence": 3});
+        if let Some(id) = id {
+            body["supervisorId"] = id;
+        }
+        serde_json::from_value::<Operation>(body)
+    };
+    for bad in [
+        json!(null),
+        json!(7),
+        json!(""),
+        json!("No Such Bot"),
+        json!("a".repeat(33)),
+    ] {
+        assert!(push(Some(bad.clone())).is_err(), "supervisorId {bad}");
+    }
+    assert!(matches!(
+        push(None),
+        Ok(Operation::SupervisorFence {
+            supervisor_id: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        push(Some(json!("work"))),
+        Ok(Operation::SupervisorFence { supervisor_id: Some(id), .. }) if id == "work"
+    ));
+}

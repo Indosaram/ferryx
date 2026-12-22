@@ -171,7 +171,11 @@ pub enum Operation {
     SupervisorFence {
         account: String,
         fence: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id",
+            skip_serializing_if = "Option::is_none"
+        )]
         supervisor_id: Option<String>,
     },
     /// One supervisor request envelope for the machine holding the supervisor lease

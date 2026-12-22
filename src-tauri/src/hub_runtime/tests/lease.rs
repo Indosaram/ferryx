@@ -639,12 +639,14 @@ fn the_mcp_role_fails_closed_when_a_leased_daemon_cannot_answer() {
 
 /// The role `ferryx-cli mcp` asks the daemon for reports a standby with its holder, so the
 /// MCP process refuses supervisor writes there; a daemon without a lease client serves.
-#[test]
-fn a_standby_daemon_reports_its_role_so_mcp_refuses_writes() {
+#[tokio::test]
+async fn a_standby_daemon_reports_its_role_so_mcp_refuses_writes() {
+    let home = tempfile::tempdir().unwrap();
+    let role = || supervisor_role_in(Some(home.path().to_owned()), Some(home.path().to_owned()));
     stand_by_for_test(Some(("mach-b", "Laptop B")));
-    let standby = supervisor_role();
+    let standby = role().await;
     stand_by_for_test(None);
-    let serving = supervisor_role();
+    let serving = role().await;
 
     assert_eq!(standby["standby"], json!(true), "{standby}");
     assert_eq!(standby["holderMachineId"], json!("mach-b"));
@@ -1866,4 +1868,109 @@ async fn mcp_for_non_default_bot_without_lease_file_refuses_when_daemon_is_stopp
         Some(default_home.path()),
         Some(remote.path())
     ));
+}
+
+/// A parked daemon installs no lease gate: only `default` may be served from it.
+#[tokio::test]
+async fn mcp_on_a_parked_daemon_serves_only_the_default_bot() {
+    use ferryx_hub::supervisor_home::{save_supervisors_in, MachineSupervisors, SupervisorId};
+
+    stand_by_for_test(None);
+    let remote = tempfile::tempdir().unwrap();
+    let hosting = |bot: Option<&str>| {
+        let home = tempfile::tempdir().unwrap();
+        save_supervisors_in(
+            home.path(),
+            &MachineSupervisors {
+                hosted_bot: bot.map(|bot| SupervisorId::parse(bot).unwrap()),
+                memory_sync_group: None,
+            },
+        )
+        .unwrap();
+        home
+    };
+    let unreadable = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(unreadable.path().join(".ferryx/supervisors.json")).unwrap();
+    let HostedBot::Unreadable(unreadable_code) = read_hosted_bot_in(Some(unreadable.path())) else {
+        panic!("a directory is not a readable supervisors.json");
+    };
+
+    for (home, code) in [
+        (
+            hosting(Some("work")),
+            crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+        ),
+        (hosting(None), SUPERVISOR_NOT_HOSTED),
+        (unreadable, unreadable_code),
+    ] {
+        let hub_dir = tempfile::tempdir().unwrap();
+        let db_path = hub_dir.path().join("hub.sqlite");
+        let role =
+            supervisor_role_in(Some(home.path().to_owned()), Some(remote.path().to_owned())).await;
+        let (opened, refusal) =
+            crate::hub_runtime::mcp::open_mcp_pool_for(&db_path, true, Some(&role)).await;
+        assert_eq!(
+            refusal.as_ref().map(|failure| failure.code.as_str()),
+            Some(code),
+            "{role}"
+        );
+        assert!(opened.is_ok());
+        assert!(!db_path.exists(), "a refused MCP must not create the store");
+    }
+
+    let home = hosting(Some("default"));
+    let hub_dir = tempfile::tempdir().unwrap();
+    let db_path = hub_dir.path().join("hub.sqlite");
+    let role =
+        supervisor_role_in(Some(home.path().to_owned()), Some(remote.path().to_owned())).await;
+    let (opened, refusal) =
+        crate::hub_runtime::mcp::open_mcp_pool_for(&db_path, false, Some(&role)).await;
+    assert_eq!(refusal, None, "{role}");
+    assert!(opened.is_ok());
+    assert!(db_path.exists());
+}
+
+/// An older daemon answers "serving" without having checked the hosted bot.
+#[test]
+fn mcp_trusts_an_older_daemons_serving_answer_only_for_default() {
+    let older = json!({"standby": false});
+    let refused = mcp_refusal(trusted_role(Some(older.clone()), false).as_ref(), true);
+    assert_eq!(
+        refused.map(|failure| failure.code),
+        Some("SUPERVISOR_UNAVAILABLE".to_owned())
+    );
+    assert_eq!(trusted_role(Some(older.clone()), true), Some(older));
+    let checked = json!({"standby": false, "hostedBotChecked": true});
+    assert_eq!(trusted_role(Some(checked.clone()), false), Some(checked));
+    let standby = json!({"standby": true, "holderMachineId": "mach-b"});
+    assert_eq!(trusted_role(Some(standby.clone()), false), Some(standby));
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_mcp_role_refuses_once_the_daemon_refuses_the_hosted_bot() {
+    let serving = json!({"standby": false, "hostedBotChecked": true});
+    let refused = json!({
+        "standby": true,
+        "hostedBotChecked": true,
+        "refusal": {"code": SUPERVISOR_NOT_HOSTED, "message": "unhosted"},
+    });
+    let mut answers = vec![serving, refused].into_iter();
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(follow_mcp_role(
+        false,
+        true,
+        move || {
+            let next = answers.next();
+            async move { next }
+        },
+        move |refusal: Option<ferryx_hub::supervisor::request::RequestFailure>| {
+            let _ = sent.send(refusal.map(|refusal| refusal.code));
+        },
+    ));
+    assert_eq!(seen.recv().await, Some(None));
+    assert_eq!(
+        seen.recv().await,
+        Some(Some(SUPERVISOR_NOT_HOSTED.to_owned()))
+    );
+    task.abort();
 }

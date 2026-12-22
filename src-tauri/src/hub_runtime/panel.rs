@@ -447,16 +447,35 @@ pub(super) fn with_pr_lane(
     snapshot
 }
 
-/// This daemon's supervisor role for a local reader: `standby` with the holder, or serving.
-pub(super) fn supervisor_role() -> Value {
-    match standby_holder() {
-        Some((holder_machine_id, holder_label)) => json!({
-            "standby": true,
-            "holderMachineId": holder_machine_id,
-            "holderLabel": holder_label,
-        }),
-        None => json!({ "standby": false, "holderMachineId": null, "holderLabel": null }),
+/// This daemon's supervisor role for a local reader: `standby` with the holder, refused (see
+/// [`ungated_role_refusal`]), or serving. `hostedBotChecked` tells `ferryx-cli mcp` that the
+/// answer covers the hosted bot; a refusal also says `standby`, so an older MCP refuses too.
+pub(super) async fn supervisor_role() -> Value {
+    supervisor_role_in(
+        ferryx_hub::hub_env::home_dir(),
+        crate::remote::auth::canonical_remote_dir(),
+    )
+    .await
+}
+
+pub(super) async fn supervisor_role_in(
+    home: Option<std::path::PathBuf>,
+    remote_dir: Option<std::path::PathBuf>,
+) -> Value {
+    let refusal = ungated_role_refusal(home, remote_dir).await;
+    let holder = standby_holder();
+    let standby = holder.is_some() || refusal.is_some();
+    let (holder_machine_id, holder_label) = holder.unwrap_or_default();
+    let mut role = json!({
+        "standby": standby,
+        "holderMachineId": holder_machine_id,
+        "holderLabel": holder_label,
+        "hostedBotChecked": true,
+    });
+    if let Some((code, message)) = refusal {
+        role["refusal"] = json!({ "code": code, "message": message });
     }
+    role
 }
 
 /// The unified supervisor's part of the snapshot: identity, engine health and every goal's
