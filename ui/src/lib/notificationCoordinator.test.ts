@@ -1083,4 +1083,74 @@ describe("banner withdrawal on leaving attention", () => {
     // #2 superseded the banner #1 raised, so recalling it would delete the live one.
     expect(withdrawMock).not.toHaveBeenCalled();
   });
+
+  it("keeps the unread settle timer alive when a same-group re-report carries a different local state", async () => {
+    const { instance } = coordinator({ completionSettleMs: undefined });
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "working", group: "unread" }),
+      previousState: "working",
+      nextState: "done",
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    // emitActivityChanges emits the unchanged daemon group alongside a local activity state update.
+    expect(instance.handleAgentStateChange({
+      ...attention({ previousGroup: "unread", group: "unread" }),
+      previousState: "done",
+      nextState: "idle",
+    })).toEqual({ accepted: false });
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(dispatchMock).toHaveBeenCalledTimes(1);
+    expect(soundMock).toHaveBeenCalledTimes(1);
+    instance.dispose();
+  });
+
+  it("notifies once, from the new leader, when leadership moves mid-settle", async () => {
+    let leader = "a";
+    const windows = ["a", "b"].map((label) =>
+      coordinator({ completionSettleMs: undefined, isNotificationLeader: () => leader === label }).instance,
+    );
+    const dispatchedBy: string[] = [];
+    dispatchMock.mockImplementation(async () => {
+      dispatchedBy.push(leader);
+      return { submitted: true };
+    });
+    for (const instance of windows) {
+      instance.handleAgentStateChange({
+        ...attention({ previousGroup: "working", group: "unread" }),
+        previousState: "working",
+        nextState: "done",
+      });
+    }
+
+    await vi.advanceTimersByTimeAsync(500);
+    leader = "b";
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(dispatchedBy).toEqual(["b"]);
+    expect(soundMock).toHaveBeenCalledTimes(1);
+    for (const instance of windows) instance.dispose();
+  });
+
+  it("cancels the pending completion on a local working edge the daemon has not judged yet", async () => {
+    const { instance } = coordinator({ completionSettleMs: undefined });
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "working", group: "unread" }),
+      previousState: "working",
+      nextState: "done",
+    });
+
+    await vi.advanceTimersByTimeAsync(500);
+    instance.handleAgentStateChange({
+      ...attention({ previousGroup: "unread", group: "unread" }),
+      previousState: "done",
+      nextState: "working",
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(dispatchMock).not.toHaveBeenCalled();
+    expect(soundMock).not.toHaveBeenCalled();
+    instance.dispose();
+  });
 });
