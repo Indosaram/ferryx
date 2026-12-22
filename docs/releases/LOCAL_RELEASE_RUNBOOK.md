@@ -1305,9 +1305,19 @@ git commit -m "build(rd): FerryxMic notarized driver <version>"
 The script re-signs the bundle with `--options runtime --timestamp`, checks it is arm64 only,
 notarizes it, staples the ticket, requires Gatekeeper's "Notarized Developer ID" assessment and
 only then replaces `signed/`. It refuses to run on CI. In the app the driver sits at
-`Contents/Resources/drivers/macos/FerryxMic.driver` next to `install.sh` and `uninstall.sh`;
-`finalizeMacosBundle` leaves its seal untouched (it is not re-signed) and verifies it, and
-`install.sh` copies it to `/Library/Audio/Plug-Ins/HAL/` only after `codesign --verify --strict`.
+`Contents/Resources/drivers/macos/FerryxMic.driver`; `finalizeMacosBundle` leaves its seal
+untouched (it is not re-signed) and verifies it. Host settings install it from there with the
+script compiled into the app (`src-tauri/src/ipc/remote_desktop_host_mic.sh`), which moves its own
+root-owned copy to `/Library/Audio/Plug-Ins/HAL/` only after `codesign --verify --strict --deep`
+accepts it as Ferryx's Developer ID driver. Check a finished app without installing anything:
+
+```bash
+DRIVER="$APP/Contents/Resources/drivers/macos/FerryxMic.driver"
+codesign --verify --deep --strict --verbose=2 "$APP"
+bash src-tauri/src/ipc/remote_desktop_host_mic.sh verify "$DRIVER"   # the installer's own check
+xcrun stapler validate "$DRIVER"
+spctl -a -vv -t install "$DRIVER"                                    # Notarized Developer ID
+```
 
 ### Linux
 
