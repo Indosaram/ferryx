@@ -102,8 +102,10 @@ function findChirp(signal, from, to) {
 
 /** Start samples of the chirps in `signal`, one per second from the first. */
 export function chirpStarts(signal, count) {
-  let peak = 0;
-  for (const value of signal) peak = Math.max(peak, Math.abs(value));
+  // The level all but the loudest 0.1% of samples stay under: a click as a recording opens must
+  // not set the scale and hide every chirp.
+  const magnitudes = Float32Array.from(signal, Math.abs).sort();
+  const peak = magnitudes[Math.floor(magnitudes.length * 0.999)] ?? 0;
   const onset = signal.findIndex((value) => Math.abs(value) > peak / 8);
   if (onset < 0 || peak < 1e-3) return [];
   const starts = [];

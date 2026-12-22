@@ -1,5 +1,5 @@
 name: rd-mic-t13 measure (temporary)
-# Temporary: reuses the binaries of run 51085645821; then measure each scenario on its own runner so a lost runner costs one scenario.
+# Temporary: build once, then measure each scenario on its own runner so a lost runner costs one scenario.
 on:
   push:
     branches: [feat/rd-mic-t13]
@@ -7,34 +7,46 @@ permissions:
   contents: read
   actions: read
 jobs:
-  visual:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
+          submodules: recursive
           persist-credentials: false
-      - run: |
-          set -e
-          source scripts/farm-test/lib.sh; ensure_bun
-          bun install --cwd ui --frozen-lockfile >/dev/null
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb imagemagick >/dev/null
-          OUT="$PWD/qa-out"; mkdir -p "$OUT"
-          (cd ui && FERRYX_DEV_PORT=43921 exec bun --bun vite >"$OUT/vite.log" 2>&1) & VITE=$!
-          curl -sf -o /dev/null --retry 120 --retry-delay 1 --retry-connrefused http://127.0.0.1:43921/remote-desktop-qa.html
-          CHROME_PATH=$(command -v google-chrome) xvfb-run -a -s "-screen 0 1280x1000x24" bun scripts/qa/rd-mic-visual.mjs --out "$OUT"
-          kill $VITE
-      - if: always()
-        uses: actions/upload-artifact@v4
+      - name: Build
+        env:
+          SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_BUILD_JOBS: "3"
+          BF_CMD: |
+            set -euo pipefail
+            bun scripts/fetch-ffmpeg.mjs
+            export CARGO_TARGET_DIR="$PWD/src-tauri/target"
+            cargo build --manifest-path src-tauri/Cargo.toml --bin ferryx --bin ferryx-cli
+            mkdir -p qa-bin/bin qa-bin/lib
+            cp "$CARGO_TARGET_DIR/debug/ferryx" "$CARGO_TARGET_DIR/debug/ferryx-cli" qa-bin/bin/
+            cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --features server --bin ferryx-relay
+            cp "$CARGO_TARGET_DIR/debug/ferryx-relay" qa-bin/bin/
+            strip qa-bin/bin/*
+            cp -a src-tauri/resources/ffmpeg/sdk/lib/*.so* qa-bin/lib/
+            tar -czf qa-bin.tar.gz qa-bin
+        run: bash scripts/farm-test/ferryx-test.sh
+      - uses: actions/upload-artifact@v4
         with:
-          name: visual
-          path: qa-out
+          name: qa-bin
+          path: qa-bin.tar.gz
           retention-days: 7
   measure:
+    needs: build
     strategy:
       fail-fast: false
       matrix:
-        scenario: [direct, relay, long-direct, long-relay]
+        scenario: [direct, relay, impaired]
         attempt: [1, 2, 3]
     name: measure (${{ matrix.scenario }} ${{ matrix.attempt }})
     runs-on: ubuntu-latest
@@ -46,8 +58,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: qa-bin
-          run-id: 51085645821
-          github-token: ${{ github.token }}
       - name: Dependencies
         timeout-minutes: 15
         run: |
