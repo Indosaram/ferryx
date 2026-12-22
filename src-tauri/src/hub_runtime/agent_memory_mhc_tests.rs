@@ -91,14 +91,14 @@ async fn an_mhc_from_before_the_sync_contract_is_too_old() {
 async fn an_empty_identity_list_is_an_error_only_where_mhc_has_stores() {
     let dir = tempfile::tempdir().unwrap();
     let empty = || {
-        Ok(json!({"machine": "m", "sync_contract": 2, "identities": [], "skipped": []}).to_string())
+        Ok(
+            json!({"machine": "m", "sync_contract": 2, "identities": [], "skipped": []})
+                .to_string(),
+        )
     };
     let (port, _) = scripted(dir.path(), [empty(), empty()]);
     let group = SupervisorId::parse("work").unwrap();
-    assert_eq!(
-        port.identities(&group).await,
-        Ok(PortIdentities::default())
-    );
+    assert_eq!(port.identities(&group).await, Ok(PortIdentities::default()));
 
     std::fs::create_dir_all(dir.path().join("p-1").join("repo").join(".git")).unwrap();
     let error = port.identities(&group).await.unwrap_err();

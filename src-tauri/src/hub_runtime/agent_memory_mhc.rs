@@ -15,9 +15,7 @@ use ferryx_hub::sync::{AgentExport, AgentMemoryKey, AgentMemoryRow, Ancestor, Ro
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::agent_memory::{
-    AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity,
-};
+use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
 use super::omo_memory::{scope_includes_agent, OmoMemoryScope};
 
 const TIMEOUT: Duration = Duration::from_secs(60);

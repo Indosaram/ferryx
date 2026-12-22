@@ -618,7 +618,11 @@ async fn merge_version(
                 .execute(&mut **tx)
                 .await?;
             }
-            return Ok(if news { Merged::Stored } else { Merged::Unchanged });
+            return Ok(if news {
+                Merged::Stored
+            } else {
+                Merged::Unchanged
+            });
         }
     }
     // The other half of that rule: this live version wins over tombstones that do not name it.
@@ -647,7 +651,9 @@ async fn merge_version(
     ancestors.truncate(MAX_SUPERSEDES);
     add_lineage(tx, scope, &row.id, &ancestors).await?;
     let version = Ancestor {
-        hlc: same.map_or(&me.hlc, |same| (&same.id.hlc).max(&me.hlc)).clone(),
+        hlc: same
+            .map_or(&me.hlc, |same| (&same.id.hlc).max(&me.hlc))
+            .clone(),
         ..me
     };
     let holds = local.as_ref().and_then(|local| local.holds.as_ref());

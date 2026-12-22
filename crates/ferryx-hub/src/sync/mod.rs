@@ -41,9 +41,9 @@ mod exchange_tests;
 
 pub use agent_memory::{
     append_export, export_cursor, pending_rows, record_outcomes, retry_refused, summary,
-    AgentExport, AgentIdentitySummary, Ancestor, AgentMemoryAnswer, AgentMemoryKey, AgentMemoryOffer,
-    AgentMemoryPage, AgentMemoryPush, AgentMemoryRow, AppendReport, ForeignMemory, RowOutcome,
-    AGENT_ROW_MAX_BYTES,
+    AgentExport, AgentIdentitySummary, AgentMemoryAnswer, AgentMemoryKey, AgentMemoryOffer,
+    AgentMemoryPage, AgentMemoryPush, AgentMemoryRow, Ancestor, AppendReport, ForeignMemory,
+    RowOutcome, AGENT_ROW_MAX_BYTES,
 };
 pub use exchange::{
     apply_exchange, apply_exchange_with, complete_exchange, import_from_hub, list_sync_peers,

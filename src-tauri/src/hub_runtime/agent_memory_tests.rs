@@ -125,11 +125,7 @@ impl AgentMemoryPort for FakePort {
         }
     }
 
-    async fn export(
-        &self,
-        _identity: &str,
-        cursor: Option<&str>,
-    ) -> Result<PortExport, PortError> {
+    async fn export(&self, _identity: &str, cursor: Option<&str>) -> Result<PortExport, PortError> {
         self.exports.fetch_add(1, Ordering::SeqCst);
         if let Some(stop) = self.stop_in_export.lock().unwrap().take() {
             stop.send(true).unwrap();

@@ -1602,7 +1602,10 @@ async fn agent_rows_that_arrive_wake_the_agent_driver_and_other_rounds_do_not() 
         })
         .await
         .unwrap();
-    assert_eq!(panel["sync"]["status"]["holderUnsupported"], json!(["fake"]));
+    assert_eq!(
+        panel["sync"]["status"]["holderUnsupported"],
+        json!(["fake"])
+    );
     assert_eq!(panel["sync"], snapshot().await);
     use_test_paths(None);
 }

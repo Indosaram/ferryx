@@ -954,7 +954,10 @@ async fn memory_taken_over_from_another_identity_stays_in_the_group_it_was_in() 
     assert_eq!(shown[0].withheld, 2, "the owner can see it");
 
     // Once the old store was looked at in this group too, what is new in it is this group's.
-    let late = vec![row_of("path-1", NOTE, 1), row_of("path-1", "notes/late.md", 2)];
+    let late = vec![
+        row_of("path-1", NOTE, 1),
+        row_of("path-1", "notes/late.md", 2),
+    ];
     export(&work, "path-1", late).await;
     let report = export(
         &work,
