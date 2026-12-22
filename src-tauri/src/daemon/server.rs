@@ -13236,9 +13236,9 @@ impl DaemonServer {
                             .await
                             {
                                 return DaemonResponse::Error {
-                                    message: failure.message,
-                                    code: Some(failure.code),
-                                    details: None,
+                                    message: failure.message.clone(),
+                                    code: Some(failure.code.clone()),
+                                    details: Some(failure.to_json()),
                                 };
                             }
                         }

@@ -1876,18 +1876,20 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
             supervisor_id: Some("ops".into()),
         },
     ] {
+        let sent = format!("{req:?}");
         match unix_exchange(&server, req).await {
             DaemonResponse::Error { code, details, .. } => {
                 assert_eq!(
                     code.as_deref(),
-                    Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED)
+                    Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED),
+                    "{sent}"
                 );
-                let details = details.expect("holder details preserved");
-                assert_eq!(details["status"], 409);
-                assert_eq!(details["holderMachineId"], "mach-ops");
-                assert_eq!(details["holderLabel"], "Ops Host");
+                let details = details.unwrap_or_else(|| panic!("holder details lost: {sent}"));
+                assert_eq!(details["status"], 409, "{sent}");
+                assert_eq!(details["holderMachineId"], "mach-ops", "{sent}");
+                assert_eq!(details["holderLabel"], "Ops Host", "{sent}");
             }
-            other => panic!("expected SUPERVISOR_NOT_HOSTED error, got {other:?}"),
+            other => panic!("expected SUPERVISOR_NOT_HOSTED for {sent}, got {other:?}"),
         }
     }
 
@@ -1978,4 +1980,15 @@ async fn a_request_that_loses_its_bot_is_answered_not_hosted_on_the_wire() {
         other => panic!("expected SUPERVISOR_NOT_HOSTED, got {other:?}"),
     }
     crate::hub_runtime::set_hosted_state_for_test(prev);
+}
+
+#[test]
+fn a_daemon_request_refuses_an_explicit_null_supervisor_id() {
+    let mut wire = serde_json::to_value(DaemonRequest::SupervisorSnapshot {
+        supervisor_id: Some("work".into()),
+    })
+    .unwrap();
+    wire["supervisorId"] = serde_json::Value::Null;
+
+    assert!(serde_json::from_value::<DaemonRequest>(wire).is_err());
 }

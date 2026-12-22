@@ -232,7 +232,10 @@ pub(crate) struct PauseBody {
     #[serde(default)]
     lane_key: Option<String>,
     paused: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 
@@ -1098,7 +1101,10 @@ pub(crate) struct AdoptArchivedBody {
     /// The archived goals to adopt; missing or empty adopts every adoptable goal (`--all`).
     #[serde(default)]
     goal_ids: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 
@@ -1218,7 +1224,10 @@ fn all_failed(
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ReleaseToBody {
     target_machine_id: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 

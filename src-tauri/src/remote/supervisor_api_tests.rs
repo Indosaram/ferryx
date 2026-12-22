@@ -2138,6 +2138,14 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
             r#"{"paused":true,"supervisorId":null}"#,
         ),
         (
+            "/api/v1/supervisor/adopt-archived",
+            r#"{"supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/release-to",
+            r#"{"targetMachineId":"mach-b","supervisorId":null}"#,
+        ),
+        (
             "/api/v1/supervisor/pause?supervisorId=work",
             r#"{"paused":true,"supervisorId":"ops"}"#,
         ),

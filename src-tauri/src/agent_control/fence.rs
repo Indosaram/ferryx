@@ -84,6 +84,17 @@ where
     deserialize_supervisor_id(deserializer).map(Some)
 }
 
+/// An optional `supervisorId` whose explicit `null` is refused (`#[serde(default)]` keeps absence
+/// as `None`). The id itself is validated where the bot is admitted.
+pub(crate) fn deserialize_present_supervisor_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 /// One supervisor lease fence, the relay account user id it was issued for and the bot whose
 /// lease it is (`default` when the wire names none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
