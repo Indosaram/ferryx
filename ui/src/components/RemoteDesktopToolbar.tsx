@@ -330,6 +330,13 @@ export function RemoteDesktopToolbar({
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        <RdMicButton
+          rdSessionId={rdSessionId}
+          connected={!disabled}
+          className="hover:bg-surface-hover hover:text-foreground"
+          onError={showMicError}
+          afterClick={blurFocusedControl}
+        />
         <Button
           type="button"
           variant="ghost"
@@ -345,13 +352,6 @@ export function RemoteDesktopToolbar({
         >
           {activeAudio.muted ? <VolumeX className="size-3.5" aria-hidden="true" /> : <Volume2 className="size-3.5" aria-hidden="true" />}
         </Button>
-        <RdMicButton
-          rdSessionId={rdSessionId}
-          connected={!disabled}
-          className="hover:bg-surface-hover hover:text-foreground"
-          onError={showMicError}
-          afterClick={blurFocusedControl}
-        />
         <SliderPrimitive.Root
           className="relative flex h-5 w-20 shrink-0 touch-none select-none items-center"
           min={0}

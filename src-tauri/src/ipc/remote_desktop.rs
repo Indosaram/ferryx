@@ -1605,10 +1605,10 @@ pub mod viewer {
     use serde::{Deserialize, Serialize};
     use tauri::ipc::{Channel, Response};
 
+    use super::mic::{MicPane, MicReporter, SWITCHBOARD};
     use super::wire::{self, RdDisplayInfo, RdDisplayModes, RdSessionMeta};
     use crate::ipc::remote_desktop_codec::{CodecAction, RdCodecPolicy};
     use crate::ipc::remote_desktop_media::{RdAudioPlayer, RdClipboardBridge, RdCursorEncoder};
-    use super::mic::{MicPane, MicReporter, SWITCHBOARD};
     use crate::ipc::remote_desktop_mic::{CpalMicSource, MicTransport, RdMicState, RdMicUplink};
     use crate::ipc::remote_desktop_stats::RdTelemetry;
     use crate::ipc::remote_desktop_surface::RdNativeSurface;

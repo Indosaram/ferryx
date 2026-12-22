@@ -888,7 +888,10 @@ pub(crate) mod tests {
         let (mut uplink, host, mic) = uplink(true);
         let now = Instant::now();
         uplink.set_enabled(true);
-        assert!(!uplink.enabled(), "the switch cannot be turned on before the grant");
+        assert!(
+            !uplink.enabled(),
+            "the switch cannot be turned on before the grant"
+        );
         assert!(host.states().is_empty());
         assert_eq!(uplink.state().reason, Some(MicUnavailable::NotGranted));
         uplink.on_status(MicStatus {
@@ -1173,10 +1176,17 @@ pub(crate) mod tests {
             "a refused permission is not retried on its own"
         );
 
-        assert!(!uplink.enabled(), "a refused permission turns the switch off");
+        assert!(
+            !uplink.enabled(),
+            "a refused permission turns the switch off"
+        );
         mic.0.deny_permission.store(false, Ordering::SeqCst);
         uplink.poll(now + DEVICE_RETRY * 20);
-        assert_eq!(mic.opens(), 1, "a later permission grant starts nothing by itself");
+        assert_eq!(
+            mic.opens(),
+            1,
+            "a later permission grant starts nothing by itself"
+        );
         uplink.set_enabled(true);
         uplink.settle(now);
         assert_eq!(mic.opens(), 2);
@@ -1211,7 +1221,11 @@ pub(crate) mod tests {
 
         uplink.on_status(granted(MicSinkState::Ready));
         uplink.settle(now);
-        assert_eq!(mic.opens(), 1, "a reconnect never turns the microphone back on");
+        assert_eq!(
+            mic.opens(),
+            1,
+            "a reconnect never turns the microphone back on"
+        );
         assert_eq!(host.states(), vec![true]);
     }
 

@@ -12,8 +12,8 @@
     "available": true,
     "reason": null,
     "enabled": true,
-    "levelDb": -18,
-    "latencyMs": 35
+    "levelDb": -18.0,
+    "latencyMs": 35.0
   },
   "peer_unsupported": {
     "rdSessionId": "rd-qa-1",

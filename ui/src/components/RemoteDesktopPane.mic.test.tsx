@@ -1,8 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { invoke, events, renders } = vi.hoisted(() => ({
+const { invoke, events, renders, channels } = vi.hoisted(() => ({
   invoke: vi.fn(),
+  channels: [] as Array<(payload: unknown) => void>,
   events: new Map<string, (event: { payload: unknown }) => void>(),
   renders: { pane: 0 },
 }));
@@ -14,7 +15,15 @@ vi.mock("../lib/shortcuts", async (importOriginal) => ({
     return false;
   },
 }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke, isTauri: () => true, Channel: class {} }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke,
+  isTauri: () => true,
+  Channel: class {
+    constructor(handler: (payload: unknown) => void) {
+      channels.push(handler);
+    }
+  },
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
     events.set(name, handler);
@@ -26,7 +35,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 
 import fixtures from "../devtools/fixtures/rd-mic-states.json";
-import { __resetRdMicForTests, RD_MIC_STATE_EVENT } from "../lib/remoteDesktop";
+import { __resetRdMicForTests, RD_FRAME_KIND_STATUS, RD_MIC_STATE_EVENT } from "../lib/remoteDesktop";
 import { RD_MIC_DEVICE_STORAGE_KEY } from "../lib/storageKeys";
 import { remoteDesktopStore } from "../state/remoteDesktopStore";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
@@ -42,12 +51,15 @@ const calls = (name: string) => invoke.mock.calls.filter(([command]) => command 
 async function mount() {
   const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
   await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+  const status = new TextEncoder().encode(JSON.stringify({ state: "connected", reason: null }));
+  act(() => channels.at(-1)?.(Uint8Array.of(RD_FRAME_KIND_STATUS, ...status)));
   return view;
 }
 
 beforeEach(() => {
   window.localStorage.clear();
   events.clear();
+  channels.length = 0;
   __resetRdMicForTests();
   invoke.mockReset().mockImplementation(async (command: string) => {
     if (command === "cmd_rd_connect") return { rdSessionId: "rd-1" };

@@ -62,7 +62,7 @@ async function withBrowser(width, run) {
   const profile = `${output}/cdp-profile-${width}`;
   const browser = Bun.spawn([
     chrome, "--no-first-run", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0",
-    "--window-position=0,0", `--window-size=${width},1000`, `--user-data-dir=${profile}`, "--app=about:blank",
+    "--test-type", "--window-position=0,0", `--window-size=${width},1000`, `--user-data-dir=${profile}`, "--app=about:blank",
   ], { stdout: "ignore", stderr: "pipe" });
   const deadline = setTimeout(() => browser.kill(), 180000);
   try {
@@ -106,6 +106,10 @@ async function withBrowser(width, run) {
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     await send("Runtime.enable", {}, sessionId);
     await send("Page.enable", {}, sessionId);
+    // Captures must show each state's final colours, not a transition on the way to them.
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: "document.addEventListener('DOMContentLoaded',()=>{const style=document.createElement('style');style.textContent='*,*::before,*::after{transition:none!important;animation:none!important}';document.head.append(style)})",
+    }, sessionId);
     const page = {
       async open(url) {
         const load = new Promise((resolve) => { loaded = resolve; });
@@ -166,13 +170,29 @@ for (const width of WIDTHS) {
             const select = document.querySelector('select[aria-label="Microphone input device"]');
             select.scrollIntoView({ block: "center" });
             const box = select.getBoundingClientRect();
-            return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+            return {
+              x: box.x + box.width / 2,
+              y: box.y + box.height / 2,
+              left: box.left,
+              width: box.width,
+              bottom: box.bottom,
+              screenLeft: window.screenX + (window.outerWidth - window.innerWidth) / 2,
+              screenTop: window.screenY + window.outerHeight - window.innerHeight,
+            };
           })()`);
           await page.click(at.x, at.y);
           await page.evaluate(waitFor(`document.querySelector('select[aria-label="Microphone input device"]').matches(":open")`));
-          await page.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
-          const grab = Bun.spawn(["import", "-window", "root", "-crop", `${width}x1000+0+0`, file]);
-          if ((await grab.exited) !== 0) failures.push("X screenshot failed");
+          // The popup is its own X window and paints after the page says it is open, so grab
+          // until the pixels under the picker hold its option text.
+          let painted = false;
+          for (let attempt = 0; attempt < 50 && !painted; attempt += 1) {
+            const grab = Bun.spawn(["import", "-window", "root", "-crop", `${width}x1000+0+0`, file]);
+            if ((await grab.exited) !== 0) break;
+            const top = Math.round(at.screenTop + at.bottom + 4);
+            const count = Bun.spawn(["convert", file, "-crop", `${Math.round(at.width)}x50+${Math.round(at.screenLeft + at.left)}+${top}`, "-format", "%k", "info:"], { stdout: "pipe" });
+            painted = Number(await new Response(count.stdout).text()) > 8;
+          }
+          if (!painted) failures.push("the picker popup never painted");
         } else {
           await page.screenshot(file);
         }

@@ -60,10 +60,8 @@ impl MicPane {
     }
 
     fn publish(&self, uplink: Option<&RdMicUplink>) {
-        self.on.store(
-            uplink.is_some_and(RdMicUplink::enabled),
-            Ordering::SeqCst,
-        );
+        self.on
+            .store(uplink.is_some_and(RdMicUplink::enabled), Ordering::SeqCst);
     }
 }
 
@@ -168,9 +166,7 @@ mod tests {
 
     use ferryx_rd_proto::MicSinkState;
 
-    use crate::ipc::remote_desktop_mic::tests::{
-        granted, speech, uplink, FakeMic, LoopbackHost,
-    };
+    use crate::ipc::remote_desktop_mic::tests::{granted, speech, uplink, FakeMic, LoopbackHost};
 
     fn connected(board: &MicSwitchboard) -> (Arc<MicPane>, Arc<LoopbackHost>, FakeMic) {
         let pane = board.pane();
@@ -207,7 +203,11 @@ mod tests {
 
         board.set_enabled(&second, true).unwrap();
         first_mic.push(20, 20, speech);
-        assert_eq!(first_host.frames().len(), sent, "the old pane stops at once");
+        assert_eq!(
+            first_host.frames().len(),
+            sent,
+            "the old pane stops at once"
+        );
         assert_eq!(first_host.states(), vec![true, false]);
         assert_eq!(second_host.states(), vec![true]);
         assert!(state(&board, &second).enabled);
