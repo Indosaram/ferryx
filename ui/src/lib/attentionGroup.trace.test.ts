@@ -9,17 +9,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { attentionBySessionIdFor } from "../state/workspaceStore";
 import { summarizeActivities, type TerminalActivity } from "./activity";
-import { effectiveAttentionGroup, groupOf, withAttention, type AttentionGroup } from "./attentionGroup";
+import {
+  completionUnseen,
+  effectiveAttentionGroup,
+  groupOf,
+  isSessionLeaseStale,
+  readPostdatesEpisode,
+  sessionLeaseExpiresAtMs,
+  withAttention,
+  type AttentionGroup,
+} from "./attentionGroup";
 import {
   applySessionStatusEvent,
   configureSessionStatusStoreSourceForTests,
   getSessionStatusSnapshot,
   isEpisodeOptimisticallyAcked,
   recordOptimisticAck,
+  refreshSessionStatusStore,
   resetSessionStatusStoreForTests,
 } from "./sessionStatusStore";
 import { emptyPanelSnapshot } from "./supervisorPanel/emptySnapshot";
 import { applyPanelEvent } from "./supervisorPanel/model";
+import { mergeUnmountedDaemonWorktreeActivities } from "../state/workspaceStore";
 import type { AttentionAxes, FleetSession } from "./supervisorPanel/contract";
 
 const T0 = Date.UTC(2026, 11, 21, 9, 0, 0);
@@ -73,13 +84,26 @@ function scenario(hostId: string): readonly Step[] {
     return [
       // A paired session: its host's lease never counts here, its watcher's stale flag does.
       { atMs: at(30), truthEpisode: 1, truthRead: false, frame: { ...working, stamp: at(30) }, shown: "working" },
-      { atMs: at(31), truthEpisode: 1, truthRead: false, frame: { ...working, stamp: at(31), stale: true }, shown: "working" },
+      // The watcher announces the held row again, same stamp, when it loses and regains the host.
+      { atMs: at(31), truthEpisode: 1, truthRead: false, frame: { ...working, stamp: at(30), stale: true }, shown: "working" },
       { atMs: at(32), truthEpisode: 2, truthRead: false, frame: { ...asks, stamp: at(32), stale: true }, shown: "needsYou" },
-      { atMs: at(33), truthEpisode: 2, truthRead: false, frame: { ...asks, stamp: at(33) }, shown: "needsYou" },
+      { atMs: at(33), truthEpisode: 2, truthRead: false, frame: { ...asks, stamp: at(32) }, shown: "needsYou" },
       // The supervisor takes the open question over.
       {
         atMs: at(34), truthEpisode: 2, truthRead: false,
         frame: { ...asks, stamp: at(34), axes: axes("question", "stopped", "none", "unread", "supervisor") }, shown: "seen",
+      },
+      // The host's clock runs ahead: its read of an older episode never hides the pane's new question.
+      {
+        atMs: at(35), truthEpisode: 3, truthRead: false,
+        frame: { axes: axes("none", "stopped", "none", "read"), episode: 2, stamp: at(35), lastSeenAtMs: at(635) },
+        local: local("waiting", { seen: false, episodeAtMs: at(35) }), shown: "needsYou",
+      },
+      // A completion the supervisor handles never pings, pane or not.
+      {
+        atMs: at(36), truthEpisode: 4, truthRead: false,
+        frame: { axes: axes("none", "stopped", "reported", "unread", "supervisor"), episode: 4, stamp: at(36), completedAtMs: at(36) },
+        local: local("done", { seen: false, episodeAtMs: at(36) }), shown: "seen",
       },
     ];
   }
@@ -97,9 +121,9 @@ function scenario(hostId: string): readonly Step[] {
       frame: { ...done2, stamp: at(10), axes: axes("none", "stopped", "reported", "read"), lastSeenAtMs: at(10) },
       local: local("done", { seen: false, episodeAtMs: at(9) }), shown: "seen",
     },
-    // A late frame and a repeat of the held stamp both still say unread; the store keeps its frame.
+    // A late frame still says unread and is dropped; a repeat of the held read is harmless.
     { atMs: at(11), truthEpisode: 2, truthRead: true, frame: { ...done2, stamp: at(9) + 500 }, local: local("done", { seen: false, episodeAtMs: at(9) }), shown: "seen" },
-    { atMs: at(12), truthEpisode: 2, truthRead: true, frame: { ...done2, stamp: at(10) }, local: local("done", { seen: false, episodeAtMs: at(9) }), shown: "seen" },
+    { atMs: at(12), truthEpisode: 2, truthRead: true, frame: { ...done2, stamp: at(10), axes: axes("none", "stopped", "reported", "read"), lastSeenAtMs: at(10) }, local: local("done", { seen: false, episodeAtMs: at(9) }), shown: "seen" },
     // The owner opens the tab here too.
     { atMs: at(13), truthEpisode: 2, truthRead: true, ack: true, local: local("done", { seen: true, episodeAtMs: at(9) }), shown: "seen" },
     // A new question beats the older seen frame.
@@ -165,8 +189,8 @@ function runScenario(): Record<string, unknown>[] {
     vi.advanceTimersByTime(step.atMs - Date.now());
     const ref = `${hostId}:${BACKEND}`;
     if (step.frame) {
-      // The store keeps the first frame of a stamp and drops a later repeat of it.
-      if (!sent.has(step.frame.stamp)) sent.set(step.frame.stamp, step.frame);
+      // The store takes a frame at least as new as its own, so the latest of a stamp is the held one.
+      if (step.frame.stamp >= held) sent.set(step.frame.stamp, step.frame);
       applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession(hostId, step.frame) } as never);
     }
     if (step.ack) recordOptimisticAck(ref, `ep-${step.truthEpisode}`);
@@ -180,10 +204,9 @@ function runScenario(): Record<string, unknown>[] {
     const summary = summarizeActivities(merged ? [merged] : []);
     const ax = raw?.axes ?? axes("none", "stopped", "none", "read");
     const settled = raw?.settled ?? false;
-    const lease = !raw || raw.leaseExpiresAtMs == null || hostId !== "local"
-      ? "none" : raw.leaseExpiresAtMs > Date.now() ? "live" : "expired";
-    const covers = attention?.lastSeenAtMs != null && step.local?.episodeAtMs != null
-      && attention.lastSeenAtMs >= step.local.episodeAtMs;
+    const lease = !session || sessionLeaseExpiresAtMs(session) == null
+      ? "none" : isSessionLeaseStale(session) ? "expired" : "live";
+    const covers = attention !== undefined && step.local !== undefined && readPostdatesEpisode(attention, step.local);
     const seen = step.local?.seen;
     const line = {
       step: index + 1, kind: "ui",
@@ -198,11 +221,12 @@ function runScenario(): Record<string, unknown>[] {
       settled, snoozed: false,
       episode: raw ? raw.episode : 0,
       compl: raw?.completedAtMs == null ? "none"
-        : raw.lastSeenAtMs == null || raw.completedAtMs > raw.lastSeenAtMs ? "unseen" : "seen",
+        : completionUnseen(raw.completedAtMs, raw.lastSeenAtMs) ? "unseen" : "seen",
       lease,
       acked: raw ? isEpisodeOptimisticallyAcked(ref, `ep-${raw.episode}`) : false,
       covers,
       stale: attention?.stale === true,
+      frameStale: hostId !== "local" && raw?.stale === true,
       localPresent: step.local !== undefined,
       localSource: step.local?.source === undefined ? "agent" : "screen",
       localState: step.local?.state ?? "done",
@@ -234,7 +258,7 @@ describe("attention group trace", () => {
   it("fuses daemon frames with local evidence over time and exports the trace", () => {
     const lines = runScenario();
     const ui = lines.filter((line) => line.kind === "ui");
-    // The late frame and the repeated stamp were both dropped.
+    // The late frame was dropped; the repeat of the held stamp changed nothing.
     expect(ui[6]).toMatchObject({ stamp: 9_500, heldStamp: 10_000 });
     expect(ui[7]).toMatchObject({ stamp: 10_000, heldStamp: 10_000 });
     for (const line of lines.filter((row) => row.stale === true)) {
@@ -255,6 +279,8 @@ describe("attention group trace", () => {
     const mutants: [string, number, (line: Record<string, unknown>) => Record<string, unknown>][] = [
       ["NoResurrectedSeen", 8, (line) => withShown(line, "unread")],
       ["StaleNeverLive", 15, (line) => ({ ...line, sumWorking: 1 })],
+      ["StaleFollowsHost", 15, (line) => ({ ...line, stale: false })],
+      ["SupervisorSnapshotNeverPings", 20, (line) => withShown(line, "unread")],
       ["SummaryMatchesModel", 1, (line) => ({ ...line, sumWorking: 0 })],
       ["ExpiredLeaseNotWorking", 3, (line) => withShown(line, "working")],
       ["LocalWorkBeatsOldSeen", 9, (line) => withShown(line, "seen")],
@@ -266,11 +292,74 @@ describe("attention group trace", () => {
     }
   });
 
-  it("drops a panel frame whose stamp is not newer than the held one", () => {
-    const frame = { stamp: at(5), axes: axes("none", "stopped", "reported", "unread"), episode: 2, completedAtMs: at(4) };
-    const held = applyPanelEvent(emptyPanelSnapshot(), { type: "panel.session", session: fleetSession("local", frame) } as never);
-    const repeat = fleetSession("local", { ...frame, axes: axes("none", "stopped", "reported", "read") });
-    expect(applyPanelEvent(held, { type: "panel.session", session: repeat } as never)).toBe(held);
+  it("drops an older panel frame and takes the held stamp announced again", () => {
+    const frame = { stamp: at(5), axes: axes("none", "working", "none", "unread"), episode: 2 };
+    const put = (snapshot: ReturnType<typeof emptyPanelSnapshot>, session: FleetSession) =>
+      applyPanelEvent(snapshot, { type: "panel.session", session } as never);
+    const held = put(emptyPanelSnapshot(), fleetSession("laptop", frame));
+    expect(put(held, fleetSession("laptop", { ...frame, stamp: at(4) }))).toBe(held);
+    expect(put(held, fleetSession("laptop", { ...frame, stale: true })).sessions[0]?.stale).toBe(true);
+
+    const ref = `laptop:${BACKEND}`;
+    applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession("laptop", frame) } as never);
+    applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession("laptop", { ...frame, stale: true }) } as never);
+    expect(attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND]?.stale).toBe(true);
+  });
+
+  it("gives a session back to the owner when the owner row arrives at the supervised row's stamp", () => {
+    const owner = { stamp: at(5), axes: axes("error", "stopped", "none", "unread"), episode: 2 };
+    const ref = `local:${BACKEND}`;
+    for (const ownership of ["supervisor", "owner"] as const) {
+      applySessionStatusEvent({ type: "panel.session", sessionRef: ref,
+        session: fleetSession("local", { ...owner, axes: { ...owner.axes, ownership } }) } as never);
+    }
+    expect(attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND]?.group).toBe("needsYou");
+  });
+
+  it("keeps the loaded row over a held one of the same stamp", async () => {
+    const frame = { stamp: at(5), axes: axes("none", "working", "none", "unread"), episode: 2 };
+    const ref = `laptop:${BACKEND}`;
+    configureSessionStatusStoreSourceForTests({
+      load: async () => ({ ...emptyPanelSnapshot(), sessions: [fleetSession("laptop", { ...frame, stale: true })] }),
+      subscribe: async () => () => {}, subscribeReachability: () => () => {},
+    });
+    applySessionStatusEvent({ type: "panel.session", sessionRef: ref, session: fleetSession("laptop", frame) } as never);
+    await refreshSessionStatusStore();
+    expect(getSessionStatusSnapshot().sessionsByRef.get(ref)?.stale).toBe(true);
+  });
+
+  it("derives a row once: an expired lease stays seen on every surface", () => {
+    const session = fleetSession("local", {
+      stamp: at(2), axes: axes("none", "working", "reported", "unread"), episode: 2,
+      completedAtMs: at(1), leaseExpiresAtMs: at(3),
+    });
+    vi.setSystemTime(at(5));
+    applySessionStatusEvent({ type: "panel.session", sessionRef: session.sessionRef, session } as never);
+    const status = getSessionStatusSnapshot();
+    const entry = attentionBySessionIdFor(status, [])[BACKEND];
+    expect(entry?.group).toBe("seen");
+    expect(groupOf(status.sessions[0]!)).toBe("seen");
+    expect(groupOf(withAttention(local("working"), entry)!)).toBe("working");
+    const unmounted = mergeUnmountedDaemonWorktreeActivities({
+      mountedSummaries: {}, scopedSummaries: {}, daemonSessions: status.sessions, boundBackendKeys: new Set(),
+      registeredProjects: [{ workspaceId: "default", repoRoot: "/repo", name: "repo" } as never], inactiveProjectWorktrees: {},
+    });
+    expect(unmounted.worktreeActivityByKey).toEqual({});
+  });
+
+  it("never compares a paired host's read or completion time with this device's clock", () => {
+    const session = fleetSession("laptop", {
+      stamp: at(50), axes: axes("none", "stopped", "none", "read"), episode: 1, lastSeenAtMs: at(650),
+    });
+    applySessionStatusEvent({ type: "panel.session", sessionRef: session.sessionRef, session } as never);
+    const entry = attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND];
+    const question = local("waiting", { seen: false, episodeAtMs: at(100) });
+    expect(groupOf(withAttention(question, entry)!)).toBe("needsYou");
+
+    // A pane seen here, on a clock ahead of the host, does not swallow the host's next completion.
+    const completed = { group: "seen" as const, pairedClock: true, completedAtMs: at(60), lastSeenAtMs: null };
+    const stalePane = local("done", { seen: false, source: undefined, lastSeenAtMs: at(700) });
+    expect(withAttention(stalePane, completed)?.lastSeenAtMs).toBeNull();
   });
 
   it("never draws a completion the supervisor handles as unread", () => {
@@ -285,6 +374,10 @@ describe("attention group trace", () => {
     recordOptimisticAck(ref, "ep-2");
     const acked = attentionBySessionIdFor(getSessionStatusSnapshot(), [])[BACKEND];
     expect(groupOf({ ...local("working", { seen: false, source: undefined }), attention: acked })).toBe("seen");
+    for (const session of [frame, { ...frame, axes: axes("error", "stopped", "none", "unread", "supervisor"), outcome: "error" as const }]) {
+      const judged = attentionBySessionIdFor({ ...getSessionStatusSnapshot(), sessions: [fleetSession("local", session)] }, [])[BACKEND];
+      expect(groupOf({ ...local("done", { seen: false, source: undefined }), attention: judged })).toBe("seen");
+    }
   });
 
   it("lets fresh local work beat a stale failure and a remote read clear local waiting", () => {

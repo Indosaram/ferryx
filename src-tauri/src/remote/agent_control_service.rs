@@ -315,6 +315,12 @@ async fn observe_entry(
     session_id: &str,
     with_last_line: bool,
 ) -> Result<Observed, ScopeError> {
+    // One reader of a session at a time: a stalled older read must not take a newer stamp.
+    let _observing = state
+        .agent_events
+        .observation_lock(session_id)
+        .lock_owned()
+        .await;
     let details = state
         .session_backend
         .describe_session(session_id)
@@ -4967,6 +4973,7 @@ pub(crate) async fn http_decision_answer(
 mod tests {
     use super::*;
     include!("agent_control_service_durable_tests.rs");
+    include!("agent_control_service_order_tests.rs");
     use crate::remote::backend::RemoteSessionBackend as _;
     use crate::remote::reference_chat::types::ReferencePromptAnswer;
 

@@ -26,6 +26,7 @@ VARIABLES pc, prev, uiReadEp, held, flags
 vars == <<pc, prev, uiReadEp, held, flags>>
 
 Names == {"mismatch", "resurrected", "staleLive", "summary", "expiredWorking", "oldSeenHid",
+          "staleUnfollowed", "supervisorPinged",
           "supervisorNeedsYou", "demandSlept", "triage", "runningNotWorking", "staleAccepted",
           "leftWithoutResolution"}
 
@@ -72,13 +73,13 @@ ApplyDaemon(e) ==
 ApplyUi(e) ==
     LET raw == [present |-> e.snapPresent, stamp |-> e.heldStamp, group |-> e.group,
                 read |-> e.read = "read", ep |-> e.episode, compl |-> e.compl,
-                lastSeenEp |-> 0, lease |-> e.lease]
+                lastSeenEp |-> 0, lease |-> e.lease, ownership |-> e.ownership]
         s == IF e.snapPresent THEN AG!DeriveOf(raw, e.acked) ELSE raw
         l == [present |-> e.localPresent, source |-> e.localSource, state |-> e.localState,
               seen |-> e.localSeen, ep |-> e.localEp, sinceEp |-> 0]
         shown == AG!ShownOf(s, l, e.covers)
         stale == e.stale /\ e.snapPresent
-        fresh == e.stamp > held
+        fresh == e.stamp >= held
         readEp == IF fresh /\ e.read = "read" THEN e.episode ELSE uiReadEp
         sums == <<AG!SumOf(e.shown, stale, "working"), AG!SumOf(e.shown, stale, "needsYou"),
                   AG!SumOf(e.shown, stale, "unread")>>
@@ -87,6 +88,11 @@ ApplyUi(e) ==
              resurrected |-> e.truthRead = "read" /\ (e.ackedTruth \/ readEp = e.truthEp)
                              /\ e.shown = "unread",
              staleLive |-> stale /\ (e.sumWorking > 0 \/ e.sumWaiting > 0),
+             staleUnfollowed |->
+                 e.snapPresent /\ e.stamp > 0 /\ fresh /\ e.stale # e.frameStale,
+             supervisorPinged |->
+                 e.snapPresent /\ e.ownership = "supervisor" /\ ~AG!LiveLocal(l)
+                 /\ e.shown \notin {"working", "seen"},
              summary |-> ~stale /\ <<e.sumWorking, e.sumWaiting, e.sumDone>> # sums,
              expiredWorking |-> e.snapPresent /\ e.lease = "expired" /\ e.shown = "working"
                                 /\ ~(e.localPresent /\ e.localState = "working"),
@@ -125,6 +131,8 @@ Spec == Init /\ [][Next]_vars
 
 NoResurrectedSeen == ~flags.resurrected
 StaleNeverLive == ~flags.staleLive
+StaleFollowsHost == ~flags.staleUnfollowed
+SupervisorSnapshotNeverPings == ~flags.supervisorPinged
 SummaryMatchesModel == ~flags.summary
 ExpiredLeaseNotWorking == ~flags.expiredWorking
 LocalWorkBeatsOldSeen == ~flags.oldSeenHid

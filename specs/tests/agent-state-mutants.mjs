@@ -5,14 +5,7 @@
 //
 //   bun specs/tests/agent-state-mutants.mjs
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const spec = readFileSync(join(REPO_ROOT, "specs", "AgentState.tla"), "utf8");
-const cfg = readFileSync(join(REPO_ROOT, "specs", "AgentState.cfg"), "utf8");
+import { checkMutants } from "./spec-mutants.mjs";
 
 // name -> [the property that must report it, text to replace, replacement]
 const MUTANTS = {
@@ -98,39 +91,4 @@ const MUTANTS = {
   ],
 };
 
-function runTlcSpec(tlaPath) {
-  const proc = Bun.spawnSync(["bun", join(REPO_ROOT, "scripts", "run-tlc.mjs"), "--spec", tlaPath], {
-    cwd: REPO_ROOT,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  return { exitCode: proc.exitCode, output: `${proc.stdout.toString()}\n${proc.stderr.toString()}` };
-}
-
-const failures = [];
-for (const [name, [property, from, to]] of Object.entries(MUTANTS)) {
-  const count = spec.split(from).length - 1;
-  if (count !== 1) {
-    failures.push(`${name}: the mutated text occurs ${count} times in AgentState.tla`);
-    continue;
-  }
-  const dir = mkdtempSync(join(tmpdir(), `agent-state-${name}-`));
-  try {
-    const tlaPath = join(dir, "AgentState.tla");
-    writeFileSync(tlaPath, spec.replace(from, to));
-    writeFileSync(join(dir, "AgentState.cfg"), cfg);
-    const { exitCode, output } = runTlcSpec(tlaPath);
-    const violated = output.match(/(?:Invariant|property) (\w+) is violated/)?.[1] ?? null;
-    const verdict = exitCode !== 0 && violated === property ? "caught" : "NOT CAUGHT";
-    console.log(`${name}: expected ${property}, TLC exit ${exitCode}, violated ${violated ?? "none"} -> ${verdict}`);
-    if (verdict !== "caught") failures.push(name);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-if (failures.length > 0) {
-  console.error(`agent-state mutants not caught by their named property: ${failures.join(", ")}`);
-  process.exit(1);
-}
-console.log(`All ${Object.keys(MUTANTS).length} AgentState mutants caught by their named property.`);
+checkMutants("AgentState", MUTANTS);

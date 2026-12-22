@@ -74,7 +74,8 @@ function createStore(source: SessionStatusSource = {}) {
       // supervisor handles it), so a later turn on the pane cannot draw it as unread again.
       const ackedCompletion = acked && session.completedAtMs != null
         && (session.lastSeenAtMs ?? 0) < session.completedAtMs;
-      if (group === groupOf(session) && !ackedCompletion) return session;
+      // The one derivation: every reader takes the row's group as it is written here.
+      if (group === (session.attention?.group ?? groupOf(session)) && !ackedCompletion) return session;
       return {
         ...session,
         ...(acked && session.completedAtMs != null
@@ -168,7 +169,7 @@ function createStore(source: SessionStatusSource = {}) {
     if (event.type === "panel.sessionRemoved") removedTombstones.set(event.sessionRef, sequence);
     if (event.type === "panel.session") {
       const current = raw.sessions.find((row) => row.sessionRef === event.session.sessionRef);
-      if (current && current.updatedAtMs >= event.session.updatedAtMs) return;
+      if (current && current.updatedAtMs > event.session.updatedAtMs) return;
       const liveWorking = effectiveSessionAttentionGroup(event.session) === "working";
       if (!liveWorking
         && isAcked(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId)
@@ -219,7 +220,8 @@ function createStore(source: SessionStatusSource = {}) {
       let next = { ...emptyPanelSnapshot(), ...initial };
       // Preserve newer reports without making omitted rows immortal across authoritative loads.
       for (const session of raw.sessions) {
-        if (next.sessions.some((row) => row.sessionRef === session.sessionRef)) {
+        // At an equal stamp the loaded row is the authoritative one.
+        if (next.sessions.some((row) => row.sessionRef === session.sessionRef && row.updatedAtMs < session.updatedAtMs)) {
           next = applyPanelEvent(next, { type: "panel.session", session });
         }
       }

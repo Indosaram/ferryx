@@ -203,7 +203,7 @@ function replaceOrAppend<T>(list: T[], match: (item: T) => boolean, next: T): T[
  * - `panel.decision`: `null` removes the session's decision; otherwise it replaces it in place
  *   (new ones append). An older prompt never replaces a newer one, and an escalation that breaks
  *   the contract (no usable recommendation, blank reason) is ignored, never shown.
- * - `panel.session`: upsert by ref; an older report never replaces a newer one.
+ * - `panel.session`: upsert by ref; an older report never replaces a newer one, an equal one does.
  * - `panel.rules`: replaces the list.
  */
 export function applyPanelEvent(
@@ -246,9 +246,9 @@ export function applyPanelEvent(
     case "panel.session": {
       const { session } = event;
       const current = snapshot.sessions.find((item) => item.sessionRef === session.sessionRef);
-      // A frame no newer than the stored one is a late or repeated read: the daemon stamps every
-      // read uniquely (`observedAt`), so an equal stamp never carries newer content.
-      if (current && session.updatedAtMs <= current.updatedAtMs) return snapshot;
+      // The daemon stamps every read uniquely (`observedAt`), so an equal stamp is the held read
+      // announced again with what changed around it: `stale`, or who handles it.
+      if (current && session.updatedAtMs < current.updatedAtMs) return snapshot;
       return {
         ...snapshot,
         sessions: replaceOrAppend(

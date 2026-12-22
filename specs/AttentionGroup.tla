@@ -9,8 +9,11 @@
  *   src-tauri/src/agent_control/events.rs AgentEventBus::attention_record
  *     a frame's content and its observedAt stamp are read under one lock -> Publish
  *   ui/src/lib/sessionStatusStore.ts
- *     apply (a frame no newer than the held one is dropped) -> Deliver
- *     derive (expired lease demotes working/needsYou; an optimistic ack shows seen) -> DeriveOf
+ *     apply (a frame older than the held one is dropped, an equal one taken) -> Deliver
+ *     derive (expired lease demotes working/needsYou; an optimistic ack shows seen), the only
+ *     judgment of a row: no later reader judges it again -> DeriveOf
+ *   src-tauri/src/paired_host/fleet_watcher.rs set_stale / set_fresh
+ *     the held row is announced again with the same stamp -> HostLoss, HostReconnect
  *   ui/src/state/workspaceStore.ts attentionBySessionIdFor, ui/src/lib/attentionGroup.ts
  *     withAttention + groupOf -> ShownOf
  *   ui/src/lib/activity.ts summarizeActivities -> SumOf
@@ -20,6 +23,10 @@
  *     recorded a read; a local attention entry's `sinceEp` the episode current when it began
  *     (`episodeAtMs`). A read covers the entry when lastSeenEp >= sinceEp.
  *   - `compl` abstracts completedAtMs against lastSeenAtMs: none, unseen or seen.
+ *   - A paired host has its own clock. Its frames carry `lastSeenEp` as if that clock ran far
+ *     ahead, so comparing it with the pane's `sinceEp` would be wrong.
+ *   - `unreadDone` records, for properties only, that the frame was read off a finished turn
+ *     nobody had looked at.
  *   - `lease` is none (null: never expires), live or expired at the moment the UI judges it.
  *     A paired session's lease never counts here, so it is always none.
  *   - The store also drops frames of an acknowledged episode once its optimistic ack is gone;
@@ -105,8 +112,10 @@ ShownOf(s, l, covers) ==
         ELSE IF s.present /\ s.group = "working" /\ leaseLive THEN "working"
         ELSE IF s.present /\ s.group = "seen" /\ LiveLocal(l) /\ ~matched
              THEN IF srcState = "working" THEN "working" ELSE "needsYou"
+        ELSE IF s.present /\ s.ownership = "supervisor" /\ ~LiveLocal(l) THEN "seen"
         ELSE IF s.present
-        THEN IF s.group = "seen" /\ (srcSeen \/ daemonAck \/ matched) THEN "seen"
+        THEN IF s.group = "seen" /\ (srcSeen \/ daemonAck \/ matched \/ (~hasLocal /\ s.read))
+             THEN "seen"
              ELSE IF s.compl # "none"
              THEN IF s.compl = "unseen" THEN "unread" ELSE "seen"
              ELSE IF s.group = "seen" THEN "seen"
@@ -127,18 +136,24 @@ Effective == EffectiveOf(Axes(truth), FALSE, FALSE)
 
 FrameOf(t, stamp) ==
     [present |-> TRUE, stamp |-> stamp, group |-> GroupOf(Axes(t)), read |-> t.read = "read",
-     ep |-> t.ep, compl |-> t.compl, lastSeenEp |-> t.lastSeenEp,
-     lease |-> IF env.host = "paired" THEN "none" ELSE t.lease]
+     ep |-> t.ep, compl |-> t.compl,
+     lastSeenEp |-> IF env.host = "paired" /\ t.lastSeenEp > 0 THEN MaxEpisode ELSE t.lastSeenEp,
+     lease |-> IF env.host = "paired" THEN "none" ELSE t.lease,
+     ownership |-> t.ownership, stale |-> FALSE,
+     unreadDone |-> /\ t.ownership = "owner" /\ t.demand = "none" /\ t.activity = "stopped"
+                    /\ t.completion = "reported" /\ t.read = "unread"]
 
 NoFrame == [present |-> FALSE, stamp |-> 0, group |-> "seen", read |-> FALSE, ep |-> 0,
-            compl |-> "none", lastSeenEp |-> 0, lease |-> "none"]
+            compl |-> "none", lastSeenEp |-> 0, lease |-> "none", ownership |-> "owner",
+            stale |-> FALSE, unreadDone |-> FALSE]
 NoLocal == [present |-> FALSE, source |-> "agent", state |-> "done", seen |-> "undef", ep |-> 0,
             sinceEp |-> 0]
 
 Derived == IF snap.present THEN DeriveOf(snap, snap.ep \in acked) ELSE snap
-Covers == Derived.lastSeenEp >= local.sinceEp /\ local.sinceEp > 0
+\* attentionGroup.ts readPostdatesEpisode: never across two clocks.
+Covers == env.host = "local" /\ Derived.lastSeenEp >= local.sinceEp /\ local.sinceEp > 0
 Shown == ShownOf(Derived, local, Covers)
-StaleAttention == env.stale /\ snap.present
+StaleAttention == snap.present /\ snap.stale
 SumWorking == SumOf(Shown, StaleAttention, "working")
 SumWaiting == SumOf(Shown, StaleAttention, "needsYou")
 
@@ -259,26 +274,36 @@ Publish ==
     /\ inflight' = inflight \cup {FrameOf(truth, clock + 1)}
     /\ UNCHANGED <<truth, snap, local, acked, env, ghost>>
 
-\* Any published frame may arrive, late ones included; the store keeps only a newer stamp.
+\* sessionStatusStore apply and applyPanelEvent: only a strictly older frame is dropped.
+Accepts(f) == f.stamp >= snap.stamp
+
+\* Any published frame may arrive, late ones included. It carries the watcher's current stale flag.
 Deliver ==
     \E f \in inflight :
         /\ inflight' = inflight \ {f}
-        /\ IF f.stamp > snap.stamp
-           THEN /\ snap' = f
+        /\ IF Accepts(f)
+           THEN /\ snap' = [f EXCEPT !.stale = env.stale]
                 /\ ghost' = [uiReadEp |-> IF f.read THEN f.ep ELSE ghost.uiReadEp]
            ELSE UNCHANGED <<snap, ghost>>
         /\ UNCHANGED <<truth, clock, local, acked, env>>
+
+\* The watcher announces the row it holds again, under the same stamp, with its new stale flag.
+Announce(stale) ==
+    LET f == [snap EXCEPT !.stale = stale]
+    IN  snap' = IF snap.present /\ Accepts(f) THEN f ELSE snap
 
 HostLoss ==
     /\ env.host = "paired"
     /\ ~env.stale
     /\ env' = [env EXCEPT !.stale = TRUE]
-    /\ UNCHANGED <<truth, clock, inflight, snap, local, acked, ghost>>
+    /\ Announce(TRUE)
+    /\ UNCHANGED <<truth, clock, inflight, local, acked, ghost>>
 
 HostReconnect ==
     /\ env.stale
     /\ env' = [env EXCEPT !.stale = FALSE]
-    /\ UNCHANGED <<truth, clock, inflight, snap, local, acked, ghost>>
+    /\ Announce(FALSE)
+    /\ UNCHANGED <<truth, clock, inflight, local, acked, ghost>>
 
 Next ==
     \/ AgentWorks \/ AgentIdles \/ AgentCompletes \/ AgentAsks
@@ -297,7 +322,39 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Publish) /\ WF_vars(Deliver)
 NoResurrectedSeen ==
     (truth.read = "read" /\ (truth.ep \in acked \/ ghost.uiReadEp = truth.ep)) => Shown # "unread"
 
-StaleNeverLive == StaleAttention => SumWorking = 0 /\ SumWaiting = 0
+StaleNeverLive == (env.stale /\ snap.present) => SumWorking = 0 /\ SumWaiting = 0
+
+StaleFollowsHost == snap.present => snap.stale = env.stale
+
+\* A read made on another device clears the pane's local question, on this machine's sessions.
+RemoteReadClearsLocalQuestion ==
+    (/\ snap.present /\ Derived.group = "seen" /\ Derived.read /\ env.host = "local"
+     /\ LiveLocal(local) /\ local.state = "waiting"
+     /\ Derived.lastSeenEp >= local.sinceEp /\ local.sinceEp > 0)
+        => Shown = "seen"
+
+\* A read older than the pane's question, or timed by another clock, never hides it.
+OldReadKeepsNewQuestion ==
+    (/\ snap.present /\ Derived.group = "seen" /\ LiveLocal(local) /\ local.state = "waiting"
+     /\ (env.host = "paired" \/ local.sinceEp > Derived.lastSeenEp))
+        => Shown = "needsYou"
+
+\* A finished turn nobody looked at is drawn unread until it is looked at here.
+UnseenCompletionShowsUnread ==
+    (snap.present /\ snap.unreadDone /\ snap.ep \notin acked) => Shown = "unread"
+
+SupervisorSnapshotNeverPings ==
+    (snap.present /\ snap.ownership = "supervisor" /\ ~LiveLocal(local))
+        => Shown \in {"working", "seen"}
+
+\* An unread demand of the owner's session needs them, whatever finished before it.
+UnreadDemandNeedsYou ==
+    (truth.demand # "none" /\ truth.read = "unread" /\ truth.ownership = "owner")
+        => Group = "needsYou"
+
+\* Opening a pane whose frame is of an older episode records no read of the current one.
+OldReadNeverMarksCurrent ==
+    [][(UserReadsHere /\ snap.ep # truth.ep) => truth'.read = truth.read]_vars
 
 \* An expired lease alone never draws working; only fresh local working evidence can.
 ExpiredLeaseNotWorking ==

@@ -31,6 +31,8 @@ export type SessionAttention = Pick<Attention, "group"> & {
   readonly failed?: boolean;
   readonly outcome?: "done" | "error" | null;
   readonly read?: boolean;
+  /** The timestamps above are a paired host's clock, never comparable with this device's. */
+  readonly pairedClock?: boolean;
   readonly kind?: TerminalActivity["kind"];
   /** Positive process-exit evidence, not inferred from an idle or Seen snapshot. */
   readonly exited?: boolean;
@@ -58,6 +60,20 @@ export type GroupSource = {
   readonly failed?: boolean;
 };
 
+/** Whether a completion has not been looked at; both times must come from one clock. */
+export function completionUnseen(completedAtMs: number, lastSeenAtMs: number | null | undefined): boolean {
+  return lastSeenAtMs == null || completedAtMs > lastSeenAtMs;
+}
+
+/**
+ * Whether the daemon recorded a read after the pane's attention episode began. The pane times its
+ * episode on this device's clock, so a paired host's read time cannot be compared with it.
+ */
+export function readPostdatesEpisode(daemon: SessionAttention, source: GroupSource): boolean {
+  return !daemon.pairedClock && source.episodeAtMs != null && daemon.lastSeenAtMs != null
+    && daemon.lastSeenAtMs >= source.episodeAtMs;
+}
+
 export function groupOf(source: GroupSource): AttentionGroup {
   const daemon = source.attention;
   if (daemon?.group === "needsYou" || daemon?.group === "unread") return daemon.group;
@@ -68,8 +84,7 @@ export function groupOf(source: GroupSource): AttentionGroup {
   // owner answered or opened it on another device. Rust `attention_group`: a read demand is seen.
   const episodeMatchedRead = daemon?.read === true && (
     (daemon.episodeId != null && daemon.episodeId === source.episodeId)
-    || (source.episodeId == null && source.state === "waiting" && source.episodeAtMs != null && daemon.lastSeenAtMs != null
-      && daemon.lastSeenAtMs >= source.episodeAtMs));
+    || (source.episodeId == null && source.state === "waiting" && readPostdatesEpisode(daemon, source)));
   const daemonSeen = Boolean(daemon?.axes ? (daemon.group === "seen" || daemon.axes.read === "read") : daemon?.read === true);
   const daemonAcknowledged = !hasLocalEvidence && source.state !== "working" && daemonSeen;
   const acknowledged = Boolean(source.seen) || episodeMatchedRead || daemonAcknowledged;
@@ -79,21 +94,27 @@ export function groupOf(source: GroupSource): AttentionGroup {
   if (daemon?.group === "seen" && liveLocal && !episodeMatchedRead && !daemon.exited) {
     return source.state === "working" ? "working" : "needsYou";
   }
+  // A session the supervisor handles is working or seen, never an owner ping (Rust `attention_group`).
+  if (daemon?.axes?.ownership === "supervisor" && !liveLocal) return "seen";
   if (!acknowledged && (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error")) return "needsYou";
   if (daemon) {
     // A judgment that carries its axes already weighed the completion against the read. One without
     // them (an older daemon) is checked by the timestamps below unless the daemon recorded the read.
-    if (daemon.group === "seen" && (daemon.axes ? acknowledged : daemonAcknowledged || episodeMatchedRead)) return "seen";
-    const completedAtMs = daemon.completedAtMs ?? source.completedAtMs;
-    const lastSeenAtMs = daemon.lastSeenAtMs ?? source.lastSeenAtMs;
-    if (completedAtMs != null) {
-      return lastSeenAtMs == null || completedAtMs > lastSeenAtMs ? "unread" : "seen";
-    }
+    if (daemon.group === "seen" && (daemon.axes
+      ? acknowledged || (!hasLocalEvidence && daemon.axes.read === "read")
+      : daemonAcknowledged || episodeMatchedRead)) return "seen";
+    // A paired host's times pair only with each other, ours only with ours.
+    const [completedAtMs, lastSeenAtMs] = !daemon.pairedClock
+      ? [daemon.completedAtMs ?? source.completedAtMs, daemon.lastSeenAtMs ?? source.lastSeenAtMs]
+      : daemon.completedAtMs != null
+        ? [daemon.completedAtMs, daemon.lastSeenAtMs]
+        : [source.completedAtMs, source.lastSeenAtMs];
+    if (completedAtMs != null) return completionUnseen(completedAtMs, lastSeenAtMs) ? "unread" : "seen";
     if (daemon.group === "seen") return "seen";
     // An expired working lease is no longer evidence of ongoing work.
   }
   if (source.state !== "working" && source.state !== "waiting" && source.state !== "blocked" && source.completedAtMs != null) {
-    return source.lastSeenAtMs == null || source.completedAtMs > source.lastSeenAtMs ? "unread" : "seen";
+    return completionUnseen(source.completedAtMs, source.lastSeenAtMs) ? "unread" : "seen";
   }
   switch (source.state) {
     case "working":
@@ -197,11 +218,31 @@ export function attentionBySessionIdOf(sessions: readonly FleetSession[]): Atten
         ...(session.health?.type === "failed" ? { failed: true } : {}),
         ...(isPairedSessionStale(session) ? { stale: true } : {}),
         read: session.attention.axes?.read === "read",
+        ...(isLocalHostId(session.hostId) ? {} : { pairedClock: true }),
         ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
       };
     }
   }
   return result;
+}
+
+/** The last-seen time laid over a pane, in the same clock as the completion time beside it. */
+function lastSeenOf(
+  activity: TerminalActivity | undefined,
+  attention: SessionAttention,
+): { readonly lastSeenAtMs?: number | null } {
+  if (attention.pairedClock && attention.completedAtMs != null) {
+    // This pane saw the host's completion: say so in the host's time.
+    return {
+      lastSeenAtMs: activity?.seen
+        ? Math.max(attention.lastSeenAtMs ?? 0, attention.completedAtMs)
+        : attention.lastSeenAtMs ?? null,
+    };
+  }
+  if (attention.pairedClock || attention.lastSeenAtMs == null) return {};
+  return {
+    lastSeenAtMs: activity?.lastSeenAtMs != null ? Math.max(activity.lastSeenAtMs, attention.lastSeenAtMs) : attention.lastSeenAtMs,
+  };
 }
 
 /**
@@ -224,11 +265,7 @@ export function withAttention(
     ...(attention.episodeId !== undefined && !activity ? { episodeId: attention.episodeId } : {}),
     ...(attention.kind !== undefined ? { kind: attention.kind } : {}),
     ...(attention.completedAtMs !== undefined ? { completedAtMs: attention.completedAtMs } : {}),
-    ...(attention.lastSeenAtMs != null
-      ? {
-          lastSeenAtMs: activity?.lastSeenAtMs != null ? Math.max(activity.lastSeenAtMs, attention.lastSeenAtMs) : attention.lastSeenAtMs,
-        }
-      : {}),
+    ...lastSeenOf(activity, attention),
   };
   return { ...(activity ?? { state: state!, title: "", isAgent: true }), ...metadata, attention };
 }

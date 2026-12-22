@@ -1860,3 +1860,30 @@ async fn a_foreground_chip_claims_the_episode_so_backgrounding_never_also_pushes
         "never both a chip and a push for one episode"
     );
 }
+
+/// Relays run concurrently: an older "working" read delivered after the newer "needs you" one
+/// must not withdraw the push that one holds.
+#[tokio::test]
+async fn an_older_panel_frame_does_not_withdraw_the_newer_frames_held_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = gateway(dir.path());
+    let now = Instant::now();
+    state.decision_gate.admit("mac:first", "p1", false, false, now);
+    state.decision_gate.admit("mac:s2", "p2", false, false, now);
+    let frame = |stamp: i64, group: &str, demand: &str, activity: &str| {
+        serde_json::json!({"type": "panel.session", "sessionRef": "mac:s2", "session": {
+            "sessionRef": "mac:s2", "updatedAtMs": stamp,
+            "attention": {"axes": {"demand": demand, "activity": activity, "completion": "none",
+                                   "read": "unread", "ownership": "owner"}, "group": group}}})
+    };
+    state
+        .handle_panel_frame(&frame(200, "needsYou", "question", "stopped"))
+        .await;
+    state
+        .handle_panel_frame(&frame(100, "working", "none", "working"))
+        .await;
+    assert!(!state
+        .decision_gate
+        .flush(now + DECISION_BATCH_WINDOW, |_| false, false)
+        .is_empty());
+}

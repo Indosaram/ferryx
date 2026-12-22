@@ -824,6 +824,9 @@ pub struct RemoteGatewayState {
     /// Which phone or browser clients show the panel right now; any one holds pushes back.
     pub(crate) panel_presence: ferryx_hub::supervisor::push_policy::PanelPresence,
     panel_push_started: std::sync::atomic::AtomicBool,
+    /// Per session ref, the stamp of the newest `panel.session` frame fed to phone push. Its
+    /// lock keeps one session's frames from overtaking each other.
+    panel_frame_order: parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<i64>>>>,
     #[cfg(test)]
     pub(crate) machine_owned_override: MachineOwnedOverride,
     pub workspace_registry: WorkspaceRegistry,
@@ -1271,6 +1274,7 @@ impl RemoteGatewayState {
             decision_gate: ferryx_hub::supervisor::push_policy::DecisionGate::default(),
             panel_presence: ferryx_hub::supervisor::push_policy::PanelPresence::default(),
             panel_push_started: std::sync::atomic::AtomicBool::new(false),
+            panel_frame_order: Default::default(),
             #[cfg(test)]
             machine_owned_override: RwLock::new(None),
             active_selection: RwLock::new(None),
@@ -1693,10 +1697,40 @@ impl RemoteGatewayState {
     /// carries a new escalation can push; every other frame (retries and recovery are
     /// `panel.action`, finished sessions are `panel.session`) is ignored, and a resolved
     /// decision (`decision: null`) re-arms its session. A `panel.session` frame that takes the
-    /// session out of `needsYou` withdraws its held push. Returns how many sends were made now.
+    /// session out of `needsYou` withdraws its held push. A `panel.session` frame older than one
+    /// already accepted for its session is ignored. Returns how many sends were made now.
     pub async fn handle_panel_frame(self: &Arc<Self>, frame: &serde_json::Value) -> usize {
         use ferryx_hub::supervisor::push_policy::{
             classify_attention_edge, classify_frame, PanelFrame,
+        };
+        let kind = frame.get("type").and_then(serde_json::Value::as_str);
+        let session_ref = frame.get("sessionRef").and_then(serde_json::Value::as_str);
+        if kind == Some("panel.sessionRemoved") {
+            if let Some(session_ref) = session_ref {
+                self.panel_frame_order.lock().remove(session_ref);
+            }
+        }
+        // Frames of one session arrive from concurrent relays; the order lock is held until this
+        // frame's effect on the push gate is complete.
+        let stamp = frame
+            .pointer("/session/updatedAtMs")
+            .and_then(serde_json::Value::as_i64);
+        let _newest = match (kind, session_ref, stamp) {
+            (Some("panel.session"), Some(session_ref), Some(stamp)) => {
+                let order = Arc::clone(
+                    self.panel_frame_order
+                        .lock()
+                        .entry(session_ref.to_owned())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(i64::MIN))),
+                );
+                let mut newest = order.lock_owned().await;
+                if stamp < *newest {
+                    return 0;
+                }
+                *newest = stamp;
+                Some(newest)
+            }
+            _ => None,
         };
         // A session frame can carry a finished/error attention edge as well as leave needsYou.
         let edge_sends = match classify_attention_edge(frame) {
