@@ -4716,12 +4716,22 @@ mod tests {
         let manifest: toml::Value =
             toml::from_str(include_str!("../../Cargo.toml")).expect("manifest");
         let features = manifest["features"].as_table().expect("features");
+        // It only forwards to the crate that holds the runtime paths, which must not default to it.
         assert_eq!(
-            features["local-split-qa"]
-                .as_array()
-                .expect("QA feature")
-                .len(),
-            0
+            features["local-split-qa"],
+            toml::Value::from(vec!["ferryx-foundation/local-split-qa"])
+        );
+        let foundation: toml::Value = toml::from_str(include_str!(
+            "../../../crates/ferryx-foundation/Cargo.toml"
+        ))
+        .expect("foundation manifest");
+        assert_eq!(
+            foundation["features"]["default"],
+            toml::Value::Array(vec![])
+        );
+        assert_eq!(
+            foundation["features"]["local-split-qa"],
+            toml::Value::Array(vec![])
         );
         assert!(!features["default"]
             .as_array()
