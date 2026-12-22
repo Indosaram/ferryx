@@ -98,9 +98,15 @@ impl MicPane {
 
     /// Stops the microphone for good: the session is over.
     pub fn close(&self) {
-        let mut uplink = self.uplink.lock();
-        uplink.take();
-        self.publish(None);
+        let closed = {
+            let mut uplink = self.uplink.lock();
+            self.publish(None);
+            uplink.take()
+        };
+        // The session may outlive its window, so the host still has to hear that the switch is off.
+        if let Some(mut uplink) = closed {
+            uplink.set_enabled(false);
+        }
     }
 
     fn publish(&self, uplink: Option<&RdMicUplink>) {
@@ -462,8 +468,61 @@ mod tests {
             .expect("the capture stream closes");
         assert_eq!(board.set_enabled(&closed, true), None);
         closed.install(uplink(true).0);
-        assert_eq!(board.state(&closed), None, "a late connect installs nothing");
+        assert_eq!(
+            board.state(&closed),
+            None,
+            "a late connect installs nothing"
+        );
         assert!(board.state(&kept).is_some());
+    }
+
+    /// Reports each microphone state as the host receives it.
+    struct ReportingHost {
+        epoch: Instant,
+        states: std::sync::mpsc::Sender<bool>,
+    }
+
+    impl MicTransport for ReportingHost {
+        fn send_mic_frame(&self, _frame: &MicFrame) -> Result<(), SessionError> {
+            Ok(())
+        }
+
+        fn send_mic_state(&self, enabled: bool) -> Result<(), SessionError> {
+            // The test may have stopped listening.
+            let _ = self.states.send(enabled);
+            Ok(())
+        }
+
+        fn clock_epoch(&self) -> Result<Instant, SessionError> {
+            Ok(self.epoch)
+        }
+    }
+
+    #[test]
+    fn closing_a_window_tells_the_host_the_microphone_is_off() {
+        let board = MicSwitchboard::new();
+        let (states, received) = std::sync::mpsc::channel();
+        let pane = board.pane();
+        let mut live = RdMicUplink::new(
+            Arc::new(ReportingHost {
+                epoch: Instant::now(),
+                states,
+            }),
+            Arc::new(FakeMic::default()),
+            AudioQueue::default(),
+            true,
+        )
+        .unwrap();
+        live.on_status(granted(MicSinkState::Ready));
+        pane.install(live);
+        pane.set_owner("popout");
+        board.set_enabled(&pane, true).unwrap();
+        let next = || received.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(next(), Ok(true));
+
+        board.close_owner("popout");
+
+        assert_eq!(next(), Ok(false));
     }
 
     #[test]
@@ -511,13 +570,15 @@ mod tests {
         };
         use MicUnavailable::*;
         // The states a switched-on or contended microphone reaches come from real panes.
-        let payload = |state: RdMicState| event(
-            state.available,
-            state.reason,
-            state.enabled,
-            state.level_db,
-            state.latency_ms,
-        );
+        let payload = |state: RdMicState| {
+            event(
+                state.available,
+                state.reason,
+                state.enabled,
+                state.level_db,
+                state.latency_ms,
+            )
+        };
         let board = MicSwitchboard::new();
         let (opening, _, opening_mic) = connected(&board);
         let (_started, release) = opening_mic.hold_next_open();

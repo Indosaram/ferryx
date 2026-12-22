@@ -3123,7 +3123,6 @@ pub mod viewer {
             }
         }
         shared.clear_sas();
-        // Closes the microphone stream before the session goes away.
         let _ = tcp_runtime.stop();
         ended
     }
