@@ -1013,7 +1013,13 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            tx(dir.path(), |c| claim_tokens(c, USER, "work", &[slack.clone()], T0)),
+            tx(dir.path(), |c| claim_tokens(
+                c,
+                USER,
+                "work",
+                &[slack.clone()],
+                T0
+            )),
             Err(BotError::TokenInUse(_))
         ));
         tx(dir.path(), |c| {

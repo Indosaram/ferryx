@@ -831,35 +831,35 @@ pub(super) async fn spawn_generation(
             let (slack_meta, slack_pool) = (slack_meta.clone(), slack_pool.clone());
             let owner = owner.clone();
             async move {
-            let owner_for_frames = owner.clone();
-            if let Err(error) = ferryx_hub::chat::slack::connect_socket_mode(move |text| {
-                let bridge = slack_bridge.clone();
-                let profiles = slack_profiles.clone();
-                let meta = slack_meta.clone();
-                let owner = owner_for_frames.clone();
-                let pool = slack_pool.clone();
-                async move {
-                    if let Err(error) = ferryx_hub::chat::slack::apply_frame_with(
-                        &text,
-                        &owner,
-                        &meta,
-                        &profiles,
-                        bridge.as_ref(),
-                        Some(&pool),
-                        ferryx_hub::hub_env::var("SLACK_BOT_USER_ID")
-                            .ok()
-                            .as_deref(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "slack frame was not applied");
+                let owner_for_frames = owner.clone();
+                if let Err(error) = ferryx_hub::chat::slack::connect_socket_mode(move |text| {
+                    let bridge = slack_bridge.clone();
+                    let profiles = slack_profiles.clone();
+                    let meta = slack_meta.clone();
+                    let owner = owner_for_frames.clone();
+                    let pool = slack_pool.clone();
+                    async move {
+                        if let Err(error) = ferryx_hub::chat::slack::apply_frame_with(
+                            &text,
+                            &owner,
+                            &meta,
+                            &profiles,
+                            bridge.as_ref(),
+                            Some(&pool),
+                            ferryx_hub::hub_env::var("SLACK_BOT_USER_ID")
+                                .ok()
+                                .as_deref(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "slack frame was not applied");
+                        }
                     }
+                })
+                .await
+                {
+                    tracing::warn!(%error, "slack socket mode stopped");
                 }
-            })
-            .await
-            {
-                tracing::warn!(%error, "slack socket mode stopped");
-            }
             }
         };
         tasks.push(spawn_after_takeover(async move {
@@ -869,7 +869,9 @@ pub(super) async fn spawn_generation(
                     ferryx_hub::secret_from_env("SLACK_BOT_TOKEN"),
                 ]
             };
-            ferryx_hub::chat_gate::gate().supervise(tokens, socket).await;
+            ferryx_hub::chat_gate::gate()
+                .supervise(tokens, socket)
+                .await;
         }));
     }
     #[cfg(feature = "hub-discord")]
@@ -897,7 +899,7 @@ pub(super) async fn spawn_generation(
             let (discord_meta, discord_pool) = (discord_meta.clone(), discord_pool.clone());
             let discord_owner = discord_owner.clone();
             async move {
-            if let Err(error) = ferryx_hub::chat::discord::connect_gateway(move |frame| {
+                if let Err(error) = ferryx_hub::chat::discord::connect_gateway(move |frame| {
                 let bridge = discord_bridge.clone();
                 let profiles = discord_profiles.clone();
                 let meta = discord_meta.clone();
@@ -926,7 +928,9 @@ pub(super) async fn spawn_generation(
         };
         tasks.push(spawn_discord_gateway(async move {
             let tokens = || vec![ferryx_hub::chat::discord::bot_token()];
-            ferryx_hub::chat_gate::gate().supervise(tokens, gateway).await;
+            ferryx_hub::chat_gate::gate()
+                .supervise(tokens, gateway)
+                .await;
         }));
     }
     #[cfg(feature = "hub-telegram")]

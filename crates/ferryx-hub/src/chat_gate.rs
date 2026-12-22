@@ -3,7 +3,7 @@
 //! (daemon, `ferryx-cli mcp`, cron on a standby, reconnects) gets the same answer. Only the
 //! daemon asks the relay and writes what it confirmed; a rejected read asks it to.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -241,7 +241,10 @@ impl ChatGate {
     pub async fn stopped_using(&self, keep: &[Claim]) {
         let mut running = self.running.subscribe();
         let _ = running
-            .wait_for(|held| held.iter().all(|mark| keep.iter().any(|c| c.sha256 == *mark)))
+            .wait_for(|held| {
+                held.iter()
+                    .all(|mark| keep.iter().any(|c| c.sha256 == *mark))
+            })
             .await;
     }
 
@@ -301,6 +304,27 @@ mod tests {
 
     const BOUND: Duration = Duration::from_secs(10);
 
+    struct TempHome(PathBuf);
+
+    impl TempHome {
+        fn new() -> Self {
+            let name = format!("ferryx-hub-gate-{}", uuid::Uuid::new_v4());
+            let path = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn confirm(home: &Path, token: &str) {
         let claims = Claims {
             unchecked: false,
@@ -313,11 +337,9 @@ mod tests {
     fn a_token_is_handed_out_only_when_confirmed_for_its_bot() {
         let gate = ChatGate::default();
         let work = SupervisorId::parse("work").unwrap();
-        let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (home, other) = (TempHome::new(), TempHome::new());
         confirm(home.path(), "xoxb-one");
-        let admit = |dir: &Path, token: &str| {
-            gate.admit(SLACK, token.to_owned(), dir, &work, true)
-        };
+        let admit = |dir: &Path, token: &str| gate.admit(SLACK, token.to_owned(), dir, &work, true);
         assert!(admit(home.path(), "xoxb-one").is_some());
         // Replaced while running, or read from another bot's home.
         assert_eq!(admit(home.path(), "xoxb-two"), None);
@@ -332,15 +354,13 @@ mod tests {
     #[test]
     fn an_older_relay_opens_default_only() {
         let gate = ChatGate::default();
-        let home = tempfile::tempdir().unwrap();
+        let home = TempHome::new();
         let claims = Claims {
             unchecked: true,
             tokens: Vec::new(),
         };
         store_claims(home.path(), &claims).unwrap();
-        let admit = |bot: &SupervisorId| {
-            gate.admit(SLACK, "xoxb".into(), home.path(), bot, true)
-        };
+        let admit = |bot: &SupervisorId| gate.admit(SLACK, "xoxb".into(), home.path(), bot, true);
         assert!(admit(&SupervisorId::default()).is_some());
         assert!(admit(&SupervisorId::parse("work").unwrap()).is_none());
     }

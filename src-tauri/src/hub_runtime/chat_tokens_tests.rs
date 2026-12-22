@@ -316,7 +316,12 @@ async fn a_standby_never_frees_a_token_the_holder_uses() {
 #[tokio::test]
 async fn the_holder_frees_a_changed_or_removed_token() {
     let relay = Relay::new(true);
-    let holder = Host::new(&relay, HOLDER, &SupervisorId::default(), &[(BOT, "xoxb-old")]);
+    let holder = Host::new(
+        &relay,
+        HOLDER,
+        &SupervisorId::default(),
+        &[(BOT, "xoxb-old")],
+    );
     let work = Host::new(&relay, HOLDER, &relay.work, &[(BOT, "xoxb-old")]);
     holder.round().await;
     holder.round().await;
