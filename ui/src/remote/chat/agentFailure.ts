@@ -72,9 +72,14 @@ export function collapseAgentFailures(parts: readonly ReferencePart[]): readonly
   return out;
 }
 
+function isFailureNotice(part: ReferencePart): part is Extract<ReferencePart, { kind: "notice" }> {
+  return part.kind === "notice" && part.source === AGENT_FAILURE_SOURCE;
+}
+
 /**
- * An agent may record every retry as its own turn. A run of assistant turns holding nothing but a
- * failure notice becomes the run's first turn, with every attempt counted in its one notice.
+ * An agent may record every retry as its own turn, with or without the work it did first. A run of
+ * assistant turns that ended in nothing but failure becomes the run's first turn: the work of all
+ * of them, then one notice counting every attempt.
  */
 export function collapseAgentFailureTurns<T extends { readonly role: string; readonly referenceParts?: readonly ReferencePart[] }>(
   turns: readonly T[],
@@ -83,25 +88,20 @@ export function collapseAgentFailureTurns<T extends { readonly role: string; rea
   let runParts: readonly ReferencePart[] | null = null;
   for (const turn of turns) {
     const parts = turn.referenceParts ?? [];
-    const failureOnly =
+    const failed =
       turn.role === "assistant" &&
-      parts.length > 0 &&
-      parts.every((part) => part.kind === "notice" && part.source === AGENT_FAILURE_SOURCE);
-    if (!failureOnly) {
-      runParts = null;
-      out.push(turn);
-      continue;
-    }
-    if (runParts === null) {
-      runParts = parts;
+      parts.some(isFailureNotice) &&
+      parts.every((part) => isFailureNotice(part) || part.kind === "thinking" || part.kind === "tool");
+    if (!failed || runParts === null) {
+      runParts = failed ? parts : null;
       out.push(turn);
       continue;
     }
     runParts = [...runParts, ...parts];
-    const notices = runParts.filter((part) => part.kind === "notice");
+    const notices = runParts.filter(isFailureNotice);
     out[out.length - 1] = {
       ...out[out.length - 1],
-      referenceParts: [{
+      referenceParts: [...runParts.filter((part) => !isFailureNotice(part)), {
         ...notices[0],
         text: [...new Set(notices.flatMap((part) => part.text.split("\n\n")))].join("\n\n"),
         attempts: notices.reduce((total, part) => total + (part.attempts ?? 1), 0),

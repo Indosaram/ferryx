@@ -78,4 +78,22 @@ describe("collapseAgentFailureTurns", () => {
     expect(out[0].referenceParts).toEqual([expect.objectContaining({ source: AGENT_FAILURE_SOURCE, attempts: 3, text: "Error: 429: slow down\n\nError: 529 busy" })]);
     expect(out[1]).toBe(reply);
   });
+
+  it("keeps the work of failed turns above their one notice", () => {
+    const failed = (id: string) => ({
+      id,
+      role: "assistant",
+      referenceParts: collapseAgentFailures([
+        { kind: "thinking" as const, text: `plan ${id}` },
+        { kind: "text" as const, text: "Error: 429: slow down" },
+      ]),
+    });
+    const out = collapseAgentFailureTurns([failed("a"), failed("b")]);
+    expect(out.map((turn) => turn.id)).toEqual(["a"]);
+    expect(out[0].referenceParts).toEqual([
+      { kind: "thinking", text: "plan a" },
+      { kind: "thinking", text: "plan b" },
+      expect.objectContaining({ source: AGENT_FAILURE_SOURCE, attempts: 2, text: "Error: 429: slow down" }),
+    ]);
+  });
 });
