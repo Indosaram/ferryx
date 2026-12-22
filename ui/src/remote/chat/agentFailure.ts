@@ -6,7 +6,7 @@ import type { ReferencePart } from "./referenceTypes";
  *
  * The wire has no typed error part. When a request fails (`stopReason: "error"`), the omo, omp,
  * gjc and pi history readers record its `errorMessage` as a plain text part `Error: <message>`
- * (`src-tauri/src/remote/reference_chat/history_omo.rs`). An agent that retries a dead provider
+ * (`crates/ferryx-remote-chat/src/history_omo.rs`). An agent that retries a dead provider
  * leaves one such part per attempt, and the chat drew each as an assistant paragraph.
  *
  * Only two narrow shapes count, both after the reader's exact `Error: ` prefix:

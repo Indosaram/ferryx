@@ -753,16 +753,14 @@ mod tests {
 
         let error = registry.lease("fx-a").await.expect_err("an empty pool");
         assert_eq!(error.code(), "NO_RELAY_SLOT");
-        // The pool root gains only its lock file: no slot, and above all no lease.
+        // The pool root gains only its lock file, which exists on Unix alone: no slot, and above
+        // all no lease.
+        let expected: &[&str] = if cfg!(unix) { &[LOCK_FILE] } else { &[] };
         let entries: Vec<String> = std::fs::read_dir(registry.root())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(
-            entries,
-            vec![LOCK_FILE.to_string()],
-            "nothing but the lock file was created"
-        );
+        assert_eq!(entries, expected, "nothing but the lock file was created");
         assert!(!location_in(dir.path()).join(LEASE_FILE).exists());
     }
 

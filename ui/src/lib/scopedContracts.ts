@@ -19,7 +19,7 @@ export interface InventorySnapshot<T> {
   readonly completeness: InventoryCompleteness;
   readonly unavailableHosts: readonly string[];
 }
-/** Mirrors `CanonicalProvider` in `src-tauri/src/scoped_contracts.rs` (serde camelCase). */
+/** Mirrors `CanonicalProvider` in `crates/ferryx-foundation/src/scoped_contracts.rs` (serde camelCase). */
 export type CanonicalProvider =
   | "codex" | "claude" | "omo" | "pi" | "omp" | "gjc" | "antigravity" | "opencode"
   | "copilot" | "cursor" | "kimi" | "cline" | "grok" | "droid" | "crush";

@@ -77,8 +77,8 @@ Detection drives the pane status indicator, notifications, and the macOS Dock at
 
 | Fact | Value | Source |
 | :--- | :--- | :--- |
-| Managed worktree path | `.ferryx-worktrees/<workspace-id>/<slug>` inside the repository | `src-tauri/src/worktree/naming.rs` |
-| Branch naming | `<prefix>/<workspace-id>/<slug>`; the prefix defaults to `ferryx` and is set per repository. A repository that already has `.orca-worktrees` (the older location, instead of `.ferryx-worktrees`) keeps the `orca` prefix and that directory unless you set a prefix | `src-tauri/src/worktree/naming.rs` |
+| Managed worktree path | `.ferryx-worktrees/<workspace-id>/<slug>` inside the repository | `crates/ferryx-foundation/src/worktree_naming.rs` |
+| Branch naming | `<prefix>/<workspace-id>/<slug>`; the prefix defaults to `ferryx` and is set per repository. A repository that already has `.orca-worktrees` (the older location, instead of `.ferryx-worktrees`) keeps the `orca` prefix and that directory unless you set a prefix | `crates/ferryx-foundation/src/worktree_naming.rs` |
 | Path safety | Managed worktree paths are jailed to the repository root | `src-tauri/src/worktree/` |
 
 The application manages worktree creation, naming, and removal using these conventions.

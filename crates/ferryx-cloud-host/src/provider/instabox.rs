@@ -562,6 +562,7 @@ mod tests {
     /// `create` - rather than only the helper underneath it: the provider spawns this script
     /// instead of the `instabox` on PATH, so the argv the call site actually built and the CLI
     /// calls it actually made are both observable.
+    #[cfg(unix)]
     struct StubCli {
         dir: tempfile::TempDir,
         /// What `instabox get <n> --json` prints.
@@ -571,6 +572,7 @@ mod tests {
         exec_code: i32,
     }
 
+    #[cfg(unix)]
     impl StubCli {
         fn new() -> Self {
             Self {
@@ -854,6 +856,8 @@ mod tests {
     /// `exec_args`+`seconds_arg` builder and the whole suite stayed green: the only assertion on
     /// the shape lived on the helper. This test drives `exec()` itself against a stub CLI and
     /// reads the argv the process really received, so that mutation fails here.
+    // The stub CLI is a POSIX shell script.
+    #[cfg(unix)]
     #[tokio::test]
     async fn exec_builds_its_argv_through_exec_argv() {
         let stub = StubCli::new().exec_answering("hi\n", 0);
@@ -881,6 +885,8 @@ mod tests {
     /// sandbox and was observed taking a suspended box to running. The verifier's U1 could not
     /// run this guard at all because the only cover was `#[ignore]`d, so `cargo test` could not
     /// catch its removal. This one runs against a stub that reports `suspended`.
+    // The stub CLI is a POSIX shell script.
+    #[cfg(unix)]
     #[tokio::test]
     async fn ssh_target_refuses_a_suspended_machine_and_never_asks_for_a_config() {
         const SUSPENDED: &str = r#"{
@@ -922,6 +928,8 @@ mod tests {
 
     /// The other half of D4: a `Ready` machine still gets its ssh target, so the guard is not
     /// simply a blanket refusal.
+    // The stub CLI is a POSIX shell script.
+    #[cfg(unix)]
     #[tokio::test]
     async fn ssh_target_answers_a_running_machine() {
         let stub = StubCli::new();

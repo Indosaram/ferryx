@@ -1,6 +1,6 @@
 # omo history family fixtures (plan task 19)
 
-Provenance for `src-tauri/src/remote/reference_chat/history_omo.rs`.
+Provenance for `crates/ferryx-remote-chat/src/history_omo.rs`.
 
 | Item | Value |
 |---|---|

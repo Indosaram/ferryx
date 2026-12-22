@@ -1,6 +1,6 @@
 # Claude history family — fixture manifest and record inventory
 
-Owner: task 17 (`src-tauri/src/remote/reference_chat/history_claude.rs`).
+Owner: task 17 (`crates/ferryx-remote-chat/src/history_claude.rs`).
 Pinned upstream: `devswha/herdr-web-ui` @ `54e5a1f67090cb09552d182e7e30dd0ecc314918` (MIT,
 `docs/chat/HERDR_LICENSE`). Hashes: `docs/chat/herdr-port-contract.md` §7 —
 `server/conversation.ts` = `c02267560aafdaf4a07a8c440f2c2d34d7379f0b4711acc934131145e7b5159d`.

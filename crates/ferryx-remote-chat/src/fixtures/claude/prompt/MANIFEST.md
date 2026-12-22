@@ -1,6 +1,6 @@
 # Claude prompt family — fixture manifest and responder inventory
 
-Owner: task 22 (`src-tauri/src/remote/reference_chat/prompt_claude.rs`).
+Owner: task 22 (`crates/ferryx-remote-chat/src/prompt_claude.rs`).
 Pinned upstream: `devswha/herdr-web-ui` @ `54e5a1f67090cb09552d182e7e30dd0ecc314918` (MIT,
 `docs/chat/HERDR_LICENSE`). Hash: `docs/chat/herdr-port-contract.md` §7 —
 `server/prompt.ts` = `083a74a29015258f7c1e11016c4f520cf265fb2ca89013feede71c2e030dba58`.

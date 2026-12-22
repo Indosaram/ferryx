@@ -154,7 +154,7 @@ export type LegacyScrollFields = {
 
 /**
  * Branch prefixes of managed worktrees: `ferryx` for new worktrees and the legacy `orca`.
- * Mirrors `src-tauri/src/worktree/naming.rs`; a custom per-repo prefix is identified through the
+ * Mirrors `crates/ferryx-foundation/src/worktree_naming.rs`; a custom per-repo prefix is identified through the
  * backend-provided `identity` instead.
  */
 export const MANAGED_BRANCH_PREFIXES: readonly string[] = ["ferryx", "orca"];
