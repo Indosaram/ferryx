@@ -12,7 +12,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::browser::library::bookmarks::{
-    Bookmark, BookmarkFolder, BookmarkTree, ImportedBookmark, LoadOutcome, BAR_ROOT,
+    Bookmark, BookmarkError, BookmarkFolder, BookmarkTree, ImportedBookmark, LoadOutcome, BAR_ROOT,
 };
 use crate::browser::library::history::{HistoryEntry, ImportedVisit};
 use crate::browser::library::recorder::{HistoryRecorder, RecordAction};
