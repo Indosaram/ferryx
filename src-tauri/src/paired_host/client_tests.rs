@@ -2996,7 +2996,7 @@ async fn supervisor_events_without_an_attach_key_open_no_socket() {
 async fn supervisor_peer_operations_serialize_supervisor_id_by_peer_capability() {
     use crate::daemon::protocol::SupervisorReadAction;
     let peer_cap = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
-    let chat_cap = crate::remote::server::supervisor_chat_peer_api::SUPERVISOR_CHAT_PEER_CAPABILITY;
+    let chat_cap = crate::remote::supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY;
     let bots_cap = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
 
     // 1. Peer WITH supervisorBotsV1 receives `"supervisorId"` even when targeting `default`.

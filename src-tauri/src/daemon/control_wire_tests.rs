@@ -1807,8 +1807,8 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
     crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
         &ops,
         Some(crate::remote::protocol::SupervisorBotHolder {
-            holder_machine_id: "mach-ops".into(),
-            holder_label: Some("Ops Host".into()),
+            machine_id: "mach-ops".into(),
+            label: Some("Ops Host".into()),
             fence: 9,
             expires_in_secs: 60,
         }),
@@ -1890,7 +1890,7 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
         &server,
         DaemonRequest::AgentControl {
             host_id: None,
-            request: crate::agent_control::AgentControlOp::InboxList,
+            request: crate::agent_control::AgentControlOp::List,
             supervisor_fence: None,
             supervisor_account: None,
             supervisor_id: Some("ops".into()),

@@ -117,7 +117,7 @@ pub(super) fn follows_holder(facts: &BootLeaseFacts) -> bool {
 
 /// Loads the hub config for `bot`: `default` keeps [`HubConfig::load`] (honoring daemon env
 /// and `~/.ferryx/hub/env`); every other bot reads only `<home>/.ferryx/hubs/<id>/{config.json,env}` (D5).
-pub(super) fn load_hub_config_for(
+pub(crate) fn load_hub_config_for(
     bot: &ferryx_hub::supervisor_home::SupervisorId,
 ) -> Result<HubConfig, String> {
     if bot.is_default() {

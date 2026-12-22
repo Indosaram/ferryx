@@ -72,6 +72,7 @@ pub(crate) async fn require_hosted_bot_http(
 ) -> Result<(), Response> {
     crate::hub_runtime::require_hosted_bot_async(Some(state), supervisor_id, absent)
         .await
+        .map(|_| ())
         .map_err(|failure| service_refusal(&failure))
 }
 

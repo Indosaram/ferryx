@@ -36,7 +36,8 @@ fn the_outbox_lives_in_the_data_dir_outside_the_hub_dir() {
     let path = path_in(data);
     assert_eq!(path, data.join("supervisor-chat").join("chat-outbox.json"));
     assert!(!path.starts_with(data.join("hub")), "{path:?}");
-    assert!(daemon_path().is_none_or(|path| path.ends_with(Path::new(DIR_NAME).join(FILE_NAME))));
+    assert!(daemon_path_for(&ferryx_hub::supervisor_home::SupervisorId::default())
+        .is_none_or(|path| path.ends_with(Path::new(DIR_NAME).join(FILE_NAME))));
 }
 
 #[tokio::test]

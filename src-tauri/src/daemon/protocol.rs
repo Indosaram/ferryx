@@ -5153,10 +5153,11 @@ mod tests {
         for (action, wire) in cases {
             let request = DaemonRequest::SupervisorEngine {
                 request: action.clone(),
+                supervisor_id: None,
             };
             assert_eq!(serde_json::to_value(&request).unwrap(), wire);
             match serde_json::from_value::<DaemonRequest>(wire).unwrap() {
-                DaemonRequest::SupervisorEngine { request } => assert_eq!(request, action),
+                DaemonRequest::SupervisorEngine { request, .. } => assert_eq!(request, action),
                 other => panic!("decoded as {other:?}"),
             }
         }
@@ -5186,6 +5187,7 @@ mod tests {
             envelope: envelope.clone(),
             cli: true,
             mcp: false,
+            supervisor_id: None,
         };
         let wire = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -5197,6 +5199,7 @@ mod tests {
                 envelope: decoded,
                 cli,
                 mcp,
+                ..
             } => {
                 assert_eq!(decoded, envelope);
                 assert!(cli);
@@ -5209,6 +5212,7 @@ mod tests {
             envelope: envelope.clone(),
             cli: true,
             mcp: true,
+            supervisor_id: None,
         };
         let wire = serde_json::to_value(&forwarded).unwrap();
         assert_eq!(wire["mcp"], true);
@@ -5467,7 +5471,7 @@ mod tests {
         assert!(
             DaemonRequest::AgentControl {
                 host_id: None,
-                request: crate::agent_control::AgentControlOp::InboxList,
+                request: crate::agent_control::AgentControlOp::List,
                 supervisor_fence: None,
                 supervisor_account: None,
                 supervisor_id: Some("work".into()),

@@ -249,7 +249,7 @@ pub(crate) fn set_hosted_state_for_test(next: Option<HostedBot>) -> Option<Hoste
 /// [`hosted_bot`] for per-bot paths that only run for a hosted hub: `default` when no bot is
 /// named or `supervisors.json` was not read yet.
 pub(crate) fn hosted_bot_or_default() -> ferryx_hub::supervisor_home::SupervisorId {
-    hosted_bot_or_default().unwrap_or_default()
+    hosted_bot().unwrap_or_default()
 }
 
 /// The bot this daemon hosts; `None` until boot read `supervisors.json`, when the machine

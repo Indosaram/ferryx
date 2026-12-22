@@ -629,7 +629,10 @@ mod paired_host_compatibility_tests {
                 assert_eq!(wires[1]["supervisorId"], "work");
             } else {
                 let err = work_res.unwrap_err();
-                assert_eq!(err.code.as_str(), "SUPERVISOR_DAEMON_TOO_OLD");
+                assert_eq!(
+                    err.code,
+                    crate::ipc::error::IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into())
+                );
                 let wires = seen_wires.lock().clone();
                 assert_eq!(wires.len(), 1, "work request never hit the wire");
                 assert!(
@@ -9622,6 +9625,7 @@ mod tests {
             request: SupervisorGoalAction::Approve {
                 lane_key: "ledger".into(),
             },
+            supervisor_id: None,
         };
         assert_eq!(
             request_timeout(&approve),
