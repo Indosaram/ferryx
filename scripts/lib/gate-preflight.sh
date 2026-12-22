@@ -438,7 +438,8 @@ fx_preflight_cargo_wrapper() {
 
   export _FERRYX_IN_PREFLIGHT=1
 
-  if [ "${FERRYX_PREFLIGHT_SKIP_FMT:-0}" != "1" ] && [ "${FERRYX_PREFLIGHT_SKIP_FMT_MANIFEST:-}" != "$manifest" ]; then
+  if [ "${FERRYX_PREFLIGHT_SKIP_FMT:-0}" != "1" ] && { [ "${FERRYX_PREFLIGHT_SKIP_FMT_MANIFEST:-}" != "$manifest" ] \
+    || [ "${FERRYX_PREFLIGHT_SKIP_FMT_SIG:-}" != "$(fx_preflight_tree_sig "$(dirname "$manifest")")" ]; }; then
     local t0_fmt t1_fmt
     t0_fmt=$(date +%s)
     if ! fx_preflight_run_fmt "$real_cargo" "$manifest" "$toolchain"; then
@@ -548,6 +549,17 @@ EOF
   exit
 }
 
+# Identifies the checkout's content, so an early fmt result is not reused after it changed.
+fx_preflight_tree_sig() {
+  local root
+  root=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 0
+  {
+    git -C "$root" rev-parse HEAD
+    git -C "$root" diff HEAD
+    (cd "$root" && git ls-files -z --others --exclude-standard | xargs -0 cksum)
+  } 2>/dev/null | cksum
+}
+
 fx_preflight_early_fmt() {
   local cmd="$1"
   [ "${FERRYX_NO_PREFLIGHT:-0}" = "1" ] && return 0
@@ -575,6 +587,8 @@ fx_preflight_early_fmt() {
   t1=$(date +%s)
   echo "preflight: early rustfmt ok ($((t1 - t0))s)" >&2
   export FERRYX_PREFLIGHT_SKIP_FMT_MANIFEST="$manifest"
+  FERRYX_PREFLIGHT_SKIP_FMT_SIG=$(fx_preflight_tree_sig "$(dirname "$manifest")")
+  export FERRYX_PREFLIGHT_SKIP_FMT_SIG
   return 0
 }
 
@@ -590,6 +604,7 @@ fx_preflight_install_shim() {
     fx_preflight_changed_manifests
     fx_preflight_check_one_fmt
     fx_preflight_run_fmt
+    fx_preflight_tree_sig
     fx_checkout_workspace_root
     fx_checkout_touch
     fx_fresh_cargo

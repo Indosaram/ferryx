@@ -460,3 +460,18 @@ test("a login shell still runs the wrapper", async () => {
   );
   expect(r.code).toBe(10);
 });
+
+test("the early rustfmt result is not reused after the command changes the checkout", async () => {
+  const { repo, bin, log } = makeFixtureRepo("early-fmt");
+  const test_ = "cargo test --manifest-path src-tauri/Cargo.toml";
+  const script = between =>
+    `. '${PREFLIGHT_LIB}' && fx_preflight_early_fmt '${test_}' && fx_preflight_install_shim && ${between} && ${test_}`;
+  const env = { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log };
+  const fmtCalls = () => readFileSync(log, "utf8").split("\n").filter(c => c.startsWith("fmt ")).length;
+
+  expect((await runBash(script("true"), repo, env)).code).toBe(0);
+  expect(fmtCalls()).toBe(1);
+  writeFileSync(log, "");
+  expect((await runBash(script("echo '// edit' >> src-tauri/src/lib.rs"), repo, env)).code).toBe(0);
+  expect(fmtCalls()).toBe(2);
+});
