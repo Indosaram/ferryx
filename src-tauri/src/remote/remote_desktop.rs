@@ -2278,7 +2278,15 @@ mod tests {
             }
         }));
         let timeout = std::time::Duration::from_secs(30);
-        let next = || received.recv_timeout(timeout).expect("mic event");
+        // A sink change re-sends an unchanged list so Settings re-reads; only new lists count.
+        let mut last = serde_json::Value::Null;
+        let mut next = move || loop {
+            let guests = received.recv_timeout(timeout).expect("mic event");
+            if guests != last {
+                last = guests.clone();
+                return guests;
+            }
+        };
 
         let mut remote = worker_hub.join("Surface");
         remote.set_active(true);
