@@ -75,11 +75,7 @@ fn open_leased(
                 let config = LeaseClientConfig {
                     resumed,
                     recorded_sync: sync.clone(),
-                    ..LeaseClientConfig::system_for(
-                        machine,
-                        Some("acct".into()),
-                        leased.clone(),
-                    )
+                    ..LeaseClientConfig::system_for(machine, Some("acct".into()), leased.clone())
                 };
                 bind_lease_client(config, relay, wanted, Arc::clone(&handover))
             },
@@ -374,7 +370,8 @@ impl RecordedCheckpointSync for PullFrom {
 /// Writes what only A's hub database has.
 fn mark_as_a(database: &std::path::Path) {
     let conn = rusqlite::Connection::open(database).unwrap();
-    conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
     conn.execute(
         "INSERT INTO hub_meta(key, value) VALUES('ran_on', 'machine A')",
         [],
@@ -387,7 +384,13 @@ impl Leased {
     async fn run_work_on_a(&self) {
         self.create("work").await;
         self.host("work").await.unwrap();
-        mark_as_a(&self.machine.home.path().join(".ferryx/hubs/work/hub.sqlite"));
+        mark_as_a(
+            &self
+                .machine
+                .home
+                .path()
+                .join(".ferryx/hubs/work/hub.sqlite"),
+        );
     }
 
     /// A as it is now, for B to reach.
@@ -463,7 +466,8 @@ impl Leased {
 fn has_as_state(home: &tempfile::TempDir) -> bool {
     let conn =
         rusqlite::Connection::open(home.path().join(".ferryx/hubs/work/hub.sqlite")).unwrap();
-    conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
     let rows: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM hub_meta WHERE key = 'ran_on' AND value = 'machine A'",
@@ -477,10 +481,7 @@ fn has_as_state(home: &tempfile::TempDir) -> bool {
 /// B runs `work` with A's state, and says so.
 async fn assert_runs_on_b(leased: &Leased, answer: &Value, home: &tempfile::TempDir) {
     assert_eq!(answer["hostedBot"], "work", "{answer}");
-    assert_eq!(
-        answer["holder"]["machineId"], "second-machine",
-        "{answer}"
-    );
+    assert_eq!(answer["holder"]["machineId"], "second-machine", "{answer}");
     assert_eq!(answer["stopped"], false, "{answer}");
     assert_eq!(answer["reason"], Value::Null, "{answer}");
     let (_, running) = supervisor_view().expect("B's hub is open");
@@ -500,7 +501,9 @@ async fn a_bot_unhosted_on_one_machine_is_hosted_on_another_with_its_state() {
     leased.ask(json!({"action": "unhost"})).await.unwrap();
     let a = leased.first_machine();
     let archive = a.store().path_of(&a.store().newest().unwrap().id);
-    let manifest = ferryx_hub::checkpoint::peek_manifest(&archive).unwrap().unwrap();
+    let manifest = ferryx_hub::checkpoint::peek_manifest(&archive)
+        .unwrap()
+        .unwrap();
     assert_eq!(manifest.provider.unwrap().id, "omo");
     assert_eq!(a.hosted, HostedBot::Unhosted);
     let home = leased.become_b(a).await;
@@ -627,10 +630,7 @@ async fn a_lapsed_bot_is_never_continued_as_if_it_was_handed_over() {
     assert!(leased.other.released.lock().is_empty(), "B never held it");
 
     let hosted = leased.host("work").await.unwrap();
-    assert_eq!(
-        hosted["holder"]["machineId"], "second-machine",
-        "{hosted}"
-    );
+    assert_eq!(hosted["holder"]["machineId"], "second-machine", "{hosted}");
     assert_eq!(hosted["stopped"], false, "{hosted}");
     assert_eq!(hosted["reason"]["code"], refusal, "{hosted}");
     assert!(!has_as_state(&home), "not the lapsed machine's last report");
@@ -710,7 +710,10 @@ async fn a_switch_opens_no_hub_beside_the_successors() {
     assert_eq!(hosted_state(), HostedBot::Bot(bot("work")));
     let saved = load_supervisors_in(machine.home.path()).unwrap().hosted_bot;
     assert_eq!(saved, Some(bot("work")), "the successor hosts the new bot");
-    assert!(slot_get(&SUPERVISOR_VIEW).is_none(), "no hub stays open here");
+    assert!(
+        slot_get(&SUPERVISOR_VIEW).is_none(),
+        "no hub stays open here"
+    );
 
     assert_eq!(host("ops").await.unwrap_err().0, "INVALID_STATE");
     assert_eq!(machine.opened(), ["work"]);

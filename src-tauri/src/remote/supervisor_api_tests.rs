@@ -2497,7 +2497,11 @@ async fn a_kept_checkpoint_is_served_only_to_a_machine_of_the_account_that_names
 
         // Every other read of that bot stays with the machine that hosts it (D18).
         let (status, _, body) = gateway
-            .post_to(PEER_READ, &peer, r#"{"view":"snapshot","supervisorId":"work"}"#)
+            .post_to(
+                PEER_READ,
+                &peer,
+                r#"{"view":"snapshot","supervisorId":"work"}"#,
+            )
             .await;
         assert_eq!(status, 409, "{body}");
         assert_eq!(

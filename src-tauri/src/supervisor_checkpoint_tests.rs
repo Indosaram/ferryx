@@ -1155,6 +1155,10 @@ fn only_a_release_that_recorded_its_checkpoint_is_final() {
         ack.released.as_mut().unwrap().final_checkpoint = says;
         state.note_query(&ack, B);
         state.note_granted(Some(last.as_str()), false, Some(fence + 1));
-        assert_eq!(state.take_pending_import(), Some((last.clone(), kind)), "{says:?}");
+        assert_eq!(
+            state.take_pending_import(),
+            Some((last.clone(), kind)),
+            "{says:?}"
+        );
     }
 }

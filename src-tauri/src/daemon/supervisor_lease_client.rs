@@ -744,7 +744,9 @@ impl SupervisorLeaseState {
             || self.inner.relay_down.load(Ordering::SeqCst)
             || matches!(self.role(), Role::Unleased { .. })
         {
-            self.inner.first_answer.send_if_modified(|done| !std::mem::replace(done, true));
+            self.inner
+                .first_answer
+                .send_if_modified(|done| !std::mem::replace(done, true));
         }
     }
 

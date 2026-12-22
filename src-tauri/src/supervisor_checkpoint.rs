@@ -566,12 +566,9 @@ impl CheckpointState {
         let mut inner = self.inner.lock();
         let local = inner.local.as_ref().map(|local| local.id.clone());
         inner.released = match (ack.outcome, &ack.released, &ack.checkpoint_id, ack.fence) {
-            (
-                SupervisorLeaseOutcome::Released,
-                Some(released),
-                Some(checkpoint),
-                Some(fence),
-            ) if released.records_final_state() != Some(false) => {
+            (SupervisorLeaseOutcome::Released, Some(released), Some(checkpoint), Some(fence))
+                if released.records_final_state() != Some(false) =>
+            {
                 Some((checkpoint.clone(), fence))
             }
             _ => None,
