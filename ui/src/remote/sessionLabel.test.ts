@@ -43,6 +43,11 @@ describe("sessionLabel", () => {
     expect(sessionLabel({})).toBe("Terminal");
   });
 
+  it("does not name an agent by the flags it was started with", () => {
+    expect(sessionLabel({ title: "agy --dangerously-skip-permissions", agentType: "codex" })).toBe("Codex");
+    expect(sessionLabel({ title: "fix the -v flag", agentType: "codex" })).toBe("fix the -v flag");
+  });
+
   it("is stable when run again on its own output", () => {
     for (const source of [
       { title: "⠋ Claude Code", agentType: "claude", threadTitle: "add a retry" },

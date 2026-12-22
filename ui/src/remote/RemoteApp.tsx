@@ -4889,7 +4889,11 @@ export const RemoteHostConnection: React.FC<{
   // Memoized: the name is written into every session row, and the panel re-renders on identity.
   const panelSessionTitles = useMemo(
     () => new Map(Object.values(accountDiscovery.sessionInventories).flatMap((inventory) =>
-      inventory.entries.flatMap((entry) => (entry.title ? [[entry.sessionId, entry.title] as const] : [])))),
+      inventory.entries.flatMap((entry) => {
+        const label = sessionLabel(entry);
+        // A plain terminal has no name of its own; the host's folder name says more.
+        return label === "Terminal" ? [] : [[entry.sessionId, label] as const];
+      }))),
     [accountDiscovery.sessionInventories],
   );
   const panelState = useMemo(

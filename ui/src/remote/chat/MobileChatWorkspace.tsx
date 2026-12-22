@@ -918,7 +918,7 @@ const MobileChatWorkspaceBody: React.FC<
               {heroProject.slice(0, 1)}
             </span>
           ) : null}
-          <div className={cn("flex min-w-0", dc.headerTitleGroup)}>
+          <div className={cn("flex min-w-0", dc.headerTitleGroup, !onBack && dc.headerTitleAlone)}>
             {desktop ? (
               <>
                 {resolvedHeaderSubtitle ? (
