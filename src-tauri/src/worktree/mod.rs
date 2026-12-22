@@ -11,6 +11,7 @@ pub mod model;
 pub mod naming;
 pub mod registry;
 pub mod rescan;
+pub(crate) mod temp_index;
 
 #[cfg(test)]
 mod disk_tests;

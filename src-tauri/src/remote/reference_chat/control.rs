@@ -1500,9 +1500,31 @@ async fn discover(provider: &str, cwd: Option<&str>, probe: &dyn DiscoveryProbe)
     }
 }
 
+fn provider_command(program: &str) -> tokio::process::Command {
+    provider_command_in(program, crate::ipc::agents::resolved_search_paths())
+}
+
+fn provider_command_in(program: &str, dirs: Option<&[PathBuf]>) -> tokio::process::Command {
+    let Some(dirs) = dirs else {
+        return tokio::process::Command::new(program);
+    };
+    let mut command = match crate::ipc::agents::resolve_binary(program, dirs) {
+        Some(path) => tokio::process::Command::new(path),
+        None => tokio::process::Command::new(program),
+    };
+    if let Ok(path) = std::env::join_paths(dirs) {
+        command.env("PATH", path);
+    }
+    command
+}
+
+async fn await_provider_path() {
+    crate::ipc::agents::await_search_paths(Duration::from_secs(2)).await;
+}
+
 async fn run_host_probe(spec: ProbeSpec) -> ProbeRaw {
-    crate::structured_chat::await_provider_path().await;
-    let mut command = crate::structured_chat::provider_command(spec.program);
+    await_provider_path().await;
+    let mut command = provider_command(spec.program);
     command
         .args(spec.args)
         .stdin(std::process::Stdio::piped())
@@ -2856,5 +2878,36 @@ mod tests {
             refused.is_none(),
             "output beyond TABLE_DISCOVERY_STDOUT_LIMIT must be refused"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_runs_from_the_login_search_path_and_passes_it_on() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let empty = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let program = bin.path().join("fake-provider");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = vec![empty.path().to_path_buf(), bin.path().to_path_buf()];
+
+        let command = provider_command_in("fake-provider", Some(&dirs));
+        let spawned = command.as_std();
+        assert_eq!(spawned.get_program(), program.as_os_str());
+        let path = spawned
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value)
+            .expect("PATH is set");
+        assert_eq!(std::env::split_paths(path).collect::<Vec<_>>(), dirs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn before_the_login_shell_answers_the_process_path_decides() {
+        let command = provider_command_in("fake-provider", None);
+        assert_eq!(command.as_std().get_program(), "fake-provider");
+        assert!(command.as_std().get_envs().all(|(key, _)| key != "PATH"));
     }
 }
