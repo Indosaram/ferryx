@@ -1141,6 +1141,74 @@ describe("Tauri IPC wrapper contract", () => {
     expect(writes[1]!.pageGeneration).toBe(42);
     expect(writes[1]!.clientSeq).toBeGreaterThan(writes[0]!.clientSeq);
   });
+
+  it("sends dispatchNotification and withdrawNotification unstamped when page generation fetch fails", async () => {
+    vi.resetModules();
+    core.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_notification_page_generation") {
+        return Promise.reject(new Error("page gen unavailable"));
+      }
+      if (cmd === "cmd_notification_dispatch") {
+        return Promise.resolve({ delivered: true });
+      }
+      return Promise.resolve(undefined);
+    });
+    const fresh = await import("./tauri");
+    const target = { workspaceId: "ws-1", paneId: "pane-1" };
+    await expect(
+      fresh.dispatchNotification({
+        target,
+        title: "Done",
+        body: "Task finished",
+        reason: "agent-completed",
+      } as never),
+    ).resolves.toEqual({ delivered: true });
+    await expect(fresh.withdrawNotification(target)).resolves.toBeUndefined();
+
+    const dispatchCall = core.invoke.mock.calls.find(([c]: unknown[]) => c === "cmd_notification_dispatch");
+    const withdrawCall = core.invoke.mock.calls.find(([c]: unknown[]) => c === "cmd_notification_withdraw");
+    expect(dispatchCall![1]).not.toHaveProperty("pageGeneration");
+    expect(dispatchCall![1]).not.toHaveProperty("clientSeq");
+    expect(withdrawCall![1]).not.toHaveProperty("pageGeneration");
+    expect(withdrawCall![1]).not.toHaveProperty("clientSeq");
+  });
+
+  it("orders immediate dispatch followed by withdraw on a fresh page", async () => {
+    vi.resetModules();
+    let resolveGen!: (v: number) => void;
+    core.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_notification_page_generation") {
+        return new Promise<number>((r) => {
+          resolveGen = r;
+        });
+      }
+      if (cmd === "cmd_notification_dispatch") return Promise.resolve({ delivered: true });
+      return Promise.resolve(undefined);
+    });
+    const fresh = await import("./tauri");
+    const target = { workspaceId: "ws-1", paneId: "pane-1" };
+    const pDispatch = fresh.dispatchNotification({
+      target,
+      title: "Done",
+      body: "Task finished",
+      reason: "agent-completed",
+    } as never);
+    const pWithdraw = fresh.withdrawNotification(target);
+    resolveGen(99);
+    await Promise.all([pDispatch, pWithdraw]);
+
+    const dispatchArgs = core.invoke.mock.calls.find(([c]: unknown[]) => c === "cmd_notification_dispatch")![1] as {
+      pageGeneration: number;
+      clientSeq: number;
+    };
+    const withdrawArgs = core.invoke.mock.calls.find(([c]: unknown[]) => c === "cmd_notification_withdraw")![1] as {
+      pageGeneration: number;
+      clientSeq: number;
+    };
+    expect(dispatchArgs.pageGeneration).toBe(99);
+    expect(withdrawArgs.pageGeneration).toBe(99);
+    expect(withdrawArgs.clientSeq).toBeGreaterThan(dispatchArgs.clientSeq);
+  });
     clock.mockRestore();
   });
 
