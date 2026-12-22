@@ -6794,7 +6794,6 @@ pub async fn cmd_browser_engine_remove<R: tauri::Runtime>(
     use crate::browser::engine_install;
     let data_dir = engine_data_dir(&app)?;
     crate::ipc::run_blocking(move || {
-        let _guard = engine_install::InstallGuard::acquire().map_err(engine_install_error)?;
         engine_install::remove_all(&data_dir).map_err(engine_install_error)?;
         Ok(engine_install::status(&data_dir, ENGINE_EXECUTABLE))
     })
