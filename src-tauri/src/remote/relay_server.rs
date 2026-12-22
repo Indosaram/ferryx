@@ -19351,20 +19351,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (state, account) = lease_relay(tmp.path());
         state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
-        let claim = |supervisor_id: &str| {
+        let token = vec![crate::remote::protocol::SupervisorTokenFingerprint {
+            platform: "slack".into(),
+            sha256: "0".repeat(64),
+        }];
+        let send = |machine: &str, supervisor_id: &str, fingerprints: Vec<_>, replace| {
             state.answer_supervisor_bot(
-                "owned-machine",
+                machine,
                 &SupervisorBotRequest::SupervisorTokenClaim(SupervisorTokenClaim {
                     request_id: "claim".into(),
                     supervisor_id: supervisor_id.into(),
-                    fingerprints: vec![crate::remote::protocol::SupervisorTokenFingerprint {
-                        platform: "slack".into(),
-                        sha256: "0".repeat(64),
-                    }],
+                    fingerprints,
+                    replace,
                 }),
                 LEASE_T0,
             )
         };
+        let claim = |supervisor_id: &str| send("owned-machine", supervisor_id, token.clone(), false);
         assert_eq!(claim("default").outcome, SupervisorBotOutcome::Ok);
         let refused = claim("work");
         assert_eq!(refused.outcome, SupervisorBotOutcome::Refused);
@@ -19372,6 +19375,13 @@ mod tests {
         let conflict = refused.conflict.expect("conflict");
         assert_eq!(conflict.supervisor_id, "default");
         assert_eq!(conflict.platform, "slack");
+
+        // Only the machine holding the bot's lease frees a claim.
+        state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
+        send("second-machine", "default", Vec::new(), true);
+        assert_eq!(claim("work").outcome, SupervisorBotOutcome::Refused);
+        send("owned-machine", "default", Vec::new(), true);
+        assert_eq!(claim("work").outcome, SupervisorBotOutcome::Ok);
 
         set_standby(&account, true);
         let create = state.answer_supervisor_bot("owned-machine", &create_bot_req("lab"), LEASE_T0);

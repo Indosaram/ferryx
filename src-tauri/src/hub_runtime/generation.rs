@@ -650,7 +650,7 @@ pub(super) async fn spawn_generation(
                             || vec![ferryx_hub::secret_from_env("SLACK_BOT_TOKEN")],
                             || {
                                 ferryx_hub::chat::slack_backfill::run_forever(
-                                    config.clone(),
+                                    config,
                                     pool.clone(),
                                 )
                             },

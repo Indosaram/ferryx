@@ -1252,6 +1252,7 @@ mod tests {
                     platform: "slack".into(),
                     sha256: "ab".repeat(32),
                 }],
+                replace: false,
             }),
             json!({"type": "SupervisorTokenClaim", "requestId": "t", "supervisorId": "work",
                 "fingerprints": [{"platform": "slack", "sha256": "ab".repeat(32)}]}),
