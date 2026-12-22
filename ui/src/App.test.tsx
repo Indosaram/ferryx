@@ -5788,10 +5788,8 @@ describe("App project workspace flow", () => {
       native.setBadgeCount.mockRejectedValue(new Error("Native badge unsupported"));
 
       let unread = true;
-      const unreadState = () => ({
-        ...workspace.storeState,
-        unreadTabIds: unread ? { "tab-1": true } : {},
-      });
+      const states = [{}, { "tab-1": true }].map((unreadTabIds) => ({ ...workspace.storeState, unreadTabIds }));
+      const unreadState = () => states[unread ? 1 : 0]!;
       const unreadActivity = workspaceActivityDouble(() => unreadState() as never);
       storeSpy.mockImplementation(() => ({
         state: unreadState(),
@@ -5815,21 +5813,20 @@ describe("App project workspace flow", () => {
       }));
 
       const view = render(<App />);
-      await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(1));
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(1));
       await waitFor(() => expect(native.toastError).toHaveBeenCalledTimes(1));
 
       unread = false;
       view.rerender(<App />);
-      await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(0));
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(0));
       expect(native.toastError).toHaveBeenCalledTimes(1);
 
       native.setBadgeCount.mockResolvedValueOnce({ supported: true, count: 1 });
       unread = true;
       view.rerender(<App />);
-      await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(1));
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(1));
       expect(native.toastError).toHaveBeenCalledTimes(1);
 
-      native.setBadgeCount.mockRejectedValueOnce(new Error("Native badge unsupported"));
       unread = false;
       view.rerender(<App />);
       await waitFor(() => expect(native.toastError).toHaveBeenCalledTimes(2));

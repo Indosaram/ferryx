@@ -273,10 +273,13 @@ describe("Tauri IPC wrapper contract", () => {
 
     expect(core.invoke).toHaveBeenCalledWith("cmd_window_new", { cloneFrom: "main" });
   });
-  beforeEach(() => {
+  beforeEach(async () => {
+    core.isTauri.mockReturnValue(true);
+    // The page number is fetched once per page; take it here so each test sees only its own calls.
+    core.invoke.mockResolvedValue(1);
+    await setBadgeCount(0);
     core.invoke.mockReset();
     events.listen.mockReset();
-    core.isTauri.mockReturnValue(true);
   });
 
   it("gets the native initial project without a request", async () => {
@@ -1130,8 +1133,10 @@ describe("Tauri IPC wrapper contract", () => {
       return Promise.resolve({ supported: true, count: 1 });
     });
 
-    await expect(setBadgeCount(1)).rejects.toThrow("transient ipc error");
-    const [p1, p2] = [setBadgeCount(2), setBadgeCount(3)];
+    vi.resetModules();
+    const fresh = await import("./tauri");
+    await expect(fresh.setBadgeCount(1)).rejects.toThrow("transient ipc error");
+    const [p1, p2] = [fresh.setBadgeCount(2), fresh.setBadgeCount(3)];
     await Promise.all([p1, p2]);
     const writes = core.invoke.mock.calls
       .filter(([command]: unknown[]) => command === "cmd_notification_set_badge_count")
@@ -1208,8 +1213,6 @@ describe("Tauri IPC wrapper contract", () => {
     expect(dispatchArgs.pageGeneration).toBe(99);
     expect(withdrawArgs.pageGeneration).toBe(99);
     expect(withdrawArgs.clientSeq).toBeGreaterThan(dispatchArgs.clientSeq);
-  });
-    clock.mockRestore();
   });
 
   it("does not wedge subsequent writes when an earlier setBadgeCount invoke never settles", async () => {

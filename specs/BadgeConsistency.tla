@@ -361,6 +361,20 @@ CloseFallsBackToLastFocused ==
     (focused = NoWindow /\ successor # NoWindow /\ Has(latest, successor))
         => wanted = latest[successor].count
 
+\* Neither the leader nor the primary has a count: the last focused window that has one shows.
+LastFocusedShowsLast ==
+    LET counted == SelectSeq(history, LAMBDA w : Has(latest, w)) IN
+    (~Has(latest, Leader(focused, heir)) /\ ~Has(latest, Primary) /\ counted # <<>>)
+        => wanted = latest[Last(counted)].count
+
+\* Only a closed leader leaves an heir, and the next focus ends it.
+HeirOnlyAfterLeaderClosed == heir \in {NoWindow, successor}
+
+\* Closing a window that does not lead leaves the leader alone.
+CloseKeepsOtherLeader ==
+    [][\A w \in Windows : (alive[w] /\ ~alive'[w] /\ Leader(focused, heir) # w)
+        => Leader(focused', heir') = Leader(focused, heir)]_vars
+
 \* A failed apply never counts as applied.
 NoFalseApplied ==
     (synced /\ inFlight = {}) => badge = IF wanted = NoCount THEN 0 ELSE wanted

@@ -42,6 +42,21 @@ checkMutants("BadgeConsistency", {
     "h == IF led THEN Last(past) ELSE heir",
     "h == NoWindow",
   ],
+  blurred_last_focused_leads_on_close: [
+    "CloseKeepsOtherLeader",
+    "led == Leader(focused, heir) = w",
+    "led == Leader(focused, heir) = w \\/ Last(history) = w",
+  ],
+  focus_keeps_heir: [
+    "HeirOnlyAfterLeaderClosed",
+    "Retarget(latest, w, NoWindow, Append",
+    "Retarget(latest, w, heir, Append",
+  ],
+  no_history_fallback: [
+    "LastFocusedShowsLast",
+    "    ELSE IF counted # <<>> THEN Last(counted)\n",
+    "",
+  ],
   close_keeps_count: [
     "ClosedNeverCounted",
     "[latest EXCEPT ![w].count = NoCount]",
