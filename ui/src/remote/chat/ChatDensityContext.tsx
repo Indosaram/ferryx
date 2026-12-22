@@ -213,7 +213,7 @@ const MOBILE: ChatDensityClasses = {
   composerSurface: "rounded-[20px]",
   input: "min-h-11 px-3.5 pt-2.5 text-base",
   composerControlsRow: "px-2 pb-1.5 pt-0.5",
-  composerLeftGroup: "min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none",
+  composerLeftGroup: "min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto scrollbar-none [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)]",
   composerRightGroup: "shrink-0 items-center gap-1",
   sessionOptionsWrap: "shrink-0 flex-nowrap gap-1",
   pill: "min-h-11 rounded-full bg-chat-surface-raised px-3.5 text-[13.5px] text-chat-foreground hover:bg-chat-surface-hover",
