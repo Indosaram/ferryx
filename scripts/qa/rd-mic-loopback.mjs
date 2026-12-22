@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { babble, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, longestGapMs, percentile, readFloats, readWav, rms, wav } from "./rd-mic-signal.mjs";
+import { babble, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, longestGapMs, percentile, readFloats, readWav, rms, sentFault, wav } from "./rd-mic-signal.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -437,6 +437,8 @@ async function main() {
     const downstreamMs = (median(during(report.mic.downlink).map(([, us]) => us)) ?? Number.NaN) / 1000;
     const derived = roundTrip.map((ms) => ms - downstreamMs);
     const uplink = args["same-graph"] ? delaysMs(sent, direct, count) : derived;
+    const fault = sentFault(sent, count);
+    if (fault) failures.push(`${name}: testbed fault, ${fault}`);
     if (uplink.length < count / 2) failures.push(`${name}: only ${uplink.length} of ${count} chirps arrived`);
     const p50 = median(uplink);
     const agreement = statsMs === null || p50 === null ? null : statsMs - p50;
