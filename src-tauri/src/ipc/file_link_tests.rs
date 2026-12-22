@@ -597,14 +597,28 @@ async fn session_id_resolves_the_live_local_terminal_cwd() {
         let mut output = Vec::new();
         while let Some(message) = attachment.messages.recv().await {
             messages.push(format!("{message:?}"));
-            if let crate::daemon::DaemonStreamMessage::Output { data, .. } = message {
-                output.extend_from_slice(&data);
-                if output
-                    .windows(b"FILE_CWD_READY".len())
-                    .any(|w| w == b"FILE_CWD_READY")
-                {
-                    return;
+            match message {
+                crate::daemon::DaemonStreamMessage::Output { data, .. } => {
+                    output.extend_from_slice(&data);
                 }
+                // A pump that fell behind resends history: the missing part or all of it.
+                crate::daemon::DaemonStreamMessage::Lagged {
+                    history,
+                    replay_is_delta,
+                    ..
+                } => {
+                    if replay_is_delta != Some(true) {
+                        output.clear();
+                    }
+                    output.extend_from_slice(&history);
+                }
+                _ => {}
+            }
+            if output
+                .windows(b"FILE_CWD_READY".len())
+                .any(|w| w == b"FILE_CWD_READY")
+            {
+                return;
             }
         }
         panic!("output stream closed before cd completed");
