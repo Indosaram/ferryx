@@ -3805,6 +3805,8 @@ pub struct HostServer {
     _advertisement: Option<ferryx_rd_net::discovery::ServiceAdvertiser>,
     #[cfg(all(test, target_os = "linux"))]
     prepared_admission_input: Mutex<Option<LinuxInputInjector>>,
+    #[cfg(all(target_os = "linux", test))]
+    refuse_input_injection: std::sync::atomic::AtomicBool,
     display_modes: Arc<DisplayModeRegistry>,
     mic_hub: Arc<MicMixerHub>,
 }
@@ -4441,6 +4443,8 @@ impl HostServer {
             _advertisement,
             #[cfg(all(test, target_os = "linux"))]
             prepared_admission_input: Mutex::new(None),
+            #[cfg(all(target_os = "linux", test))]
+            refuse_input_injection: std::sync::atomic::AtomicBool::new(false),
             display_modes,
             mic_hub: Arc::new(MicMixerHub::system()),
         })
@@ -4783,7 +4787,7 @@ impl HostServer {
         #[cfg(all(target_os = "linux", not(test)))]
         let output_name = self.config.output_name.clone();
         #[cfg(all(target_os = "linux", test))]
-        let prepared_input = tests::admission_input(self)?;
+        let prepared_input = tests::admission_input(self);
         // `config.display` is probed once when the host binds, so a resolution change
         // since then would map every pointer event into a stale rectangle. Read the
         // live output per connection and keep the bind-time geometry as the fallback.
@@ -4820,7 +4824,7 @@ impl HostServer {
                 LinuxInputInjector::new(geometry).map_err(SessionError::Io)?
             };
             #[cfg(all(target_os = "linux", test))]
-            let input = prepared_input;
+            let input = prepared_input.map_err(SessionError::Io)?;
             Ok(input)
         };
         // A synthetic test host records accepted input instead of driving a
@@ -4833,6 +4837,7 @@ impl HostServer {
         };
         #[cfg(not(feature = "testing"))]
         let input = InputDispatch::start(create_input)?;
+        effective_permissions = input.limit(effective_permissions);
         // Establish the diagnostic clock before any session-local timestamps.
         let _trace = host_trace::enabled();
         let session_origin = Instant::now();
@@ -5424,10 +5429,10 @@ impl HostServer {
                         send_session_end(&mut stream, peer_caps, reason)?;
                         break;
                     }
-                    let current = guests::intersect(
+                    let current = input.limit(guests::intersect(
                         grant_permissions,
                         self.permission_ceiling(host_caps, clipboard_sync),
-                    );
+                    ));
                     if current != effective_permissions {
                         if (effective_permissions.keyboard && !current.keyboard)
                             || (effective_permissions.mouse && !current.mouse)
@@ -6207,10 +6212,10 @@ impl HostServer {
                             self.config.pairing_store.save(record.clone())?;
                         }
                         provisional = None;
-                        effective_permissions = guests::intersect(
+                        effective_permissions = input.limit(guests::intersect(
                             grant_permissions,
                             self.permission_ceiling(host_caps, clipboard_sync),
-                        );
+                        ));
                         send_permissions(&mut stream, peer_caps, effective_permissions)?;
                         audio_allowed.store(effective_permissions.audio, Ordering::SeqCst);
                         let guest = GuestSession {
@@ -8111,6 +8116,8 @@ struct InputDispatch {
     queue: Arc<(Mutex<InputQueue>, std::sync::Condvar)>,
     acks: Receiver<InputAckMessage>,
     completed: thread::JoinHandle<()>,
+    /// False when the platform injector could not be created.
+    available: bool,
     /// Attached only by a synthetic test host: every event the host accepts is
     /// recorded here, on both the TCP and the UDP input lane, before any
     /// platform injection is attempted.
@@ -8125,6 +8132,9 @@ struct InputDispatch {
 /// permission nor a display.
 enum InputWorker {
     Platform(PlatformInput),
+    /// The platform injector could not be created: the session still streams, and the guest
+    /// is told it holds no keyboard or mouse.
+    Unavailable,
     /// A synthetic test host: accepted input is recorded by the dispatch, and
     /// nothing is injected.
     #[cfg(feature = "testing")]
@@ -8136,6 +8146,7 @@ impl InputWorker {
     fn inject(&mut self, event: &InputEvent) -> bool {
         match self {
             Self::Platform(input) => inject_input(event, |event| input.inject(event)),
+            Self::Unavailable => false,
             #[cfg(feature = "testing")]
             Self::RecordOnly => true,
         }
@@ -8144,6 +8155,7 @@ impl InputWorker {
     fn reset(&mut self) {
         match self {
             Self::Platform(input) => reset_input(input),
+            Self::Unavailable => {}
             #[cfg(feature = "testing")]
             Self::RecordOnly => {}
         }
@@ -8153,6 +8165,7 @@ impl InputWorker {
     fn flush_idle_text(&mut self, now: Instant) {
         match self {
             Self::Platform(input) => input.flush_idle_text(now),
+            Self::Unavailable => {}
             #[cfg(feature = "testing")]
             Self::RecordOnly => {}
         }
@@ -8190,6 +8203,7 @@ fn run_input_worker(
             // refresh, pointer reset) has nothing to apply and is dropped.
             QueuedInput::Job(job) => match input {
                 InputWorker::Platform(platform) => job(platform),
+                InputWorker::Unavailable => {}
                 #[cfg(feature = "testing")]
                 InputWorker::RecordOnly => {}
             },
@@ -8248,23 +8262,25 @@ impl InputDispatch {
             .spawn(move || {
                 let mut input = match create() {
                     Ok(input) => {
-                        let _ = ready_tx.send(Ok(()));
+                        let _ = ready_tx.send(true);
                         InputWorker::Platform(input)
                     }
                     Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
+                        warn!(%error, "input injection unavailable; serving this session view-only");
+                        let _ = ready_tx.send(false);
+                        InputWorker::Unavailable
                     }
                 };
                 run_input_worker(&mut input, &worker_queue, &worker_ack_tx);
             })?;
-        ready_rx.recv().map_err(|_| SessionError::MediaStopped)??;
+        let available = ready_rx.recv().map_err(|_| SessionError::MediaStopped)?;
         Ok(Self {
             ack_tx,
             applied,
             queue,
             acks,
             completed,
+            available,
             #[cfg(feature = "testing")]
             recorder: None,
         })
@@ -8294,6 +8310,7 @@ impl InputDispatch {
             queue,
             acks,
             completed,
+            available: true,
             recorder: Some(recorder),
         })
     }
@@ -8302,6 +8319,16 @@ impl InputDispatch {
     fn record(&self, events: &[InputEvent]) {
         if let Some(recorder) = &self.recorder {
             recorder.record_inputs(events);
+        }
+    }
+
+    /// Withdraws the input permissions this host cannot honour. Applies to what the session
+    /// is told and enforces, never to the grant stored for the pairing.
+    fn limit(&self, permissions: GuestPermissions) -> GuestPermissions {
+        GuestPermissions {
+            keyboard: permissions.keyboard && self.available,
+            mouse: permissions.mouse && self.available,
+            ..permissions
         }
     }
 
@@ -10438,6 +10465,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     pub(super) fn admission_input(server: &HostServer) -> io::Result<LinuxInputInjector> {
+        if server
+            .refuse_input_injection
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         if let Some(input) = server.prepared_admission_input.lock().unwrap().take() {
             return Ok(input);
         }
@@ -11544,10 +11577,26 @@ mod tests {
 
     #[test]
     fn scripted_loopback_pairs_arms_ciphers_and_receives_ten_timestamped_frames() {
+        scripted_loopback(false);
+    }
+
+    /// A host that cannot create its input injector (no uinput access and no X server) used
+    /// to drop the connection right after TLS, which a viewer saw as an unexpected EOF.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_without_input_injection_streams_view_only() {
+        scripted_loopback(true);
+    }
+
+    fn scripted_loopback(refuse_input: bool) {
         let directory = tempdir().unwrap();
         let store = PairingStore::new(directory.path().join("pairing-keys.json"));
         let (consent_tx, consent_rx) = mpsc::channel();
         let server = HostServer::bind_synthetic(test_config(store, consent_tx), 12).unwrap();
+        #[cfg(target_os = "linux")]
+        server
+            .refuse_input_injection
+            .store(refuse_input, std::sync::atomic::Ordering::SeqCst);
         let tcp_addr = server.tcp_addr().unwrap();
         let udp_addr = server.udp_addr().unwrap();
         let server_thread = thread::spawn(move || server.serve_n(1).unwrap());
@@ -11579,7 +11628,8 @@ mod tests {
             height: 0,
             scale: 1.0,
             version: PROTOCOL_VERSION,
-            capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION,
+            capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION
+                | Capabilities::GUEST_PERMISSIONS,
             pairing_id: grant.pairing_id,
             session_salt: salt,
         };
@@ -11588,11 +11638,31 @@ mod tests {
             .unwrap();
         packet.extend_from_slice(&handshake.encode().unwrap());
         tcp.write_frame(&packet).unwrap();
-        let ack = tcp.read_frame().unwrap();
-        assert_eq!(
-            decode_tcp_packet(&ack).0.packet_type,
-            PacketType::HandshakeAck
-        );
+        let mut acknowledged = false;
+        let mut permissions = None;
+        for _ in 0..32 {
+            let frame = tcp.read_frame().unwrap();
+            let (header, payload) = decode_tcp_packet(&frame);
+            match header.packet_type {
+                PacketType::HandshakeAck => acknowledged = true,
+                PacketType::Control => {
+                    if let ControlMessage::GuestPermissions(sent) =
+                        ControlMessage::decode(payload).unwrap()
+                    {
+                        permissions = Some(sent);
+                    }
+                }
+                _ => {}
+            }
+            if acknowledged && permissions.is_some() {
+                break;
+            }
+        }
+        assert!(acknowledged);
+        let permissions = permissions.expect("host announces its permissions");
+        if refuse_input {
+            assert!(!permissions.keyboard && !permissions.mouse);
+        }
 
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();

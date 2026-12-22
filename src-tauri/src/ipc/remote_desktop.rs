@@ -5918,6 +5918,10 @@ mod transport {
             | ("TIMEOUT", _)
             | ("MACHINE_SERVICE_UNAVAILABLE", _)
             | ("RATE_LIMITED", _) => (RD_HOST_OFFLINE, "The paired host is not reachable"),
+            ("RD_HOST_UNAVAILABLE", _) => (
+                RD_CONNECT_FAILED,
+                "That machine's remote desktop host could not start",
+            ),
             (_, Some(409)) => (
                 RD_HOST_DISABLED,
                 "Remote desktop hosting is off on that machine",
