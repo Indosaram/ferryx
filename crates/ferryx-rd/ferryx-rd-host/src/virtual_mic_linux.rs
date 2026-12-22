@@ -2,8 +2,8 @@
 //! `ferryx_mic` ("Ferryx Microphone") that exists exactly as long as its sink.
 //!
 //! The node runs on its own PipeWire main-loop thread. `write_10ms` only pushes
-//! into a lock-free ring; the process callback drains it and fills any shortfall
-//! with silence, so a late mixer never stalls the graph.
+//! into a lock-free ring; the process callback drains it and covers a shortfall
+//! with a faded gap, so a late mixer never stalls the graph.
 
 use std::{
     cell::Cell,
@@ -20,13 +20,14 @@ use pipewire::{self as pw, properties::properties, spa};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::virtual_mic::{
-    discard_backlog, samples_duration, VirtualMicSink, MIC_BLOCK_SAMPLES, MIC_SAMPLE_RATE,
+    samples_duration, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES, MIC_SAMPLE_RATE,
 };
 
 pub const NODE_NAME: &str = "ferryx_mic";
 pub const NODE_DESCRIPTION: &str = "Ferryx Microphone";
-/// 50 ms of queued audio; anything the mixer writes beyond that is dropped.
-const RING_SAMPLES: usize = MIC_BLOCK_SAMPLES * 5;
+/// Room for PipeWire's largest default cycle (8192) plus what builds up around
+/// it. Capacity only: every cycle trims the backlog to what it needs.
+const RING_SAMPLES: usize = 8192 + MIC_BLOCK_SAMPLES * 2;
 /// How long `open` waits for PipeWire to export the node.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 const SAMPLE_BYTES: usize = size_of::<f32>();
@@ -35,6 +36,7 @@ pub struct PipeWireMicSink {
     producer: Option<Producer<f32>>,
     state: Arc<AtomicU8>,
     worker: Option<Worker>,
+    underruns: UnderrunLog,
 }
 
 struct Worker {
@@ -65,6 +67,8 @@ impl PipeWireMicSink {
     pub fn open_with_node_name(node_name: &str) -> Self {
         let node_name = node_name.to_owned();
         let (producer, consumer) = RingBuffer::new(RING_SAMPLES);
+        let feed = SinkFeed::default();
+        let underruns = feed.underruns();
         let state = Arc::new(AtomicU8::new(MicSinkState::Failed as u8));
         let (quit, quit_rx) = pw::channel::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -73,7 +77,7 @@ impl PipeWireMicSink {
             .name("ferryx-mic-pw".into())
             .spawn(move || {
                 if let Err(error) =
-                    run_node(&node_name, consumer, &thread_state, quit_rx, &ready_tx)
+                    run_node(&node_name, (consumer, feed), &thread_state, quit_rx, &ready_tx)
                 {
                     tracing::warn!(%error, "PipeWire unreachable for the virtual microphone");
                     thread_state.store(MicSinkState::Unsupported as u8, Ordering::Release);
@@ -93,6 +97,7 @@ impl PipeWireMicSink {
                 producer: Some(producer),
                 state,
                 worker: Some(worker),
+                underruns: UnderrunLog::new(underruns),
             },
             Ok(reported) => {
                 worker.stop();
@@ -111,6 +116,7 @@ impl PipeWireMicSink {
             producer: None,
             state: Arc::new(AtomicU8::new(state as u8)),
             worker: None,
+            underruns: UnderrunLog::default(),
         }
     }
 }
@@ -128,6 +134,7 @@ impl VirtualMicSink for PipeWireMicSink {
         for &sample in pcm {
             let _ = producer.push(sample);
         }
+        self.underruns.tick();
     }
 
     fn state(&self) -> MicSinkState {
@@ -146,6 +153,7 @@ impl Drop for PipeWireMicSink {
         if let Some(worker) = self.worker.take() {
             worker.stop();
         }
+        self.underruns.report();
     }
 }
 
@@ -169,7 +177,7 @@ fn connect_once() -> Result<(), pw::Error> {
 /// when PipeWire cannot be reached at all.
 fn run_node(
     node_name: &str,
-    consumer: Consumer<f32>,
+    source: (Consumer<f32>, SinkFeed),
     state: &Arc<AtomicU8>,
     quit: pw::channel::Receiver<()>,
     ready: &mpsc::SyncSender<MicSinkState>,
@@ -221,7 +229,7 @@ fn run_node(
     let stream_mainloop = mainloop.clone();
     let stream_state = set_state;
     let _stream_listener = stream
-        .add_local_listener_with_user_data(consumer)
+        .add_local_listener_with_user_data(source)
         .state_changed(move |_, _, _, new| match new {
             pw::stream::StreamState::Paused | pw::stream::StreamState::Streaming => {
                 exported.set(true);
@@ -265,8 +273,8 @@ fn trace_us() -> u128 {
     START.get_or_init(std::time::Instant::now).elapsed().as_micros()
 }
 
-/// Fills one graph cycle from the ring, padding a shortfall with silence.
-fn fill_buffer(stream: &pw::stream::Stream, consumer: &mut Consumer<f32>) {
+/// Fills one graph cycle from the ring.
+fn fill_buffer(stream: &pw::stream::Stream, (consumer, feed): &mut (Consumer<f32>, SinkFeed)) {
     let Some(mut buffer) = stream.dequeue_buffer() else {
         return;
     };
@@ -282,10 +290,12 @@ fn fill_buffer(stream: &pw::stream::Stream, consumer: &mut Consumer<f32>) {
                 requested => capacity.min(requested),
             };
             tracing::info!("mictrace cb t={} requested={requested} capacity={capacity} queued={}", trace_us(), consumer.slots());
-            discard_backlog(consumer, frames);
-            for out in bytes[..frames * SAMPLE_BYTES].chunks_exact_mut(SAMPLE_BYTES) {
-                out.copy_from_slice(&consumer.pop().unwrap_or(0.0).to_le_bytes());
-            }
+            let mut out = bytes[..frames * SAMPLE_BYTES].chunks_exact_mut(SAMPLE_BYTES);
+            feed.fill(consumer, frames, |sample| {
+                if let Some(out) = out.next() {
+                    out.copy_from_slice(&sample.to_le_bytes());
+                }
+            });
             frames
         }
         None => 0,

@@ -5,6 +5,11 @@
 //! OS has its own sink; any other target gets [`UnsupportedSink`], so callers
 //! never need a `cfg` of their own.
 
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use ferryx_rd_proto::MicSinkState;
@@ -49,6 +54,122 @@ pub(crate) fn discard_backlog(consumer: &mut rtrb::Consumer<f32>, requested: usi
     }
     if let Ok(stale) = consumer.read_chunk(queued - requested - MIC_BLOCK_SAMPLES) {
         stale.commit_all();
+    }
+}
+
+/// Audio a sink holds back, once, when it starts or restarts after an
+/// underrun: how late the mixer's 10 ms tick may be without running the ring
+/// short.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const JITTER_MARGIN_SAMPLES: usize = 96;
+/// Fade into and out of a gap: 1 ms, so a gap never starts or ends with a step.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const FADE_SAMPLES: usize = 48;
+
+/// Hands a sink's ring to its device callback. The mixer's tick and the
+/// device's cycle have no fixed phase and the ring keeps nothing spare, so a
+/// late tick can leave a cycle short.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct SinkFeed {
+    primed: bool,
+    margin: usize,
+    faded_in: usize,
+    last: f32,
+    underruns: Arc<AtomicU64>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl SinkFeed {
+    /// Cycles that found too little audio while the sink was playing.
+    pub(crate) fn underruns(&self) -> Arc<AtomicU64> {
+        self.underruns.clone()
+    }
+
+    /// Puts exactly `frames` samples for one device cycle. Allocates nothing
+    /// and takes no lock.
+    pub(crate) fn fill(
+        &mut self,
+        consumer: &mut rtrb::Consumer<f32>,
+        frames: usize,
+        mut put: impl FnMut(f32),
+    ) {
+        discard_backlog(consumer, frames);
+        let queued = consumer.slots();
+        if !self.primed && queued >= frames {
+            self.primed = true;
+            self.margin = JITTER_MARGIN_SAMPLES;
+            self.faded_in = 0;
+        }
+        let mut written = 0;
+        if self.primed {
+            let silent = self.margin.min(frames);
+            self.margin -= silent;
+            for _ in 0..silent {
+                put(0.0);
+            }
+            written = silent;
+            if queued < frames - silent {
+                self.underruns.fetch_add(1, Ordering::Relaxed);
+                self.primed = false;
+            }
+            while written < frames {
+                let Ok(sample) = consumer.pop() else { break };
+                let gain = self.faded_in as f32 / FADE_SAMPLES as f32;
+                self.faded_in = (self.faded_in + 1).min(FADE_SAMPLES);
+                self.last = sample * gain;
+                put(self.last);
+                written += 1;
+            }
+        }
+        // A gap starts from the last sample played and decays to silence.
+        let tail = (frames - written).min(FADE_SAMPLES);
+        for step in 1..=tail {
+            put(self.last * (1.0 - step as f32 / FADE_SAMPLES as f32));
+        }
+        for _ in written + tail..frames {
+            put(0.0);
+        }
+        if written < frames {
+            self.last = 0.0;
+        }
+    }
+}
+
+/// Logs a sink's underrun count when it has grown, at most once a second.
+/// Driven from the writer's side: the device callback must not log.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct UnderrunLog {
+    count: Arc<AtomicU64>,
+    reported: u64,
+    blocks: u32,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl UnderrunLog {
+    pub(crate) fn new(count: Arc<AtomicU64>) -> Self {
+        Self {
+            count,
+            ..Self::default()
+        }
+    }
+
+    /// Called once per 10 ms block written.
+    pub(crate) fn tick(&mut self) {
+        self.blocks += 1;
+        if self.blocks >= 100 {
+            self.report();
+        }
+    }
+
+    pub(crate) fn report(&mut self) {
+        self.blocks = 0;
+        let total = self.count.load(Ordering::Relaxed);
+        if total > self.reported {
+            tracing::info!(total, "virtual microphone underruns");
+            self.reported = total;
+        }
     }
 }
 
@@ -301,8 +422,66 @@ impl std::error::Error for MicInstallError {}
 mod tests {
     use super::{
         discard_backlog, reported_sink_state, samples_duration, MicInstallError, MicSinkState,
-        MIC_BLOCK_SAMPLES,
+        SinkFeed, MIC_BLOCK_SAMPLES,
     };
+    use std::sync::atomic::Ordering;
+
+    /// Runs a sink against a mixer writing a constant level every 10 ms, each
+    /// block `late(n)` samples after its tick, and a device taking `cycle`
+    /// samples every `cycle` samples. Returns what the device got and the
+    /// underruns counted after each cycle.
+    fn play(cycle: usize, cycles: usize, late: impl Fn(usize) -> usize) -> (Vec<f32>, Vec<u64>) {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(8192 + 2 * MIC_BLOCK_SAMPLES);
+        let mut feed = SinkFeed::default();
+        let underruns = feed.underruns();
+        let (mut out, mut counts, mut block) = (Vec::new(), Vec::new(), 0);
+        for index in 0..cycles {
+            while block * MIC_BLOCK_SAMPLES + late(block) <= index * cycle {
+                for _ in 0..MIC_BLOCK_SAMPLES {
+                    let _ = producer.push(0.5);
+                }
+                block += 1;
+            }
+            feed.fill(&mut consumer, cycle, |sample| out.push(sample));
+            counts.push(underruns.load(Ordering::Relaxed));
+        }
+        (out, counts)
+    }
+
+    fn largest_step(samples: &[f32]) -> f32 {
+        samples
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn mic_sink_rides_out_a_late_mixer_tick_without_a_hole() {
+        // Every seventh tick 1 ms late, against the 256-sample PipeWire cycle.
+        let (out, counts) = play(256, 2_000, |block| if block % 7 == 6 { 48 } else { 0 });
+        // The first quarter second finds the phase of the two clocks.
+        let settled = 48 * 256;
+        assert!(out[settled..].iter().all(|&sample| sample == 0.5));
+        assert_eq!(counts[47], counts[counts.len() - 1]);
+    }
+
+    #[test]
+    fn mic_sink_counts_an_underrun_and_does_not_click() {
+        // The mixer stalls for 30 ms once.
+        let (out, counts) = play(256, 400, |block| if block == 100 { 1_440 } else { 0 });
+        assert_eq!(counts[counts.len() - 1] - counts[150], 1);
+        assert!(largest_step(&out) <= 0.5 / 48.0 + 1e-6, "{}", largest_step(&out));
+        assert_eq!(out[out.len() - 1], 0.5);
+    }
+
+    #[test]
+    fn mic_sink_keeps_up_with_cycles_longer_than_a_block() {
+        for cycle in [1_024, 2_048] {
+            let (out, counts) = play(cycle, 300, |_| 0);
+            assert_eq!(counts[counts.len() - 1], counts[20], "cycle {cycle}");
+            assert!(out[20 * cycle..].iter().all(|&sample| sample == 0.5));
+        }
+    }
 
     #[test]
     fn mic_sink_backlog_is_bounded_and_keeps_the_newest_audio() {
