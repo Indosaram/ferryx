@@ -71,14 +71,17 @@ import {
   type ReasoningEffortId,
 } from "./chat/ModelReasoningSheet";
 import {
-  decodeStructuredCapabilities,
-  type StructuredModelInfo,
-  type StructuredPermissionMode,
-} from "../lib/structuredChatTypes";
+  buildSessionAgentLaunchStartup,
+  isChatPermissionMode,
+  LAUNCHABLE_CHAT_HARNESSES,
+  normalizeLaunchAgentId,
+  SESSION_AGENT_LAUNCH_CAPABILITY,
+  type ChatPermissionMode,
+  type SessionCreateStartup,
+} from "../lib/chatLaunchTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
 import { sessionLabel } from "./sessionLabel";
-import { agentDisplayNameForType } from "../lib/agentTitle";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
@@ -122,11 +125,6 @@ import {
 import { ReferencePromptCard } from "./chat/ReferencePromptCard";
 import { referenceAnswerAttachmentStore } from "./chat/promptAttach/referencePromptAttach";
 import { answerAttachSeam, composerControlsFromCapabilities } from "./chat/workspace/seams";
-import {
-  bindStructuredChatRemote,
-  remoteStructuredChatTransport,
-  STRUCTURED_CHAT_EVENTS_TIMEOUT_MS,
-} from "../lib/structuredChatRemote";
 import { imageActionHandlers } from "./chat/messages/imageActions";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { saveRenderMath } from "../lib/paneChatPreferences";
@@ -197,6 +195,7 @@ import {
   type ReferencePartRenderContext,
 } from "./chat/MobileChatComponents";
 import {
+  buildRemoteSessionCreateRequest,
   hostTransportUrl,
   noteTokenRotation,
   onDeviceTokenRotated,
@@ -228,7 +227,6 @@ import {
 } from "./useAccountWorktrees";
 import {
   cookieSessionLabel,
-  credentialOrNull,
   currentPageHostname,
   onCookieSessionExpired,
   probeCookieSession,
@@ -275,20 +273,6 @@ const RemoteBrowserNoTab = lazy(() =>
 const MobileChatWorkspace = lazy(() =>
   import("./chat/MobileChatWorkspace").then((m) => ({ default: m.MobileChatWorkspace }))
 );
-
-const StructuredChatPane = lazy(() =>
-  import("./chat/structured/StructuredChatPane").then((m) => ({ default: m.StructuredChatPane }))
-);
-
-const REMOTE_STRUCTURED_PROVIDERS = new Set([
-  "codex",
-  "claude",
-  "maho",
-  "omo",
-  "antigravity",
-  "opencode",
-  "cline",
-]);
 import {
   getStoredAccountSessionToken,
   getStoredAccountId,
@@ -419,7 +403,11 @@ type SelectionFailureCode =
   | "EXTERNAL_WORKTREE_UNSUPPORTED"
   | "INVENTORY_INCOMPLETE"
   | "CREATE_FAILED"
-  | "SELECT_FAILED";
+  | "SELECT_FAILED"
+  | "AGENT_NOT_INSTALLED"
+  | "AGENT_LAUNCH_UNSUPPORTED"
+  | "AGENT_LAUNCH_CAPABILITY_MISSING"
+  | "OUTCOME_UNKNOWN";
 
 /** Host capability: git writes may target the repository root checkout (no slug). */
 export const GIT_ROOT_CHECKOUT_CAPABILITY = "gitRootCheckout";
@@ -429,8 +417,8 @@ const SILENT_RESTORE_OUTCOMES: ReadonlySet<string> = new Set(["session-gone", "w
 
 /** A selection refusal with its cause as a code; the status stays for diagnostics only. */
 export class SelectionFailure extends Error {
-  constructor(readonly code: SelectionFailureCode, readonly status?: number) {
-    super(status === undefined ? code : `${code} (${status})`);
+  constructor(readonly code: SelectionFailureCode, readonly status?: number, readonly detail?: string | null) {
+    super(detail ?? (status === undefined ? code : `${code} (${status})`));
     this.name = "SelectionFailure";
   }
 }
@@ -446,6 +434,10 @@ const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = {
   INVENTORY_INCOMPLETE: "Your computer is still listing its terminals. Try again in a moment.",
   CREATE_FAILED: "Couldn't start a new terminal on your computer. Try again.",
   SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
+  AGENT_NOT_INSTALLED: "That agent isn't installed on your computer.",
+  AGENT_LAUNCH_UNSUPPORTED: "Your computer doesn't support launching that agent with those options.",
+  AGENT_LAUNCH_CAPABILITY_MISSING: "Update Ferryx on your computer to start a chat",
+  OUTCOME_UNKNOWN: "Your computer didn't confirm whether the chat started. It will not be started again on its own.",
 };
 
 /** The refusal in plain words; an SSH project names the computer that reaches it, since that
@@ -455,7 +447,18 @@ export function selectionErrorMessage(error: unknown, machineName?: string | nul
   if (error instanceof SelectionFailure && error.code === "SSH_NO_TERMINAL" && name) {
     return `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`;
   }
-  if (error instanceof SelectionFailure) return SELECTION_FAILURE_COPY[error.code];
+  if (error instanceof SelectionFailure && error.code === "AGENT_LAUNCH_CAPABILITY_MISSING") {
+    return `Update Ferryx on ${name || "your computer"} to start a chat`;
+  }
+  if (error instanceof SelectionFailure) {
+    if (
+      (error.code === "AGENT_NOT_INSTALLED" || error.code === "AGENT_LAUNCH_UNSUPPORTED") &&
+      error.detail?.trim()
+    ) {
+      return error.detail.trim();
+    }
+    return SELECTION_FAILURE_COPY[error.code];
+  }
   return userFacingError(error, { action: "open this worktree" });
 }
 
@@ -1209,6 +1212,23 @@ function continuationMachineErrorCode(body: unknown): string | null {
   const error = chatRecord(chatRecord(body)?.error);
   return error === null ? null : chatText(error.code);
 }
+
+function continuationMachineErrorMessage(body: unknown): string | null {
+  const error = chatRecord(chatRecord(body)?.error);
+  return error === null ? null : chatText(error.message);
+}
+
+type SelectContextLaunchOptions = {
+  readonly startup?: SessionCreateStartup;
+  readonly requestId?: string;
+  readonly onCreatedSession?: (created: {
+    readonly sessionId: string;
+    readonly daemonEpoch: string | null;
+    readonly agentType: string | null;
+  }) => void;
+  readonly onFailure?: (error: unknown) => void;
+  readonly onSettled?: () => void;
+};
 
 /**
  * Classify a continuation create response.
@@ -2233,6 +2253,8 @@ export const RemoteHostConnection: React.FC<{
   const followUpIdleClockRef = useRef<FollowUpIdleClock>({ seq: 0, wasIdle: false, targetKey: null, answeredKey: null });
   const followUpIdleConsumedRef = useRef(0);
   const followUpIdleDeliveredTurnRef = useRef<string | null>(null);
+  const launchPendingSessionsRef = useRef<Set<string>>(new Set());
+  const pendingLaunchDeliveryRef = useRef<{ readonly sessionId: string; readonly text: string } | null>(null);
   const chatFollowUpQueueRef = useRef(false);
   const chatActivityRef = useRef<string | null>(null);
   const chatPromptRef = useRef<ReferencePrompt | null>(null);
@@ -2352,6 +2374,7 @@ export const RemoteHostConnection: React.FC<{
     preferTerminal?: boolean;
     continuitySource?: "explicit" | "restore" | "follow";
     continuityPublication?: PhoneContinuityPublication | null;
+    launchOptions?: SelectContextLaunchOptions;
   } | null>(null);
   // Read by selection callbacks so their identities (and the event socket that depends
   // on them) do not churn every time the account target changes.
@@ -3300,11 +3323,25 @@ export const RemoteHostConnection: React.FC<{
     // a desktop refresh updates the mirror around it, never takes it back.
     const local = localSessionRef.current;
     const localTab = local && next.context.workspaceId === local.workspaceId
-      ? next.context.terminalTabs?.find((tab) => tab.id === local.tabId && tab.sessionId === local.terminal.sessionId)
+      ? next.context.terminalTabs?.find(
+          (tab) =>
+            (tab.id === local.tabId && tab.sessionId === local.terminal.sessionId) ||
+            tab.sessionId === local.terminal.sessionId,
+        )
       : undefined;
     if (local && !localTab) localSessionRef.current = null;
     const shown = localTab && local
-      ? { ...next, context: { ...next.context, activeTabId: local.tabId, activeTerminal: local.terminal } }
+      ? {
+          ...next,
+          context: {
+            ...next.context,
+            activeTabId: localTab.id,
+            activeTerminal: {
+              ...local.terminal,
+              ...(localTab.label ? { title: localTab.label } : {}),
+            },
+          },
+        }
       : next;
     setModel(shown);
     return shown;
@@ -3798,8 +3835,12 @@ export const RemoteHostConnection: React.FC<{
     }, CONFIRMATION_TIMEOUT_MS);
   }, [clearPendingSelection]);
 
-  const selectContextOnce = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
-    if (!token || pendingSelectionRef.current) return false;
+  const selectContextOnce = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
+    const startup: SessionCreateStartup = launchOptions?.startup ?? { kind: "shell" };
+    if (!token || pendingSelectionRef.current) {
+      launchOptions?.onSettled?.();
+      return false;
+    }
     const publication = source === "explicit" ? (capturedPublication === undefined ? beginContinuityPublication() : capturedPublication) : null;
     if (source === "explicit") {
       exactContinuityRestoreRef.current = false;
@@ -3808,7 +3849,7 @@ export const RemoteHostConnection: React.FC<{
     }
     // A user selection naming a session (or an explicit tab) is an independent choice:
     // the read-only desktop-context sync must never replace it afterwards.
-    independentSessionRef.current = Boolean(requestedOption.sessionId || requestedOption.tabId);
+    independentSessionRef.current = Boolean(requestedOption.sessionId || requestedOption.tabId || startup.kind === "agentLaunch");
     localSessionRef.current = null;
     // A picker can reuse an option object; each attempt needs its own identity.
     const option = { ...requestedOption };
@@ -3843,6 +3884,27 @@ export const RemoteHostConnection: React.FC<{
         ...(option.tabId ? { tabId: option.tabId } : {}),
         ...(!option.tabId && option.sessionId ? { sessionId: option.sessionId } : {}),
         ...(createTerminal ? { createTerminal: true } : {}),
+      };
+
+      const classifyCreateError = (resStatus: number, errBody: unknown, hasExternalWorktreePath: boolean): SelectionFailure => {
+        const errCode = continuationMachineErrorCode(errBody);
+        const errMessage = continuationMachineErrorMessage(errBody);
+        if (startup.kind === "agentLaunch") {
+          if (continuationCreateDisposition(resStatus, errBody) === "unknown") {
+            return new SelectionFailure("OUTCOME_UNKNOWN", resStatus, errMessage);
+          }
+          if (errCode === "AGENT_NOT_INSTALLED") {
+            return new SelectionFailure("AGENT_NOT_INSTALLED", resStatus, errMessage);
+          }
+          if (errCode === "AGENT_LAUNCH_UNSUPPORTED") {
+            return new SelectionFailure("AGENT_LAUNCH_UNSUPPORTED", resStatus, errMessage);
+          }
+        }
+        if (hasExternalWorktreePath && resStatus === 400 && errCode === "INVALID_REQUEST") {
+          return new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED", resStatus);
+        }
+        if (option.workspaceId.startsWith("ssh:")) return new SelectionFailure("SSH_NO_TERMINAL", resStatus);
+        return new SelectionFailure(resStatus >= 500 ? "SERVER" : "CREATE_FAILED", resStatus, errMessage);
       };
 
       if (activeTunnelConnection) {
@@ -3992,6 +4054,13 @@ export const RemoteHostConnection: React.FC<{
           if (option.workspaceId.startsWith("ssh:")) {
             throw new SelectionFailure("SSH_NO_TERMINAL");
           }
+          if (
+            startup.kind === "agentLaunch" &&
+            chatGatewayRef.current !== null &&
+            !chatGatewayRef.current.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)
+          ) {
+            throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
+          }
           if (!isComplete) {
             throw new SelectionFailure("INVENTORY_INCOMPLETE");
           }
@@ -4002,56 +4071,60 @@ export const RemoteHostConnection: React.FC<{
           ) {
             throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED");
           }
-          const createPayload = {
-            requestId: crypto.randomUUID(),
+          const createPayload = buildRemoteSessionCreateRequest({
+            requestId: launchOptions?.requestId ?? crypto.randomUUID(),
             workspaceId: option.workspaceId,
-            worktree: option.worktreeSlug
-              ? { wsId: option.workspaceId, slug: option.worktreeSlug }
-              : null,
-            ...(optionWorktreePath ? { worktreePath: optionWorktreePath } : {}),
-            cols: 80,
-            rows: 24,
-            inheritFromSessionId: null,
-            cwdRelative: null,
-            startup: { kind: "shell" },
-          };
-          const createRes = await activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify(createPayload),
+            worktreeSlug: option.worktreeSlug,
+            worktreePath: optionWorktreePath,
+            startup,
           });
+          let createRes: { status: number; headers?: Record<string, string>; body: Uint8Array };
+          try {
+            createRes = await activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify(createPayload),
+            });
+          } catch (postError) {
+            if (startup.kind === "agentLaunch") {
+              throw new SelectionFailure("OUTCOME_UNKNOWN");
+            }
+            throw postError;
+          }
           if (!attemptIsCurrent()) return false;
 
           if (createRes.status >= 200 && createRes.status < 300) {
-            targetSession = JSON.parse(new TextDecoder().decode(createRes.body));
+            let parsedCreated: unknown = null;
+            try {
+              parsedCreated = JSON.parse(new TextDecoder().decode(createRes.body));
+            } catch {
+              parsedCreated = null;
+            }
+            if (startup.kind === "agentLaunch" && createdSessionIdentity(parsedCreated) === null) {
+              throw new SelectionFailure("OUTCOME_UNKNOWN", createRes.status);
+            }
+            targetSession = parsedCreated as MinimalMachineSession;
             noteSessionsPayload(machineId, { completeness: "partial", sessions: [targetSession] });
           } else {
             status = createRes.status;
-            if (optionWorktreePath && createRes.status === 400) {
-              let errCode: string | null = null;
-              try {
-                const errBody = JSON.parse(new TextDecoder().decode(createRes.body));
-                errCode = continuationMachineErrorCode(errBody);
-              } catch {
-                // Non-JSON error body
-              }
-              if (errCode === "INVALID_REQUEST") {
-                throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED", createRes.status);
-              }
+            let errBody: unknown = null;
+            try {
+              errBody = JSON.parse(new TextDecoder().decode(createRes.body));
+            } catch {
+              errBody = null;
             }
-            // A computer that reaches the project over SSH cannot spawn there (the desktop answers
-            // INVALID_PATH or a 5xx); report that, not a retryable generic failure.
-            if (option.workspaceId.startsWith("ssh:")) throw new SelectionFailure("SSH_NO_TERMINAL", createRes.status);
-            throw new SelectionFailure(createRes.status >= 500 ? "SERVER" : "CREATE_FAILED", createRes.status);
+            throw classifyCreateError(createRes.status, errBody, Boolean(optionWorktreePath));
           }
         }
 
         if (targetSession) {
           ok = true;
           const sid = targetSession.target?.sessionId ?? targetSession.sessionId;
+          const resolvedAgentType =
+            targetSession.agentType ?? (startup.kind === "agentLaunch" ? startup.agentType : undefined);
           if (sid && publication?.isCurrent()) {
             const target = { machineId: activeTunnelConnection.machine.machineId, workspaceId: option.workspaceId, worktreeSlug: option.worktreeSlug ?? null, sessionId: sid };
             setAccountLastSelectedTarget(relayUrl, {
@@ -4087,6 +4160,13 @@ export const RemoteHostConnection: React.FC<{
             if (!optionWorktreePath) {
               setAccountPreferredSessionId(relayUrl, machineId, option.workspaceId, option.worktreeSlug, sid);
             }
+            if (createTerminal) {
+              launchOptions?.onCreatedSession?.({
+                sessionId: sid,
+                daemonEpoch: epoch !== undefined && epoch !== null ? String(epoch) : null,
+                agentType: resolvedAgentType ?? null,
+              });
+            }
           }
 
           const isRunning = targetSession.running !== false;
@@ -4106,13 +4186,13 @@ export const RemoteHostConnection: React.FC<{
                 ...baseTabs,
                 {
                   id: sid,
-                  label: targetSession.title ?? "Terminal",
+                  label: targetSession.title ?? (resolvedAgentType ? harnessDescriptor(resolvedAgentType).label : "Terminal"),
                   sessionId: sid,
                   ...(option.worktreeSlug ? { worktreeSlug: option.worktreeSlug } : {}),
                   ...(contextLabel ? { worktreeLabel: contextLabel } : {}),
                   ...(optionWorktreePath ? { worktreePath: optionWorktreePath } : {}),
                   ...(epoch !== undefined && epoch !== null ? { daemonEpoch: String(epoch) } : {}),
-                  ...(targetSession.agentType ? { agentType: targetSession.agentType } : {}),
+                  ...(resolvedAgentType ? { agentType: resolvedAgentType } : {}),
                 },
               ]
             : baseTabs;
@@ -4125,7 +4205,7 @@ export const RemoteHostConnection: React.FC<{
               ? {
                   sessionId: sid,
                   running: isRunning,
-                  title: targetSession.title ?? "Terminal",
+                  title: targetSession.title ?? (resolvedAgentType ? harnessDescriptor(resolvedAgentType).label : "Terminal"),
                   workspaceId: option.workspaceId,
                   worktreeLabel: contextLabel,
                 }
@@ -4153,6 +4233,116 @@ export const RemoteHostConnection: React.FC<{
           clearPendingSelection(true);
           return true;
         }
+      } else if (startup.kind === "agentLaunch") {
+        if (option.workspaceId.startsWith("ssh:")) {
+          throw new SelectionFailure("SSH_NO_TERMINAL");
+        }
+        if (
+          chatGatewayRef.current !== null &&
+          !chatGatewayRef.current.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)
+        ) {
+          throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
+        }
+        if (
+          directWorktreePath &&
+          chatGatewayRef.current !== null &&
+          !chatGatewayRef.current.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
+        ) {
+          throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED");
+        }
+        const createPayload = buildRemoteSessionCreateRequest({
+          requestId: launchOptions?.requestId ?? crypto.randomUUID(),
+          workspaceId: option.workspaceId,
+          worktreeSlug: option.worktreeSlug,
+          worktreePath: directWorktreePath,
+          startup,
+        });
+        let response: Response;
+        try {
+          response = await remoteFetch(
+            transportBaseUrl,
+            "/api/v1/sessions",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+              body: JSON.stringify(createPayload),
+              signal: selectionAbortRef.current.signal,
+            },
+          );
+        } catch {
+          throw new SelectionFailure("OUTCOME_UNKNOWN");
+        }
+        if (!attemptIsCurrent()) return false;
+        let parsedBody: unknown = null;
+        try {
+          parsedBody = await response.json();
+        } catch {
+          parsedBody = null;
+        }
+        if (!response.ok) {
+          throw classifyCreateError(response.status, parsedBody, Boolean(directWorktreePath));
+        }
+        const created = createdSessionIdentity(parsedBody);
+        if (created === null) {
+          throw new SelectionFailure("OUTCOME_UNKNOWN", response.status);
+        }
+        const createdRow = chatRecord(parsedBody);
+        const resolvedAgentType = (createdRow ? chatText(createdRow.agentType) : null) ?? startup.agentType;
+        const resolvedTitle = (createdRow ? chatText(createdRow.title) : null) ?? harnessDescriptor(resolvedAgentType).label;
+        const epoch = created.daemonEpoch;
+        if (epoch !== null) {
+          sessionEpochsRef.current.set(created.sessionId, epoch);
+          setSessionEpochs((prev) => ({ ...prev, [created.sessionId]: epoch }));
+        }
+        option.sessionId = created.sessionId;
+        launchOptions?.onCreatedSession?.({
+          sessionId: created.sessionId,
+          daemonEpoch: epoch,
+          agentType: resolvedAgentType,
+        });
+        const contextLabel = option.worktreeLabel ?? option.worktreeSlug ?? modelRef.current.context.worktreeLabel ?? "main";
+        const active: RemoteTerminalItem = {
+          sessionId: created.sessionId,
+          running: true,
+          title: resolvedTitle,
+          workspaceId: option.workspaceId,
+          worktreeLabel: contextLabel,
+          ...(epoch !== null ? { daemonEpoch: epoch } : {}),
+        };
+        independentSessionRef.current = true;
+        localSessionRef.current = { workspaceId: option.workspaceId, tabId: created.sessionId, terminal: active };
+        const existingTabs = modelRef.current.context.workspaceId === option.workspaceId
+          ? (modelRef.current.context.terminalTabs ?? [])
+          : [];
+        const nextTab: RemoteTerminalTabInfo = {
+          id: created.sessionId,
+          sessionId: created.sessionId,
+          label: resolvedTitle,
+          agentType: resolvedAgentType,
+          ...(option.worktreeSlug ? { worktreeSlug: option.worktreeSlug } : {}),
+          ...(contextLabel ? { worktreeLabel: contextLabel } : {}),
+          ...(directWorktreePath ? { worktreePath: directWorktreePath } : {}),
+          ...(epoch !== null ? { daemonEpoch: epoch } : {}),
+        };
+        const terminalTabs = existingTabs.some((tab) => tab.sessionId === created.sessionId)
+          ? existingTabs.map((tab) => (tab.sessionId === created.sessionId ? { ...tab, ...nextTab } : tab))
+          : [...existingTabs, nextTab];
+        const nextContext = {
+          workspaceId: option.workspaceId,
+          worktreeSlug: option.worktreeSlug ?? null,
+          worktreeLabel: contextLabel,
+          ...(directWorktreePath ? { worktreePath: directWorktreePath } : {}),
+          activeTerminal: active,
+          activeTabId: created.sessionId,
+          terminalTabs,
+        };
+        workspaceRefreshVersionRef.current += 1;
+        modelRef.current = { ...modelRef.current, context: nextContext };
+        setModel((prev) => ({ ...prev, context: nextContext }));
+        setInitialAccountTarget(null);
+        setCreationError(null);
+        clearPendingSelection(true);
+        return true;
       } else {
         if (
           directWorktreePath &&
@@ -4183,9 +4373,10 @@ export const RemoteHostConnection: React.FC<{
     } catch (error) {
       if (!attemptIsCurrent()) return false;
       console.warn("Selection failed", error);
+      launchOptions?.onFailure?.(error);
       // Only a pick the person made gets the inline error; an automatic restore or desktop follow
       // that misses (its session closed meanwhile) must not leave a banner on the home screen.
-      if (source === "explicit") {
+      if (source === "explicit" && startup.kind !== "agentLaunch") {
         setCreationError(selectionErrorMessage(error, activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null));
       }
       clearPendingSelection();
@@ -4208,6 +4399,8 @@ export const RemoteHostConnection: React.FC<{
         }
       }
       return false;
+    } finally {
+      launchOptions?.onSettled?.();
     }
   }, [activeTunnelConnection, armConfirmationTimeout, clearPendingSelection, confirmSelection, model, token, transportBaseUrl, relayUrl, disconnect, beginContinuityPublication]);
 
@@ -4215,7 +4408,7 @@ export const RemoteHostConnection: React.FC<{
      selection succeeded: a refused pick (SESSION_GONE, a stale epoch) keeps the current view.
      A pathless slugless pick that names a session of this checkout (an inventory row of the tab
      strip or Sessions sheet) is this checkout, not the repository root. */
-  const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
+  const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     const current = model.context;
     const namesCurrentSession = Boolean(requestedOption.sessionId)
       && (current.terminalTabs ?? []).some((tab) => tab.sessionId === requestedOption.sessionId && !tab.worktreeSlug);
@@ -4228,8 +4421,12 @@ export const RemoteHostConnection: React.FC<{
     // Opening a worktree (its row, a desktop follow, an unpaned session) is what lands in Chat.
     const paneNavigation = Boolean(requestedOption.tabId)
       && (current.terminalTabs ?? []).some((tab) => tab.id === requestedOption.tabId);
-    const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication);
+    const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication, launchOptions);
     if (!ok || source === "restore") return ok;
+    if (launchOptions?.startup?.kind === "agentLaunch") {
+      if (viewModeRef.current !== "chat") setViewMode("chat");
+      return ok;
+    }
     // The desktop moving its focus within this worktree is not an open; another worktree is.
     if (source === "follow" && sameWorktree) return ok;
     const nextView = viewModeAfterOpen(viewModeRef.current, {
@@ -4285,7 +4482,7 @@ export const RemoteHostConnection: React.FC<{
       ...(target.daemonEpoch ? { daemonEpoch: target.daemonEpoch } : {}),
       ...(target.attachOnly ? { attachOnly: true } : {}),
       ...(target.preferTerminal ? { preferTerminal: true } : {}),
-    }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication).then((confirmed) => {
+    }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication, target.launchOptions).then((confirmed) => {
       // A refused switch beside an open session keeps that session and says why above it. The
       // phone opens from its own screen, where the refusal offers Try again instead.
       if (!confirmed && desktopSidebar && target.continuitySource === "explicit" &&
@@ -4971,26 +5168,6 @@ export const RemoteHostConnection: React.FC<{
   const chatAgentIsNative = referenceNativeKindIsNative(
     referenceNativeKindFromRegistryId(chatAgentType ?? ""),
   );
-  // The pane's own liveness signal, as the workspace mirror publishes it. Nothing here invents
-  // a turn: a running pane simply offers Stop instead of Send.
-  // The desktop omits activityState once a turn is seen and not working. A published pane with
-  // no working mark is that idle observation; a missing pane, or a prompt not yet read, is not.
-  // waiting (daemon blocked) and any other explicit mark are not idle.
-  const chatIsRunning = chatActivity === "working" || chatPrompt !== null;
-  const chatObservedIdle = referenceChatObservedIdle({
-    tabPresent: activeObservedTab != null,
-    activity: chatActivity,
-    promptPresent: chatPrompt !== null,
-    promptKnown: chatPromptKnown,
-  });
-  const chatFollowUpQueue = chatPage?.composer?.followUp.queue === true;
-  chatFollowUpIdleRef.current = chatObservedIdle;
-  chatFollowUpQueueRef.current = chatFollowUpQueue;
-  chatActivityRef.current = chatActivity;
-  chatPromptRef.current = chatPrompt;
-  chatPageRef.current = chatPage;
-  chatDeltaCapableRef.current = chatGateway?.capabilities.includes(REFERENCE_HISTORY_DELTA_V1) === true;
-
   const chatReferenceTarget = useMemo<ReferenceTargetRef | null>(() => {
     // The owner is the authority the gateway PUBLISHED, on the same instance lifetime as the
     // epoch. The workspace this UI happens to be showing is not a substitute: with no published
@@ -5014,6 +5191,36 @@ export const RemoteHostConnection: React.FC<{
     };
   }, [chatDaemonEpoch, chatGateway, chatProviderSession, effectiveSessionId]);
   const chatTargetKey = chatReferenceTarget === null ? null : referenceTargetKey(chatReferenceTarget);
+  // The pane's own liveness signal, as the workspace mirror publishes it. Nothing here invents
+  // a turn: a running pane simply offers Stop instead of Send.
+  // Existing panes treat omitted activityState as idle; a freshly launched pane waits for an
+  // explicit idle/done mark so its first message is never typed before the agent finishes starting.
+  const chatIsRunning = chatActivity === "working" || chatPrompt !== null;
+  const hasLaunchQueuedMessage = chatQueued.some(
+    (row) => row.phase === "queued" && row.requireExplicitIdle === true,
+  );
+  const chatRequiresExplicitIdle =
+    (effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)) ||
+    hasLaunchQueuedMessage ||
+    (chatReferenceTarget !== null && referenceFollowUps.requiresExplicitIdle(chatReferenceTarget));
+  const chatObservedIdle = referenceChatObservedIdle({
+    tabPresent: activeObservedTab != null,
+    activity: chatActivity,
+    promptPresent: chatPrompt !== null,
+    promptKnown: chatPromptKnown,
+    requireExplicitIdle: chatRequiresExplicitIdle,
+  });
+  if (chatObservedIdle && effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)) {
+    launchPendingSessionsRef.current.delete(effectiveSessionId);
+  }
+  const chatFollowUpQueue = chatPage?.composer?.followUp.queue === true;
+  const canDrainFollowUps = chatFollowUpQueue || hasLaunchQueuedMessage;
+  chatFollowUpIdleRef.current = chatObservedIdle;
+  chatFollowUpQueueRef.current = canDrainFollowUps;
+  chatActivityRef.current = chatActivity;
+  chatPromptRef.current = chatPrompt;
+  chatPageRef.current = chatPage;
+  chatDeltaCapableRef.current = chatGateway?.capabilities.includes(REFERENCE_HISTORY_DELTA_V1) === true;
   // Settings -> Chat (t3code activity-log.md): tool-row visibility and the announcement level are
   // device-local preferences; the remote surface reads the same ones the desktop pane does, so a
   // setting changed in Settings applies to both without a per-surface copy.
@@ -5473,6 +5680,11 @@ export const RemoteHostConnection: React.FC<{
     setChatHeld([...referenceQueues.read(chatReferenceTarget)]);
     referenceFollowUps.refresh(chatReferenceTarget);
     const droppedFollowUps = referenceFollowUps.dropStale(chatReferenceTarget);
+    if (pendingLaunchDeliveryRef.current?.sessionId === chatReferenceTarget.target.backendSessionId) {
+      const pendingLaunch = pendingLaunchDeliveryRef.current;
+      pendingLaunchDeliveryRef.current = null;
+      referenceFollowUps.admit(chatReferenceTarget, pendingLaunch.text, { requireExplicitIdle: true });
+    }
     setChatQueued([...referenceFollowUps.read(chatReferenceTarget)]);
     if (droppedFollowUps.length > 0) setChatComposerNotice(FOLLOW_UP_DROPPED_NOTICE);
     // Files the owning host still holds staged for this pane - an upload whose response was lost
@@ -6642,15 +6854,19 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [handleChatComposerSend, steerChatMessage]);
 
-  const [chatStructuredMode, setChatStructuredMode] = useState(false);
-  const [chatStructuredSessionId, setChatStructuredSessionId] = useState<string | null>(null);
-  const [chatStructuredProvider, setChatStructuredProvider] = useState<string | null>(null);
-  const [chatStructuredError, setChatStructuredError] = useState<string | null>(null);
-  const [chatStructuredOpening, setChatStructuredOpening] = useState(false);
+  const [chatLaunchingAgent, setChatLaunchingAgent] = useState<HarnessId | null>(null);
+  const [chatLaunchFailure, setChatLaunchFailure] = useState<{
+    readonly agentType: HarnessId;
+    readonly prompt: string | null;
+    readonly message: string;
+    readonly unknownOutcome: boolean;
+  } | null>(null);
+  const chatLaunchingRef = useRef(false);
   const [preferredNewChatProvider, setPreferredNewChatProvider] = useState<HarnessId>(() => {
     try {
       const saved = localStorage.getItem("ferryx.mobile.preferredHarness.v1");
-      if (saved && REMOTE_STRUCTURED_PROVIDERS.has(saved)) return saved as HarnessId;
+      const norm = normalizeLaunchAgentId(saved);
+      if (norm && LAUNCHABLE_CHAT_HARNESSES.has(norm)) return norm as HarnessId;
     } catch {
       // Ignore storage failures.
     }
@@ -6666,341 +6882,31 @@ export const RemoteHostConnection: React.FC<{
     }
     return "standard";
   });
-  const [preferredPermissionMode, setPreferredPermissionMode] = useState<StructuredPermissionMode>(() => {
+  const [preferredPermissionMode, setPreferredPermissionMode] = useState<ChatPermissionMode>(() => {
     try {
       const saved = localStorage.getItem("ferryx.mobile.preferredPermissionMode.v1");
-      if (saved === "full-access" || saved === "auto" || saved === "auto-accept-edits" || saved === "supervised") {
-        return saved;
-      }
+      if (isChatPermissionMode(saved)) return saved;
     } catch {
       // Ignore storage failures.
     }
     return "full-access";
   });
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
-  const [structuredLiveModels, setStructuredLiveModels] = useState<readonly StructuredModelInfo[]>([]);
-  const [structuredModelsLoading, setStructuredModelsLoading] = useState(false);
 
+  const chatLaunchContextKey = `${effectiveSessionId ?? ""}\u0000${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
   useEffect(() => {
-    if (!chatStructuredMode || !chatStructuredSessionId) {
-      setStructuredLiveModels([]);
-      setStructuredModelsLoading(false);
-      return;
-    }
-    const controller = new AbortController();
-    setStructuredModelsLoading(true);
-    void remoteStructuredChatTransport()(
-      { op: "capabilities", sessionId: chatStructuredSessionId, body: {} },
-      controller.signal,
-    )
-      .then((raw) => {
-        if (controller.signal.aborted) return;
-        const caps = decodeStructuredCapabilities(raw);
-        setStructuredLiveModels(caps?.models ?? []);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setStructuredLiveModels([]);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setStructuredModelsLoading(false);
-      });
-    return () => controller.abort();
-  }, [chatStructuredMode, chatStructuredSessionId]);
-
-  const structuredChatTransport = useCallback<ReturnType<typeof remoteStructuredChatTransport>>(
-    (request, signal) => remoteStructuredChatTransport()(request, signal),
-    [],
-  );
-
-  useEffect(() => {
-    const credential = credentialOrNull(token);
-    const tunnelConnection = activeTunnelConnection;
-    // Requests ride the account tunnel; the events long-poll gets the tunnel of its own so a held
-    // poll never queues the sends and reads behind it.
-    const viaTunnel =
-      (fetchLike: AccountConnection["transport"]["fetchLike"], timeoutMs?: number) =>
-      async (path: string, init: RequestInit) => {
-        init.signal?.throwIfAborted();
-        const headers: Record<string, string> = {};
-        if (init.headers) {
-          new Headers(init.headers).forEach((v, k) => {
-            headers[k] = v;
-          });
-        }
-        const body =
-          typeof init.body === "string"
-            ? init.body
-            : init.body instanceof Uint8Array
-              ? init.body
-              : undefined;
-        const raw = await fetchLike(path, {
-          method: init.method,
-          headers,
-          body,
-          signal: init.signal ?? undefined,
-          ...(timeoutMs === undefined ? {} : { timeoutMs }),
-        });
-        init.signal?.throwIfAborted();
-        return tunnelRawToResponse(raw);
-      };
-    bindStructuredChatRemote(
-      credential
-        ? {
-            baseUrl: transportBaseUrl,
-            credential,
-            ...(tunnelConnection
-              ? {
-                  fetchImpl: viaTunnel((path, init) => tunnelConnection.transport.fetchLike(path, init)),
-                  fetchHeldImpl: viaTunnel(
-                    (path, init) => tunnelConnection.fetchHeld(path, init),
-                    STRUCTURED_CHAT_EVENTS_TIMEOUT_MS,
-                  ),
-                }
-              : {}),
-          }
-        : null,
-    );
-    return () => {
-      bindStructuredChatRemote(null);
-    };
-  }, [activeTunnelConnection, token, transportBaseUrl]);
-
-  const structuredChatOpenAbortRef = useRef<AbortController | null>(null);
-  // Switching terminals is a new context too: a structured chat belongs to the terminal it opened beside.
-  const structuredChatContextKey = `${effectiveSessionId ?? ""}\u0000${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
-  const structuredChatContextKeyRef = useRef(structuredChatContextKey);
-  structuredChatContextKeyRef.current = structuredChatContextKey;
-
-  useEffect(() => {
-    structuredChatOpenAbortRef.current?.abort();
-    structuredChatOpenAbortRef.current = null;
-    setChatStructuredOpening(false);
-    setChatStructuredMode(false);
-    setChatStructuredSessionId(null);
-    setChatStructuredProvider(null);
-    setChatStructuredError(null);
-    return () => {
-      structuredChatOpenAbortRef.current?.abort();
-    };
-  }, [structuredChatContextKey]);
-
-  const resolvedWorktreeCwd = useMemo<string | null>(() => {
-    if (model.context.worktreePath && isAbsoluteRemoteWorktreePath(model.context.worktreePath)) {
-      return model.context.worktreePath;
-    }
-    const wsId = model.context.workspaceId;
-    const repoRoot = wsId && activeMachineId
-      ? accountDiscovery.machineStatuses[activeMachineId]?.projectRepoRoots?.[wsId] ?? null
-      : null;
-    if (wsId) {
-      if (!model.context.worktreeSlug && repoRoot && isAbsoluteRemoteWorktreePath(repoRoot)) {
-        return repoRoot;
-      }
-      for (const sec of sidebarSections) {
-        if (activeMachineId && sec.machineId !== activeMachineId) continue;
-        // Skip synthetic discoverySidebarModel fallback paths (`/${folder}`) when no real repoRoot is known.
-        if (sec.model?.source === "inventory" && sec.state === "disconnected" && !repoRoot) continue;
-        for (const proj of sec.model?.projects ?? []) {
-          if (model.context.worktreeSlug !== null) {
-            const matched = proj.worktrees.find(
-              (node) =>
-                node.workspaceId === wsId &&
-                node.worktreeSlug === model.context.worktreeSlug &&
-                isAbsoluteRemoteWorktreePath(node.path),
-            );
-            if (matched) return matched.path;
-          } else {
-            const matchedRoot = proj.worktrees.find(
-              (node) =>
-                node.workspaceId === wsId &&
-                node.worktreeSlug === null &&
-                isAbsoluteRemoteWorktreePath(node.path) &&
-                (!repoRoot || normalizeRemoteWorktreePath(node.path) === normalizeRemoteWorktreePath(repoRoot)),
-            );
-            if (matchedRoot) return matchedRoot.path;
-          }
-        }
-      }
-    }
-    const activeEntry = effectiveSessionId
-      ? activeMachineInventory?.entries.find((e) => e.sessionId === effectiveSessionId)
-      : null;
-    if (activeEntry?.cwd && isAbsoluteRemoteWorktreePath(activeEntry.cwd)) {
-      return activeEntry.cwd;
-    }
-    return null;
-  }, [
-    accountDiscovery.machineStatuses,
-    activeMachineId,
-    activeMachineInventory?.entries,
-    effectiveSessionId,
-    model.context.workspaceId,
-    model.context.worktreePath,
-    model.context.worktreeSlug,
-    sidebarSections,
-  ]);
+    setChatLaunchFailure(null);
+  }, [chatLaunchContextKey]);
 
   const normalizedChatProvider = (chatAgentType ?? "").trim().toLowerCase();
-  const activeStructuredProvider = chatStructuredProvider ?? (normalizedChatProvider || "claude");
-  const supportsRemoteStructured =
-    REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider) ||
-    (!chatAgentType && resolvedWorktreeCwd !== null);
-
-  const openRemoteStructuredChat = useCallback(async (providerOverride?: string, initialPrompt?: string) => {
-    const provider = (providerOverride ?? (REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider) ? normalizedChatProvider : preferredNewChatProvider))
-      .trim()
-      .toLowerCase();
-    if (!REMOTE_STRUCTURED_PROVIDERS.has(provider) || chatStructuredOpening || !token) return;
-    // A chat belongs to the terminal it was opened beside: the host resolves that shell's cwd, so
-    // the phone needs a worktree path only when no terminal is in view.
-    const terminalSessionId = effectiveSessionId;
-    // The worktree cwd rides along: a host that cannot resolve the terminal's shell locally (SSH,
-    // relayed) opens the chat there instead, unbound, as it did before terminal binding.
-    const createBody = terminalSessionId || resolvedWorktreeCwd
-      ? {
-          provider,
-          ...(terminalSessionId ? { terminalSessionId } : {}),
-          ...(resolvedWorktreeCwd ? { cwd: resolvedWorktreeCwd } : {}),
-          ...(preferredModelId ? { model: preferredModelId } : {}),
-          ...(preferredEffort ? { effort: preferredEffort } : {}),
-          ...(preferredPermissionMode ? { permissionMode: preferredPermissionMode } : {}),
-        }
-      : null;
-    if (!createBody) {
-      setChatStructuredError("Worktree path is not available yet.");
-      return;
-    }
-    const openContextKey = structuredChatContextKeyRef.current;
-    structuredChatOpenAbortRef.current?.abort();
-    const controller = new AbortController();
-    structuredChatOpenAbortRef.current = controller;
-    const isStillCurrent = () =>
-      !controller.signal.aborted &&
-      structuredChatOpenAbortRef.current === controller &&
-      structuredChatContextKeyRef.current === openContextKey;
-
-    setChatStructuredOpening(true);
-    setChatStructuredError(null);
-    try {
-      const transport = remoteStructuredChatTransport();
-      const targetNorm = normalizeRemoteWorktreePath(resolvedWorktreeCwd);
-      const listed = await transport({ op: "listSessions", body: {} }, controller.signal);
-      if (!isStillCurrent()) return;
-      if (listed.ok) {
-        // Only the chat opened beside THIS terminal, for this agent: any other running session
-        // of the same provider belongs to another pane, possibly in another repository.
-        const active = listed.data.find(
-          (row) =>
-            row.provider === provider &&
-            row.state === "running" &&
-            ((terminalSessionId !== null && row.terminalSessionId === terminalSessionId) ||
-              (row.terminalSessionId === undefined && normalizeRemoteWorktreePath(row.cwd) === targetNorm)),
-        );
-        if (active) {
-          setChatStructuredProvider(provider);
-          setChatStructuredSessionId(active.sessionId);
-          setChatStructuredMode(true);
-          if (initialPrompt?.trim()) {
-            await transport({ op: "turn", sessionId: active.sessionId, body: { text: initialPrompt.trim() } }, controller.signal);
-          }
-          return;
-        }
-      }
-      const created = await transport(
-        {
-          op: "createSession",
-          body: createBody,
-        },
-        controller.signal,
-      );
-      if (!isStillCurrent()) return;
-      if (created.ok) {
-        setChatStructuredProvider(provider);
-        setChatStructuredSessionId(created.data.sessionId);
-        setChatStructuredMode(true);
-        if (initialPrompt?.trim()) {
-          await transport({ op: "turn", sessionId: created.data.sessionId, body: { text: initialPrompt.trim() } }, controller.signal);
-        }
-      } else {
-        console.warn("[remote] structured chat could not start", created);
-        setChatStructuredError(userFacingError(created, { action: "start the chat" }));
-        setChatStructuredMode(false);
-      }
-    } catch (reason: unknown) {
-      if (!isStillCurrent()) return;
-      console.warn("[remote] structured chat could not start", reason);
-      setChatStructuredError(userFacingError(reason, { action: "start the chat" }));
-      setChatStructuredMode(false);
-    } finally {
-      if (structuredChatOpenAbortRef.current === controller) {
-        structuredChatOpenAbortRef.current = null;
-        setChatStructuredOpening(false);
-      }
-    }
-  }, [
-    chatStructuredOpening,
-    effectiveSessionId,
-    normalizedChatProvider,
-    preferredEffort,
-    preferredModelId,
-    preferredNewChatProvider,
-    preferredPermissionMode,
-    resolvedWorktreeCwd,
-    token,
-  ]);
-
-  // On mobile, when entering a plain-shell worktree in chat view, auto-attach any already-running
-  // structured chat session for this worktree/terminal so the user lands directly in their conversation.
-  const autoCheckedStructuredKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (desktopSidebar || viewMode !== "chat" || !supportsRemoteStructured || normalizedChatProvider || chatStructuredMode || chatStructuredOpening || !token) {
-      return;
-    }
-    const terminalSessionId = effectiveSessionId;
-    const targetNorm = normalizeRemoteWorktreePath(resolvedWorktreeCwd);
-    if (!terminalSessionId && !targetNorm) return;
-    const contextKey = structuredChatContextKeyRef.current;
-    if (autoCheckedStructuredKeyRef.current === contextKey) return;
-    autoCheckedStructuredKeyRef.current = contextKey;
-    const controller = new AbortController();
-    void remoteStructuredChatTransport()({ op: "listSessions", body: {} }, controller.signal)
-      .then((listed) => {
-        if (controller.signal.aborted || structuredChatContextKeyRef.current !== contextKey || !listed.ok) return;
-        const active =
-          listed.data.find(
-            (row) =>
-              REMOTE_STRUCTURED_PROVIDERS.has(row.provider) &&
-              row.state === "running" &&
-              terminalSessionId !== null &&
-              row.terminalSessionId === terminalSessionId,
-          ) ??
-          (targetNorm
-            ? listed.data.find(
-                (row) =>
-                  REMOTE_STRUCTURED_PROVIDERS.has(row.provider) &&
-                  row.state === "running" &&
-                  normalizeRemoteWorktreePath(row.cwd) === targetNorm,
-              )
-            : undefined);
-        if (active) {
-          setChatStructuredProvider(active.provider);
-          setChatStructuredSessionId(active.sessionId);
-          setChatStructuredMode(true);
-        }
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [
-    chatStructuredMode,
-    chatStructuredOpening,
-    desktopSidebar,
-    effectiveSessionId,
-    normalizedChatProvider,
-    resolvedWorktreeCwd,
-    supportsRemoteStructured,
-    token,
-    viewMode,
-  ]);
+  const hostSupportsAgentLaunch = chatGateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY) === true;
+  const chatHostDisplayName =
+    (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null) ||
+    activeHost?.name?.trim() ||
+    chatGateway?.machineId ||
+    "your computer";
+  const canLaunchChatOnPlainShell =
+    !desktopSidebar && !normalizedChatProvider && Boolean(model.context.workspaceId) && hostSupportsAgentLaunch;
 
   useEffect(() => referenceFollowUps.subscribe(() => {
     const target = chatTargetRef.current;
@@ -7010,7 +6916,7 @@ export const RemoteHostConnection: React.FC<{
 
   useEffect(() => {
     const target = chatReferenceTarget;
-    if (!target || !chatObservedIdle || !chatFollowUpQueue) return;
+    if (!target || !chatObservedIdle || !canDrainFollowUps) return;
     const observation = followUpIdleSeq;
     let stopped = false;
     const drain = async () => {
@@ -7075,7 +6981,7 @@ export const RemoteHostConnection: React.FC<{
       stopDraft();
       stopQueue();
     };
-  }, [chatFollowUpQueue, chatObservedIdle, chatReferenceTarget, chatTargetIsCurrent, followUpIdleSeq]);
+  }, [canDrainFollowUps, chatObservedIdle, chatReferenceTarget, chatTargetIsCurrent, followUpIdleSeq]);
 
   const payloadCapable = chatGateway?.capabilities.includes(REFERENCE_PAYLOAD_V1) === true;
   useEffect(() => {
@@ -7964,10 +7870,6 @@ export const RemoteHostConnection: React.FC<{
         ? { workspaceId: model.context.workspaceId, slug: null }
         : null;
   const canRunGitActions = e2eChannelUp && gitWorktree !== null;
-  const toggleStructuredChat = () => {
-    if (chatStructuredMode) setChatStructuredMode(false);
-    else void openRemoteStructuredChat();
-  };
   /* The route this page's traffic takes right now. A browser page served by the computer itself
      has no route to name; a browser page through the relay is locked there. */
   const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
@@ -8219,7 +8121,7 @@ export const RemoteHostConnection: React.FC<{
     </div>
   ) : null;
 
-  const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false): Promise<boolean> => {
+  const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     if (accountAcquireInFlightRef.current || pendingSelectionRef.current) return false;
     if (planLimitSuspendedRef.current) return false;
     const continuityPublication = source === "explicit" ? beginContinuityPublication() : null;
@@ -8258,6 +8160,7 @@ export const RemoteHostConnection: React.FC<{
       ...(accountOpt.attachOnly ? { attachOnly: true } : {}),
       ...(accountOpt.preferTerminal ? { preferTerminal: true } : {}),
       ...(createTerminal ? { createTerminal: true } : {}),
+      ...(launchOptions ? { launchOptions } : {}),
     };
     setCreationError(null);
 
@@ -8473,23 +8376,156 @@ export const RemoteHostConnection: React.FC<{
   /* The header names the checkout, never a pane's own title: a plain shell titles itself with
      user@host:path (a local path the phone must not show) and an agent often titles its pane with
      the repo name. Which session is open is the Sessions sheet's job. */
-  const mobileTitle =
-    chatStructuredMode
-      ? (agentDisplayNameForType(activeStructuredProvider) ?? activeStructuredProvider)
-      : checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
+  const mobileTitle = checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
   // Under the checkout the phone names its project: "main" alone is the same in every one.
   const mobileContextLabel = phoneHome
     ? workspaceDisplayLabel(model.context.workspaceId) ?? ""
     : checkoutName ?? contextName(model.context);
-  const mobileAgentType = chatStructuredMode ? activeStructuredProvider : (activeTerminalTab?.agentType ?? null);
+  const mobileAgentType = activeTerminalTab?.agentType ?? null;
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
+  const launchAgentChat = async (providerOverride?: HarnessId, initialPrompt?: string): Promise<boolean> => {
+    const { workspaceId, worktreeSlug, worktreeLabel, worktreePath } = model.context;
+    if (chatLaunchingRef.current || !token || !workspaceId) return false;
+    const agentType = harnessDescriptor(providerOverride ?? preferredNewChatProvider).id;
+    const startup = buildSessionAgentLaunchStartup({
+      agentType,
+      model: preferredModelId,
+      effort: preferredEffort,
+      permissionMode: preferredPermissionMode,
+    });
+    const trimmedPrompt = initialPrompt?.trim() ? initialPrompt.trim() : null;
+    const previousTarget = chatTargetRef.current;
+    if (trimmedPrompt !== null) {
+      if (previousTarget !== null) referenceDrafts.set(previousTarget, trimmedPrompt);
+      setChatDraftText(trimmedPrompt);
+    }
+    if (!startup) {
+      setChatLaunchFailure({
+        agentType,
+        prompt: trimmedPrompt,
+        message: `${harnessDescriptor(agentType).label} can't be started from chat.`,
+        unknownOutcome: false,
+      });
+      return false;
+    }
+
+    const owned = isAccountMode && activeMachineId && workspaceId.startsWith("ssh:")
+      ? sshOwnerTarget(sidebarSections, activeMachineId, workspaceId, worktreeSlug, worktreePath)
+      : null;
+
+    if (!owned) {
+      let gateway = chatGatewayRef.current;
+      if (gateway === null) {
+        gateway = await readChatGatewayIdentity({
+          baseUrl: chatBaseUrlRef.current,
+          token,
+          transport: activeTunnelConnection?.transport,
+        });
+        if (gateway !== null) {
+          setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
+        }
+      }
+      if (!gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
+        setChatLaunchFailure({
+          agentType,
+          prompt: trimmedPrompt,
+          message: `Update Ferryx on ${chatHostDisplayName} to start a chat`,
+          unknownOutcome: false,
+        });
+        return false;
+      }
+    }
+
+    chatLaunchingRef.current = true;
+    setChatLaunchingAgent(agentType);
+    setChatLaunchFailure(null);
+
+    const requestId = newChatRequestId();
+    const finishLaunch = () => {
+      chatLaunchingRef.current = false;
+      setChatLaunchingAgent(null);
+    };
+    const launchOptions: SelectContextLaunchOptions = {
+      startup,
+      requestId,
+      onCreatedSession: (created) => {
+        launchPendingSessionsRef.current.add(created.sessionId);
+        if (trimmedPrompt !== null) {
+          const gw = chatGatewayRef.current;
+          const resolvedEpoch = created.daemonEpoch ?? gw?.daemonEpoch ?? null;
+          if (gw?.referenceOwnerId && resolvedEpoch && !owned) {
+            const newTarget: ReferenceTargetRef = {
+              target: {
+                hostId: gw.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
+                ownerId: gw.referenceOwnerId,
+                epoch: resolvedEpoch,
+                backendSessionId: created.sessionId,
+              },
+            };
+            referenceFollowUps.admit(newTarget, trimmedPrompt, { requireExplicitIdle: true });
+            pendingLaunchDeliveryRef.current = null;
+          } else {
+            pendingLaunchDeliveryRef.current = { sessionId: created.sessionId, text: trimmedPrompt };
+          }
+          if (previousTarget !== null) referenceDrafts.set(previousTarget, "");
+          setChatDraftText("");
+        }
+        setChatLaunchFailure(null);
+      },
+      onFailure: (error) => {
+        if (trimmedPrompt !== null) {
+          if (previousTarget !== null) referenceDrafts.set(previousTarget, trimmedPrompt);
+          setChatDraftText(trimmedPrompt);
+        }
+        const unknownOutcome = error instanceof SelectionFailure && error.code === "OUTCOME_UNKNOWN";
+        setChatLaunchFailure({
+          agentType,
+          prompt: trimmedPrompt,
+          message: selectionErrorMessage(error, chatHostDisplayName),
+          unknownOutcome,
+        });
+      },
+      onSettled: finishLaunch,
+    };
+
+    if (owned) {
+      const option = sidebarRowOption(effectiveModel, owned);
+      if ((option as Partial<AccountWorktreeOption>).machineId) {
+        const handedOff = await selectAccountOption(
+          option as AccountWorktreeOption,
+          "explicit",
+          true,
+          launchOptions,
+        );
+        if (!handedOff) {
+          finishLaunch();
+          setChatLaunchFailure({
+            agentType,
+            prompt: trimmedPrompt,
+            message: `Couldn't reach ${(option as AccountWorktreeOption).machineDisplayName || "your computer"} to start a chat.`,
+            unknownOutcome: false,
+          });
+        }
+        return handedOff;
+      }
+    }
+
+    return selectContext(
+      { workspaceId, worktreeSlug, worktreeLabel, worktreePath: worktreePath ?? null },
+      true,
+      "explicit",
+      undefined,
+      launchOptions,
+    );
+  };
+  const retryLaunchAgentChat = () => {
+    if (!chatLaunchFailure || chatLaunchFailure.unknownOutcome) return;
+    const retryPrompt = chatDraftText.trim() || chatLaunchFailure.prompt || undefined;
+    void launchAgentChat(chatLaunchFailure.agentType, retryPrompt);
+  };
   const handleMobileNewChat = () => {
     setViewMode("chat");
-    if (supportsRemoteStructured) {
-      void openRemoteStructuredChat(preferredNewChatProvider);
-    } else {
-      createTerminalHere();
-    }
+    void launchAgentChat(preferredNewChatProvider);
   };
   const mobileAttention = firstWaiting
     ? {
@@ -8999,7 +9035,7 @@ export const RemoteHostConnection: React.FC<{
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
           onNewChat={phoneHome ? handleMobileNewChat : undefined}
-          newChatDisabled={chatStructuredOpening || pending !== null || !model.context.workspaceId}
+          newChatDisabled={chatLaunchingAgent !== null || pending !== null || !model.context.workspaceId}
           menuOpen={menuOpen}
           onOpenMenu={() => setMenuOpen(true)}
           hideControls={accountPreselection}
@@ -9270,112 +9306,64 @@ export const RemoteHostConnection: React.FC<{
             />
           ) : viewMode === "chat" ? renderLazy(
             <div className="flex-1 flex flex-col min-h-0 bg-chat-screen overflow-hidden">
-              {/* On phones, empty-state agent launchers live inside MobileChatWorkspace's hero
-                  instead of stacking a second top bar; keep this strip on desktop, on structured
-                  errors, or when a plain shell already has chat messages. */}
-              {supportsRemoteStructured && desktopSidebar ? (
-                <div className="flex min-h-11 items-center justify-between gap-2 border-b border-chat-border bg-chat-surface px-3 py-1.5 text-xs text-chat-foreground-secondary">
-                  <span className="min-w-0 truncate">
-                    {chatStructuredMode && chatStructuredSessionId
-                      ? `Structured chat · ${activeStructuredProvider}`
-                      : chatStructuredError
-                        ? `Structured unavailable: ${chatStructuredError}`
-                        : normalizedChatProvider
-                          ? `PTY Chat · ${normalizedChatProvider}`
-                          : "Start an agent chat in this worktree"}
-                  </span>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {!normalizedChatProvider && !chatStructuredMode ? (
-                      <>
-                        <button
-                          type="button"
-                          data-testid="remote-chat-structured-open-claude"
-                          disabled={chatStructuredOpening}
-                          onClick={() => void openRemoteStructuredChat("claude")}
-                          className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                        >
-                          {chatStructuredOpening ? "Opening…" : "Claude"}
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="remote-chat-structured-open-codex"
-                          disabled={chatStructuredOpening}
-                          onClick={() => void openRemoteStructuredChat("codex")}
-                          className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                        >
-                          {chatStructuredOpening ? "Opening…" : "Codex"}
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        data-testid="remote-chat-structured-toggle"
-                        disabled={chatStructuredOpening}
-                        onClick={toggleStructuredChat}
-                        className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                      >
-                        {chatStructuredMode
-                          ? "PTY Chat"
-                          : chatStructuredOpening
-                            ? "Opening…"
-                            : "Structured Chat"}
-                      </button>
-                    )}
-                  </div>
+              {chatLaunchingAgent !== null ? (
+                <div
+                  data-testid="remote-chat-launch-status"
+                  role="status"
+                  className="mx-3 mt-2 flex items-center gap-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground-secondary"
+                >
+                  <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
+                  <span>{`Starting ${harnessDescriptor(chatLaunchingAgent).label}...`}</span>
                 </div>
               ) : null}
-              {!desktopSidebar && chatStructuredError ? (
-                <div role="alert" className="mx-3 mt-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground-secondary">
-                  {chatStructuredError}
+              {chatLaunchFailure !== null ? (
+                <div
+                  data-testid="remote-chat-launch-error"
+                  role="alert"
+                  data-unknown-outcome={chatLaunchFailure.unknownOutcome ? "true" : undefined}
+                  className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground"
+                >
+                  <span className="min-w-0 flex-1">{chatLaunchFailure.message}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {!chatLaunchFailure.unknownOutcome ? (
+                      <button
+                        type="button"
+                        data-testid="remote-chat-launch-retry"
+                        onClick={retryLaunchAgentChat}
+                        className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        Retry
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-testid="remote-chat-launch-view-terminal"
+                      onClick={() => setViewMode("terminal")}
+                      className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      View terminal
+                    </button>
+                  </div>
                 </div>
               ) : null}
               <ChatDensityProvider value={desktopSidebar ? "desktop" : "mobile"}>
               {(() => {
-                const activeHarness = harnessDescriptor(
-                  chatStructuredMode ? activeStructuredProvider : (normalizedChatProvider || preferredNewChatProvider),
-                );
+                const activeHarness = harnessDescriptor(normalizedChatProvider || preferredNewChatProvider);
                 const effortLabel = REASONING_EFFORTS.find((e) => e.id === preferredEffort)?.label ?? "Standard";
-                const mobileHarnessTrigger = !desktopSidebar && supportsRemoteStructured ? (
+                const mobileHarnessTrigger = !desktopSidebar && Boolean(model.context.workspaceId) ? (
                   <button
                     type="button"
                     data-testid="composer-harness-trigger"
                     aria-label={`Model and reasoning (${activeHarness.label})`}
                     title={`${activeHarness.label} · ${effortLabel}`}
-                    onClick={() => {
-                      const activeId = chatStructuredMode && REMOTE_STRUCTURED_PROVIDERS.has(activeStructuredProvider)
-                        ? (activeStructuredProvider as HarnessId)
-                        : normalizedChatProvider
-                          ? harnessDescriptor(normalizedChatProvider).id
-                          : null;
-                      if (activeId) setPreferredNewChatProvider(activeId);
-                      setModelSheetOpen(true);
-                    }}
+                    onClick={() => setModelSheetOpen(true)}
                     className="inline-flex h-11 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <HarnessIcon id={activeHarness.id} className="size-4" />
                     <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
                   </button>
                 ) : undefined;
-                return chatStructuredMode && chatStructuredSessionId ? (
-                <div className="flex-1 min-h-0 flex flex-col" data-testid="remote-structured-chat-pane">
-                  <StructuredChatPane
-                    transport={structuredChatTransport}
-                    sessionId={chatStructuredSessionId}
-                    workspaceLabel={workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
-                    showHeader={desktopSidebar}
-                    headerTitle={`${activeHarness.label} · structured`}
-                    headerSubtitle={model.context.worktreeLabel ?? workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
-                    onBack={() => setSelectorOpen(true)}
-                    composerPlaceholder={`Message ${activeHarness.label}...`}
-                    harnessTrigger={mobileHarnessTrigger}
-                    minimalEmptyState={false}
-                    toolCallVisibility={paneChatPreferences.toolCallVisibility}
-                    announceLevel={paneChatPreferences.announceLevel}
-                    active={viewMode === "chat"}
-                    visible={viewMode === "chat"}
-                  />
-                </div>
-              ) : (
+                return (
               <MobileChatWorkspace
                 showHeader={desktopSidebar}
                 headerTitle={
@@ -9390,7 +9378,7 @@ export const RemoteHostConnection: React.FC<{
                 agentType={chatAgentType}
                 onBack={() => setSelectorOpen(true)}
                 messages={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode && chatPage?.availability === "scrollback"
+                  canLaunchChatOnPlainShell && chatPage?.availability === "scrollback"
                     ? []
                     : chatTranscript
                 }
@@ -9398,29 +9386,30 @@ export const RemoteHostConnection: React.FC<{
                 // (`pending-` ids) appears on a plain shell too, where the banner must stay.
                 // On mobile instant-chat-ready plain shells, hide the no-reader warning so the clean T3Code hero renders.
                 warnings={
-                  (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) ||
+                  canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
                     ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
                     : chatWarnings.map((warning) => warning === CHAT_REFRESH_WARNING ? CHAT_LOAD_WARNING : warning)
                 }
-                isRunning={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
-                    ? false
-                    : chatIsRunning
-                }
+                isRunning={canLaunchChatOnPlainShell ? false : chatIsRunning}
                 activityState={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
+                  canLaunchChatOnPlainShell
                     ? "idle"
                     : chatActivity === "working"
                       ? "thinking"
                       : "idle"
                 }
                 onSendMessage={(text) => {
-                  if (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) {
+                  if (
+                    !desktopSidebar &&
+                    !normalizedChatProvider &&
+                    model.context.workspaceId &&
+                    (hostSupportsAgentLaunch || !effectiveSessionId)
+                  ) {
                     const trimmed = text.trim();
-                    if (!trimmed || chatStructuredOpening) return false;
-                    void openRemoteStructuredChat(preferredNewChatProvider, trimmed);
-                    return true;
+                    if (!trimmed || chatLaunchingAgent !== null) return false;
+                    void launchAgentChat(preferredNewChatProvider, trimmed);
+                    return false;
                   }
                   return handleChatComposerSend(text);
                 }}
@@ -9440,7 +9429,7 @@ export const RemoteHostConnection: React.FC<{
                 pageDisclosure={
                   !desktopSidebar &&
                   ((chatPage?.availability === "scrollback" && (!normalizedChatProvider || chatTranscript.length > 0)) ||
-                    (supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode))
+                    canLaunchChatOnPlainShell)
                     ? null
                     : chatPageDisclosure
                 }
@@ -9483,7 +9472,7 @@ export const RemoteHostConnection: React.FC<{
                 }
                 composerWarningAction={chatComposerNotice === CHAT_HELD_REMOVED_NOTICE ? chatComposerNoticeAction : null}
                 composerPlaceholder={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
+                  canLaunchChatOnPlainShell
                     ? `Message ${activeHarness.label}...`
                     : chatComposerPlaceholder
                 }
@@ -9502,18 +9491,18 @@ export const RemoteHostConnection: React.FC<{
                 referenceContext={chatPartContext}
                 active={viewMode === "chat"}
                 emptyStateActions={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode ? (
+                  canLaunchChatOnPlainShell ? (
                     <button
                       type="button"
                       data-testid="remote-chat-open-model-sheet"
-                      disabled={chatStructuredOpening}
+                      disabled={chatLaunchingAgent !== null}
                       onClick={() => setModelSheetOpen(true)}
                       className="inline-flex min-h-10 items-center gap-2 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
                     >
                       <HarnessIcon id={activeHarness.id} className="size-4" />
                       <span>
-                        {chatStructuredOpening
-                          ? `Starting ${activeHarness.label}…`
+                        {chatLaunchingAgent !== null
+                          ? `Starting ${harnessDescriptor(chatLaunchingAgent).label}...`
                           : `${activeHarness.label} · ${preferredModelId ?? `${activeHarness.label} default`} · ${effortLabel}`}
                       </span>
                       <ChevronDown aria-hidden="true" className="size-3.5 text-chat-foreground-tertiary" />
@@ -9525,9 +9514,10 @@ export const RemoteHostConnection: React.FC<{
                 onSaveImage={chatImageActions.onSaveImage}
                 onCopyImage={chatImageActions.onCopyImage}
                 disabled={
-                  chatReferenceTarget !== null &&
-                  chatPrompt === null &&
-                  referenceDrafts.isUnknownHeld(chatReferenceTarget)
+                  chatLaunchingAgent !== null ||
+                  (chatReferenceTarget !== null &&
+                    chatPrompt === null &&
+                    referenceDrafts.isUnknownHeld(chatReferenceTarget))
                 }
               />
                 );
@@ -9663,15 +9653,6 @@ export const RemoteHostConnection: React.FC<{
         onOpenPreview={phoneHome ? undefined : (token ? () => setPreviewOpen(true) : undefined)}
         onOpenAppearance={phoneHome ? undefined : () => setAppearanceOpen(true)}
         onOpenChatPreferences={phoneHome ? undefined : () => setChatPreferencesOpen(true)}
-        structuredChat={
-          !phoneHome && !desktopSidebar && viewMode === "chat" && supportsRemoteStructured && (Boolean(normalizedChatProvider) || chatStructuredMode)
-            ? {
-                label: chatStructuredMode ? "Use terminal chat" : chatStructuredOpening ? "Opening…" : "Use structured chat",
-                disabled: chatStructuredOpening,
-                onSelect: toggleStructuredChat,
-              }
-            : undefined
-        }
         onGitAction={phoneHome ? undefined : canRunGitActions ? setGitAction : undefined}
         onSignOut={phoneHome ? undefined : (isAccountMode ? handleSignOut : undefined)}
         connectionLabel={
@@ -9722,28 +9703,17 @@ export const RemoteHostConnection: React.FC<{
         open={modelSheetOpen}
         onClose={() => setModelSheetOpen(false)}
         selectedHarness={preferredNewChatProvider}
-        selectedModelId={preferredModelId ?? (!chatStructuredMode ? (chatPage?.composer?.models?.current ?? null) : null)}
+        selectedModelId={preferredModelId ?? (chatPage?.composer?.models?.current ?? null)}
         selectedEffort={preferredEffort}
         selectedPermissionMode={preferredPermissionMode}
-        liveModels={
-          chatStructuredMode && chatStructuredSessionId
-            ? structuredLiveModels
-            : (chatPage?.composer?.models?.choices ?? []).map((choice) => ({
-                id: choice.id,
-                label: choice.label || choice.id,
-                efforts: [],
-              }))
-        }
-        liveHarnessId={
-          chatStructuredMode && chatStructuredSessionId
-            ? harnessDescriptor(activeStructuredProvider).id
-            : normalizedChatProvider
-              ? harnessDescriptor(normalizedChatProvider).id
-              : null
-        }
-        loadingModels={chatStructuredMode ? structuredModelsLoading : false}
+        liveModels={(chatPage?.composer?.models?.choices ?? []).map((choice) => ({
+          id: choice.id,
+          label: choice.label || choice.id,
+          efforts: choice.efforts,
+        }))}
+        liveHarnessId={normalizedChatProvider ? harnessDescriptor(normalizedChatProvider).id : null}
+        loadingModels={false}
         onSelectHarness={(nextHarness) => {
-          // Browsing harness tabs switches the viewed tab locally without spawning a session.
           setPreferredNewChatProvider(nextHarness);
           try {
             localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
@@ -9759,14 +9729,8 @@ export const RemoteHostConnection: React.FC<{
           } catch {
             // Ignore storage failures.
           }
-          if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
-            void openRemoteStructuredChat(nextHarness);
-          } else if (chatStructuredMode && chatStructuredSessionId) {
-            void remoteStructuredChatTransport()(
-              { op: "settings", sessionId: chatStructuredSessionId, body: { model: nextModelId } },
-              new AbortController().signal,
-            ).catch(() => undefined);
-          } else if (!chatStructuredMode && nextModelId && chatPage?.composer?.models) {
+          const runningHarness = normalizedChatProvider ? harnessDescriptor(normalizedChatProvider).id : null;
+          if (runningHarness === nextHarness && nextModelId && chatPage?.composer?.models) {
             applyChatControl({
               controlId: "model",
               valueId: nextModelId,
@@ -9782,12 +9746,6 @@ export const RemoteHostConnection: React.FC<{
           } catch {
             // Ignore storage failures.
           }
-          if (chatStructuredMode && chatStructuredSessionId) {
-            void remoteStructuredChatTransport()(
-              { op: "settings", sessionId: chatStructuredSessionId, body: { effort: nextEffort } },
-              new AbortController().signal,
-            ).catch(() => undefined);
-          }
         }}
         onSelectPermissionMode={(nextMode) => {
           setPreferredPermissionMode(nextMode);
@@ -9795,12 +9753,6 @@ export const RemoteHostConnection: React.FC<{
             localStorage.setItem("ferryx.mobile.preferredPermissionMode.v1", nextMode);
           } catch {
             // Ignore storage failures.
-          }
-          if (chatStructuredMode && chatStructuredSessionId) {
-            void remoteStructuredChatTransport()(
-              { op: "settings", sessionId: chatStructuredSessionId, body: { permissionMode: nextMode } },
-              new AbortController().signal,
-            ).catch(() => undefined);
           }
         }}
       />

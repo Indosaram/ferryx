@@ -151,6 +151,7 @@ function installFetch(options: {
   files?: () => unknown;
   capabilities?: Record<string, unknown>;
   sessions?: () => unknown[];
+  createSession?: (body: unknown) => { status: number; body: unknown };
   state?: () => unknown;
   fileRead?: () => { status: number; body: unknown };
 } = {}): Harness {
@@ -218,6 +219,10 @@ function installFetch(options: {
       });
     }
     if (url.includes("/api/v1/sessions")) {
+      if (method === "POST" && options.createSession) {
+        const reply = options.createSession(parsed);
+        return jsonResponse(reply.body, reply.status >= 200 && reply.status < 300, reply.status);
+      }
       return jsonResponse({ sessions: (options.sessions ?? (() => [{ sessionId: SESSION_ID, daemonEpoch: DAEMON_EPOCH, running: true }]))() });
     }
     if (url.includes("/reference-chat/") && url.includes("/history")) {
@@ -5234,5 +5239,314 @@ describe("remote answer attachments (G6 parity)", () => {
     await waitFor(() => expect(screen.queryByTestId("reference-prompt-card")).toBeNull());
     // A new question in the same pane starts with no inherited attachments.
     expect(screen.queryAllByTestId(/^reference-answer-attachment-/)).toHaveLength(0);
+  });
+});
+
+describe("phone new chat over PTY (sessionAgentLaunchV1)", () => {
+  beforeEach(() => {
+    StubWebSocket.instances = [];
+    localStorage.clear();
+    localStorage.setItem("ferryx_remote_token", "test-token");
+    vi.stubGlobal("WebSocket", StubWebSocket);
+    setWidth(390);
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it("launches a new agent pane from plain shell, waits through notStarted + trust prompt until explicit idle, and delivers first message once", async () => {
+    localStorage.setItem("ferryx.mobile.preferredHarness.v1", "claude");
+    localStorage.setItem("ferryx.mobile.preferredPermissionMode.v1", "auto-accept-edits");
+
+    const launchedSessionId = "sess-launched-claude-1";
+    let launchedActivity: string | undefined;
+    let trustPromptVisible = true;
+    let created = false;
+    const submittedBodies: unknown[] = [];
+
+    const publishState = async () => {
+      await act(async () => {
+        for (const socket of StubWebSocket.instances) {
+          if (!socket.url.includes("/events") || !socket.onmessage) continue;
+          socket.onmessage({
+            data: JSON.stringify({
+              event: "remote_active_selection_changed",
+              payload: { workspaceId: "ferryx", worktreeSlug: "main", tabId: "tab-launched" },
+            }),
+          } as MessageEvent);
+        }
+      });
+    };
+
+    const harness = installFetch({
+      capabilities: {
+        apiVersion: 1,
+        machineId: "mach-1",
+        daemonEpoch: DAEMON_EPOCH,
+        referenceOwnerId: REFERENCE_OWNER_ID,
+        platform: "linux",
+        capabilities: ["sessionAgentLaunchV1"],
+      },
+      state: () => ({
+        activeContext: {
+          ...remoteState.activeContext,
+          activeTerminal: { sessionId: SESSION_ID, title: "zsh", running: true },
+          terminalTabs: [
+            { id: "tab-shell", sessionId: SESSION_ID, label: "zsh", activityState: "idle", worktreeLabel: "main" },
+            ...(created
+              ? [
+                  {
+                    id: "tab-launched",
+                    sessionId: launchedSessionId,
+                    label: "Claude",
+                    agentType: "claude",
+                    worktreeLabel: "main",
+                    ...(launchedActivity ? { activityState: launchedActivity } : {}),
+                  },
+                ]
+              : []),
+          ],
+          activeTabId: "tab-shell",
+        },
+      }),
+      createSession: () => {
+        created = true;
+        return {
+          status: 200,
+          body: {
+            sessionId: launchedSessionId,
+            daemonEpoch: DAEMON_EPOCH,
+            workspaceId: "ferryx",
+            running: true,
+            title: "Claude",
+            agentType: "claude",
+          },
+        };
+      },
+      page: () => ({
+        source: "claude-transcript",
+        availability: "notStarted",
+        turns: [],
+        cursor: null,
+        hasMore: false,
+        generation: "gen-not-started",
+        unavailableReason: "This session has not written a turn yet.",
+        composer: null,
+      }),
+      prompt: () =>
+        trustPromptVisible
+          ? {
+              prompt: {
+                promptId: "trust-1",
+                agent: "claude",
+                kind: "approval",
+                title: "Do you trust this folder?",
+                question: "Trust folder?",
+                options: [{ label: "Yes, trust" }, { label: "No" }],
+                multiSelect: false,
+              },
+              screenRevision: "rev-trust",
+              cols: 80,
+              rows: 24,
+            }
+          : { prompt: null, screenRevision: "rev-idle", cols: 80, rows: 24 },
+      submit: () => {
+        const last = harness.calls.filter((c) => c.url.includes("/submit")).at(-1);
+        if (last) submittedBodies.push(last.body);
+        return { ok: true, data: { receipt: { requestId: "r-first", target: {}, stage: "accepted" } }, requestId: "r-first" };
+      },
+    });
+
+    render(<RemoteApp />);
+    await harness.whenCalled("/api/v1/capabilities");
+    const textarea = await screen.findByTestId("chat-composer-textarea");
+    await waitFor(() => {
+      expect(screen.getByTestId("remote-chat-open-model-sheet")).toBeInTheDocument();
+    });
+
+    const createCalled = harness.whenCalled("/api/v1/sessions", 2000, "POST");
+    fireEvent.change(textarea, { target: { value: "explain this repo" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("send-button"));
+    });
+
+    const createReq = await settleRequest(createCalled);
+    const createBody = createReq.body as {
+      requestId: string;
+      workspaceId: string;
+      startup: Record<string, unknown>;
+    };
+    expect(typeof createBody.requestId).toBe("string");
+    expect(createBody.workspaceId).toBe("ferryx");
+    expect(createBody.startup).toEqual({
+      kind: "agentLaunch",
+      agentType: "claude",
+      permissionMode: "auto-accept-edits",
+    });
+    expect("command" in createBody.startup).toBe(false);
+    expect("args" in createBody.startup).toBe(false);
+    expect("argv" in createBody.startup).toBe(false);
+
+    // Waiting on startup + trust prompt: must NOT submit yet while activity is missing or waiting.
+    await harness.whenCalled(`/reference-chat/${launchedSessionId}/prompt`);
+    expect(harness.calls.filter((c) => c.url.includes("/submit"))).toHaveLength(0);
+
+    await waitFor(() => {
+      expect(StubWebSocket.instances.some((s) => s.url.includes("/events") && s.onmessage)).toBe(true);
+    });
+    launchedActivity = "waiting";
+    await publishState();
+    expect(harness.calls.filter((c) => c.url.includes("/submit"))).toHaveLength(0);
+
+    // Trust prompt answered, explicit idle arrives -> delivers exactly once even while history is notStarted.
+    trustPromptVisible = false;
+    launchedActivity = "idle";
+    const submitCalled = harness.whenCalled(`/reference-chat/${launchedSessionId}/submit`, 2000, "POST");
+    await act(async () => {
+      for (const socket of StubWebSocket.instances) {
+        if (!socket.url.includes("/events") || !socket.onmessage) continue;
+        socket.onmessage({
+          data: JSON.stringify({
+            type: "agentPromptChanged",
+            sessionId: launchedSessionId,
+          }),
+        } as MessageEvent);
+      }
+    });
+    await publishState();
+    await settleRequest(submitCalled);
+
+    const submits = harness.calls.filter((c) => c.url.includes(`/reference-chat/${launchedSessionId}/submit`));
+    expect(submits).toHaveLength(1);
+    expect((submits[0]?.body as { params: { text: string } }).params.text).toBe("explain this repo");
+    expect(submittedBodies).toHaveLength(1);
+  });
+
+  it("keeps composer text and offers Retry and View terminal on launch failure, and never auto-resends on unknown outcome", async () => {
+    localStorage.setItem("ferryx.mobile.preferredHarness.v1", "codex");
+    let attempt = 0;
+    const harness = installFetch({
+      capabilities: {
+        apiVersion: 1,
+        machineId: "mach-1",
+        daemonEpoch: DAEMON_EPOCH,
+        referenceOwnerId: REFERENCE_OWNER_ID,
+        platform: "linux",
+        capabilities: ["sessionAgentLaunchV1"],
+      },
+      state: () => ({
+        activeContext: {
+          ...remoteState.activeContext,
+          activeTerminal: { sessionId: SESSION_ID, title: "zsh", running: true },
+          terminalTabs: [{ id: "tab-shell", sessionId: SESSION_ID, label: "zsh", activityState: "idle", worktreeLabel: "main" }],
+          activeTabId: "tab-shell",
+        },
+      }),
+      createSession: () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return {
+            status: 422,
+            body: { error: { code: "AGENT_NOT_INSTALLED", message: "codex is not installed on this computer." } },
+          };
+        }
+        return {
+          status: 409,
+          body: { error: { code: "OPERATION_OUTCOME_UNKNOWN", message: "Outcome unknown" } },
+        };
+      },
+    });
+
+    render(<RemoteApp />);
+    await harness.whenCalled("/api/v1/capabilities");
+    const textarea = await screen.findByTestId("chat-composer-textarea");
+    await waitFor(() => {
+      expect(screen.getByTestId("remote-chat-open-model-sheet")).toBeInTheDocument();
+    });
+
+    fireEvent.change(textarea, { target: { value: "keep my prompt" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("send-button"));
+    });
+
+    const errBanner = await screen.findByTestId("remote-chat-launch-error");
+    expect(errBanner).toHaveTextContent("codex is not installed on this computer.");
+    expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("keep my prompt");
+    expect(screen.getByTestId("remote-chat-launch-retry")).toBeInTheDocument();
+    expect(screen.getByTestId("remote-chat-launch-view-terminal")).toBeInTheDocument();
+
+    // Retry hits OPERATION_OUTCOME_UNKNOWN: keeps text, surfaces unknown outcome, hides Retry, no auto-resend.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("remote-chat-launch-retry"));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("remote-chat-launch-error")).toHaveAttribute("data-unknown-outcome", "true");
+    });
+    expect(screen.queryByTestId("remote-chat-launch-retry")).not.toBeInTheDocument();
+    expect(screen.getByTestId("remote-chat-launch-view-terminal")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("keep my prompt");
+    expect(harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST")).toHaveLength(2);
+  });
+
+  it("shows Update Ferryx on <host> to start a chat when sessionAgentLaunchV1 is absent", async () => {
+    const harness = installFetch({
+      capabilities: {
+        apiVersion: 1,
+        machineId: "maho-mac",
+        daemonEpoch: DAEMON_EPOCH,
+        referenceOwnerId: REFERENCE_OWNER_ID,
+        platform: "darwin",
+        capabilities: [],
+      },
+      state: () => ({
+        activeContext: {
+          ...remoteState.activeContext,
+          activeTerminal: null,
+          activeTabId: null,
+          terminalTabs: [],
+        },
+      }),
+    });
+
+    render(<RemoteApp />);
+    await harness.whenCalled("/api/v1/capabilities");
+    const textarea = await screen.findByTestId("chat-composer-textarea");
+    fireEvent.change(textarea, { target: { value: "hello" } });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("send-button"));
+    });
+
+    expect(await screen.findByTestId("remote-chat-launch-error")).toHaveTextContent(
+      "Update Ferryx on maho-mac to start a chat",
+    );
+    expect(harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST")).toHaveLength(0);
+    expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("hello");
+  });
+
+  it("changing the agent in ModelReasoningSheet updates only the next chat and never replaces a running agent session", async () => {
+    const harness = installFetch({
+      capabilities: {
+        apiVersion: 1,
+        machineId: "mach-1",
+        daemonEpoch: DAEMON_EPOCH,
+        referenceOwnerId: REFERENCE_OWNER_ID,
+        platform: "linux",
+        capabilities: ["sessionAgentLaunchV1"],
+      },
+    });
+
+    render(<RemoteApp />);
+    await harness.whenCalled("/history");
+
+    fireEvent.click(await screen.findByTestId("composer-harness-trigger"));
+    expect(await screen.findByTestId("model-reasoning-sheet")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("harness-tab-codex"));
+    fireEvent.click(screen.getByText("Codex default"));
+
+    expect(localStorage.getItem("ferryx.mobile.preferredHarness.v1")).toBe("codex");
+    expect(harness.calls.filter((c) => c.url.includes("/api/v1/sessions") && c.method === "POST")).toHaveLength(0);
   });
 });

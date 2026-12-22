@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { buildSessionAgentLaunchStartup } from "../lib/chatLaunchTypes";
+import { buildRemoteSessionCreateRequest } from "./remoteClient";
 import type { SidebarModel, SidebarProjectNode } from "../components/sidebar/sidebarModel";
 import type { AccountMachineView } from "./accountSession";
 import { resolveAccountContinuity } from "./accountContinuityRestore";
@@ -181,6 +183,43 @@ describe("external worktrees & remote chat regression contracts", () => {
     expect(
       entryMatchesWorktreeScope(parsed.inventory.entries[1], "ws-1", null, { repoRoot: "/repo/ferryx" }),
     ).toBe(false);
+  });
+
+  it("buildRemoteSessionCreateRequest encodes agentLaunch startup for root, managed, and external worktrees without client argv", () => {
+    const startup = buildSessionAgentLaunchStartup({
+      agentType: "claude",
+      model: "claude-sonnet-4-6",
+      effort: "high",
+      permissionMode: "auto-accept-edits",
+    });
+    expect(startup).not.toBeNull();
+    const externalReq = buildRemoteSessionCreateRequest({
+      requestId: "req-ext-1",
+      workspaceId: "ws-1",
+      worktreeSlug: null,
+      worktreePath: "/repo/ferryx-wt/lane-1",
+      startup: startup!,
+    });
+    expect(externalReq).toEqual({
+      requestId: "req-ext-1",
+      workspaceId: "ws-1",
+      worktree: null,
+      worktreePath: "/repo/ferryx-wt/lane-1",
+      cols: 80,
+      rows: 24,
+      inheritFromSessionId: null,
+      cwdRelative: null,
+      startup: {
+        kind: "agentLaunch",
+        agentType: "claude",
+        model: "claude-sonnet-4-6",
+        effort: "high",
+        permissionMode: "auto-accept-edits",
+      },
+    });
+    expect("command" in externalReq.startup).toBe(false);
+    expect("args" in externalReq.startup).toBe(false);
+    expect("argv" in externalReq.startup).toBe(false);
   });
 
   it("normalizes Windows verbatim (\\\\?\\), UNC, drive root, and directory casing without duplicating sidebar rows", async () => {
