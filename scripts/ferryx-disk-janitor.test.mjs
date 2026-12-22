@@ -460,3 +460,18 @@ test("a fingerprint that cannot be removed keeps its build unit, and the error i
   expect(units.map(existsSync)).toEqual([true, true, true]);
   expect(readFileSync(join(env.stateDir, "ferryx-janitor.log"), "utf8")).toContain("rm failed, nothing else pruned");
 });
+
+test("the dev and pre-rename daemon socket directories in /tmp are never candidates", async () => {
+  const env = setupJanitorEnv("sockets");
+  const tmp = join(env.root, "tmp");
+  const uid = process.getuid();
+  const dirs = [`ferryx-${uid}-dev`, `rorca-${uid}`, `rorca-${uid}-dev`].map(name => {
+    const dir = join(tmp, name);
+    mkdirSync(dir, { recursive: true });
+    makeOld(dir, 30);
+    return dir;
+  });
+  const r = await runJanitor(env, { FERRYX_JANITOR_TMP_DIR: tmp, DRY_RUN: "0" });
+  expect(r.code).toBe(0);
+  expect(dirs.map(existsSync)).toEqual([true, true, true]);
+});

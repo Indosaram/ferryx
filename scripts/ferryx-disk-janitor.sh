@@ -817,7 +817,7 @@ while read -r p; do
   printf '%s\n' "$p" >> "$tmp_cands_file"
 done < <(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -user "$(id -un)" \
   \( -name 'kfx-*' -o -name 'ferryx-*' -o -name '*-gate-*.log' -o -name 'a08-wire-*' \) \
-  ! -name "ferryx-$(id -u)" ! -name 'ferryx-build-host-locks' ! -name 'ferryx-disk-janitor.lock' ! -name 'ferryx-build-runs' \
+  ! -name "ferryx-$(id -u)" ! -name "ferryx-$(id -u)-dev" ! -name "rorca-$(id -u)*" ! -name 'ferryx-build-host-locks' ! -name 'ferryx-disk-janitor.lock' ! -name 'ferryx-build-runs' \
   -mmin "+$TMP_MIN" -print 2>/dev/null)
 
 if [ -s "$tmp_cands_file" ]; then
