@@ -1,47 +1,13 @@
 name: rd-mic-t13 measure (temporary)
-# Temporary: build once, then measure each scenario on its own runner so a lost runner costs one scenario.
+# Temporary: reuses the binaries of run 51085645821; then measure each scenario on its own runner so a lost runner costs one scenario.
 on:
   push:
     branches: [feat/rd-mic-t13]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - name: Build
-        env:
-          SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
-          CARGO_PROFILE_DEV_OPT_LEVEL: "2"
-          CARGO_PROFILE_DEV_DEBUG: "0"
-          CARGO_BUILD_JOBS: "3"
-          BF_CMD: |
-            set -euo pipefail
-            bun scripts/fetch-ffmpeg.mjs
-            export CARGO_TARGET_DIR="$PWD/src-tauri/target"
-            cargo build --manifest-path src-tauri/Cargo.toml --bin ferryx --bin ferryx-cli
-            mkdir -p qa-bin/bin qa-bin/lib
-            cp "$CARGO_TARGET_DIR/debug/ferryx" "$CARGO_TARGET_DIR/debug/ferryx-cli" qa-bin/bin/
-            cargo build --manifest-path src-tauri/Cargo.toml --no-default-features --features server --bin ferryx-relay
-            cp "$CARGO_TARGET_DIR/debug/ferryx-relay" qa-bin/bin/
-            strip qa-bin/bin/*
-            cp -a src-tauri/resources/ffmpeg/sdk/lib/*.so* qa-bin/lib/
-            tar -czf qa-bin.tar.gz qa-bin
-        run: bash scripts/farm-test/ferryx-test.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: qa-bin
-          path: qa-bin.tar.gz
-          retention-days: 7
   measure:
-    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +22,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: qa-bin
+          run-id: 51085645821
+          github-token: ${{ github.token }}
       - name: Dependencies
         run: |
           set -euo pipefail
@@ -67,6 +35,21 @@ jobs:
           sudo modprobe sch_netem || sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)"
           echo "BUN=$(command -v bun)" >> "$GITHUB_ENV"
           tar -xzf qa-bin.tar.gz
+          ls -l qa-bin/lib qa-bin/bin
+          # sudo and the testbed's clean environment drop LD_LIBRARY_PATH: register the libraries.
+          echo "$PWD/qa-bin/lib" | sudo tee /etc/ld.so.conf.d/rd-mic-qa.conf
+          sudo ldconfig
+      - name: Load check inside a namespace
+        run: |
+          set -uo pipefail
+          B="$PWD/qa-bin/bin"
+          for b in ferryx ferryx-cli ferryx-relay; do echo "LDD $b"; ldd "$B/$b" | grep -E 'not found|libav|libsw' || true; ! ldd "$B/$b" | grep -q 'not found' || exit 1; done
+          sudo ip netns add rdm-load
+          trap 'sudo ip netns del rdm-load' EXIT
+          ns() { sudo -n ip netns exec rdm-load setpriv --reuid=$(id -u) --regid=$(id -g) --init-groups env -i PATH="$PATH" HOME="$RUNNER_TEMP" "$@"; }
+          ns "$B/ferryx-cli" --version || exit 1
+          ns timeout 20 "$B/ferryx" rd-probe 2>&1 | tail -3
+          rc=${PIPESTATUS[0]}; echo "ferryx rd-probe usage exit=$rc"; [ $rc = 1 ]
       - name: Measure
         timeout-minutes: 15
         env:
@@ -79,7 +62,7 @@ jobs:
           ( while sleep 10; do echo "SAMPLE $(date -u +%T) load=$(cat /proc/loadavg) availMB=$(free -m | awk '/Mem:/{print $7}')"; done ) & s=$!
           rc=0
           sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=9G -p MemorySwapMax=1G -p CPUQuota=300% \
-            env PATH="$PATH" HOME="$HOME" USER="$USER" LD_LIBRARY_PATH="$PWD/qa-bin/lib" \
+            env PATH="$PATH" HOME="$HOME" USER="$USER" \
             timeout 600 "$BUN" scripts/qa/rd-mic-testbed.mjs --ferryx "$B/ferryx" --cli "$B/ferryx-cli" --relay-bin "$B/ferryx-relay" --out "$o" $flags 2>&1 | tee "$o/console.log" || rc=$?
           kill $s
           echo "SCENARIO $S end load=$(cat /proc/loadavg) EXIT=$rc"
