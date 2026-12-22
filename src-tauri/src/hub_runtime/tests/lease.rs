@@ -1692,11 +1692,8 @@ async fn mcp_on_a_parked_daemon_serves_only_the_default_bot() {
     ] {
         let hub_dir = tempfile::tempdir().unwrap();
         let db_path = hub_dir.path().join("hub.sqlite");
-        let role = supervisor_role_in(
-            Some(home.path().to_owned()),
-            Some(remote.path().to_owned()),
-        )
-        .await;
+        let role =
+            supervisor_role_in(Some(home.path().to_owned()), Some(remote.path().to_owned())).await;
         let (opened, refusal) =
             crate::hub_runtime::mcp::open_mcp_pool_for(&db_path, true, Some(&role)).await;
         assert_eq!(
@@ -1711,11 +1708,8 @@ async fn mcp_on_a_parked_daemon_serves_only_the_default_bot() {
     let home = hosting(Some("default"));
     let hub_dir = tempfile::tempdir().unwrap();
     let db_path = hub_dir.path().join("hub.sqlite");
-    let role = supervisor_role_in(
-        Some(home.path().to_owned()),
-        Some(remote.path().to_owned()),
-    )
-    .await;
+    let role =
+        supervisor_role_in(Some(home.path().to_owned()), Some(remote.path().to_owned())).await;
     let (opened, refusal) =
         crate::hub_runtime::mcp::open_mcp_pool_for(&db_path, false, Some(&role)).await;
     assert_eq!(refusal, None, "{role}");
