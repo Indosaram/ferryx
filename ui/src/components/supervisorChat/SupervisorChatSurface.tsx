@@ -272,10 +272,26 @@ export function SupervisorChatSurface({
           ? null
           : row,
       );
+    } else if (result.error.status === 404) {
+      // An older Ferryx has no outbox: nothing is queued there.
+      setOutbox(null);
+      setOutboxError(null);
     } else {
       setOutboxError(result.error.message);
     }
   }, [client]);
+
+  // Read again when the holder comes back: what failed while it was away must not stay on screen.
+  const holderUnavailable = Boolean(holderUnavailableReason);
+  const wasUnavailable = useRef(holderUnavailable);
+  const [reconnects, setReconnects] = useState(0);
+  useEffect(() => {
+    if (wasUnavailable.current && !holderUnavailable) {
+      setReconnects((count) => count + 1);
+      if (selectedRef.current) void reloadDetail(selectedRef.current);
+    }
+    wasUnavailable.current = holderUnavailable;
+  }, [holderUnavailable, reloadDetail]);
 
   useEffect(() => {
     void reloadThreads();
@@ -294,7 +310,7 @@ export function SupervisorChatSurface({
     return () => {
       cancelled = true;
     };
-  }, [client, reloadThreads, reloadOutbox]);
+  }, [client, reloadThreads, reloadOutbox, reconnects]);
 
   useEffect(() => {
     setDetail(null);
@@ -604,7 +620,7 @@ export function SupervisorChatSurface({
   const threadRows = (
     <>
       {threadsLoading && threads.length === 0 && !threadsError ? (
-        <div role="status" aria-label="Loading threads" className="flex flex-col gap-1.5 px-1">
+        <div role="status" aria-label="Loading threads" className={cn("flex flex-col gap-1.5", !mobile && "px-1")}>
           {[0, 1, 2].map((i) => (
             <span key={i} className="h-7 animate-pulse rounded-md bg-chat-surface-raised motion-reduce:animate-none" />
           ))}
@@ -821,7 +837,7 @@ export function SupervisorChatSurface({
                   </div>
                 </div>
               ))}
-              {outboxError && !threadsError ? (
+              {outboxError && !threadsError && !holderUnavailable ? (
                 <p role="alert" data-testid="chat-outbox-list-error" className={cn("text-chat-danger", textSm)}>
                   {outboxError}
                 </p>
@@ -858,7 +874,7 @@ export function SupervisorChatSurface({
             ) : null}
           </div>
         ) : null}
-        {harnessError && !threadsError ? (
+        {harnessError && !threadsError && !holderUnavailable ? (
           <p role="alert" data-testid="chat-harness-error" className={cn("px-1 text-chat-danger", textSm)}>
             {harnessError}
           </p>
@@ -971,7 +987,7 @@ export function SupervisorChatSurface({
       className={cn("flex h-full min-h-0 flex-col text-phone-body text-chat-foreground", className)}
     >
       {showList ? (
-        <div data-testid="chat-thread-list-panel" className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-4 pb-4 pt-2">
+        <div data-testid="chat-thread-list-panel" className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pb-4 pt-2">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-phone-title font-semibold text-chat-foreground">Chats</h3>
             <div className="flex items-center gap-1.5">
