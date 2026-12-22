@@ -3,18 +3,21 @@
 //
 //   bun scripts/qa/rd-mic-testbed.mjs --ferryx <bin> --cli <bin> --out <dir>
 //     --relay-bin <ferryx-relay>     paired hosts are reached through a relay; a local one is run
-//     [--relay-only]                 keep media on the relay (no direct UDP path)
+//     [--relay-only]                 keep everything on the relay (no direct route or media path)
 //     [--grant off]                  leave the owner's microphone grant off
 //     [--impair]                     run the harness's netem pass on the viewer's veth
 //
 // Host and viewer are separate Ferryx daemons (own runtime, data and home directories) in two
 // network namespaces joined by a veth pair this script creates, sharing one private PipeWire
-// graph with no hardware devices. The grant is set the way the owner's settings set it: a
+// graph with no hardware devices. Both sign in to one account on the local relay, so they pair
+// the way a user's own machines do, through the end-to-end encrypted tunnel remote desktop needs
+// (a PIN pairing over a relay has no attach key, and the relay's plaintext proxy refuses remote
+// desktop routes). The grant is set the way the owner's settings set it: a
 // `remoteDesktopHostSet` request on the test host's own daemon socket. Needs passwordless sudo
 // (namespaces), pipewire, wireplumber, pipewire-pulse, pipewire-alsa, pactl and Xvfb.
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -24,6 +27,7 @@ const HOST_IP = "10.77.0.1";
 const VIEWER_IP = "10.77.0.2";
 const GATEWAY_PORT = 43817;
 const RELAY_PORT = 43818;
+const RELAY_ORIGIN = `http://127.0.0.1:${RELAY_PORT}`;
 const PROTOCOL_VERSION = 6;
 
 const { values: args } = parseArgs({
@@ -54,7 +58,7 @@ if (args.forward) {
 
 async function main() {
   if (!args.ferryx || !args.cli || !args.out || !args["relay-bin"]) {
-    console.error("usage: rd-mic-testbed.mjs --ferryx <bin> --cli <bin> --out <dir> [--relay-bin <bin>] [--grant off] [--impair]");
+    console.error("usage: rd-mic-testbed.mjs --ferryx <bin> --cli <bin> --out <dir> --relay-bin <bin> [--relay-only] [--grant off] [--impair]");
     return 64;
   }
   const out = path.resolve(args.out);
@@ -93,8 +97,10 @@ async function main() {
       FERRYX_RD_STUN_SERVERS: "",
       FERRYX_MACHINE_TOKEN: "rd-mic-testbed-token",
       FERRYX_DEPLOYMENT_MODE: "selfhost",
-      // PIN pairing sends its authentication in the clear: the testbed's own relay allows it.
-      FERRYX_RELAY_REQUIRE_E2E: "0",
+      // Both instances run on one machine id: a device key would make the second sign-in take
+      // over the first one's account record.
+      FERRYX_ENROLL_DEVICE_KEY: "0",
+      ...(args["relay-only"] ? { FERRYX_DIRECT_AUTO_TRUST: "0", FERRYX_RD_DIRECT_PATH: "0" } : {}),
       RUST_LOG: "info",
     };
     const instance = async (name) => {
@@ -166,19 +172,50 @@ async function main() {
     const display = await start("xvfb", hostNs, hostEnv, ["Xvfb", "-displayfd", "1", "-screen", "0", "1280x720x24", "-nolisten", "tcp"], /^(\d+)$/m);
     hostEnv.DISPLAY = `:${display[1]}`;
 
-    let port = GATEWAY_PORT;
-    if (args["relay-bin"]) {
-      port = RELAY_PORT;
-      await start("relay", hostNs, hostEnv, [args["relay-bin"], "--port", String(RELAY_PORT), "--machine-token", shared.FERRYX_MACHINE_TOKEN], /listening|bound|ferryx-relay/i);
-    }
-    await start("host-daemon", hostNs, { ...hostEnv, ...(args["relay-bin"] ? { FERRYX_RELAY_URL: `http://127.0.0.1:${RELAY_PORT}` } : {}) }, [args.ferryx, "--daemon"], /FERRYX_DAEMON_READY/);
+    const accountDir = path.join(root, "account");
+    const mailDir = path.join(accountDir, "mail");
+    await mkdir(mailDir, { recursive: true, mode: 0o700 });
+    const relayEnv = {
+      ...hostEnv,
+      FERRYX_ACCOUNT_ORIGIN: RELAY_ORIGIN,
+      FERRYX_ACCOUNT_RELAY_ORIGIN: RELAY_ORIGIN,
+      FERRYX_ACCOUNT_DATA_DIR: accountDir,
+    };
+    await start("relay", hostNs, relayEnv, [args["relay-bin"], "--port", String(RELAY_PORT), "--machine-token", shared.FERRYX_MACHINE_TOKEN], /listening|bound|ferryx-relay/i);
+    await start("forward", viewerNs, viewerEnv, [process.execPath, path.resolve(import.meta.path), "--forward", String(RELAY_PORT)], /FORWARDING/);
+    await start("host-daemon", hostNs, { ...hostEnv, FERRYX_RELAY_URL: RELAY_ORIGIN }, [args.ferryx, "--daemon"], /FERRYX_DAEMON_READY/);
     await start("viewer-daemon", viewerNs, viewerEnv, [args.ferryx, "--daemon"], /FERRYX_DAEMON_READY/);
+
+    /** Signs an instance in with `account login`, approving the emailed link as its owner would. */
+    const signIn = async (name, ns, env) => {
+      const before = new Set(await readdir(mailDir));
+      const login = spawn("sudo", inNs(ns, env, [args.cli, "account", "login", "--email", "rd-mic@testbed.invalid", "--origin", RELAY_ORIGIN]), { stdio: ["ignore", "ignore", "pipe"] });
+      let output = "";
+      login.stderr.on("data", (chunk) => (output += chunk));
+      const signedIn = bounded(done(login, `${name} login`), `the ${name} to sign in`, 60_000).catch((error) => {
+        throw new Error(`${error.message}: ${output.replace(/Confirmation Code:.*/g, "").trim()}`);
+      });
+      const approve = async () => {
+        const link = await retryUntil(`the ${name} approval mail`, async () => {
+          const mail = (await readdir(mailDir)).find((file) => !before.has(file));
+          const url = mail && (await readFile(path.join(mailDir, mail), "utf8")).match(/http:\/\/\S+\/device\/approve\?\S+/)?.[0];
+          if (!url) throw new Error("not delivered");
+          return new URL(url);
+        });
+        // The form goes over stdin, so the one-time token never shows in a process list or log.
+        const curl = spawn("sudo", inNs(hostNs, hostEnv, ["curl", "-sS", "-f", "-o", "/dev/null", "--data", "@-", `${RELAY_ORIGIN}${link.pathname}`]), { stdio: ["pipe", "ignore", "inherit"] });
+        curl.stdin.end(link.search.slice(1));
+        await done(curl, `approving the ${name}`);
+      };
+      await Promise.all([signedIn, approve()]);
+    };
+    await signIn("host", hostNs, hostEnv);
+    await signIn("viewer", viewerNs, viewerEnv);
+
     const hostRpc = await daemon(hostEnv);
     await hostRpc({
       type: "remoteConfigure",
-      config: args["relay-bin"]
-        ? { mode: "relay", port: GATEWAY_PORT, allowControl: true, relayUrl: `http://127.0.0.1:${RELAY_PORT}` }
-        : { mode: "localNetwork", port: GATEWAY_PORT, allowControl: true },
+      config: { mode: "relay", port: GATEWAY_PORT, allowControl: true, relayUrl: RELAY_ORIGIN },
     });
     const state = await hostRpc({
       type: "remoteDesktopHostSet",
@@ -188,37 +225,27 @@ async function main() {
       allowMicrophone: args.grant !== "off",
     });
     console.log(`host grant: allowMicrophone=${state.state.allowMicrophone}`);
-    const gateway = await hostRpc({ type: "remoteGetStatus" });
-    console.log(`host gateway: ${JSON.stringify({ mode: gateway.status?.mode, port: gateway.status?.port, running: gateway.status?.isRunning, bound: gateway.status?.boundAddress, gate: gateway.status?.gateReason, relay: gateway.status?.relayConnected })}`);
-    // The gateway may listen on another port than the one asked for: forward the one it reports.
-    if (!args["relay-bin"]) port = gateway.status.port;
-    await start("forward", viewerNs, viewerEnv, [process.execPath, path.resolve(import.meta.path), "--forward", String(port)], /FORWARDING/);
-    await sudo("ip", "netns", "exec", hostNs, "ss", "-ltnp");
-    // In relay mode the daemon's relay connection is still being established here.
-    const code = await retryUntil("a pairing code", () => hostRpc({ type: "remoteCreateMachinePairingCode" }));
-    // Both the LAN gateway and the relay take the bare origin; the relay routes by the PIN.
-    const relayOrigin = `http://127.0.0.1:${port}`;
-    console.log(`pairing against ${relayOrigin} (viewer loopback, forwarded to ${HOST_IP}:${port})`);
+    await retryUntil("the host's relay connection", async () => {
+      const { status } = await hostRpc({ type: "remoteGetStatus" });
+      if (!status?.relayConnected) throw new Error(`gate=${status?.gateReason ?? "none"}`);
+    });
     const viewerRpc = await daemon(viewerEnv);
-    let paired;
-    try {
-      paired = await viewerRpc({
-        type: "pairedHostPair",
-        request: { relayOrigin, pin: code.code, displayLabel: "rd-mic-testbed" },
-      });
-    } catch (error) {
-      // What the paired client's route shape answers, without any credential.
-      const probe = `${relayOrigin}/host/probe/api/v1/capabilities`;
-      await sudo("ip", "netns", "exec", viewerNs, "curl", "-sS", "-m", "10", "-w", "\nprobe status=%{http_code}\n", "-r", "0-199", probe);
-      throw error;
-    }
-    const hostId = paired.host.hostId;
-    console.log(`paired through the relay; media ${args["relay-only"] ? "relayed" : "may go direct"}`);
+    let hostId;
+    await retryUntil("the viewer to pair with the host", async () => {
+      const { report } = await viewerRpc({ type: "pairedHostReconcile" });
+      hostId = report.paired[0] ?? hostId;
+      if (!hostId) {
+        const { hosts } = await viewerRpc({ type: "pairedHostList" });
+        hostId = hosts.find((host) => host.authStatus === "paired")?.hostId;
+      }
+      if (!hostId) throw new Error(`blocked=${report.blocked ?? "no"} skipped=${report.skipped.map(({ code }) => code).join(",") || "none"}`);
+    });
+    console.log(`paired through the account; media ${args["relay-only"] ? "relayed" : "may go direct"}`);
 
     const json = path.join(out, "harness.json");
     const harness = spawn(
       "sudo",
-      inNs(viewerNs, { ...viewerEnv, ...(args["relay-only"] ? { FERRYX_RD_DIRECT_PATH: "0" } : {}), TMPDIR: root }, [
+      inNs(viewerNs, { ...viewerEnv, TMPDIR: root }, [
         process.execPath, path.join(import.meta.dir, "rd-mic-loopback.mjs"),
         "--host", hostId, "--json", json, "--ferryx", args.ferryx, "--cli", args.cli, "--same-graph",
         ...(args.impair ? ["--netem-dev", `rdmv${id}`] : []),

@@ -83,6 +83,15 @@ impl ProbeOptions {
     }
 }
 
+/// The pane's message for a refused request plus the code behind it, which several codes share.
+fn refused(error: &crate::paired_host::client::ClientError) -> String {
+    format!(
+        "{} ({})",
+        transport::map_client_error(error).message,
+        error.code
+    )
+}
+
 fn now_unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -214,6 +223,7 @@ impl ProbeMic {
             "fecFrames": self.stats.map(|s| s.fec_frames),
             "plcFrames": self.stats.map(|s| s.plc_frames),
             "bufferedMs": self.stats.map(|s| s.buffered_ms),
+            "captureLatencyUs": self.uplink.capture_latency().as_micros() as u64,
         })
     }
 }
@@ -272,12 +282,12 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
     let body = client
         .remote_desktop_pair(&service, host.host_id.clone(), host.generation)
         .await
-        .map_err(|error| transport::map_client_error(&error).message)?;
+        .map_err(|error| refused(&error))?;
     let pairing = transport::pairing_record(&body, now_unix_ms()).map_err(|error| error.message)?;
     let first = client
         .remote_desktop_stream_with_transport(&service, host.host_id.clone(), host.generation)
         .await
-        .map_err(|error| transport::map_client_error(&error).message)?;
+        .map_err(|error| refused(&error))?;
     let route = first.transport.route().as_str();
 
     let store_dir = tempfile::tempdir().map_err(|error| error.to_string())?;

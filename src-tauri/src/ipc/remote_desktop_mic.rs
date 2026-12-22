@@ -557,6 +557,12 @@ impl RdMicUplink {
         self.reconcile(now);
     }
 
+    /// The device's capture-to-callback latency, the first part of every reported latency; zero
+    /// while the device reports none.
+    pub(crate) fn capture_latency(&self) -> Duration {
+        Duration::from_micros(u64::from(self.capture_latency_us.load(Ordering::Relaxed)))
+    }
+
     pub fn state(&self) -> RdMicState {
         let reason = self.reason();
         let level = f32::from_bits(self.level.load(Ordering::Relaxed));

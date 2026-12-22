@@ -160,7 +160,7 @@ for (const width of WIDTHS) {
         await page.evaluate(waitFor(`[...document.querySelectorAll('[data-testid="rd-mic-toggle"]')].length === 2 && [...document.querySelectorAll('[data-testid="rd-mic-toggle"]')].every((b) => !b.title.includes("not ready") && b.getAttribute("aria-pressed") === "${state.pressed}")`));
         if (state.stats) {
           // The overlay is up, and its microphone section only while the microphone is on.
-          await page.evaluate(waitFor(`document.querySelector('[data-testid="remote-desktop-stats-overlay"]') && Boolean(document.querySelector('[data-testid="remote-desktop-stats-mic"]')) === ${state.pressed}`));
+          await page.evaluate(waitFor(`!document.body.innerText.includes("Waiting for video") && document.querySelector('[data-testid="remote-desktop-stats-overlay"]') && Boolean(document.querySelector('[data-testid="remote-desktop-stats-mic"]')) === ${state.pressed}`));
         }
         const seen = await page.evaluate(probe);
         const failures = [];

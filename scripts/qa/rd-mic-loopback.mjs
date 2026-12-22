@@ -35,7 +35,9 @@ if (!args.host || !args.json) {
   process.exit(64);
 }
 
-const CHIRPS = 20;
+// One per second. A minute of them shows whether the latency grows over the run.
+const CHIRPS = 60;
+const IMPAIRED_CHIRPS = 30;
 const STEP_TIMEOUT_MS = 30_000;
 const NETEM = ["netem", "loss", "5%", "delay", "15ms", "30ms"];
 const cleanups = [];
@@ -190,7 +192,7 @@ async function play(work, name, samples, sink = "rdmic_in") {
 function hostShell() {
   const exec = (argv, options) => run(args.cli, ["exec", "--host", args.host, "-n", "--", ...argv], options);
   return async () => {
-    const uname = (await exec(["uname", "-s"], { allowFailure: true })).trim();
+    const uname = (await exec(["uname", "-s"], { allowFailure: !args["same-graph"] })).trim();
     const os = uname === "Linux" ? "linux" : uname === "Darwin" ? "macos" : "windows";
     const noise = "anoisesrc=r=48000:a=0.25:d=8";
     const commands = {
@@ -284,7 +286,12 @@ function startViewer(env) {
 async function netem(device, rule) {
   const tc = (...argv) => run(process.getuid() === 0 ? "tc" : "sudo", [...(process.getuid() === 0 ? [] : ["-n", "tc"]), ...argv]);
   await tc("qdisc", "replace", "dev", device, "root", ...rule);
-  return () => tc("qdisc", "del", "dev", device, "root").catch((error) => log(`netem removal: ${error.message}`));
+  let applied = true;
+  return async () => {
+    if (!applied) return;
+    applied = false;
+    await tc("qdisc", "del", "dev", device, "root");
+  };
 }
 
 async function main() {
@@ -303,84 +310,132 @@ async function main() {
   const viewerPorts = [/^rdmic_mic:capture_/, /^rdmic_out:monitor_FL/];
   const sources = args["same-graph"] ? [...viewerPorts, micPort] : viewerPorts;
 
+  // A later pass that fails must not cost the measurements before it.
+  const failures = [];
+  const pass = async (name, body) => {
+    try {
+      return await body();
+    } catch (error) {
+      failures.push(`${name}: ${error.message}`);
+      log(failures.at(-1));
+      return null;
+    }
+  };
+
   // Latency pass: chirps go in, come back through the host, and are timed on one clock.
+  const chirpPass = async (name, count) => {
+    const stop = await record(work, name, sources);
+    const from = Date.now();
+    await play(work, `${name}-chirps`, chirpTrain(count));
+    const until = Date.now();
+    const [sent, returned, direct] = await stop();
+    return { name, count, from, until, sent, returned, direct };
+  };
   const stopLoopback = host.start(host.commands.loopback);
   if (args["same-graph"]) {
     await graphReaches("the host loopback", async () => (await run("pw-link", ["-l"])).includes("ferryx_mic:"));
   }
-  const stopLatency = await record(work, "latency", sources);
-  const latencyFrom = Date.now();
-  await play(work, "chirps", chirpTrain(CHIRPS));
-  const latencyUntil = Date.now();
-  const [sent, returned, direct] = await stopLatency();
+  const clean = await chirpPass("latency", CHIRPS);
   await stopLoopback();
 
   // ERL pass: the host talks, the viewer stays silent; what reaches the microphone is echo.
-  const hostRecording = args["same-graph"] ? null : `rdmic-erl-${process.pid}.wav`;
-  const stopHostRecording = hostRecording ? host.start(host.commands.record(hostRecording)) : null;
-  const stopEcho = await record(work, "echo", sources);
-  await bounded(host.exec(host.commands.farEnd), "the far-end noise to finish", 60_000);
-  const echo = await stopEcho();
-  if (stopHostRecording) await stopHostRecording();
-  const residual = hostRecording ? readWav(await host.fetch(hostRecording))[0] : echo[2];
-  const coupled = echo[0];
-  // The canceller's first two seconds of adaptation are not the steady state IS-3 describes.
-  const skip = 2 * 48_000;
-  const coupledLevel = rms(coupled, skip);
-  if (coupledLevel < 1e-4) throw new Error("no coupled playback reached the viewer input; ERL is unmeasurable");
-  const erlDb = db(coupledLevel / Math.max(rms(residual, skip), 1e-6));
+  const erlDb = await pass("echo", async () => {
+    const hostRecording = args["same-graph"] ? null : `rdmic-erl-${process.pid}.wav`;
+    const stopHostRecording = hostRecording ? host.start(host.commands.record(hostRecording)) : null;
+    const stopEcho = await record(work, "echo", sources);
+    await bounded(host.exec(host.commands.farEnd), "the far-end noise to finish", 60_000);
+    const echo = await stopEcho();
+    if (stopHostRecording) await stopHostRecording();
+    const residual = hostRecording ? readWav(await host.fetch(hostRecording))[0] : echo[2];
+    const coupled = echo[0];
+    // The canceller's first two seconds of adaptation are not the steady state IS-3 describes.
+    const skip = 2 * 48_000;
+    const coupledLevel = rms(coupled, skip);
+    if (coupledLevel < 1e-4) throw new Error("no coupled playback reached the viewer input; ERL is unmeasurable");
+    return db(coupledLevel / Math.max(rms(residual, skip), 1e-6));
+  });
 
-  let impaired = null;
-  if (args["netem-dev"]) {
+  const lossy = !args["netem-dev"] ? null : await pass("impaired", async () => {
     if (!args["same-graph"]) throw new Error("the impaired pass records the host microphone and needs --same-graph");
     const clear = await netem(args["netem-dev"], NETEM);
     cleanups.push(clear);
-    const stopImpaired = await record(work, "impaired", sources);
+    const chirps = await chirpPass("impaired", IMPAIRED_CHIRPS);
+    const stopImpaired = await record(work, "impaired-gaps", sources);
     await play(work, "babble", babble(20));
-    const [, , lossy] = await stopImpaired();
+    const [, , heard] = await stopImpaired();
     // A one second jitter spike; recovery is timed from its end.
-    const spike = await netem(args["netem-dev"], ["netem", "delay", "200ms", "100ms"]);
+    const clearSpike = await netem(args["netem-dev"], ["netem", "delay", "200ms", "100ms"]);
+    cleanups.push(clearSpike);
     await play(work, "spike", babble(1));
-    await spike();
+    await clearSpike();
     const spikeEnd = Date.now();
     await play(work, "after-spike", babble(6));
-    impaired = { gap_ms_max: longestGapMs(lossy), spikeEnd };
-  }
+    return { chirps, gapMs: longestGapMs(heard), spikeEnd };
+  });
 
   const report = await viewer.finish();
-  const inPass = report.mic.latency.filter(([at]) => at >= latencyFrom && at <= latencyUntil);
-  const statsMs = percentile(inPass.map(([, us]) => us / 1000), 0.5);
-  const roundTrip = delaysMs(sent, returned, CHIRPS);
-  const downlink = report.mic.downlink.filter(([at]) => at >= latencyFrom && at <= latencyUntil);
-  const downstreamMs = (percentile(downlink.map(([, us]) => us), 0.5) ?? Number.NaN) / 1000;
-  const derived = roundTrip.map((ms) => ms - downstreamMs);
-  const uplink = args["same-graph"] ? delaysMs(sent, direct, CHIRPS) : derived;
-  if (uplink.length < CHIRPS / 2) throw new Error(`only ${uplink.length} of ${CHIRPS} chirps arrived`);
-  const p50 = percentile(uplink, 0.5);
-  if (impaired) {
-    const settled = report.mic.latency.find(([at, , buffered]) => at >= impaired.spikeEnd && buffered < 60);
-    impaired = { gap_ms_max: impaired.gap_ms_max, recovery_ms: settled ? settled[0] - impaired.spikeEnd : null };
+  /** What one chirp pass measured, next to what the host reported meanwhile. */
+  const measure = ({ name, count, from, until, sent, returned, direct }) => {
+    const during = (samples) => samples.filter(([at]) => at >= from && at <= until);
+    const median = (values) => percentile(values, 0.5);
+    const stats = during(report.mic.latency);
+    const statsMs = median(stats.map(([, us]) => us / 1000));
+    const jitterMs = median(stats.map(([, , buffered]) => buffered));
+    const captureMs = report.mic.captureLatencyUs / 1000;
+    const roundTrip = delaysMs(sent, returned, count);
+    const downstreamMs = (median(during(report.mic.downlink).map(([, us]) => us)) ?? Number.NaN) / 1000;
+    const derived = roundTrip.map((ms) => ms - downstreamMs);
+    const uplink = args["same-graph"] ? delaysMs(sent, direct, count) : derived;
+    if (uplink.length < count / 2) failures.push(`${name}: only ${uplink.length} of ${count} chirps arrived`);
+    const p50 = median(uplink);
+    const agreement = statsMs === null || p50 === null ? null : statsMs - p50;
+    const edge = Math.min(10, Math.floor(uplink.length / 2));
+    return {
+      chirps_sent: count,
+      chirps: uplink.length,
+      uplink_latency_ms: { p50: round(p50), p95: round(percentile(uplink, 0.95)), max: round(percentile(uplink, 1)) },
+      stats_samples: stats.length,
+      stats_latency_ms: round(statsMs),
+      stats_latency_delta_ms: round(agreement),
+      stats_latency_agree: agreement !== null && Math.abs(agreement) <= 10,
+      // Medians: device to callback; framing, voice processing, codec and network; the host's
+      // jitter buffer; and what only the recording sees (the sink's and recorder's own delay).
+      stages_ms: {
+        capture: round(captureMs),
+        encode_and_transit: statsMs === null ? null : round(statsMs - captureMs - jitterMs),
+        jitter_buffer: round(jitterMs),
+        beyond_stats: agreement === null ? null : round(-agreement),
+      },
+      latency_drift_ms: edge ? round(median(uplink.slice(-edge)) - median(uplink.slice(0, edge))) : null,
+      uplink_series_ms: uplink.map(round),
+      round_trip: { chirps: roundTrip.length, p50: round(median(roundTrip)), p95: round(percentile(roundTrip, 0.95)) },
+      downstream_ms: round(downstreamMs),
+      derived_uplink_ms: round(median(derived)),
+      snr_db: round(chirpSnrDb(args["same-graph"] ? direct : returned, count)),
+    };
+  };
+  let impaired = null;
+  if (lossy) {
+    const settled = report.mic.latency.find(([at, , buffered]) => at >= lossy.spikeEnd && buffered < 60);
+    impaired = {
+      ...measure(lossy.chirps),
+      gap_ms_max: lossy.gapMs,
+      recovery_ms: settled ? settled[0] - lossy.spikeEnd : null,
+    };
   }
   return {
     host_os: host.os,
     method: args["same-graph"] ? "direct-recording" : "round-trip-minus-downstream",
     route: report.route,
+    transport_final: report.transportFinal,
     direct_path: report.directPath,
-    chirps: uplink.length,
-    uplink_latency_ms: { p50: round(p50), p95: round(percentile(uplink, 0.95)) },
-    stats_latency_ms: round(statsMs),
-    stats_latency_delta_ms: statsMs === null ? null : round(statsMs - p50),
-    stats_latency_agree: statsMs !== null && Math.abs(statsMs - p50) <= 10,
-    round_trip_ms: { p50: round(percentile(roundTrip, 0.5)), p95: round(percentile(roundTrip, 0.95)) },
-    downstream_ms: round(downstreamMs),
-    derived_uplink_ms: round(percentile(derived, 0.5)),
-    latency_drift_ms: round(percentile(uplink.slice(-5), 0.5) - percentile(uplink.slice(0, 5), 0.5)),
+    ...measure(clean),
     erl_db: round(erlDb),
-    snr_db: round(chirpSnrDb(args["same-graph"] ? direct : returned, CHIRPS)),
     loss_permille: report.mic.lossPermille,
     fec_frames: report.mic.fecFrames,
     plc_frames: report.mic.plcFrames,
     impaired,
+    failures,
   };
 }
 
@@ -389,6 +444,7 @@ try {
   const result = await main();
   await writeFile(args.json, `${JSON.stringify(result, null, 2)}\n`);
   console.log(JSON.stringify(result));
+  if (result.failures.length > 0) exit = 1;
 } catch (error) {
   exit = error.exit === 2 ? 2 : 1;
   await writeFile(args.json, `${JSON.stringify({ error: error.message })}\n`);
