@@ -317,17 +317,20 @@ Claim(o) ==
     /\ IF ~Newer(o, lastSub[o.p]) \/ Recalled(o)
        THEN /\ ops' = ops \ {o}
             /\ lost' = (lost \/ (~Later(lastSub[o.p], o) /\ ~\E x \in lastWd[o.p] : Later(x, o)))
-            /\ UNCHANGED <<lastSub, lock, edge>>
+            /\ UNCHANGED <<lastSub, lock, edge, visible>>
        ELSE /\ lastSub' = [lastSub EXCEPT ![o.p] = Id(o)]
             /\ UNCHANGED lost
             /\ IF live[o.p] = o.c
                THEN /\ ops' = ops \ {o}
+                    \* The banner on screen now stands for this intent.
+                    /\ visible' = [visible EXCEPT ![o.p] = IF @ = {} THEN @
+                                   ELSE {[s |-> o.s, w |-> o.w, r |-> o.r, q |-> o.q]}]
                     /\ edge' = IF Owes(o.p, o) THEN [edge EXCEPT ![o.p].owed = "shown"] ELSE edge
                     /\ UNCHANGED lock
                ELSE /\ ops' = (ops \ {o}) \cup {[o EXCEPT !.ph = "claimed"]}
                     /\ lock' = IF DeliveryLock THEN [lock EXCEPT ![o.p] = o.s] ELSE lock
-                    /\ UNCHANGED edge
-    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lastWd, live, visible, slots, flagVars>>
+                    /\ UNCHANGED <<edge, visible>>
+    /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lastWd, live, slots, flagVars>>
 
 \* submit_fenced (Linux): the waiter slot is registered before the banner is shown.
 Register(o) ==
@@ -337,7 +340,7 @@ Register(o) ==
     /\ UNCHANGED <<envVars, coordVars, nextSeq, pseq, lost, lastSub, lastWd, live, visible, lock,
                    edge, flagVars>>
 
-\* superseded() re-check, show(), and the cancel check after show().
+\* A new banner replaces the pane's previous one (same target identifier). superseded() re-check, show(), and the cancel check after show().
 Show(o) ==
     /\ o.ph = "registered"
     /\ LET cancelled == \E x \in slots[o.p] : x.s = o.s /\ x.c
@@ -347,7 +350,7 @@ Show(o) ==
        /\ slots' = [slots EXCEPT ![o.p] = {x \in @ : x.s # o.s}]
        /\ ops' = ops \ {o}
        /\ lock' = IF DeliveryLock THEN [lock EXCEPT ![o.p] = 0] ELSE lock
-       /\ visible' = IF shown THEN [visible EXCEPT ![o.p] = @ \cup {[s |-> o.s, w |-> o.w, r |-> o.r, q |-> o.q]}] ELSE visible
+       /\ visible' = IF shown THEN [visible EXCEPT ![o.p] = {[s |-> o.s, w |-> o.w, r |-> o.r, q |-> o.q]}] ELSE visible
        /\ live' = IF shown THEN [live EXCEPT ![o.p] = o.c] ELSE live
        /\ edge' = IF shown /\ Owes(o.p, o)
                   THEN [edge EXCEPT ![o.p].owed = "shown",
