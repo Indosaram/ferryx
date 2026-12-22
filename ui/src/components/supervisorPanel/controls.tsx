@@ -225,8 +225,10 @@ export function useGraceAction<T>(graceMs: number = ACTION_GRACE_MS) {
   const queue = useCallback(
     (value: T, run: (value: T) => void) => {
       runRef.current = run;
-      setNow(Date.now());
-      setQueued({ value, deadline: Date.now() + graceMs });
+      // One clock read: a millisecond between two reads would show a 3 s grace as "4s".
+      const startedAt = Date.now();
+      setNow(startedAt);
+      setQueued({ value, deadline: startedAt + graceMs });
     },
     [graceMs],
   );
