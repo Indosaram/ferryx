@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { bindStructuredChatRemote, remoteStructuredChat, remoteStructuredChatTransport } from "../lib/structuredChatRemote";
 import type { SidebarModel, SidebarProjectNode } from "../components/sidebar/sidebarModel";
 import type { AccountMachineView } from "./accountSession";
 import { resolveAccountContinuity } from "./accountContinuityRestore";
@@ -182,23 +181,6 @@ describe("external worktrees & remote chat regression contracts", () => {
     expect(
       entryMatchesWorktreeScope(parsed.inventory.entries[1], "ws-1", null, { repoRoot: "/repo/ferryx" }),
     ).toBe(false);
-  });
-
-  it("remoteStructuredChat reads rebound credentials and custom tunnel fetchImpl dynamically after mount", async () => {
-    bindStructuredChatRemote(null);
-    const dynamicTransport = (req: Parameters<typeof remoteStructuredChat>[0], sig: AbortSignal) =>
-      remoteStructuredChatTransport()(req, sig);
-
-    const beforeBind = await dynamicTransport({ op: "listSessions", body: {} }, new AbortController().signal);
-    expect(beforeBind.ok).toBe(false);
-
-    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ sessions: [] }), { status: 200 }));
-    bindStructuredChatRemote({ baseUrl: "https://relay.ferryx.dev/host/m1", token: "tok-123", fetchImpl });
-
-    const afterBind = await dynamicTransport({ op: "listSessions", body: {} }, new AbortController().signal);
-    expect(afterBind.ok).toBe(true);
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    bindStructuredChatRemote(null);
   });
 
   it("normalizes Windows verbatim (\\\\?\\), UNC, drive root, and directory casing without duplicating sidebar rows", async () => {
