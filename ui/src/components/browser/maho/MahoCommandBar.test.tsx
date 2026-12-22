@@ -898,7 +898,7 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).toHaveBeenCalledWith("https://duckduckgo.com/?q=%ED%95%9C%EA%B8%80%20%EB%89%B4%EC%8A%A4", "current");
   });
 
-  it("lists loose command matches without preselecting them while preselecting prefix command titles", () => {
+  it("preselects the best command for loose and prefix matches so Enter runs it", () => {
     const runToggle = vi.fn();
     const runReload = vi.fn();
     render(
@@ -916,24 +916,19 @@ describe("MahoCommandBar", () => {
     );
     const field = screen.getByTestId("maho-command-bar-input");
 
-    // Loose subsequence "tsb" matches "Toggle sidebar" without preselecting it.
+    // Loose subsequence "tsb" matches only "Toggle sidebar".
     fireEvent.change(field, { target: { value: "tsb" } });
     const looseOptions = screen.getAllByRole("option");
     expect(looseOptions[0]).toHaveTextContent("Toggle sidebar");
-    expect(looseOptions[0]).toHaveAttribute("aria-selected", "false");
-    fireEvent.keyDown(field, { key: "Enter" });
-    expect(runToggle).not.toHaveBeenCalled();
-
-    // Selecting the loose match with ArrowDown and pressing Enter runs it.
-    fireEvent.keyDown(field, { key: "ArrowDown" });
-    expect(screen.getAllByRole("option")[0]).toHaveAttribute("aria-selected", "true");
+    expect(looseOptions[0]).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(field, { key: "Enter" });
     expect(runToggle).toHaveBeenCalledTimes(1);
 
-    // Purposeful title prefix "tog" preselects and runs it.
+    // Title prefix "tog".
     fireEvent.change(field, { target: { value: "tog" } });
     expect(screen.getAllByRole("option")[0]).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(field, { key: "Enter" });
     expect(runToggle).toHaveBeenCalledTimes(2);
+    expect(runReload).not.toHaveBeenCalled();
   });
 });

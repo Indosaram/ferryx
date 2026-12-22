@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Cookie, FolderOpen, Globe, Plus, RotateCcw, Trash2, X } from "lucide-react";
 
@@ -67,9 +67,10 @@ export function BrowserSection() {
   const [activeBrowsers, setActiveBrowsers] = useState<BrowserSessionSummary[]>([]);
   // Section-level failures (listing tabs, applying the default zoom) have no field of their own, so
   // they surface once at the top of the section; per-row actions (Focus) report inside their row.
-  const [actionError, setActionError] = useState<string | null>(null);
+  // One entry per action: a later success of one action must not hide that another one failed.
+  const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
   const [focusErrors, setFocusErrors] = useState<Record<string, string>>({});
-  const actionSeqRef = useRef(0);
+  const actionSeqRef = useRef<Record<string, number>>({});
   const tabActionSeqRef = useRef(0);
   const namedProfilesSupported = browserNamedProfilesSupported();
   const visibleProfiles = supportedBrowserProfiles(settings);
@@ -83,33 +84,36 @@ export function BrowserSection() {
 
   useEffect(() => setHomeDraft(settings.homePage), [settings.homePage]);
 
-  useEffect(() => {
-    const seq = ++actionSeqRef.current;
-    void listBrowsers().then(setActiveBrowsers, (error: unknown) => {
-      // An empty list asserts "no browser tabs are open"; a failed probe is not that claim.
-      setActiveBrowsers([]);
-      if (seq === actionSeqRef.current) {
-        setActionError(`List browser tabs failed: ${describeBrowserError(error, { context: "List browser tabs" })}`);
-      }
-    });
+  /** Runs one request of `action`; only the newest request of the same action sets its error. */
+  const trackAction = useCallback(async (action: string, request: () => Promise<unknown>) => {
+    const seq = (actionSeqRef.current[action] ?? 0) + 1;
+    actionSeqRef.current[action] = seq;
+    let message: string | null = null;
+    try {
+      await request();
+    } catch (error) {
+      message = `${action} failed: ${describeBrowserError(error, { context: action })}`;
+    }
+    if (seq !== actionSeqRef.current[action]) return;
+    setActionErrors(({ [action]: _previous, ...others }) => (message ? { ...others, [action]: message } : others));
   }, []);
+
+  useEffect(() => {
+    void trackAction("List browser tabs", async () => {
+      setActiveBrowsers(await listBrowsers());
+    });
+  }, [trackAction]);
 
   const update = async (patch: Partial<BrowserSettingsState>) => {
     const next = updateSettings(patch);
     if (patch.defaultZoom !== undefined) {
-      const seq = ++actionSeqRef.current;
-      try {
+      // Native browser state can disappear while a tab is closing, but a partially applied zoom
+      // must be visible instead of assumed.
+      await trackAction("Apply default zoom", async () => {
         const list = await listBrowsers();
         setActiveBrowsers(list);
         await Promise.all(list.map((browser) => setBrowserZoom(browser.browserId, next.defaultZoom / 100)));
-        if (seq === actionSeqRef.current) setActionError(null);
-      } catch (error) {
-        // Native browser state can disappear while a tab is closing, but a partially applied zoom
-        // must be visible instead of assumed.
-        if (seq === actionSeqRef.current) {
-          setActionError(`Apply default zoom failed: ${describeBrowserError(error, { context: "Apply default zoom" })}`);
-        }
-      }
+      });
     }
     return next;
   };
@@ -231,23 +235,24 @@ export function BrowserSection() {
         description="Configure navigation, link routing, browser sessions, and cookies."
       />
       <h2 id="settings-browser-heading" className="sr-only">Browser</h2>
-      {actionError ? (
+      {Object.entries(actionErrors).map(([action, message]) => (
         <div
+          key={action}
           role="alert"
           data-testid="browser-settings-error"
           className="mb-4 flex items-center justify-between gap-2 rounded border border-destructive/30 bg-destructive/10 px-2 py-1 text-[12px] text-destructive"
         >
-          <span className="min-w-0 flex-1">{actionError}</span>
+          <span className="min-w-0 flex-1">{message}</span>
           <button
             type="button"
             aria-label="Dismiss"
-            onClick={() => setActionError(null)}
+            onClick={() => setActionErrors(({ [action]: _dismissed, ...others }) => others)}
             className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
           >
             <X className="size-3" aria-hidden="true" />
           </button>
         </div>
-      ) : null}
+      ))}
       <SettingsGroup
         title="Web & Navigation"
         action={
@@ -366,20 +371,7 @@ export function BrowserSection() {
               aria-label="Remember browsing history"
               checked={settings.rememberBrowsingHistory}
               onCheckedChange={(checked) => {
-                if (!checked) {
-                  const seq = ++actionSeqRef.current;
-                  void clearAllBrowserHistory()
-                    .then(() => {
-                      if (seq === actionSeqRef.current) setActionError(null);
-                    })
-                    .catch((error: unknown) => {
-                      if (seq === actionSeqRef.current) {
-                        setActionError(
-                          `Clear browsing history failed: ${describeBrowserError(error, { context: "Clear browsing history" })}`,
-                        );
-                      }
-                    });
-                }
+                if (!checked) void trackAction("Clear browsing history", clearAllBrowserHistory);
                 void update({ rememberBrowsingHistory: checked });
               }}
             />

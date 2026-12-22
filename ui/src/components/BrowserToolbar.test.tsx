@@ -565,23 +565,27 @@ describe("BrowserToolbar", () => {
   });
 
   it("lets actionError be dismissed and blocks an older async action from clearing a newer alert", async () => {
-    let resolveOlderZoom!: (zoom: number) => void;
-    browserSystem.stepBrowserZoom.mockImplementationOnce(
-      () => new Promise<number>((resolve) => { resolveOlderZoom = resolve; }),
+    let resolveOlderBack!: () => void;
+    browserNative.goBackBrowser.mockImplementationOnce(
+      () => new Promise<undefined>((resolve) => { resolveOlderBack = () => resolve(undefined); }),
     );
     browserNative.goBackBrowser.mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "back failed" });
 
-    render(<BrowserToolbar tab={mockTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    const view = render(<BrowserToolbar tab={mockTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
 
-    fireEvent.click(screen.getByLabelText("Zoom in"));
+    fireEvent.click(screen.getByLabelText("Back"));
     fireEvent.click(screen.getByLabelText("Back"));
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Back failed: An internal browser error occurred.");
 
     await act(async () => {
-      resolveOlderZoom(1.1);
+      resolveOlderBack();
     });
+    expect(screen.getByRole("alert")).toHaveTextContent("Back failed: An internal browser error occurred.");
+
+    // A zoom the host pushes says nothing about the failed action.
+    view.rerender(<BrowserToolbar tab={{ ...mockTab, zoomFactor: 1.5 }} onNavigate={vi.fn()} onReload={vi.fn()} />);
     expect(screen.getByRole("alert")).toHaveTextContent("Back failed: An internal browser error occurred.");
 
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));

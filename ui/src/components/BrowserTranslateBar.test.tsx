@@ -238,6 +238,17 @@ describe("BrowserTranslateBar", () => {
     expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("This page is in German.");
   });
 
+  it("drops the previous page's failure as soon as the page changes", async () => {
+    page.runPageTranslation.mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "boom" });
+    const bar = (url: string) => <BrowserTranslateBar browserId="b1" url={url} loading={false} sessionReady onClose={vi.fn()} />;
+    const view = render(bar("https://example.de/a"));
+    expect(await screen.findByText(/Translation failed/)).toBeInTheDocument();
+
+    page.runPageTranslation.mockReturnValueOnce(new Promise(() => undefined));
+    view.rerender(bar("https://example.de/b"));
+    expect(screen.queryByText(/Translation failed/)).toBeNull();
+  });
+
   it("closes from its close button", async () => {
     answer({ detect: [{ phase: "idle", sourceLang: "de" }] });
     const { onClose } = await renderBar();

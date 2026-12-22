@@ -1693,8 +1693,7 @@ fn install_macos_browser_focus_monitor<R: tauri::Runtime>(
                         macos_hit_browser_guest(&browser_manager, ns_window, event)
                     {
                         // A mouse press is the user's own, never the echo of a programmatic focus.
-                        browser_manager
-                            .end_programmatic_page_focus(Some(window.label()), &browser_id);
+                        browser_manager.expect_user_page_focus(Some(window.label()), &browser_id);
                         crate::ipc::browser::note_user_page_focused(
                             &app_handle,
                             &browser_manager,

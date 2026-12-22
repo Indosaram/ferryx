@@ -425,7 +425,6 @@ export function BrowserModeCanvas({
         <div
           ref={splitRowRef}
           className="maho-canvas__panes"
-          style={{ "--maho-split-ratio": String(ratio) } as CSSProperties}
           data-testid="browser-canvas-panes"
         >
           {panes.flatMap((pane, index) => {
@@ -442,13 +441,7 @@ export function BrowserModeCanvas({
                 data-focused={isFocused ? "true" : "false"}
                 data-engine={pane.tab.engine ?? "system"}
                 data-visible="true"
-                className={`maho-canvas__pane ${
-                  panes.length === 1
-                    ? "maho-canvas__pane--single"
-                    : index === 0
-                      ? "maho-canvas__pane--primary-split"
-                      : "maho-canvas__pane--secondary"
-                }`}
+                className="maho-canvas__pane"
                 style={paneStyle(index)}
                 onPointerDownCapture={() => store.focusSplitPane(pane.tab.browserId)}
                 onFocusCapture={() => store.focusSplitPane(pane.tab.browserId)}

@@ -317,9 +317,12 @@ export function BrowserToolbar({
 
   useEffect(() => {
     showZoom(tab.zoomFactor ?? 1.0);
+  }, [showZoom, tab.browserId, tab.zoomFactor]);
+
+  useEffect(() => {
     setActionErrorState(null);
     actionLastSuccessSeqRef.current = {};
-  }, [showZoom, tab.browserId, tab.zoomFactor]);
+  }, [tab.browserId]);
 
   // The host applies the site's remembered zoom when a page loads, but that change does not
   // reach the tab's state event, so after a navigation the readout would keep the previous
@@ -389,7 +392,7 @@ export function BrowserToolbar({
   const pickElement = () => {
     if (pick.supported) pick.toggle();
   };
-  const shortcutHandlers = { onReload, goBack: handleGoBack, goForward: handleGoForward, toggleBookmark, zoomIn: handleZoomIn, zoomOut: handleZoomOut, zoomReset: handleZoomReset, showHistory: toggleHistory, pickElement };
+  const shortcutHandlers = { goBack: handleGoBack, goForward: handleGoForward, toggleBookmark, zoomIn: handleZoomIn, zoomOut: handleZoomOut, zoomReset: handleZoomReset, showHistory: toggleHistory, pickElement };
   const shortcutHandlersRef = useRef(shortcutHandlers);
   shortcutHandlersRef.current = shortcutHandlers;
   const ownsChordsRef = useRef(ownsChords);

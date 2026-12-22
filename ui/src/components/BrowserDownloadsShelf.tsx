@@ -64,10 +64,11 @@ export function isMissingFilePathError(error: unknown): boolean {
 export function useBrowserDownloads(refreshToken = 0) {
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
   const [loadErrorCode, setLoadErrorCode] = useState<string | null>(null);
+  // Apart from the read's error: a list that loads does not bring live updates back.
+  const [listenerErrorCode, setListenerErrorCode] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   // Overlapping list reads can resolve out of order; only the newest request may apply.
   const fetchSeqRef = useRef(0);
-  const lastLoadErrorSeqRef = useRef(0);
 
   // A failed read must not look like an empty registry: the failure is kept and rendered as an
   // inline row, because "no downloads" and "the list could not be read" are different states.
@@ -77,10 +78,9 @@ export function useBrowserDownloads(refreshToken = 0) {
       const records = await invoke<DownloadRecord[]>("cmd_browser_download_list");
       if (seq !== fetchSeqRef.current) return;
       setDownloads((current) => mergeDownloadRecords(current, records));
-      if (seq > lastLoadErrorSeqRef.current) setLoadErrorCode(null);
+      setLoadErrorCode(null);
     } catch (error) {
       if (seq === fetchSeqRef.current) {
-        lastLoadErrorSeqRef.current = seq;
         logBrowserError("downloads-list", error);
         setLoadErrorCode(extractBrowserErrorCode(error));
       }
@@ -116,10 +116,8 @@ export function useBrowserDownloads(refreshToken = 0) {
       })
       .catch((error: unknown) => {
         if (!disposed) {
-          const seq = ++fetchSeqRef.current;
-          lastLoadErrorSeqRef.current = seq;
           logBrowserError("downloads-listener", error);
-          setLoadErrorCode(extractBrowserErrorCode(error));
+          setListenerErrorCode(extractBrowserErrorCode(error));
         }
       });
 
@@ -138,9 +136,12 @@ export function useBrowserDownloads(refreshToken = 0) {
     });
   }, [fetchDownloads, refreshToken]);
 
-  const clearLoadError = useCallback(() => setLoadErrorCode(null), []);
+  const clearLoadError = useCallback(() => {
+    setLoadErrorCode(null);
+    setListenerErrorCode(null);
+  }, []);
 
-  return { downloads, loadErrorCode, clearLoadError, loading };
+  return { downloads, loadErrorCode: loadErrorCode ?? listenerErrorCode, clearLoadError, loading };
 }
 
 /** Cancel, pause/resume, open and reveal for download rows, with each row's last error. */

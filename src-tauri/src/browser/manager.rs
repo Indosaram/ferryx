@@ -1789,12 +1789,14 @@ impl BrowserManager {
         }
     }
 
-    /// Drops a pending programmatic-focus window for `browser_id`, for a source that knows the
-    /// focus change comes from the user (a mouse press seen by the app).
-    pub fn end_programmatic_page_focus(&self, window_label: Option<&str>, browser_id: &str) {
+    /// Prepares for a mouse press inside `browser_id`: the next focus record counts as the user's.
+    /// It drops a pending programmatic window, and also the current record, because AppKit does
+    /// not report a page focused by code (a page created shown), so the record can be stale.
+    pub fn expect_user_page_focus(&self, window_label: Option<&str>, browser_id: &str) {
         let mut bridge = self.bridge.lock();
         if let Some(entry) = bridge.page_focus.get_mut(window_label.unwrap_or_default()) {
             entry.suppressed_until.remove(browser_id);
+            entry.focused_page = None;
         }
     }
 
@@ -3448,11 +3450,18 @@ mod tests {
             start + Duration::from_millis(340),
             false,
         );
-        manager.end_programmatic_page_focus(Some("main"), "page-b");
+        manager.expect_user_page_focus(Some("main"), "page-b");
         assert!(manager.record_user_page_focus_at(
             Some("main"),
             "page-b",
             start + Duration::from_millis(100)
+        ));
+        // Code may have focused another page unreported since, so a press always reports.
+        manager.expect_user_page_focus(Some("main"), "page-b");
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(110)
         ));
         // Secondary window state stays isolated from main.
         assert!(manager.record_user_page_focus_at(

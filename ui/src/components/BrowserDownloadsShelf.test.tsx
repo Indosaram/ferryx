@@ -190,6 +190,22 @@ describe("BrowserDownloadsShelf lifecycle and events", () => {
     });
   });
 
+  it("keeps the list that loads after live updates failed to start, and the failure with it", async () => {
+    let resolveList!: (records: DownloadRecord[]) => void;
+    tauriCoreMocks.invoke.mockImplementation((cmd: string) =>
+      cmd === "cmd_browser_download_list"
+        ? new Promise<DownloadRecord[]>((resolve) => { resolveList = resolve; })
+        : Promise.resolve(undefined));
+    browserTauriMocks.onBrowserDownloadUpdated.mockRejectedValueOnce({ code: "EVENT_LISTEN_FAILED", message: "rejected" });
+
+    render(<BrowserDownloadsShelf browserId="b-1" />);
+    expect(await screen.findByTestId("downloads-load-error")).toHaveTextContent("Live updates couldn't start.");
+
+    await act(async () => resolveList([engineRecord({})]));
+    expect(screen.getByTestId("download-row-wv-1")).toBeDefined();
+    expect(screen.getByTestId("downloads-load-error")).toHaveTextContent("Live updates couldn't start.");
+  });
+
   const engineRecord = (overrides: Partial<DownloadRecord>): DownloadRecord => ({
     id: "wv-1",
     url: "https://example.com/setup.exe",

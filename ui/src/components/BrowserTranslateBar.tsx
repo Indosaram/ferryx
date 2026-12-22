@@ -152,9 +152,9 @@ export function BrowserTranslateBar({
 
   useEffect(() => {
     setSnapshot(null);
+    setErrorMessage(null);
     if (!sessionReady) {
       requestRef.current += 1;
-      setErrorMessage(null);
       return;
     }
     run({ op: "detect" });
