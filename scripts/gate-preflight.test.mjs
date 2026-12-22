@@ -680,9 +680,12 @@ test.skipIf(noCargo)("real cargo: a build that bypassed the record is noticed, a
   expect(again.err).not.toContain("Compiling");
 }, 120_000);
 
-test.skipIf(noCargo)("real cargo: the record follows a target-dir set in a cargo config", () => {
+for (const [form, config] of [
+  ["[build] target-dir", '[build]\ntarget-dir = "configured"\n'],
+  ["an inline build table", 'build = { target-dir = "configured" }\n'],
+]) test.skipIf(noCargo)(`real cargo: the record follows ${form} in a cargo config`, () => {
   const t = sharedTarget();
-  t.write(join(t.root, ".cargo/config.toml"), '[build]\ntarget-dir = "configured"\n');
+  t.write(join(t.root, ".cargo/config.toml"), config);
   const configured = { CARGO_TARGET_DIR: undefined };
   const a = t.checkout("A");
   expect(t.output(a, configured)).toBe(of("A"));
@@ -738,19 +741,15 @@ test.skipIf(noCargo)("real cargo: a compile error halfway leaves neither checkou
   }
 }, 240_000);
 
-for (const [name, flag] of [
-  ["--config build.target-dir", root => `--config 'build.target-dir="${root}/flagged"'`],
-  ["an inline build table", root => `--config 'build = { target-dir = "${root}/flagged" }'`],
-]) {
-  test.skipIf(noCargo)(`real cargo: the record follows ${name}`, () => {
-    const t = sharedTarget();
-    const command = `run -q ${flag(t.root)}`;
-    const env = { CARGO_TARGET_DIR: undefined };
-    const a = t.checkout("A");
-    expect(t.recorded(a, command, env).out).toBe(of("A"));
-    const b = t.checkout("B", { old: true });
-    expect(t.recorded(b, command, env).out).toBe(of("B"));
-    expect(t.recorded(a, command, env).out).toBe(of("A"));
-    expect(existsSync(join(t.root, "flagged/.fx-checkout.src-tauri"))).toBe(true);
-  }, 120_000);
-}
+// cargo itself refuses an inline table on --config, so that form only occurs in a config file.
+test.skipIf(noCargo)("real cargo: the record follows --config build.target-dir", () => {
+  const t = sharedTarget();
+  const command = `run -q --config 'build.target-dir="${t.root}/flagged"'`;
+  const env = { CARGO_TARGET_DIR: undefined };
+  const a = t.checkout("A");
+  expect(t.recorded(a, command, env).out).toBe(of("A"));
+  const b = t.checkout("B", { old: true });
+  expect(t.recorded(b, command, env).out).toBe(of("B"));
+  expect(t.recorded(a, command, env).out).toBe(of("A"));
+  expect(existsSync(join(t.root, "flagged/.fx-checkout.src-tauri"))).toBe(true);
+}, 120_000);
