@@ -1179,7 +1179,10 @@ fn watch_worker_mic(
                     Some(status) => {
                         failures = 0;
                         wait = if status.sessions.is_empty()
-                            && status.mic.as_ref().is_none_or(|mic| mic.active_guests.is_empty())
+                            && status
+                                .mic
+                                .as_ref()
+                                .is_none_or(|mic| mic.active_guests.is_empty())
                         {
                             WORKER_MIC_IDLE_INTERVAL
                         } else {
@@ -2251,10 +2254,8 @@ mod tests {
         let endpoint = Arc::new(Mutex::new(Some(server.endpoint())));
         let fail_once = Arc::new(AtomicBool::new(false));
         let local_hub = Arc::new(fake_mic_hub(sink_state()));
-        let host = RemoteDesktopHost::with_mic_hub(
-            Some(dir.path().to_path_buf()),
-            Arc::clone(&local_hub),
-        );
+        let host =
+            RemoteDesktopHost::with_mic_hub(Some(dir.path().to_path_buf()), Arc::clone(&local_hub));
         let (probe_endpoint, probe_fail) = (Arc::clone(&endpoint), Arc::clone(&fail_once));
         let (failed, saw_failure) = std::sync::mpsc::channel();
         host.set_test_worker_control_probe(Arc::new(move || {
