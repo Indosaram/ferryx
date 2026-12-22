@@ -1269,6 +1269,15 @@ function selectLocalWorkspacesAttention(
     const tabBySessionId = new Map<string, WorkspaceTab>();
     const allTabs: WorkspaceTab[] = [];
     const tabsWithActivity = new Set<string>();
+    const resolveRefBackendId = (sid: string, raw: string | null | undefined): string | null => {
+      const published = publishableBackendSessionId(raw);
+      if (!published) return null;
+      if (isPairedProxySessionId(published) && sid.startsWith("layout-sync:")) {
+        const remoteId = sid.slice("layout-sync:".length);
+        if (remoteId) return remoteId;
+      }
+      return published;
+    };
     for (const ownerLayout of [wsState.layout, ...Object.values(wsState.worktreeLayouts ?? {})]) {
       if (!ownerLayout) continue;
       for (const tab of ownerLayout.tabs ?? []) {
@@ -1278,14 +1287,14 @@ function selectLocalWorkspacesAttention(
         for (const sid of leafSessionIds) {
           if (sid && !tabBySessionId.has(sid)) tabBySessionId.set(sid, tab);
           if (sid) {
-            const backendId = publishableBackendSessionId(wsState.sessions?.[sid]?.backendSessionId);
+            const backendId = resolveRefBackendId(sid, wsState.sessions?.[sid]?.backendSessionId);
             const hasDaemonStatus = Boolean(backendId && views.sessionStatus.sessionsByRef.has(`${hostId}:${backendId}`));
             if (wsState.activityBySessionId?.[sid] || hasDaemonStatus) tabsWithActivity.add(tab.id);
           }
         }
         if ("sessionId" in tab && tab.sessionId) {
           if (!tabBySessionId.has(tab.sessionId)) tabBySessionId.set(tab.sessionId, tab);
-          const backendId = publishableBackendSessionId(wsState.sessions?.[tab.sessionId]?.backendSessionId);
+          const backendId = resolveRefBackendId(tab.sessionId, wsState.sessions?.[tab.sessionId]?.backendSessionId);
           const hasDaemonStatus = Boolean(backendId && views.sessionStatus.sessionsByRef.has(`${hostId}:${backendId}`));
           if (wsState.activityBySessionId?.[tab.sessionId] || hasDaemonStatus) tabsWithActivity.add(tab.id);
         }
@@ -1298,7 +1307,7 @@ function selectLocalWorkspacesAttention(
       const tab = tabBySessionId.get(sessionId);
       const worktreePath = session.worktreePath ?? session.cwd ?? null;
       const worktree = worktreePath ? worktreesByPath.get(worktreePath) : undefined;
-      const backendSessionId = publishableBackendSessionId(session.backendSessionId) ?? null;
+      const backendSessionId = resolveRefBackendId(sessionId, session.backendSessionId);
       const sessionRef = backendSessionId ? `${hostId}:${backendSessionId}` : null;
       const daemonTitle = sessionRef ? views.sessionStatus.sessionsByRef.get(sessionRef)?.title?.trim() || undefined : undefined;
       const title = (wsState.activityBySessionId?.[sessionId]?.title?.trim() || undefined)

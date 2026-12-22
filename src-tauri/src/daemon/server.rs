@@ -5965,7 +5965,10 @@ impl DaemonServer {
                                     break;
                                 }
                             }
-                            if panel.lock().moved(&observation) {
+                            if !crate::terminal::paired_runtime::Runtime::owns(
+                                &observation.session_id,
+                            ) && panel.lock().moved(&observation)
+                            {
                                 if let Some(state) = panel_state.upgrade() {
                                     tokio::spawn(relay_panel_session(
                                         state,

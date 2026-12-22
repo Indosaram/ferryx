@@ -1231,7 +1231,16 @@ async fn dispatch_with_runtime(
 ) -> Result<serde_json::Value, ScopeError> {
     match op {
         AgentControlOp::List => {
-            let ids = state.session_backend.list_sessions().await;
+            // Paired-host proxy sessions (`daemon-session:*`) mirror panes owned by another
+            // machine that already reports them in the fleet under its own host id; listing
+            // proxies here would surface every paired pane twice in the panel and Inbox.
+            let ids: Vec<String> = state
+                .session_backend
+                .list_sessions()
+                .await
+                .into_iter()
+                .filter(|id| !crate::terminal::paired_runtime::Runtime::owns(id))
+                .collect();
             let entries: Vec<serde_json::Value> = stream::iter(ids)
                 .map(|id| async move {
                     match observe_with_line(state, &id).await {
@@ -5691,6 +5700,29 @@ mod tests {
         .await
         .expect("read");
         assert!(read["session"].get("lastAssistantLine").is_some(), "{read}");
+    }
+
+    #[tokio::test]
+    async fn list_excludes_paired_proxy_sessions() {
+        let proxy_id = "daemon-session:paired-proxy-1";
+        let (_proxy_backend, proxy_state) = pane(proxy_id, CLAUDE_APPROVAL);
+        let listed_proxy = handle(&proxy_state, AgentControlOp::List)
+            .await
+            .expect("list");
+        let proxy_sessions = listed_proxy["sessions"].as_array().expect("sessions array");
+        assert!(
+            proxy_sessions.is_empty(),
+            "paired proxy sessions must not appear in local AgentControlOp::List: {listed_proxy}"
+        );
+
+        let local_id = "local-pane-1";
+        let (_local_backend, local_state) = pane(local_id, CLAUDE_APPROVAL);
+        let listed_local = handle(&local_state, AgentControlOp::List)
+            .await
+            .expect("list");
+        let local_sessions = listed_local["sessions"].as_array().expect("sessions array");
+        assert_eq!(local_sessions.len(), 1, "{listed_local}");
+        assert_eq!(local_sessions[0]["sessionId"], local_id);
     }
 
     fn reading(

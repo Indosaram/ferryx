@@ -139,4 +139,163 @@ describe("unified attention projection", () => {
     expect(shelves.stage.map((i) => i.key)).toEqual(["tool-1", "tool-2", "expired-snooze"]);
     expect(shelves.center.map((i) => i.key)).toEqual(["snoozed-1", "finished-1", "chatty-1", "muted-1"]);
   });
+
+  it("does not emit a duplicate Bell item when a non-primary split pane in the same tab is in Inbox", () => {
+    const completed = {
+      ...panelSnapshotFixture.sessions[0]!,
+      sessionRef: "local:pane-2",
+      hostId: "local",
+      state: "idle" as const,
+      pendingPrompt: null,
+      completedAtMs: 1_000,
+      lastSeenAtMs: null,
+      attention: {
+        axes: { demand: "none" as const, activity: "stopped" as const, completion: "reported" as const, read: "unread" as const, ownership: "owner" as const },
+        group: "unread" as const,
+      },
+    };
+    const items = selectUnifiedInboxItems({
+      snapshot: { ...emptyPanelSnapshot(), sessions: [completed] },
+      nowMs: 2_000,
+      workspaces: [{
+        workspaceId: "ferryx",
+        hostId: "local",
+        locationLabel: "ferryx / main",
+        sessions: [
+          { sessionId: "s-1", sessionRef: "local:pane-1", backendSessionId: "pane-1", tabId: "tab-split", title: "Shell" },
+          { sessionId: "s-2", sessionRef: "local:pane-2", backendSessionId: "pane-2", tabId: "tab-split", title: "Agent" },
+        ],
+        activityBySessionId: {
+          "s-2": { state: "done", title: "Agent", isAgent: true, completedAtMs: 1_000 },
+        },
+        tabs: [
+          { id: "tab-split", sessionId: "s-1", title: "Split tab", unread: true, bellEpisodeId: "bell:ferryx:tab-split:1", bellAtMs: 1_500 },
+        ],
+      }],
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ key: "local:pane-2", kind: "completed", tabId: "tab-split" });
+  });
+
+  it("does not let a newer Bell replace or duplicate a fleet session on the same tab or peer window", () => {
+    const completed = {
+      ...panelSnapshotFixture.sessions[0]!,
+      sessionRef: "local:pane-1",
+      hostId: "local",
+      state: "idle" as const,
+      pendingPrompt: null,
+      completedAtMs: 1_000,
+      lastSeenAtMs: null,
+      attention: {
+        axes: { demand: "none" as const, activity: "stopped" as const, completion: "reported" as const, read: "unread" as const, ownership: "owner" as const },
+        group: "unread" as const,
+      },
+    };
+    const peerBell: UnifiedInboxItem = {
+      key: "ferryx:tab-1",
+      kind: "bell",
+      sessionRef: null,
+      backendSessionId: null,
+      workspaceId: "ferryx",
+      sessionId: "s-other",
+      tabId: "tab-1",
+      worktreePath: null,
+      title: "Terminal bell",
+      locationLabel: "ferryx / main",
+      hostLabel: null,
+      reason: null,
+      returnAtMs: 5_000,
+      episodeId: "bell:ferryx:tab-1:1",
+      promptId: null,
+      decision: null,
+    };
+    const items = selectUnifiedInboxItems({
+      snapshot: { ...emptyPanelSnapshot(), sessions: [completed] },
+      nowMs: 6_000,
+      workspaces: [{
+        workspaceId: "ferryx",
+        hostId: "local",
+        locationLabel: "ferryx / main",
+        sessions: [
+          { sessionId: "s-1", sessionRef: "local:pane-1", backendSessionId: "pane-1", tabId: "tab-1", title: "Agent" },
+        ],
+        tabs: [
+          { id: "tab-1", sessionId: "s-1", title: "Agent", unread: true, bellEpisodeId: "bell:ferryx:tab-1:2", bellAtMs: 5_500 },
+        ],
+      }],
+      peerWindowItems: [peerBell],
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ key: "local:pane-1", kind: "completed" });
+  });
+
+  it("merges legacy relay host URLs and missing sessionRefs for the same backend session without merging distinct machines", () => {
+    const machineA = "https://relay.ferryx.dev/host/machine-a";
+    const legacyMachineA = "https://relay.checka.cc/host/machine-a";
+    const machineB = "https://relay.ferryx.dev/host/machine-b";
+    const baseWaiting = panelSnapshotFixture.sessions[0]!;
+    const snapshot = {
+      ...emptyPanelSnapshot(),
+      sessions: [
+        { ...baseWaiting, sessionRef: `${machineA}:sess-1`, hostId: machineA, hostLabel: "Host A" },
+        { ...baseWaiting, sessionRef: `${machineB}:sess-1`, hostId: machineB, hostLabel: "Host B" },
+      ],
+    };
+    const items = selectUnifiedInboxItems({
+      snapshot,
+      nowMs: 1_000,
+      workspaces: [{
+        workspaceId: "daemon:legacy-a",
+        hostId: legacyMachineA,
+        hostLabel: "Host A",
+        locationLabel: "repo / main",
+        sessions: [
+          { sessionId: "pane-a", sessionRef: `${legacyMachineA}:sess-1`, backendSessionId: "sess-1", tabId: "tab-a", title: "Repo A" },
+        ],
+        activityBySessionId: {
+          "pane-a": { state: "waiting", title: "Repo A", isAgent: true },
+        },
+      }],
+    });
+    expect(items).toHaveLength(2);
+    expect(items.map((item) => item.key).sort()).toEqual([`${machineA}:sess-1`, `${machineB}:sess-1`]);
+    const mergedA = items.find((item) => item.key === `${machineA}:sess-1`);
+    expect(mergedA).toMatchObject({ workspaceId: "daemon:legacy-a", sessionId: "pane-a", tabId: "tab-a" });
+  });
+
+  it("suppresses a duplicate local paired-proxy row when the owning host's fleet is live", () => {
+    const remoteHost = "https://relay.ferryx.dev/host/machine-remote";
+    const remoteCompleted = {
+      ...panelSnapshotFixture.sessions[0]!,
+      sessionRef: `${remoteHost}:real-remote-uuid`,
+      hostId: remoteHost,
+      hostLabel: "Remote Mac",
+      state: "idle" as const,
+      pendingPrompt: null,
+      completedAtMs: 2_000,
+      lastSeenAtMs: null,
+      attention: {
+        axes: { demand: "none" as const, activity: "stopped" as const, completion: "reported" as const, read: "unread" as const, ownership: "owner" as const },
+        group: "unread" as const,
+      },
+    };
+    const items = selectUnifiedInboxItems({
+      snapshot: { ...emptyPanelSnapshot(), sessions: [remoteCompleted] },
+      nowMs: 3_000,
+      workspaces: [{
+        workspaceId: "daemon:remote-proj",
+        hostId: remoteHost,
+        hostLabel: "Remote Mac",
+        locationLabel: "daas / main",
+        sessions: [
+          { sessionId: "pane-proxy", sessionRef: `${remoteHost}:daemon-session:deadbeef`, backendSessionId: "daemon-session:deadbeef", tabId: "tab-p", title: "daas" },
+        ],
+        activityBySessionId: {
+          "pane-proxy": { state: "done", title: "daas", isAgent: true, completedAtMs: 2_000 },
+        },
+      }],
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ key: `${remoteHost}:real-remote-uuid`, kind: "completed" });
+  });
 });
