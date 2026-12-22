@@ -1,7 +1,7 @@
 //! Bot management through the daemon's own request path (plan per-supervisor-lease todo 7).
 use super::*;
-use crate::daemon::supervisor_peer::PeerOrigin;
 use crate::daemon::supervisor_lease_client::{LeaseClientConfig, LeaseTransport};
+use crate::daemon::supervisor_peer::PeerOrigin;
 use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
 use crate::remote::protocol::{SupervisorBotDelete, SupervisorBotOutcome, SupervisorBotRequest};
 use crate::remote::relay_server::tests::RelayMachine;
