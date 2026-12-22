@@ -599,7 +599,10 @@ async fn a_claim_another_machine_makes_between_two_groups_survives_the_release()
         &relay,
         HOLDER,
         &bot,
-        &[(BOT, "xoxb-holder"), ("DISCORD_BOT_TOKEN", "discord-holder")],
+        &[
+            (BOT, "xoxb-holder"),
+            ("DISCORD_BOT_TOKEN", "discord-holder"),
+        ],
     );
     let standby = Host::new(&relay, STANDBY, &bot, &[]);
     let saving = async {
