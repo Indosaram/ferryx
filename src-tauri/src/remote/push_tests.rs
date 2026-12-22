@@ -1868,7 +1868,9 @@ async fn an_older_panel_frame_does_not_withdraw_the_newer_frames_held_push() {
     let dir = tempfile::tempdir().unwrap();
     let state = gateway(dir.path());
     let now = Instant::now();
-    state.decision_gate.admit("mac:first", "p1", false, false, now);
+    state
+        .decision_gate
+        .admit("mac:first", "p1", false, false, now);
     state.decision_gate.admit("mac:s2", "p2", false, false, now);
     let frame = |stamp: i64, group: &str, demand: &str, activity: &str| {
         serde_json::json!({"type": "panel.session", "sessionRef": "mac:s2", "session": {

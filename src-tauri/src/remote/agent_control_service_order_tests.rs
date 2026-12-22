@@ -13,13 +13,15 @@ impl crate::remote::backend::RemoteSessionBackend for GatedPane {
     fn acknowledge_agent_outcome<'a>(
         &'a self,
         _session_id: &'a str,
-    ) -> futures_util::future::BoxFuture<'a, Result<(), crate::remote::backend::OutcomeAckError>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<(), crate::remote::backend::OutcomeAckError>>
+    {
         Box::pin(async { Ok(()) })
     }
 
     fn list_sessions(&self) -> futures_util::future::BoxFuture<'_, Vec<String>> {
         Box::pin(async move {
-            if self.attached.load(Ordering::SeqCst) && self.gate_next_list.swap(false, Ordering::SeqCst)
+            if self.attached.load(Ordering::SeqCst)
+                && self.gate_next_list.swap(false, Ordering::SeqCst)
             {
                 self.entered.add_permits(1);
                 self.release.acquire().await.expect("release").forget();
@@ -51,7 +53,8 @@ impl crate::remote::backend::RemoteSessionBackend for GatedPane {
         &'a self,
         _session_id: &'a str,
         _after_sequence: Option<u64>,
-    ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::terminal::SessionAttachment, String>>
+    {
         let (sequence, screen) = self.screen.lock().clone();
         self.attached.store(true, Ordering::SeqCst);
         Box::pin(async move {
@@ -108,7 +111,8 @@ async fn a_stalled_older_read_never_takes_a_newer_stamp() {
     let pane = Arc::new(GatedPane {
         screen: parking_lot::Mutex::new((
             1,
-            b"\x1b]0;OmO - orca-lite\x07> refactor\r\n\r\n  Thinking...\r\n  esc to interrupt".to_vec(),
+            b"\x1b]0;OmO - orca-lite\x07> refactor\r\n\r\n  Thinking...\r\n  esc to interrupt"
+                .to_vec(),
         )),
         gate_next_list: std::sync::atomic::AtomicBool::new(true),
         attached: std::sync::atomic::AtomicBool::new(false),
@@ -153,7 +157,10 @@ async fn a_stalled_older_read_never_takes_a_newer_stamp() {
     let older = older.await.expect("join older");
     let newer = newer.await.expect("join newer");
     assert!(pane.attached.load(Ordering::SeqCst));
-    assert_ne!(older["state"], newer["state"], "the two reads saw different screens");
+    assert_ne!(
+        older["state"], newer["state"],
+        "the two reads saw different screens"
+    );
     assert!(
         older["observedAt"].as_i64() < newer["observedAt"].as_i64(),
         "older {older} newer {newer}"

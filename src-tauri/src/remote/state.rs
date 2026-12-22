@@ -826,7 +826,8 @@ pub struct RemoteGatewayState {
     panel_push_started: std::sync::atomic::AtomicBool,
     /// Per session ref, the stamp of the newest `panel.session` frame fed to phone push. Its
     /// lock keeps one session's frames from overtaking each other.
-    panel_frame_order: parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<i64>>>>,
+    panel_frame_order:
+        parking_lot::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<i64>>>>,
     #[cfg(test)]
     pub(crate) machine_owned_override: MachineOwnedOverride,
     pub workspace_registry: WorkspaceRegistry,
