@@ -441,9 +441,9 @@ impl RemoteDesktopHost {
                 mic.sink = mic_sink(sink);
             }
             self.talkers
-                .publish(Some(worker_mic.active_guests.clone()), false);
+                .publish(Some(worker_mic.active_guests.clone()), None);
         } else {
-            self.talkers.publish(Some(Vec::new()), false);
+            self.talkers.publish(Some(Vec::new()), None);
         }
         mic.active_guests = self.talkers.names();
         RdHostState {
@@ -1117,8 +1117,8 @@ const WORKER_MIC_FAILURES: u32 = 3;
 struct MicTalkers {
     hub: std::sync::Weak<MicMixerHub>,
     sink: Arc<RwLock<Option<RdEventSink>>>,
-    /// What the worker last said, and what was last reported.
-    state: Mutex<(Vec<String>, Vec<String>)>,
+    /// The worker's last guests, then the guests and in-process sink state last reported.
+    state: Mutex<(Vec<String>, Vec<String>, Option<MicSinkState>)>,
 }
 
 impl MicTalkers {
@@ -1140,26 +1140,26 @@ impl MicTalkers {
         self.merge(&self.state.lock().0)
     }
 
-    /// Records the worker's guests if given. `rd-host-mic` goes out only when the merged list
-    /// changed; `force` still tells Settings to re-read after a sink change.
-    fn publish(&self, worker: Option<Vec<String>>, force: bool) {
+    /// Records the worker's guests if given, then reports when the merged list or the given
+    /// in-process sink state changed. Settings re-reads on `rd-host-mic`, so a sink change
+    /// has to send it too; a repeat of the same list and sink sends nothing.
+    fn publish(&self, worker: Option<Vec<String>>, sink_state: Option<MicSinkState>) {
         // Held across the sends, so two reporters cannot deliver out of order.
         let mut state = self.state.lock();
         if let Some(worker) = worker {
             state.0 = worker;
         }
         let names = self.merge(&state.0);
-        if !force && names == state.1 {
+        if names == state.1 && sink_state.is_none_or(|now| state.2 == Some(now)) {
             return;
         }
         let Some(sink) = self.sink.read().clone() else {
             return;
         };
-        if names != state.1 {
-            sink(MIC_EVENT, serde_json::json!({ "activeGuests": names }));
-            state.1 = names;
-        }
+        sink(MIC_EVENT, serde_json::json!({ "activeGuests": names }));
         sink(STATE_CHANGED_EVENT, serde_json::json!({}));
+        state.1 = names;
+        state.2 = sink_state.or(state.2);
     }
 }
 
@@ -1191,13 +1191,13 @@ fn watch_worker_mic(
                             WORKER_MIC_INTERVAL
                         };
                         let guests = status.mic.map(|mic| mic.active_guests);
-                        talkers.publish(Some(guests.unwrap_or_default()), false);
+                        talkers.publish(Some(guests.unwrap_or_default()), None);
                     }
                     None => {
                         failures = failures.saturating_add(1);
                         if failures >= WORKER_MIC_FAILURES {
                             wait = WORKER_MIC_IDLE_INTERVAL;
-                            talkers.publish(Some(Vec::new()), false);
+                            talkers.publish(Some(Vec::new()), None);
                         }
                     }
                 }
@@ -1221,7 +1221,11 @@ fn install_mic_listener(hub: &Arc<MicMixerHub>, talkers: Arc<MicTalkers>) {
                     while rx.recv().is_ok() {
                         // Coalesce a burst into one report of the latest state.
                         while rx.try_recv().is_ok() {}
-                        talkers.publish(None, true);
+                        let Some(sink_state) = talkers.hub.upgrade().map(|hub| hub.sink_state())
+                        else {
+                            return;
+                        };
+                        talkers.publish(None, Some(sink_state));
                     }
                 });
             if let Err(error) = spawned {
