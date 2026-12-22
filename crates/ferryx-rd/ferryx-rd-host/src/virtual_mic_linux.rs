@@ -21,15 +21,11 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::virtual_mic::{
     samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
-    MIC_SAMPLE_RATE,
+    MIC_SAMPLE_RATE, RING_SAMPLES,
 };
 
 pub const NODE_NAME: &str = "ferryx_mic";
 pub const NODE_DESCRIPTION: &str = "Ferryx Microphone";
-/// Room for PipeWire's largest default cycle (8192) plus what builds up around
-/// it, so only a stopped callback ever fills it. Capacity only: every cycle
-/// trims the backlog to what it needs.
-const RING_SAMPLES: usize = 8192 + MIC_BLOCK_SAMPLES * 4;
 /// How long `open` waits for PipeWire to export the node.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 const SAMPLE_BYTES: usize = size_of::<f32>();

@@ -57,6 +57,17 @@ pub(crate) fn discard_backlog(consumer: &mut rtrb::Consumer<f32>, requested: usi
     }
 }
 
+/// The longest device cycle a sink's ring is sized for: PipeWire's largest
+/// default quantum.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const MAX_CYCLE_SAMPLES: usize = 8192;
+/// Capacity of a sink's ring; every cycle trims the backlog, so it adds no
+/// latency. A cycle that starts or restarts playback can leave just under one
+/// cycle queued and find another cycle's blocks on top at the next one, so two
+/// cycles must fit. Then only a stopped callback ever fills the ring, and the
+/// flush that follows cannot repeat.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) const RING_SAMPLES: usize = 2 * MAX_CYCLE_SAMPLES + 4 * MIC_BLOCK_SAMPLES;
 /// Audio a sink holds back, once, when it starts or restarts after an
 /// underrun: how late the mixer's 10 ms tick may be without running the ring
 /// short.
@@ -458,6 +469,7 @@ mod tests {
     use super::{
         discard_backlog, reported_sink_state, samples_duration, write_block, MicInstallError,
         MicSinkState, SinkFeed, MIC_BLOCK_SAMPLES,
+        RING_SAMPLES,
     };
     use std::sync::atomic::Ordering;
 
@@ -568,6 +580,58 @@ mod tests {
         // Past the margin and the fade in, only audio written since.
         assert!(resumed[96..].iter().all(|&s| s == 0.5), "{resumed:?}");
         assert_eq!(feed.underruns().load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn mic_sink_never_flushes_twice_at_any_cycle_length() {
+        for cycle in [256usize, 480, 1_024, 2_048, 6_000, 8_192] {
+            for drift in [-0.0005f64, 0.0, 0.0005] {
+                for phase in (0..MIC_BLOCK_SAMPLES).step_by(16) {
+                    for from_full in [true, false] {
+                        let case = format!(
+                            "cycle {cycle} drift {drift} phase {phase} from_full {from_full}"
+                        );
+                        restart(cycle, drift, phase, from_full, &case);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts from a ring the writer overflowed, or from an underrun, then
+    /// runs writer and device side by side for four seconds.
+    fn restart(cycle: usize, drift: f64, phase: usize, from_full: bool, case: &str) {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(RING_SAMPLES);
+        let mut feed = SinkFeed::default();
+        let overflowed = feed.overflowed();
+        let block = [0.5; MIC_BLOCK_SAMPLES];
+        if from_full {
+            for _ in 0..=RING_SAMPLES / MIC_BLOCK_SAMPLES {
+                write_block(&mut producer, &block, &overflowed);
+            }
+            assert!(overflowed.load(Ordering::Relaxed), "{case}");
+        } else {
+            write_block(&mut producer, &block, &overflowed);
+            while feed.underruns().load(Ordering::Relaxed) == 0 {
+                feed.fill(&mut consumer, cycle, |_| {});
+            }
+        }
+        let period = MIC_BLOCK_SAMPLES as f64 * (1.0 + drift);
+        let mut next_block = phase as f64;
+        let mut started = None;
+        for index in 0..192_000 / cycle {
+            let mut heard = false;
+            feed.fill(&mut consumer, cycle, |sample| heard |= sample != 0.0);
+            if heard {
+                started.get_or_insert(index);
+            }
+            while next_block < ((index + 1) * cycle) as f64 {
+                write_block(&mut producer, &block, &overflowed);
+                assert!(!overflowed.load(Ordering::Relaxed), "{case}: cycle {index}");
+                next_block += period;
+            }
+        }
+        assert!(started.is_some_and(|at| at <= 3), "{case}: {started:?}");
     }
 
     #[test]

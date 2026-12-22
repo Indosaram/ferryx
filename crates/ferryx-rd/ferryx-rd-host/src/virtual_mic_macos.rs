@@ -18,7 +18,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::warn;
 
 use crate::virtual_mic::{
-    samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
+    samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES, RING_SAMPLES,
 };
 
 pub const MIC_UID: &str = "dev.ferryx.mic";
@@ -26,8 +26,6 @@ pub const WRITER_UID: &str = "dev.ferryx.mic.writer";
 /// The plug-in contract version this host was built against
 /// (`FerryxMicConfig.hpp` `DriverVersion`); an older plug-in needs an update.
 pub const DRIVER_VERSION: u32 = 1;
-/// 50 ms of queued audio; anything the mixer writes beyond that is dropped.
-const RING_SAMPLES: usize = MIC_BLOCK_SAMPLES * 5;
 /// The plug-in's IO buffer (`FerryxMicConfig.hpp` `IOBufferFrames`); the HAL
 /// leaves the buffer size to the client, so the writer asks for it.
 const IO_BUFFER_FRAMES: u32 = 240;
