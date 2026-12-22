@@ -14,7 +14,7 @@ jobs:
         scenario: [direct, nogrant, relay, impaired]
     name: measure (${{ matrix.scenario }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 22
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,6 +25,7 @@ jobs:
           run-id: 51085645821
           github-token: ${{ github.token }}
       - name: Dependencies
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           source scripts/farm-test/lib.sh
@@ -48,14 +49,14 @@ jobs:
           trap 'sudo ip netns del rdm-load' EXIT
           ns() { sudo -n ip netns exec rdm-load setpriv --reuid=$(id -u) --regid=$(id -g) --init-groups env -i PATH="$PATH" HOME="$RUNNER_TEMP" "$@"; }
           ns "$B/ferryx-cli" --version || exit 1
-          ns timeout 20 "$B/ferryx" rd-probe 2>&1 | tail -3
-          rc=${PIPESTATUS[0]}; echo "ferryx rd-probe usage exit=$rc"; [ $rc = 1 ]
+          rc=0; ns timeout 20 "$B/ferryx" rd-probe > load.txt 2>&1 || rc=$?
+          tail -3 load.txt; echo "ferryx rd-probe usage exit=$rc"; [ "$rc" = 1 ]
       - name: Measure
         timeout-minutes: 15
         env:
           S: ${{ matrix.scenario }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           flags=""; case $S in nogrant) flags="--grant off";; relay) flags="--relay-only";; impaired) flags="--impair";; esac
           o="$PWD/out/$S"; mkdir -p "$o"; B="$PWD/qa-bin/bin"
           echo "SCENARIO $S nproc=$(nproc) load=$(cat /proc/loadavg) caps=CPUQuota300%,MemoryMax9G"
