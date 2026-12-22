@@ -2133,7 +2133,10 @@ async fn a_committed_goal_stays_a_success_when_the_switch_lands_before_the_re_re
     .await;
 
     result.expect("the committed change is reported as done");
-    assert_eq!(refusal.expect("the re-read was refused").code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(
+        refusal.expect("the re-read was refused").code,
+        SUPERVISOR_NOT_HOSTED
+    );
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
     slot_set(&HUB_INPUTS, None);

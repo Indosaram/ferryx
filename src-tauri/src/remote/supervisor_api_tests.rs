@@ -2202,7 +2202,10 @@ async fn a_route_that_loses_its_bot_answers_not_hosted_and_a_default_host_refuse
         .get("/api/v1/supervisor/setup?supervisorId=work", &token)
         .await;
     assert_eq!(status, 409, "{lost}");
-    assert_eq!(lost["error"]["code"], crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+    assert_eq!(
+        lost["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
 
     crate::hub_runtime::set_hosted_state_for_test(Some(bot("default")));
     let peer_token = gateway.machine_peer_token("mach-standby");

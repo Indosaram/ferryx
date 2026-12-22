@@ -2073,7 +2073,10 @@ mod tests {
                 } else {
                     Vec::new()
                 };
-                return answer(200, json!({ "capabilities": names }).to_string().into_bytes());
+                return answer(
+                    200,
+                    json!({ "capabilities": names }).to_string().into_bytes(),
+                );
             }
             let body: Value = body
                 .and_then(|body| serde_json::from_slice(body).ok())

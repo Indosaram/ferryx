@@ -1305,10 +1305,11 @@ pub(crate) async fn http_checkpoint(
         return response;
     }
     // The bot admitted above, not a second read of the hosted one.
-    let Some(dir) = crate::hub_runtime::admitted_bot().map_or_else(
-        crate::supervisor_checkpoint::checkpoint_dir,
-        |bot| crate::supervisor_checkpoint::checkpoint_dir_for(&bot),
-    ) else {
+    let Some(dir) = crate::hub_runtime::admitted_bot()
+        .map_or_else(crate::supervisor_checkpoint::checkpoint_dir, |bot| {
+            crate::supervisor_checkpoint::checkpoint_dir_for(&bot)
+        })
+    else {
         return machine_error_with_details(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
