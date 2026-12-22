@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { babble, chirpSnrDb, chirpTrain, db, delaysMs, longestGapMs, percentile, readFloats, readWav, rms, wav } from "./rd-mic-signal.mjs";
+import { babble, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, longestGapMs, percentile, readFloats, readWav, rms, wav } from "./rd-mic-signal.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -39,6 +39,7 @@ if (!args.host || !args.json) {
 const CHIRPS = 60;
 const IMPAIRED_CHIRPS = 30;
 const STEP_TIMEOUT_MS = 30_000;
+const SPEECH = "The quick brown fox jumps over the lazy dog. Please confirm that you can hear me clearly. One, two, three, four, five.";
 const NETEM = ["netem", "loss", "5%", "delay", "15ms", "30ms"];
 const cleanups = [];
 const log = (message) => console.error(`[rd-mic] ${message}`);
@@ -132,7 +133,8 @@ async function setUpViewerAudio(work) {
   const alsa = path.join(work, "asound.conf");
   await writeFile(
     alsa,
-    `</usr/share/alsa/alsa.conf>\npcm.!default {\n  type pipewire\n  playback_node "rdmic_out"\n  capture_node "rdmic_mic"\n}\n`,
+    // Standalone: including alsa.conf would load the system's own default after this one.
+    `pcm.!default {\n  type pipewire\n  playback_node "rdmic_out"\n  capture_node "rdmic_mic"\n}\nctl.!default {\n  type pipewire\n}\n`,
   );
   return { ...process.env, ALSA_CONFIG_PATH: alsa };
 }
@@ -308,6 +310,8 @@ async function main() {
   const viewerEnv = await setUpViewerAudio(work);
   const viewer = startViewer(viewerEnv);
   await viewer.live;
+  await graphReaches("the probe to record the viewer's virtual microphone", async () =>
+    /^rdmic_mic:capture_\w+\n(?:  \|-> .*\n)*?  \|-> alsa_capture\./m.test(await run("pw-link", ["-l"])));
   const host = await hostShell()();
   log(`viewer microphone live; host is ${host.os}`);
 
@@ -348,6 +352,24 @@ async function main() {
   }
   const clean = await chirpPass("latency", CHIRPS);
   await stopLoopback();
+
+  // Speech pass: nothing plays on the host, so what arrives is the microphone as it was sent
+  // through the product's own voice processing, which may treat speech unlike a test tone.
+  const speech = await pass("speech", async () => {
+    const file = path.join(work, "speech-source.wav");
+    await run("espeak-ng", ["-w", file, "-s", "150", SPEECH]);
+    const stop = await record(work, "speech", sources);
+    await run("pw-play", ["--target", "rdmic_in", file]);
+    const [sent, , received] = await stop();
+    if (!received) return null;
+    const match = envelopeMatch(sent, received);
+    return {
+      sent_db: round(db(rms(sent))),
+      received_db: round(db(rms(received))),
+      envelope_correlation: match && Math.round(match.correlation * 100) / 100,
+      envelope_lag_ms: match && match.lagMs,
+    };
+  });
 
   // ERL pass: the host talks, the viewer stays silent; what reaches the microphone is echo.
   const erlDb = await pass("echo", async () => {
@@ -437,10 +459,12 @@ async function main() {
   return {
     host_os: host.os,
     method: args["same-graph"] ? "direct-recording" : "round-trip-minus-downstream",
-    route: report.route,
-    transport_final: report.transportFinal,
-    direct_path: report.directPath,
+    // Signalling and the TCP stream stay on `signalling_route`; microphone datagrams leave it
+    // once the media has moved to a direct UDP path.
+    signalling_route: report.route,
+    mic_path: report.directPath ? "direct-udp" : report.transportFinal,
     ...measure(clean),
+    speech,
     erl_db: round(erlDb),
     loss_permille: report.mic.lossPermille,
     fec_frames: report.mic.fecFrames,

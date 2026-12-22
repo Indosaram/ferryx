@@ -133,6 +133,32 @@ export function chirpSnrDb(received, count) {
   return db(percentile(signal, 0.5) / Math.max(percentile(noise, 0.5), 1e-6));
 }
 
+/** How closely the loudness contour of `received` follows `sent`, at the best lag up to 700 ms. */
+export function envelopeMatch(sent, received) {
+  const step = RATE / 100;
+  const envelope = (samples) =>
+    Array.from({ length: Math.floor(samples.length / step) }, (_, i) => rms(samples, i * step, (i + 1) * step));
+  const [from, to] = [envelope(sent), envelope(received)];
+  let best = null;
+  for (let lag = 0; lag <= 70; lag += 1) {
+    const n = Math.min(from.length, to.length - lag);
+    if (n < 2) break;
+    const a = from.slice(0, n);
+    const b = to.slice(lag, lag + n);
+    const meanA = a.reduce((sum, value) => sum + value, 0) / n;
+    const meanB = b.reduce((sum, value) => sum + value, 0) / n;
+    let [dot, powerA, powerB] = [0, 0, 0];
+    for (let i = 0; i < n; i += 1) {
+      dot += (a[i] - meanA) * (b[i] - meanB);
+      powerA += (a[i] - meanA) ** 2;
+      powerB += (b[i] - meanB) ** 2;
+    }
+    const correlation = dot / Math.sqrt(powerA * powerB || 1);
+    if (!best || correlation > best.correlation) best = { correlation, lagMs: lag * 10 };
+  }
+  return best;
+}
+
 /** Longest stretch of 5 ms windows far below the typical level, between the first and last sound. */
 export function longestGapMs(samples) {
   const step = RATE / 200;

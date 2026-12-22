@@ -7,18 +7,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  recorder:
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: |
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pipewire pipewire-bin pipewire-pulse pipewire-alsa wireplumber pulseaudio-utils alsa-utils dbus >/dev/null
-          timeout 90 dbus-run-session bash scripts/qa/tmp-recorder-probe.sh
   measure:
-    if: false
     strategy:
       fail-fast: false
       matrix:
@@ -44,7 +33,7 @@ jobs:
           ensure_bun
           ensure_tauri_linux_deps
           ensure_ferryx_linux_deps
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pipewire pipewire-bin pipewire-pulse pipewire-alsa wireplumber pulseaudio-utils xvfb dbus iproute2
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq pipewire pipewire-bin pipewire-pulse pipewire-alsa wireplumber pulseaudio-utils xvfb dbus iproute2 espeak-ng
           sudo modprobe sch_netem || sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-modules-extra-$(uname -r)"
           echo "BUN=$(command -v bun)" >> "$GITHUB_ENV"
           tar -xzf qa-bin.tar.gz
