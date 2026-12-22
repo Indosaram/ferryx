@@ -214,7 +214,7 @@ describe("pinned T3 ThemeFile boundaries and bridge", () => {
   it.each([
     [{ ...full, version: undefined }, "version"],
     [{ ...full, version: 2 }, "version"],
-    [{ ...full, id: undefined }, "id"],
+    [{ ...full, id: "" }, "id"],
     [{ ...full, appearance: undefined }, "appearance"],
     [{ ...full, colors: {} }, "colors"],
     [{ ...full, colors: { foo: "red" } }, "colors.foo"],

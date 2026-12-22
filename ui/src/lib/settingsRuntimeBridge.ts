@@ -30,6 +30,7 @@ import { themeColorToHex } from "./themePalettes";
 import { parseAnyThemeImport } from "./vscodeThemeImport";
 import {
   getThemeBackgroundStoreVersion,
+  hasCachedThemeBackground,
   loadThemeBackgroundUrl,
   subscribeThemeBackgrounds,
 } from "./themeBackgroundStore";
@@ -179,35 +180,37 @@ function syncThemeBackground(settings: AppearanceSettingsState) {
   const published = !isSavedOverride
     ? getPublishedEnvironmentThemes().find((item) => item.doc.id === doc.id && item.hasBackground)
     : undefined;
+  const hasLocalBg = hasCachedThemeBackground(doc.id);
   const storeVer = getThemeBackgroundStoreVersion();
   const key = `${doc.id}:store=${storeVer}:pub=${published?.backgroundRevision ?? ""}`;
   if (key === lastBackgroundKey) return;
   const request = ++backgroundRequest;
   lastBackgroundKey = key;
 
-  void loadThemeBackgroundUrl(doc.id).then(
-    (localUrl) => {
-      if (request !== backgroundRequest) return;
-      if (localUrl) {
+  if (hasLocalBg || isSavedOverride) {
+    void loadThemeBackgroundUrl(doc.id).then(
+      (localUrl) => {
+        if (request !== backgroundRequest) return;
         applyThemeBackgroundUrl(localUrl);
-        return;
-      }
-      if (!published || !isDesktopShell() || typeof readEnvironmentThemeBackground !== "function") {
-        applyThemeBackgroundUrl(null);
-        return;
-      }
-      void Promise.resolve(readEnvironmentThemeBackground(published.doc.id)).then(
-        (bg) => {
-          if (request !== backgroundRequest) return;
-          applyThemeBackgroundUrl(bg?.dataUrl ?? null);
-        },
-        () => {
-          if (request === backgroundRequest) {
-            lastBackgroundKey = null;
-            applyThemeBackgroundUrl(null);
-          }
-        },
-      );
+      },
+      () => {
+        if (request === backgroundRequest) {
+          lastBackgroundKey = null;
+          applyThemeBackgroundUrl(null);
+        }
+      },
+    );
+    return;
+  }
+
+  if (!published || !isDesktopShell() || typeof readEnvironmentThemeBackground !== "function") {
+    applyThemeBackgroundUrl(null);
+    return;
+  }
+  void Promise.resolve(readEnvironmentThemeBackground(published.doc.id)).then(
+    (bg) => {
+      if (request !== backgroundRequest) return;
+      applyThemeBackgroundUrl(bg?.dataUrl ?? null);
     },
     () => {
       if (request === backgroundRequest) {
