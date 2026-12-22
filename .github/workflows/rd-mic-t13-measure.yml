@@ -6,24 +6,6 @@ permissions:
   contents: read
   actions: read
 jobs:
-  costs:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - name: Option costs
-        env:
-          BF_CMD: |
-            set -euo pipefail
-            cp scripts/qa/rd-mic-offline/noise.rs crates/ferryx-rd/ferryx-rd-render/tests/zz_noise.rs
-            cp scripts/qa/rd-mic-offline/modes.rs crates/ferryx-rd/ferryx-rd-voice/tests/zz_modes.rs
-            cargo test --release --manifest-path crates/ferryx-rd/Cargo.toml -p ferryx-rd-voice --test zz_modes -- --nocapture | grep -E 'COST|test result'
-            cargo test --release --manifest-path crates/ferryx-rd/Cargo.toml -p ferryx-rd-render --features voice-processing --test zz_noise -- --nocapture | grep -E 'COST|test result'
-        run: bash scripts/farm-test/ferryx-test.sh
-
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
