@@ -82,14 +82,31 @@ impl PendingLease {
             provisional: std::sync::atomic::AtomicBool::new(false),
             boot_wait_passed: std::sync::atomic::AtomicBool::new(false),
             relay_mode_off,
+            blocked: None,
+        }
+    }
+
+    /// A pending lease that never runs a generation, not even provisionally: this machine
+    /// leases no bot, or its bot cannot be leased without an account. `why` is its status.
+    pub(super) fn blocked(
+        why: Option<(&'static str, &'static str)>,
+        relay_mode_off: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            unreachable_role: crate::daemon::supervisor_lease_role::Role::standby_unknown(),
+            blocked: why,
+            ..Self::new(
+                &crate::daemon::supervisor_lease_role::PersistedLease::default(),
+                relay_mode_off,
+            )
         }
     }
 
     /// The boot wait passed without a relay client: applies the provisional rule. True when
     /// this machine may now run the hub provisionally.
     pub(super) fn relay_unreachable(&self) -> bool {
-        let provisional =
-            self.unreachable_role == crate::daemon::supervisor_lease_role::Role::Provisional;
+        let provisional = self.blocked.is_none()
+            && self.unreachable_role == crate::daemon::supervisor_lease_role::Role::Provisional;
         self.boot_wait_passed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.provisional
@@ -123,6 +140,9 @@ impl LeaseGate for PendingLease {
     }
 
     fn unavailable(&self) -> Option<(&'static str, &'static str)> {
+        if let Some(blocked) = self.blocked {
+            return Some(blocked);
+        }
         if (self.relay_mode_off)() {
             return Some((LEASE_RELAY_MODE_OFF, "relay mode off"));
         }
@@ -136,23 +156,443 @@ impl LeaseGate for PendingLease {
     }
 }
 
-/// Reads [`BootLeaseFacts`] from this machine's data directory.
+/// The one supervisor bot this daemon hosts (plan per-supervisor-lease D14), read from
+/// `~/.ferryx/supervisors.json` at boot. The lease client, the boot pending lease, the role
+/// latch and the standby state all belong to this bot alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HostedBot {
+    /// The bot this machine leases (a missing file hosts `default`, today's behaviour).
+    Bot(ferryx_hub::supervisor_home::SupervisorId),
+    /// `hostedBot: null` (`unhost`): this machine leases no bot and runs no generation.
+    Unhosted,
+    /// The file cannot be used (its error code). Nothing is leased rather than competing for
+    /// `default` by mistake.
+    Unreadable(&'static str),
+}
+
+impl HostedBot {
+    pub(crate) fn bot(&self) -> Option<&ferryx_hub::supervisor_home::SupervisorId> {
+        match self {
+            Self::Bot(bot) => Some(bot),
+            Self::Unhosted | Self::Unreadable(_) => None,
+        }
+    }
+
+    /// Why this machine leases no bot (status code and message); `None` while it hosts one.
+    fn not_leased(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Bot(_) => None,
+            Self::Unhosted => Some((
+                SUPERVISOR_NOT_HOSTED,
+                "this machine hosts no supervisor bot (ferryx-cli supervisor bots host <id>)",
+            )),
+            Self::Unreadable(code) => Some((
+                code,
+                "~/.ferryx/supervisors.json cannot be used, so this machine leases no supervisor bot",
+            )),
+        }
+    }
+}
+
+const ACCOUNT_REQUIRED_MESSAGE: &str =
+    "a supervisor bot other than default needs this machine enrolled in an account";
+
+/// Status code of a machine that hosts no supervisor bot: it follows no lease.
+pub(crate) const SUPERVISOR_NOT_HOSTED: &str = ferryx_hub::holder::SUPERVISOR_NOT_HOSTED;
+
+/// Shared holder-lookup cache for foreign bot routing and `SUPERVISOR_NOT_HOSTED` details (D18).
+pub(crate) static HOLDER_LOOKUP: std::sync::LazyLock<
+    crate::daemon::supervisor_lease_client::HolderLookup,
+> = std::sync::LazyLock::new(crate::daemon::supervisor_lease_client::HolderLookup::new);
+
+/// Whether an omitted `supervisorId` means this machine's hosted bot or `default`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AbsentBot {
+    /// Local entry points (`DaemonRequest`, IPC, device HTTP routes): absent = hosted bot.
+    Hosted,
+    /// Paired peer routes (`/api/v1/supervisor/peer/*`): absent = `default` (D1, D18).
+    Default,
+}
+
+/// The bot this machine hosts, as the last boot or `host`/`unhost` read it. `None` (before any
+/// read) acts as `default` so tests and pre-boot callers keep the default bot path; `Some(Unhosted)`
+/// and `Some(Unreadable(_))` are distinct from `default` so foreign-bot checks refuse every id.
+#[cfg(not(test))]
+static HOSTED_BOT: std::sync::RwLock<Option<HostedBot>> = std::sync::RwLock::new(None);
+
+// Unit tests run on their own thread (and their current-thread runtime), so a test never sees
+// another test's bot, and a panicking test leaves nothing behind.
+#[cfg(test)]
+thread_local! {
+    static HOSTED_BOT: std::cell::RefCell<Option<HostedBot>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_hosted<T>(use_slot: impl FnOnce(&mut Option<HostedBot>) -> T) -> T {
+    #[cfg(not(test))]
+    return use_slot(&mut HOSTED_BOT.write().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    return HOSTED_BOT.with(|slot| use_slot(&mut slot.borrow_mut()));
+}
+
+/// The full [`HostedBot`] state (`default` before any read).
+pub(crate) fn hosted_state() -> HostedBot {
+    with_hosted(|slot| slot.clone())
+        .unwrap_or_else(|| HostedBot::Bot(ferryx_hub::supervisor_home::SupervisorId::default()))
+}
+
+/// Updates the daemon's hosted bot state (and the hub env active bot outside unit tests).
+pub(crate) fn set_hosted_state(hosted: HostedBot) {
+    #[cfg(not(test))]
+    ferryx_hub::hub_env::set_active_bot(hosted.bot().cloned().unwrap_or_default());
+    with_hosted(|slot| *slot = Some(hosted));
+}
+
+/// Serializes unit tests that share the holder cache and the hub slots.
+#[cfg(test)]
+pub(crate) static HOSTED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Temporarily overrides [`HOSTED_BOT`] on the current process (hold [`HOSTED_TEST_LOCK`]
+/// while active). Returns the previous slot value to restore.
+#[cfg(test)]
+pub(crate) fn set_hosted_state_for_test(next: Option<HostedBot>) -> Option<HostedBot> {
+    with_hosted(|slot| std::mem::replace(slot, next))
+}
+
+/// The bot a request was admitted for, else [`hosted_bot`], for per-bot paths that only run for
+/// a hosted hub: `default` when no bot is named or `supervisors.json` was not read yet.
+pub(crate) fn hosted_bot_or_default() -> ferryx_hub::supervisor_home::SupervisorId {
+    admitted_bot().or_else(hosted_bot).unwrap_or_default()
+}
+
+/// The bot this daemon hosts; `None` until boot read `supervisors.json`, when the machine
+/// hosts no bot (`Unhosted`), or when `supervisors.json` cannot be read (`Unreadable`).
+/// A missing `supervisors.json` resolves to `Some("default")`.
+pub(crate) fn hosted_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
+    with_hosted(|slot| slot.as_ref().and_then(HostedBot::bot).cloned())
+}
+
+/// Builds a 409 `SUPERVISOR_NOT_HOSTED` refusal preserving any cached holder details for
+/// `requested` (D15, D18).
+pub(crate) fn not_hosted_failure(
+    requested: &ferryx_hub::supervisor_home::SupervisorId,
+    hosted: &HostedBot,
+) -> ferryx_hub::supervisor::request::RequestFailure {
+    let message = match hosted {
+        HostedBot::Bot(active) => {
+            format!("this machine hosts supervisor bot '{active}', not '{requested}'")
+        }
+        HostedBot::Unhosted => {
+            format!("this machine hosts no supervisor bot (requested '{requested}')")
+        }
+        HostedBot::Unreadable(code) => format!(
+            "this machine's supervisors.json cannot be used ({code}); requested '{requested}'"
+        ),
+    };
+    let mut failure =
+        ferryx_hub::supervisor::request::RequestFailure::new(SUPERVISOR_NOT_HOSTED, message);
+    if let Some(holder) = HOLDER_LOOKUP.cached(requested) {
+        failure.holder = Some((Some(holder.machine_id), holder.label));
+    }
+    failure
+}
+
+/// Parses and verifies `raw` against the bot this machine hosts (D15, D18, D20).
+/// Malformed ids are 400 `SUPERVISOR_ID_INVALID`; any id other than the hosted bot is 409
+/// `SUPERVISOR_NOT_HOSTED` preserving any cached holder details.
+pub(crate) fn require_hosted_bot(
+    raw: Option<&str>,
+    absent: AbsentBot,
+) -> Result<
+    ferryx_hub::supervisor_home::SupervisorId,
+    ferryx_hub::supervisor::request::RequestFailure,
+> {
+    let hosted = hosted_state();
+    require_hosted_bot_against(&hosted, raw, absent)
+}
+
+/// Same check as [`require_hosted_bot`] against an explicit [`HostedBot`] (unit-test seam).
+pub(crate) fn require_hosted_bot_against(
+    hosted: &HostedBot,
+    raw: Option<&str>,
+    absent: AbsentBot,
+) -> Result<
+    ferryx_hub::supervisor_home::SupervisorId,
+    ferryx_hub::supervisor::request::RequestFailure,
+> {
+    let requested = match raw {
+        Some(raw) => ferryx_hub::supervisor_home::SupervisorId::parse(raw).map_err(|error| {
+            ferryx_hub::supervisor::request::RequestFailure::new(
+                ferryx_hub::supervisor_home::InvalidSupervisorId::CODE,
+                error.to_string(),
+            )
+        })?,
+        None => match absent {
+            AbsentBot::Hosted => hosted.bot().cloned().unwrap_or_default(),
+            AbsentBot::Default => ferryx_hub::supervisor_home::SupervisorId::default(),
+        },
+    };
+    match hosted {
+        HostedBot::Bot(active) if active == &requested => Ok(requested),
+        _ => Err(not_hosted_failure(&requested, hosted)),
+    }
+}
+
+/// The bot one request was admitted for, and the refusal once that bot stopped being hosted.
+#[derive(Default)]
+struct Admission {
+    bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
+    refused: Option<ferryx_hub::supervisor::request::RequestFailure>,
+    /// Set by an operation once it committed: its answer then stands even if the bot is
+    /// switched away, so the caller does not run it again.
+    committed: bool,
+}
+
+tokio::task_local! {
+    static ADMISSION: std::cell::RefCell<Admission>;
+}
+
+/// Runs a transport's request handling so [`require_hosted_bot_async`] binds the admitted bot
+/// to it. The hub is reached only through `supervisor_view`, which compares that bot again, so a
+/// request that waited across a switch never reaches the new bot's hub.
+pub(crate) async fn with_admission<F: std::future::Future>(request: F) -> F::Output {
+    ADMISSION.scope(Default::default(), request).await
+}
+
+/// The bot this request is bound to.
+pub(crate) fn admitted_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
+    ADMISSION
+        .try_with(|slot| slot.borrow().bot.clone())
+        .ok()
+        .flatten()
+}
+
+/// Continues a request's admission in a task it spawned (task locals do not follow a spawn).
+/// Returns the output and the refusal that replaces it (see [`admission_override`]).
+pub(crate) async fn with_admitted<F: std::future::Future>(
+    bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
+    work: F,
+) -> (
+    F::Output,
+    Option<ferryx_hub::supervisor::request::RequestFailure>,
+) {
+    let admission = Admission {
+        bot,
+        ..Admission::default()
+    };
+    ADMISSION
+        .scope(std::cell::RefCell::new(admission), async {
+            let output = work.await;
+            (output, admission_override())
+        })
+        .await
+}
+
+#[cfg(test)]
+thread_local! {
+    static SWITCH_AT: std::cell::RefCell<Option<(&'static str, HostedBot)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes the hosted bot change when execution next reaches `point`, as a concurrent switch would.
+#[cfg(test)]
+pub(crate) fn switch_at(point: &'static str, next: HostedBot) {
+    SWITCH_AT.with(|slot| *slot.borrow_mut() = Some((point, next)));
+}
+
+pub(super) fn switch_point(point: &str) {
+    #[cfg(not(test))]
+    let _only_tests_switch_here = point;
+    #[cfg(test)]
+    if let Some((_, next)) =
+        SWITCH_AT.with(|slot| slot.borrow_mut().take_if(|(armed, _)| *armed == point))
+    {
+        set_hosted_state(next);
+    }
+}
+
+/// Forgets the previous request's bot on a connection that serves several.
+pub(crate) fn reset_admission() {
+    let _outside_a_request = ADMISSION.try_with(|slot| *slot.borrow_mut() = Admission::default());
+}
+
+fn bind_admitted(bot: &ferryx_hub::supervisor_home::SupervisorId) {
+    let _outside_a_request = ADMISSION.try_with(|slot| {
+        slot.borrow_mut().bot.get_or_insert_with(|| bot.clone());
+    });
+}
+
+/// False once the bot this request was admitted for is no longer hosted; records the refusal.
+/// A read calls this after its last await, so a switch during the read refuses it.
+pub(crate) fn admitted_is_hosted() -> bool {
+    ADMISSION
+        .try_with(|slot| {
+            let mut admission = slot.borrow_mut();
+            let Some(bot) = admission.bot.clone() else {
+                return true;
+            };
+            let hosted = hosted_state();
+            if hosted.bot() == Some(&bot) {
+                return true;
+            }
+            admission.refused = Some(not_hosted_failure(&bot, &hosted));
+            false
+        })
+        .unwrap_or(true)
+}
+
+/// The `SUPERVISOR_NOT_HOSTED` a transport answers when this request lost its bot.
+pub(crate) fn admission_refusal() -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+    ADMISSION
+        .try_with(|slot| slot.borrow().refused.clone())
+        .ok()
+        .flatten()
+}
+
+/// Marks the current request's change as committed.
+pub(crate) fn mark_committed() {
+    let _outside_a_request = ADMISSION.try_with(|slot| slot.borrow_mut().committed = true);
+}
+
+/// Marks the current request as committed, unless `answer` says the operation changed nothing.
+pub(crate) fn mark_changed(answer: &Value) {
+    if ["recorded", "discarded", "deleted"]
+        .iter()
+        .all(|field| answer[*field] != false)
+    {
+        mark_committed();
+    }
+}
+
+/// The refusal a transport answers instead of this request's response: any recorded refusal,
+/// unless the request committed a change.
+pub(crate) fn admission_override() -> Option<ferryx_hub::supervisor::request::RequestFailure> {
+    ADMISSION
+        .try_with(|slot| {
+            let admission = slot.borrow();
+            admission.refused.clone().filter(|_| !admission.committed)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Async entry-point guard: like [`require_hosted_bot`], and when `SUPERVISOR_NOT_HOSTED` has
+/// no cached holder details yet and `remote` holds a relay client, looks up the foreign bot's
+/// holder on the relay so the 409 response preserves holder details (D15, D18).
+pub(crate) async fn require_hosted_bot_async(
+    remote: Option<&RemoteGatewayState>,
+    raw: Option<&str>,
+    absent: AbsentBot,
+) -> Result<
+    ferryx_hub::supervisor_home::SupervisorId,
+    ferryx_hub::supervisor::request::RequestFailure,
+> {
+    // A request already bound to a bot (re-admitted deeper down) never moves to another one.
+    if !admitted_is_hosted() {
+        if let Some(failure) = admission_refusal() {
+            return Err(failure);
+        }
+    }
+    let mut failure = match require_hosted_bot(raw, absent) {
+        Ok(bot) => {
+            bind_admitted(&bot);
+            switch_point("admitted");
+            return Ok(bot);
+        }
+        Err(failure) => failure,
+    };
+    if failure.code != SUPERVISOR_NOT_HOSTED || failure.holder.is_some() {
+        return Err(failure);
+    }
+    let Some(relay) = remote.and_then(|state| state.relay_client.read().clone()) else {
+        return Err(failure);
+    };
+    let requested = match raw {
+        Some(raw) => match ferryx_hub::supervisor_home::SupervisorId::parse(raw) {
+            Ok(id) => id,
+            Err(_) => return Err(failure),
+        },
+        None => ferryx_hub::supervisor_home::SupervisorId::default(),
+    };
+    if let Ok(Ok(Some(holder))) = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        HOLDER_LOOKUP.holder(&relay, &requested),
+    )
+    .await
+    {
+        failure.holder = Some((Some(holder.machine_id), holder.label));
+    }
+    Err(failure)
+}
+
+/// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O). No home
+/// directory hosts `default`, as a missing file does.
+pub(crate) fn read_hosted_bot_in(home: Option<&std::path::Path>) -> HostedBot {
+    let read = match home {
+        None => Ok(ferryx_hub::supervisor_home::MachineSupervisors::default()),
+        Some(home) => ferryx_hub::supervisor_home::load_supervisors_in(home),
+    };
+    match read {
+        Ok(settings) => match settings.hosted_bot {
+            Some(bot) => HostedBot::Bot(bot),
+            None => HostedBot::Unhosted,
+        },
+        Err(error) => {
+            tracing::warn!(%error, "the hosted supervisor bot is unknown; no lease is followed");
+            HostedBot::Unreadable(error.code())
+        }
+    }
+}
+
+/// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O on a
+/// blocking thread). No home directory hosts `default`, as a missing file does.
+pub(crate) async fn read_hosted_bot() -> HostedBot {
+    read_hosted_bot_for_home(ferryx_hub::hub_env::home_dir()).await
+}
+
+pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -> HostedBot {
+    let read = crate::ipc::run_blocking(move || Ok(read_hosted_bot_in(home.as_deref()))).await;
+    let hosted = match read {
+        Ok(hosted) => hosted,
+        Err(error) => {
+            tracing::warn!(%error, "the hosted supervisor bot was not read; no lease is followed");
+            HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE")
+        }
+    };
+    // The first read names a process's bot (CLI, MCP). After that only boot and a switch change
+    // it, so reading the file while a switch is under way never renames a running hub.
+    if with_hosted(|slot| slot.is_none()) {
+        set_hosted_state(hosted.clone());
+    }
+    hosted
+}
+
+/// Reads [`BootLeaseFacts`] from this machine's data directory: the hosted bot first, then
+/// that bot's own lease file.
 pub(super) async fn boot_lease_facts() -> BootLeaseFacts {
-    use crate::daemon::supervisor_lease_client::{lease_file_path, load_persisted};
+    use crate::daemon::supervisor_lease_client::{lease_file_path_for, load_persisted};
     let enrolled = crate::ipc::run_blocking(|| {
         Ok(crate::account::enroll_client::load_enrollment_record().is_some())
     })
     .await
     .unwrap_or(false);
-    let persisted = load_persisted(lease_file_path()).await;
+    let hosted = read_hosted_bot().await;
+    let persisted = match hosted.bot() {
+        Some(bot) => load_persisted(lease_file_path_for(bot)).await,
+        None => None,
+    };
     BootLeaseFacts {
         enrolled,
         persisted,
+        hosted,
     }
 }
 
 /// The pending lease a boot without a relay client holds, `None` for an account-less install
-/// that never saw a lease-capable relay (it runs unleased with fence 0, as before).
+/// that hosts `default` and never saw a lease-capable relay (it runs unleased with fence 0, as
+/// before). A machine hosting another bot always holds one (that bot is never unleased; without
+/// an account it stays stopped), and a machine hosting no bot holds one that never runs a
+/// generation.
 pub(super) fn boot_pending_lease(
     facts: BootLeaseFacts,
     remote: Arc<RemoteGatewayState>,
@@ -160,17 +600,54 @@ pub(super) fn boot_pending_lease(
     let BootLeaseFacts {
         enrolled,
         persisted,
+        hosted,
     } = facts;
-    if !crate::daemon::supervisor_lease_role::boot_requires_lease(enrolled, persisted.as_ref()) {
-        return None;
-    }
     let relay_mode_off = Box::new(move || {
         remote.config.read().mode != crate::remote::state::RemoteNetworkMode::Relay
     });
+    let bot = match hosted.bot() {
+        Some(bot) => bot,
+        None => {
+            return Some(Arc::new(PendingLease::blocked(
+                hosted.not_leased(),
+                relay_mode_off,
+            )))
+        }
+    };
+    if !bot.is_default() {
+        if !enrolled {
+            return Some(Arc::new(PendingLease::blocked(
+                Some((
+                    crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+                    ACCOUNT_REQUIRED_MESSAGE,
+                )),
+                relay_mode_off,
+            )));
+        }
+    } else if !crate::daemon::supervisor_lease_role::boot_requires_lease(
+        enrolled,
+        persisted.as_ref(),
+    ) {
+        return None;
+    }
     Some(Arc::new(PendingLease::new(
         &persisted.unwrap_or_default(),
         relay_mode_off,
     )))
+}
+
+/// The gate a relay binds to when this machine leases no bot: the same never-running pending
+/// lease, so a published relay never starts a lease client for a bot this machine does not
+/// host. The task ends at once.
+pub(super) fn unleased_bot_gate(
+    hosted: &HostedBot,
+) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
+    let gate: Arc<dyn LeaseGate> = Arc::new(PendingLease::blocked(
+        hosted.not_leased(),
+        Box::new(|| false),
+    ));
+    install_holder_gate(Some(Arc::clone(&gate)));
+    (gate, tokio::spawn(async {}))
 }
 
 /// Waits [`BOOT_UNREACHABLE_AFTER`] for a relay client; without one the pending lease applies
@@ -492,7 +969,12 @@ impl LeaseGate for ThreadScopedLease {
 /// The holder a standby names in a refusal; `None` when this daemon may serve (holder,
 /// provisional, or no lease client at all).
 pub(super) fn standby_holder() -> Option<(Option<String>, Option<String>)> {
-    let lease = lease_gate()?;
+    let lease = lease_gate();
+    // The gate may already be the next bot's; a request that lost its bot names no holder.
+    if !admitted_is_hosted() {
+        return None;
+    }
+    let lease = lease?;
     if lease.may_act_now() {
         return None;
     }
@@ -503,6 +985,50 @@ pub(super) fn standby_holder() -> Option<(Option<String>, Option<String>)> {
         } => Some((holder_machine_id, holder_label)),
         _ => Some((None, None)),
     }
+}
+
+/// Why a daemon with no lease gate installed (a parked hub) must not let a local reader serve
+/// supervisor state, with the codes boot uses: only `default` may be served unleased. `None`
+/// while a gate is installed (its role answers) or the hosted bot is `default`.
+pub(super) async fn ungated_role_refusal(
+    home: Option<std::path::PathBuf>,
+    remote_dir: Option<std::path::PathBuf>,
+) -> Option<(&'static str, &'static str)> {
+    if lease_gate().is_some() {
+        return None;
+    }
+    let read = crate::ipc::run_blocking(move || {
+        let hosted = read_hosted_bot_in(home.as_deref());
+        let Some(bot) = hosted.bot() else {
+            return Ok(hosted.not_leased());
+        };
+        if bot.is_default() {
+            return Ok(None);
+        }
+        let enrolled = remote_dir
+            .as_deref()
+            .and_then(crate::account::enroll_client::load_enrollment_record_in)
+            .is_some();
+        Ok(Some(if enrolled {
+            (
+                "SUPERVISOR_UNAVAILABLE",
+                "this daemon follows no lease for its hosted supervisor bot (the supervisor hub is not running)",
+            )
+        } else {
+            (
+                crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+                ACCOUNT_REQUIRED_MESSAGE,
+            )
+        }))
+    })
+    .await;
+    read.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the hosted supervisor bot was not read; refusing its state");
+        Some((
+            "SUPERVISOR_UNAVAILABLE",
+            "the hosted supervisor bot could not be read",
+        ))
+    })
 }
 
 /// SUPERVISOR_STANDBY (409) naming the holder, when this daemon is on standby.
@@ -653,7 +1179,12 @@ pub(super) fn note_dropped(what: &str, holder: &holder_link::Holder) {
     tracing::warn!(what, holder = ?holder.label.as_ref().or(holder.machine_id.as_ref()), "standby dropped a supervisor observation");
 }
 
-pub(super) fn holder_observe(observation: Value) -> crate::paired_host::client::Operation {
+pub(super) fn holder_observe(mut observation: Value) -> crate::paired_host::client::Operation {
+    if let Some(object) = observation.as_object_mut() {
+        object
+            .entry("supervisorId".to_owned())
+            .or_insert_with(|| Value::String(hosted_bot_or_default().as_str().to_owned()));
+    }
     crate::paired_host::client::Operation::SupervisorObserve { observation }
 }
 
@@ -831,11 +1362,14 @@ impl crate::daemon::supervisor_lease_client::HubSwitch for HubLeaseSwitch {
 }
 
 /// Starts the lease client over `relay`'s control channel; the caller tracks its task.
+/// The client leases `supervisor`, the one bot this machine hosts: its frames name that bot,
+/// its role latch and standby state are that bot's, and its fence stamps that bot's inputs.
 pub(super) async fn spawn_lease_client(
     relay: crate::remote::relay_client::RelayClient,
     wanted: tokio::sync::watch::Sender<bool>,
     handover_manager: Arc<crate::daemon::handover::HandoverManager>,
     carried: Option<crate::daemon::supervisor_lease_client::LiveGrant>,
+    supervisor: ferryx_hub::supervisor_home::SupervisorId,
 ) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
     use crate::daemon::supervisor_lease_client::spawn_supervisor_lease_client;
     let enrollment =
@@ -848,7 +1382,7 @@ pub(super) async fn spawn_lease_client(
     // A handover successor renews the lease its predecessor handed over at commit (same
     // machine id and fence) instead of acquiring a new one; a rebind finds it already taken.
     let own_machine_id = machine_id.clone();
-    let config = lease_client_config(machine_id, account, &handover_manager);
+    let config = lease_client_config(machine_id, account, supervisor, &handover_manager);
     // One Arc for the switch and the stop signal: `stand_down_now` sends on the watch the
     // switch drives (clones of a watch sender share its channel, so `follow_relay`'s too).
     let wanted = Arc::new(wanted);
@@ -1334,15 +1868,18 @@ pub(super) async fn follow_relay<C, R, B, Fut>(
     }
 }
 
-/// Production lease client settings. A handover successor renews the lease its predecessor
-/// handed over at commit (same machine id and fence) instead of acquiring a new one.
+/// Production lease client settings for the hosted bot `supervisor`. A handover successor
+/// renews the lease its predecessor handed over at commit (same machine id, bot and fence)
+/// instead of acquiring a new one; a handed lease of another bot is ignored by the client.
 pub(super) fn lease_client_config(
     machine_id: String,
     account: Option<String>,
+    supervisor: ferryx_hub::supervisor_home::SupervisorId,
     handover_manager: &crate::daemon::handover::HandoverManager,
 ) -> crate::daemon::supervisor_lease_client::LeaseClientConfig {
-    let mut config =
-        crate::daemon::supervisor_lease_client::LeaseClientConfig::system(machine_id, account);
+    let mut config = crate::daemon::supervisor_lease_client::LeaseClientConfig::system_for(
+        machine_id, account, supervisor,
+    );
     config.handed_over = handover_manager.take_handed_supervisor_lease();
     config
 }
@@ -1357,10 +1894,15 @@ pub(super) static LEASE_INSTALLED: tokio::sync::Notify = tokio::sync::Notify::co
 
 pub(crate) fn lease_handle() -> Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>
 {
-    LEASE_HANDLE
+    let handle = LEASE_HANDLE
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
+        .clone();
+    // A request that lost its bot must not act on the new bot's lease.
+    if !admitted_is_hosted() {
+        return None;
+    }
+    handle
 }
 
 pub(crate) fn unix_now() -> u64 {

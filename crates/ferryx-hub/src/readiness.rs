@@ -177,7 +177,7 @@ pub async fn watch_disk(
 /// Samples the volume of the hub database every [`DISK_WATCH_EVERY`] for the life of the hub
 /// and tells the owner of each low crossing and recovery ([`watch_disk`]).
 pub async fn serve_disk_watch(pool: sqlx::SqlitePool, owner_session: String) {
-    let database = crate::hub::default_database_path();
+    let database = crate::hub::database_path_for(&crate::hub_env::active_bot());
     let volume = database
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())

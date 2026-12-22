@@ -5337,6 +5337,7 @@ mod long_poll_ask_tests {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         }
     }
 
@@ -6745,6 +6746,7 @@ impl DaemonServer {
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
+        capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
@@ -10107,11 +10109,11 @@ impl DaemonServer {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
-        Box::pin(self.handle_client_on_transport(
+        crate::hub_runtime::with_admission(Box::pin(self.handle_client_on_transport(
             stream,
             super::supervisor_peer::PeerOrigin::Unknown,
             ConnectionTransport::Paired,
-        ))
+        )))
         .await;
     }
 
@@ -10122,8 +10124,12 @@ impl DaemonServer {
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        self.handle_client_on_transport(stream, origin, ConnectionTransport::Local)
-            .await;
+        crate::hub_runtime::with_admission(Box::pin(self.handle_client_on_transport(
+            stream,
+            origin,
+            ConnectionTransport::Local,
+        )))
+        .await;
     }
 
     async fn handle_client_on_transport<S>(
@@ -10246,11 +10252,11 @@ impl DaemonServer {
                         Ok(DaemonRequest::SupervisorRequestV1 { .. } | DaemonRequest::SupervisorConverseV1 { .. })
                     )
                         // A pane process may read supervisor chat, never send or write as the owner.
-                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorChatV1 { op }) if op.mutates())
-                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorDispatch { request }) if request.mutates())
+                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorChatV1 { op, .. }) if op.mutates())
+                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorDispatch { request, .. }) if request.mutates())
                         || matches!(
                             req.as_ref(),
-                            Ok(DaemonRequest::SupervisorSetup { request })
+                            Ok(DaemonRequest::SupervisorSetup { request, .. })
                                 if !matches!(
                                     request,
                                     super::protocol::SupervisorSetupAction::Status
@@ -10375,6 +10381,28 @@ impl DaemonServer {
                     } else { None };
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
                     let mut caller_gone = false;
+                    crate::hub_runtime::reset_admission();
+                    let bot_refusal = match req.as_ref().ok().and_then(|r| r.supervisor_bot_scope()) {
+                        Some(raw_bot)
+                            if busy_refusal.is_none()
+                                && recovery_refusal.is_none()
+                                && peer_refusal.is_none() =>
+                        {
+                            crate::hub_runtime::require_hosted_bot_async(
+                                Some(self.remote_state().as_ref()),
+                                raw_bot,
+                                crate::hub_runtime::AbsentBot::Hosted,
+                            )
+                            .await
+                            .err()
+                            .map(|failure| DaemonResponse::Error {
+                                message: failure.message.clone(),
+                                code: Some(failure.code.clone()),
+                                details: Some(failure.to_json()),
+                            })
+                        }
+                        _ => None,
+                    };
                     // On standby the lease holder answers the owner's supervisor calls; a
                     // refused or busy request never goes out. `holder_response` boxes its own
                     // future, so this poll frame holds a pointer rather than the future.
@@ -10383,16 +10411,18 @@ impl DaemonServer {
                             if is_local
                                 && busy_refusal.is_none()
                                 && recovery_refusal.is_none()
-                                && peer_refusal.is_none() =>
+                                && peer_refusal.is_none()
+                                && bot_refusal.is_none() =>
                         {
                             crate::hub_runtime::holder_response(self.remote_state(), request, pane_peer).await
                         }
                         _ => None,
                     };
-                    let resp = match req {
+                    let mut resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),
                 _ if peer_refusal.is_some() => peer_refusal.expect("checked above"),
+                _ if bot_refusal.is_some() => bot_refusal.expect("checked above"),
                 _ if holder_answer.is_some() => holder_answer.take().expect("checked above"),
                 // A committed predecessor never serves a local session it transferred: the
                 // successor is that session's only owner (todo 8).
@@ -12105,10 +12135,10 @@ impl DaemonServer {
                 Ok(DaemonRequest::GetAgentIntegration) => DaemonResponse::AgentIntegrationOk {
                     enabled: self.agent_integration.enabled(),
                 },
-                Ok(DaemonRequest::SupervisorSnapshot) => DaemonResponse::SupervisorSnapshotOk {
+                Ok(DaemonRequest::SupervisorSnapshot { .. }) => DaemonResponse::SupervisorSnapshotOk {
                     snapshot: crate::hub_runtime::supervisor_snapshot(self.remote_state()).await,
                 },
-                Ok(DaemonRequest::SupervisorDispatch { request }) => {
+                Ok(DaemonRequest::SupervisorDispatch { request, .. }) => {
                     match crate::hub_runtime::supervisor_dispatch(self.remote_state(), request).await {
                         Ok(result) => DaemonResponse::SupervisorDispatchOk { result },
                         Err(error) => DaemonResponse::Error {
@@ -12153,7 +12183,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorGlobalPause { paused }) => {
+                Ok(DaemonRequest::SupervisorGlobalPause { paused, .. }) => {
                     match crate::hub_runtime::set_supervisor_paused(self.remote_state(), paused, "desktop").await {
                         Ok(changed) => DaemonResponse::SupervisorControlOk {
                             result: serde_json::json!({ "paused": paused, "changed": changed }),
@@ -12165,7 +12195,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorSettings { enabled }) => {
+                Ok(DaemonRequest::SupervisorSettings { enabled, .. }) => {
                     match crate::hub_runtime::supervisor_settings(self.remote_state(), enabled).await {
                         Ok(result) => DaemonResponse::SupervisorControlOk { result },
                         Err(error) => DaemonResponse::Error {
@@ -12175,7 +12205,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorActionUndo { id }) => {
+                Ok(DaemonRequest::SupervisorActionUndo { id, .. }) => {
                     match crate::hub_runtime::undo_supervisor_action(self.remote_state(), id).await {
                         Ok(()) => DaemonResponse::SupervisorControlOk { result: serde_json::json!({ "undone": id }) },
                         Err(error) => DaemonResponse::Error {
@@ -12185,7 +12215,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorHubStart) => {
+                Ok(DaemonRequest::SupervisorHubStart { .. }) => {
                     use crate::hub_runtime::HubStartError;
                     match crate::hub_runtime::start_supervisor(self.remote_state(), "desktop").await {
                         Ok(started) => DaemonResponse::SupervisorControlOk {
@@ -12208,7 +12238,7 @@ impl DaemonServer {
                         }
                     }
                 }
-                Ok(DaemonRequest::SupervisorSetPaused { lane_key, paused }) => {
+                Ok(DaemonRequest::SupervisorSetPaused { lane_key, paused, .. }) => {
                     let gate = crate::hub_runtime::PauseGate { peer_refusal: pause_peer_refusal.clone() };
                     match crate::hub_runtime::set_lane_paused_gated(self.remote_state(), &lane_key, paused, "desktop", gate).await {
                         Ok(_) => DaemonResponse::SupervisorSetPausedOk { paused },
@@ -12224,7 +12254,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorHandOver { host_id, session_id, instruction }) => {
+                Ok(DaemonRequest::SupervisorHandOver { host_id, session_id, instruction, .. }) => {
                     match crate::hub_runtime::panel_autonomy::hand_to_supervisor(&host_id, &session_id, &instruction).await {
                         Some(Ok(admission)) => DaemonResponse::SupervisorHandOverOk { goal_id: admission.receipt.goal_id },
                         // No hub is open in this daemon: the answer an absent supervisor service gives,
@@ -12241,7 +12271,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorGoal { request }) => {
+                Ok(DaemonRequest::SupervisorGoal { request, .. }) => {
                     match crate::hub_runtime::supervisor_goal(self.remote_state(), request).await {
                         Ok(snapshot) => DaemonResponse::SupervisorGoalOk { snapshot },
                         Err(error) => DaemonResponse::Error {
@@ -12251,7 +12281,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorEngine { request }) => {
+                Ok(DaemonRequest::SupervisorEngine { request, .. }) => {
                     match crate::hub_runtime::supervisor_engine(self.remote_state(), request).await {
                         Ok(snapshot) => DaemonResponse::SupervisorEngineOk { snapshot },
                         Err(error) => DaemonResponse::Error {
@@ -12261,7 +12291,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorMoveHere { force, replace_local }) => {
+                Ok(DaemonRequest::SupervisorMoveHere { force, replace_local, .. }) => {
                     match crate::supervisor_move::move_supervisor_here(
                         self.remote_state(),
                         &self.paired_hosts,
@@ -12279,7 +12309,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorRequestV1 { envelope, cli, mcp }) => {
+                Ok(DaemonRequest::SupervisorRequestV1 { envelope, cli, mcp, .. }) => {
                     let caller = if mcp {
                         crate::hub_runtime::SupervisorCaller::Mcp
                     } else if cli {
@@ -12296,7 +12326,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::LaneLifecycle { operation, body }) => {
+                Ok(DaemonRequest::LaneLifecycle { operation, body, .. }) => {
                     match crate::hub_runtime::lane_lifecycle(&operation, body).await {
                         Ok((status, value)) => DaemonResponse::LaneLifecycleOk { status, value },
                         Err(failure) => DaemonResponse::Error {
@@ -12306,7 +12336,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorReadV1 { request }) => {
+                Ok(DaemonRequest::SupervisorReadV1 { request, .. }) => {
                     match crate::hub_runtime::supervisor_read(self.remote_state(), request).await {
                         Ok(value) => DaemonResponse::SupervisorReadV1Ok { value },
                         Err(failure) => DaemonResponse::Error {
@@ -12316,7 +12346,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorConverseV1 { text, mentions, request_id, question_id }) => {
+                Ok(DaemonRequest::SupervisorConverseV1 { text, mentions, request_id, question_id, .. }) => {
                     let input = ferryx_hub::supervisor::transcript::ConverseInput { text, mentions, request_id, question_id };
                     match crate::hub_runtime::supervisor_converse(
                         self.remote_state(),
@@ -12333,7 +12363,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorChatV1 { op }) => {
+                Ok(DaemonRequest::SupervisorChatV1 { op, .. }) => {
                     match crate::hub_runtime::chat_dispatch::handle(
                         self.remote_state(),
                         op,
@@ -12349,7 +12379,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorSetup { request }) => {
+                Ok(DaemonRequest::SupervisorSetup { request, .. }) => {
                     match crate::hub_runtime::supervisor_setup(self.remote_state(), request).await {
                         Ok(value) => DaemonResponse::SupervisorSetupOk { value },
                         Err(error) => DaemonResponse::Error {
@@ -13193,9 +13223,26 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
-                Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account }) => {
+                Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
                     let serve = async {
-                        match crate::agent_control::fence::SupervisorFence::from_wire(supervisor_fence, supervisor_account) {
+                        // A card answer mutates the hosted bot's hub; the fence below keeps
+                        // its own per-pane meaning of `supervisorId`.
+                        if crate::remote::server::agent_control_service::is_recovery_card_answer(&request) {
+                            if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
+                                Some(&self.remote_state),
+                                supervisor_id.as_deref(),
+                                crate::hub_runtime::AbsentBot::Hosted,
+                            )
+                            .await
+                            {
+                                return DaemonResponse::Error {
+                                    message: failure.message.clone(),
+                                    code: Some(failure.code.clone()),
+                                    details: Some(failure.to_json()),
+                                };
+                            }
+                        }
+                        match crate::agent_control::fence::SupervisorFence::from_wire_for(supervisor_fence, supervisor_account, supervisor_id) {
                             Err(refusal) => crate::remote::server::agent_control_service::fence_response(&refusal),
                             Ok(fence) => {
                                 // A recovery card is answered by this daemon's scheduler wherever its
@@ -13365,6 +13412,13 @@ impl DaemonServer {
             drop(legacy_route_guard);
             if caller_gone {
                 break;
+            }
+            if let Some(failure) = crate::hub_runtime::admission_override() {
+                resp = DaemonResponse::Error {
+                    message: failure.message.clone(),
+                    code: Some(failure.code.clone()),
+                    details: Some(failure.to_json()),
+                };
             }
 
             response_buf.clear();

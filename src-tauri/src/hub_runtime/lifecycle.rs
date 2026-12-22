@@ -11,7 +11,10 @@ pub(super) static HUB_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 /// Whether the hub is parked: `start` ran, but nothing (login PATH, database, publisher, lease
 /// client) is open until `hub start` or a supervisor surface needs it.
 pub(super) fn hub_parked() -> bool {
-    supervisor_view().is_none() && slot_get(&HUB_INPUTS).is_some() && !HUB_TASKS.is_retired()
+    slot_get(&SUPERVISOR_VIEW).is_none()
+        && slot_get(&HUB_INPUTS).is_some()
+        && !HUB_TASKS.is_retired()
+        && hosted_state().bot().is_some()
 }
 
 /// How long a parked hub whose open failed is left alone before a supervisor surface (a GUI
@@ -46,6 +49,9 @@ where
         return;
     }
     let _transition = HUB_TRANSITION.lock().await;
+    if !admitted_is_hosted() {
+        return;
+    }
     let Some(inputs) = slot_get(&HUB_INPUTS).filter(|_| hub_parked()) else {
         return;
     };
@@ -101,22 +107,37 @@ pub(super) async fn park() {
 }
 
 /// Whether a machine with a stopped hub may still follow another machine's supervisor lease:
-/// enrolled, and not known to be its account's only lease machine. Its stopped hub stays open
+/// it hosts a bot, is enrolled, and is not known to be its account's only lease machine. Its stopped hub stays open
 /// so the lease client keeps naming the holder that pane observations are forwarded to.
 pub(super) fn follows_holder(facts: &BootLeaseFacts) -> bool {
-    facts.enrolled
+    facts.hosted.bot().is_some()
+        && facts.enrolled
         && facts
             .persisted
             .as_ref()
             .is_none_or(|lease| lease.account_machine_count != Some(1))
 }
 
-/// The hub database `config` names (else the default).
+/// Loads the hub config for `bot`: `default` keeps [`HubConfig::load`] (honoring daemon env
+/// and `~/.ferryx/hub/env`); every other bot reads only `<home>/.ferryx/hubs/<id>/{config.json,env}` (D5).
+pub(crate) fn load_hub_config_for(
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+) -> Result<HubConfig, String> {
+    if bot.is_default() {
+        return HubConfig::load().map_err(|error| error.to_string());
+    }
+    let home = ferryx_hub::hub_env::home_dir()
+        .ok_or_else(|| "cannot resolve home directory for supervisor bot config".to_owned())?;
+    let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(&home, bot);
+    HubConfig::load_for(&bot_home, bot).map_err(|error| error.to_string())
+}
+
+/// The hub database `config` names (else the hosted bot's default).
 pub(super) fn hub_database(config: &HubConfig) -> std::path::PathBuf {
     config
         .database_path
         .clone()
-        .unwrap_or_else(ferryx_hub::hub::default_database_path)
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot_or_default()))
 }
 
 /// The database of the hub `start` parked.
@@ -210,8 +231,15 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Generation>,
 {
+    // Serialised with park and a bot switch. No holder of this lock starts a generation (they
+    // call `open_generation` directly), so this cannot deadlock.
+    let _transition = HUB_TRANSITION.lock().await;
     if HUB_TASKS.is_retired() {
         return Err(HubStartError::HandedOver);
+    }
+    if pool.is_closed() {
+        // The caller's hub was switched away or parked while this start waited.
+        return Err(HubStartError::Unavailable);
     }
     if let Some(lease) = lease {
         if !lease.allows_hub() {
@@ -397,6 +425,22 @@ pub(super) async fn stand_down(running: &tokio::sync::Mutex<Option<Generation>>)
     true
 }
 
+/// [`stand_down`], then the final checkpoint and only then the lease release.
+pub(super) async fn stand_down_then_release<P, PF, R, RF>(
+    running: &tokio::sync::Mutex<Option<Generation>>,
+    publish: P,
+    release: R,
+) -> crate::supervisor_checkpoint::CleanStop
+where
+    P: FnOnce() -> PF,
+    PF: std::future::Future<Output = Result<String, String>>,
+    R: FnOnce() -> RF,
+    RF: std::future::Future<Output = bool>,
+{
+    stand_down(running).await;
+    crate::supervisor_checkpoint::publish_then_release(publish, release).await
+}
+
 /// Follows the lease client's start/stop decisions: `false` stands the generation down,
 /// `true` (promotion) runs `promote` into the empty slot.
 pub(super) async fn follow_lease<F, Fut>(
@@ -489,7 +533,7 @@ pub(super) async fn promote_generation() -> Option<Generation> {
         .config
         .database_path
         .clone()
-        .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot_or_default()));
     // A takeover granted against a pulled checkpoint stages it first (todo 7's import).
     if let Some(dir) = database.parent() {
         crate::supervisor_move::import_pending(dir).await;
@@ -538,6 +582,9 @@ pub async fn start_supervisor(state: &RemoteGatewayState, by: &str) -> Result<bo
         return Err(HubStartError::Unavailable);
     };
     let started = start_generation(&running, &launch).await?;
+    if started {
+        mark_committed();
+    }
     tracing::info!(by, started, "supervisor hub start requested");
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
@@ -560,6 +607,206 @@ pub fn retire_for_handover() {
     }
 }
 
+/// Switches the bot this daemon hosts (`host <id>` with `Some(id)`, `unhost` with `None`, D14).
+/// Stops only the hub generation and its boot/cron tasks, updates `~/.ferryx/supervisors.json`,
+/// updates the active bot state, and opens the new bot's home (or leaves the hub parked on
+/// `unhost`). `control.sock` (`HUB_TASKS`) and every PTY session stay alive.
+pub async fn switch_hosted_bot(
+    server: Arc<DaemonServer>,
+    target: Option<ferryx_hub::supervisor_home::SupervisorId>,
+) -> Result<(), String> {
+    let home = ferryx_hub::hub_env::home_dir()
+        .ok_or_else(|| "cannot resolve home directory for supervisors.json".to_owned())?;
+    switch_hosted_bot_in(&home, server, target, open_hub).await
+}
+
+/// [`switch_hosted_bot`] rooted at `home` and opening the new bot via `open`.
+pub(super) async fn switch_hosted_bot_in<O, F>(
+    home: &std::path::Path,
+    server: Arc<DaemonServer>,
+    target: Option<ferryx_hub::supervisor_home::SupervisorId>,
+    open: O,
+) -> Result<(), String>
+where
+    O: FnOnce(Arc<DaemonServer>, HubConfig) -> F,
+    F: std::future::Future<Output = Result<(), String>>,
+{
+    let _transition = HUB_TRANSITION.lock().await;
+    if HUB_TASKS.is_retired() {
+        return Err("this daemon handed the hub over to its successor".to_owned());
+    }
+    let home_buf = home.to_path_buf();
+    let saved_target = target.clone();
+    // The new bot's config is loaded before anything changes: a bad one refuses the switch and
+    // leaves the running bot and supervisors.json as they are.
+    let config = crate::ipc::run_blocking(move || {
+        let config =
+            match &saved_target {
+                Some(bot) => {
+                    let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(&home_buf, bot);
+                    Some(HubConfig::load_for(&bot_home, bot).map_err(|error| {
+                        crate::ipc::error::IpcError::internal(error.to_string())
+                    })?)
+                }
+                None => None,
+            };
+        let mut settings = ferryx_hub::supervisor_home::load_supervisors_in(&home_buf)
+            .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))?;
+        settings.hosted_bot = saved_target.clone();
+        // D9: on a hosting machine memorySyncGroup cannot differ from hostedBot.
+        if let Some(ref bot) = saved_target {
+            if settings.memory_sync_group.as_ref() != Some(bot) {
+                settings.memory_sync_group = None;
+            }
+        }
+        ferryx_hub::supervisor_home::save_supervisors_in(&home_buf, &settings)
+            .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))?;
+        Ok(config)
+    })
+    .await
+    .map_err(|error| error.message)?;
+
+    // End the running generation and stop only hub tasks; HUB_TASKS (control.sock) and all
+    // PTY sessions remain untouched. The lease follower goes first so nothing restarts it.
+    BOOT_TASKS.abort_all();
+    CRON_TASKS.abort_all();
+    let previous_lease = LEASE_HANDLE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((_, running)) = slot_get(&SUPERVISOR_VIEW) {
+        let holder = previous_lease
+            .as_ref()
+            .filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
+        let launch = slot_get(&SUPERVISOR_LAUNCH);
+        match holder.zip(launch.as_ref()) {
+            // As `hub stop`: the final checkpoint holds every write and precedes the release. An
+            // unreachable relay leaves the lease to expire and the switch goes on.
+            Some((handle, launch)) => {
+                stand_down_then_release(
+                    &running,
+                    || publish_checkpoint(launch),
+                    || async move {
+                        tokio::time::timeout(std::time::Duration::from_secs(2), handle.release())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|role| !role.runs_hub())
+                    },
+                )
+                .await;
+            }
+            None => {
+                stand_down(&running).await;
+            }
+        }
+    } else if let Some(handle) = previous_lease {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle.release()).await;
+    }
+    // Neither bot is served until the new one is set below.
+    set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));
+    holder_link::LINK.note_holder(None);
+    let _ = NO_HOLDER_LINE.send_replace(None);
+    ferryx_hub::meta::mhc_supervisor::clear_installed();
+    if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
+        forget_cron_pool();
+        install_lease_stop(None);
+        set_lease_gate(None);
+        install_holder_gate(None);
+        crate::agent_control::fence::install_source(None);
+        server.handover_manager.set_supervisor_lease(None);
+        panel_autonomy::uninstall();
+        slot_set(&SUPERVISOR_VIEW, None);
+        slot_set(&SUPERVISOR_LAUNCH, None);
+        HUB_PUBLISHED.send_replace(false);
+        ferryx_hub::storage::close_fully(&hub.pool).await;
+    } else {
+        forget_cron_pool();
+        install_lease_stop(None);
+        set_lease_gate(None);
+        install_holder_gate(None);
+        crate::agent_control::fence::install_source(None);
+        server.handover_manager.set_supervisor_lease(None);
+    }
+
+    match target.zip(config) {
+        Some((bot, config)) => {
+            set_hosted_state(HostedBot::Bot(bot));
+            seed_local_checkpoint(crate::remote::auth::canonical_remote_dir().as_deref()).await;
+            reload_memory_store().await;
+            slot_set(
+                &HUB_INPUTS,
+                Some(HubInputs {
+                    server: Arc::clone(&server),
+                    config: config.clone(),
+                }),
+            );
+            note_open(open(server, config).await)
+        }
+        None => {
+            let hosted = HostedBot::Unhosted;
+            set_hosted_state(hosted.clone());
+            crate::supervisor_checkpoint::shared().set_local(None);
+            reload_memory_store().await;
+            let (gate, _) = unleased_bot_gate(&hosted);
+            set_lease_gate(Some(gate));
+            slot_set(
+                &HUB_INPUTS,
+                Some(HubInputs {
+                    server,
+                    config: HubConfig::default(),
+                }),
+            );
+            slot_set(&OPEN_FAILED_AT, None);
+            tracing::info!("supervisor bot unhosted; hub parked without touching PTY sessions");
+            Ok(())
+        }
+    }
+}
+
+/// Moves the memory store to the bot just saved in supervisors.json. A failed reload has already
+/// dropped the previous bot's store, so memory stays unavailable rather than serving it.
+async fn reload_memory_store() {
+    if let Err(failure) = super::memory_sync::reload_active_bot().await {
+        tracing::warn!(code = %failure.code, "the supervisor memory store was not reloaded");
+    }
+}
+
+pub(super) async fn seed_local_checkpoint_for_boot() -> HostedBot {
+    seed_local_checkpoint_for_boot_in(
+        ferryx_hub::hub_env::home_dir(),
+        crate::remote::auth::canonical_remote_dir(),
+    )
+    .await
+}
+
+pub(super) async fn seed_local_checkpoint_for_boot_in(
+    home: Option<std::path::PathBuf>,
+    remote_dir: Option<std::path::PathBuf>,
+) -> HostedBot {
+    // Resolve the hosted bot before reading the checkpoint store so a non-default bot is never
+    // seeded with `default`'s checkpoint (and unhosted/unreadable settings clear any local seed).
+    let hosted = read_hosted_bot_for_home(home).await;
+    set_hosted_state(hosted.clone());
+    seed_local_checkpoint(remote_dir.as_deref()).await;
+    hosted
+}
+
+/// Replaces the local checkpoint with the hosted bot's newest one, or none.
+async fn seed_local_checkpoint(remote_dir: Option<&std::path::Path>) {
+    let dir = crate::supervisor_checkpoint::checkpoint_dir_with(remote_dir);
+    let newest = if let Some(dir) = dir {
+        let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
+        tokio::task::spawn_blocking(move || store.newest())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    crate::supervisor_checkpoint::shared().set_local(newest);
+}
+
 /// Opens the hub after the daemon has announced ready. Failures are returned to the caller,
 /// which logs them and leaves the daemon up. A hub the owner stopped is parked: only the
 /// control listener runs, and nothing else (login PATH, database, checkpoint publisher, lease
@@ -568,15 +815,29 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
     if std::env::var("FERRYX_HUB").ok().as_deref() == Some("off") {
         return Ok(());
     }
-    let config = HubConfig::load().map_err(|error| error.to_string())?;
-    if let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() {
-        let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
-        let newest = tokio::task::spawn_blocking(move || store.newest())
-            .await
-            .ok()
-            .flatten();
-        crate::supervisor_checkpoint::shared().set_local(newest);
-    }
+    let hosted = seed_local_checkpoint_for_boot().await;
+    let Some(active_bot) = hosted.bot().cloned() else {
+        // Unhosted or unreadable supervisors.json: never open `default`'s database or preempt
+        // another daemon's control socket. Park with a non-running gate so callers receive
+        // `SUPERVISOR_NOT_HOSTED` / file error instead of touching any hub database.
+        server.handover_manager.on_commit(retire_for_handover);
+        let (gate, _) = unleased_bot_gate(&hosted);
+        set_lease_gate(Some(gate));
+        slot_set(
+            &HUB_INPUTS,
+            Some(HubInputs {
+                server,
+                config: HubConfig::default(),
+            }),
+        );
+        serve_control();
+        tracing::info!(
+            ?hosted,
+            "ferryx hub stayed parked: no hosted supervisor bot"
+        );
+        return Ok(());
+    };
+    let config = load_hub_config_for(&active_bot)?;
     // This daemon owns the hub from here; a later handover commit ends it again.
     server.handover_manager.on_commit(retire_for_handover);
     let database = hub_database(&config);
@@ -651,6 +912,9 @@ where
 /// lease client with its followers, and the boot generation unless the owner stopped the hub.
 /// Called under [`HUB_TRANSITION`], at daemon start or when a parked hub is needed.
 pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Result<(), String> {
+    if hosted_state().bot().is_none() {
+        return Err("no hosted supervisor bot configured".to_owned());
+    }
     // launchd gives the daemon a minimal PATH; resolve the login-shell PATH once so inbox
     // watchers, cron scripts, and every other hub child find imsg, zele, bun, and friends.
     if let Err(error) = tokio::task::spawn_blocking(ferryx_hub::child_env::init).await {
@@ -698,6 +962,7 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     let remote = Arc::clone(server.remote_state());
     let handover = Arc::clone(&server.handover_manager);
     let facts = boot_lease_facts().await;
+    let hosted = facts.hosted.clone();
     let followers = start_booted(
         HubLaunch {
             server,
@@ -720,9 +985,17 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
             // The cron scheduler learns from the relay's sessions whether any relay arbitrates
             // the lease; one that never does leaves this machine the single job writer.
             follow_relay_lease(&relay);
+            let hosted = hosted.clone();
             async move {
-                let (gate, task) =
-                    spawn_lease_client(relay, wanted, handover_manager, carried).await;
+                // Only the bot this machine hosts is leased; hosting none binds a gate that
+                // never runs a generation.
+                let (gate, task) = match hosted.bot() {
+                    Some(bot) => {
+                        spawn_lease_client(relay, wanted, handover_manager, carried, bot.clone())
+                            .await
+                    }
+                    None => unleased_bot_gate(&hosted),
+                };
                 BOOT_TASKS.track(&task);
                 (gate, task)
             }

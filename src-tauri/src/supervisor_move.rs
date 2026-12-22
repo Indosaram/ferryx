@@ -21,6 +21,21 @@ pub(crate) fn install_hosts(hosts: PairedHostService) {
     *HOSTS.write().unwrap_or_else(|e| e.into_inner()) = Some(hosts);
 }
 
+/// The env file a move's import writes for bot `bot`: `default`'s configured file (else its
+/// home's `env`), and only the bot's own home `env` for any other bot, never `default`'s.
+fn move_env_file(
+    home: &std::path::Path,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+    default_env: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    let own = || ferryx_hub::supervisor_home::supervisor_home_in(home, bot).join("env");
+    if bot.is_default() {
+        default_env.unwrap_or_else(own)
+    } else {
+        own()
+    }
+}
+
 /// The installed inventory, `None` before the hub opened.
 pub(crate) fn installed_hosts() -> Option<PairedHostService> {
     HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -102,6 +117,47 @@ struct PairedMovePeer<'a> {
     hosts: &'a dyn PairedHosts,
     account: &'a dyn AccountGrants,
     channel: &'a dyn SecureChannel,
+    /// The bot being moved or pulled, read once when the move or pull started (D20).
+    bot: ferryx_hub::supervisor_home::SupervisorId,
+}
+
+/// The `supervisorId` a request about `bot` carries to `machine`: always, `default` included,
+/// to a `supervisorBotsV1` peer. An older peer only knows `default` and gets no id; any other
+/// bot is refused before anything is sent to it.
+async fn wire_bot(
+    channel: &dyn SecureChannel,
+    machine: &str,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+) -> Result<Option<String>, MoveError> {
+    let response = channel
+        .request(machine, "GET", "/api/v1/capabilities", None, 64 * 1024)
+        .await
+        .map_err(peer_error)?;
+    if response.status != 200 {
+        return Err(peer_refusal(response.status, &response.body));
+    }
+    let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    let tells_bots_apart = value["capabilities"].as_array().is_some_and(|names| {
+        names
+            .iter()
+            .any(|name| name == crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+    });
+    match (tells_bots_apart, bot.is_default()) {
+        (true, _) => Ok(Some(bot.to_string())),
+        (false, true) => Ok(None),
+        (false, false) => Err(MoveError::new(
+            409,
+            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+            "the holder cannot tell supervisor bots apart; update it first",
+        )),
+    }
+}
+
+fn checkpoint_path(bot: Option<String>) -> String {
+    match bot {
+        Some(bot) => format!("{CHECKPOINT_PATH}?supervisorId={bot}"),
+        None => CHECKPOINT_PATH.to_owned(),
+    }
 }
 
 impl PairedMovePeer<'_> {
@@ -199,7 +255,12 @@ fn peer_refusal(status: u16, body: &[u8]) -> MoveError {
 #[async_trait]
 impl cp::MovePeer for PairedMovePeer<'_> {
     async fn release_to(&self, holder: &str, target: &str) -> Result<Option<String>, MoveError> {
-        let body = serde_json::to_vec(&json!({ "targetMachineId": target })).unwrap_or_default();
+        self.ensure_paired(holder).await?;
+        let mut body = json!({ "targetMachineId": target });
+        if let Some(bot) = wire_bot(self.channel, holder, &self.bot).await? {
+            body["supervisorId"] = json!(bot);
+        }
+        let body = serde_json::to_vec(&body).unwrap_or_default();
         let response = self
             .request(
                 holder,
@@ -217,8 +278,10 @@ impl cp::MovePeer for PairedMovePeer<'_> {
     }
 
     async fn fetch(&self, holder: &str) -> Result<(String, Vec<u8>), MoveError> {
+        self.ensure_paired(holder).await?;
+        let path = checkpoint_path(wire_bot(self.channel, holder, &self.bot).await?);
         let response = self
-            .request(holder, "GET", CHECKPOINT_PATH, None, checkpoint_limit())
+            .request(holder, "GET", &path, None, checkpoint_limit())
             .await?;
         served_checkpoint(response)
     }
@@ -250,6 +313,9 @@ struct HubMoveImport {
     machine_id: String,
     paired: Vec<ferryx_hub::checkpoint::PairedHostMapping>,
     replace_local: bool,
+    /// The bot hosted when this importer was built (one per move or promotion); `None` refuses
+    /// the import.
+    bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
 }
 
 impl HubMoveImport {
@@ -259,12 +325,14 @@ impl HubMoveImport {
         hub_dir: std::path::PathBuf,
         machine_id: String,
         paired: Vec<ferryx_hub::checkpoint::PairedHostMapping>,
+        bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
     ) -> Self {
         Self {
             hub_dir,
             machine_id,
             paired,
             replace_local: false,
+            bot,
         }
     }
 }
@@ -295,15 +363,19 @@ impl cp::MoveImport for HubMoveImport {
                 "neither HOME nor USERPROFILE names a home directory",
             )
         })?;
+        // A move carries only the hosted bot's home (D11): `default` keeps its configured env
+        // file, any other bot writes only `~/.ferryx/hubs/<id>/env`.
+        let Some(bot) = self.bot.as_ref() else {
+            return Err(MoveError::new(
+                503,
+                "SUPERVISOR_UNAVAILABLE",
+                "the hosted supervisor bot is not configured",
+            ));
+        };
+        let env_file = move_env_file(&home, bot, ferryx_hub::hub_env::env_file_path());
         let options = || ferryx_hub::checkpoint_import::ImportOptions {
             memory_root: home.join(".omo").join("memory").join("agents"),
-            env_file: ferryx_hub::hub_env::env_file_path().unwrap_or_else(|| {
-                ferryx_hub::supervisor_home::supervisor_home_in(
-                    &home,
-                    &ferryx_hub::supervisor_home::SupervisorId::default(),
-                )
-                .join("env")
-            }),
+            env_file: env_file.clone(),
             profile_omo_jsonc: None,
             now_ts: crate::hub_runtime::unix_now() as i64,
             write_private: ferryx_hub::checkpoint_import::default_private_writer(),
@@ -484,13 +556,18 @@ pub async fn move_supervisor_here(
     };
     let handle = crate::hub_runtime::lease_handle().ok_or_else(unavailable)?;
     let hub_dir = crate::hub_runtime::open_hub_dir().ok_or_else(unavailable)?;
-    let dir = cp::checkpoint_dir().ok_or_else(|| {
-        MoveError::new(
-            503,
-            "SUPERVISOR_UNAVAILABLE",
-            "the Ferryx data directory cannot be resolved",
-        )
-    })?;
+    // Read once: the checkpoint store, hub directory and importer must belong to one bot.
+    let bot = crate::hub_runtime::hosted_bot();
+    let dir = bot
+        .as_ref()
+        .and_then(cp::checkpoint_dir_for)
+        .ok_or_else(|| {
+            MoveError::new(
+                503,
+                "SUPERVISOR_UNAVAILABLE",
+                "the Ferryx data directory cannot be resolved",
+            )
+        })?;
     let machine_id = crate::hub_runtime::lease_machine_id().await;
     let paired = hosts
         .list()
@@ -514,13 +591,19 @@ pub async fn move_supervisor_here(
         machine_id,
         paired,
         replace_local,
+        bot: bot.clone(),
     };
+    // A switch since `bot` was read would leave `hub_dir` naming the other bot's hub.
+    if !crate::hub_runtime::admitted_is_hosted() || crate::hub_runtime::hosted_bot() != bot {
+        return Err(unavailable());
+    }
     let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
     let peer = PairedMovePeer {
         link: &holder_link::LINK,
         hosts: &paired_hosts,
         account: &holder_link::AccountService,
         channel: hosts,
+        bot: bot.clone().ok_or_else(unavailable)?,
     };
     let store = cp::CheckpointStore::new(dir);
     let moved = cp::move_here(
@@ -534,6 +617,9 @@ pub async fn move_supervisor_here(
     )
     .await?;
     tracing::info!(by, moved, force, replace_local, "supervisor move requested");
+    if moved {
+        crate::hub_runtime::mark_committed();
+    }
     crate::remote::server::agent_control_service::publish_supervisor_changed(
         state,
         json!({ "hub": "moved" }),
@@ -550,7 +636,8 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
     let Some((id, kind)) = state.take_pending_import() else {
         return;
     };
-    let Some(dir) = cp::checkpoint_dir() else {
+    let bot = crate::hub_runtime::hosted_bot();
+    let Some(dir) = bot.as_ref().and_then(cp::checkpoint_dir_for) else {
         return;
     };
     let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -574,6 +661,7 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
         hub_dir.to_owned(),
         crate::hub_runtime::lease_machine_id().await,
         paired,
+        bot,
     );
     if let Err(error) =
         import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id, kind).await
@@ -631,7 +719,9 @@ async fn pull_from_holder_now() -> bool {
         return false;
     };
     let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let (Some(hosts), Some(dir)) = (hosts, cp::checkpoint_dir()) else {
+    let bot = crate::hub_runtime::hosted_bot();
+    let dir = bot.as_ref().and_then(cp::checkpoint_dir_for);
+    let (Some(hosts), Some(bot), Some(dir)) = (hosts, bot, dir) else {
         return false;
     };
     let Some(ack) = handle.query().await else {
@@ -644,6 +734,7 @@ async fn pull_from_holder_now() -> bool {
         hosts: &paired_hosts,
         account: &holder_link::AccountService,
         channel: &hosts,
+        bot,
     };
     let Some(stored) = pull(
         &ack,
@@ -687,7 +778,8 @@ async fn sync_recorded_now(
     me: &str,
 ) -> Option<cp::StoredCheckpoint> {
     let hosts = installed_hosts()?;
-    let store = cp::CheckpointStore::new(cp::checkpoint_dir()?);
+    let bot = crate::hub_runtime::hosted_bot()?;
+    let store = cp::CheckpointStore::new(cp::checkpoint_dir_for(&bot)?);
     let now = crate::hub_runtime::unix_now();
     if let Some(stored) = restore_newest(&store, recorded, now).await {
         return Some(stored);
@@ -716,6 +808,7 @@ async fn sync_recorded_now(
             hosts: &paired_hosts,
             account: &holder_link::AccountService,
             channel: &hosts,
+            bot,
         },
         channel: &hosts,
     };
@@ -745,9 +838,10 @@ impl cp::MovePeer for RecordedSources<'_> {
         if self.holder.as_deref() == Some(source) {
             return self.link_peer.fetch(source).await;
         }
+        let path = checkpoint_path(wire_bot(self.channel, source, &self.link_peer.bot).await?);
         let response = self
             .channel
-            .request(source, "GET", CHECKPOINT_PATH, None, checkpoint_limit())
+            .request(source, "GET", &path, None, checkpoint_limit())
             .await
             .map_err(peer_error)?;
         served_checkpoint(response)
@@ -1041,6 +1135,7 @@ mod tests {
             machine_id: "mach-b".to_owned(),
             paired: Vec::new(),
             replace_local: false,
+            bot: Some(ferryx_hub::supervisor_home::SupervisorId::default()),
         }
     }
 
@@ -1100,6 +1195,30 @@ mod tests {
         assert!(!state.reflects(&id));
     }
 
+    #[tokio::test]
+    async fn an_import_without_a_hosted_bot_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let hub_dir = root.path().join("hub");
+        let importer = HubMoveImport {
+            bot: None,
+            ..importer(hub_dir.clone())
+        };
+
+        let error = cp::MoveImport::import(
+            &importer,
+            &root.path().join("checkpoint.tar.zst"),
+            ImportKind::Restore,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (503, "SUPERVISOR_UNAVAILABLE")
+        );
+        assert!(!hub_dir.exists(), "nothing staged");
+    }
+
     /// Promotion's own importer never replaces the local supervisor: a hub with another
     /// identity is neither archived nor staged over.
     #[tokio::test]
@@ -1112,8 +1231,12 @@ mod tests {
             .await
             .close()
             .await;
-        let importer =
-            HubMoveImport::for_promotion(hub_dir.clone(), "mach-b".to_owned(), Vec::new());
+        let importer = HubMoveImport::for_promotion(
+            hub_dir.clone(),
+            "mach-b".to_owned(),
+            Vec::new(),
+            Some(ferryx_hub::supervisor_home::SupervisorId::default()),
+        );
         assert!(!importer.replace_local);
 
         let error = import_checkpoint(
@@ -1210,6 +1333,15 @@ mod tests {
             if !paired {
                 return Err(ClientError::local("HOST_UNAVAILABLE"));
             }
+            // The capability probe is neither recorded nor refused: these tests count requests
+            // about the checkpoint itself, on a peer without `supervisorBotsV1`.
+            if path == "/api/v1/capabilities" {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"capabilities":[]}"#.to_vec(),
+                });
+            }
             self.requests.lock().push(format!("{method} {path}"));
             if self.forbid.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                 self.forbid
@@ -1277,6 +1409,7 @@ mod tests {
             hosts: &hosts,
             account: &account,
             channel: &channel,
+            bot: ferryx_hub::supervisor_home::SupervisorId::default(),
         };
 
         let pulled = pull(&held_by_b(&id), &store, &peer, &state, 1_000).await;
@@ -1327,6 +1460,7 @@ mod tests {
             hosts: &hosts,
             account: &account,
             channel: &channel,
+            bot: ferryx_hub::supervisor_home::SupervisorId::default(),
         };
 
         assert_eq!(pull(&ack, &store, &peer, &state, 1_000).await, None);
@@ -1387,6 +1521,7 @@ mod tests {
             hosts: &hosts,
             account: &account,
             channel: &channel,
+            bot: ferryx_hub::supervisor_home::SupervisorId::default(),
         };
         let ack = SupervisorLeaseAck {
             checkpoint_id: None,
@@ -1448,6 +1583,7 @@ mod tests {
             hosts: &hosts,
             account: &account,
             channel: &channel,
+            bot: ferryx_hub::supervisor_home::SupervisorId::default(),
         };
 
         let pulled = pull(&held_by_b(&id), &store, &peer, &state, 1_000).await;
@@ -1524,6 +1660,7 @@ mod tests {
             hosts: &hosts,
             account: &account,
             channel: &channel,
+            bot: ferryx_hub::supervisor_home::SupervisorId::default(),
         };
 
         let error = cp::MovePeer::release_to(&peer, "mach-b", "mach-a")
@@ -1765,6 +1902,7 @@ mod tests {
             machine_id: "machine-b".into(),
             paired: Vec::new(),
             replace_local: false,
+            bot: Some(ferryx_hub::supervisor_home::SupervisorId::default()),
         };
         cp::MoveImport::preflight(&importer, &archive)
             .await
@@ -1798,6 +1936,7 @@ mod tests {
             machine_id: "machine-b".into(),
             paired: Vec::new(),
             replace_local,
+            bot: Some(ferryx_hub::supervisor_home::SupervisorId::default()),
         };
 
         let error = cp::MoveImport::preflight(&move_into(false), &exported)
@@ -1870,6 +2009,191 @@ mod tests {
                 .join(ferryx_hub::checkpoint_import::INCOMING_DB)
                 .exists(),
             "the legacy archive is staged"
+        );
+    }
+
+    /// D11: a move of `work` writes only `work`'s own env file, never `default`'s configured
+    /// one; a move of `default` keeps the configured file.
+    #[test]
+    fn a_move_writes_only_the_hosted_bots_env_file() {
+        let home = Path::new("/home/owner");
+        let configured = Some(PathBuf::from("/etc/ferryx/hub.env"));
+        let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+        assert_eq!(
+            move_env_file(home, &work, configured.clone()),
+            ferryx_hub::supervisor_home::supervisor_home_in(home, &work).join("env")
+        );
+        assert_ne!(
+            move_env_file(home, &work, configured.clone()),
+            move_env_file(home, &Default::default(), None)
+        );
+        assert_eq!(
+            move_env_file(home, &Default::default(), configured.clone()),
+            configured.unwrap()
+        );
+        assert_eq!(
+            move_env_file(home, &Default::default(), None),
+            ferryx_hub::supervisor_home::supervisor_home_in(home, &Default::default()).join("env")
+        );
+        // The checkpoint store a move publishes, pulls and imports from is the bot's own.
+        assert_eq!(
+            cp::checkpoint_dir_name(&Default::default()),
+            "supervisor-checkpoint"
+        );
+        assert_eq!(cp::checkpoint_dir_name(&work), "supervisor-checkpoint-work");
+    }
+
+    /// A holder that switched to bot `work`: it refuses a request naming another bot and
+    /// serves (releases, hands its archive to) one that names none.
+    struct SwitchedHolder {
+        bots_capable: bool,
+        served: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SecureChannel for SwitchedHolder {
+        async fn request(
+            &self,
+            _machine_id: &str,
+            method: &str,
+            path: &str,
+            body: Option<&[u8]>,
+            _limit: usize,
+        ) -> Result<HttpResponse, ClientError> {
+            let answer = |status: u16, body: Vec<u8>| {
+                Ok(HttpResponse {
+                    status,
+                    headers: vec![(
+                        cp::CHECKPOINT_ID_HEADER.to_owned(),
+                        cp::checkpoint_id_of(&body),
+                    )],
+                    body,
+                })
+            };
+            if path == "/api/v1/capabilities" {
+                let names = if self.bots_capable {
+                    vec![crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY]
+                } else {
+                    Vec::new()
+                };
+                return answer(
+                    200,
+                    json!({ "capabilities": names }).to_string().into_bytes(),
+                );
+            }
+            let body: Value = body
+                .and_then(|body| serde_json::from_slice(body).ok())
+                .unwrap_or(Value::Null);
+            let named = path
+                .split_once("?supervisorId=")
+                .map(|(_, bot)| bot)
+                .or(body["supervisorId"].as_str());
+            if named.is_some_and(|bot| bot != "work") {
+                let refusal = json!({"error": {"code": "SUPERVISOR_NOT_HOSTED", "message": "x"}});
+                return answer(409, refusal.to_string().into_bytes());
+            }
+            self.served.lock().push(format!("{method} {path}"));
+            answer(200, b"work archive".to_vec())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_move_of_default_never_releases_or_stores_a_switched_holders_bot() {
+        let root = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::new(root.path().join(cp::CHECKPOINT_DIR));
+        let (link, hosts, state) = (
+            HolderLink::new(),
+            FakeHosts::default(),
+            CheckpointState::default(),
+        );
+        hosts
+            .hosts
+            .lock()
+            .push(crate::hub_runtime::holder_link::tests::host(
+                "mach-b",
+                crate::paired_host::inventory::AuthStatus::Paired,
+            ));
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let channel = SwitchedHolder {
+            bots_capable: true,
+            served: Default::default(),
+        };
+        let peer = PairedMovePeer {
+            link: &link,
+            hosts: &hosts,
+            account: &account,
+            channel: &channel,
+            bot: ferryx_hub::supervisor_home::SupervisorId::default(),
+        };
+
+        let refused = cp::MovePeer::release_to(&peer, "mach-b", "mach-a")
+            .await
+            .unwrap_err();
+        let pulled = pull(
+            &held_by_b(&cp::checkpoint_id_of(b"work archive")),
+            &store,
+            &peer,
+            &state,
+            1_000,
+        )
+        .await;
+
+        assert_eq!(refused.code, "SUPERVISOR_NOT_HOSTED");
+        assert_eq!(pulled, None);
+        assert!(store.newest().is_none(), "no archive is stored");
+        assert!(channel.served.lock().is_empty(), "work is left untouched");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_pull_from_a_non_holder_names_its_bot() {
+        let (link, hosts) = (HolderLink::new(), FakeHosts::default());
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let channel = SwitchedHolder {
+            bots_capable: true,
+            served: Default::default(),
+        };
+        let bot = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+        let sources = RecordedSources {
+            holder: Some("mach-b".to_owned()),
+            link_peer: PairedMovePeer {
+                link: &link,
+                hosts: &hosts,
+                account: &account,
+                channel: &channel,
+                bot,
+            },
+            channel: &channel,
+        };
+
+        cp::MovePeer::fetch(&sources, "mach-c").await.unwrap();
+
+        assert_eq!(
+            *channel.served.lock(),
+            ["GET /api/v1/supervisor/checkpoint?supervisorId=work"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_holder_without_bot_support_is_asked_only_about_default() {
+        let channel = SwitchedHolder {
+            bots_capable: false,
+            served: Default::default(),
+        };
+        let bot = |id| ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap();
+
+        let old = wire_bot(&channel, "mach-b", &bot("default")).await;
+        let refused = wire_bot(&channel, "mach-b", &bot("work")).await;
+
+        assert_eq!(old.unwrap(), None);
+        assert_eq!(
+            refused.unwrap_err().code,
+            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
         );
     }
 }

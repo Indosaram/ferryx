@@ -74,7 +74,7 @@ pub(crate) async fn holder_response_via(
             return None;
         }
     }
-    if matches!(request, DaemonRequest::SupervisorSnapshot) {
+    if matches!(request, DaemonRequest::SupervisorSnapshot { .. }) {
         let local = supervisor_snapshot(state).await;
         return Some(DaemonResponse::SupervisorSnapshotOk {
             snapshot: holder_snapshot(route, local).await,
@@ -93,6 +93,7 @@ fn inbox_ask_of(request: &DaemonRequest) -> Option<&str> {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         } => Some(ask_id.as_str()),
         _ => None,
     }
@@ -159,8 +160,9 @@ pub(crate) async fn respond(
     let (call, answer): (HolderCall, fn(Value) -> DaemonResponse) = match request {
         R::SupervisorReadV1 {
             request: SupervisorReadAction::Fleet | SupervisorReadAction::Role,
+            ..
         } => return None,
-        R::SupervisorReadV1 { request } => (HolderCall::Read(request.clone()), |value| {
+        R::SupervisorReadV1 { request, .. } => (HolderCall::Read(request.clone()), |value| {
             DaemonResponse::SupervisorReadV1Ok { value }
         }),
         R::SupervisorConverseV1 {
@@ -168,6 +170,7 @@ pub(crate) async fn respond(
             mentions,
             request_id,
             question_id,
+            ..
         } => (
             HolderCall::Converse {
                 text: text.clone(),
@@ -177,7 +180,9 @@ pub(crate) async fn respond(
             },
             |value| DaemonResponse::SupervisorConverseV1Ok { value },
         ),
-        R::SupervisorSetPaused { lane_key, paused } => (
+        R::SupervisorSetPaused {
+            lane_key, paused, ..
+        } => (
             HolderCall::Control(C::SetPaused {
                 lane_key: lane_key.clone(),
                 paused: *paused,
@@ -187,11 +192,11 @@ pub(crate) async fn respond(
                 None => undecodable("paused"),
             },
         ),
-        R::SupervisorGlobalPause { paused } => (
+        R::SupervisorGlobalPause { paused, .. } => (
             HolderCall::Control(C::GlobalPause { paused: *paused }),
             |result| DaemonResponse::SupervisorControlOk { result },
         ),
-        R::SupervisorGoal { request } => (
+        R::SupervisorGoal { request, .. } => (
             HolderCall::Control(C::Goal {
                 request: request.clone(),
             }),
@@ -201,6 +206,7 @@ pub(crate) async fn respond(
             host_id,
             session_id,
             instruction,
+            ..
         } => (
             HolderCall::Control(C::HandOver {
                 host_id: host_id.clone(),
@@ -214,26 +220,28 @@ pub(crate) async fn respond(
                 None => undecodable("goalId"),
             },
         ),
-        R::SupervisorActionUndo { id } => (HolderCall::Control(C::Undo { id: *id }), |result| {
-            DaemonResponse::SupervisorControlOk { result }
-        }),
-        R::SupervisorSetup { request } => (
+        R::SupervisorActionUndo { id, .. } => {
+            (HolderCall::Control(C::Undo { id: *id }), |result| {
+                DaemonResponse::SupervisorControlOk { result }
+            })
+        }
+        R::SupervisorSetup { request, .. } => (
             HolderCall::Control(C::Setup {
                 request: request.clone(),
             }),
             |value| DaemonResponse::SupervisorSetupOk { value },
         ),
-        R::SupervisorSettings { enabled } => (
+        R::SupervisorSettings { enabled, .. } => (
             HolderCall::Control(C::Settings { enabled: *enabled }),
             |result| DaemonResponse::SupervisorControlOk { result },
         ),
-        R::SupervisorEngine { request } => (
+        R::SupervisorEngine { request, .. } => (
             HolderCall::Control(C::Engine {
                 request: request.clone(),
             }),
             |snapshot| DaemonResponse::SupervisorEngineOk { snapshot },
         ),
-        R::SupervisorDispatch { request } => (
+        R::SupervisorDispatch { request, .. } => (
             HolderCall::Control(C::Dispatch {
                 request: request.clone(),
             }),
@@ -246,6 +254,7 @@ pub(crate) async fn respond(
             host_id: Some(host_id),
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         } => {
             if reached_directly(route, host_id).await {
                 return None;
@@ -264,6 +273,7 @@ pub(crate) async fn respond(
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         } => (
             HolderCall::Control(C::Team {
                 host_id: None,
@@ -331,6 +341,7 @@ pub(super) async fn read_holder_snapshot(
 ) -> Result<HolderSeen, RequestFailure> {
     let read = Operation::SupervisorRead {
         request: SupervisorReadAction::Snapshot,
+        supervisor_id: Some(crate::hub_runtime::hosted_bot_or_default().to_string()),
     };
     let mut snapshot = route
         .link
@@ -381,8 +392,16 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
             .to_holder_host(host)
             .map_err(|code| unmapped(code, host))
     };
+    let bot = Some(
+        super::chat_outbox::bound_bot()
+            .unwrap_or_else(crate::hub_runtime::hosted_bot_or_default)
+            .to_string(),
+    );
     Ok(match call {
-        HolderCall::Read(request) => Operation::SupervisorRead { request },
+        HolderCall::Read(request) => Operation::SupervisorRead {
+            request,
+            supervisor_id: bot,
+        },
         HolderCall::Converse {
             text,
             mentions,
@@ -399,6 +418,7 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
                 .collect::<Result<Vec<_>, _>>()?;
             Operation::SupervisorConverse {
                 input: json!({ "text": text, "mentions": mentions, "requestId": request_id, "questionId": question_id }),
+                supervisor_id: bot,
             }
         }
         HolderCall::Control(action) => {
@@ -451,11 +471,15 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
             };
             let action = serde_json::to_value(&action)
                 .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?;
-            Operation::SupervisorControl { action }
+            Operation::SupervisorControl {
+                action,
+                supervisor_id: bot,
+            }
         }
         HolderCall::Chat(op) => Operation::SupervisorPeerChat {
             op: serde_json::to_value(&op)
                 .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?,
+            supervisor_id: bot,
         },
         HolderCall::MemorySync(exchange) => Operation::SupervisorPeerMemorySync {
             exchange: serde_json::to_value(&exchange)

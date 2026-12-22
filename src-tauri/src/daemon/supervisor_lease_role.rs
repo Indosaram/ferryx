@@ -79,6 +79,16 @@ pub const RELAY_LEASE_UNSUPPORTED: &str = "RELAY_LEASE_UNSUPPORTED";
 /// Hint shown next to [`RELAY_LEASE_UNSUPPORTED`] in status output.
 pub const RELAY_LEASE_UNSUPPORTED_HINT: &str =
     "relay no longer advertises supervisorLeaseV1; after a deliberate relay downgrade run 'ferryx hub lease reset-capability'";
+/// Reason code of a machine hosting a supervisor bot other than `default` whose relay does not
+/// advertise `supervisorLeaseV2`: such a relay can only lease `default`, so the bot's hub stays
+/// stopped and nothing is sent for it (a frame without `supervisorId` would lease `default`).
+pub const SUPERVISOR_RELAY_TOO_OLD: &str = "SUPERVISOR_RELAY_TOO_OLD";
+/// Hint shown next to [`SUPERVISOR_RELAY_TOO_OLD`] in status output.
+pub const SUPERVISOR_RELAY_TOO_OLD_HINT: &str =
+    "the relay does not lease supervisor bots other than default (supervisorLeaseV2); update the relay or host default on this machine";
+/// Reason code of a machine hosting a bot other than `default` without an account enrollment:
+/// only an account's relay registry knows such a bot, so it is never run unleased.
+pub const SUPERVISOR_ACCOUNT_REQUIRED: &str = "SUPERVISOR_ACCOUNT_REQUIRED";
 /// Refusal code for a previous holder reacquiring without the matching
 /// checkpoint; handled like any other refusal (Standby, normal cadence).
 pub const LEASE_CHECKPOINT_MISMATCH: &str = "LEASE_CHECKPOINT_MISMATCH";
@@ -437,6 +447,10 @@ pub struct RoleMachine {
     last_grant_sent: Option<Instant>,
     /// End of Provisional once a capable relay session opened (monotonic).
     provisional_until: Option<Instant>,
+    /// The machine leases a bot other than `default` ([`RoleMachine::new_for_bot`]): it is
+    /// always relay-arbitrated, never Holder with fence 0, and a session that cannot lease the
+    /// bot is [`SUPERVISOR_RELAY_TOO_OLD`].
+    bot_scoped: bool,
 }
 
 impl RoleMachine {
@@ -447,17 +461,39 @@ impl RoleMachine {
         persisted: Option<PersistedLease>,
         now: Now,
     ) -> (Self, Vec<Action>) {
-        let snapshot = persisted.unwrap_or_default();
+        Self::new_for_bot(cfg, self_machine_id, account_bound, persisted, now, false)
+    }
+
+    /// [`Self::new`] for the machine's hosted bot. `bot_scoped` (a bot other than `default`):
+    /// the capability latch counts as set from the start, because such a bot exists only in a
+    /// relay registry and must never run unleased; without an account the role is
+    /// `Unleased{SUPERVISOR_ACCOUNT_REQUIRED}` and the hub never starts.
+    pub fn new_for_bot(
+        cfg: RoleConfig,
+        self_machine_id: impl Into<String>,
+        account_bound: bool,
+        persisted: Option<PersistedLease>,
+        now: Now,
+        bot_scoped: bool,
+    ) -> (Self, Vec<Action>) {
+        let mut snapshot = persisted.unwrap_or_default();
+        if bot_scoped {
+            snapshot.lease_capable = true;
+        }
         let leased = account_bound && snapshot.lease_capable;
         let held_fence =
             (leased && snapshot.last_role == LastRole::Holder && snapshot.last_fence > 0)
                 .then_some(snapshot.last_fence);
         let role = if leased {
             Role::standby_unknown()
+        } else if bot_scoped {
+            Role::Unleased {
+                reason: SUPERVISOR_ACCOUNT_REQUIRED.to_string(),
+            }
         } else {
             Role::Holder { fence: 0 }
         };
-        let actions = if leased {
+        let actions = if leased || bot_scoped {
             Vec::new()
         } else {
             vec![Action::StartHub]
@@ -481,6 +517,7 @@ impl RoleMachine {
             move_reserved_until: None,
             last_grant_sent: None,
             provisional_until: None,
+            bot_scoped,
         };
         (machine, actions)
     }
@@ -547,7 +584,19 @@ impl RoleMachine {
             Role::Unleased { reason } if reason == RELAY_LEASE_UNSUPPORTED => {
                 Some(RELAY_LEASE_UNSUPPORTED_HINT)
             }
+            Role::Unleased { reason } if reason == SUPERVISOR_RELAY_TOO_OLD => {
+                Some(SUPERVISOR_RELAY_TOO_OLD_HINT)
+            }
             _ => None,
+        }
+    }
+
+    /// The Unleased reason of a relay that cannot lease this machine's bot.
+    fn unsupported_reason(&self) -> &'static str {
+        if self.bot_scoped {
+            SUPERVISOR_RELAY_TOO_OLD
+        } else {
+            RELAY_LEASE_UNSUPPORTED
         }
     }
 
@@ -723,7 +772,7 @@ impl RoleMachine {
         if !lease_capable {
             if self.snapshot.lease_capable {
                 let role = Role::Unleased {
-                    reason: RELAY_LEASE_UNSUPPORTED.to_string(),
+                    reason: self.unsupported_reason().to_string(),
                 };
                 self.stand_down(role, StandDownReason::RelayLeaseUnsupported, out);
             }
@@ -834,7 +883,7 @@ impl RoleMachine {
             LeaseAck::Unavailable { reason_code } => {
                 if reason_code == lease::LEASE_UNSUPPORTED {
                     let role = Role::Unleased {
-                        reason: RELAY_LEASE_UNSUPPORTED.to_string(),
+                        reason: self.unsupported_reason().to_string(),
                     };
                     self.stand_down(role, StandDownReason::RelayLeaseUnsupported, out);
                 }
@@ -1029,6 +1078,10 @@ impl RoleMachine {
     }
 
     fn on_capability_reset(&mut self, now: Now, out: &mut Vec<Action>) {
+        // A bot other than `default` is never run unleased: there is no latch to clear.
+        if self.bot_scoped {
+            return;
+        }
         let snapshot = PersistedLease {
             last_role: LastRole::Holder,
             last_fence: 0,
@@ -2326,5 +2379,79 @@ mod tests {
             serde_json::from_str::<PersistedLease>(&text).unwrap(),
             lease
         );
+    }
+
+    /// A bot other than `default` is never Holder fence 0: a fresh (unlatched) machine starts
+    /// standby, a session without `supervisorLeaseV2` is `SUPERVISOR_RELAY_TOO_OLD` with nothing
+    /// sent, and a later capable session acquires.
+    #[test]
+    fn a_non_default_bot_never_runs_unleased_and_waits_for_a_v2_relay() {
+        let clock = Clock::new();
+        let (mut m, out) = RoleMachine::new_for_bot(
+            RoleConfig::default(),
+            "mach-a",
+            true,
+            None,
+            clock.at(0),
+            true,
+        );
+        assert!(out.is_empty(), "no StartHub: {out:?}");
+        assert_eq!(m.role(), &Role::standby_unknown());
+        assert!(m.leased());
+
+        let too_old = m.handle(
+            Event::SessionOpened {
+                lease_capable: false,
+            },
+            clock.at(1),
+        );
+        assert!(too_old.is_empty(), "nothing is sent: {too_old:?}");
+        assert_eq!(
+            m.role(),
+            &Role::Unleased {
+                reason: SUPERVISOR_RELAY_TOO_OLD.into()
+            }
+        );
+        assert_eq!(m.status_hint(), Some(SUPERVISOR_RELAY_TOO_OLD_HINT));
+        assert!(!m.is_holder_now(clock.at(1)));
+        assert!(m.handle(Event::Tick, clock.at(40)).is_empty());
+        // `reset-capability` cannot turn the bot into an unleased holder.
+        assert!(m.handle(Event::CapabilityReset, clock.at(41)).is_empty());
+        assert!(matches!(m.role(), Role::Unleased { .. }));
+
+        m.handle(Event::SessionClosed, clock.at(42));
+        let capable = m.handle(
+            Event::SessionOpened {
+                lease_capable: true,
+            },
+            clock.at(43),
+        );
+        assert_eq!(capable, vec![Action::SendAcquire { force: false }]);
+        assert_eq!(m.role(), &Role::standby_unknown());
+    }
+
+    /// Without an account a non-default bot has no registry to lease from: Unleased, hub stopped.
+    #[test]
+    fn a_non_default_bot_without_an_account_never_starts_the_hub() {
+        let clock = Clock::new();
+        let (mut m, out) = RoleMachine::new_for_bot(
+            RoleConfig::default(),
+            "mach-a",
+            false,
+            Some(latched(LastRole::Holder, 4, Some(1))),
+            clock.at(0),
+            true,
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            m.role(),
+            &Role::Unleased {
+                reason: SUPERVISOR_ACCOUNT_REQUIRED.into()
+            }
+        );
+        assert!(m
+            .handle(Event::RelayUnreachableAtBoot, clock.at(11))
+            .is_empty());
+        assert!(!m.may_act_now(clock.at(11)));
     }
 }

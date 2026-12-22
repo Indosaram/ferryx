@@ -638,3 +638,140 @@ fn the_turn_wait_ends_inside_the_relay_budget() {
     assert!(TURN_WAIT + Duration::from_secs(15) < relay_budget);
     assert!(TURN_WAIT < Duration::from_secs(600));
 }
+
+#[tokio::test]
+async fn supervisor_chat_routes_enforce_hosted_bot_and_never_touch_dispatcher_or_outbox() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let ops = ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap();
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(work),
+    ));
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
+        &ops,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            machine_id: "mach-ops".into(),
+            label: Some("Ops Box".into()),
+            fence: 4,
+            expires_in_secs: 60,
+        }),
+    );
+
+    let recorder = Recorder::echo();
+    let gateway = Gateway::start(recorder.clone(), LIMIT).await;
+    let token = gateway.owner_token();
+
+    for path in [
+        "/api/v1/supervisor/chat/threads?supervisorId=ops",
+        "/api/v1/supervisor/chat/threads/thr-1?supervisorId=ops",
+        "/api/v1/supervisor/chat/threads/thr-1/events?sinceRevision=0&supervisorId=ops",
+        "/api/v1/supervisor/runtime-stamps?supervisorId=ops",
+        "/api/v1/supervisor/memories?supervisorId=ops",
+        "/api/v1/supervisor/chat/outbox?supervisorId=default",
+    ] {
+        let (status, body) = gateway.get(path, &token).await;
+        assert_eq!(status, 409, "{path}: {body}");
+        assert_eq!(
+            body["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
+            "{path}"
+        );
+        if path.contains("supervisorId=ops") {
+            assert_eq!(body["error"]["details"]["holderMachineId"], "mach-ops");
+            assert_eq!(body["error"]["details"]["holderLabel"], "Ops Box");
+        }
+    }
+
+    for (path, payload) in [
+        (THREADS, json!({"title": "t", "supervisorId": "ops"})),
+        (
+            TURNS,
+            json!({"prompt": "hi", "requestId": "req-ops", "supervisorId": "ops"}),
+        ),
+        (
+            "/api/v1/supervisor/memories",
+            json!({"scope": "global", "content": "note", "supervisorId": "default"}),
+        ),
+    ] {
+        let (status, body) = gateway.post(path, &token, payload).await;
+        assert_eq!(status, 409, "{path}: {body}");
+        assert_eq!(
+            body["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
+            "{path}"
+        );
+    }
+
+    let (status, body) = gateway
+        .delete("/api/v1/supervisor/memories/mem-1?supervisorId=ops", &token)
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        body["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+
+    assert!(
+        recorder.ops().is_empty(),
+        "foreign supervisorId must never reach dispatcher/outbox: {:?}",
+        recorder.ops()
+    );
+
+    // Omitted supervisorId and explicit hosted bot (`work`) both succeed.
+    let (status, _) = gateway.get(THREADS, &token).await;
+    assert_eq!(status, 200);
+    let (status, _) = gateway
+        .get("/api/v1/supervisor/chat/threads?supervisorId=work", &token)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(recorder.ops().len(), 2);
+
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_spawned_send_keeps_the_bot_its_request_was_admitted_for() {
+    use crate::hub_runtime::{AbsentBot, HostedBot, SUPERVISOR_NOT_HOSTED};
+
+    /// Re-admits with no id, as `chat_dispatch::handle` does, after a switch.
+    struct SwitchThenAdmit;
+    #[async_trait::async_trait]
+    impl DeviceDispatch for SwitchThenAdmit {
+        async fn run(&self, _op: ChatOp) -> Result<serde_json::Value, RequestFailure> {
+            crate::hub_runtime::set_hosted_state(HostedBot::Bot(
+                ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap(),
+            ));
+            crate::hub_runtime::require_hosted_bot_async(None, None, AbsentBot::Hosted).await?;
+            Ok(json!({ "reachedTheNewBot": true }))
+        }
+    }
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(HostedBot::Bot(
+        ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap(),
+    )));
+
+    let response = crate::hub_runtime::with_admission(async {
+        crate::hub_runtime::require_hosted_bot_async(None, Some("work"), AbsentBot::Hosted)
+            .await
+            .expect("admitted");
+        send_turn(
+            Arc::new(SwitchThenAdmit),
+            ChatOp::QueryMemories {
+                query: Default::default(),
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    })
+    .await;
+
+    assert_eq!(response.status().as_u16(), 409);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], SUPERVISOR_NOT_HOSTED);
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+}

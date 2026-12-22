@@ -89,7 +89,16 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         }
     };
     runtime.block_on(async move {
-        let config = match HubConfig::load() {
+        let hosted = read_hosted_bot().await;
+        let Some(bot) = hosted.bot().cloned() else {
+            let refusal = not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            );
+            eprintln!("migrate: {}", refusal.message);
+            return 1;
+        };
+        let config = match load_hub_config_for(&bot) {
             Ok(config) => config,
             Err(error) => {
                 eprintln!("config: {error}");
@@ -99,7 +108,7 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         let path = config
             .database_path
             .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+            .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
         match ferryx_hub::import::open_and_migrate(
             &path,
             &source,
@@ -208,11 +217,20 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
         op => op,
     };
     runtime.block_on(async move {
-        let config = HubConfig::load().unwrap_or_default();
+        let hosted = read_hosted_bot().await;
+        let Some(bot) = hosted.bot().cloned() else {
+            let refusal = not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            );
+            eprintln!("cron list: {}", refusal.message);
+            return 1;
+        };
+        let config = load_hub_config_for(&bot).unwrap_or_default();
         let path = config
             .database_path
             .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+            .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
         if !path.exists() {
             eprintln!("hub database not found at {}", path.display());
             return 1;
@@ -384,12 +402,27 @@ pub(super) fn hub_cron_run_now(request: &RunNow) -> i32 {
     };
     #[cfg(not(unix))]
     let receipt = {
-        let config = HubConfig::load().unwrap_or_default();
-        let path = config
-            .database_path
-            .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
-        run_now_in_process(&path, request)
+        let hosted = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| rt.block_on(read_hosted_bot()))
+            .unwrap_or_else(hosted_state);
+        match hosted.bot().cloned() {
+            Some(bot) => {
+                let config = load_hub_config_for(&bot).unwrap_or_default();
+                let path = config
+                    .database_path
+                    .clone()
+                    .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
+                run_now_in_process(&path, request)
+            }
+            None => Err(not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            )
+            .message),
+        }
     };
     match receipt {
         Ok(receipt) => report_run_now(request, &receipt),
@@ -477,16 +510,38 @@ pub(super) fn import_omo_env(plist: &std::path::Path) -> Result<Vec<String>, Str
     Ok(incoming.keys().cloned().collect())
 }
 
+pub(super) fn hosted_lease_file_for_cli(
+    home: Option<&std::path::Path>,
+    remote_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    match read_hosted_bot_in(home) {
+        HostedBot::Bot(bot) => remote_dir
+            .map(|dir| dir.join(crate::daemon::supervisor_lease_client::lease_file_name(&bot)))
+            .ok_or_else(|| "cannot resolve the Ferryx data directory".to_owned()),
+        HostedBot::Unhosted => {
+            Err("this machine hosts no supervisor bot (SUPERVISOR_NOT_HOSTED)".to_owned())
+        }
+        HostedBot::Unreadable(code) => Err(format!(
+            "cannot read ~/.ferryx/supervisors.json ({code}); refusing to reset a supervisor lease latch"
+        )),
+    }
+}
+
 /// `ferryx hub lease reset-capability` forgets that this daemon's relay once served the
 /// supervisor lease, for a deliberate downgrade to a relay without it. Without the reset such a
 /// relay leaves the hub `RELAY_LEASE_UNSUPPORTED` (standby), never holder.
 pub(super) fn hub_lease_cli(args: &[String]) -> i32 {
-    use crate::daemon::supervisor_lease_client::{lease_file_path, reset_capability_latch};
+    use crate::daemon::supervisor_lease_client::reset_capability_latch;
     match args.first().map(String::as_str) {
         Some("reset-capability") if args.len() == 1 => {
-            let Some(path) = lease_file_path() else {
-                eprintln!("cannot resolve the Ferryx data directory");
-                return 1;
+            let home = ferryx_hub::hub_env::home_dir();
+            let remote_dir = crate::remote::auth::canonical_remote_dir();
+            let path = match hosted_lease_file_for_cli(home.as_deref(), remote_dir.as_deref()) {
+                Ok(path) => path,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return 1;
+                }
             };
             match reset_capability_latch(&path) {
                 Ok(()) => {
@@ -556,6 +611,7 @@ pub(super) fn hub_move_here_cli(args: &[String]) -> i32 {
     let request = DaemonRequest::SupervisorMoveHere {
         force: force && confirm,
         replace_local,
+        supervisor_id: None,
     };
     match runtime.block_on(DaemonClient::new().send_request(request)) {
         Ok(DaemonResponse::SupervisorMoveHereOk { moved: true }) => {

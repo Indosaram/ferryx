@@ -372,6 +372,7 @@ pub(super) fn spawn_supervisor_change_forwarder(
 /// takes the memory store the hub serves, and starts the chat event and push forwarders.
 async fn chat_runtime_on_generation_open(
     launch: &HubLaunch,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
     supervisor: &ferryx_hub::supervisor::SupervisorRuntime,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> ferryx_hub::sync::MemoryStore {
@@ -384,7 +385,7 @@ async fn chat_runtime_on_generation_open(
             tracing::debug!(code = %failure.code, "interrupted supervisor chat turns not swept")
         }
     }
-    let memory = super::memory_sync::on_generation_open(&launch.hub.pool).await;
+    let memory = super::memory_sync::on_generation_open(&launch.hub.pool, bot).await;
     tasks.push(super::chat_events::spawn(Arc::clone(
         launch.server.remote_state(),
     )));
@@ -402,6 +403,8 @@ pub(super) async fn spawn_generation(
     launch: &HubLaunch,
     supervisor: Arc<ferryx_hub::supervisor::SupervisorRuntime>,
 ) -> Generation {
+    // Read once: everything this generation opens belongs to this bot.
+    let bot = hosted_bot_or_default();
     let launch = &HubLaunch {
         bridge: Arc::new(
             launch
@@ -574,7 +577,7 @@ pub(super) async fn spawn_generation(
         .tracker_addr
         .clone()
         .unwrap_or_else(|| "127.0.0.1:9119".into());
-    let memory = chat_runtime_on_generation_open(launch, &supervisor, &mut tasks).await;
+    let memory = chat_runtime_on_generation_open(launch, &bot, &supervisor, &mut tasks).await;
     let router = ferryx_hub::http::router(
         launch.hub.pool.clone(),
         memory,
@@ -672,16 +675,28 @@ pub(super) async fn spawn_generation(
             None
         }
     };
-    let mhc_supervisor = mhc_config.map(|config| {
+    let hosted_bot = match super::hosted_state() {
+        super::HostedBot::Bot(_) => Some(bot.clone()),
+        super::HostedBot::Unhosted => None,
+        super::HostedBot::Unreadable(code) => {
+            tracing::warn!(
+                %code,
+                "supervisors.json cannot be read; mhc supervisor engine stays off"
+            );
+            None
+        }
+    };
+    let mhc_supervisor = mhc_config.zip(hosted_bot).map(|(config, bot)| {
         ferryx_hub::meta::mhc_supervisor::install_with(|| {
-            let data_dir = ferryx_hub::meta::supervisor::default_state_dir().unwrap_or_else(|| {
-                ferryx_hub::supervisor_home::supervisor_home_in(
-                    std::path::Path::new(""),
-                    &ferryx_hub::supervisor_home::SupervisorId::default(),
-                )
-            });
+            let bot = bot.clone();
+            let data_dir = ferryx_hub::hub_env::home_dir()
+                .map(|home| ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot))
+                .unwrap_or_else(|| {
+                    ferryx_hub::supervisor_home::supervisor_home_in(std::path::Path::new(""), &bot)
+                });
             ferryx_hub::meta::mhc_supervisor::MhcSupervisor::new(
-                ferryx_hub::meta::mhc_profile::MhcProfile::new(&data_dir, config),
+                ferryx_hub::meta::mhc_profile::MhcProfile::new(&data_dir, config)
+                    .with_supervisor_id(bot),
                 std::sync::Arc::new(ferryx_hub::meta::mhc_supervisor::ProcessLauncher::new()),
             )
         })
@@ -777,10 +792,11 @@ pub(super) async fn spawn_generation(
         // The owner's agent memory (~/.omo/memory) is read on every Ready and hourly while
         // Ready, as this generation's task.
         let (engine, pool) = (runtime.clone(), launch.hub.pool.clone());
+        let pass_bot = bot.clone();
         tasks.push(tokio::spawn(async move {
             omo_memory::on_ready_and_hourly(engine.subscribe_health(), move || {
-                let (engine, pool) = (engine.clone(), pool.clone());
-                async move { omo_memory::pass_if_wanted(&engine, &pool, home_dir()).await }
+                let (engine, pool, bot) = (engine.clone(), pool.clone(), pass_bot.clone());
+                async move { omo_memory::pass_if_wanted(&engine, &pool, home_dir(), &bot).await }
             })
             .await;
         }));
@@ -1111,6 +1127,7 @@ pub(super) async fn spawn_generation(
     {
         let pool = launch.hub.pool.clone();
         let owner = launch.hub.owner_session().storage_key();
+        let marker_bot = bot.clone();
         tasks.push(tokio::spawn(async move {
             let denied = crate::permissions::check_full_disk_access()
                 == crate::permissions::PermissionStatus::Denied;
@@ -1128,11 +1145,8 @@ pub(super) async fn spawn_generation(
             let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
                 return;
             };
-            let marker = ferryx_hub::supervisor_home::supervisor_home_in(
-                &home,
-                &ferryx_hub::supervisor_home::SupervisorId::default(),
-            )
-            .join("fda-dm-marker");
+            let marker = ferryx_hub::supervisor_home::supervisor_home_in(&home, &marker_bot)
+                .join("fda-dm-marker");
             if let Err(error) = ferryx_hub::owner_alert::alert_missing_full_disk_access(
                 &pool, &owner, denied, &marker, &identity,
             )

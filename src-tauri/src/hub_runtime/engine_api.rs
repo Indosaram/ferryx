@@ -204,15 +204,23 @@ pub async fn supervisor_engine(
     let pool = supervisor_view().map(|(hub, _)| hub.pool.clone());
     let control = supervisor_view().map(|(hub, _)| Arc::clone(&hub.control));
     let hub_open = pool.is_some();
+    // Both judgments record a `judge_calls` row; `Status` only reads.
+    let records = !matches!(
+        action,
+        crate::daemon::protocol::SupervisorEngineAction::Status
+    );
     // engine_view refuses first (MHC_NOT_RUNNING) when no engine is installed, so the identity
     // rows are read only for a view that is returned.
     let mut view = engine_view(
-        ferryx_hub::meta::mhc_supervisor::installed(),
+        ferryx_hub::meta::mhc_supervisor::installed().filter(|_| admitted_is_hosted()),
         pool.clone(),
         control,
         action,
     )
     .await?;
+    if records {
+        mark_committed();
+    }
     let identities = match &pool {
         Some(pool) => match ferryx_hub::supervisor::identities(pool).await {
             Ok(rows) => json!(rows),
@@ -233,6 +241,7 @@ pub async fn supervisor_engine(
         fields.insert("hubOpen".into(), json!(hub_open));
         fields.insert("supervisorIdentities".into(), identities);
     }
+    admitted_is_hosted();
     Ok(view)
 }
 
@@ -274,7 +283,24 @@ pub(super) async fn supervisor_service(
     let owner = ferryx_hub::supervisor::admission::installation_owner(&hub.pool)
         .await
         .ok();
+    // Callers pair this pool with the installed engine and its memory, which are the next
+    // bot's once this one is switched away.
+    if !admitted_is_hosted() {
+        return Err(RequestFailure::new(
+            "SUPERVISOR_UNAVAILABLE",
+            "the supervisor hub is not open in this daemon",
+        ));
+    }
     Ok((hub.pool.clone(), owner, Some(Arc::clone(&hub.control))))
+}
+
+/// Whether a request envelope's action changes stored state; the two lists only read.
+pub(super) fn request_writes(envelope: &Value) -> bool {
+    use ferryx_hub::supervisor::request::Action;
+    envelope["action"]
+        .as_str()
+        .and_then(Action::parse)
+        .is_some_and(|action| !matches!(action, Action::LessonsList | Action::ReportRulesList))
 }
 
 /// Serves one supervisor request envelope through the hub's shared service, the same one MCP
@@ -315,7 +341,11 @@ pub async fn supervisor_request(
         memory: ferryx_hub::meta::mhc_supervisor::installed_memory(),
         runtime: generation_runtime(),
     };
+    let writes = request_writes(&envelope);
     let answer = request::handle(&pool, &context, envelope).await?;
+    if writes {
+        mark_committed();
+    }
     let mut payload =
         json!({ "supervisorRequest": answer.get("action").cloned().unwrap_or(Value::Null) });
     if let (Some(fields), Some(goal)) = (payload.as_object_mut(), answer.get("goalId")) {
@@ -351,7 +381,9 @@ pub async fn supervisor_conversation(
         memory: None,
         runtime: generation_runtime(),
     };
-    request::conversation(&pool, &context, project_id, after).await
+    let page = request::conversation(&pool, &context, project_id, after).await;
+    admitted_is_hosted();
+    page
 }
 
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorConverseV1`.
@@ -457,6 +489,8 @@ pub async fn supervisor_converse(
         runtime: generation_runtime(),
     };
     let announce = || {
+        // Announced once a row is stored.
+        mark_committed();
         let mut payload = json!({ "supervisorConverse": input.request_id });
         if let (Some(fields), Some(by)) = (payload.as_object_mut(), caller.by()) {
             fields.insert("by".into(), json!(by));
@@ -484,12 +518,14 @@ pub async fn supervisor_transcript(
     cursor: i64,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     let (pool, _, _) = supervisor_service(state).await?;
-    ferryx_hub::supervisor::transcript::page(
+    let page = ferryx_hub::supervisor::transcript::page(
         &pool,
         cursor,
         ferryx_hub::supervisor::transcript::PAGE_LIMIT,
     )
-    .await
+    .await;
+    admitted_is_hosted();
+    page
 }
 
 /// The owner's native memory receipts with their provenance, read from the installed mhc
@@ -515,11 +551,21 @@ pub async fn supervisor_memory(
         memory: ferryx_hub::meta::mhc_supervisor::installed_memory(),
         runtime: generation_runtime(),
     };
-    request::memory_receipts(&pool, &context).await
+    let receipts = request::memory_receipts(&pool, &context).await;
+    admitted_is_hosted();
+    receipts
 }
 
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorReadV1`.
 pub const SUPERVISOR_READ_CAPABILITY: &str = "supervisorReadV1";
+
+/// Whether a lane-lifecycle operation changes stored rows when it answers 200.
+pub(super) fn lifecycle_writes(operation: &str) -> bool {
+    matches!(
+        operation,
+        "apply" | "order" | "pin-tabs" | "identities" | "import"
+    )
+}
 
 /// Lifecycle storage on this daemon's own hub only (never forwards). Used by remote
 /// endpoints (`POST /api/v1/supervisor/lane-lifecycle`, `GET /api/v1/workspace/sidebar`) so a
@@ -546,8 +592,11 @@ pub async fn lane_lifecycle_local(
     };
     let answer =
         ferryx_hub::lanes::lifecycle_api::desktop_request(hub.pool.clone(), operation, body).await;
-    let writes = matches!(operation, "apply" | "order" | "pin-tabs" | "identities");
-    if writes && answer.0 == 200 {
+    let written = answer.0 == 200 && lifecycle_writes(operation);
+    if written {
+        mark_committed();
+    }
+    if written && operation != "import" {
         let now = ferryx_hub::lanes::lifecycle::now();
         match ferryx_hub::lanes::lifecycle::model(&hub.pool, &now).await {
             Ok(model) => publish_panel_lanes(&model),
@@ -566,6 +615,11 @@ pub(super) async fn forward_lane_lifecycle_with(
     body: Value,
 ) -> Result<(u16, Value), ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::RequestFailure;
+    let mut body = body;
+    if let Some(obj) = body.as_object_mut() {
+        obj.entry("supervisorId".to_owned())
+            .or_insert_with(|| Value::String(super::hosted_bot_or_default().as_str().to_owned()));
+    }
     let envelope = link
         .forward(
             holder,
@@ -640,7 +694,7 @@ pub async fn supervisor_read_local(
     request: crate::daemon::protocol::SupervisorReadAction,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     use crate::daemon::protocol::SupervisorReadAction;
-    match request {
+    let read = match request {
         SupervisorReadAction::Conversation { project_id, after } => {
             supervisor_conversation(state, caller, &project_id, after.unwrap_or(0)).await
         }
@@ -660,6 +714,8 @@ pub async fn supervisor_read_local(
         SupervisorReadAction::Fleet => {
             Ok(json!({ "sessions": panel_autonomy::fleet_sessions(state).await }))
         }
-        SupervisorReadAction::Role => Ok(supervisor_role()),
-    }
+        SupervisorReadAction::Role => Ok(supervisor_role().await),
+    };
+    admitted_is_hosted();
+    read
 }

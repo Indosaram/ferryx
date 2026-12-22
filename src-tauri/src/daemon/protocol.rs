@@ -1809,17 +1809,38 @@ pub enum DaemonRequest {
         enabled: bool,
     },
     /// What the supervisor drives and watches, and the input it recently typed.
-    SupervisorSnapshot,
+    #[serde(rename_all = "camelCase")]
+    SupervisorSnapshot {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
+    },
     /// Submit owner work to a chosen pane, or read a goal's dispatches. Gated by
     /// `supervisorDispatchV1`.
+    #[serde(rename_all = "camelCase")]
     SupervisorDispatch {
         request: SupervisorDispatchAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// A person pauses or resumes one supervised lane; the supervisor stops typing into it.
     #[serde(rename_all = "camelCase")]
     SupervisorSetPaused {
         lane_key: String,
         paused: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Hand a running pane to the supervisor as one observed goal: the goal watches the pane the
     /// owner already runs and nothing is typed into it. `instruction` is the owner's own words for
@@ -1829,14 +1850,34 @@ pub enum DaemonRequest {
         host_id: String,
         session_id: String,
         instruction: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Show or steer one lane's goal contract. Gated by `supervisorGoalV1`.
+    #[serde(rename_all = "camelCase")]
     SupervisorGoal {
         request: SupervisorGoalAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Read or consult the retained mhc supervisor engine. Gated by `supervisorEngineV1`.
+    #[serde(rename_all = "camelCase")]
     SupervisorEngine {
         request: SupervisorEngineAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Move the supervisor to this machine (`ferryx hub move-here`, the desktop move button).
     /// `force` takes over from an unreachable holder whose last checkpoint this machine lacks.
@@ -1848,6 +1889,12 @@ pub enum DaemonRequest {
         force: bool,
         #[serde(default)]
         replace_local: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// One unified supervisor request envelope `{requestId, projectId?, goalId?,
     /// expectedRevision?, action, payload}`, served by the hub's shared request service.
@@ -1863,18 +1910,36 @@ pub enum DaemonRequest {
         cli: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mcp: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Desktop lane lifecycle surface, using the hub's shared wire contract.
     #[serde(rename_all = "camelCase")]
     LaneLifecycle {
         operation: String,
         body: serde_json::Value,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// A read-only unified supervisor view (conversation page or memory receipts), served by
     /// the same hub service as the remote `GET /api/v1/supervisor/*` routes.
     #[serde(rename = "supervisorReadV1", rename_all = "camelCase")]
     SupervisorReadV1 {
         request: SupervisorReadAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// One owner message from the panel composer, answered by the supervisor on the `app`
     /// channel; both are stored in the app transcript. Gated by `supervisorConverseV1`.
@@ -1886,6 +1951,12 @@ pub enum DaemonRequest {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question_id: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// One supervisor chat op (`ferryx_hub::supervisor_chat::ops::ChatOp`), run on the holder,
     /// forwarded there from a standby, or queued in a standby's outbox. Gated by
@@ -1893,11 +1964,23 @@ pub enum DaemonRequest {
     #[serde(rename = "supervisorChatV1", rename_all = "camelCase")]
     SupervisorChatV1 {
         op: ferryx_hub::supervisor_chat::ops::ChatOp,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Automatic supervisor setup. Gated by `supervisorSetupV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorSetup {
         request: SupervisorSetupAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Host load and per-session process cost, sampled by the daemon on demand.
     ResourceUsage,
@@ -2266,7 +2349,8 @@ pub enum DaemonRequest {
     /// `supervisor_fence` and `supervisor_account` mark a supervisor request: the executing
     /// daemon refuses a fence below the highest it has seen for that account
     /// (`STALE_SUPERVISOR_FENCE`) and raises its maximum on a higher one. Requests without them
-    /// (manual, user, older hubs) are never fenced. Older peers omit both.
+    /// (manual, user, older hubs) are never fenced. Older peers omit both. `supervisor_id` is
+    /// the bot whose lease issued the fence; absent = `default` (fences are per bot).
     #[serde(rename_all = "camelCase")]
     AgentControl {
         request: crate::agent_control::AgentControlOp,
@@ -2276,6 +2360,12 @@ pub enum DaemonRequest {
         supervisor_fence: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supervisor_account: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// The Settings card: the agent-control switch, excluded devices and the newest audit lines.
     AgentControlSettingsGet,
@@ -2326,6 +2416,12 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     SupervisorGlobalPause {
         paused: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Read the persisted supervisor settings, or with `enabled` set the owner turns the
     /// supervisor on or off first. Gated by `supervisorControlV1`.
@@ -2333,17 +2429,37 @@ pub enum DaemonRequest {
     SupervisorSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Undo one action-log entry through its undo handle. Gated by `supervisorControlV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorActionUndo {
         id: i64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Start the stopped hub in this daemon, as `ferryx hub start` does on the unix control
     /// socket: the desktop's Turn on where there is no control socket (Windows). Starting clears
     /// the owner's Stop, so it is owner-gated: a process inside a pane is refused. Answered `SupervisorControlOk {result: {started}}`. An older daemon
     /// answers an untyped "Malformed request" and the desktop keeps its control-socket path.
-    SupervisorHubStart,
+    #[serde(rename_all = "camelCase")]
+    SupervisorHubStart {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
+    },
     /// The remote desktop host's settings and live state. Gated by `remoteDesktopV1`.
     RemoteDesktopHostGet,
     /// Turns the remote desktop host on or off and sets its input/clipboard policy.
@@ -2641,7 +2757,7 @@ impl DaemonRequest {
         match self {
             Self::SupervisorGlobalPause { .. }
             | Self::SupervisorActionUndo { .. }
-            | Self::SupervisorHubStart
+            | Self::SupervisorHubStart { .. }
             | Self::AgentControlEnableOwner
             | Self::VaultOwnerV1 { .. }
             | Self::SupervisorHandOver { .. }
@@ -2650,8 +2766,69 @@ impl DaemonRequest {
             | Self::AccountProfilesUpsert { .. }
             | Self::AccountProfilesDelete { .. }
             | Self::AccountProfilesSetChain { .. } => true,
-            Self::SupervisorSettings { enabled } => enabled.is_some(),
+            Self::SupervisorSettings { enabled, .. } => enabled.is_some(),
             _ => false,
+        }
+    }
+
+    /// For any supervisor hub or lane-lifecycle request, returns `Some(supervisor_id)` so the
+    /// daemon's entry guard validates that it targets the hosted bot (`None` for non-supervisor
+    /// requests, including `AgentControl` whose `supervisor_id` is a per-pane fence).
+    pub fn supervisor_bot_scope(&self) -> Option<Option<&str>> {
+        match self {
+            Self::SupervisorSnapshot { supervisor_id }
+            | Self::SupervisorDispatch { supervisor_id, .. }
+            | Self::SupervisorSetPaused { supervisor_id, .. }
+            | Self::SupervisorHandOver { supervisor_id, .. }
+            | Self::SupervisorGoal { supervisor_id, .. }
+            | Self::SupervisorEngine { supervisor_id, .. }
+            | Self::SupervisorMoveHere { supervisor_id, .. }
+            | Self::SupervisorRequestV1 { supervisor_id, .. }
+            | Self::LaneLifecycle { supervisor_id, .. }
+            | Self::SupervisorReadV1 { supervisor_id, .. }
+            | Self::SupervisorConverseV1 { supervisor_id, .. }
+            | Self::SupervisorChatV1 { supervisor_id, .. }
+            | Self::SupervisorSetup { supervisor_id, .. }
+            | Self::SupervisorGlobalPause { supervisor_id, .. }
+            | Self::SupervisorSettings { supervisor_id, .. }
+            | Self::SupervisorActionUndo { supervisor_id, .. }
+            | Self::SupervisorHubStart { supervisor_id } => Some(supervisor_id.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// Explicit `supervisorId` carried by this request, if any (supervisor hub requests and
+    /// `AgentControl`). Used by `DaemonClient` to strip `"default"` or refuse non-default
+    /// against daemons lacking `supervisorBotsV1`.
+    pub fn supervisor_id(&self) -> Option<&str> {
+        match self {
+            Self::AgentControl { supervisor_id, .. } => supervisor_id.as_deref(),
+            _ => self.supervisor_bot_scope().flatten(),
+        }
+    }
+
+    /// Replaces the `supervisorId` field on any request that carries one.
+    pub fn set_supervisor_id(&mut self, next: Option<String>) {
+        match self {
+            Self::SupervisorSnapshot { supervisor_id }
+            | Self::SupervisorDispatch { supervisor_id, .. }
+            | Self::SupervisorSetPaused { supervisor_id, .. }
+            | Self::SupervisorHandOver { supervisor_id, .. }
+            | Self::SupervisorGoal { supervisor_id, .. }
+            | Self::SupervisorEngine { supervisor_id, .. }
+            | Self::SupervisorMoveHere { supervisor_id, .. }
+            | Self::SupervisorRequestV1 { supervisor_id, .. }
+            | Self::LaneLifecycle { supervisor_id, .. }
+            | Self::SupervisorReadV1 { supervisor_id, .. }
+            | Self::SupervisorConverseV1 { supervisor_id, .. }
+            | Self::SupervisorChatV1 { supervisor_id, .. }
+            | Self::SupervisorSetup { supervisor_id, .. }
+            | Self::SupervisorGlobalPause { supervisor_id, .. }
+            | Self::SupervisorSettings { supervisor_id, .. }
+            | Self::SupervisorActionUndo { supervisor_id, .. }
+            | Self::SupervisorHubStart { supervisor_id }
+            | Self::AgentControl { supervisor_id, .. } => *supervisor_id = next,
+            _ => {}
         }
     }
 }
@@ -4873,10 +5050,11 @@ mod tests {
         for (action, wire) in cases {
             let request = DaemonRequest::SupervisorGoal {
                 request: action.clone(),
+                supervisor_id: None,
             };
             assert_eq!(serde_json::to_value(&request).unwrap(), wire);
             match serde_json::from_value::<DaemonRequest>(wire).unwrap() {
-                DaemonRequest::SupervisorGoal { request } => assert_eq!(request, action),
+                DaemonRequest::SupervisorGoal { request, .. } => assert_eq!(request, action),
                 other => panic!("decoded as {other:?}"),
             }
         }
@@ -4901,7 +5079,7 @@ mod tests {
         let request: DaemonRequest = serde_json::from_value(pause.clone()).unwrap();
         assert!(matches!(
             request,
-            DaemonRequest::SupervisorGlobalPause { paused: true }
+            DaemonRequest::SupervisorGlobalPause { paused: true, .. }
         ));
         assert_eq!(serde_json::to_value(&request).unwrap(), pause);
         assert!(request.is_owner_supervisor_control());
@@ -4911,7 +5089,7 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             undo,
-            DaemonRequest::SupervisorActionUndo { id: 7 }
+            DaemonRequest::SupervisorActionUndo { id: 7, .. }
         ));
         assert!(undo.is_owner_supervisor_control());
 
@@ -4923,7 +5101,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"type":"supervisorSettings"})).unwrap();
         assert!(matches!(
             read,
-            DaemonRequest::SupervisorSettings { enabled: None }
+            DaemonRequest::SupervisorSettings { enabled: None, .. }
         ));
         assert!(
             !read.is_owner_supervisor_control(),
@@ -4941,11 +5119,14 @@ mod tests {
             serde_json::json!({"type":"supervisorSettings"}),
             "an absent switch is omitted on the wire"
         );
-        assert!(!DaemonRequest::SupervisorSnapshot.is_owner_supervisor_control());
+        assert!(!DaemonRequest::SupervisorSnapshot {
+            supervisor_id: None
+        }
+        .is_owner_supervisor_control());
 
         let start: DaemonRequest =
             serde_json::from_value(serde_json::json!({"type":"supervisorHubStart"})).unwrap();
-        assert!(matches!(start, DaemonRequest::SupervisorHubStart));
+        assert!(matches!(start, DaemonRequest::SupervisorHubStart { .. }));
         assert_eq!(
             serde_json::to_value(&start).unwrap(),
             serde_json::json!({"type":"supervisorHubStart"})
@@ -4968,6 +5149,7 @@ mod tests {
             request: SupervisorDispatchAction::Status {
                 goal_id: "g-1".into(),
             },
+            supervisor_id: None,
         };
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
@@ -4978,13 +5160,16 @@ mod tests {
             "work":{"title":"t","instruction":"i","requirements":[{"id":"r1","text":"x","verifier":"v"}]}
         }});
         match serde_json::from_value::<DaemonRequest>(wire.clone()).unwrap() {
-            DaemonRequest::SupervisorDispatch { request } => {
+            DaemonRequest::SupervisorDispatch { request, .. } => {
                 assert!(request.mutates());
                 assert!(
                     matches!(&request, SupervisorDispatchAction::Submit { session_id: Some(session), host_id: Some(host), .. }
                     if session == "pane-1" && host == "paired-1")
                 );
-                let back = DaemonRequest::SupervisorDispatch { request };
+                let back = DaemonRequest::SupervisorDispatch {
+                    request,
+                    supervisor_id: None,
+                };
                 assert_eq!(
                     serde_json::to_value(&back).unwrap()["request"]["sessionId"],
                     "pane-1"
@@ -5036,10 +5221,11 @@ mod tests {
         for (action, wire) in cases {
             let request = DaemonRequest::SupervisorEngine {
                 request: action.clone(),
+                supervisor_id: None,
             };
             assert_eq!(serde_json::to_value(&request).unwrap(), wire);
             match serde_json::from_value::<DaemonRequest>(wire).unwrap() {
-                DaemonRequest::SupervisorEngine { request } => assert_eq!(request, action),
+                DaemonRequest::SupervisorEngine { request, .. } => assert_eq!(request, action),
                 other => panic!("decoded as {other:?}"),
             }
         }
@@ -5069,6 +5255,7 @@ mod tests {
             envelope: envelope.clone(),
             cli: true,
             mcp: false,
+            supervisor_id: None,
         };
         let wire = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -5080,6 +5267,7 @@ mod tests {
                 envelope: decoded,
                 cli,
                 mcp,
+                ..
             } => {
                 assert_eq!(decoded, envelope);
                 assert!(cli);
@@ -5092,6 +5280,7 @@ mod tests {
             envelope: envelope.clone(),
             cli: true,
             mcp: true,
+            supervisor_id: None,
         };
         let wire = serde_json::to_value(&forwarded).unwrap();
         assert_eq!(wire["mcp"], true);
@@ -5230,14 +5419,17 @@ mod tests {
         .unwrap();
         assert!(matches!(
             &run,
-            DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::Run { import_memory: true, projects } }
+            DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::Run { import_memory: true, projects }, .. }
                 if projects.len() == 1 && projects[0].path == "/r"
         ));
         for (action, wire) in [
             (SupervisorSetupAction::Status, "status"),
             (SupervisorSetupAction::AdoptAll, "adoptAll"),
         ] {
-            let request = DaemonRequest::SupervisorSetup { request: action };
+            let request = DaemonRequest::SupervisorSetup {
+                request: action,
+                supervisor_id: None,
+            };
             assert_eq!(
                 serde_json::to_value(&request).unwrap(),
                 serde_json::json!({"type": "supervisorSetup", "request": {"action": wire}})
@@ -5255,6 +5447,7 @@ mod tests {
                 project_id: "p1".into(),
                 after: Some(3),
             },
+            supervisor_id: None,
         };
         assert_eq!(
             serde_json::to_value(&conversation).unwrap(),
@@ -5267,7 +5460,8 @@ mod tests {
         assert!(matches!(
             memory,
             DaemonRequest::SupervisorReadV1 {
-                request: SupervisorReadAction::Memory
+                request: SupervisorReadAction::Memory,
+                ..
             }
         ));
         let first: DaemonRequest = serde_json::from_value(serde_json::json!(
@@ -5277,7 +5471,8 @@ mod tests {
         assert!(matches!(
             first,
             DaemonRequest::SupervisorReadV1 {
-                request: SupervisorReadAction::Conversation { after: None, .. }
+                request: SupervisorReadAction::Conversation { after: None, .. },
+                ..
             }
         ));
         let ok = DaemonResponse::SupervisorReadV1Ok {
@@ -5295,7 +5490,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             request,
-            DaemonRequest::SupervisorConverseV1 { ref text, ref mentions, ref request_id, ref question_id }
+            DaemonRequest::SupervisorConverseV1 { ref text, ref mentions, ref request_id, ref question_id, .. }
                 if text == "hi" && mentions.is_empty() && request_id == "r1" && question_id.as_deref() == Some("q-123")
         ));
         let transcript: DaemonRequest = serde_json::from_value(serde_json::json!(
@@ -5305,7 +5500,8 @@ mod tests {
         assert!(matches!(
             transcript,
             DaemonRequest::SupervisorReadV1 {
-                request: SupervisorReadAction::Transcript { cursor: Some(4) }
+                request: SupervisorReadAction::Transcript { cursor: Some(4) },
+                ..
             }
         ));
         let chat: DaemonRequest = serde_json::from_value(serde_json::json!(
@@ -5315,9 +5511,43 @@ mod tests {
         assert!(matches!(
             chat,
             DaemonRequest::SupervisorChatV1 {
-                op: ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail { ref thread_id }
+                op: ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail { ref thread_id },
+                ..
             } if thread_id == "thr-1"
         ));
+        let explicit_default = DaemonRequest::SupervisorSnapshot {
+            supervisor_id: Some("default".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&explicit_default).unwrap(),
+            serde_json::json!({"type": "supervisorSnapshot", "supervisorId": "default"})
+        );
+        assert_eq!(
+            serde_json::to_value(&DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None
+            })
+            .unwrap(),
+            serde_json::json!({"type": "supervisorSnapshot"})
+        );
+        let mut work_req = DaemonRequest::SupervisorHubStart {
+            supervisor_id: Some("work".into()),
+        };
+        assert_eq!(work_req.supervisor_bot_scope(), Some(Some("work")));
+        assert_eq!(work_req.supervisor_id(), Some("work"));
+        work_req.set_supervisor_id(None);
+        assert_eq!(work_req.supervisor_id(), None);
+        assert!(
+            DaemonRequest::AgentControl {
+                host_id: None,
+                request: crate::agent_control::AgentControlOp::List,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: Some("work".into()),
+            }
+            .supervisor_bot_scope()
+            .is_none(),
+            "AgentControl carries a per-pane fence, not the machine's hosted hub scope"
+        );
         let chat_ok = serde_json::to_string(&DaemonResponse::SupervisorChatOk {
             value: serde_json::json!({"threads": []}),
         })
@@ -7291,5 +7521,57 @@ mod tests {
             decoded,
             DaemonResponse::VaultOwnerV1Ok { result } if result["entries"] == 3
         ));
+    }
+
+    #[test]
+    fn agent_control_request_enforces_one_supervisor_id_wire_rule() {
+        let base = serde_json::json!({
+            "type": "agentControl",
+            "request": {
+                "op": "stop",
+                "sessionId": "s-1",
+                "requestId": "r-1"
+            }
+        });
+        let absent: DaemonRequest = serde_json::from_value(base.clone()).unwrap();
+        assert!(matches!(
+            absent,
+            DaemonRequest::AgentControl {
+                supervisor_id: None,
+                ..
+            }
+        ));
+
+        let mut with_work = base.clone();
+        with_work["supervisorId"] = serde_json::json!("work");
+        let work: DaemonRequest = serde_json::from_value(with_work).unwrap();
+        assert!(matches!(
+            work,
+            DaemonRequest::AgentControl {
+                supervisor_id: Some(ref id),
+                ..
+            } if id == "work"
+        ));
+
+        let overlong = "a".repeat(33);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
+        ] {
+            let mut payload = base.clone();
+            payload["supervisorId"] = bad.clone();
+            assert!(
+                serde_json::from_value::<DaemonRequest>(payload).is_err(),
+                "DaemonRequest::AgentControl must refuse supervisorId {bad}"
+            );
+        }
     }
 }

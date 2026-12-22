@@ -371,6 +371,7 @@ pub async fn apply_exchange(
         rows,
         rows_through,
         more,
+        supervisor_id: request.supervisor_id,
     })
 }
 
@@ -426,6 +427,25 @@ pub async fn prepare_exchange(
     peer_machine_id: &str,
     limit: Option<usize>,
 ) -> Result<PreparedExchange> {
+    prepare_exchange_for(
+        store,
+        &crate::supervisor_home::SupervisorId::default(),
+        self_machine_id,
+        peer_machine_id,
+        limit,
+    )
+    .await
+}
+
+/// [`prepare_exchange`] scoped to supervisor bot `bot`. `default` omits `supervisorId` on the
+/// wire so older peers stay compatible; every other bot sends its id so responders isolate it.
+pub async fn prepare_exchange_for(
+    store: &MemoryStore,
+    bot: &crate::supervisor_home::SupervisorId,
+    self_machine_id: &str,
+    peer_machine_id: &str,
+    limit: Option<usize>,
+) -> Result<PreparedExchange> {
     let from = require_machine_id(self_machine_id, "fromMachineId")?;
     let peer = require_machine_id(peer_machine_id, "peerMachineId")?;
     let limit = limit
@@ -442,6 +462,7 @@ pub async fn prepare_exchange(
             pushed,
             pull_since: cursors.pulled_through,
             limit: Some(limit),
+            supervisor_id: (!bot.is_default()).then(|| bot.as_str().to_owned()),
         },
         peer_machine_id: peer,
         push_through,

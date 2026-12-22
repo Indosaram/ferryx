@@ -182,6 +182,9 @@ pub struct ExportRequest {
     pub profile_omo_jsonc: Option<PathBuf>,
     /// `~/.omo/memory/agents`.
     pub memory_root: Option<PathBuf>,
+    /// The exported bot's memory identity ([`crate::supervisor::memory_name_for`]), used when
+    /// [`Self::profile_omo_jsonc`] names none. Another bot's memory is never bundled.
+    pub memory_agent: String,
     /// Provider conversation coordinates recorded in the manifest, for diagnostics.
     ///
     /// This crate cannot fill this in: it has no `agent_detect` dependency and never learns
@@ -214,6 +217,7 @@ impl ExportRequest {
             env_file: None,
             profile_omo_jsonc: None,
             memory_root: None,
+            memory_agent: SUPERVISOR_MEMORY_AGENT.to_owned(),
             provider: None,
             output_path,
             budget_bytes: CHECKPOINT_MAX_COMPRESSED_BYTES,
@@ -336,6 +340,7 @@ async fn export_staged(
             _ => None,
         };
         let (agent, remote) = profile_memory(profile.as_deref());
+        let agent = agent.unwrap_or_else(|| request.memory_agent.clone());
         let (memory, bundle) = match (remote, &request.memory_root) {
             (Some(remote), _) => (MemorySource::Remote { remote }, None),
             (None, Some(root)) => {
@@ -670,7 +675,7 @@ pub(crate) fn render_env(entries: &BTreeMap<String, String>) -> String {
 }
 
 /// `(memory.agent, memory.sync.remote)` from the profile omo.jsonc.
-fn profile_memory(profile: Option<&[u8]>) -> (String, Option<String>) {
+fn profile_memory(profile: Option<&[u8]>) -> (Option<String>, Option<String>) {
     let value = profile.and_then(|bytes| {
         let text = String::from_utf8_lossy(bytes);
         let stripped: String = text
@@ -689,9 +694,7 @@ fn profile_memory(profile: Option<&[u8]>) -> (String, Option<String>) {
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    let agent = text_at("/memory/agent")
-        .filter(|agent| agent != "auto")
-        .unwrap_or_else(|| SUPERVISOR_MEMORY_AGENT.to_owned());
+    let agent = text_at("/memory/agent").filter(|agent| agent != "auto");
     let enabled = value
         .as_ref()
         .and_then(|value| value.pointer("/memory/sync/enabled"))
@@ -1263,6 +1266,57 @@ mod tests {
         let bundle = dir.path().join("check.bundle");
         std::fs::write(&bundle, &files[ARCHIVE_MEMORY_BUNDLE]).unwrap();
         git_in(&repo, &["bundle", "verify", &bundle.to_string_lossy()]);
+    }
+
+    #[tokio::test]
+    async fn a_named_bot_bundles_its_own_memory_repo_and_never_the_default_one() {
+        let dir = TempDir::new();
+        let pool = hub(dir.path()).await;
+        seed(&pool).await;
+        let memory_root = dir.path().join("memory-agents");
+        let work = crate::supervisor::memory_name_for(
+            &crate::supervisor_home::SupervisorId::parse("work").unwrap(),
+        );
+        for agent in [SUPERVISOR_MEMORY_AGENT, work.as_str()] {
+            let repo = memory_agent_dir(&memory_root, agent).join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            git_in(&repo, &["init", "-q"]);
+            std::fs::write(repo.join("fact.md"), agent).unwrap();
+            git_in(&repo, &["add", "."]);
+            git_in(
+                &repo,
+                &[
+                    "-c",
+                    "user.name=OmO Agent",
+                    "-c",
+                    "user.email=agent@omo.local",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "fact",
+                ],
+            );
+        }
+        let mut request = request(dir.path());
+        request.memory_root = Some(memory_root.clone());
+        request.memory_agent = work.clone();
+
+        let exported = export(&pool, &request).await.unwrap();
+
+        assert_eq!(exported.manifest.memory_agent, work);
+        let expected_dir = memory_agent_dir(&memory_root, &work)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            exported.manifest.memory,
+            MemorySource::Bundle {
+                agent_dir: expected_dir
+            }
+        );
     }
 
     #[tokio::test]

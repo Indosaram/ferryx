@@ -355,7 +355,7 @@ mod paired_host_compatibility_tests {
                     assert!(count > 0);
                     assert!(
                         matches!(serde_json::from_str::<DaemonRequest>(&line).expect("lifecycle request"),
-                        DaemonRequest::LaneLifecycle { operation, body } if operation == "read" && body == json!({}))
+                        DaemonRequest::LaneLifecycle { operation, body, .. } if operation == "read" && body == json!({}))
                     );
                     let mut bytes = serde_json::to_vec(&DaemonResponse::LaneLifecycleOk {
                         status: 200,
@@ -503,7 +503,7 @@ mod paired_host_compatibility_tests {
                     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
                 assert!(matches!(
                     lane_req,
-                    DaemonRequest::LaneLifecycle { operation, body } if operation == "read" && body == json!({})
+                    DaemonRequest::LaneLifecycle { operation, body, .. } if operation == "read" && body == json!({})
                 ));
                 let lane_resp = DaemonResponse::LaneLifecycleOk {
                     status: 200,
@@ -539,6 +539,109 @@ mod paired_host_compatibility_tests {
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
                 .await
                 .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_client_respects_supervisor_bots_v1_capability() {
+        for has_bots_cap in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let socket = root.path().join("bots-cap.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let seen_wires = Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
+            let seen_clone = Arc::clone(&seen_wires);
+
+            let peer = tokio::spawn(async move {
+                let mut accepted = 0usize;
+                let max_conns = if has_bots_cap { 2 } else { 3 };
+                while accepted < max_conns {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    accepted += 1;
+                    let seen_inner = Arc::clone(&seen_clone);
+                    tokio::spawn(async move {
+                        let (read_half, mut writer) = tokio::io::split(stream);
+                        let mut lines = BufReader::new(read_half).lines();
+                        while let Ok(Some(raw)) = lines.next_line().await {
+                            let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                            let req: DaemonRequest = serde_json::from_value(val.clone()).unwrap();
+                            match req {
+                                DaemonRequest::Handshake { .. } => {
+                                    let mut caps = vec![HANDSHAKE_FULL_CAPABILITIES_V1];
+                                    if has_bots_cap {
+                                        caps.push(
+                                            crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY,
+                                        );
+                                    }
+                                    let resp = json!({
+                                        "type": "handshakeOk",
+                                        "version": DAEMON_PROTOCOL_VERSION,
+                                        "pid": 1,
+                                        "epoch": 1,
+                                        "capabilities": caps,
+                                    });
+                                    writer
+                                        .write_all(format!("{resp}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                                DaemonRequest::SupervisorSnapshot { .. } => {
+                                    seen_inner.lock().push(val);
+                                    let resp = json!({
+                                        "type": "supervisorSnapshotOk",
+                                        "snapshot": {},
+                                    });
+                                    writer
+                                        .write_all(format!("{resp}\n").as_bytes())
+                                        .await
+                                        .unwrap();
+                                }
+                                other => panic!("unexpected request: {other:?}"),
+                            }
+                        }
+                    });
+                }
+            });
+
+            let client = DaemonClient::new_with_socket(socket);
+            let resp = client
+                .send_request(DaemonRequest::SupervisorSnapshot {
+                    supervisor_id: Some("default".into()),
+                })
+                .await
+                .unwrap();
+            assert!(matches!(resp, DaemonResponse::SupervisorSnapshotOk { .. }));
+
+            let work_res = client
+                .send_request(DaemonRequest::SupervisorSnapshot {
+                    supervisor_id: Some("work".into()),
+                })
+                .await;
+            if has_bots_cap {
+                assert!(matches!(
+                    work_res.unwrap(),
+                    DaemonResponse::SupervisorSnapshotOk { .. }
+                ));
+                let wires = seen_wires.lock().clone();
+                assert_eq!(wires.len(), 2);
+                assert_eq!(wires[0]["supervisorId"], "default");
+                assert_eq!(wires[1]["supervisorId"], "work");
+            } else {
+                let err = work_res.unwrap_err();
+                assert_eq!(
+                    err.code,
+                    crate::ipc::error::IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into())
+                );
+                let wires = seen_wires.lock().clone();
+                assert_eq!(wires.len(), 1, "work request never hit the wire");
+                assert!(
+                    wires[0].get("supervisorId").is_none(),
+                    "default supervisorId omitted for legacy daemon: {:?}",
+                    wires[0]
+                );
+            }
+            peer.abort();
         }
     }
 
@@ -1604,15 +1707,16 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::UpgradeBinary { .. }
             | DaemonRequest::RemoteSessionDetails { .. }
             | DaemonRequest::RetryRemoteSession { .. }
-            | DaemonRequest::SupervisorSnapshot
+            | DaemonRequest::SupervisorSnapshot { .. }
             | DaemonRequest::SupervisorReadV1 { .. }
             | DaemonRequest::SupervisorSetup {
                 request: crate::daemon::protocol::SupervisorSetupAction::Status
-                    | crate::daemon::protocol::SupervisorSetupAction::ProjectMemory
+                    | crate::daemon::protocol::SupervisorSetupAction::ProjectMemory,
+                ..
             }
             | DaemonRequest::AgentMemoryBlock { .. }
             | DaemonRequest::AgentControlSettingsGet
-            | DaemonRequest::SupervisorSettings { enabled: None }
+            | DaemonRequest::SupervisorSettings { enabled: None, .. }
             // A read either answered the stored revision or parked; either answer is repeatable.
             | DaemonRequest::LayoutGet { .. }
             | DaemonRequest::ListCatalogProjects
@@ -1847,11 +1951,11 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorGlobalPause { .. } => "supervisorGlobalPause",
         DaemonRequest::SupervisorSettings { .. } => "supervisorSettings",
         DaemonRequest::SupervisorActionUndo { .. } => "supervisorActionUndo",
-        DaemonRequest::SupervisorHubStart => "supervisorHubStart",
+        DaemonRequest::SupervisorHubStart { .. } => "supervisorHubStart",
         DaemonRequest::GetAgentIntegration => "getAgentIntegration",
         DaemonRequest::SetAgentIntegration { .. } => "setAgentIntegration",
         DaemonRequest::SupervisorDispatch { .. } => "supervisorDispatch",
-        DaemonRequest::SupervisorSnapshot => "supervisorSnapshot",
+        DaemonRequest::SupervisorSnapshot { .. } => "supervisorSnapshot",
         DaemonRequest::SupervisorSetPaused { .. } => "supervisorSetPaused",
         DaemonRequest::SupervisorHandOver { .. } => "supervisorHandOver",
         DaemonRequest::SupervisorGoal { .. } => "supervisorGoal",
@@ -2387,7 +2491,7 @@ const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duratio
 
 fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
     match request {
-        DaemonRequest::SupervisorGoal { request } if request.mutates() => {
+        DaemonRequest::SupervisorGoal { request, .. } if request.mutates() => {
             SUPERVISOR_GOAL_REQUEST_TIMEOUT
         }
         // A cancel stops the worker's pane before it answers.
@@ -2397,6 +2501,7 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // A send runs the harness turn on the holder (up to 600 s), possibly after a forward.
         DaemonRequest::SupervisorChatV1 {
             op: ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn { .. },
+            ..
         } => SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT,
         DaemonRequest::SupervisorChatV1 { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // A stop or answer for a paired computer's pane runs the paired mutation: capabilities,
@@ -2432,6 +2537,7 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // timeout long before that.
         DaemonRequest::SupervisorSetup {
             request: crate::daemon::protocol::SupervisorSetupAction::Run { .. },
+            ..
         } => SUPERVISOR_SETUP_RUN_TIMEOUT,
         // Turning the remote desktop host on probes capture and binds; the host bounds that at 30 s.
         DaemonRequest::RemoteDesktopHostSet { .. }
@@ -4591,12 +4697,12 @@ impl DaemonClient {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             // A converse names its own request id; a lost answer may have stored the message.
-            Operation::SupervisorConverse { input } => input
+            Operation::SupervisorConverse { input, .. } => input
                 .get("requestId")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
             // A chat send names its request id; the holder runs one id at most once.
-            Operation::SupervisorPeerChat { op } => op
+            Operation::SupervisorPeerChat { op, .. } => op
                 .get("input")
                 .and_then(|input| input.get("requestId"))
                 .and_then(serde_json::Value::as_str)
@@ -5722,7 +5828,35 @@ impl DaemonClient {
         }
     }
 
-    pub async fn send_request(&self, req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
+    /// Validates `supervisorId` on a request against the daemon's `supervisorBotsV1`
+    /// capability: omits `"default"` for older daemons, refuses non-default bots locally with
+    /// `SUPERVISOR_DAEMON_TOO_OLD`, and keeps explicit `"default"` / `<bot>` for `supervisorBotsV1`.
+    async fn prepare_supervisor_bot_request(
+        &self,
+        req: &mut DaemonRequest,
+    ) -> Result<(), IpcError> {
+        let Some(bot_id) = req.supervisor_id().map(str::to_owned) else {
+            return Ok(());
+        };
+        if !self
+            .supports_capability(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+            .await?
+        {
+            if bot_id != ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID {
+                return Err(IpcError::new(
+                    IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into()),
+                    format!(
+                        "The running Ferryx daemon does not support supervisor bot '{bot_id}'; restart the daemon to update it"
+                    ),
+                ));
+            }
+            req.set_supervisor_id(None);
+        }
+        Ok(())
+    }
+
+    pub async fn send_request(&self, mut req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
+        self.prepare_supervisor_bot_request(&mut req).await?;
         self.send_on_connection(&self.connection, req).await
     }
 
@@ -5735,7 +5869,7 @@ impl DaemonClient {
     async fn negotiated_optional_request(
         &self,
         required: &str,
-        request: DaemonRequest,
+        mut request: DaemonRequest,
     ) -> Result<Option<DaemonResponse>, IpcError> {
         let mut conn = self.connect_and_handshake().await?;
         if conn.needs_capability_fallback(required) {
@@ -5758,6 +5892,30 @@ impl DaemonClient {
         if !conn.has_capability(required) {
             return Ok(None);
         }
+        if let Some(bot_id) = request.supervisor_id().map(str::to_owned) {
+            let bots_cap = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+            if conn.needs_capability_fallback(bots_cap) {
+                let query = DaemonRequest::GetCapabilities;
+                if let DaemonResponse::CapabilitiesOk { capabilities } = conn
+                    .request(&query)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&query, false))?
+                {
+                    conn.merge_capabilities(capabilities);
+                }
+            }
+            if !conn.has_capability(bots_cap) {
+                if bot_id != ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID {
+                    return Err(IpcError::new(
+                        IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into()),
+                        format!(
+                            "The running Ferryx daemon does not support supervisor bot '{bot_id}'; restart the daemon to update it"
+                        ),
+                    ));
+                }
+                request.set_supervisor_id(None);
+            }
+        }
         conn.request(&request)
             .await
             .map(Some)
@@ -5769,9 +5927,22 @@ impl DaemonClient {
         operation: String,
         body: serde_json::Value,
     ) -> Result<Option<DaemonResponse>, IpcError> {
+        self.lane_lifecycle_for(operation, body, None).await
+    }
+
+    pub async fn lane_lifecycle_for(
+        &self,
+        operation: String,
+        body: serde_json::Value,
+        supervisor_id: Option<String>,
+    ) -> Result<Option<DaemonResponse>, IpcError> {
         self.negotiated_optional_request(
             crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY,
-            DaemonRequest::LaneLifecycle { operation, body },
+            DaemonRequest::LaneLifecycle {
+                operation,
+                body,
+                supervisor_id,
+            },
         )
         .await
     }
@@ -5836,8 +6007,9 @@ impl DaemonClient {
     /// before any reply is retried once; a mutation that may have been delivered is not.
     pub async fn send_request_one_shot(
         &self,
-        req: DaemonRequest,
+        mut req: DaemonRequest,
     ) -> Result<DaemonResponse, IpcError> {
+        self.prepare_supervisor_bot_request(&mut req).await?;
         let retry_safe = request_is_retry_safe(&req);
         let mut conn = self.connect_and_handshake().await?;
         match conn.request(&req).await {
@@ -9453,6 +9625,7 @@ mod tests {
             request: SupervisorGoalAction::Approve {
                 lane_key: "ledger".into(),
             },
+            supervisor_id: None,
         };
         assert_eq!(
             request_timeout(&approve),
@@ -9468,10 +9641,13 @@ mod tests {
             request: SupervisorGoalAction::Show {
                 lane_key: "ledger".into(),
             },
+            supervisor_id: None,
         };
         assert_eq!(request_timeout(&show), std::time::Duration::from_secs(15));
         assert_eq!(
-            request_timeout(&DaemonRequest::SupervisorSnapshot),
+            request_timeout(&DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None
+            }),
             std::time::Duration::from_secs(15)
         );
         assert_eq!(
@@ -9489,6 +9665,7 @@ mod tests {
                 import_memory: true,
                 projects: Vec::new(),
             },
+            supervisor_id: None,
         };
         assert_eq!(request_timeout(&run), std::time::Duration::from_secs(1200));
         // The import turn is a whole model turn; the old 15 s default cut it off mid-turn.
@@ -9498,6 +9675,7 @@ mod tests {
                 import_memory: false,
                 projects: Vec::new(),
             },
+            supervisor_id: None,
         };
         assert_eq!(
             request_timeout(&projects_only),
@@ -9505,10 +9683,12 @@ mod tests {
         );
         let status = DaemonRequest::SupervisorSetup {
             request: SupervisorSetupAction::Status,
+            supervisor_id: None,
         };
         assert_eq!(request_timeout(&status), std::time::Duration::from_secs(15));
         let switches = DaemonRequest::SupervisorSetup {
             request: SupervisorSetupAction::ProjectMemory,
+            supervisor_id: None,
         };
         assert_eq!(
             request_timeout(&switches),
@@ -9527,6 +9707,7 @@ mod tests {
             host_id: host_id.map(str::to_owned),
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         assert_eq!(
             request_timeout(&stop(Some("omarchy"))),
@@ -9547,6 +9728,7 @@ mod tests {
             host_id: Some("omarchy".into()),
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         assert_eq!(
             request_timeout(&answer),
@@ -9567,6 +9749,7 @@ mod tests {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         for observe_ms in [0, delivery::TURN_START_MAX_MS] {
             let request = deliver(observe_ms);

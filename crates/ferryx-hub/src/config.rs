@@ -73,43 +73,82 @@ pub struct HubConfig {
 impl HubConfig {
     /// File at `FERRYX_HUB_CONFIG`, then env overrides. Missing file is an empty config.
     ///
+    /// For the `default` bot, daemon process env and `~/.ferryx/hub/env` apply; for any other
+    /// bot, only `~/.ferryx/hubs/<id>/config.json` and `~/.ferryx/hubs/<id>/env` apply (D5).
+    ///
     /// The file's `ownerLanguage` / `ownerTimezone` are exported as `FERRYX_HUB_OWNER_LANGUAGE`
     /// / `FERRYX_HUB_OWNER_TIMEZONE` when neither the environment nor the hub env file sets
-    /// them, so [`crate::locale`] reads them. The locale is resolved once, on first use, so
-    /// call this at startup before any owner-facing text is built.
+    /// them (only for `default`, so switching bots never pollutes process env).
     pub fn load() -> Result<Self> {
-        let mut config = match crate::hub_env::var("FERRYX_HUB_CONFIG") {
+        let bot = crate::hub_env::active_bot();
+        if !bot.is_default() {
+            if let Some(bot_home) = crate::supervisor_home::supervisor_home(&bot) {
+                return Self::load_for(&bot_home, &bot);
+            }
+            return Ok(Self::default());
+        }
+        Self::load_default()
+    }
+
+    /// The default bot's config, whichever bot is active.
+    fn load_default() -> Result<Self> {
+        let mut config = match crate::hub_env::default_var("FERRYX_HUB_CONFIG") {
             Ok(path) => Self::from_file(Path::new(&path))?,
             Err(_) => Self::default(),
         };
-        for (key, value) in config.owner_locale_exports(|key| crate::hub_env::var(key).ok()) {
+        for (key, value) in config.owner_locale_exports(|key| crate::hub_env::default_var(key).ok())
+        {
             // Startup, before the locale is first read; the key is unset everywhere, so no
             // other reader can observe a change.
             std::env::set_var(key, value);
         }
-        if let Ok(path) = crate::hub_env::var("FERRYX_HUB_DB") {
+        config.apply_env_overrides(|key| crate::hub_env::default_var(key).ok());
+        Ok(config)
+    }
+
+    /// Loads config for bot `id` from its resolved `bot_home` (`~/.ferryx/hub` for `default`,
+    /// `~/.ferryx/hubs/<id>` otherwise). Only `default` reads the daemon process environment and
+    /// `FERRYX_HUB_CONFIG` / `FERRYX_HUB_ENV_FILE`; every other bot reads only `bot_home/config.json`
+    /// and `bot_home/env`, and defaults its database to `bot_home/hub.sqlite` (D5).
+    pub fn load_for(bot_home: &Path, id: &crate::supervisor_home::SupervisorId) -> Result<Self> {
+        if id.is_default() {
+            return Self::load_default();
+        }
+        let config_path = bot_home.join("config.json");
+        let mut config = if config_path.exists() {
+            Self::from_file(&config_path)?
+        } else {
+            Self::default()
+        };
+        let env_entries = crate::hub_env::read_env_file_at(&bot_home.join("env"));
+        config.apply_env_overrides(|key| env_entries.get(key).cloned());
+        if config.database_path.is_none() {
+            config.database_path = Some(bot_home.join("hub.sqlite"));
+        }
+        Ok(config)
+    }
+
+    fn apply_env_overrides(&mut self, lookup: impl Fn(&str) -> Option<String>) {
+        let config = self;
+        if let Some(path) = lookup("FERRYX_HUB_DB") {
             config.database_path = Some(PathBuf::from(path));
         }
-        if let Ok(path) = crate::hub_env::var("FERRYX_HUB_IMPORT_FROM") {
+        if let Some(path) = lookup("FERRYX_HUB_IMPORT_FROM") {
             config.import_from = Some(PathBuf::from(path));
         }
-        if crate::hub_env::var("FERRYX_HUB_IMPORT").ok().as_deref() == Some("1") {
+        if lookup("FERRYX_HUB_IMPORT").as_deref() == Some("1") {
             config.import_invoked = true;
         }
-        if crate::hub_env::var("FERRYX_HUB_SUPERVISOR_PANE")
-            .ok()
-            .as_deref()
-            == Some("1")
-        {
+        if lookup("FERRYX_HUB_SUPERVISOR_PANE").as_deref() == Some("1") {
             config.supervisor_pane = true;
         }
-        if let Ok(addr) = crate::hub_env::var("FERRYX_HUB_TRACKER_ADDR") {
+        if let Some(addr) = lookup("FERRYX_HUB_TRACKER_ADDR") {
             config.tracker_addr = Some(addr);
         }
-        if let Ok(token) = crate::hub_env::var("FERRYX_HUB_TRACKER_TOKEN") {
+        if let Some(token) = lookup("FERRYX_HUB_TRACKER_TOKEN") {
             config.tracker_owner_token = Some(token);
         }
-        if let Ok(id) = crate::hub_env::var("FERRYX_HUB_SLACK_OWNER") {
+        if let Some(id) = lookup("FERRYX_HUB_SLACK_OWNER") {
             config.owner_slack_id = Some(id);
         }
         if config
@@ -117,26 +156,25 @@ impl HubConfig {
             .as_deref()
             .is_none_or(|id| id.trim().is_empty())
         {
-            config.owner_slack_id =
-                slack_owner_from(crate::hub_env::var("SLACK_ALLOWED_USERS").ok().as_deref());
+            config.owner_slack_id = slack_owner_from(lookup("SLACK_ALLOWED_USERS").as_deref());
         }
-        if let Ok(id) = crate::hub_env::var("FERRYX_HUB_DISCORD_OWNER") {
+        if let Some(id) = lookup("FERRYX_HUB_DISCORD_OWNER") {
             config.owner_discord_id = Some(id);
         }
-        if let Ok(id) = crate::hub_env::var("FERRYX_HUB_TELEGRAM_OWNER") {
+        if let Some(id) = lookup("FERRYX_HUB_TELEGRAM_OWNER") {
             config.owner_telegram_id = Some(id);
         }
         config.owner_telegram_id = config
             .owner_telegram_id
             .as_deref()
             .and_then(telegram_owner_from);
-        if let Ok(channel) = crate::hub_env::var("DISCORD_HOME_CHANNEL") {
+        if let Some(channel) = lookup("DISCORD_HOME_CHANNEL") {
             config.discord_home_channel = normalize_channel_home(&channel);
         }
-        config.apply_slack_home_override(crate::hub_env::var("SLACK_HOME_CHANNEL").ok().as_deref());
+        config.apply_slack_home_override(lookup("SLACK_HOME_CHANNEL").as_deref());
         config.home_platform = Some(
             home_platform_from(
-                crate::hub_env::var("OMON_HOME_PLATFORM").ok().as_deref(),
+                lookup("OMON_HOME_PLATFORM").as_deref(),
                 config.home_platform.as_deref(),
             )
             .to_owned(),
@@ -164,7 +202,6 @@ impl HubConfig {
                 "no hub owner is configured: set FERRYX_HUB_SLACK_OWNER (or SLACK_ALLOWED_USERS, or ownerSlackId in the hub config file) to the owner's Slack user id; owner DMs, approvals and button clicks are disabled until then"
             );
         }
-        Ok(config)
     }
 
     /// `(env key, value)` for each of the file's owner locale settings that `lookup` (the
@@ -273,17 +310,81 @@ pub fn normalize_channel_home(raw: &str) -> Option<String> {
     (!channel.is_empty()).then_some(channel)
 }
 
-/// Token from `NAME_FILE`, then `NAME`, then `secrets/<name>` in the default bot's home for the known
-/// gateway files. A `*_FILE` value wins so a secret file is not ignored in favor of an
-/// empty env var. The value itself is never logged.
+/// Token from `NAME_FILE`, then `NAME`, then `secrets/<file>` in the active bot's home for the
+/// known gateway files. Only `default` reads daemon process env and `~/.ferryx/hub/env`; every
+/// other bot reads only its own `env` and `secrets/` directory (D5).
 pub fn secret_from_env(name: &str) -> Option<String> {
-    let home = secret_home();
-    secret_from_lookup(
+    let bot = crate::hub_env::active_bot();
+    if bot.is_default() {
+        let home = secret_home();
+        return secret_from_lookup(
+            name,
+            |key| crate::hub_env::var(key).ok(),
+            |path| std::fs::read_to_string(path).ok(),
+            home.as_deref(),
+        );
+    }
+    if cfg!(any(test, feature = "test-env-isolation")) {
+        return None;
+    }
+    let home = crate::hub_env::home_dir()?;
+    let bot_home = crate::supervisor_home::supervisor_home_in(&home, &bot);
+    secret_from_env_for(name, &bot_home, &bot)
+}
+
+/// Token for bot `id` from `bot_home` (`~/.ferryx/hub` for `default`, `~/.ferryx/hubs/<id>`
+/// otherwise). Only `default` consults the daemon process environment; non-default bots read only
+/// `bot_home/env` and `bot_home/secrets/<file>` (D5).
+pub fn secret_from_env_for(
+    name: &str,
+    bot_home: &Path,
+    id: &crate::supervisor_home::SupervisorId,
+) -> Option<String> {
+    if id.is_default() {
+        return secret_from_bot_lookup(
+            name,
+            |key| crate::hub_env::var(key).ok(),
+            |path| std::fs::read_to_string(path).ok(),
+            bot_home,
+        );
+    }
+    let env_entries = crate::hub_env::read_env_file_at(&bot_home.join("env"));
+    secret_from_bot_lookup(
         name,
-        |key| crate::hub_env::var(key).ok(),
+        |key| env_entries.get(key).cloned(),
         |path| std::fs::read_to_string(path).ok(),
-        home.as_deref(),
+        bot_home,
     )
+}
+
+fn secret_from_bot_lookup(
+    name: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+    read: impl Fn(&Path) -> Option<String>,
+    bot_home: &Path,
+) -> Option<String> {
+    let file_key = format!("{name}_FILE");
+    if let Some(path) = lookup(&file_key) {
+        let text = read(Path::new(path.trim()))?;
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(trimmed);
+    }
+    if let Some(value) = lookup(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(value);
+    }
+    let file = omon_secret_name(name)?;
+    let text = read(&bot_home.join("secrets").join(file))?;
+    let trimmed = text.trim().to_owned();
+    if trimmed.is_empty() || !omon_prefix_ok(name, &trimmed) {
+        return None;
+    }
+    Some(trimmed)
 }
 
 pub fn secret_from_lookup(
@@ -361,26 +462,38 @@ pub fn secret_home() -> Option<PathBuf> {
         .or_else(crate::hub_env::home_dir)
 }
 
+/// `secrets/<file>` in bot `id`'s home under `home`. `None` for a name without a secret file.
+pub fn secret_file_path_for(
+    name: &str,
+    home: &Path,
+    id: &crate::supervisor_home::SupervisorId,
+) -> Option<PathBuf> {
+    let file = omon_secret_name(name)?;
+    Some(secrets_dir_for(home, id).join(file))
+}
+
 /// `secrets/<file>` in the default bot's home under `home`: the file [`secret_from_env`] reads for the secret
 /// `name`. `None` for a name without a secret file.
 pub fn secret_file_path(name: &str, home: &Path) -> Option<PathBuf> {
-    let file = omon_secret_name(name)?;
-    Some(secrets_dir(home).join(file))
+    secret_file_path_for(name, home, &crate::supervisor_home::SupervisorId::default())
+}
+
+pub fn secrets_dir_for(home: &Path, id: &crate::supervisor_home::SupervisorId) -> PathBuf {
+    crate::supervisor_home::supervisor_home_in(home, id).join("secrets")
 }
 
 fn secrets_dir(home: &Path) -> PathBuf {
-    crate::supervisor_home::supervisor_home_in(
-        home,
-        &crate::supervisor_home::SupervisorId::default(),
-    )
-    .join("secrets")
+    secrets_dir_for(home, &crate::supervisor_home::SupervisorId::default())
 }
 
-/// Stores `value` as the hub secret `name` in its secret file ([`secret_file_path`]): the
-/// directory is created with mode 0700, the file is written with mode 0600 through a temporary
-/// file and a rename. The value is never logged or returned. Returns the file's path.
-pub fn store_secret_at(name: &str, value: &str, home: &Path) -> Result<PathBuf> {
-    let path = secret_file_path(name, home)
+/// Stores `value` as the hub secret `name` in bot `id`'s secret directory under `home`.
+pub fn store_secret_for(
+    name: &str,
+    value: &str,
+    home: &Path,
+    id: &crate::supervisor_home::SupervisorId,
+) -> Result<PathBuf> {
+    let path = secret_file_path_for(name, home, id)
         .ok_or_else(|| HubError::message(format!("{name} has no hub secret file")))?;
     let value = value.trim();
     if value.is_empty() {
@@ -429,15 +542,36 @@ pub fn store_secret_at(name: &str, value: &str, home: &Path) -> Result<PathBuf> 
     Ok(path)
 }
 
-/// Removes the hub secret file of `name`. `Ok(false)` when there was none.
-pub fn remove_secret_at(name: &str, home: &Path) -> Result<bool> {
-    let path = secret_file_path(name, home)
+/// Stores `value` as the hub secret `name` in its secret file ([`secret_file_path`]): the
+/// directory is created with mode 0700, the file is written with mode 0600 through a temporary
+/// file and a rename. The value is never logged or returned. Returns the file's path.
+pub fn store_secret_at(name: &str, value: &str, home: &Path) -> Result<PathBuf> {
+    store_secret_for(
+        name,
+        value,
+        home,
+        &crate::supervisor_home::SupervisorId::default(),
+    )
+}
+
+/// Removes bot `id`'s hub secret file of `name`. `Ok(false)` when there was none.
+pub fn remove_secret_for(
+    name: &str,
+    home: &Path,
+    id: &crate::supervisor_home::SupervisorId,
+) -> Result<bool> {
+    let path = secret_file_path_for(name, home, id)
         .ok_or_else(|| HubError::message(format!("{name} has no hub secret file")))?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(HubError::message(format!("{}: {error}", path.display()))),
     }
+}
+
+/// Removes the hub secret file of `name`. `Ok(false)` when there was none.
+pub fn remove_secret_at(name: &str, home: &Path) -> Result<bool> {
+    remove_secret_for(name, home, &crate::supervisor_home::SupervisorId::default())
 }
 
 fn omon_secret_name(name: &str) -> Option<&'static str> {

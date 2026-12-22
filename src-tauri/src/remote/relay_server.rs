@@ -4829,7 +4829,30 @@ pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(),
         // Structured chat reads page by sequence; only `history` walks backwards.
         ["structured-chat", "sessions", _, "history"] => &["after", "before", "limit"],
         ["structured-chat", "sessions", _, "events"] => &["after"],
-        ["supervisor", "conversation"] => &["projectId", "after"],
+        ["supervisor", "conversation"] => &["projectId", "after", "supervisorId"],
+        ["supervisor", "transcript"] => &["cursor", "supervisorId"],
+        ["supervisor", "chat", "threads"] => &[
+            "projectBinding",
+            "parentThreadId",
+            "topLevelOnly",
+            "limit",
+            "supervisorId",
+        ],
+        ["supervisor", "chat", "threads", _, "events"] => {
+            &["sinceRevision", "limit", "supervisorId"]
+        }
+        ["supervisor", "runtime-stamps"] => &["threadId", "limit", "supervisorId"],
+        ["supervisor", "memories"] => &[
+            "scope",
+            "projectBinding",
+            "threadId",
+            "q",
+            "sinceRevision",
+            "includeDeleted",
+            "limit",
+            "supervisorId",
+        ],
+        ["supervisor", ..] => &["supervisorId"],
         ["agent-control", "sessions", _, "wait"] => {
             &["until", "after", "instance", "timeoutMs", "revision"]
         }
@@ -8917,6 +8940,29 @@ mod tests {
         assert!(
             validate_http_query("supervisor/conversation", Some("projectId=p&after=3")).is_ok()
         );
+        assert!(validate_http_query(
+            "supervisor/conversation",
+            Some("projectId=p&after=3&supervisorId=work")
+        )
+        .is_ok());
+        for path in [
+            "supervisor",
+            "supervisor/panel",
+            "supervisor/prs",
+            "supervisor/setup",
+            "supervisor/memory",
+            "supervisor/request",
+            "supervisor/chat/threads",
+            "supervisor/chat/threads/t1/events",
+            "supervisor/runtime-stamps",
+            "supervisor/memories",
+            "supervisor/transcript",
+        ] {
+            assert!(
+                validate_http_query(path, Some("supervisorId=work")).is_ok(),
+                "{path} must allow ?supervisorId="
+            );
+        }
         assert!(validate_http_query("supervisor/conversation", Some("actor=x")).is_err());
         assert!(validate_http_query("supervisor/request", Some("actor=x")).is_err());
         for (method, path) in [

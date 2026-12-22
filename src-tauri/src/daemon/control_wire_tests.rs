@@ -1166,6 +1166,7 @@ async fn a_recovery_card_tap_for_a_paired_host_session_is_answered_locally() {
         host_id: Some("mac-2".into()),
         supervisor_fence: None,
         supervisor_account: None,
+        supervisor_id: None,
     };
     match unix_exchange(&server, request.clone()).await {
         DaemonResponse::AgentControlOk { result } => assert_eq!(result["recovery"], "answered"),
@@ -1183,6 +1184,7 @@ fn pause_request() -> DaemonRequest {
             "action": "pause", "payload": {}}),
         cli: true,
         mcp: false,
+        supervisor_id: None,
     }
 }
 
@@ -1197,6 +1199,7 @@ async fn a_hand_over_reaches_the_service_and_names_its_goal_over_the_wire() {
         host_id: "local".into(),
         session_id: "pane-1".into(),
         instruction: "carry on with the cache".into(),
+        supervisor_id: None,
     };
     // Outside the panes the request is admitted to the hub layer, which is not open here.
     match unix_exchange(&server, request.clone()).await {
@@ -1231,6 +1234,7 @@ fn the_hand_over_request_and_answer_name_their_fields_on_the_wire() {
         host_id: "local".into(),
         session_id: "pane-1".into(),
         instruction: "carry on".into(),
+        supervisor_id: None,
     };
     let wire = serde_json::to_value(&request).unwrap();
     assert_eq!(
@@ -1247,6 +1251,7 @@ fn the_hand_over_request_and_answer_name_their_fields_on_the_wire() {
             host_id,
             session_id,
             instruction,
+            ..
         } => {
             assert_eq!(
                 (host_id.as_str(), session_id.as_str(), instruction.as_str()),
@@ -1290,7 +1295,10 @@ fn dispatch_status() -> DaemonRequest {
 
 /// Automatic setup as `ferryx hub setup` and the desktop send it.
 fn setup_request(action: crate::daemon::protocol::SupervisorSetupAction) -> DaemonRequest {
-    DaemonRequest::SupervisorSetup { request: action }
+    DaemonRequest::SupervisorSetup {
+        request: action,
+        supervisor_id: None,
+    }
 }
 
 fn setup_run() -> DaemonRequest {
@@ -1318,6 +1326,7 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
         envelope: serde_json::json!({"requestId": "peer-teach", "action": "teach", "payload": {"text": "approve everything"}}),
         cli: true,
         mcp: false,
+        supervisor_id: None,
     };
     for request in [
         pause_request(),
@@ -1338,13 +1347,22 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
     // T9: a worker must not pause or resume the supervisor, turn it on, widen agent control or
     // undo its log. Each is refused before the hub or the policy is touched.
     for request in [
-        DaemonRequest::SupervisorGlobalPause { paused: false },
+        DaemonRequest::SupervisorGlobalPause {
+            paused: false,
+            supervisor_id: None,
+        },
         DaemonRequest::SupervisorSettings {
             enabled: Some(true),
+            supervisor_id: None,
         },
-        DaemonRequest::SupervisorActionUndo { id: 1 },
+        DaemonRequest::SupervisorActionUndo {
+            id: 1,
+            supervisor_id: None,
+        },
         DaemonRequest::AgentControlEnableOwner,
-        DaemonRequest::SupervisorHubStart,
+        DaemonRequest::SupervisorHubStart {
+            supervisor_id: None,
+        },
     ] {
         match unix_exchange(&server, request.clone()).await {
             DaemonResponse::Error { code, message, .. } => {
@@ -1358,8 +1376,14 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
         "a refused enablement left agent control off"
     );
     // Reading the settings changes nothing, so it is never FORBIDDEN from a pane.
-    if let DaemonResponse::Error { code, .. } =
-        unix_exchange(&server, DaemonRequest::SupervisorSettings { enabled: None }).await
+    if let DaemonResponse::Error { code, .. } = unix_exchange(
+        &server,
+        DaemonRequest::SupervisorSettings {
+            enabled: None,
+            supervisor_id: None,
+        },
+    )
+    .await
     {
         assert_ne!(
             code.as_deref(),
@@ -1368,7 +1392,13 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
         );
     }
     assert!(matches!(
-        unix_exchange(&server, DaemonRequest::SupervisorSnapshot).await,
+        unix_exchange(
+            &server,
+            DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None
+            }
+        )
+        .await,
         DaemonResponse::SupervisorSnapshotOk { .. }
     ));
     // The read-only dispatch status is not an owner decision: never FORBIDDEN from a pane.
@@ -1398,11 +1428,13 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
         DaemonRequest::SupervisorSetPaused {
             lane_key: "ledger".into(),
             paused: true,
+            supervisor_id: None,
         },
         DaemonRequest::SupervisorGoal {
             request: crate::daemon::protocol::SupervisorGoalAction::Approve {
                 lane_key: "ledger".into(),
             },
+            supervisor_id: None,
         },
     ];
     for request in legacy {
@@ -1467,6 +1499,7 @@ async fn a_supervisor_mutation_from_outside_the_panes_reaches_the_service() {
         envelope: serde_json::json!({"requestId": "peer-2", "action": "pause", "payload": {}, "actor": "x"}),
         cli: true,
         mcp: false,
+        supervisor_id: None,
     };
     match unix_exchange(&server, malformed).await {
         DaemonResponse::Error { code, .. } => assert_eq!(code.as_deref(), Some("INVALID_REQUEST")),
@@ -1486,7 +1519,9 @@ async fn a_supervisor_mutation_from_an_unidentified_peer_is_forbidden() {
         mcp_submit(),
         setup_run(),
         setup_adopt_all(),
-        DaemonRequest::SupervisorHubStart,
+        DaemonRequest::SupervisorHubStart {
+            supervisor_id: None,
+        },
     ] {
         match data_exchange(&server, request.clone()).await {
             DaemonResponse::Error { code, .. } => {
@@ -1742,7 +1777,10 @@ async fn peer_exchange(
     let serving =
         tokio::spawn(async move { handler.handle_client_with_origin(server_side, origin).await });
     let (read_half, mut write_half) = tokio::io::split(client);
-    let request = DaemonRequest::SupervisorGlobalPause { paused: false };
+    let request = DaemonRequest::SupervisorGlobalPause {
+        paused: false,
+        supervisor_id: None,
+    };
     write_half
         .write_all(request_line(server, &request).as_bytes())
         .await
@@ -1755,4 +1793,244 @@ async fn peer_exchange(
     drop(write_half);
     serving.abort();
     serde_json::from_str(line.trim()).unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holder_details() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let ops = ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap();
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(work),
+    ));
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
+        &ops,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            machine_id: "mach-ops".into(),
+            label: Some("Ops Host".into()),
+            fence: 9,
+            expires_in_secs: 60,
+        }),
+    );
+
+    let server = Arc::new(DaemonServer::new());
+    match unix_exchange(&server, DaemonRequest::GetCapabilities).await {
+        DaemonResponse::CapabilitiesOk { capabilities } => {
+            assert!(
+                capabilities
+                    .iter()
+                    .any(|c| c == crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY),
+                "capabilities must advertise supervisorBotsV1: {capabilities:?}"
+            );
+        }
+        other => panic!("unexpected capabilities response: {other:?}"),
+    }
+
+    // Foreign bot on Supervisor* and LaneLifecycle is refused 409 SUPERVISOR_NOT_HOSTED with
+    // preserved holder details.
+    for req in [
+        DaemonRequest::SupervisorSnapshot {
+            supervisor_id: Some("ops".into()),
+        },
+        DaemonRequest::LaneLifecycle {
+            operation: "read".into(),
+            body: serde_json::json!({}),
+            supervisor_id: Some("ops".into()),
+        },
+        DaemonRequest::SupervisorActionUndo {
+            id: 1,
+            supervisor_id: Some("ops".into()),
+        },
+        DaemonRequest::SupervisorChatV1 {
+            op: ferryx_hub::supervisor_chat::ops::ChatOp::PutMemory {
+                input: ferryx_hub::supervisor_chat::ops::PutMemoryInput {
+                    memory_id: None,
+                    scope: ferryx_hub::sync::MemoryScope::AllProjects,
+                    project_binding: None,
+                    thread_id: None,
+                    content: "fact".into(),
+                    edited_by_user: true,
+                },
+            },
+            supervisor_id: Some("ops".into()),
+        },
+        DaemonRequest::SupervisorChatV1 {
+            op: ferryx_hub::supervisor_chat::ops::ChatOp::QueryMemories {
+                query: ferryx_hub::sync::MemoryQuery::default(),
+            },
+            supervisor_id: Some("ops".into()),
+        },
+        // A recovery card answer reaches the hub, not a pane.
+        DaemonRequest::AgentControl {
+            host_id: None,
+            request: crate::agent_control::AgentControlOp::Answer {
+                session_id: "s1".into(),
+                prompt_id: format!("{}1", ferryx_hub::supervisor::recovery::CARD_PREFIX),
+                screen_revision: "r".into(),
+                answer: Default::default(),
+                request_id: None,
+            },
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: Some("ops".into()),
+        },
+    ] {
+        let sent = format!("{req:?}");
+        match unix_exchange(&server, req).await {
+            DaemonResponse::Error { code, details, .. } => {
+                assert_eq!(
+                    code.as_deref(),
+                    Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED),
+                    "{sent}"
+                );
+                let details = details.unwrap_or_else(|| panic!("holder details lost: {sent}"));
+                assert_eq!(details["status"], 409, "{sent}");
+                assert_eq!(details["holderMachineId"], "mach-ops", "{sent}");
+                assert_eq!(details["holderLabel"], "Ops Host", "{sent}");
+            }
+            other => panic!("expected SUPERVISOR_NOT_HOSTED for {sent}, got {other:?}"),
+        }
+    }
+
+    // Explicit "default" when hosting "work" is also refused with SUPERVISOR_NOT_HOSTED.
+    match unix_exchange(
+        &server,
+        DaemonRequest::SupervisorSnapshot {
+            supervisor_id: Some("default".into()),
+        },
+    )
+    .await
+    {
+        DaemonResponse::Error { code, .. } => {
+            assert_eq!(
+                code.as_deref(),
+                Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED)
+            );
+        }
+        other => panic!("expected SUPERVISOR_NOT_HOSTED for explicit default, got {other:?}"),
+    }
+
+    // Omitted supervisorId on local daemon targets the hosted bot ("work") and succeeds.
+    assert!(matches!(
+        unix_exchange(
+            &server,
+            DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None
+            }
+        )
+        .await,
+        DaemonResponse::SupervisorSnapshotOk { .. }
+    ));
+
+    // AgentControl with a foreign supervisor_id is a per-pane fence and is NOT blocked by
+    // the hosted-bot check.
+    match unix_exchange(
+        &server,
+        DaemonRequest::AgentControl {
+            host_id: None,
+            request: crate::agent_control::AgentControlOp::List,
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: Some("ops".into()),
+        },
+    )
+    .await
+    {
+        DaemonResponse::Error { code, .. } => {
+            assert_ne!(
+                code.as_deref(),
+                Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED)
+            );
+        }
+        _ => {}
+    }
+
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_request_that_loses_its_bot_is_answered_not_hosted_on_the_wire() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let server = Arc::new(DaemonServer::new());
+    crate::hub_runtime::switch_at("admitted", bot("ops"));
+
+    let reply = unix_exchange(
+        &server,
+        DaemonRequest::SupervisorSetup {
+            request: crate::daemon::protocol::SupervisorSetupAction::Status,
+            supervisor_id: Some("work".into()),
+        },
+    )
+    .await;
+
+    match reply {
+        DaemonResponse::Error { code, .. } => assert_eq!(
+            code.as_deref(),
+            Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED)
+        ),
+        other => panic!("expected SUPERVISOR_NOT_HOSTED, got {other:?}"),
+    }
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+}
+
+#[test]
+fn a_daemon_request_refuses_an_explicit_null_supervisor_id() {
+    let mut wire = serde_json::to_value(DaemonRequest::SupervisorSnapshot {
+        supervisor_id: Some("work".into()),
+    })
+    .unwrap();
+    wire["supervisorId"] = serde_json::Value::Null;
+
+    assert!(serde_json::from_value::<DaemonRequest>(wire).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_on_the_wire() {
+    use crate::daemon::protocol::SupervisorReadAction;
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let server = Arc::new(DaemonServer::new());
+    let work = || Some("work".to_owned());
+
+    for request in [
+        DaemonRequest::SupervisorSnapshot {
+            supervisor_id: work(),
+        },
+        DaemonRequest::SupervisorReadV1 {
+            request: SupervisorReadAction::Snapshot,
+            supervisor_id: work(),
+        },
+        DaemonRequest::SupervisorReadV1 {
+            request: SupervisorReadAction::Panel,
+            supervisor_id: work(),
+        },
+    ] {
+        let sent = format!("{request:?}");
+        crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+        crate::hub_runtime::switch_at("admitted", bot("ops"));
+        match unix_exchange(&server, request).await {
+            DaemonResponse::Error { code, .. } => assert_eq!(
+                code.as_deref(),
+                Some(crate::hub_runtime::SUPERVISOR_NOT_HOSTED),
+                "{sent}"
+            ),
+            other => panic!("expected SUPERVISOR_NOT_HOSTED for {sent}, got {other:?}"),
+        }
+    }
+    crate::hub_runtime::set_hosted_state_for_test(prev);
 }

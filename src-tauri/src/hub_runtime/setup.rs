@@ -436,6 +436,10 @@ pub(crate) async fn run_setup_on(
     engine: Option<SupervisorHealth>,
 ) -> Result<Value, SetupError> {
     let identity = ensure_owner(pool, slack, account).await?;
+    // The env file is the active bot's: a request that lost its bot must not enable another's.
+    if !super::admitted_is_hosted() {
+        return Err(SetupError::Unavailable);
+    }
     let writer = env.clone();
     off_runtime(move || {
         if MhcProfileConfig::enabled_in(&writer.read()) {
@@ -446,6 +450,7 @@ pub(crate) async fn run_setup_on(
     })
     .await??;
     setup::set_setup_flags(pool, Some(request.import_memory)).await?;
+    super::mark_committed();
     let projects = map_projects(pool, &identity.supervisor_id, request.projects).await;
     if env.installs_runtime() {
         ensure_runtime(pool).await?;
@@ -722,8 +727,10 @@ pub async fn supervisor_setup_local(
             ferryx_hub::supervisor::project_memory::set_injection(&pool, &repo_identity, enabled)
                 .await
                 .map_err(SupervisorError::from)?;
+            super::mark_committed();
             tracing::info!(enabled, "project memory injection changed");
-            project_memory_switches(state).await
+            // The same pool: a switch after the commit must not turn it into a failure.
+            switches_of(&pool).await
         }
     }
 }
@@ -732,7 +739,11 @@ pub async fn supervisor_setup_local(
 /// with its "give my project decisions to agents" switch (off until the owner turns it on).
 async fn project_memory_switches(state: &RemoteGatewayState) -> Result<Value, SetupError> {
     let (pool, _) = hub_pool(state).await?;
-    let switches = ferryx_hub::supervisor::project_memory::project_switches(&pool)
+    switches_of(&pool).await
+}
+
+async fn switches_of(pool: &ferryx_hub::goals::SqlitePool) -> Result<Value, SetupError> {
+    let switches = ferryx_hub::supervisor::project_memory::project_switches(pool)
         .await
         .map_err(SupervisorError::from)?;
     Ok(json!({ "projects": switches }))
@@ -942,6 +953,7 @@ pub(super) async fn snapshot_setup(pool: &ferryx_hub::goals::SqlitePool) -> Valu
 pub async fn supervisor_setup_status(state: &RemoteGatewayState) -> Result<Value, SetupError> {
     let (pool, _) = hub_pool(state).await?;
     let status = setup::setup_status(&pool, engine_view(&HubEnv::Live).await?).await?;
+    super::admitted_is_hosted();
     Ok(serde_json::to_value(status).unwrap_or(Value::Null))
 }
 
@@ -1054,7 +1066,10 @@ async fn setup_via_daemon(
         action,
         crate::daemon::protocol::SupervisorSetupAction::Status
     );
-    let request = DaemonRequest::SupervisorSetup { request: action };
+    let request = DaemonRequest::SupervisorSetup {
+        request: action,
+        supervisor_id: None,
+    };
     match crate::cli::supervisor_goal::exchange_once(
         super::SUPERVISOR_SETUP_CAPABILITY,
         request,
@@ -1084,12 +1099,20 @@ async fn setup_via_daemon(
 /// owner, projects and choices are written; the engine starts with the next hub generation.
 async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
     let fail = |error: SetupError| (error.code().to_owned(), error.to_string());
-    let config = ferryx_hub::HubConfig::load()
+    let hosted = super::read_hosted_bot().await;
+    let Some(bot) = hosted.bot().cloned() else {
+        let refusal = super::not_hosted_failure(
+            &ferryx_hub::supervisor_home::SupervisorId::default(),
+            &hosted,
+        );
+        return Err((refusal.code, refusal.message));
+    };
+    let config = super::load_hub_config_for(&bot)
         .map_err(|error| ("INVALID_REQUEST".to_owned(), format!("hub config: {error}")))?;
     let path = config
         .database_path
         .clone()
-        .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| {
             (

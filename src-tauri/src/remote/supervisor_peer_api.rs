@@ -87,6 +87,29 @@ pub(crate) enum SupervisorPeerControl {
     },
 }
 
+impl SupervisorPeerControl {
+    /// Whether the control changes stored state or types into a pane.
+    pub(crate) fn mutates(&self) -> bool {
+        match self {
+            Self::SetPaused { .. }
+            | Self::GlobalPause { .. }
+            | Self::HandOver { .. }
+            | Self::Answer { .. }
+            | Self::Stop { .. }
+            | Self::Undo { .. } => true,
+            Self::Goal { request } => request.mutates(),
+            Self::Team { operation, .. } => operation.mutates(),
+            Self::Setup { request } => !matches!(
+                request,
+                SupervisorSetupAction::Status | SupervisorSetupAction::ProjectMemory
+            ),
+            Self::Settings { enabled } => enabled.is_some(),
+            Self::Engine { request } => !matches!(request, SupervisorEngineAction::Status),
+            Self::Dispatch { request } => request.mutates(),
+        }
+    }
+}
+
 /// The admitted caller machine and its audit actor, or the refusal: the same-account machine
 /// rule first (before any body is read), then `SUPERVISOR_STANDBY` when this daemon is not
 /// the holder. The machine is the one the account vouched for, else the device's installation.
@@ -94,10 +117,27 @@ async fn admit(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
     mutation: bool,
+    supervisor_id: Option<&str>,
+    invalid_bot: bool,
 ) -> Result<(SupervisorCaller, String), Response> {
     let device = agent_control_service::http_machine_peer_async(state, headers, mutation)
         .await
         .map_err(|response| *response)?;
+    if invalid_bot {
+        return Err(reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        ));
+    }
+    if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
+        Some(state),
+        supervisor_id,
+        crate::hub_runtime::AbsentBot::Default,
+    )
+    .await
+    {
+        return Err(service_refusal(&failure));
+    }
     if let Some(refusal) = crate::hub_runtime::standby_refusal() {
         return Err(service_refusal(&refusal));
     }
@@ -121,13 +161,29 @@ fn coded(code: &str, message: String) -> Response {
 pub(crate) async fn http_peer_read(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<Json<SupervisorReadAction>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let (caller, by) = match admit(&state, &headers, false).await {
+    let mut parsed_value = body.ok().map(|Json(v)| v);
+    let (supervisor_id, invalid_bot) = match parsed_value.as_mut() {
+        Some(value) => match super::extract_supervisor_id_opt(value) {
+            Ok(id) => (id, false),
+            Err(()) => (None, true),
+        },
+        None => (None, false),
+    };
+    let (caller, by) = match admit(
+        &state,
+        &headers,
+        false,
+        supervisor_id.as_deref(),
+        invalid_bot,
+    )
+    .await
+    {
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
-    let Ok(Json(request)) = body else {
+    let Some(Ok(request)) = parsed_value.map(serde_json::from_value::<SupervisorReadAction>) else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be one supervisor read {view}",
@@ -186,16 +242,31 @@ async fn host_machines(
 pub(crate) async fn http_peer_converse(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<
-        Json<ferryx_hub::supervisor::transcript::ConverseInput>,
-        axum::extract::rejection::JsonRejection,
-    >,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let (caller, by) = match admit(&state, &headers, true).await {
+    let mut parsed_value = body.ok().map(|Json(v)| v);
+    let (supervisor_id, invalid_bot) = match parsed_value.as_mut() {
+        Some(value) => match super::extract_supervisor_id_opt(value) {
+            Ok(id) => (id, false),
+            Err(()) => (None, true),
+        },
+        None => (None, false),
+    };
+    let (caller, by) = match admit(
+        &state,
+        &headers,
+        true,
+        supervisor_id.as_deref(),
+        invalid_bot,
+    )
+    .await
+    {
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
-    let Ok(Json(input)) = body else {
+    let Some(Ok(input)) = parsed_value
+        .map(serde_json::from_value::<ferryx_hub::supervisor::transcript::ConverseInput>)
+    else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be {text, mentions, requestId}",
@@ -213,13 +284,29 @@ pub(crate) async fn http_peer_converse(
 pub(crate) async fn http_peer_control(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<Json<SupervisorPeerControl>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let (caller, by) = match admit(&state, &headers, true).await {
+    let mut parsed_value = body.ok().map(|Json(v)| v);
+    let (supervisor_id, invalid_bot) = match parsed_value.as_mut() {
+        Some(value) => match super::extract_supervisor_id_opt(value) {
+            Ok(id) => (id, false),
+            Err(()) => (None, true),
+        },
+        None => (None, false),
+    };
+    let (caller, by) = match admit(
+        &state,
+        &headers,
+        true,
+        supervisor_id.as_deref(),
+        invalid_bot,
+    )
+    .await
+    {
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
-    let Ok(Json(action)) = body else {
+    let Some(Ok(action)) = parsed_value.map(serde_json::from_value::<SupervisorPeerControl>) else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be one supervisor control {action}",

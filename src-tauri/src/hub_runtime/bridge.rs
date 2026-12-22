@@ -213,11 +213,12 @@ impl AgentControl for DaemonBridge {
             .map(str::to_owned);
         // A supervisor input carries this machine's lease fence, asked right before the send;
         // a machine that is not the lease holder now sends nothing.
-        let (supervisor_fence, supervisor_account) = crate::agent_control::fence::wire(
-            crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
-                HubError::message(format!("{} {}", refusal.code(), refusal.message()))
-            })?,
-        );
+        let (supervisor_fence, supervisor_account, supervisor_id) =
+            crate::agent_control::fence::wire(
+                crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
+                    HubError::message(format!("{} {}", refusal.code(), refusal.message()))
+                })?,
+            );
         let response = self
             .client
             .send_request(DaemonRequest::AgentControl {
@@ -225,6 +226,7 @@ impl AgentControl for DaemonBridge {
                 host_id,
                 supervisor_fence,
                 supervisor_account,
+                supervisor_id,
             })
             .await
             .map_err(|error| HubError::message(error.to_string()))?;
@@ -370,7 +372,7 @@ impl DaemonBridge {
                 Err(error) => crate::agent_control::delivery::hub_delivery(Err(error)),
             };
         };
-        let (supervisor_fence, supervisor_account) =
+        let (supervisor_fence, supervisor_account, supervisor_id) =
             match crate::agent_control::fence::stamp_for(&op) {
                 Ok(fence) => crate::agent_control::fence::wire(fence),
                 Err(refusal) => {
@@ -385,6 +387,7 @@ impl DaemonBridge {
             host_id: Some(host_id.to_owned()),
             supervisor_fence,
             supervisor_account,
+            supervisor_id,
         };
         if let Some(refused) = self.paired_claim_moved(&send.request_id).await {
             return refused;
@@ -601,11 +604,12 @@ impl TaskLauncher for DaemonBridge {
             args,
             request_id: hub_spawn_request_id(),
         };
-        let (supervisor_fence, supervisor_account) = crate::agent_control::fence::wire(
-            crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
-                HubError::message(format!("{} {}", refusal.code(), refusal.message()))
-            })?,
-        );
+        let (supervisor_fence, supervisor_account, supervisor_id) =
+            crate::agent_control::fence::wire(
+                crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
+                    HubError::message(format!("{} {}", refusal.code(), refusal.message()))
+                })?,
+            );
         let response = self
             .client
             .send_request(DaemonRequest::AgentControl {
@@ -613,6 +617,7 @@ impl TaskLauncher for DaemonBridge {
                 host_id: None,
                 supervisor_fence,
                 supervisor_account,
+                supervisor_id,
             })
             .await
             .map_err(|error| HubError::message(error.to_string()))?;

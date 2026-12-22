@@ -36,7 +36,10 @@ fn the_outbox_lives_in_the_data_dir_outside_the_hub_dir() {
     let path = path_in(data);
     assert_eq!(path, data.join("supervisor-chat").join("chat-outbox.json"));
     assert!(!path.starts_with(data.join("hub")), "{path:?}");
-    assert!(daemon_path().is_none_or(|path| path.ends_with(Path::new(DIR_NAME).join(FILE_NAME))));
+    assert!(
+        daemon_path_for(&ferryx_hub::supervisor_home::SupervisorId::default())
+            .is_none_or(|path| path.ends_with(Path::new(DIR_NAME).join(FILE_NAME)))
+    );
 }
 
 #[tokio::test]
@@ -218,4 +221,30 @@ async fn a_corrupt_outbox_is_reported_not_emptied() {
     let failure = outbox.entries().await.expect_err("unreadable");
     assert_eq!(failure.code, "STORAGE");
     assert_eq!(std::fs::read(outbox.path()).expect("kept"), b"{not json");
+}
+
+#[test]
+fn outbox_paths_are_isolated_per_bot_and_unreachable_is_not_transient() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let default_bot = ferryx_hub::supervisor_home::SupervisorId::default();
+    let work_bot = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    assert_eq!(
+        path_in_for(dir.path(), &default_bot),
+        dir.path().join("supervisor-chat").join("chat-outbox.json")
+    );
+    assert_eq!(
+        path_in_for(dir.path(), &work_bot),
+        dir.path()
+            .join("supervisor-chat")
+            .join("chat-outbox-work.json")
+    );
+    assert!(!transient(&RequestFailure::new(
+        ferryx_hub::holder::SUPERVISOR_HOLDER_UNREACHABLE,
+        "unreachable"
+    )));
+    // A holder that switched bots keeps the send queued for the bot's new holder.
+    assert!(transient(&RequestFailure::new(
+        ferryx_hub::holder::SUPERVISOR_NOT_HOSTED,
+        "not hosted"
+    )));
 }

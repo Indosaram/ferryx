@@ -13,6 +13,10 @@
 //! The holder admits it idempotently by that source id, so a re-adopt returns the same goal.
 //! Adoptions are recorded in `<hub_dir>/adopted-goals.json`, never in the archive. Nothing is
 //! merged and nothing is adopted without an owner action.
+//!
+//! Each supervisor bot has its own lease (plan per-supervisor-lease, todo 4), so the holder a
+//! hub stands by for always hosts the same bot, and `hub_dir` is that bot's home: an archive
+//! and an adoption only ever happen between machines hosting the same bot.
 use std::fs;
 use std::future::Future;
 use std::io;

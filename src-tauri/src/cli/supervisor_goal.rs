@@ -871,7 +871,10 @@ pub async fn request_goal(action: SupervisorGoalAction) -> (Value, i32) {
     match exchange(
         &mut reader,
         &mut write_half,
-        &DaemonRequest::SupervisorGoal { request: action },
+        &DaemonRequest::SupervisorGoal {
+            request: action,
+            supervisor_id: None,
+        },
     )
     .await
     {
@@ -926,7 +929,7 @@ pub fn run_supervisor_cli(args: &[String]) -> i32 {
 /// and is never sent again.
 pub(crate) async fn exchange_once(
     capability: &str,
-    request: DaemonRequest,
+    mut request: DaemonRequest,
     mutates: bool,
 ) -> Result<DaemonResponse, (Value, i32)> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -989,7 +992,23 @@ pub(crate) async fn exchange_once(
     .await
     {
         Ok(DaemonResponse::CapabilitiesOk { capabilities })
-            if capabilities.iter().any(|known| known == capability) => {}
+            if capabilities.iter().any(|known| known == capability) =>
+        {
+            if let Some(bot_id) = request.supervisor_id().map(str::to_owned) {
+                let bots_cap = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+                if !capabilities.iter().any(|known| known == bots_cap) {
+                    if bot_id != ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID {
+                        return Err(failure(
+                            "SUPERVISOR_DAEMON_TOO_OLD",
+                            &format!(
+                                "the running daemon does not support supervisor bot '{bot_id}'; restart it to update"
+                            ),
+                        ));
+                    }
+                    request.set_supervisor_id(None);
+                }
+            }
+        }
         Ok(DaemonResponse::CapabilitiesOk { .. }) => {
             return Err(failure(
                 "UNSUPPORTED",

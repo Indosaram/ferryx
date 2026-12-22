@@ -261,6 +261,7 @@ fn the_lease_client_config_carries_the_lease_handed_over_at_commit() {
         machine_id: "rec-a".into(),
         fence: 7,
         deadline_unix_ms: 1_800_000_105_000,
+        supervisor_id: "default".into(),
     };
     let mut record = HandoverTransaction::new_simple(&identity, &identity, 1, 0, 0, 0, &identity);
     record.state = HandoverState::Retired;
@@ -273,13 +274,23 @@ fn the_lease_client_config_carries_the_lease_handed_over_at_commit() {
 
     let successor = HandoverManager::new(root.path().join("successor.sock"));
     successor.adopt_recorded_supervisor_lease(&legacy);
-    let config = lease_client_config("rec-a".to_owned(), Some("acct".to_owned()), &successor);
+    let config = lease_client_config(
+        "rec-a".to_owned(),
+        Some("acct".to_owned()),
+        Default::default(),
+        &successor,
+    );
     assert_eq!(config.handed_over, Some(lease));
     assert_eq!(
         (config.machine_id.as_str(), config.account.as_deref()),
         ("rec-a", Some("acct"))
     );
-    let again = lease_client_config("rec-a".to_owned(), Some("acct".to_owned()), &successor);
+    let again = lease_client_config(
+        "rec-a".to_owned(),
+        Some("acct".to_owned()),
+        Default::default(),
+        &successor,
+    );
     assert_eq!(again.handed_over, None, "handed over once");
 }
 
@@ -628,12 +639,14 @@ fn the_mcp_role_fails_closed_when_a_leased_daemon_cannot_answer() {
 
 /// The role `ferryx-cli mcp` asks the daemon for reports a standby with its holder, so the
 /// MCP process refuses supervisor writes there; a daemon without a lease client serves.
-#[test]
-fn a_standby_daemon_reports_its_role_so_mcp_refuses_writes() {
+#[tokio::test]
+async fn a_standby_daemon_reports_its_role_so_mcp_refuses_writes() {
+    let home = tempfile::tempdir().unwrap();
+    let role = || supervisor_role_in(Some(home.path().to_owned()), Some(home.path().to_owned()));
     stand_by_for_test(Some(("mach-b", "Laptop B")));
-    let standby = supervisor_role();
+    let standby = role().await;
     stand_by_for_test(None);
-    let serving = supervisor_role();
+    let serving = role().await;
 
     assert_eq!(standby["standby"], json!(true), "{standby}");
     assert_eq!(standby["holderMachineId"], json!("mach-b"));
@@ -790,20 +803,24 @@ fn only_an_enrolled_machine_that_may_share_its_account_follows_a_holder() {
     };
     assert!(!follows_holder(&BootLeaseFacts {
         enrolled: false,
-        persisted: Some(shared.clone())
+        persisted: Some(shared.clone()),
+        hosted: HostedBot::Bot(Default::default()),
     }));
     assert!(!follows_holder(&BootLeaseFacts {
         enrolled: true,
-        persisted: Some(alone)
+        persisted: Some(alone),
+        hosted: HostedBot::Bot(Default::default()),
     }));
     assert!(follows_holder(&BootLeaseFacts {
         enrolled: true,
-        persisted: Some(shared)
+        persisted: Some(shared),
+        hosted: HostedBot::Bot(Default::default()),
     }));
     assert!(
         follows_holder(&BootLeaseFacts {
             enrolled: true,
-            persisted: None
+            persisted: None,
+            hosted: HostedBot::Bot(Default::default()),
         }),
         "unknown account size"
     );
@@ -829,6 +846,7 @@ async fn a_surface_during_the_boot_decision_never_opens_the_hub_a_second_time() 
             BootLeaseFacts {
                 enrolled: true,
                 persisted: None,
+                hosted: HostedBot::Bot(Default::default()),
             }
         }
     };
@@ -1357,4 +1375,783 @@ async fn losing_the_lease_aborts_the_generation_and_regaining_runs_it_again() {
         "regaining the lease runs a generation again"
     );
     follower.abort();
+}
+
+#[test]
+fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
+    use crate::daemon::supervisor_lease_client::{write_persisted, LEASE_FILE};
+    use crate::daemon::supervisor_lease_role::{LastRole, PersistedLease};
+    use ferryx_hub::supervisor_home::{
+        save_supervisors_in, supervisors_file_in, MachineSupervisors, SupervisorId,
+    };
+
+    let lease = PersistedLease {
+        last_role: LastRole::Holder,
+        last_fence: 2,
+        account_machine_count: Some(2),
+        holder_machine_id: Some("mach-a".into()),
+        lease_capable: true,
+    };
+
+    // Host running only `work` with only `work`'s lease file.
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let work = SupervisorId::parse("work").unwrap();
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors {
+            hosted_bot: Some(work.clone()),
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+    let work_path = remote.path().join("supervisor-lease-work.json");
+    assert!(mcp_lease_configured_for(
+        Some(home.path()),
+        Some(remote.path())
+    ));
+    write_persisted(&work_path, &lease).unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(home.path()),
+        Some(remote.path())
+    ));
+    assert_eq!(
+        hosted_lease_file_for_cli(Some(home.path()), Some(remote.path())).unwrap(),
+        work_path
+    );
+
+    // A default lease file alone still resolves `work`'s lease file and keeps `work` lease-configured.
+    let remote_default_only = tempfile::tempdir().unwrap();
+    write_persisted(&remote_default_only.path().join(LEASE_FILE), &lease).unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(home.path()),
+        Some(remote_default_only.path())
+    ));
+    assert_eq!(
+        hosted_lease_file_for_cli(Some(home.path()), Some(remote_default_only.path())).unwrap(),
+        remote_default_only
+            .path()
+            .join("supervisor-lease-work.json")
+    );
+
+    // Missing supervisors.json keeps default behaviour (only `default` depends on its lease file).
+    let default_home = tempfile::tempdir().unwrap();
+    assert!(!mcp_lease_configured_for(
+        Some(default_home.path()),
+        Some(remote.path())
+    ));
+    assert!(mcp_lease_configured_for(
+        Some(default_home.path()),
+        Some(remote_default_only.path())
+    ));
+    assert_eq!(
+        hosted_lease_file_for_cli(Some(default_home.path()), Some(remote_default_only.path()))
+            .unwrap(),
+        remote_default_only.path().join(LEASE_FILE)
+    );
+
+    // Unhosted machine fails closed for MCP and refuses latch reset.
+    let unhosted_home = tempfile::tempdir().unwrap();
+    save_supervisors_in(
+        unhosted_home.path(),
+        &MachineSupervisors {
+            hosted_bot: None,
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(unhosted_home.path()),
+        Some(remote.path())
+    ));
+    assert!(hosted_lease_file_for_cli(Some(unhosted_home.path()), Some(remote.path())).is_err());
+
+    // Corrupt and unreadable (directory) supervisors.json both fail closed.
+    let corrupt_home = tempfile::tempdir().unwrap();
+    let corrupt_path = supervisors_file_in(corrupt_home.path());
+    std::fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+    std::fs::write(&corrupt_path, "{not json").unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(corrupt_home.path()),
+        Some(remote.path())
+    ));
+    assert!(hosted_lease_file_for_cli(Some(corrupt_home.path()), Some(remote.path())).is_err());
+
+    let dir_home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(supervisors_file_in(dir_home.path())).unwrap();
+    assert!(mcp_lease_configured_for(
+        Some(dir_home.path()),
+        Some(remote.path())
+    ));
+    assert!(hosted_lease_file_for_cli(Some(dir_home.path()), Some(remote.path())).is_err());
+}
+
+#[test]
+fn require_hosted_bot_against_enforces_hosted_default_unhosted_and_preserves_holder() {
+    use ferryx_hub::supervisor_home::{InvalidSupervisorId, SupervisorId};
+    let work = SupervisorId::parse("work").unwrap();
+    let work_hosted = HostedBot::Bot(work.clone());
+
+    // Local entry points (AbsentBot::Hosted) resolve None -> hosted bot, reject foreign/invalid.
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, None, AbsentBot::Hosted).unwrap(),
+        work
+    );
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, Some("work"), AbsentBot::Hosted).unwrap(),
+        work
+    );
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, Some("default"), AbsentBot::Hosted)
+            .unwrap_err()
+            .code,
+        SUPERVISOR_NOT_HOSTED
+    );
+    // Peer entry points (AbsentBot::Default) treat omitted supervisorId as "default", so a
+    // machine hosting "work" refuses an omitted peer supervisorId with SUPERVISOR_NOT_HOSTED.
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, None, AbsentBot::Default)
+            .unwrap_err()
+            .code,
+        SUPERVISOR_NOT_HOSTED
+    );
+    assert_eq!(
+        require_hosted_bot_against(&work_hosted, Some("bad id"), AbsentBot::Hosted)
+            .unwrap_err()
+            .code,
+        InvalidSupervisorId::CODE
+    );
+
+    // Unhosted refuses any explicit supervisorId and any peer AbsentBot::Default.
+    assert_eq!(
+        require_hosted_bot_against(&HostedBot::Unhosted, Some("default"), AbsentBot::Hosted)
+            .unwrap_err()
+            .code,
+        SUPERVISOR_NOT_HOSTED
+    );
+    assert_eq!(
+        require_hosted_bot_against(&HostedBot::Unhosted, None, AbsentBot::Default)
+            .unwrap_err()
+            .code,
+        SUPERVISOR_NOT_HOSTED
+    );
+
+    // Cached holder details on HOLDER_LOOKUP are preserved in the 409 SUPERVISOR_NOT_HOSTED.
+    let ops = SupervisorId::parse("ops").unwrap();
+    HOLDER_LOOKUP.cache_holder_for_test(
+        &ops,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            machine_id: "mach-ops".to_owned(),
+            label: Some("Ops Box".to_owned()),
+            fence: 4,
+            expires_in_secs: 60,
+        }),
+    );
+    let err = require_hosted_bot_against(&work_hosted, Some("ops"), AbsentBot::Hosted).unwrap_err();
+    HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
+    assert_eq!(err.code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(err.status, 409);
+    assert_eq!(
+        err.holder,
+        Some((Some("mach-ops".to_owned()), Some("Ops Box".to_owned())))
+    );
+}
+
+#[tokio::test]
+async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_on_unhost() {
+    use ferryx_hub::supervisor_home::{load_supervisors_in, SupervisorId};
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let prev = set_hosted_state_for_test(None);
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    let opened = Arc::new(std::sync::Mutex::new(
+        Vec::<Option<std::path::PathBuf>>::new(),
+    ));
+    let work = SupervisorId::parse("work").unwrap();
+
+    let before_sessions = server.session_router.list_sessions().await;
+    let opened_work = Arc::clone(&opened);
+    switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        Some(work.clone()),
+        move |_, cfg| {
+            opened_work.lock().unwrap().push(cfg.database_path);
+            async { Ok(()) }
+        },
+    )
+    .await
+    .expect("switch to work");
+
+    assert_eq!(hosted_state(), HostedBot::Bot(work.clone()));
+    assert_eq!(
+        load_supervisors_in(home.path()).unwrap().hosted_bot,
+        Some(work.clone())
+    );
+    let expected_db = home
+        .path()
+        .join(".ferryx/hubs")
+        .join(work.as_str())
+        .join("hub.sqlite");
+    assert_eq!(
+        opened.lock().unwrap().first().and_then(|p| p.as_deref()),
+        Some(expected_db.as_path()),
+        "host work opens ~/.ferryx/hubs/work/hub.sqlite"
+    );
+    assert_eq!(
+        server.session_router.list_sessions().await,
+        before_sessions,
+        "switching hosted bot never touches daemon PTY sessions"
+    );
+    assert!(server.handover_manager.accept_gate_open());
+
+    // Unhost parks without calling open and keeps hub_parked() false so ensure_open stays inert.
+    let opened_unhost = Arc::clone(&opened);
+    switch_hosted_bot_in(home.path(), Arc::clone(&server), None, move |_, cfg| {
+        opened_unhost.lock().unwrap().push(cfg.database_path);
+        async { Ok(()) }
+    })
+    .await
+    .expect("unhost");
+
+    assert_eq!(hosted_state(), HostedBot::Unhosted);
+    assert_eq!(load_supervisors_in(home.path()).unwrap().hosted_bot, None);
+    assert_eq!(opened.lock().unwrap().len(), 1);
+    assert!(!hub_parked());
+    let unhost_err = require_hosted_bot(None, AbsentBot::Hosted)
+        .expect_err("after unhost, omitted local supervisorId must be refused");
+    assert_eq!(unhost_err.code, SUPERVISOR_NOT_HOSTED);
+    set_hosted_state_for_test(prev);
+}
+
+#[tokio::test]
+async fn switch_hosted_bot_in_refuses_an_invalid_bot_config_and_keeps_the_old_bot() {
+    use ferryx_hub::supervisor_home::{load_supervisors_in, supervisor_home_in, SupervisorId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let prev = set_hosted_state_for_test(None);
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    let work = SupervisorId::parse("work").unwrap();
+    switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        Some(work.clone()),
+        |_, _| async { Ok(()) },
+    )
+    .await
+    .expect("switch to work");
+    let work_db = slot_get(&HUB_INPUTS).and_then(|inputs| inputs.config.database_path);
+
+    let ops = SupervisorId::parse("ops").unwrap();
+    let ops_home = supervisor_home_in(home.path(), &ops);
+    std::fs::create_dir_all(&ops_home).unwrap();
+    std::fs::write(ops_home.join("config.json"), "{not json").unwrap();
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_ops = Arc::clone(&opened);
+    let refused = switch_hosted_bot_in(home.path(), Arc::clone(&server), Some(ops), move |_, _| {
+        opened_ops.store(true, Ordering::SeqCst);
+        async { Ok(()) }
+    })
+    .await;
+
+    assert!(refused.is_err());
+    assert!(!opened.load(Ordering::SeqCst));
+    assert_eq!(
+        load_supervisors_in(home.path()).unwrap().hosted_bot,
+        Some(work.clone())
+    );
+    assert_eq!(hosted_state(), HostedBot::Bot(work));
+    assert!(work_db.is_some());
+    assert_eq!(
+        slot_get(&HUB_INPUTS).and_then(|inputs| inputs.config.database_path),
+        work_db
+    );
+    set_hosted_state_for_test(prev);
+}
+
+#[test]
+fn require_hosted_bot_refuses_absent_id_when_unhosted_or_unreadable() {
+    use ferryx_hub::supervisor_home::SupervisorId;
+    for hosted in [
+        HostedBot::Unhosted,
+        HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
+    ] {
+        let err = require_hosted_bot_against(&hosted, None, AbsentBot::Hosted)
+            .expect_err("unhosted/unreadable machine must refuse omitted local supervisorId");
+        assert_eq!(err.code, SUPERVISOR_NOT_HOSTED);
+    }
+
+    let work = SupervisorId::parse("work").unwrap();
+    let bot_hosted = HostedBot::Bot(work.clone());
+    assert_eq!(
+        require_hosted_bot_against(&bot_hosted, None, AbsentBot::Hosted).unwrap(),
+        work
+    );
+    let peer_err = require_hosted_bot_against(&bot_hosted, None, AbsentBot::Default)
+        .expect_err("paired peer omitting supervisorId targets default, refused on work host");
+    assert_eq!(peer_err.code, SUPERVISOR_NOT_HOSTED);
+}
+
+#[tokio::test]
+async fn boot_checkpoint_resolves_hosted_bot_first_and_never_seeds_default_for_other_bot() {
+    use crate::supervisor_checkpoint::{checkpoint_id_of, shared, CheckpointStore};
+    use ferryx_hub::supervisor_home::{
+        save_supervisors_in, supervisors_file_in, MachineSupervisors, SupervisorId,
+    };
+
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_hosted_state_for_test(None);
+            shared().set_local(None);
+        }
+    }
+    let _reset = Reset;
+
+    set_hosted_state_for_test(None);
+    shared().set_local(None);
+    assert!(
+        crate::hub_runtime::hosted_bot().is_none(),
+        "unread settings must not silently answer default"
+    );
+    assert!(
+        crate::supervisor_checkpoint::checkpoint_dir().is_none(),
+        "checkpoint_dir must stay None before hosted bot is read"
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let default_dir = remote.path().join("supervisor-checkpoint");
+    let work_dir = remote.path().join("supervisor-checkpoint-work");
+    let default_bytes = b"old-default-checkpoint";
+    let default_id = checkpoint_id_of(default_bytes);
+    CheckpointStore::new(&default_dir)
+        .save(&default_id, default_bytes, 100, false)
+        .unwrap();
+
+    let work = SupervisorId::parse("work").unwrap();
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors {
+            hosted_bot: Some(work.clone()),
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+
+    // Restart while hosting `work` with an old `default` checkpoint and no `work` checkpoint:
+    // `hosted_bot()` resolves to `work` first, so `default`'s checkpoint is never seeded.
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert_eq!(crate::hub_runtime::hosted_bot(), Some(work.clone()));
+    assert_eq!(
+        crate::supervisor_checkpoint::checkpoint_dir_with(Some(remote.path())),
+        Some(work_dir.clone())
+    );
+    assert!(
+        shared().local().is_none(),
+        "work host must not seed default's old checkpoint"
+    );
+
+    // Once `work` has its own checkpoint, restarting seeds `work`'s checkpoint only.
+    let work_bytes = b"work-bot-checkpoint";
+    let work_id = checkpoint_id_of(work_bytes);
+    CheckpointStore::new(&work_dir)
+        .save(&work_id, work_bytes, 200, false)
+        .unwrap();
+    set_hosted_state_for_test(None);
+    shared().set_local(None);
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert_eq!(
+        shared().local().map(|entry| entry.id),
+        Some(work_id),
+        "restart hosting work must seed work's checkpoint"
+    );
+
+    // Unhosted and unreadable settings resolve hosted_bot() to None and clear local seed.
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors {
+            hosted_bot: None,
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert!(crate::hub_runtime::hosted_bot().is_none());
+    assert!(crate::supervisor_checkpoint::checkpoint_dir_with(Some(remote.path())).is_none());
+    assert!(shared().local().is_none());
+
+    std::fs::write(supervisors_file_in(home.path()), "{not json").unwrap();
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert!(crate::hub_runtime::hosted_bot().is_none());
+    assert!(shared().local().is_none());
+
+    // Missing supervisors.json still resolves to `default` and seeds `default`'s checkpoint.
+    let missing_home = tempfile::tempdir().unwrap();
+    crate::hub_runtime::lifecycle::seed_local_checkpoint_for_boot_in(
+        Some(missing_home.path().to_path_buf()),
+        Some(remote.path().to_path_buf()),
+    )
+    .await;
+    assert_eq!(
+        crate::hub_runtime::hosted_bot(),
+        Some(SupervisorId::default())
+    );
+    assert_eq!(shared().local().map(|entry| entry.id), Some(default_id));
+}
+
+#[tokio::test]
+async fn mcp_for_non_default_bot_without_lease_file_refuses_when_daemon_is_stopped() {
+    use ferryx_hub::supervisor_home::{save_supervisors_in, MachineSupervisors, SupervisorId};
+
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    let db_path = hub_dir.path().join("hub.sqlite");
+    save_supervisors_in(
+        home.path(),
+        &MachineSupervisors {
+            hosted_bot: Some(SupervisorId::parse("work").unwrap()),
+            memory_sync_group: None,
+        },
+    )
+    .unwrap();
+
+    // No `supervisor-lease-work.json` exists yet, and daemon is stopped (`daemon_role = None`).
+    let lease_configured = mcp_lease_configured_for(Some(home.path()), Some(remote.path()));
+    assert!(
+        lease_configured,
+        "a non-default bot always counts as lease-configured even without a lease file"
+    );
+    let (opened, standby) =
+        crate::hub_runtime::mcp::open_mcp_pool_for(&db_path, lease_configured, None).await;
+    assert_eq!(
+        standby.as_ref().map(|failure| failure.code.as_str()),
+        Some("SUPERVISOR_UNAVAILABLE"),
+        "stopped daemon must refuse unleased MCP access for a non-default bot"
+    );
+    assert!(opened.is_ok(), "standby falls back to empty memory store");
+    assert!(
+        !db_path.exists(),
+        "stopped daemon must not open or create the on-disk hub store unleased"
+    );
+
+    // Only `default` with missing lease file stays unleased.
+    let default_home = tempfile::tempdir().unwrap();
+    assert!(!mcp_lease_configured_for(
+        Some(default_home.path()),
+        Some(remote.path())
+    ));
+}
+
+/// A parked daemon installs no lease gate: only `default` may be served from it.
+#[tokio::test]
+async fn mcp_on_a_parked_daemon_serves_only_the_default_bot() {
+    use ferryx_hub::supervisor_home::{save_supervisors_in, MachineSupervisors, SupervisorId};
+
+    stand_by_for_test(None);
+    let remote = tempfile::tempdir().unwrap();
+    let hosting = |bot: Option<&str>| {
+        let home = tempfile::tempdir().unwrap();
+        save_supervisors_in(
+            home.path(),
+            &MachineSupervisors {
+                hosted_bot: bot.map(|bot| SupervisorId::parse(bot).unwrap()),
+                memory_sync_group: None,
+            },
+        )
+        .unwrap();
+        home
+    };
+    let unreadable = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(unreadable.path().join(".ferryx/supervisors.json")).unwrap();
+    let HostedBot::Unreadable(unreadable_code) = read_hosted_bot_in(Some(unreadable.path())) else {
+        panic!("a directory is not a readable supervisors.json");
+    };
+
+    for (home, code) in [
+        (
+            hosting(Some("work")),
+            crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+        ),
+        (hosting(None), SUPERVISOR_NOT_HOSTED),
+        (unreadable, unreadable_code),
+    ] {
+        let hub_dir = tempfile::tempdir().unwrap();
+        let db_path = hub_dir.path().join("hub.sqlite");
+        let role =
+            supervisor_role_in(Some(home.path().to_owned()), Some(remote.path().to_owned())).await;
+        let (opened, refusal) =
+            crate::hub_runtime::mcp::open_mcp_pool_for(&db_path, true, Some(&role)).await;
+        assert_eq!(
+            refusal.as_ref().map(|failure| failure.code.as_str()),
+            Some(code),
+            "{role}"
+        );
+        assert!(opened.is_ok());
+        assert!(!db_path.exists(), "a refused MCP must not create the store");
+    }
+
+    let home = hosting(Some("default"));
+    let hub_dir = tempfile::tempdir().unwrap();
+    let db_path = hub_dir.path().join("hub.sqlite");
+    let role =
+        supervisor_role_in(Some(home.path().to_owned()), Some(remote.path().to_owned())).await;
+    let (opened, refusal) =
+        crate::hub_runtime::mcp::open_mcp_pool_for(&db_path, false, Some(&role)).await;
+    assert_eq!(refusal, None, "{role}");
+    assert!(opened.is_ok());
+    assert!(db_path.exists());
+}
+
+/// An older daemon answers "serving" without having checked the hosted bot.
+#[test]
+fn mcp_trusts_an_older_daemons_serving_answer_only_for_default() {
+    let older = json!({"standby": false});
+    let refused = mcp_refusal(trusted_role(Some(older.clone()), false).as_ref(), true);
+    assert_eq!(
+        refused.map(|failure| failure.code),
+        Some("SUPERVISOR_UNAVAILABLE".to_owned())
+    );
+    assert_eq!(trusted_role(Some(older.clone()), true), Some(older));
+    let checked = json!({"standby": false, "hostedBotChecked": true});
+    assert_eq!(trusted_role(Some(checked.clone()), false), Some(checked));
+    let standby = json!({"standby": true, "holderMachineId": "mach-b"});
+    assert_eq!(trusted_role(Some(standby.clone()), false), Some(standby));
+}
+
+#[tokio::test(start_paused = true)]
+async fn follow_mcp_role_refuses_once_the_daemon_refuses_the_hosted_bot() {
+    let serving = json!({"standby": false, "hostedBotChecked": true});
+    let refused = json!({
+        "standby": true,
+        "hostedBotChecked": true,
+        "refusal": {"code": SUPERVISOR_NOT_HOSTED, "message": "unhosted"},
+    });
+    let mut answers = vec![serving, refused].into_iter();
+    let (sent, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(follow_mcp_role(
+        false,
+        true,
+        move || {
+            let next = answers.next();
+            async move { next }
+        },
+        move |refusal: Option<ferryx_hub::supervisor::request::RequestFailure>| {
+            let _ = sent.send(refusal.map(|refusal| refusal.code));
+        },
+    ));
+    assert_eq!(seen.recv().await, Some(None));
+    assert_eq!(
+        seen.recv().await,
+        Some(Some(SUPERVISOR_NOT_HOSTED.to_owned()))
+    );
+    task.abort();
+}
+
+#[test]
+fn a_serving_answer_for_another_bot_than_the_opened_one_is_refused() {
+    use ferryx_hub::supervisor_home::SupervisorId;
+    let work = SupervisorId::parse("work").unwrap();
+    let default = SupervisorId::default();
+    let refused = |role: serde_json::Value, opened: &SupervisorId| {
+        mcp_role_refusal(&crate::hub_runtime::mcp::bound_role(Some(role), opened).unwrap())
+            .map(|failure| failure.code)
+    };
+    let serving = |bot: serde_json::Value| serde_json::json!({"standby": false, "hostedBot": bot});
+    assert_eq!(refused(serving("work".into()), &work), None);
+    for other in ["ops".into(), serde_json::Value::Null] {
+        assert_eq!(
+            refused(serving(other), &work).as_deref(),
+            Some(SUPERVISOR_NOT_HOSTED)
+        );
+    }
+    // An older daemon names no bot: only `default` accepts that.
+    let unnamed = serde_json::json!({"standby": false});
+    assert_eq!(refused(unnamed.clone(), &default), None);
+    assert_eq!(
+        refused(unnamed, &work).as_deref(),
+        Some(SUPERVISOR_NOT_HOSTED)
+    );
+}
+
+#[tokio::test]
+async fn a_start_waits_for_a_hub_transition_under_way() {
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let running = tokio::sync::Mutex::new(None);
+    // A refusing lease answers without any I/O, so only the transition lock can hold the start.
+    let lease = FakeLease::new(false, false);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let switching = HUB_TRANSITION.lock().await;
+    let start = gated_start(&running, &pool, Some(&lease as &dyn LeaseGate), || {
+        counting_spawn(&calls)
+    });
+    tokio::pin!(start);
+
+    assert!(futures_util::poll!(start.as_mut()).is_pending());
+    drop(switching);
+    assert!(start.await.is_err());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_switch_publishes_the_final_checkpoint_before_releasing_the_lease() {
+    let running = tokio::sync::Mutex::new(None);
+    let order = std::sync::Mutex::new(Vec::new());
+
+    stand_down_then_release(
+        &running,
+        || async {
+            order.lock().unwrap().push("publish");
+            Ok("checkpoint".to_owned())
+        },
+        || async {
+            order.lock().unwrap().push("release");
+            true
+        },
+    )
+    .await;
+
+    assert_eq!(*order.lock().unwrap(), ["publish", "release"]);
+}
+
+#[test]
+fn an_unhosted_or_switched_daemon_refuses_the_mcp_process() {
+    let reply = crate::daemon::protocol::DaemonResponse::Error {
+        message: "not hosted".to_owned(),
+        code: Some(SUPERVISOR_NOT_HOSTED.to_owned()),
+        details: None,
+    };
+    let role = crate::hub_runtime::mcp::role_of_answer(reply).expect("a refusal is an answer");
+
+    // Even without a lease client, where an unanswered role would keep serving.
+    let refusal = mcp_refusal(Some(&role), false).expect("refused");
+    assert_eq!(refusal.code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(
+        crate::hub_runtime::mcp::opened_bot().as_deref(),
+        hosted_state().bot().map(|bot| bot.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_request_admitted_before_a_switch_never_reaches_the_new_bots_hub() {
+    use ferryx_hub::supervisor_home::SupervisorId;
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| HostedBot::Bot(SupervisorId::parse(id).unwrap());
+    let prev = set_hosted_state_for_test(Some(bot("work")));
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let effects = CountingEffects::new();
+    let (launch, _control) = test_launch(pool, HubConfig::default(), &effects);
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    slot_set(&HUB_INPUTS, Some(inputs_of(&launch)));
+    let switching = HUB_TRANSITION.lock().await;
+
+    let request = with_admission(async {
+        require_hosted_bot_async(None, Some("work"), AbsentBot::Hosted)
+            .await
+            .expect("admitted while work is hosted");
+        ensure_open_with(false, counting_open(&launch, &opens, Ok(()))).await;
+        (supervisor_view().is_some(), admission_refusal())
+    });
+    tokio::pin!(request);
+    assert!(futures_util::poll!(request.as_mut()).is_pending());
+
+    // The switch: the other bot is hosted and its hub is published.
+    set_hosted_state(bot("ops"));
+    publish_hub(&launch, &Arc::default());
+    drop(switching);
+    let (reached_a_hub, refusal) = request.await;
+
+    assert!(!reached_a_hub);
+    assert_eq!(refusal.expect("refused").code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 0);
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    slot_set(&HUB_INPUTS, None);
+    set_hosted_state_for_test(prev);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_goal_stays_a_success_when_the_switch_lands_before_the_re_read() {
+    use crate::daemon::protocol::{DaemonRequest, DaemonResponse, SupervisorGoalAction};
+    use ferryx_hub::supervisor_home::SupervisorId;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| HostedBot::Bot(SupervisorId::parse(id).unwrap());
+    let prev = set_hosted_state_for_test(Some(bot("work")));
+    let effects = CountingEffects::new();
+    let (launch, _control) = test_launch(lane_pool().await, HubConfig::default(), &effects);
+    publish_hub(&launch, &Arc::default());
+    let request = DaemonRequest::SupervisorGoal {
+        request: SupervisorGoalAction::Set {
+            lane_key: "ledger".into(),
+            requirements: vec![ferryx_hub::goals::contract::RequirementSpec {
+                id: "r1".into(),
+                text: "result.txt contains READY".into(),
+                verifier: "check r1".into(),
+            }],
+            mode: None,
+            turn_limit: None,
+        },
+        supervisor_id: Some("work".into()),
+    };
+    let mut frame = serde_json::to_value(&request).unwrap();
+    if let Some(token) = launch.server.transport_token() {
+        frame["token"] = token.into();
+    }
+    let (client, server_side) = tokio::net::UnixStream::pair().unwrap();
+    switch_at("committed", bot("ops"));
+    let serving = tokio::spawn(Arc::clone(&launch.server).handle_unix_client(server_side));
+    let (read_half, mut write_half) = client.into_split();
+    write_half
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::io::BufReader::new(read_half).read_line(&mut line),
+    )
+    .await
+    .expect("bounded reply")
+    .unwrap();
+    serving.abort();
+
+    let reply: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+    assert!(
+        matches!(reply, DaemonResponse::SupervisorGoalOk { .. }),
+        "the committed change is reported as done: {reply:?}"
+    );
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    slot_set(&HUB_INPUTS, None);
+    set_hosted_state_for_test(prev);
 }

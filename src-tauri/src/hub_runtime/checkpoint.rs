@@ -14,7 +14,10 @@ pub(super) fn daemon_hub_dir() -> std::path::PathBuf {
 pub fn hub_database_path() -> std::path::PathBuf {
     match supervisor_launch() {
         Some(launch) => hub_database(&launch.config),
-        None => hub_database(&HubConfig::load().unwrap_or_default()),
+        None => {
+            let bot = hosted_bot_or_default();
+            hub_database(&load_hub_config_for(&bot).unwrap_or_default())
+        }
     }
 }
 
@@ -232,6 +235,11 @@ pub(super) async fn adopt_send(
                 holder.label.as_deref(),
             ));
         };
+        let mut envelope = envelope;
+        if let Some(obj) = envelope.as_object_mut() {
+            obj.entry("supervisorId".to_owned())
+                .or_insert_with(|| Value::String(hosted_bot_or_default().as_str().to_owned()));
+        }
         return holder_link::LINK
             .forward(
                 &holder,
@@ -273,7 +281,7 @@ pub(super) fn hub_dir(launch: &HubLaunch) -> std::path::PathBuf {
         .config
         .database_path
         .clone()
-        .unwrap_or_else(ferryx_hub::hub::default_database_path);
+        .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot_or_default()));
     database
         .parent()
         .map(std::path::Path::to_path_buf)
@@ -292,6 +300,7 @@ pub(super) async fn publish_checkpoint_naming(
     launch: &HubLaunch,
 ) -> Result<(String, bool), String> {
     use crate::supervisor_checkpoint as cp;
+    // Only a switch renames the hosted bot, after this generation ends: one bot for the export.
     let dir = cp::checkpoint_dir().ok_or("the Ferryx data directory cannot be resolved")?;
     let machine_id = lease_machine_id().await;
     let tmp = dir.join(format!(".export-{}.partial", uuid::Uuid::new_v4().simple()));
@@ -307,6 +316,16 @@ pub(super) async fn publish_checkpoint_naming(
     request.env_file = ferryx_hub::hub_env::env_file_path();
     request.memory_root =
         ferryx_hub::hub_env::home_dir().map(|home| home.join(".omo").join("memory").join("agents"));
+    let hosted_bot = match super::hosted_state() {
+        super::HostedBot::Bot(bot) => bot,
+        super::HostedBot::Unhosted => {
+            return Err("this machine hosts no supervisor bot".to_owned());
+        }
+        super::HostedBot::Unreadable(code) => {
+            return Err(format!("supervisors.json cannot be used ({code})"));
+        }
+    };
+    request.memory_agent = ferryx_hub::supervisor::memory_name_for(&hosted_bot);
     // The archive records the provider whose conversation this hub's filesystem belongs to, so a
     // restore on another machine can refuse when that provider cannot rewind (T4's gate). This
     // is the production writer for `CheckpointManifest::provider`; without it every real archive

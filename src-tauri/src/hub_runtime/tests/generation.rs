@@ -868,6 +868,7 @@ async fn an_enrolled_boot_without_a_relay_client_opens_no_generation_before_a_le
         BootLeaseFacts {
             enrolled: true,
             persisted: None,
+            hosted: HostedBot::Bot(Default::default()),
         },
         published,
         || None::<bool>,
@@ -920,11 +921,63 @@ async fn only_an_enrolled_or_latched_boot_holds_a_pending_lease() {
     let facts = |enrolled, persisted| BootLeaseFacts {
         enrolled,
         persisted,
+        hosted: HostedBot::Bot(Default::default()),
     };
     assert!(boot_pending_lease(facts(false, None), Arc::clone(&remote)).is_none());
     assert!(boot_pending_lease(facts(true, None), Arc::clone(&remote)).is_some());
     let latched = latched_lease(crate::daemon::supervisor_lease_role::LastRole::Standby, 2);
     assert!(boot_pending_lease(facts(false, Some(latched)), remote).is_some());
+}
+
+/// The boot lease is the hosted bot's: a bot other than `default` is never unleased (it needs
+/// an account and the relay), and a machine that hosts no bot, or cannot read which one, holds a
+/// lease that never runs a generation, not even provisionally after the boot wait.
+#[tokio::test]
+async fn the_boot_lease_follows_the_one_hosted_bot() {
+    let remote = Arc::clone(DaemonServer::new().remote_state());
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let facts = |enrolled, hosted| BootLeaseFacts {
+        enrolled,
+        persisted: None,
+        hosted,
+    };
+    let enrolled_work = boot_pending_lease(
+        facts(true, HostedBot::Bot(work.clone())),
+        Arc::clone(&remote),
+    )
+    .expect("an enrolled host of work always waits for its lease");
+    assert!(!enrolled_work.allows_hub());
+
+    for (hosted, code) in [
+        (
+            HostedBot::Bot(work.clone()),
+            crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+        ),
+        (HostedBot::Unhosted, SUPERVISOR_NOT_HOSTED),
+        (
+            HostedBot::Unreadable("SUPERVISORS_FILE_CORRUPT"),
+            "SUPERVISORS_FILE_CORRUPT",
+        ),
+    ] {
+        let pending = boot_pending_lease(facts(false, hosted.clone()), Arc::clone(&remote))
+            .expect("never unleased");
+        assert!(
+            !pending.relay_unreachable(),
+            "{hosted:?} never runs provisionally"
+        );
+        assert!(!pending.allows_hub());
+        assert_eq!(pending.unavailable().map(|(code, _)| code), Some(code));
+        assert!(!follows_holder(&facts(true, HostedBot::Unhosted)));
+    }
+    // A relay published later binds no client for a machine that hosts no bot.
+    let (gate, task) = unleased_bot_gate(&HostedBot::Unhosted);
+    assert!(!gate.allows_hub());
+    assert_eq!(
+        gate.unavailable().map(|(code, _)| code),
+        Some(SUPERVISOR_NOT_HOSTED)
+    );
+    task.await.expect("nothing to run");
+    install_holder_gate(None);
 }
 
 /// The boot wait applies the provisional rule: only a last holder of a single-machine
