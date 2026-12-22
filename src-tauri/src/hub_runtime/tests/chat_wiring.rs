@@ -313,11 +313,9 @@ async fn a_switch_during_the_opening_claim_claims_nothing_for_the_old_bot() {
     // Only `default` has tokens here, so a claim for `work` would name its tokens.
     let start = chat_tokens::start(Arc::clone(server.remote_state()));
     relay
-        .while_parked(
-            |claim| claim.fingerprints.is_empty(),
-            start,
-            async { host(&default) },
-        )
+        .while_parked(|claim| claim.fingerprints.is_empty(), start, async {
+            host(&default)
+        })
         .await;
     let confirmed = rounds.wait_for(|_| claims_of(&default).tokens.len() == 3);
     tokio::time::timeout(std::time::Duration::from_secs(10), confirmed)
@@ -339,11 +337,9 @@ async fn a_switch_between_two_groups_claims_nothing_more_for_the_old_bot() {
     let (_root, server) = daemon();
     let start = chat_tokens::start(Arc::clone(server.remote_state()));
     relay
-        .while_parked(
-            |claim| !claim.fingerprints.is_empty(),
-            start,
-            async { host(&relay.work) },
-        )
+        .while_parked(|claim| !claim.fingerprints.is_empty(), start, async {
+            host(&relay.work)
+        })
         .await;
     // Slack was on its way; Discord and the release never followed.
     assert_eq!(relay.token_claims_of(&default), 1);

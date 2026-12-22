@@ -318,10 +318,7 @@ pub fn secret_from_env(name: &str) -> Option<String> {
 
 /// [`secret_from_env`] for `bot`, whichever bot is active: the value and the confirmation are
 /// always the same bot's.
-pub fn usable_secret_for(
-    name: &str,
-    bot: &crate::supervisor_home::SupervisorId,
-) -> Option<String> {
+pub fn usable_secret_for(name: &str, bot: &crate::supervisor_home::SupervisorId) -> Option<String> {
     let value = configured_secret_for(name, bot)?;
     let Some(platform) = crate::chat_gate::platform_of(name) else {
         return Some(value);
