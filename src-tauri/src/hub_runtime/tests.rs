@@ -604,6 +604,7 @@ async fn own_process_origin() -> crate::daemon::supervisor_peer::PeerOrigin {
     }
 }
 
+mod bots;
 mod bridge;
 mod cli;
 mod cron;

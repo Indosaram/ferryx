@@ -2286,3 +2286,100 @@ async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_over_http_and_to_a_pe
     crate::hub_runtime::set_hosted_state_for_test(prev);
     gateway.stop().await;
 }
+
+const BOT_CHANGES: [&str; 6] = [
+    "/api/v1/supervisor/bots",
+    "/api/v1/supervisor/bots/unhost",
+    "/api/v1/supervisor/bots/work/rename",
+    "/api/v1/supervisor/bots/work/host",
+    "/api/v1/supervisor/bots/work/move",
+    "/api/v1/supervisor/bots/work/delete",
+];
+
+#[tokio::test]
+async fn only_an_admitted_machine_control_device_may_change_supervisor_bots() {
+    let gateway = Gateway::start().await;
+    let list = "/api/v1/supervisor/bots";
+    let (status, _, _) = gateway
+        .send(client().get(format!("http://{}{list}", gateway.addr)))
+        .await;
+    assert_eq!(status, 401, "a list without a token");
+    for path in BOT_CHANGES {
+        let (status, _, body) = gateway
+            .send(client().post(format!("http://{}{path}", gateway.addr)))
+            .await;
+        assert_eq!(status, 401, "{path} -> {body}");
+    }
+
+    let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
+    let outsider = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
+    let (status, _, body) = gateway.get(list, &mirror).await;
+    assert_eq!(status, 403, "{body}");
+    for token in [&mirror, &outsider] {
+        for path in BOT_CHANGES {
+            let (status, _, body) = gateway.post_to(path, token, "not json").await;
+            assert_eq!(status, 403, "{path} -> {body}");
+            assert_eq!(body["error"]["code"], "FORBIDDEN", "{path}");
+        }
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn the_bot_routes_answer_the_services_typed_refusals() {
+    use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let relay = TestRegistry::new(&[("default", None), ("work", Some("mach-b"))]);
+    set_test_env(Some(TestEnv {
+        home: home.path().to_owned(),
+        relay: Some(relay),
+        open: Arc::new(|_| Box::pin(async { panic!("no hub runs in this fixture") })),
+    }));
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+    let bots = "/api/v1/supervisor/bots";
+
+    let (status, _, created) = gateway.post_to(bots, &token, r#"{"name": "Side"}"#).await;
+    assert_eq!(status, 200, "{created}");
+    let (status, cache, list) = gateway.get(bots, &token).await;
+    assert_eq!((status, cache.as_deref()), (200, Some("no-store")));
+    let row = |id: &str| {
+        let rows = list["bots"].as_array().unwrap();
+        rows.iter()
+            .find(|bot| bot["supervisorId"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("work")["holder"]["machineId"], "mach-b");
+    assert_eq!(row("work")["state"], "held");
+    let side = created["bot"]["supervisorId"].as_str().unwrap();
+    assert_eq!(row(side)["name"], "Side");
+
+    for (path, body, status, code) in [
+        ("", r#"{"name": "Side"}"#, 409, "SUPERVISOR_NAME_TAKEN"),
+        ("", r#"{"label": "Side"}"#, 400, "INVALID_REQUEST"),
+        ("/work/rename", "{}", 400, "INVALID_REQUEST"),
+        ("/work/move", "{}", 400, "INVALID_REQUEST"),
+        ("/gone/rename", r#"{"name": "x"}"#, 404, "SUPERVISOR_UNKNOWN"),
+        ("/Not_An_Id/delete", "", 400, "SUPERVISOR_ID_INVALID"),
+        ("/work/delete", "", 409, "SUPERVISOR_HOSTED"),
+        ("/work/delete?supervisorId=side", "", 400, "INVALID_REQUEST"),
+        // This daemon runs no hub, so there is nothing to switch.
+        ("/work/host", "", 503, "SUPERVISOR_UNAVAILABLE"),
+        ("/unhost", "", 503, "SUPERVISOR_UNAVAILABLE"),
+        ("/work/release", "", 404, "NOT_FOUND"),
+    ] {
+        let (answered, _, value) = gateway
+            .post_to(&format!("{bots}{path}"), &token, body)
+            .await;
+        assert_eq!(answered, status, "{path} {body} -> {value}");
+        assert_eq!(value["error"]["code"], code, "{path} {body}");
+    }
+    set_test_env(None);
+    gateway.stop().await;
+}

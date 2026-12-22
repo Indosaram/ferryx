@@ -569,6 +569,128 @@ fn test_env() -> Option<TestEnv> {
     TEST_ENV.with(|slot| slot.borrow().clone())
 }
 
+/// An account relay's bot registry with the refusals of `account/supervisor_bots.rs`.
 #[cfg(test)]
-#[path = "bots_tests.rs"]
-mod tests;
+pub(crate) struct TestRegistry {
+    pub(crate) bots: parking_lot::Mutex<Vec<SupervisorBotEntry>>,
+    /// While set, no request reaches the relay.
+    pub(crate) down: std::sync::atomic::AtomicBool,
+    capability: tokio::sync::watch::Sender<Option<bool>>,
+}
+
+#[cfg(test)]
+impl TestRegistry {
+    /// `(id, holding machine)` of each bot, named as its id.
+    pub(crate) fn new(bots: &[(&str, Option<&str>)]) -> Arc<Self> {
+        let entry = |(id, holder): &(&str, Option<&str>)| SupervisorBotEntry {
+            supervisor_id: (*id).to_owned(),
+            name: (*id).to_owned(),
+            created_at: None,
+            holder: holder.map(|machine| crate::remote::protocol::SupervisorBotHolder {
+                machine_id: machine.to_owned(),
+                label: None,
+                fence: 1,
+                expires_in_secs: 60,
+            }),
+        };
+        Arc::new(Self {
+            bots: parking_lot::Mutex::new(bots.iter().map(entry).collect()),
+            down: std::sync::atomic::AtomicBool::new(false),
+            capability: tokio::sync::watch::channel(Some(true)).0,
+        })
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl LeaseTransport for TestRegistry {
+    fn subscribe_capability(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
+        self.capability.subscribe()
+    }
+
+    async fn call(
+        &self,
+        _request: crate::remote::protocol::SupervisorLeaseRequest,
+    ) -> Result<crate::remote::protocol::SupervisorLeaseAck, LeaseCallError> {
+        Err(LeaseCallError::NotConnected)
+    }
+
+    async fn bot_call(
+        &self,
+        request: SupervisorBotRequest,
+    ) -> Result<SupervisorBotAck, LeaseCallError> {
+        use SupervisorBotRequest as R;
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(LeaseCallError::NotConnected);
+        }
+        let mut bots = self.bots.lock();
+        let taken = |bots: &[SupervisorBotEntry], name: &str| bots.iter().any(|b| b.name == name);
+        let find = |bots: &[SupervisorBotEntry], id: &str| {
+            bots.iter().position(|bot| bot.supervisor_id == id)
+        };
+        let (request_id, answer) = match request {
+            R::SupervisorBotList(list) => (list.request_id, Ok((Some(bots.clone()), None))),
+            R::SupervisorBotCreate(create) => {
+                let answer = if taken(&bots, &create.name) {
+                    Err("SUPERVISOR_NAME_TAKEN")
+                } else {
+                    let bot = SupervisorBotEntry {
+                        supervisor_id: format!("b-{}", bots.len()),
+                        name: create.name,
+                        created_at: None,
+                        holder: None,
+                    };
+                    bots.push(bot.clone());
+                    Ok((None, Some(bot)))
+                };
+                (create.request_id, answer)
+            }
+            R::SupervisorBotRename(rename) => {
+                let answer = match find(&bots, &rename.supervisor_id) {
+                    None => Err("SUPERVISOR_UNKNOWN"),
+                    Some(_) if taken(&bots, &rename.name) => Err("SUPERVISOR_NAME_TAKEN"),
+                    Some(at) => {
+                        bots[at].name = rename.name;
+                        Ok((None, Some(bots[at].clone())))
+                    }
+                };
+                (rename.request_id, answer)
+            }
+            R::SupervisorBotDelete(delete) => {
+                let answer = match find(&bots, &delete.supervisor_id) {
+                    None => Err("SUPERVISOR_UNKNOWN"),
+                    Some(at) if bots[at].holder.is_some() => Err("SUPERVISOR_HOSTED"),
+                    Some(at) => {
+                        bots.remove(at);
+                        Ok((None, None))
+                    }
+                };
+                (delete.request_id, answer)
+            }
+            R::SupervisorHolderLookup(lookup) => {
+                let answer = match find(&bots, &lookup.supervisor_id) {
+                    None => Err("SUPERVISOR_UNKNOWN"),
+                    Some(at) => Ok((None, Some(bots[at].clone()))),
+                };
+                (lookup.request_id, answer)
+            }
+            R::SupervisorTokenClaim(claim) => panic!("bot management claims no token: {claim:?}"),
+        };
+        let (outcome, (bots, bot), reason_code) = match answer {
+            Ok(answer) => (SupervisorBotOutcome::Ok, answer, None),
+            Err(code) => (
+                SupervisorBotOutcome::Refused,
+                (None, None),
+                Some(code.to_owned()),
+            ),
+        };
+        Ok(SupervisorBotAck {
+            request_id,
+            outcome,
+            bots,
+            bot,
+            reason_code,
+            conflict: None,
+        })
+    }
+}

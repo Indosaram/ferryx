@@ -2236,6 +2236,93 @@ mod tests {
         assert!(channel.served.lock().is_empty(), "work is left untouched");
     }
 
+    /// A machine asked to take a bot: records each request about it.
+    struct Taker {
+        bots_capable: bool,
+        asked: parking_lot::Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait]
+    impl SecureChannel for Taker {
+        async fn request(
+            &self,
+            machine_id: &str,
+            method: &str,
+            path: &str,
+            body: Option<&[u8]>,
+            _limit: usize,
+        ) -> Result<HttpResponse, ClientError> {
+            let answer = |body: Value| {
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: body.to_string().into_bytes(),
+                })
+            };
+            if path == "/api/v1/capabilities" {
+                let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+                let names = if self.bots_capable { vec![bots] } else { vec![] };
+                return answer(json!({ "capabilities": names }));
+            }
+            let body = serde_json::from_slice(body.unwrap()).unwrap();
+            self.asked
+                .lock()
+                .push((format!("{machine_id} {method} {path}"), body));
+            answer(json!({"hostedBot": "work", "moved": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn another_machine_is_asked_to_take_a_bot_over_its_own_move_route() {
+        use crate::hub_runtime::holder_link::tests::host;
+        use crate::paired_host::inventory::AuthStatus;
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let hosts = FakeHosts::default();
+        hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
+        let taker = |bots_capable| Taker {
+            bots_capable,
+            asked: Default::default(),
+        };
+        let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+        // The machine id, the paired host's id and its label all name the machine.
+        for to in ["mach-b", "host-mach-b", "Laptop B"] {
+            let channel = taker(true);
+            let link = HolderLink::new();
+            let answer = ask_to_take_over(&link, &hosts, &account, &channel, &work, to)
+                .await
+                .unwrap();
+            assert_eq!(answer["moved"], true);
+            assert_eq!(
+                *channel.asked.lock(),
+                [(
+                    "mach-b POST /api/v1/supervisor/bots/work/move".to_owned(),
+                    json!({"to": "local"})
+                )],
+                "{to}"
+            );
+        }
+
+        // An older machine would answer for the bot it runs, so it is not asked at all.
+        let old = taker(false);
+        for bot in [&work, &Default::default()] {
+            let link = HolderLink::new();
+            let refused = ask_to_take_over(&link, &hosts, &account, &old, bot, "mach-b").await;
+            assert_eq!(
+                refused.unwrap_err().code,
+                crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+            );
+        }
+        // Two machines with one label: the owner must say which.
+        hosts.hosts.lock().push(host("mach-c", AuthStatus::Paired));
+        let link = HolderLink::new();
+        let refused = ask_to_take_over(&link, &hosts, &account, &old, &work, "Laptop B").await;
+        assert_eq!(refused.unwrap_err().code, "INVALID_REQUEST");
+        assert!(old.asked.lock().is_empty());
+    }
+
     #[tokio::test]
     async fn a_recorded_pull_from_a_non_holder_names_its_bot() {
         let (link, hosts) = (HolderLink::new(), FakeHosts::default());

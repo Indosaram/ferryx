@@ -1,0 +1,440 @@
+//! Bot management through the daemon's own request path (plan per-supervisor-lease todo 7).
+use super::*;
+use crate::daemon::supervisor_peer::PeerOrigin;
+use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
+use ferryx_hub::supervisor_home::{load_supervisors_in, save_supervisors_in, SupervisorId};
+use std::sync::atomic::Ordering;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+fn bot(id: &str) -> SupervisorId {
+    SupervisorId::parse(id).unwrap()
+}
+
+/// The bot whose hub `config` names, as `<home>/.ferryx/hubs/<id>/hub.sqlite`.
+fn bot_of(config: &HubConfig) -> String {
+    let path = config.database_path.as_deref().expect("a bot's database");
+    let home = path.parent().and_then(std::path::Path::file_name);
+    home.unwrap().to_string_lossy().into_owned()
+}
+
+/// A daemon hosting `home` with an open hub, whose account has the bots `home`, `work`
+/// (held by `mach-b`) and `ops`.
+struct Machine {
+    home: tempfile::TempDir,
+    server: Arc<DaemonServer>,
+    relay: Arc<TestRegistry>,
+    opened: Arc<parking_lot::Mutex<Vec<String>>>,
+    previous: Option<HostedBot>,
+    _launch: HubLaunch,
+    _running: Arc<tokio::sync::Mutex<Option<Generation>>>,
+    _hosted: tokio::sync::MutexGuard<'static, ()>,
+}
+
+type Opened = futures_util::future::BoxFuture<'static, Result<(), String>>;
+
+impl Machine {
+    /// `open` decides what opening a bot's hub does, by its id.
+    async fn start(open: impl Fn(String) -> Opened + Send + Sync + 'static) -> Self {
+        let hosted = HOSTED_TEST_LOCK.lock().await;
+        let home = tempfile::tempdir().unwrap();
+        let settings = ferryx_hub::supervisor_home::MachineSupervisors {
+            hosted_bot: Some(bot("home")),
+            ..Default::default()
+        };
+        save_supervisors_in(home.path(), &settings).unwrap();
+        let previous = set_hosted_state_for_test(Some(HostedBot::Bot(bot("home"))));
+        let config = HubConfig {
+            database_path: Some(home.path().join(".ferryx/hubs/home/hub.sqlite")),
+            ..HubConfig::default()
+        };
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let (launch, _) = test_launch(pool, config, &CountingEffects::new());
+        let running = Arc::new(tokio::sync::Mutex::new(None));
+        publish_hub(&launch, &running);
+        let inputs = HubInputs {
+            server: Arc::clone(&launch.server),
+            config: launch.config.clone(),
+        };
+        slot_set(&HUB_INPUTS, Some(inputs));
+        let relay = TestRegistry::new(&[
+            ("default", None),
+            ("home", Some("mach-a")),
+            ("work", Some("mach-b")),
+            ("ops", None),
+        ]);
+        let opened = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&opened);
+        set_test_env(Some(TestEnv {
+            home: home.path().to_owned(),
+            relay: Some(relay.clone()),
+            open: Arc::new(move |config| {
+                let id = bot_of(&config);
+                recorded.lock().push(id.clone());
+                open(id)
+            }),
+        }));
+        Self {
+            home,
+            server: Arc::clone(&launch.server),
+            relay,
+            opened,
+            previous,
+            _launch: launch,
+            _running: running,
+            _hosted: hosted,
+        }
+    }
+
+    async fn opening() -> Self {
+        Self::start(|_| Box::pin(async { Ok(()) })).await
+    }
+
+    /// One owner request over a daemon connection.
+    async fn ask(&self, request: Value) -> Result<Value, (String, String)> {
+        self.ask_as(own_process_origin().await, request).await
+    }
+
+    async fn ask_as(&self, origin: PeerOrigin, request: Value) -> Result<Value, (String, String)> {
+        let (client, server_side) = tokio::io::duplex(64 * 1024);
+        let server = Arc::clone(&self.server);
+        let serving =
+            tokio::spawn(async move { server.handle_client_with_origin(server_side, origin).await });
+        let (read_half, mut write_half) = tokio::io::split(client);
+        write_half
+            .write_all(self.line(request).as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::io::BufReader::new(read_half)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        serving.abort();
+        match serde_json::from_str::<DaemonResponse>(line.trim()).unwrap() {
+            DaemonResponse::SupervisorControlOk { result } => Ok(result),
+            DaemonResponse::Error { code, message, .. } => Err((code.unwrap_or_default(), message)),
+            other => panic!("unexpected answer {other:?}"),
+        }
+    }
+
+    fn line(&self, request: Value) -> String {
+        let mut frame = json!({ "type": "supervisorBots", "request": request });
+        if let Some(token) = self.server.transport_token() {
+            frame["token"] = json!(token);
+        }
+        format!("{frame}\n")
+    }
+
+    /// The hosted bot, asserted the same in memory, in supervisors.json and in the hub inputs.
+    fn hosted(&self) -> Option<String> {
+        let memory = hosted_state().bot().map(ToString::to_string);
+        let file = load_supervisors_in(self.home.path()).unwrap().hosted_bot;
+        assert_eq!(file.map(|bot| bot.to_string()), memory);
+        if let Some(memory) = &memory {
+            let inputs = slot_get(&HUB_INPUTS).expect("a hosting machine has hub inputs");
+            assert_eq!(&bot_of(&inputs.config), memory);
+        }
+        memory
+    }
+
+    fn opened(&self) -> Vec<String> {
+        self.opened.lock().clone()
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        set_test_env(None);
+        set_lease_gate(None);
+        slot_set(&HUB_INPUTS, None);
+        slot_set(&SUPERVISOR_VIEW, None);
+        slot_set(&SUPERVISOR_LAUNCH, None);
+        set_hosted_state_for_test(self.previous.take());
+    }
+}
+
+#[tokio::test]
+async fn hosting_a_bot_through_the_daemon_replaces_the_hub_and_keeps_every_session() {
+    let machine = Machine::opening().await;
+    let sessions = machine.server.session_router.list_sessions().await;
+
+    let hosted = machine
+        .ask(json!({"action": "host", "supervisorId": "work"}))
+        .await
+        .unwrap();
+    assert_eq!(hosted["hostedBot"], "work");
+    assert_eq!(hosted["changed"], true);
+    assert_eq!(hosted["holder"]["machineId"], "mach-b", "a standby is told");
+    assert_eq!(machine.hosted().as_deref(), Some("work"));
+    assert_eq!(machine.opened(), ["work"]);
+
+    let list = machine.ask(json!({"action": "list"})).await.unwrap();
+    let work = list["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|bot| bot["supervisorId"] == "work")
+        .unwrap()
+        .clone();
+    assert_eq!(work["state"], "held");
+    assert_eq!(work["hostedHere"], true);
+    assert_eq!(work["holder"]["machineId"], "mach-b");
+    assert_eq!(list["hostedBot"], "work");
+    assert_eq!(list["memorySyncGroup"], "work");
+
+    let again = machine
+        .ask(json!({"action": "host", "supervisorId": "work"}))
+        .await
+        .unwrap();
+    assert_eq!(again["changed"], false);
+    assert_eq!(machine.opened(), ["work"], "an unchanged host opens nothing");
+
+    let unhosted = machine.ask(json!({"action": "unhost"})).await.unwrap();
+    assert_eq!(unhosted["hostedBot"], Value::Null);
+    assert_eq!(machine.hosted(), None);
+    assert_eq!(machine.opened(), ["work"], "unhost opens nothing");
+    assert_eq!(
+        machine.server.session_router.list_sessions().await,
+        sessions
+    );
+    assert!(machine.server.handover_manager.accept_gate_open());
+}
+
+#[tokio::test]
+async fn a_bot_whose_hub_does_not_open_gives_the_previous_bot_back() {
+    let machine = Machine::start(|id| {
+        Box::pin(async move {
+            match id.as_str() {
+                "work" => Err("the database is locked".to_owned()),
+                _ => Ok(()),
+            }
+        })
+    })
+    .await;
+    let (code, message) = machine
+        .ask(json!({"action": "host", "supervisorId": "work"}))
+        .await
+        .unwrap_err();
+    assert_eq!(code, "SUPERVISOR_SWITCH_FAILED");
+    assert!(message.contains("the database is locked"), "{message}");
+    assert_eq!(machine.hosted().as_deref(), Some("home"));
+    assert_eq!(machine.opened(), ["work", "home"], "the old hub is reopened");
+}
+
+#[tokio::test]
+async fn a_host_the_relay_cannot_confirm_changes_nothing() {
+    let machine = Machine::opening().await;
+    let host = |id: &str| machine.ask(json!({"action": "host", "supervisorId": id}));
+    assert_eq!(host("gone").await.unwrap_err().0, "SUPERVISOR_UNKNOWN");
+    machine.relay.down.store(true, Ordering::SeqCst);
+    assert_eq!(
+        host("ops").await.unwrap_err().0,
+        "SUPERVISOR_RELAY_UNREACHABLE"
+    );
+    assert_eq!(machine.hosted().as_deref(), Some("home"));
+    assert!(machine.opened().is_empty());
+
+    // The machine is not stuck without a relay: it lists what it hosts and may host no bot.
+    let list = machine.ask(json!({"action": "list"})).await.unwrap();
+    assert_eq!(list["registryError"]["code"], "SUPERVISOR_RELAY_UNREACHABLE");
+    let ids: Vec<_> = list["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bot| bot["supervisorId"].clone())
+        .collect();
+    assert_eq!(ids, ["default", "home"]);
+    machine.ask(json!({"action": "unhost"})).await.unwrap();
+    assert_eq!(machine.hosted(), None);
+}
+
+/// The caller hangs up while the new hub opens: the switch still finishes.
+#[tokio::test]
+async fn a_caller_that_hangs_up_does_not_stop_the_switch() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (finished_tx, mut finished) = tokio::sync::mpsc::unbounded_channel();
+    let gate = Arc::clone(&release);
+    let machine = Machine::start(move |id| {
+        let (gate, entered, finished) =
+            (Arc::clone(&gate), entered_tx.clone(), finished_tx.clone());
+        Box::pin(async move {
+            entered.send(()).unwrap();
+            gate.notified().await;
+            finished.send(id).unwrap();
+            Ok(())
+        })
+    })
+    .await;
+    let origin = own_process_origin().await;
+    let (mut client, server_side) = tokio::io::duplex(64 * 1024);
+    let server = Arc::clone(&machine.server);
+    let serving =
+        tokio::spawn(async move { server.handle_client_with_origin(server_side, origin).await });
+    client
+        .write_all(
+            machine
+                .line(json!({"action": "host", "supervisorId": "work"}))
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    entered.recv().await.unwrap();
+    drop(client);
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+
+    release.notify_one();
+    let limit = std::time::Duration::from_secs(20);
+    let done = tokio::time::timeout(limit, finished.recv()).await;
+    assert_eq!(done.expect("the switch went on").as_deref(), Some("work"));
+    // The transition lock is free once the switch returned.
+    drop(HUB_TRANSITION.lock().await);
+    assert_eq!(machine.hosted().as_deref(), Some("work"));
+    assert_eq!(machine.opened(), ["work"]);
+}
+
+#[tokio::test]
+async fn two_racing_hosts_end_with_one_bot_everywhere() {
+    let machine = Machine::opening().await;
+    let (work, ops) = tokio::join!(
+        machine.ask(json!({"action": "host", "supervisorId": "work"})),
+        machine.ask(json!({"action": "host", "supervisorId": "ops"})),
+    );
+    work.unwrap();
+    ops.unwrap();
+    let hosted = machine.hosted().expect("one bot is hosted");
+    assert_eq!(machine.opened().len(), 2);
+    assert_eq!(machine.opened().last(), Some(&hosted));
+}
+
+/// The trap of a switch run inside a request bound to the old bot: the new hub would open under
+/// that admission and read nothing.
+#[tokio::test]
+async fn a_switch_runs_outside_the_callers_admission() {
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let machine = Machine::start(move |_| {
+        let seen = seen_tx.clone();
+        Box::pin(async move {
+            seen.send((admitted_bot(), admitted_is_hosted())).unwrap();
+            Ok(())
+        })
+    })
+    .await;
+    let host = crate::hub_runtime::bots::run(
+        machine.server.remote_state(),
+        crate::daemon::protocol::SupervisorBotsAction::Host {
+            supervisor_id: "work".into(),
+        },
+        "test",
+    );
+    let (answer, _) = with_admitted(Some(bot("home")), host).await;
+    answer.unwrap();
+    assert_eq!(seen.recv().await, Some((None, true)));
+}
+
+#[tokio::test]
+async fn a_daemon_that_runs_no_hub_refuses_to_switch() {
+    let machine = Machine::opening().await;
+    slot_set(&HUB_INPUTS, None);
+    for request in [
+        json!({"action": "host", "supervisorId": "ops"}),
+        json!({"action": "unhost"}),
+        json!({"action": "move", "supervisorId": "ops", "to": "local"}),
+    ] {
+        let refused = machine.ask(request).await.unwrap_err();
+        assert_eq!(refused.0, "SUPERVISOR_UNAVAILABLE");
+    }
+    assert_eq!(hosted_state(), HostedBot::Bot(bot("home")));
+}
+
+#[tokio::test]
+async fn the_registry_verbs_keep_the_relays_refusals() {
+    let machine = Machine::opening().await;
+    let created = machine
+        .ask(json!({"action": "create", "name": "Side"}))
+        .await
+        .unwrap();
+    assert_eq!(created["bot"]["name"], "Side");
+    assert_eq!(created["bot"]["state"], "free");
+    let id = created["bot"]["supervisorId"].clone();
+    let duplicate = machine.ask(json!({"action": "create", "name": "Side"}));
+    assert_eq!(duplicate.await.unwrap_err().0, "SUPERVISOR_NAME_TAKEN");
+    let renamed = machine
+        .ask(json!({"action": "rename", "supervisorId": id, "name": "Other"}))
+        .await
+        .unwrap();
+    assert_eq!(renamed["bot"]["name"], "Other");
+
+    let delete = |id: Value| machine.ask(json!({"action": "delete", "supervisorId": id}));
+    assert_eq!(delete(id.clone()).await.unwrap(), json!({ "deleted": id }));
+    assert_eq!(
+        delete(json!("work")).await.unwrap_err().0,
+        "SUPERVISOR_HOSTED"
+    );
+    // Hosted here without a live lease: the relay alone would delete it.
+    for bot in machine.relay.bots.lock().iter_mut() {
+        bot.holder = None;
+    }
+    let (code, message) = delete(json!("home")).await.unwrap_err();
+    assert_eq!(code, "SUPERVISOR_HOSTED");
+    assert!(message.contains("unhost"), "{message}");
+    assert!(machine
+        .relay
+        .bots
+        .lock()
+        .iter()
+        .any(|bot| bot.supervisor_id == "home"));
+}
+
+#[tokio::test]
+async fn the_sync_group_is_chosen_only_while_no_bot_is_hosted() {
+    let machine = Machine::opening().await;
+    let group = |id: Value| machine.ask(json!({"action": "syncGroup", "supervisorId": id}));
+    let refused = group(json!("ops")).await.unwrap_err();
+    assert_eq!(refused.0, "SUPERVISOR_GROUP_IS_HOSTED");
+    machine.ask(json!({"action": "unhost"})).await.unwrap();
+    group(json!("ops")).await.unwrap();
+    let saved = || load_supervisors_in(machine.home.path()).unwrap();
+    assert_eq!(saved().memory_sync_group, Some(bot("ops")));
+    group(Value::Null).await.unwrap();
+    assert_eq!(saved().memory_sync_group, None);
+}
+
+#[tokio::test]
+async fn an_unidentified_process_may_list_bots_and_change_nothing() {
+    let machine = Machine::opening().await;
+    let list = machine.ask_as(PeerOrigin::Unknown, json!({"action": "list"}));
+    list.await.unwrap();
+    for request in [
+        json!({"action": "create", "name": "Side"}),
+        json!({"action": "rename", "supervisorId": "ops", "name": "Side"}),
+        json!({"action": "delete", "supervisorId": "ops"}),
+        json!({"action": "host", "supervisorId": "ops"}),
+        json!({"action": "unhost"}),
+        json!({"action": "move", "supervisorId": "ops", "to": "local"}),
+        json!({"action": "syncGroup", "supervisorId": null}),
+    ] {
+        let refused = machine.ask_as(PeerOrigin::Unknown, request.clone()).await;
+        assert_eq!(refused.unwrap_err().0, "FORBIDDEN", "{request}");
+    }
+    assert_eq!(machine.hosted().as_deref(), Some("home"));
+    assert_eq!(machine.relay.bots.lock().len(), 4);
+}
+
+/// A call to another machine's bot carries only a supervisor operation that names that bot.
+#[tokio::test]
+async fn a_call_must_name_the_bot_it_is_for() {
+    let machine = Machine::opening().await;
+    let read = |named: &str| {
+        json!({"action": "call", "supervisorId": "work", "operation": {
+            "kind": "supervisorControl", "supervisorId": named,
+            "action": {"action": "goal", "request": {"op": "show"}}}})
+    };
+    let refused = machine.ask(read("ops")).await.unwrap_err();
+    assert_eq!(refused.0, "INVALID_REQUEST");
+    let refused = machine
+        .ask(json!({"action": "call", "supervisorId": "work", "operation": {"kind": "health"}}))
+        .await;
+    assert!(refused.is_err());
+}

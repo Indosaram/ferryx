@@ -1367,6 +1367,18 @@ pub async fn cmd_supervisor_dispatch(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn the_webview_names_no_peer_operation_as_a_bot_action() {
+        let call = serde_json::from_value(serde_json::json!({
+            "action": "call", "supervisorId": "work",
+            "operation": {"kind": "supervisorControl", "action": {}, "supervisorId": "work"},
+        }))
+        .unwrap();
+        // Refused before the daemon is contacted.
+        let refused = supervisor_bots(&DaemonClient::new(), call).await;
+        assert_eq!(refused.unwrap_err().code, IpcErrorCode::InvalidArgument);
+    }
+
     /// The routing envelope: a row on this machine runs here, a row on another host names it, and
     /// the envelope never reaches the operation body.
     #[test]
