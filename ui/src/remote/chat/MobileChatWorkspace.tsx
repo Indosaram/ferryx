@@ -227,6 +227,8 @@ export interface MobileChatWorkspaceProps {
    * (Find) answer only from the active pane; absent means this pane is the only one.
    */
   readonly active?: boolean;
+  /** Extra controls for this lane, drawn directly above the message box (e.g. supervisor model/status toolbar). */
+  readonly composerToolbar?: React.ReactNode;
   /** Optional primary actions (e.g. start Claude/Codex) rendered directly inside the centered empty state. */
   readonly emptyStateActions?: React.ReactNode;
   /** Optional banner rendered directly below the header (e.g. supervisor pause/read-only/error notices). */
@@ -570,6 +572,7 @@ const MobileChatWorkspaceBody: React.FC<
   announceLevel,
   onSaveImage,
   onCopyImage,
+  composerToolbar,
   emptyStateActions,
   banner,
   emptyState,
@@ -1220,6 +1223,7 @@ const MobileChatWorkspaceBody: React.FC<
               <DockedDecisionShelf items={decisionItems} />
             </div>
           ) : null}
+          {composerToolbar}
           <MobileChatComposer
             ref={bindComposer}
             value={activeDraft}
