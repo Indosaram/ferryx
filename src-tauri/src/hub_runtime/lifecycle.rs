@@ -608,7 +608,18 @@ where
     }
     let home_buf = home.to_path_buf();
     let saved_target = target.clone();
-    crate::ipc::run_blocking(move || {
+    // The new bot's config is loaded before anything changes: a bad one refuses the switch and
+    // leaves the running bot and supervisors.json as they are.
+    let config = crate::ipc::run_blocking(move || {
+        let config = match &saved_target {
+            Some(bot) => {
+                let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(&home_buf, bot);
+                Some(HubConfig::load_for(&bot_home, bot).map_err(|error| {
+                    crate::ipc::error::IpcError::internal(error.to_string())
+                })?)
+            }
+            None => None,
+        };
         let mut settings = ferryx_hub::supervisor_home::load_supervisors_in(&home_buf)
             .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))?;
         settings.hosted_bot = saved_target.clone();
@@ -619,7 +630,8 @@ where
             }
         }
         ferryx_hub::supervisor_home::save_supervisors_in(&home_buf, &settings)
-            .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))
+            .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))?;
+        Ok(config)
     })
     .await
     .map_err(|error| error.message)?;
@@ -664,12 +676,10 @@ where
         server.handover_manager.set_supervisor_lease(None);
     }
 
-    match target {
-        Some(bot) => {
-            set_hosted_state(HostedBot::Bot(bot.clone()));
+    match target.zip(config) {
+        Some((bot, config)) => {
+            set_hosted_state(HostedBot::Bot(bot));
             seed_local_checkpoint(crate::remote::auth::canonical_remote_dir().as_deref()).await;
-            let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, &bot);
-            let config = HubConfig::load_for(&bot_home, &bot).map_err(|error| error.to_string())?;
             slot_set(
                 &HUB_INPUTS,
                 Some(HubInputs {

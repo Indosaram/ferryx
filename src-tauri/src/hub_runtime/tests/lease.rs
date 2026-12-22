@@ -1626,6 +1626,56 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
     set_hosted_state_for_test(prev);
 }
 
+#[tokio::test]
+async fn switch_hosted_bot_in_refuses_an_invalid_bot_config_and_keeps_the_old_bot() {
+    use ferryx_hub::supervisor_home::{load_supervisors_in, supervisor_home_in, SupervisorId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let prev = set_hosted_state_for_test(None);
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    let work = SupervisorId::parse("work").unwrap();
+    switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        Some(work.clone()),
+        |_, _| async { Ok(()) },
+    )
+    .await
+    .expect("switch to work");
+    let work_db = slot_get(&HUB_INPUTS).and_then(|inputs| inputs.config.database_path);
+
+    let ops = SupervisorId::parse("ops").unwrap();
+    let ops_home = supervisor_home_in(home.path(), &ops);
+    std::fs::create_dir_all(&ops_home).unwrap();
+    std::fs::write(ops_home.join("config.json"), "{not json").unwrap();
+    let opened = Arc::new(AtomicBool::new(false));
+    let opened_ops = Arc::clone(&opened);
+    let refused = switch_hosted_bot_in(home.path(), Arc::clone(&server), Some(ops), move |_, _| {
+        opened_ops.store(true, Ordering::SeqCst);
+        async { Ok(()) }
+    })
+    .await;
+
+    assert!(refused.is_err());
+    assert!(!opened.load(Ordering::SeqCst));
+    assert_eq!(
+        load_supervisors_in(home.path()).unwrap().hosted_bot,
+        Some(work.clone())
+    );
+    assert_eq!(hosted_state(), HostedBot::Bot(work));
+    assert!(work_db.is_some());
+    assert_eq!(
+        slot_get(&HUB_INPUTS).and_then(|inputs| inputs.config.database_path),
+        work_db
+    );
+    set_hosted_state_for_test(prev);
+}
+
 #[test]
 fn require_hosted_bot_refuses_absent_id_when_unhosted_or_unreadable() {
     use ferryx_hub::supervisor_home::SupervisorId;

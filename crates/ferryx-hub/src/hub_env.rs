@@ -261,8 +261,20 @@ pub fn var(key: &str) -> std::result::Result<String, VarError> {
     let found = if let Some(bot_env) = active_non_default_env() {
         bot_env.get(key).cloned().ok_or(VarError::NotPresent)
     } else {
-        lookup(key, std::env::var(key), file_env())
+        return default_var(key);
     };
+    or_fallback(key, found)
+}
+
+/// [var] as the default bot reads it, whichever bot is active.
+pub fn default_var(key: &str) -> std::result::Result<String, VarError> {
+    or_fallback(key, lookup(key, std::env::var(key), file_env()))
+}
+
+fn or_fallback(
+    key: &str,
+    found: std::result::Result<String, VarError>,
+) -> std::result::Result<String, VarError> {
     match found {
         Err(VarError::NotPresent) => fallback(key).ok_or(VarError::NotPresent),
         other => other,

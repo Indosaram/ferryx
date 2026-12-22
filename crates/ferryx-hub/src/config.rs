@@ -87,16 +87,21 @@ impl HubConfig {
             }
             return Ok(Self::default());
         }
-        let mut config = match crate::hub_env::var("FERRYX_HUB_CONFIG") {
+        Self::load_default()
+    }
+
+    /// The default bot's config, whichever bot is active.
+    fn load_default() -> Result<Self> {
+        let mut config = match crate::hub_env::default_var("FERRYX_HUB_CONFIG") {
             Ok(path) => Self::from_file(Path::new(&path))?,
             Err(_) => Self::default(),
         };
-        for (key, value) in config.owner_locale_exports(|key| crate::hub_env::var(key).ok()) {
+        for (key, value) in config.owner_locale_exports(|key| crate::hub_env::default_var(key).ok()) {
             // Startup, before the locale is first read; the key is unset everywhere, so no
             // other reader can observe a change.
             std::env::set_var(key, value);
         }
-        config.apply_env_overrides(|key| crate::hub_env::var(key).ok());
+        config.apply_env_overrides(|key| crate::hub_env::default_var(key).ok());
         Ok(config)
     }
 
@@ -109,7 +114,7 @@ impl HubConfig {
         id: &crate::supervisor_home::SupervisorId,
     ) -> Result<Self> {
         if id.is_default() {
-            return Self::load();
+            return Self::load_default();
         }
         let config_path = bot_home.join("config.json");
         let mut config = if config_path.exists() {
