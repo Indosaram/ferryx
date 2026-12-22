@@ -98,7 +98,9 @@ impl Machine {
         let (client, server_side) = tokio::io::duplex(64 * 1024);
         let server = Arc::clone(&self.server);
         let serving =
-            tokio::spawn(async move { server.handle_client_with_origin(server_side, origin).await });
+            tokio::spawn(
+                async move { server.handle_client_with_origin(server_side, origin).await },
+            );
         let (read_half, mut write_half) = tokio::io::split(client);
         write_half
             .write_all(self.line(request).as_bytes())
@@ -187,7 +189,11 @@ async fn hosting_a_bot_through_the_daemon_replaces_the_hub_and_keeps_every_sessi
         .await
         .unwrap();
     assert_eq!(again["changed"], false);
-    assert_eq!(machine.opened(), ["work"], "an unchanged host opens nothing");
+    assert_eq!(
+        machine.opened(),
+        ["work"],
+        "an unchanged host opens nothing"
+    );
 
     let unhosted = machine.ask(json!({"action": "unhost"})).await.unwrap();
     assert_eq!(unhosted["hostedBot"], Value::Null);
@@ -218,7 +224,11 @@ async fn a_bot_whose_hub_does_not_open_gives_the_previous_bot_back() {
     assert_eq!(code, "SUPERVISOR_SWITCH_FAILED");
     assert!(message.contains("the database is locked"), "{message}");
     assert_eq!(machine.hosted().as_deref(), Some("home"));
-    assert_eq!(machine.opened(), ["work", "home"], "the old hub is reopened");
+    assert_eq!(
+        machine.opened(),
+        ["work", "home"],
+        "the old hub is reopened"
+    );
 }
 
 #[tokio::test]
@@ -236,7 +246,10 @@ async fn a_host_the_relay_cannot_confirm_changes_nothing() {
 
     // The machine is not stuck without a relay: it lists what it hosts and may host no bot.
     let list = machine.ask(json!({"action": "list"})).await.unwrap();
-    assert_eq!(list["registryError"]["code"], "SUPERVISOR_RELAY_UNREACHABLE");
+    assert_eq!(
+        list["registryError"]["code"],
+        "SUPERVISOR_RELAY_UNREACHABLE"
+    );
     let ids: Vec<_> = list["bots"]
         .as_array()
         .unwrap()

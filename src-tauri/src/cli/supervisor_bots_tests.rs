@@ -152,7 +152,15 @@ fn a_refused_bots_verb_keeps_its_code_and_exits_nonzero() {
         assert_eq!((exited, value["code"].as_str()), (exit, Some(code)));
         assert_eq!(value["ok"], false);
     }
-    for bad in ["create", "host", "host Not_An_Id", "move work", "unhost x", "sync-group", "drop"] {
+    for bad in [
+        "create",
+        "host",
+        "host Not_An_Id",
+        "move work",
+        "unhost x",
+        "sync-group",
+        "drop",
+    ] {
         let args = argv(&format!("ferryx-cli supervisor bots {bad}"));
         assert_eq!(bots_cli(&args).1, EXIT_INVALID, "{bad}");
     }
@@ -249,9 +257,7 @@ fn a_foreign_bots_request_goes_to_its_holder() {
             refusal("SUPERVISOR_NOT_HOSTED", 409),
             control(json!({"revision": 2})),
         ]);
-        let code = supervisor(&argv(&format!(
-            "ferryx-cli supervisor {line} --bot work"
-        )));
+        let code = supervisor(&argv(&format!("ferryx-cli supervisor {line} --bot work")));
         assert_eq!(code, EXIT_OK, "{line}");
         let received = daemon.received();
         assert_eq!(received[0]["supervisorId"], "work", "{line}");

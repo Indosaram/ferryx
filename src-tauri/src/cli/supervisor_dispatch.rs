@@ -19,9 +19,7 @@
 use serde_json::Value;
 
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_OK, EXIT_REFUSED};
-use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, SupervisorDispatchAction,
-};
+use crate::daemon::protocol::{DaemonRequest, DaemonResponse, SupervisorDispatchAction};
 use ferryx_hub::supervisor::admission::SubmitWork;
 
 pub const DISPATCH_USAGE: &str = "usage: ferryx-cli supervisor submit --request-file <json> [--host <host-id>] [--session <session-id>] [--json]\n       ferryx-cli supervisor dispatch status --goal <goal-id> [--json]\n  request file: {\"messageId\": <dedupe id>, \"body\": <the owner's request>, \"work\": <submit_work arguments>}\n  --bot <id> (or FERRYX_SUPERVISOR_BOT) names the supervisor bot; without it the one this machine hosts";

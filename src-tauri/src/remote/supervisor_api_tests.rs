@@ -2365,7 +2365,12 @@ async fn the_bot_routes_answer_the_services_typed_refusals() {
         ("", r#"{"label": "Side"}"#, 400, "INVALID_REQUEST"),
         ("/work/rename", "{}", 400, "INVALID_REQUEST"),
         ("/work/move", "{}", 400, "INVALID_REQUEST"),
-        ("/gone/rename", r#"{"name": "x"}"#, 404, "SUPERVISOR_UNKNOWN"),
+        (
+            "/gone/rename",
+            r#"{"name": "x"}"#,
+            404,
+            "SUPERVISOR_UNKNOWN",
+        ),
         ("/Not_An_Id/delete", "", 400, "SUPERVISOR_ID_INVALID"),
         ("/work/delete", "", 409, "SUPERVISOR_HOSTED"),
         ("/work/delete?supervisorId=side", "", 400, "INVALID_REQUEST"),

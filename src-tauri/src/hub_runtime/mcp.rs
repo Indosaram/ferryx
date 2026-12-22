@@ -307,11 +307,7 @@ pub fn run_mcp(args: &[String]) -> i32 {
         let served = hosted
             .bot()
             .filter(|bot| requested.as_ref().is_none_or(|named| named == *bot));
-        let opened_bot = requested
-            .as_ref()
-            .or(served)
-            .cloned()
-            .unwrap_or_default();
+        let opened_bot = requested.as_ref().or(served).cloned().unwrap_or_default();
         let ask = move || {
             let opened_bot = opened_bot.clone();
             async move {
@@ -339,10 +335,7 @@ pub fn run_mcp(args: &[String]) -> i32 {
             }
             None => (
                 ferryx_hub::storage::memory().await,
-                Some(not_hosted_failure(
-                    &requested.unwrap_or_default(),
-                    &hosted,
-                )),
+                Some(not_hosted_failure(&requested.unwrap_or_default(), &hosted)),
             ),
         };
         let started_on_standby = standby.is_some();

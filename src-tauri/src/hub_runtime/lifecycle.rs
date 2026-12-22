@@ -853,7 +853,9 @@ where
     set_lease_gate(Some(gate));
     slot_set(&HUB_INPUTS, Some(inputs));
     slot_set(&OPEN_FAILED_AT, None);
-    tracing::info!("this machine hosts no supervisor bot; hub parked without touching PTY sessions");
+    tracing::info!(
+        "this machine hosts no supervisor bot; hub parked without touching PTY sessions"
+    );
     Ok(())
 }
 

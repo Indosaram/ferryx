@@ -2261,7 +2261,11 @@ mod tests {
             };
             if path == "/api/v1/capabilities" {
                 let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
-                let names = if self.bots_capable { vec![bots] } else { vec![] };
+                let names = if self.bots_capable {
+                    vec![bots]
+                } else {
+                    vec![]
+                };
                 return answer(json!({ "capabilities": names }));
             }
             let body = serde_json::from_slice(body.unwrap()).unwrap();

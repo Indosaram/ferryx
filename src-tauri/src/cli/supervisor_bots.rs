@@ -188,8 +188,8 @@ fn holder_operation(
         }
         _ => return Ok(None),
     };
-    let action = serde_json::to_value(&action)
-        .map_err(|error| failure("INTERNAL", &error.to_string()))?;
+    let action =
+        serde_json::to_value(&action).map_err(|error| failure("INTERNAL", &error.to_string()))?;
     Ok(Some((
         Operation::SupervisorControl {
             action,

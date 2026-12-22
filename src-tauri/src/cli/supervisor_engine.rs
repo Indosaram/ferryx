@@ -7,9 +7,7 @@
 use serde_json::Value;
 
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_OK};
-use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, SupervisorEngineAction,
-};
+use crate::daemon::protocol::{DaemonRequest, DaemonResponse, SupervisorEngineAction};
 
 pub const SUPERVISOR_ENGINE_USAGE: &str = "usage: ferryx-cli supervisor engine status [--json]\n       ferryx-cli supervisor engine assess (--prompt <text> | --goal <goalId>) [--json]\n  --bot <id> (or FERRYX_SUPERVISOR_BOT) names the supervisor bot; without it the one this machine hosts";
 
@@ -84,8 +82,8 @@ pub async fn request_engine(action: SupervisorEngineAction) -> (Value, i32) {
 
 /// Run `ferryx-cli supervisor engine ...`: print one JSON value on stdout and return the exit code.
 pub fn run_supervisor_engine_cli(args: &[String]) -> i32 {
-    let parsed = super::supervisor_bots::take_bot(args)
-        .and_then(|args| parse_supervisor_engine_cli(&args));
+    let parsed =
+        super::supervisor_bots::take_bot(args).and_then(|args| parse_supervisor_engine_cli(&args));
     let (value, code) = match parsed {
         Err(UsageError(message)) => {
             let (value, _) = failure("INVALID_REQUEST", &message);

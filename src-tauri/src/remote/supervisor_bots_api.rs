@@ -7,10 +7,8 @@ use super::*;
 
 use crate::daemon::protocol::SupervisorBotsAction;
 
-type BotQuery = Result<
-    axum::extract::Query<SupervisorBotQuery>,
-    axum::extract::rejection::QueryRejection,
->;
+type BotQuery =
+    Result<axum::extract::Query<SupervisorBotQuery>, axum::extract::rejection::QueryRejection>;
 
 fn invalid(message: &str) -> Response {
     reference_chat_error(ScopeErrorCode::InvalidRequest, message)

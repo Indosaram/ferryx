@@ -49,7 +49,9 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
             eprintln!("       ferryx hub lease reset-capability");
             eprintln!("       ferryx hub move-here [--force [--confirm]] [--replace-local]");
             eprintln!("       ferryx hub adopt-archived [--goal <id> | --all]");
-            eprintln!("       every command takes --bot <id>, which must be the bot this machine hosts");
+            eprintln!(
+                "       every command takes --bot <id>, which must be the bot this machine hosts"
+            );
             return 2;
         }
     }
