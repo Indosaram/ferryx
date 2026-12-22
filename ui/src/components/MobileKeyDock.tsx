@@ -145,14 +145,15 @@ const FIXED_CHORD_ACTIONS = new Set([
   "ctrl-c", "ctrl-d", "ctrl-z", "ctrl-a", "ctrl-e", "ctrl-r", "ctrl-l", "ctrl-k", "ctrl-w", "shift-tab",
 ]);
 
-const CHORD_KEYS: ReadonlyArray<readonly [label: string, action: string]> = [
-  ["Ctrl+A", "ctrl-a"],
-  ["Ctrl+E", "ctrl-e"],
-  ["Ctrl+R", "ctrl-r"],
-  ["Ctrl+L", "ctrl-l"],
-  ["Ctrl+K", "ctrl-k"],
-  ["Ctrl+W", "ctrl-w"],
-  ["Shift+Tab", "shift-tab"],
+/** Labels fit a seven-key row on a phone; the full chord is the accessible name. */
+const CHORD_KEYS: ReadonlyArray<readonly [label: string, name: string, action: string]> = [
+  ["Ctrl-A", "Ctrl+A", "ctrl-a"],
+  ["Ctrl-E", "Ctrl+E", "ctrl-e"],
+  ["Ctrl-R", "Ctrl+R", "ctrl-r"],
+  ["Ctrl-L", "Ctrl+L", "ctrl-l"],
+  ["Ctrl-K", "Ctrl+K", "ctrl-k"],
+  ["Ctrl-W", "Ctrl+W", "ctrl-w"],
+  ["\u21e7Tab", "Shift+Tab", "shift-tab"],
 ];
 
 const ARROW_ICON = "size-4";
@@ -465,8 +466,8 @@ export const MobileKeyDock: React.FC<MobileKeyDockProps> = ({
           <KeyButton label="End" onClick={() => triggerKey("end")} />
           <KeyButton label="Ctrl-Z" onClick={() => triggerKey("ctrl-z")} />
           <KeyButton label="Ctrl-D" onClick={() => triggerKey("ctrl-d")} />
-          {CHORD_KEYS.map(([label, action]) => (
-            <KeyButton key={action} label={label} onClick={() => triggerKey(action)} />
+          {CHORD_KEYS.map(([label, name, action]) => (
+            <KeyButton key={action} label={label} ariaLabel={name} onClick={() => triggerKey(action)} />
           ))}
           {onPasteText ? (
             <KeyButton

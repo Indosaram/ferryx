@@ -99,11 +99,12 @@ the forwarded port proves that key for this `machineId`. `direct-trust provision
 only `machineId` and `publicKey`.
 
 When the probe finds no `ferryx-cli` there, or one too old to print `attachPublicKey`, the
-desktop installs its own version without an account: it runs the public `install.sh`
-(`install.ps1` on Windows) over SSH with `FERRYX_VERSION` pinned to the desktop's version,
+desktop installs its own version without an account, or the newest stable release when the
+desktop is an unpublished build: it runs the public `install.sh`
+(`install.ps1` on Windows) over SSH with `FERRYX_VERSION` pinned to that version,
 `FERRYX_INSTALL_DIR` set to `~/.ferryx/bin` and `--no-up` (`-NoUp`), then runs
 `ferryx-cli service install` and probes again. A failure is `SSH_NODE_INSTALL_FAILED` with
-`details.stage` = `transport`, `download` (also when the target has neither curl nor wget),
+`details.stage` = `release` (an unpublished desktop build found no release), `transport`, `download` (also when the target has neither curl nor wget),
 `install`, `service` or `verify`. `FERRYX_ORIGIN` in the desktop daemon's environment overrides
 the download origin (https, or http on loopback).
 

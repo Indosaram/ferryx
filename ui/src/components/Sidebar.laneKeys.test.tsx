@@ -278,6 +278,7 @@ describe("Sidebar drag in a mixed-machine group", () => {
     ]);
 
     // Filtering force-expands the collapsed `piratetalk` project and makes its row Cmd+1.
+    fireEvent.click(screen.getByRole("button", { name: "Filter worktrees" }));
     fireEvent.change(screen.getByPlaceholderText("Filter worktrees"), { target: { value: "piratetalk" } });
     expect(ladderRows()).toEqual(domRows());
     expect(ladderRows()).toEqual(["daemon:piratetalk|/home/indo/piratetalk"]);

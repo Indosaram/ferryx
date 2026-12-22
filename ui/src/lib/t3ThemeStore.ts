@@ -1,6 +1,7 @@
 import { parseT3ThemeFile, type ThemeColorRole } from "./themePalettes";
 import type { ThemeDocumentV1 } from "./themeDocument";
 import { mapLimit } from "./mapLimit";
+import { saveThemeBackgroundFromUrl, type ThemeBackgroundFetch } from "./themeBackgroundStore";
 
 /**
  * Client for the t3code community theme store (t3themes.com, sourced from
@@ -45,6 +46,8 @@ export type T3StoreTheme = {
   base: "light" | "dark";
   addedAt: number;
   swatches: string[];
+  backgroundUrl?: string;
+  backgroundFileName?: string;
   doc: ThemeDocumentV1;
 };
 
@@ -96,15 +99,26 @@ function readDates(raw: unknown): Array<{ id: string; addedAt: number }> | null 
   return rows;
 }
 
-function readTree(raw: unknown): Array<{ id: string; addedAt: number }> | null {
+function readTree(raw: unknown): {
+  entries: Array<{ id: string; addedAt: number }>;
+  backgrounds: Map<string, string>;
+} | null {
   if (!isRecord(raw) || !Array.isArray(raw.tree)) return null;
-  const rows: Array<{ id: string; addedAt: number }> = [];
+  const entries: Array<{ id: string; addedAt: number }> = [];
+  const backgrounds = new Map<string, string>();
   for (const entry of raw.tree) {
     if (!isRecord(entry) || typeof entry.path !== "string") continue;
-    const match = /^themes\/(.+)\.json$/.exec(entry.path);
-    if (match) rows.push({ id: match[1], addedAt: 0 });
+    const jsonMatch = /^themes\/(.+)\.json$/.exec(entry.path);
+    if (jsonMatch) {
+      entries.push({ id: jsonMatch[1], addedAt: 0 });
+      continue;
+    }
+    const bgMatch = /^themes\/((.+)\.(?:webp|png|jpe?g))$/i.exec(entry.path);
+    if (bgMatch && !backgrounds.has(bgMatch[2])) {
+      backgrounds.set(bgMatch[2], bgMatch[1]);
+    }
   }
-  return rows;
+  return { entries, backgrounds };
 }
 
 /** Authored colors first (they keep the author's notation), canonical roles as fallback. */
@@ -124,7 +138,11 @@ function swatchesFor(raw: unknown, doc: ThemeDocumentV1): string[] {
   return swatches;
 }
 
-async function loadOne(fetchImpl: T3StoreFetch, entry: { id: string; addedAt: number }): Promise<T3StoreTheme | null> {
+async function loadOne(
+  fetchImpl: T3StoreFetch,
+  entry: { id: string; addedAt: number },
+  backgrounds: ReadonlyMap<string, string>,
+): Promise<T3StoreTheme | null> {
   let raw: unknown;
   try {
     raw = await getJson(fetchImpl, `${STORE_RAW_BASE}/${entry.id}.json`);
@@ -134,6 +152,8 @@ async function loadOne(fetchImpl: T3StoreFetch, entry: { id: string; addedAt: nu
   const parsed = parseT3ThemeFile(raw);
   if (!parsed.ok) return null;
   const doc = parsed.doc;
+  const backgroundFileName = backgrounds.get(entry.id) ?? backgrounds.get(doc.id);
+  const backgroundUrl = backgroundFileName ? `${STORE_RAW_BASE}/${backgroundFileName}` : undefined;
   return {
     // The validated document id wins: it is the id every consumer stores, and the file
     // key stays available as provenance instead of silently shadowing it.
@@ -145,8 +165,21 @@ async function loadOne(fetchImpl: T3StoreFetch, entry: { id: string; addedAt: nu
     base: doc.appearance,
     addedAt: entry.addedAt,
     swatches: swatchesFor(raw, doc),
+    ...(backgroundUrl ? { backgroundUrl, backgroundFileName } : {}),
     doc,
   };
+}
+
+export async function installT3StoreThemeBackground(
+  theme: Pick<T3StoreTheme, "id" | "backgroundUrl" | "backgroundFileName">,
+  options?: { fetchImpl?: ThemeBackgroundFetch },
+): Promise<{ ok: true; installed: boolean } | { ok: false; message: string }> {
+  if (!theme.backgroundUrl) return { ok: true, installed: false };
+  const result = await saveThemeBackgroundFromUrl(theme.id, theme.backgroundUrl, {
+    fileName: theme.backgroundFileName,
+    fetchImpl: options?.fetchImpl,
+  });
+  return result.ok ? { ok: true, installed: true } : result;
 }
 
 let catalogCache: { themes: T3StoreTheme[]; skipped: number } | null = null;
@@ -168,17 +201,22 @@ export async function loadT3StoreCatalog(options?: { fetchImpl?: T3StoreFetch })
     const fetchImpl = options?.fetchImpl ?? (fetch as unknown as T3StoreFetch);
     let entries: Array<{ id: string; addedAt: number }> | null = null;
     let datesError: T3StoreError | null = null;
-    try {
-      entries = readDates(await getJson(fetchImpl, STORE_DATES_URL));
-    } catch (error) {
+    let backgrounds = new Map<string, string>();
+    const [datesOutcome, treeOutcome] = await Promise.allSettled([
+      getJson(fetchImpl, STORE_DATES_URL),
+      getJson(fetchImpl, STORE_TREE_URL),
+    ]);
+    if (datesOutcome.status === "fulfilled") {
+      entries = readDates(datesOutcome.value);
+    } else {
+      const error = datesOutcome.reason;
       datesError = error && typeof error === "object" && "code" in error ? (error as T3StoreError) : networkError(error);
     }
-    if (!entries || entries.length === 0) {
-      // The dated index is a site convenience; the repository tree is the durable source.
-      try {
-        entries = readTree(await getJson(fetchImpl, STORE_TREE_URL));
-      } catch {
-        entries = null;
+    if (treeOutcome.status === "fulfilled") {
+      const parsedTree = readTree(treeOutcome.value);
+      if (parsedTree) {
+        backgrounds = parsedTree.backgrounds;
+        if (!entries || entries.length === 0) entries = parsedTree.entries;
       }
     }
     if (!entries || entries.length === 0) {
@@ -191,7 +229,7 @@ export async function loadT3StoreCatalog(options?: { fetchImpl?: T3StoreFetch })
       seen.add(entry.id);
       return true;
     });
-    const loaded = await mapLimit(unique, MAX_PARALLEL, (entry) => loadOne(fetchImpl, entry));
+    const loaded = await mapLimit(unique, MAX_PARALLEL, (entry) => loadOne(fetchImpl, entry, backgrounds));
     // Two store files may declare the same document id; the first one in store order wins
     // so the catalog never holds duplicate ids.
     const themes: T3StoreTheme[] = [];
@@ -217,13 +255,21 @@ export async function loadT3StoreCatalog(options?: { fetchImpl?: T3StoreFetch })
   }
 }
 
-export function filterT3StoreThemes(themes: ReadonlyArray<T3StoreTheme>, query: string): T3StoreTheme[] {
+export function filterT3StoreThemes(
+  themes: ReadonlyArray<T3StoreTheme>,
+  query: string,
+  appearance: "all" | "light" | "dark" = "all",
+): T3StoreTheme[] {
   const needle = query.trim().toLowerCase();
-  if (!needle) return [...themes];
-  return themes.filter((theme) =>
-    [theme.name, theme.author ?? "", theme.description ?? "", theme.id, theme.sourcePath]
-      .some((field) => field.toLowerCase().includes(needle)),
-  );
+  return themes.filter((theme) => {
+    if (appearance !== "all") {
+      const supportsAppearance = theme.base === appearance || Boolean(theme.doc.variants?.[appearance]);
+      if (!supportsAppearance) return false;
+    }
+    if (!needle) return true;
+    return [theme.name, theme.author ?? "", theme.description ?? "", theme.id, theme.sourcePath]
+      .some((field) => field.toLowerCase().includes(needle));
+  });
 }
 
 export type T3StoreThemeStatus = "active" | "installed" | "available";
