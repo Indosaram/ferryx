@@ -36,16 +36,18 @@ export function isAgentFailureText(text: string): boolean {
 }
 
 /**
- * Each run of consecutive failed requests becomes one notice part: its unique raw texts (in
- * order) are the details, and `attempts` counts the run. Every other part is kept as it was.
+ * Each run of failed requests becomes one notice part where the last of them was: its unique raw
+ * texts (in order) are the details, and `attempts` counts the run. Thinking and tool calls do not
+ * end a run: the chat folds them away, which left the failures between them stacked in a row.
+ * Every other part is kept as it was.
  */
 export function collapseAgentFailures(parts: readonly ReferencePart[]): readonly ReferencePart[] {
   if (!parts.some((part) => part.kind === "text" && isAgentFailureText(part.text))) return parts;
   const out: ReferencePart[] = [];
-  let run: { texts: string[]; attempts: number; id?: string | null } | null = null;
+  let run: { texts: string[]; attempts: number; at: number; id?: string | null } | null = null;
   const flush = () => {
     if (run === null) return;
-    out.push({
+    out.splice(run.at, 0, {
       kind: "notice",
       text: run.texts.join("\n\n"),
       source: AGENT_FAILURE_SOURCE,
@@ -57,12 +59,13 @@ export function collapseAgentFailures(parts: readonly ReferencePart[]): readonly
   for (const part of parts) {
     if (part.kind === "text" && isAgentFailureText(part.text)) {
       const text = part.text.trim();
-      if (run === null) run = { texts: [], attempts: 0, id: part.id };
+      if (run === null) run = { texts: [], attempts: 0, at: out.length, id: part.id };
       run.attempts += 1;
+      run.at = out.length;
       if (!run.texts.includes(text)) run.texts.push(text);
       continue;
     }
-    flush();
+    if (part.kind !== "thinking" && part.kind !== "tool") flush();
     out.push(part);
   }
   flush();
@@ -112,5 +115,5 @@ export function collapseAgentFailureTurns<T extends { readonly role: string; rea
 export function agentFailureLabel(text: string, attempts: number | null | undefined): string {
   const transport = text.split("\n\n").some((raw) => agentFailureKind(raw) === "transport");
   const sentence = userFacingError({ code: transport ? "AGENT_PROVIDER_UNREACHABLE" : "AGENT_FAILED" });
-  return attempts !== null && attempts !== undefined && attempts > 1 ? `${sentence} · ${attempts} attempts` : sentence;
+  return attempts !== null && attempts !== undefined && attempts > 1 ? `${sentence} · ${attempts} times` : sentence;
 }

@@ -18,7 +18,7 @@ describe("agent failure notices", () => {
 
     const { container } = render(<MobileChatMessage id="fail" role="assistant" content="" referenceParts={collapsed} />);
     const notice = screen.getByTestId("reference-agent-failure");
-    expect(notice.querySelector("summary")?.textContent).toContain("The agent couldn't reach its model provider · 12 attempts");
+    expect(notice.querySelector("summary")?.textContent).toContain("The agent couldn't reach its model provider · 12 times");
     expect(notice.querySelector("summary")?.textContent).toContain("Details");
     expect(notice.querySelector("pre")?.textContent).toBe(TRANSPORT);
     expect(container.querySelectorAll("a")).toHaveLength(0);
@@ -37,6 +37,19 @@ describe("agent failure notices", () => {
     expect(screen.queryByTestId("reference-agent-failure")).toBeNull();
   });
 
+  it("counts failures separated only by folded work as one run, where the last one was", () => {
+    const error: ReferencePart = { kind: "text", text: "Error: 429: slow down" };
+    const work: ReferencePart = { kind: "thinking", text: "Trying again" };
+    const collapsed = collapseAgentFailures([error, work, error, work, { kind: "text", text: "Done." }, error]);
+    expect(collapsed).toEqual([
+      work,
+      { kind: "notice", text: "Error: 429: slow down", source: AGENT_FAILURE_SOURCE, attempts: 2 },
+      work,
+      { kind: "text", text: "Done." },
+      { kind: "notice", text: "Error: 429: slow down", source: AGENT_FAILURE_SOURCE, attempts: 1 },
+    ]);
+  });
+
   it("labels a single non-transport failure without a count and keeps the reply after it", () => {
     const failure = 'Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}';
     const collapsed = collapseAgentFailures([
@@ -51,7 +64,7 @@ describe("agent failure notices", () => {
     render(<MobileChatMessage id="one" role="assistant" content="" referenceParts={collapsed} />);
     const summary = screen.getByTestId("reference-agent-failure").querySelector("summary")?.textContent ?? "";
     expect(summary).toContain("The agent hit an error");
-    expect(summary).not.toContain("attempts");
+    expect(summary).not.toContain("times");
     expect(screen.getByText("Recovered and finished.")).toBeInTheDocument();
   });
 });
