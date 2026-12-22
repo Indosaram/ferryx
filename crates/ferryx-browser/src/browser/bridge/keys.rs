@@ -1523,7 +1523,7 @@ mod tests {
 
     #[test]
     fn every_native_id_maps_to_a_ts_action() {
-        let ts_source = include_str!("../../../../ui/src/lib/shortcuts.ts");
+        let ts_source = include_str!("../../../../../ui/src/lib/shortcuts.ts");
         let ts_declared = |id: &str| ts_source.contains(&format!("id: \"{id}\""));
         for platform in PLATFORMS {
             for c in every_chord() {

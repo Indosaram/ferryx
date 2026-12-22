@@ -17,7 +17,7 @@ pub mod data_paths;
 pub mod default_browser;
 pub mod download;
 pub mod engine_install;
-pub mod extensions;
+pub use ferryx_browser::browser::extensions;
 pub mod find;
 pub mod gestures;
 pub mod guest;
@@ -35,11 +35,11 @@ pub mod model;
     feature = "desktop",
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
-pub mod pick_hover;
+pub use ferryx_browser::browser::pick_hover;
 pub mod picker;
 pub mod popup;
-pub mod remote_bridge_protocol;
-pub mod remote_driver;
+pub use ferryx_browser::browser::remote_bridge_protocol;
+pub use ferryx_browser::browser::remote_driver;
 pub mod remote_input;
 pub mod remote_service;
 #[cfg(test)]
@@ -63,7 +63,7 @@ pub mod vault;
 pub mod webview2_host;
 #[cfg(feature = "desktop")]
 pub mod webview_download;
-pub mod webview_ready;
+pub use ferryx_browser::browser::webview_ready;
 
 pub use bridge::{TrustedAction, TrustedBridgeKind};
 pub use cookies::{cookie_from_imported, parse_cookie_file, ImportedCookie};
