@@ -630,7 +630,10 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
         let Some(err) = route.err() else {
             panic!("supervisorId={bad} was routed");
         };
-        assert_eq!(err.code, "INVALID_REQUEST", "must reject supervisorId={bad}");
+        assert_eq!(
+            err.code, "INVALID_REQUEST",
+            "must reject supervisorId={bad}"
+        );
     }
 
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
@@ -758,7 +761,10 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
         let err = MachineClient::new()
             .execute(
                 &service,
-                request(&host, Operation::SupervisorPeerMemorySync { exchange: payload }),
+                request(
+                    &host,
+                    Operation::SupervisorPeerMemorySync { exchange: payload },
+                ),
             )
             .await
             .unwrap_err();

@@ -921,8 +921,7 @@ async fn three_stores_converge_under_random_interleavings() {
             supervisor_id: Some(overlong),
         };
         assert!(manual_overlong.parse_supervisor_id().is_err());
-        assert!(
-            !manual_overlong.matches_supervisor_id(&crate::supervisor_home::SupervisorId::default())
-        );
+        assert!(!manual_overlong
+            .matches_supervisor_id(&crate::supervisor_home::SupervisorId::default()));
     }
 }

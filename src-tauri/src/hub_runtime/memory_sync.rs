@@ -126,9 +126,8 @@ struct RunningDriver {
 }
 
 #[cfg(test)]
-type TestDriverStarter = Arc<
-    dyn Fn(SupervisorId, watch::Receiver<bool>) -> tokio::task::JoinHandle<()> + Send + Sync,
->;
+type TestDriverStarter =
+    Arc<dyn Fn(SupervisorId, watch::Receiver<bool>) -> tokio::task::JoinHandle<()> + Send + Sync>;
 
 #[cfg(not(test))]
 static STORES: LazyLock<RwLock<BTreeMap<SupervisorId, MemoryStore>>> =

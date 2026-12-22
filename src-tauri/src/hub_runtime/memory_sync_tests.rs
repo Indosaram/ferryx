@@ -985,8 +985,11 @@ async fn driver_rejects_null_non_string_and_overlong_supervisor_id_responses() {
             "more": false,
             "supervisorId": bad,
         });
-        let (mut harness, driver) =
-            Harness::new(Some("mach-holder"), true, Box::new(move || Ok(answer.clone())));
+        let (mut harness, driver) = Harness::new(
+            Some("mach-holder"),
+            true,
+            Box::new(move || Ok(answer.clone())),
+        );
         let err = driver.round("mach-holder").await.unwrap_err();
         assert!(
             matches!(err, RoundError::Failed(ref f) if f.code == "INTERNAL"),
@@ -1104,10 +1107,12 @@ async fn switch_a_to_b_evicts_a_store_and_peer_exchange_for_a_gets_409_while_b_w
         .await
         .unwrap()
         .is_some());
-    assert!(sync::get_memory(&current_store_for(&beta).unwrap(), "late-alpha")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        sync::get_memory(&current_store_for(&beta).unwrap(), "late-alpha")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Idempotent reload keeps beta active with its store intact.
     reload_active_bot().await.unwrap();
@@ -1133,10 +1138,7 @@ async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
     reload_active_bot().await.unwrap();
     assert_eq!(active_bot(), Some(default_bot.clone()));
     assert!(current_store().is_some());
-    status_arc_for(&default_bot)
-        .lock()
-        .unwrap()
-        .holder_outdated = Some("mach-old".into());
+    status_arc_for(&default_bot).lock().unwrap().holder_outdated = Some("mach-old".into());
     assert_eq!(status().holder_outdated.as_deref(), Some("mach-old"));
 
     // Switch to hostedBot=null, memorySyncGroup=null -> fails closed.
@@ -1175,10 +1177,7 @@ async fn switch_to_none_and_corrupt_file_fail_closed_after_default_was_open() {
     std::fs::remove_file(ferryx_hub::supervisor_home::supervisors_file_in(&home)).unwrap();
     reload_active_bot().await.unwrap();
     assert_eq!(active_bot(), Some(default_bot.clone()));
-    status_arc_for(&default_bot)
-        .lock()
-        .unwrap()
-        .holder_outdated = Some("mach-old".into());
+    status_arc_for(&default_bot).lock().unwrap().holder_outdated = Some("mach-old".into());
 
     let cfg = ferryx_hub::supervisor_home::supervisors_file_in(&home);
     std::fs::write(&cfg, "{corrupt json").unwrap();
@@ -1276,7 +1275,12 @@ async fn bot_switch_stops_old_driver_before_starting_new_driver() {
                 entered: events_tx.clone(),
                 gate: Arc::clone(&round_gate),
             });
-            let ledger = Arc::new(StoreLedger::over_bot(bot_id.clone(), store, "mach-self", 10));
+            let ledger = Arc::new(StoreLedger::over_bot(
+                bot_id.clone(),
+                store,
+                "mach-self",
+                10,
+            ));
             let driver = Driver {
                 channel,
                 ledger,
@@ -1297,9 +1301,15 @@ async fn bot_switch_stops_old_driver_before_starting_new_driver() {
 
     write_supervisors(&home, json!({ "hostedBot": "alpha" }));
     reload_active_bot().await.unwrap();
-    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Started("alpha".into()));
+    assert_eq!(
+        next_driver_event(&mut events_rx).await,
+        DriverEvent::Started("alpha".into())
+    );
     // Wait until alpha's driver is actively blocked inside `channel.send`.
-    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Round("alpha".into()));
+    assert_eq!(
+        next_driver_event(&mut events_rx).await,
+        DriverEvent::Round("alpha".into())
+    );
 
     // Idempotent reload while alpha is active must not restart its driver.
     reload_active_bot().await.unwrap();
@@ -1308,14 +1318,26 @@ async fn bot_switch_stops_old_driver_before_starting_new_driver() {
     // Switch alpha -> beta while alpha is blocked in flight: alpha stops before beta starts.
     write_supervisors(&home, json!({ "hostedBot": "beta" }));
     reload_active_bot().await.unwrap();
-    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Stopped("alpha".into()));
-    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Started("beta".into()));
-    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Round("beta".into()));
+    assert_eq!(
+        next_driver_event(&mut events_rx).await,
+        DriverEvent::Stopped("alpha".into())
+    );
+    assert_eq!(
+        next_driver_event(&mut events_rx).await,
+        DriverEvent::Started("beta".into())
+    );
+    assert_eq!(
+        next_driver_event(&mut events_rx).await,
+        DriverEvent::Round("beta".into())
+    );
 
     // Switch beta -> none stops beta's driver cleanly.
     write_supervisors(&home, json!({ "hostedBot": null, "memorySyncGroup": null }));
     reload_active_bot().await.unwrap();
-    assert_eq!(next_driver_event(&mut events_rx).await, DriverEvent::Stopped("beta".into()));
+    assert_eq!(
+        next_driver_event(&mut events_rx).await,
+        DriverEvent::Stopped("beta".into())
+    );
 
     use_test_driver_starter(None);
     use_test_paths(None);
