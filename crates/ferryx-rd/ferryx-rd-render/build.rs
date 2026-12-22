@@ -18,12 +18,13 @@ fn main() {
     if !msvc || env::var_os("CARGO_FEATURE_VOICE_PROCESSING").is_none() {
         return;
     }
-    // OUT_DIR is <target dir>[\<triple>]\<profile>\build\ferryx-rd-render-<hash>\out.
+    // OUT_DIR is <target dir>[\<triple>]\<profile>\build\ followed by <package>-<hash>\out, or by
+    // <package>\<hash>\out in cargo's newer layout; the two are equally long.
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let build_dir = out_dir
-        .parent()
-        .and_then(|package_dir| package_dir.parent())
-        .expect("OUT_DIR sits two levels below the build directory");
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))
+        .expect("OUT_DIR sits below the build directory");
     let deepest = build_dir.join(DEEPEST_SOURCE);
     let length = deepest.to_string_lossy().chars().count();
     assert!(
