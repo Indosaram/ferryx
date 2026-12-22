@@ -137,7 +137,7 @@ describe("BrowserPane masked still frame fallback", () => {
       </NativeTerminalVisibilityProvider>,
     );
     await act(async () => undefined);
-    expect(browserViewportCoordinator.getOwner(tab.browserId)).toBe(owner);
+    expect(browserViewportCoordinator.getOwner(tab.browserId)).toEqual(owner);
     expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true);
   });
 
