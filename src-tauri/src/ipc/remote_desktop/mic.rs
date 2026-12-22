@@ -37,6 +37,7 @@ impl RdMicState {
         enabled: false,
         level_db: None,
         latency_ms: None,
+        stats: None,
     };
 }
 
