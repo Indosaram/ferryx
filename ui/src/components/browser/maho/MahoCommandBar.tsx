@@ -562,7 +562,8 @@ export function MahoCommandBar({
         url: siteUrl, subtitle: activeSite.name, favorite: false, isSearch: true, score: 0, recency: 0 }] : [];
       return buildMahoCommandBarResults({
         query,
-        tabs: Object.values(tabs),
+        // The mini page has its own card; opening it as a tab would show one page twice.
+        tabs: Object.values(tabs).filter((tab) => tab.browserId !== store.getState().miniBrowserId),
         spaces,
         bookmarks: tree.bookmarks,
         history: settings.rememberBrowsingHistory ? history : [],

@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { BROWSER_PAGE_FOCUSED_EVENT, notePageFocused } from "./browserPageFocus";
-import { currentWindowLabel } from "./windowIdentity";
+import { notePageFocused } from "./browserPageFocus";
 import { loadBrowserSettings, resolveSupportedBrowserProfileId, setChromiumEngineAvailable, type BrowserSettingsState } from "./browserSettings";
 import { openClearingLayoutFailure } from "../state/browserSessionFailures";
 import type {
@@ -169,10 +168,6 @@ export function browserActivityModeIndex(action: string): number | null {
 export type BrowserShortcutRequestedPayload = {
   browserId: string;
   action: BrowserShortcutAction;
-};
-
-export type BrowserPageFocusedPayload = {
-  browserId: string;
 };
 
 export type BrowserElementPickedPayload = {
@@ -1009,16 +1004,7 @@ export function onBrowserShortcutRequested(
   );
 }
 
-/** Native page focus notifications scoped to the window that owns the focused page. */
-export function onBrowserPageFocused(
-  listener: (payload: BrowserPageFocusedPayload) => void,
-): Promise<UnlistenFn> {
-  return listen<BrowserPageFocusedPayload>(
-    BROWSER_PAGE_FOCUSED_EVENT,
-    (event) => listener(event.payload),
-    { target: currentWindowLabel() },
-  );
-}
+export { onBrowserPageFocused, type BrowserPageFocusedPayload } from "./browserPageFocus";
 
 export function onBrowserElementPicked(
   listener: (payload: BrowserElementPickedPayload) => void,

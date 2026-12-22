@@ -564,6 +564,19 @@ describe("BrowserToolbar", () => {
     expect(browserSystem.stepBrowserZoom).toHaveBeenCalledExactlyOnceWith("b-1", "in");
   });
 
+  it("does not show a late failure of the previous tab after switching tabs", async () => {
+    let rejectBack!: (error: unknown) => void;
+    browserNative.goBackBrowser.mockImplementationOnce(
+      () => new Promise<undefined>((_resolve, reject) => { rejectBack = reject; }),
+    );
+    const view = render(<BrowserToolbar tab={mockTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
+    fireEvent.click(screen.getByLabelText("Back"));
+    view.rerender(<BrowserToolbar tab={{ ...mockTab, browserId: "another-tab" }} onNavigate={vi.fn()} onReload={vi.fn()} />);
+
+    await act(async () => rejectBack({ code: "BROWSER_NOT_FOUND", message: "gone" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("lets actionError be dismissed and blocks an older async action from clearing a newer alert", async () => {
     let resolveOlderBack!: () => void;
     browserNative.goBackBrowser.mockImplementationOnce(

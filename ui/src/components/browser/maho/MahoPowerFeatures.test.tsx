@@ -506,6 +506,19 @@ describe("runAutoArchiveSweep", () => {
     expect(store.getState().tabs["tab-active"]).toBeDefined();
   });
 
+  it("keeps the second split pane while it is shown and for the idle time after the split closes", () => {
+    const store = makeStore();
+    addTab(store, "tab-main", { lastActiveAt: T0 });
+    addTab(store, "tab-side", { lastActiveAt: T0 - 48 * HOUR });
+    store.touch("tab-main");
+    expect(store.openSplit(DEFAULT_SPACE_ID, "tab-side")).toBe("tab-side");
+    expect(runAutoArchiveSweep(store, { now: () => T0 }).archivedCount).toBe(0);
+
+    store.closeSplit();
+    const closedAt = store.getState().tabs["tab-side"].lastActiveAt;
+    expect(runAutoArchiveSweep(store, { now: () => closedAt + HOUR }).archivedIds).not.toContain("tab-side");
+  });
+
   it("never archives the Mini Pane tab or a private tab", () => {
     const store = makeStore();
     const stale = T0 - 48 * HOUR;

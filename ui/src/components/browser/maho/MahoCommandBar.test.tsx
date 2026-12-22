@@ -314,6 +314,18 @@ describe("MahoCommandBar", () => {
     expect(onNavigate).not.toHaveBeenCalled();
   });
 
+  it("navigates the mini page instead of opening it as a tab when its own address is entered", () => {
+    browserStore.upsertTab({ browserId: "mini:1", url: "https://mini.test/", title: "Mini" });
+    browserStore.setMini("mini:1");
+    const onNavigate = vi.fn();
+    const onSelectOpenTab = vi.fn();
+    render(<MahoCommandBar open activeBrowserId="mini:1" initialQuery="https://mini.test/"
+      onClose={vi.fn()} onNavigate={onNavigate} onSelectOpenTab={onSelectOpenTab} />);
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    expect(onSelectOpenTab).not.toHaveBeenCalled();
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
   it("runs a command matched by a later word of its title on Enter", () => {
     const run = vi.fn();
     render(<MahoCommandBar open commands={[{ id: "devtools", title: "Developer Tools", run }]}

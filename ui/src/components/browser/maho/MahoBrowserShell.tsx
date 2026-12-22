@@ -339,6 +339,21 @@ export function useMahoBrowserShell({
     Boolean(focusedTab?.canGoBack),
     Boolean(focusedTab?.canGoForward),
   );
+  const [commandBar, setCommandBar] = useState<{
+    open: boolean;
+    mode: MahoCommandBarMode;
+    initialQuery: string;
+    targetBrowserId: string | null;
+  }>({ open: false, mode: "navigate", initialQuery: "", targetBrowserId: null });
+  // The page the Command Bar names and its commands act on: the pane or mini it was opened from.
+  const commandTargetId = commandBar.open ? commandBar.targetBrowserId ?? focusedBrowserId : focusedBrowserId;
+  const commandTargetTab = commandTargetId ? state.tabs[commandTargetId] ?? null : null;
+  const commandTargetIsMini = commandTargetId !== null && commandTargetId === state.miniBrowserId;
+  const commandNavigation = useBrowserTabNavigation(
+    commandTargetId ?? "",
+    Boolean(commandTargetTab?.canGoBack),
+    Boolean(commandTargetTab?.canGoForward),
+  );
   const mruTabs = useMemo(() => selectMruTabs(state), [state]);
   // The `@` picker's tabs: every open tab but the transient mini.
   const openTabs = useMemo(
@@ -435,12 +450,6 @@ export function useMahoBrowserShell({
       void unlisten.then((stop) => stop(), () => undefined);
     };
   }, [store]);
-  const [commandBar, setCommandBar] = useState<{
-    open: boolean;
-    mode: MahoCommandBarMode;
-    initialQuery: string;
-    targetBrowserId: string | null;
-  }>({ open: false, mode: "navigate", initialQuery: "", targetBrowserId: null });
   const [switcher, setSwitcher] = useState<{ open: boolean; direction: MahoTabSwitcherDirection; index: number }>({
     open: false,
     direction: "forward",
@@ -465,24 +474,26 @@ export function useMahoBrowserShell({
   }, [active, agentPanelEl, agentPanelOpen]);
 
   const tabUnavailable = !active
-    || !focusedBrowserId
-    || !focusedTab
-    || Boolean(focusedTab.hydrationError)
-    || Boolean(focusedTab.suspended);
+    || !commandTargetId
+    || !commandTargetTab
+    || Boolean(commandTargetTab.hydrationError)
+    || Boolean(commandTargetTab.suspended);
 
   const computeDomBlocksPageActions = useCallback(() => {
-    if (tabUnavailable || !focusedBrowserId) return true;
+    if (tabUnavailable || !commandTargetId) return true;
     if (typeof document === "undefined") return false;
     if (document.querySelector('[data-maho-library-overlay="true"]')) return true;
     const canvas = document.querySelector('[data-testid="browser-canvas"]');
     if (!canvas) return false;
-    const pane = Array.from(canvas.querySelectorAll<HTMLElement>('[data-testid="browser-canvas-pane"]'))
-      .find((node) => node.dataset.browserId === focusedBrowserId);
+    const pane = commandTargetIsMini
+      ? document.querySelector('[data-testid="maho-mini-page"]')
+      : Array.from(canvas.querySelectorAll<HTMLElement>('[data-testid="browser-canvas-pane"]'))
+        .find((node) => node.dataset.browserId === commandTargetId);
     if (!pane) return true;
     return Boolean(
       pane.querySelector('[data-testid="browser-library"], [data-testid="browser-session-error"], [data-testid="browser-canvas-session-error"]'),
     );
-  }, [focusedBrowserId, tabUnavailable]);
+  }, [commandTargetId, commandTargetIsMini, tabUnavailable]);
 
   useEffect(() => {
     const sync = () => setDomBlocksPageActions(computeDomBlocksPageActions());
@@ -498,10 +509,10 @@ export function useMahoBrowserShell({
     return () => observer.disconnect();
   }, [commandBar.open, computeDomBlocksPageActions]);
 
-  const focusedPageReady = !tabUnavailable && !domBlocksPageActions;
+  const commandPageReady = !tabUnavailable && !domBlocksPageActions;
 
   useEffect(() => {
-    if (!focusedPageReady || !focusedBrowserId) {
+    if (!commandPageReady || !commandTargetId) {
       setSnapshotCapability(null);
       return;
     }
@@ -511,7 +522,7 @@ export function useMahoBrowserShell({
     setSnapshotCapability(null);
     const refreshCapability = () => {
       void Promise.resolve()
-        .then(() => getBrowserSnapshotCapability(focusedBrowserId))
+        .then(() => getBrowserSnapshotCapability(commandTargetId))
         .then((capability) => {
           if (!disposed) setSnapshotCapability(capability ?? null);
         })
@@ -522,7 +533,7 @@ export function useMahoBrowserShell({
       .then(() =>
         listen<{ browserId?: string; trustedBridge?: unknown }>("browser_state_changed", (event) => {
           const { browserId: changedId, trustedBridge } = event.payload ?? {};
-          if (changedId !== focusedBrowserId || trustedBridge === undefined) return;
+          if (changedId !== commandTargetId || trustedBridge === undefined) return;
           if (trustedBridge === lastTrustedBridge) return;
           lastTrustedBridge = trustedBridge;
           refreshCapability();
@@ -537,7 +548,7 @@ export function useMahoBrowserShell({
       disposed = true;
       unlisten?.();
     };
-  }, [focusedBrowserId, focusedPageReady]);
+  }, [commandTargetId, commandPageReady]);
 
   const endResize = useCallback(() => {
     if (!dragRef.current) return;
@@ -1027,10 +1038,8 @@ export function useMahoBrowserShell({
     </section>
   ) : null;
 
-  const commandBarTargetId = commandBar.targetBrowserId ?? focusedBrowserId;
-  const commandBarTargetTab = commandBarTargetId ? state.tabs[commandBarTargetId] ?? null : null;
-  const focusedNavigable = Boolean(focusedTab && /^(https?|file):/i.test(focusedTab.url));
-  const canPickElement = focusedPageReady && (snapshotCapability === null || snapshotCapability.pick === true);
+  const commandNavigable = Boolean(commandTargetTab && /^(https?|file):/i.test(commandTargetTab.url));
+  const canPickElement = commandPageReady && (snapshotCapability === null || snapshotCapability.pick === true);
 
   const overlays = (
     <>
@@ -1039,12 +1048,13 @@ export function useMahoBrowserShell({
         initialQuery={commandBar.initialQuery}
         mode={commandBar.mode}
         store={store}
+        // The agent panel works on the focused tab, so its commands are off for the mini page.
         commands={[
           { id: "new-tab", title: "New tab", run: handleNewTab },
-          { id: "ask-agent", title: "Ask agent on this page", run: () => setAgentPanelOpen(true), movesFocus: !agentPanelOpen },
-          { id: "attach-agent", title: "Attach agent to this tab", run: () => setAgentPanelOpen(true), disabled: !focusedBrowserId, movesFocus: !agentPanelOpen },
-          { id: "ask-selection", title: "Ask agent about selection", run: () => void askAboutSelection(focusedBrowserId), disabled: !focusedBrowserId, movesFocus: true },
-          { id: "close-tab", title: "Close tab", run: () => closeActiveTab(focusedBrowserId ?? undefined), disabled: !focusedBrowserId, movesFocus: true },
+          { id: "ask-agent", title: "Ask agent on this page", run: () => setAgentPanelOpen(true), disabled: commandTargetIsMini, movesFocus: !agentPanelOpen },
+          { id: "attach-agent", title: "Attach agent to this tab", run: () => setAgentPanelOpen(true), disabled: !commandTargetId || commandTargetIsMini, movesFocus: !agentPanelOpen },
+          { id: "ask-selection", title: "Ask agent about selection", run: () => void askAboutSelection(commandTargetId), disabled: !commandTargetId || commandTargetIsMini, movesFocus: true },
+          { id: "close-tab", title: "Close tab", run: () => closeActiveTab(commandTargetId ?? undefined), disabled: !commandTargetId, movesFocus: true },
           {
             id: "reopen-closed-tab",
             title: "Reopen closed tab",
@@ -1055,8 +1065,8 @@ export function useMahoBrowserShell({
               );
             },
           },
-          { id: "reload", title: "Reload tab", run: () => { if (focusedBrowserId) handleCanvasReload(focusedBrowserId); }, disabled: !focusedBrowserId },
-          { id: "copy-url", title: "Copy URL", run: () => { if (focusedTab) copyUrl(focusedTab.url); }, disabled: !focusedTab },
+          { id: "reload", title: "Reload tab", run: () => { if (commandTargetId) handleCanvasReload(commandTargetId); }, disabled: !commandTargetId },
+          { id: "copy-url", title: "Copy URL", run: () => { if (commandTargetTab) copyUrl(commandTargetTab.url); }, disabled: !commandTargetTab },
           { id: "library", title: "Open library", run: () => { setLibraryOpen(true); if (!drawerOpen) dispatchBrowserAction("sidebar-toggle"); }, movesFocus: !(libraryOpen && drawerOpen) },
           { id: "tidy", title: "Tidy tabs", run: handleTidy },
           { id: "sidebar", title: "Toggle sidebar", run: () => dispatchBrowserAction("sidebar-toggle") },
@@ -1067,36 +1077,36 @@ export function useMahoBrowserShell({
                 { id: "swap-split", title: "Swap split panes", run: () => { store.swapSplit(state.activeSpaceId); } },
               ]
             : []),
-          { id: "back", title: "Go back", run: () => { if (focusedBrowserId) void goBackInBrowserTab(focusedBrowserId).catch(reportMahoActionFailure("Back")); }, disabled: !navigation.canGoBack },
-          { id: "forward", title: "Go forward", run: () => { if (focusedBrowserId) void goForwardInBrowserTab(focusedBrowserId).catch(reportMahoActionFailure("Forward")); }, disabled: !navigation.canGoForward },
-          { id: "find", title: "Find in page", run: () => { if (focusedBrowserId) dispatchPaneShortcut(focusedBrowserId, "find"); }, disabled: !focusedPageReady, movesFocus: true },
-          { id: "zoom-in", title: "Zoom in", run: () => { if (focusedBrowserId) void stepBrowserZoom(focusedBrowserId, "in").catch(reportMahoActionFailure("Zoom in")); }, disabled: !focusedPageReady },
-          { id: "zoom-out", title: "Zoom out", run: () => { if (focusedBrowserId) void stepBrowserZoom(focusedBrowserId, "out").catch(reportMahoActionFailure("Zoom out")); }, disabled: !focusedPageReady },
-          { id: "zoom-reset", title: "Reset zoom", run: () => { if (focusedBrowserId) void stepBrowserZoom(focusedBrowserId, "reset").catch(reportMahoActionFailure("Reset zoom")); }, disabled: !focusedPageReady },
-          { id: "print", title: "Print page", run: () => { if (focusedBrowserId) void printBrowser(focusedBrowserId).catch(reportMahoActionFailure("Print")); }, disabled: !focusedPageReady },
-          { id: "bookmark-page", title: "Bookmark page", run: () => { if (focusedBrowserId) dispatchPaneShortcut(focusedBrowserId, "bookmark-page"); }, disabled: !focusedPageReady || !focusedNavigable },
-          { id: "pick-element", title: "Pick element", run: () => { if (focusedBrowserId) dispatchPaneShortcut(focusedBrowserId, "pick-element"); }, disabled: !canPickElement, movesFocus: true },
-          { id: "devtools", title: "Developer Tools", run: () => { if (focusedBrowserId) void openBrowserDevtools(focusedBrowserId).catch(reportMahoActionFailure("DevTools")); }, disabled: !focusedPageReady },
+          { id: "back", title: "Go back", run: () => { if (commandTargetId) void goBackInBrowserTab(commandTargetId).catch(reportMahoActionFailure("Back")); }, disabled: !commandNavigation.canGoBack },
+          { id: "forward", title: "Go forward", run: () => { if (commandTargetId) void goForwardInBrowserTab(commandTargetId).catch(reportMahoActionFailure("Forward")); }, disabled: !commandNavigation.canGoForward },
+          { id: "find", title: "Find in page", run: () => { if (commandTargetId) dispatchPaneShortcut(commandTargetId, "find"); }, disabled: !commandPageReady, movesFocus: true },
+          { id: "zoom-in", title: "Zoom in", run: () => { if (commandTargetId) void stepBrowserZoom(commandTargetId, "in").catch(reportMahoActionFailure("Zoom in")); }, disabled: !commandPageReady },
+          { id: "zoom-out", title: "Zoom out", run: () => { if (commandTargetId) void stepBrowserZoom(commandTargetId, "out").catch(reportMahoActionFailure("Zoom out")); }, disabled: !commandPageReady },
+          { id: "zoom-reset", title: "Reset zoom", run: () => { if (commandTargetId) void stepBrowserZoom(commandTargetId, "reset").catch(reportMahoActionFailure("Reset zoom")); }, disabled: !commandPageReady },
+          { id: "print", title: "Print page", run: () => { if (commandTargetId) void printBrowser(commandTargetId).catch(reportMahoActionFailure("Print")); }, disabled: !commandPageReady },
+          { id: "bookmark-page", title: "Bookmark page", run: () => { if (commandTargetId) dispatchPaneShortcut(commandTargetId, "bookmark-page"); }, disabled: !commandPageReady || !commandNavigable },
+          { id: "pick-element", title: "Pick element", run: () => { if (commandTargetId) dispatchPaneShortcut(commandTargetId, "pick-element"); }, disabled: !canPickElement, movesFocus: true },
+          { id: "devtools", title: "Developer Tools", run: () => { if (commandTargetId) void openBrowserDevtools(commandTargetId).catch(reportMahoActionFailure("DevTools")); }, disabled: !commandPageReady },
           {
             id: "extensions",
             title: "Manage extensions",
             run: () => {
-              if (focusedTab?.engine === "chromium" && !focusedTab.private && !isPrivateBrowserProfileId(focusedTab.profileId)) {
-                void openBrowserExtensionPage({ kind: "manage" }, focusedTab.profileId ?? undefined).catch(reportMahoActionFailure("Extensions"));
+              if (commandTargetTab?.engine === "chromium" && !commandTargetTab.private && !isPrivateBrowserProfileId(commandTargetTab.profileId)) {
+                void openBrowserExtensionPage({ kind: "manage" }, commandTargetTab.profileId ?? undefined).catch(reportMahoActionFailure("Extensions"));
                 return;
               }
               openSettingsSection("browser", "browser-engine");
             },
           },
-          { id: "open-external", title: "Open in system browser", run: () => { if (focusedTab) void openExternalUrl(focusedTab.url).catch(reportMahoActionFailure("Open in system browser")); }, disabled: !focusedNavigable },
+          { id: "open-external", title: "Open in system browser", run: () => { if (commandTargetTab) void openExternalUrl(commandTargetTab.url).catch(reportMahoActionFailure("Open in system browser")); }, disabled: !commandNavigable },
         ]}
         onClose={closeCommandBar}
         onSelectOpenTab={activateTab}
         onNavigate={handleCommandBarNavigate}
-        onAskPage={handleAskPage}
-        activePageTitle={commandBarTargetTab?.title ?? null}
-        activePageUrl={commandBarTargetTab?.url ?? null}
-        activeBrowserId={commandBarTargetId}
+        onAskPage={commandTargetIsMini ? undefined : handleAskPage}
+        activePageTitle={commandTargetTab?.title ?? null}
+        activePageUrl={commandTargetTab?.url ?? null}
+        activeBrowserId={commandTargetId}
       />
       <MahoTabSwitcher
         open={switcher.open}

@@ -305,7 +305,7 @@ describe("BrowserPane masked still frame fallback", () => {
     // The user types in the other page of a split: this pane must not pull focus over.
     notePageFocused("another-page");
     const otherToast = appendToast(overlayRects, makeRect(600, 500, 180, 80));
-    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, false));
+    await screen.findByTestId("browser-mask-frame");
     otherToast.remove();
     await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true));
     await waitFor(() => expect(screen.queryByTestId("browser-mask-frame")).not.toBeInTheDocument());
@@ -318,12 +318,26 @@ describe("BrowserPane masked still frame fallback", () => {
     await waitFor(() => expect(browserMocks.focusBrowser).toHaveBeenCalledWith(tab.browserId));
 
     browserMocks.focusBrowser.mockClear();
+    notePageFocused(tab.browserId);
+    await waitFor(() => expect(screen.queryByTestId("browser-mask-frame")).not.toBeInTheDocument());
     const toast2 = appendToast(overlayRects, makeRect(600, 500, 180, 80));
-    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith(tab.browserId, false));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, false));
+    await screen.findByTestId("browser-mask-frame");
     const input = screen.getByLabelText("App input");
     input.focus();
     toast2.remove();
-    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith(tab.browserId, true));
+    // The reveal drops the frame in the same step that decides about focus.
+    await waitFor(() => expect(screen.queryByTestId("browser-mask-frame")).not.toBeInTheDocument());
+    expect(browserMocks.focusBrowser).not.toHaveBeenCalled();
+
+    // Native focus went back to the app without any DOM element taking it.
+    input.blur();
+    notePageFocused(tab.browserId);
+    window.dispatchEvent(new Event("focus"));
+    const toast3 = appendToast(overlayRects, makeRect(600, 500, 180, 80));
+    await screen.findByTestId("browser-mask-frame");
+    toast3.remove();
+    await waitFor(() => expect(screen.queryByTestId("browser-mask-frame")).not.toBeInTheDocument());
     expect(browserMocks.focusBrowser).not.toHaveBeenCalled();
   });
 });

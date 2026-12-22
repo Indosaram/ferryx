@@ -1092,8 +1092,13 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       const prev = getState();
       const targetSpaceId = spaceId ?? prev.activeSpaceId;
       const primaryId = selectActiveBrowserId(prev, targetSpaceId);
+      const secondaryId = selectSplitSecondaryId(prev, targetSpaceId);
       setState((current) => ({
         ...current,
+        // On screen until now, so its idle time starts here, not at its last activation.
+        ...(secondaryId && current.tabs[secondaryId]
+          ? { tabs: { ...current.tabs, [secondaryId]: { ...current.tabs[secondaryId], lastActiveAt: now() } } }
+          : {}),
         ...(current.splitSecondaryBySpace
           ? { splitSecondaryBySpace: { ...current.splitSecondaryBySpace, [targetSpaceId]: null } }
           : {}),

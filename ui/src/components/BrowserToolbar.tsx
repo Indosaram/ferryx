@@ -211,11 +211,13 @@ export function BrowserToolbar({
   isPrivateTabRef.current = isPrivateTab;
   const actionSeqRef = useRef(0);
   const actionLastSuccessSeqRef = useRef<Record<string, number>>({});
+  // Actions up to this sequence were started for the tab this toolbar showed before.
+  const actionFloorRef = useRef(0);
   const [actionErrorState, setActionErrorState] = useState<{ seq: number; action: string; message: string } | null>(null);
   const actionError = actionErrorState?.message ?? null;
   const beginToolbarAction = useCallback(() => ++actionSeqRef.current, []);
   const failToolbarAction = useCallback((action: string, error: unknown, seq = ++actionSeqRef.current) => {
-    if (seq < (actionLastSuccessSeqRef.current[action] ?? 0)) return;
+    if (seq <= actionFloorRef.current || seq < (actionLastSuccessSeqRef.current[action] ?? 0)) return;
     const message = actionFailureMessage(action, error, isPrivateTabRef.current);
     setActionErrorState((current) => (current && seq < current.seq ? current : { seq, action, message }));
   }, []);
@@ -322,6 +324,7 @@ export function BrowserToolbar({
   useEffect(() => {
     setActionErrorState(null);
     actionLastSuccessSeqRef.current = {};
+    actionFloorRef.current = actionSeqRef.current;
   }, [tab.browserId]);
 
   // The host applies the site's remembered zoom when a page loads, but that change does not

@@ -21,7 +21,7 @@ import { BROWSER_AUTO_ARCHIVE_HOURS_STORAGE_KEY } from "../../../lib/storageKeys
 import {
   browserStore,
   type BrowserStore,
-  type BrowserStoreTab,
+  type BrowserStoreState, type BrowserStoreTab,
 } from "../../../state/browserStore";
 
 /** Idle window before a Today tab is archived, when nothing else is configured. */
@@ -85,13 +85,15 @@ export type AutoArchiveSweepResult = {
 /** Whether the policy is allowed to archive this tab at all. */
 export function isAutoArchivable(
   tab: BrowserStoreTab,
-  state: { activeBrowserIdBySpace: Readonly<Record<string, string | null>>; miniBrowserId: string | null },
+  state: Pick<BrowserStoreState, "activeBrowserIdBySpace" | "miniBrowserId" | "splitSecondaryBySpace">,
 ): boolean {
   if (tab.section !== "today" || tab.folderId) return false;
   if (tab.agentControlled === true) return false;
   if (tab.private === true) return false;
   if (state.miniBrowserId === tab.browserId) return false;
-  return Object.values(state.activeBrowserIdBySpace).every((browserId) => browserId !== tab.browserId);
+  // Both panes of a split are on screen, whichever one was used last.
+  return ![...Object.values(state.activeBrowserIdBySpace), ...Object.values(state.splitSecondaryBySpace ?? {})]
+    .includes(tab.browserId);
 }
 
 /**

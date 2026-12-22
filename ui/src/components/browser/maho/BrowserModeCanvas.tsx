@@ -242,7 +242,7 @@ export function BrowserModeCanvas({
           unlisten = dispose;
         }
       },
-      () => {},
+      (error: unknown) => console.warn("[browser] split focus updates could not start", error),
     );
     return () => {
       cancelled = true;
@@ -254,10 +254,11 @@ export function BrowserModeCanvas({
   // instead of leaving the canvas blank. An empty Space is handled by the empty state below.
   useEffect(() => {
     if (!active || activeTab) return;
-    const next = mruTabs[0];
+    // The mini page is on its own card; it must not be mounted here as well.
+    const next = mruTabs.find((tab) => tab.browserId !== state.miniBrowserId);
     if (!next) return;
     store.touch(next.browserId);
-  }, [active, activeTab, mruTabs, store]);
+  }, [active, activeTab, mruTabs, state.miniBrowserId, store]);
 
   const splitCandidate = useMemo(
     () => selectSplitCandidate(state, targetSpaceId),

@@ -6,8 +6,7 @@ import { isMacHost } from "../lib/platform";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { save } from "@tauri-apps/plugin-dialog";
 import { ArrowLeft, ArrowRight, BookOpen, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
-import { BROWSER_PAGE_FOCUSED_EVENT, lastFocusedPageId, notePageFocused } from "../lib/browserPageFocus";
-import { currentWindowLabel } from "../lib/windowIdentity";
+import { lastFocusedPageId, trackPageFocus } from "../lib/browserPageFocus";
 import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
 import { BrowserReaderView } from "./browser/BrowserReaderView";
 import { setBrowserReaderOpen, toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
@@ -272,6 +271,8 @@ export function BrowserPane({
   const [paneAlert, setPaneAlert] = useState<{ seq: number; action: string; message: string } | null>(null);
   const paneActionSeqRef = useRef(0);
   const paneLastSuccessSeqRef = useRef<Record<string, number>>({});
+  // Actions up to this sequence were started for the tab this pane showed before.
+  const paneActionFloorRef = useRef(0);
   const isPrivatePane = isPrivateBrowserProfileId(tab.profileId);
   const isPrivatePaneRef = useRef(isPrivatePane);
   isPrivatePaneRef.current = isPrivatePane;
@@ -282,10 +283,15 @@ export function BrowserPane({
   }, []);
   const failPaneAction = useCallback((action: string, error: unknown, seq?: number) => {
     const effectiveSeq = seq ?? ++paneActionSeqRef.current;
-    if (effectiveSeq < (paneLastSuccessSeqRef.current[action] ?? 0)) return;
+    if (effectiveSeq <= paneActionFloorRef.current || effectiveSeq < (paneLastSuccessSeqRef.current[action] ?? 0)) return;
     const message = describeBrowserError(error, { context: action, privateTab: isPrivatePaneRef.current });
     setPaneAlert((current) => (current && current.seq > effectiveSeq ? current : { seq: effectiveSeq, action, message }));
   }, []);
+  useEffect(() => {
+    setPaneAlert(null);
+    paneLastSuccessSeqRef.current = {};
+    paneActionFloorRef.current = paneActionSeqRef.current;
+  }, [tab.browserId]);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
   const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
   const [downloadPhase, setDownloadPhase] = useState<DownloadPhase>("offer");
@@ -401,24 +407,7 @@ export function BrowserPane({
     }
   }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, tab.browserId, visible]);
 
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: UnlistenFn | undefined;
-    void listen<{ browserId: string }>(BROWSER_PAGE_FOCUSED_EVENT, (event) => notePageFocused(event.payload.browserId), {
-      target: currentWindowLabel(),
-    })
-      .then((cleanup) => {
-        if (disposed) cleanup();
-        else unlisten = cleanup;
-      })
-      .catch((error: unknown) => {
-        if (!disposed) failPaneAction("Page focus updates", error);
-      });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [failPaneAction]);
+  useEffect(() => trackPageFocus(), []);
 
   useEffect(() => {
     if (!visible || !ownsSurface || pageFailed || readerOpen || libraryView !== null) return;
@@ -436,15 +425,18 @@ export function BrowserPane({
         document.removeEventListener("focusout", onFocusChange, true);
       };
     }
-    const onMaskedFocusIn = (event: FocusEvent) => {
+    const onMaskedFocusIn = (event: Event) => {
       const target = event.target instanceof Element ? event.target : null;
       if (!target || target.closest(MASK_OVERLAY_FOCUS_SELECTOR)) return;
       if (containerRef.current?.contains(target)) return;
       appTookFocusSinceMaskRef.current = true;
     };
+    // A press on app UI that takes no DOM focus (a row, a WebKit button) moves the user there too.
     document.addEventListener("focusin", onMaskedFocusIn, true);
+    document.addEventListener("pointerdown", onMaskedFocusIn, true);
     return () => {
       document.removeEventListener("focusin", onMaskedFocusIn, true);
+      document.removeEventListener("pointerdown", onMaskedFocusIn, true);
     };
   }, [libraryView, maskedByOverlay, ownsSurface, pageFailed, readerOpen, visible]);
   const showBrandedChrome = chromeMode !== "maho-minimal";
@@ -1049,7 +1041,8 @@ export function BrowserPane({
           if (
             pageHeldFocusWhenMaskedRef.current &&
             !appTookFocusSinceMaskRef.current &&
-            lastFocusedPageId() === tab.browserId &&
+            // An app surface that opened over the page may hold focus by now; another page must not lose it.
+            (lastFocusedPageId() ?? tab.browserId) === tab.browserId &&
             didPageHoldFocus(containerRef.current)
           ) {
             pageHeldFocusWhenMaskedRef.current = false;

@@ -113,7 +113,6 @@ const overlaySubscribers = new Set<(state: OverlayState) => void>();
 let overlayObserver: MutationObserver | null = null;
 let rectOccluderCleanup: (() => void) | null = null;
 let observedRectOccluders: Element[] = [];
-let latestOverlayState: OverlayState | null = null;
 let lastReportedInputOwner: boolean | undefined;
 
 function getOverlayState(): OverlayState {
@@ -284,7 +283,6 @@ function syncRectOccluderObservers(occluders: readonly Occluder[]): void {
 
 function updateOverlayState(): void {
   const next = getOverlayState();
-  latestOverlayState = next;
   syncRectOccluderObservers(next.occluders);
   reportDomOverlayInputOwner(next.inputOwned || next.wheelOwned);
   for (const subscriber of overlaySubscribers) subscriber(next);
@@ -346,7 +344,6 @@ function subscribeOverlayState(subscriber: (state: OverlayState) => void): () =>
       rectOccluderCleanup?.();
       rectOccluderCleanup = null;
       observedRectOccluders = [];
-      latestOverlayState = null;
       lastReportedInputOwner = undefined;
     }
   };
@@ -359,7 +356,6 @@ export function resetNativeTerminalVisibilityForTests(): void {
   rectOccluderCleanup?.();
   rectOccluderCleanup = null;
   observedRectOccluders = [];
-  latestOverlayState = null;
   overlaySubscribers.clear();
   lastReportedInputOwner = undefined;
 }
@@ -442,8 +438,8 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
     let targetMoveCleanup: (() => void) | null = null;
 
     const recheck = () => {
-      const state = latestOverlayState ?? getOverlayState();
-      setCovered(occludesTarget(state.occluders, target.current));
+      // Measured afresh: a window resize moves a fixed toast without any mutation on it.
+      setCovered(occludesTarget(getOverlayState().occluders, target.current));
     };
 
     const scheduleRecheck = () => {

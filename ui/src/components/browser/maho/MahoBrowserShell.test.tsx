@@ -895,6 +895,24 @@ describe("Maho browser shell parity wiring", () => {
     }
   });
 
+  it("runs commands on the mini page the Command Bar was opened from", async () => {
+    const store = seed(1);
+    store.touch("tab-0");
+    store.upsertTab({ browserId: "mini:1", title: "Mini", url: "https://mini.test/" });
+    store.setMini("mini:1");
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    shortcut("command-bar", "mini:1");
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: ">Reload tab" } });
+    host.invoke.mockClear();
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    const reloads = host.invoke.mock.calls.filter(([command]) => command === "cmd_browser_reload");
+    expect(reloads).toHaveLength(1);
+    expect(reloads[0][1]).toMatchObject({ browserId: "mini:1" });
+  });
+
   it("disables Find, Pick element, Bookmark, Zoom, Print, and DevTools when tab is errored, suspended, unmounted, in library view, or pick capability is false", async () => {
     const store = seed(1);
     store.touch("tab-0");
