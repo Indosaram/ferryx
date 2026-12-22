@@ -68,8 +68,6 @@ export const SUPERVISOR_HARNESS_STORAGE_KEY = "ferryx.supervisor.harness";
 /** Starred models in the supervisor composer's model picker: a JSON list of `<harnessId>/<modelId>`. */
 export const SUPERVISOR_MODEL_FAVORITES_STORAGE_KEY = "ferryx.supervisor.modelFavorites";
 export const WORKTREE_DISK_UNUSED_DAYS_KEY = "ferryx.worktree-disk.unused-days";
-/** Counter from which each page takes the generation that orders its Dock badge writes. */
-export const BADGE_PAGE_GENERATION_STORAGE_KEY = "ferryx.badge.pageGeneration";
 export const FILE_OPEN_TARGETS_STORAGE_KEY = "ferryx.fileOpen.targets";
 /** General > "Advanced features": shows the browser, DAG, supervisor and their settings. */
 export const ADVANCED_FEATURES_STORAGE_KEY = "ferryx.ui.advancedFeatures";

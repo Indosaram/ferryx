@@ -457,6 +457,16 @@ fn badge_write_order() -> &'static Arc<BadgeOrderController> {
 ///
 /// The one source of the attention count: it feeds the macOS Dock badge and the
 /// cross-platform tray (`crate::tray::set_attention_count`) from the same call.
+/// Returns a monotonically increasing page generation from the backend process.
+/// Each page fetches this once and memoizes it so reloads and reopened windows
+/// always order strictly above earlier pages without relying on web storage or wall clocks.
+#[tauri::command]
+pub fn cmd_notification_page_generation() -> u64 {
+    static NEXT_PAGE_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    NEXT_PAGE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Formats the badge as a decimal label when count > 0, and clears it when
 /// count == 0. Platforms without a Dock badge (Windows / Linux) report
 /// `dockSupported = false` without failing; a tray the session cannot show
@@ -1357,6 +1367,23 @@ mod tests {
         // And: closing the last counted window clears the Dock
         trace.window("main", BadgeWindowEvent::Closed).await;
         assert_eq!(trace.settled(), 0);
+    }
+
+    #[tokio::test]
+    async fn badge_write_order_closing_blurred_window_keeps_primary_leader() {
+        let mut trace = BadgeTrace::new();
+        trace
+            .writes(
+                &[("main", (1, 1), 1), ("ws-b", (2, 1), 3), ("ws-a", (3, 1), 2)],
+                &[0, 1, 2],
+            )
+            .await;
+        trace.window("ws-b", BadgeWindowEvent::Focused(true)).await;
+        trace.window("ws-a", BadgeWindowEvent::Focused(true)).await;
+        trace.window("ws-a", BadgeWindowEvent::Focused(false)).await;
+        assert_eq!(trace.settled(), 1);
+        trace.window("ws-a", BadgeWindowEvent::Closed).await;
+        assert_eq!(trace.settled(), 1);
     }
 
     #[tokio::test]

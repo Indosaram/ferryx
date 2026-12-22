@@ -2838,6 +2838,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_notification_open_system_settings,
         cmd_notification_play_sound,
         cmd_notification_pick_audio,
+        cmd_notification_page_generation,
         cmd_notification_set_badge_count,
         cmd_notification_take_activations,
         cmd_permissions_get_status,

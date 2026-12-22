@@ -1095,18 +1095,51 @@ describe("Tauri IPC wrapper contract", () => {
     expect(second).toBe(first! + 1);
   });
 
-  it("gives a reloaded page a newer generation even when the clock stepped back", async () => {
+  it("gives a reloaded page a newer generation even when the clock stepped back or storage is cleared", async () => {
+    let nextGen = 10;
+    core.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_notification_page_generation") return Promise.resolve(nextGen++);
+      return Promise.resolve({ supported: true, count: 1 });
+    });
     const sentGeneration = async (write: typeof setBadgeCount) => {
       await write(1);
       return (core.invoke.mock.calls.at(-1)![1] as { pageGeneration: number }).pageGeneration;
     };
     const before = await sentGeneration(setBadgeCount);
     expect(await sentGeneration(setBadgeCount)).toBe(before);
+    window.localStorage.clear();
     const clock = vi.spyOn(Date, "now").mockReturnValue(0);
     vi.resetModules();
     const reloaded = await import("./tauri");
 
     expect(await sentGeneration(reloaded.setBadgeCount)).toBeGreaterThan(before);
+    clock.mockRestore();
+  });
+
+  it("retries page generation fetch after failure and stamps clientSeq synchronously before await", async () => {
+    let failNext = true;
+    core.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_notification_page_generation") {
+        if (failNext) {
+          failNext = false;
+          return Promise.reject(new Error("transient ipc error"));
+        }
+        return Promise.resolve(42);
+      }
+      return Promise.resolve({ supported: true, count: 1 });
+    });
+
+    await expect(setBadgeCount(1)).rejects.toThrow("transient ipc error");
+    const [p1, p2] = [setBadgeCount(2), setBadgeCount(3)];
+    await Promise.all([p1, p2]);
+    const writes = core.invoke.mock.calls
+      .filter(([command]: unknown[]) => command === "cmd_notification_set_badge_count")
+      .map(([, args]: unknown[]) => args as { count: number; pageGeneration: number; clientSeq: number });
+    expect(writes).toHaveLength(2);
+    expect(writes[0]!.pageGeneration).toBe(42);
+    expect(writes[1]!.pageGeneration).toBe(42);
+    expect(writes[1]!.clientSeq).toBeGreaterThan(writes[0]!.clientSeq);
+  });
     clock.mockRestore();
   });
 

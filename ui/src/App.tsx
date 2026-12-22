@@ -1461,8 +1461,18 @@ function UnifiedAttentionEffects({
   // Every window publishes its local unacknowledged UnifiedInboxItem[] and unions peer items
   // by canonical item.key. Every window sends its count; the backend shows the badge leader's
   // (focused window, else primary) and re-applies it when focus moves.
+  const badgeErrorActiveRef = useRef(false);
   useEffect(() => {
-    void setBadgeCount(unifiedCounts.dockBadge).catch((error) => reportRuntimeErrorRef.current(error));
+    void setBadgeCount(unifiedCounts.dockBadge).then(
+      () => {
+        badgeErrorActiveRef.current = false;
+      },
+      (error) => {
+        if (badgeErrorActiveRef.current) return;
+        badgeErrorActiveRef.current = true;
+        reportRuntimeErrorRef.current(error);
+      },
+    );
   }, [unifiedCounts.dockBadge, reportRuntimeErrorRef]);
   return null;
 }

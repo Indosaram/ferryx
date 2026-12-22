@@ -5781,6 +5781,60 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(2));
     });
 
+    it("deduplicates repeated badge synchronization errors until a write succeeds", async () => {
+      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
+      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
+      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
+      native.setBadgeCount.mockRejectedValue(new Error("Native badge unsupported"));
+
+      let unread = true;
+      const unreadState = () => ({
+        ...workspace.storeState,
+        unreadTabIds: unread ? { "tab-1": true } : {},
+      });
+      const unreadActivity = workspaceActivityDouble(() => unreadState() as never);
+      storeSpy.mockImplementation(() => ({
+        state: unreadState(),
+        activity: unreadActivity,
+        dispatch: vi.fn(),
+        openTab: workspace.openTab,
+        ensureTabForWorktree: workspace.ensureTabForWorktree,
+        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
+        activateTab: workspace.activateTab,
+        closeTab: workspace.closeTab,
+        splitPane: workspace.splitPane,
+        closePane: workspace.closePane,
+        focusPane: workspace.focusPane,
+        setPaneRatio: workspace.setPaneRatio,
+        swapPanes: workspace.swapPanes,
+        syncWorktrees: workspace.syncWorktrees,
+        restoreWorkspace: workspace.restoreWorkspace,
+        createBrowserTab: workspace.createBrowserTab,
+        subscribeTerminalBell: () => () => undefined,
+        subscribeActivityNotification: () => () => undefined,
+      }));
+
+      const view = render(<App />);
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(1));
+      await waitFor(() => expect(native.toastError).toHaveBeenCalledTimes(1));
+
+      unread = false;
+      view.rerender(<App />);
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(0));
+      expect(native.toastError).toHaveBeenCalledTimes(1);
+
+      native.setBadgeCount.mockResolvedValueOnce({ supported: true, count: 1 });
+      unread = true;
+      view.rerender(<App />);
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(1));
+      expect(native.toastError).toHaveBeenCalledTimes(1);
+
+      native.setBadgeCount.mockRejectedValueOnce(new Error("Native badge unsupported"));
+      unread = false;
+      view.rerender(<App />);
+      await waitFor(() => expect(native.toastError).toHaveBeenCalledTimes(2));
+    });
+
     it("routes native badge synchronization errors to reportRuntimeError", async () => {
       localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
       localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");

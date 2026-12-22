@@ -226,11 +226,9 @@ impl BadgeWriteOrder {
     }
 
     /// An app window closed: its count no longer shows and its late writes are dropped. If it
-    /// led, or was the last focused, the last focused window still open leads.
+    /// led, the last focused window still open leads.
     pub fn close(&mut self, label: &str) {
-        // A blur may arrive before the close, so the last focused window counts as leading.
-        let led =
-            self.leader() == label || self.focus_history.last().is_some_and(|last| last == label);
+        let led = self.leader() == label;
         self.closed.insert(label.to_owned());
         if let Some(window) = self.latest.get_mut(label) {
             window.count = None;

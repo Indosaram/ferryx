@@ -258,7 +258,7 @@ CloseWindow(w) ==
     /\ alive' = [alive EXCEPT ![w] = FALSE]
     /\ LET past == Without(history, w)
            f == IF focused = w THEN NoWindow ELSE focused
-           led == Leader(focused, heir) = w \/ Last(history) = w
+           led == Leader(focused, heir) = w
            h == IF led THEN Last(past) ELSE heir
        IN
        /\ successor' = IF led THEN Last(past) ELSE successor
