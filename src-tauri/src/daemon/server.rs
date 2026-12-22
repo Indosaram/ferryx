@@ -18517,6 +18517,27 @@ mod tests {
         drop(locks);
     }
 
+    /// The next desktop event, bounded so a regression fails instead of hanging the suite. Panel
+    /// events are skipped: they come from a process-wide channel that other tests publish to.
+    async fn next_desktop_event(
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    ) -> DaemonRemoteEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line).await.expect("read event line");
+                assert!(read > 0, "subscription closed before delivering the event");
+                let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+                if event.event != SUPERVISOR_PANEL_EVENT {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("desktop event must arrive")
+    }
+
     /// End-to-end proof of the path a phone tap actually travels: HTTP POST on
     /// the real gateway (hosted by this daemon) -> desktop event sink -> the
     /// GUI's subscribed socket connection. Before the sink existed this event
@@ -18561,16 +18582,7 @@ mod tests {
         // Opening the desktop stream invalidates its sidebar snapshot before any
         // selection event. Assert that protocol event instead of mistaking it
         // for the selection requested below.
-        line.clear();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("initial desktop resync must arrive")
-        .expect("read initial desktop resync");
-        assert!(read > 0, "subscription closed before initial resync");
-        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        let event = next_desktop_event(&mut reader).await;
         assert_eq!(event.event, "desktop_local_projects_resync");
         assert_eq!(event.payload, serde_json::Value::Null);
 
@@ -18605,16 +18617,7 @@ mod tests {
 
         // The GUI must observe the request that arrived over HTTP. Bounded so a
         // regression fails the test instead of hanging the suite.
-        line.clear();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("desktop event must arrive")
-        .expect("read event line");
-        assert!(read > 0, "subscription closed before delivering the event");
-        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        let event = next_desktop_event(&mut reader).await;
         assert_eq!(event.event, "remote_selection_requested");
         assert_eq!(event.payload["workspaceId"], "ws");
 
@@ -18653,16 +18656,7 @@ mod tests {
         // Opening the desktop stream invalidates its sidebar snapshot before any
         // selection event. Assert that protocol event instead of mistaking it
         // for the selection requested below.
-        line.clear();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("initial desktop resync must arrive")
-        .expect("read initial desktop resync");
-        assert!(read > 0, "subscription closed before initial resync");
-        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        let event = next_desktop_event(&mut reader).await;
         assert_eq!(event.event, "desktop_local_projects_resync");
         assert_eq!(event.payload, serde_json::Value::Null);
 
@@ -18671,16 +18665,7 @@ mod tests {
             serde_json::json!({ "workspaceId": "ws", "tabId": "tab:a::leaf:b" }),
         );
 
-        line.clear();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("selection event must arrive")
-        .expect("read selection event");
-        assert!(read > 0, "subscription closed before selection event");
-        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        let event = next_desktop_event(&mut reader).await;
         assert_eq!(event.event, "remote_selection_requested");
         assert_eq!(event.payload["tabId"], "tab:a::leaf:b");
     }
