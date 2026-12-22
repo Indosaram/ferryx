@@ -1578,6 +1578,31 @@ fn blocking_dialog_type(bytes: &[u8]) -> Option<&'static str> {
         .find(|known| *known == kind)
 }
 
+/// D20: serialize `supervisorId` (including `default`) to every `supervisorBotsV1` peer, and
+/// omit it only when the peer lacks `supervisorBotsV1`.
+fn stamp_bot_id(route: &mut Route, peer_tells_bots_apart: bool) -> Result<(), ClientError> {
+    let Some(bot_id) = route.bot_wire_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(raw) = route.body.take() else {
+        return Ok(());
+    };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        route.body = Some(raw);
+        return Ok(());
+    };
+    if let Some(obj) = value.as_object_mut() {
+        if peer_tells_bots_apart {
+            obj.insert("supervisorId".to_owned(), serde_json::json!(bot_id));
+        } else {
+            obj.remove("supervisorId");
+        }
+    }
+    route.body =
+        Some(serde_json::to_vec(&value).map_err(|_| ClientError::local("INVALID_REQUEST"))?);
+    Ok(())
+}
+
 pub(crate) fn map_operation_http_error(
     status: reqwest::StatusCode,
     content_type: Option<&reqwest::header::HeaderValue>,
@@ -3366,29 +3391,10 @@ impl MachineClient {
             }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
         }
-        // D20: serialize `supervisorId` (including `default`) to every `supervisorBotsV1` peer,
-        // and omit it ONLY when the peer lacks `supervisorBotsV1`.
-        if let Some(bot_id) = route.bot_wire_id.as_deref() {
-            if let Some(raw) = route.body.take() {
-                if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) {
-                    if let Some(obj) = value.as_object_mut() {
-                        if satisfies_capability(
-                            crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY,
-                        ) {
-                            obj.insert("supervisorId".to_owned(), serde_json::json!(bot_id));
-                        } else {
-                            obj.remove("supervisorId");
-                        }
-                    }
-                    route.body = Some(
-                        serde_json::to_vec(&value)
-                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
-                    );
-                } else {
-                    route.body = Some(raw);
-                }
-            }
-        }
+        stamp_bot_id(
+            &mut route,
+            satisfies_capability(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY),
+        )?;
         let bytes = if matches!(request.operation, Operation::Capabilities) {
             serde_json::to_vec(&caps).expect("caps")
         } else {

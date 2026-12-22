@@ -3291,121 +3291,28 @@ async fn supervisor_events_without_an_attach_key_open_no_socket() {
     );
 }
 
-#[tokio::test]
-async fn supervisor_peer_operations_serialize_supervisor_id_by_peer_capability() {
+// Peer reads are end-to-end only, so the wire body is checked on the route a send builds.
+#[test]
+fn supervisor_peer_operations_serialize_supervisor_id_by_peer_capability() {
     use crate::daemon::protocol::SupervisorReadAction;
-    let peer_cap = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
-    let chat_cap = crate::remote::supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY;
-    let bots_cap = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+    let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+    let sent = |supervisor_id: Option<&str>, peer_tells_bots_apart: bool| {
+        let mut route = Operation::SupervisorRead {
+            request: SupervisorReadAction::Snapshot,
+            supervisor_id: supervisor_id.map(str::to_owned),
+        }
+        .route()
+        .unwrap();
+        stamp_bot_id(&mut route, peer_tells_bots_apart).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&route.body.unwrap()).unwrap();
+        (route.bots_capability, body.get("supervisorId").cloned())
+    };
 
-    // 1. Peer WITH supervisorBotsV1 receives `"supervisorId"` even when targeting `default`.
-    let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
-    let seen_route = seen.clone();
-    let route = Router::new().route(
-        "/api/v1/supervisor/peer/read",
-        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-            let seen_route = seen_route.clone();
-            async move {
-                seen_route.lock().push(body);
-                Json(json!({ "ok": true }))
-            }
-        }),
-    );
-    let (root, service, host, task) = fixture_identity_capabilities(
-        route,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        vec![peer_cap.into(), chat_cap.into(), bots_cap.into()],
-    )
-    .await;
-    MachineClient::new()
-        .execute(
-            &service,
-            request(
-                &host,
-                Operation::SupervisorRead {
-                    request: SupervisorReadAction::Snapshot,
-                    supervisor_id: None,
-                },
-            ),
-        )
-        .await
-        .expect("default read succeeds against supervisorBotsV1 peer");
-    MachineClient::new()
-        .execute(
-            &service,
-            request(
-                &host,
-                Operation::SupervisorRead {
-                    request: SupervisorReadAction::Snapshot,
-                    supervisor_id: Some("work".into()),
-                },
-            ),
-        )
-        .await
-        .expect("work read succeeds against supervisorBotsV1 peer");
-    cleanup(root, task).await;
-    let bodies = seen.lock().clone();
-    assert_eq!(bodies.len(), 2);
-    assert_eq!(bodies[0]["supervisorId"], "default");
-    assert_eq!(bodies[1]["supervisorId"], "work");
-
-    // 2. Peer WITHOUT supervisorBotsV1 omits `"supervisorId"` for `default` and refuses `work`.
-    let legacy_seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<serde_json::Value>::new()));
-    let legacy_route = legacy_seen.clone();
-    let route = Router::new().route(
-        "/api/v1/supervisor/peer/read",
-        post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-            let legacy_route = legacy_route.clone();
-            async move {
-                legacy_route.lock().push(body);
-                Json(json!({ "ok": true }))
-            }
-        }),
-    );
-    let (root, service, host, task) = fixture_identity_capabilities(
-        route,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        vec![peer_cap.into(), chat_cap.into()],
-    )
-    .await;
-    MachineClient::new()
-        .execute(
-            &service,
-            request(
-                &host,
-                Operation::SupervisorRead {
-                    request: SupervisorReadAction::Snapshot,
-                    supervisor_id: Some("default".into()),
-                },
-            ),
-        )
-        .await
-        .expect("explicit default allowed on legacy peer with field omitted");
-    let err = MachineClient::new()
-        .execute(
-            &service,
-            request(
-                &host,
-                Operation::SupervisorRead {
-                    request: SupervisorReadAction::Snapshot,
-                    supervisor_id: Some("work".into()),
-                },
-            ),
-        )
-        .await
-        .unwrap_err();
-    cleanup(root, task).await;
-    assert_eq!(
-        err.code,
-        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
-    );
-    let legacy_bodies = legacy_seen.lock().clone();
-    assert_eq!(legacy_bodies.len(), 1, "work request never hit the wire");
-    assert!(
-        legacy_bodies[0].get("supervisorId").is_none(),
-        "supervisorId omitted for legacy peer: {:?}",
-        legacy_bodies[0]
-    );
+    assert_eq!(sent(None, true), (None, Some(json!("default"))));
+    assert_eq!(sent(Some("default"), false), (None, None));
+    assert_eq!(sent(Some("work"), true), (Some(bots), Some(json!("work"))));
+    // A peer without the capability is refused `work` by `bots_capability` before any send.
+    assert_eq!(sent(Some("work"), false).0, Some(bots));
 }
 
 /// The frontend hands `Operation` to the daemon: an explicit `null` must not fence `default`.

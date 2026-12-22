@@ -217,14 +217,27 @@ pub(crate) enum AbsentBot {
 /// The bot this machine hosts, as the last boot or `host`/`unhost` read it. `None` (before any
 /// read) acts as `default` so tests and pre-boot callers keep the default bot path; `Some(Unhosted)`
 /// and `Some(Unreadable(_))` are distinct from `default` so foreign-bot checks refuse every id.
+#[cfg(not(test))]
 static HOSTED_BOT: std::sync::RwLock<Option<HostedBot>> = std::sync::RwLock::new(None);
+
+// Unit tests run on their own thread (and their current-thread runtime), so a test never sees
+// another test's bot, and a panicking test leaves nothing behind.
+#[cfg(test)]
+thread_local! {
+    static HOSTED_BOT: std::cell::RefCell<Option<HostedBot>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_hosted<T>(use_slot: impl FnOnce(&mut Option<HostedBot>) -> T) -> T {
+    #[cfg(not(test))]
+    return use_slot(&mut HOSTED_BOT.write().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    return HOSTED_BOT.with(|slot| use_slot(&mut slot.borrow_mut()));
+}
 
 /// The full [`HostedBot`] state (`default` before any read).
 pub(crate) fn hosted_state() -> HostedBot {
-    HOSTED_BOT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    with_hosted(|slot| slot.clone())
         .unwrap_or_else(|| HostedBot::Bot(ferryx_hub::supervisor_home::SupervisorId::default()))
 }
 
@@ -232,10 +245,10 @@ pub(crate) fn hosted_state() -> HostedBot {
 pub(crate) fn set_hosted_state(hosted: HostedBot) {
     #[cfg(not(test))]
     ferryx_hub::hub_env::set_active_bot(hosted.bot().cloned().unwrap_or_default());
-    *HOSTED_BOT.write().unwrap_or_else(|e| e.into_inner()) = Some(hosted);
+    with_hosted(|slot| *slot = Some(hosted));
 }
 
-/// Serializes unit tests that mutate [`HOSTED_BOT`] across parallel test tasks.
+/// Serializes unit tests that share the holder cache and the hub slots.
 #[cfg(test)]
 pub(crate) static HOSTED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -243,10 +256,7 @@ pub(crate) static HOSTED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex:
 /// while active). Returns the previous slot value to restore.
 #[cfg(test)]
 pub(crate) fn set_hosted_state_for_test(next: Option<HostedBot>) -> Option<HostedBot> {
-    std::mem::replace(
-        &mut *HOSTED_BOT.write().unwrap_or_else(|e| e.into_inner()),
-        next,
-    )
+    with_hosted(|slot| std::mem::replace(slot, next))
 }
 
 /// [`hosted_bot`] for per-bot paths that only run for a hosted hub: `default` when no bot is
@@ -259,12 +269,7 @@ pub(crate) fn hosted_bot_or_default() -> ferryx_hub::supervisor_home::Supervisor
 /// hosts no bot (`Unhosted`), or when `supervisors.json` cannot be read (`Unreadable`).
 /// A missing `supervisors.json` resolves to `Some("default")`.
 pub(crate) fn hosted_bot() -> Option<ferryx_hub::supervisor_home::SupervisorId> {
-    HOSTED_BOT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(HostedBot::bot)
-        .cloned()
+    with_hosted(|slot| slot.as_ref().and_then(HostedBot::bot).cloned())
 }
 
 /// Builds a 409 `SUPERVISOR_NOT_HOSTED` refusal preserving any cached holder details for
@@ -362,7 +367,9 @@ pub(crate) async fn require_hosted_bot_async(
     };
     if let Ok(Ok(Some(holder))) = tokio::time::timeout(
         std::time::Duration::from_millis(800),
-        HOLDER_LOOKUP.holder(&relay, &requested),
+        // Boxed: this runs on the daemon's request-dispatch stack, where an overflow aborts
+        // the process that owns every PTY.
+        Box::pin(HOLDER_LOOKUP.holder(&relay, &requested)),
     )
     .await
     {
@@ -407,11 +414,7 @@ pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -
     };
     // The first read names a process's bot (CLI, MCP). After that only boot and a switch change
     // it, so reading the file while a switch is under way never renames a running hub.
-    if HOSTED_BOT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_none()
-    {
+    if with_hosted(|slot| slot.is_none()) {
         set_hosted_state(hosted.clone());
     }
     hosted

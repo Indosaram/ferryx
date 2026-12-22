@@ -1127,6 +1127,7 @@ pub(super) async fn spawn_generation(
     {
         let pool = launch.hub.pool.clone();
         let owner = launch.hub.owner_session().storage_key();
+        let marker_bot = bot.clone();
         tasks.push(tokio::spawn(async move {
             let denied = crate::permissions::check_full_disk_access()
                 == crate::permissions::PermissionStatus::Denied;

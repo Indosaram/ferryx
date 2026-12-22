@@ -1107,7 +1107,14 @@ pub(crate) async fn handle_as(
     actor: &str,
     authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
 ) -> Result<serde_json::Value, ScopeError> {
-    handle_as_async(state, op, actor, wrap_sync_authorize(authorize)).await
+    // Boxed (as is `dispatch` below): the daemon reaches this from its request-dispatch stack.
+    Box::pin(handle_as_async(
+        state,
+        op,
+        actor,
+        wrap_sync_authorize(authorize),
+    ))
+    .await
 }
 
 async fn handle_as_async(
@@ -1122,7 +1129,7 @@ async fn handle_as_async(
         return handled;
     }
     let owner_answer = crate::hub_runtime::panel_autonomy::owner_answer_of(&op);
-    let result = dispatch(state, op.clone(), actor, authorize).await;
+    let result = Box::pin(dispatch(state, op.clone(), actor, authorize)).await;
     if result.is_ok() && op.is_input_mutation() {
         crate::hub_runtime::note_agent_control_input(&op);
     }

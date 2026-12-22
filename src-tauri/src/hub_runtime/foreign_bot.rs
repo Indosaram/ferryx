@@ -21,7 +21,8 @@ pub(crate) async fn call_foreign_bot(
     bot: &SupervisorId,
     operation: Operation,
 ) -> Result<Value, RequestFailure> {
-    call_over(
+    // Boxed: callers sit on the daemon's request-dispatch stack.
+    Box::pin(call_over(
         &super::HOLDER_LOOKUP,
         &FOREIGN_LINK,
         transport,
@@ -29,7 +30,7 @@ pub(crate) async fn call_foreign_bot(
         &AccountService,
         bot,
         operation,
-    )
+    ))
     .await
 }
 
