@@ -887,20 +887,26 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
       }
       let splitSecondaryBySpace = prev.splitSecondaryBySpace;
       let focusedBrowserIdBySpace = prev.focusedBrowserIdBySpace;
+      let activeBrowserIdBySpace = prev.activeBrowserIdBySpace;
       if (spaceId !== tab.spaceId) {
-        if (splitSecondaryBySpace?.[tab.spaceId] === browserId) {
+        if (activeBrowserIdBySpace[tab.spaceId] === browserId) {
+          // The Space it leaves shows its other split pane, or picks its next tab.
+          activeBrowserIdBySpace = { ...activeBrowserIdBySpace, [tab.spaceId]: selectSplitSecondaryId(prev, tab.spaceId) };
+          splitSecondaryBySpace = { ...splitSecondaryBySpace, [tab.spaceId]: null };
+        } else if (splitSecondaryBySpace?.[tab.spaceId] === browserId) {
           splitSecondaryBySpace = { ...splitSecondaryBySpace, [tab.spaceId]: null };
         }
         if (focusedBrowserIdBySpace?.[tab.spaceId] === browserId) {
           focusedBrowserIdBySpace = {
             ...focusedBrowserIdBySpace,
-            [tab.spaceId]: prev.activeBrowserIdBySpace[tab.spaceId] === browserId ? null : prev.activeBrowserIdBySpace[tab.spaceId] ?? null,
+            [tab.spaceId]: activeBrowserIdBySpace[tab.spaceId] ?? null,
           };
         }
       }
       commit({
         ...prev,
         tabs,
+        activeBrowserIdBySpace,
         ...(splitSecondaryBySpace !== prev.splitSecondaryBySpace ? { splitSecondaryBySpace } : {}),
         ...(focusedBrowserIdBySpace !== prev.focusedBrowserIdBySpace ? { focusedBrowserIdBySpace } : {}),
       });
@@ -1058,6 +1064,8 @@ export function createBrowserStore(options: BrowserStoreOptions = {}): BrowserSt
           tabs: { ...current.tabs, [browserId]: touched },
           mru: [browserId, ...current.mru.filter((id) => id !== browserId)].slice(0, MAX_MRU_ENTRIES),
           activeBrowserIdBySpace: { ...current.activeBrowserIdBySpace, [tab.spaceId]: browserId },
+          // Picking the mini page as a tab moves it out of its card: one page is never shown twice.
+          miniBrowserId: current.miniBrowserId === browserId ? null : current.miniBrowserId,
           ...(splitSecondary ? { splitSecondaryBySpace: splitSecondary } : {}),
           focusedBrowserIdBySpace: { ...current.focusedBrowserIdBySpace, [tab.spaceId]: browserId },
         };

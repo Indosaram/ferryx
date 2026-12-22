@@ -20,6 +20,7 @@ import { reportMahoActionFailure } from "./browserModeShortcutEvent";
 
 import {
   selectFavoriteTabs,
+  selectSplitSecondaryId,
   selectTabsInSection,
   type BrowserSection,
   type BrowserStore,
@@ -148,7 +149,17 @@ export async function activateMahoTab(store: BrowserStore, browserId: string, on
     browserTabNavigation.restore(browserId, tab.url, Boolean(tab.canGoBack || tab.canGoForward));
   }
   if (onActivate) onActivate(browserId);
-  else { store.touch(browserId); store.setActiveSpace(tab.spaceId); }
+  else landOnMahoTab(store, browserId);
+}
+
+/** Shows a tab in its Space: a tab already on screen as the second split pane is focused there. */
+export function landOnMahoTab(store: BrowserStore, browserId: string): void {
+  const state = store.getState();
+  const tab = state.tabs[browserId];
+  if (!tab) return;
+  if (browserId === selectSplitSecondaryId(state, tab.spaceId)) store.focusSplitPane(browserId);
+  else store.touch(browserId);
+  store.setActiveSpace(tab.spaceId);
 }
 
 /** Maho's 4x3 grid holds twelve favorites; the thirteenth add is refused with this toast. */

@@ -92,7 +92,7 @@ import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentCont
 import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
 import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
 import { safeRandomUUID } from "./lib/uuid";
-import { activateMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
+import { activateMahoTab, landOnMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
 import { loadRevealOnWorktreeCreate, loadSidebarShowWorktrees, useGeneralSettings } from "./lib/generalSettings";
 import { NotificationCoordinator, isWindowForegroundFocused } from "./lib/notificationCoordinator";
 import { startSupervisorFeed } from "./lib/supervisor";
@@ -5980,9 +5980,7 @@ function WorkspaceApp({
   /** Context menu "Open in Browser fullscreen": the same browserId, no reload. */
   const handleOpenBrowserFullscreen = useCallback(
     (browserId: string) => {
-      const tab = browserStore.getState().tabs[browserId];
-      browserStore.touch(browserId);
-      if (tab) browserStore.setActiveSpace(tab.spaceId);
+      landOnMahoTab(browserStore, browserId);
       selectActivityMode("browser");
     },
     [selectActivityMode],

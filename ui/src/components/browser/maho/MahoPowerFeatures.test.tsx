@@ -47,6 +47,7 @@ import {
   runAutoArchiveSweep,
   saveAutoArchiveHours,
 } from "./mahoAutoArchive";
+import { activateMahoTab } from "./mahoBrowserTabActions";
 import { MahoNowPlayingCard, formatMediaTime } from "./MahoNowPlayingCard";
 import { fitMahoSwitcher, MAHO_SWITCHER_IDLE_COMMIT_MS, MahoTabSwitcher } from "./MahoTabSwitcher";
 import { planTidyGroups, tidyDomainOf, tidyTodayTabs } from "./mahoTabTidy";
@@ -455,6 +456,45 @@ describe("auto-archive hours setting", () => {
     expect(loadAutoArchiveHours()).toBe(6);
     expect(saveAutoArchiveHours(Number.NaN)).toBe(DEFAULT_AUTO_ARCHIVE_HOURS);
     expect(loadAutoArchiveHours()).toBe(DEFAULT_AUTO_ARCHIVE_HOURS);
+  });
+});
+
+describe("tabs shown in one place only", () => {
+  it("moves the mini page out of its card when it is picked as a tab", () => {
+    const store = makeStore();
+    addTab(store, "tab-mini", {});
+    store.setMini("tab-mini");
+    store.touch("tab-mini");
+    expect(store.getState().miniBrowserId).toBeNull();
+    expect(store.getState().activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("tab-mini");
+  });
+
+  it("keeps the split when its second pane is activated again", async () => {
+    const store = makeStore();
+    addTab(store, "tab-main", {});
+    addTab(store, "tab-side", {});
+    store.touch("tab-main");
+    store.openSplit(DEFAULT_SPACE_ID, "tab-side");
+    await activateMahoTab(store, "tab-side");
+    const state = store.getState();
+    expect(state.activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("tab-main");
+    expect(state.splitSecondaryBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+    expect(state.focusedBrowserIdBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+  });
+
+  it("leaves the other split pane showing when the main tab moves to another Space", () => {
+    const store = makeStore();
+    addTab(store, "tab-main", {});
+    addTab(store, "tab-side", {});
+    store.touch("tab-main");
+    store.openSplit(DEFAULT_SPACE_ID, "tab-side");
+    const created = store.createSpace({ name: "Other" });
+    if (!created.ok) throw new Error("space not created");
+    expect(store.moveTab("tab-main", { spaceId: created.value.id }).ok).toBe(true);
+    const state = store.getState();
+    expect(state.activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("tab-side");
+    expect(state.splitSecondaryBySpace?.[DEFAULT_SPACE_ID]).toBeNull();
+    expect(state.focusedBrowserIdBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
   });
 });
 

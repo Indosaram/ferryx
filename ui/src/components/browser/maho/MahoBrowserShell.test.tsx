@@ -957,7 +957,7 @@ describe("Maho browser shell parity wiring", () => {
       store.touch("tab-0");
     });
     const fakeCanvas = document.createElement("div");
-    fakeCanvas.setAttribute("data-testid", "browser-canvas");
+    fakeCanvas.setAttribute("data-testid", "browser-mode-canvas");
     document.body.appendChild(fakeCanvas);
     try {
       expectDisabledCommands(pageCommands);

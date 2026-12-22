@@ -106,7 +106,7 @@ import {
   selectionPrefill,
 } from "../../../lib/browserAgentAttach";
 import { MahoTabSwitcher, type MahoTabSwitcherDirection } from "./MahoTabSwitcher";
-import { activateMahoTab, closeMahoTab, tabNeedsSession } from "./mahoBrowserTabActions";
+import { activateMahoTab, closeMahoTab, landOnMahoTab, tabNeedsSession } from "./mahoBrowserTabActions";
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import { useBrowserAutoArchive } from "./mahoAutoArchive";
 import { useResolvedTheme } from "../../../lib/appearanceSettings";
@@ -483,7 +483,7 @@ export function useMahoBrowserShell({
     if (tabUnavailable || !commandTargetId) return true;
     if (typeof document === "undefined") return false;
     if (document.querySelector('[data-maho-library-overlay="true"]')) return true;
-    const canvas = document.querySelector('[data-testid="browser-canvas"]');
+    const canvas = document.querySelector('[data-testid="browser-mode-canvas"]');
     if (!canvas) return false;
     const pane = commandTargetIsMini
       ? document.querySelector('[data-testid="maho-mini-page"]')
@@ -607,21 +607,11 @@ export function useMahoBrowserShell({
       const current = store.getState();
       const tab = current.tabs[browserId];
       if (!tab) return;
-      if (browserId === selectSplitSecondaryId(current)) {
-        if (tab.suspended) {
-          void activateMahoTab(store, browserId, (id) => store.focusSplitPane(id))
-            .catch(() => toast.error("Could not restore tab"));
-          return;
-        }
-        store.focusSplitPane(browserId);
-        return;
-      }
       if (tab.suspended) {
         void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
         return;
       }
-      store.touch(browserId);
-      store.setActiveSpace(tab.spaceId);
+      landOnMahoTab(store, browserId);
     },
     [store],
   );
