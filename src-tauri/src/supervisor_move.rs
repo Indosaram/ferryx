@@ -265,6 +265,9 @@ struct HubMoveImport {
     machine_id: String,
     paired: Vec<ferryx_hub::checkpoint::PairedHostMapping>,
     replace_local: bool,
+    /// The bot hosted when this importer was built (one per move or promotion); `None` refuses
+    /// the import.
+    bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
 }
 
 impl HubMoveImport {
@@ -274,12 +277,14 @@ impl HubMoveImport {
         hub_dir: std::path::PathBuf,
         machine_id: String,
         paired: Vec<ferryx_hub::checkpoint::PairedHostMapping>,
+        bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
     ) -> Self {
         Self {
             hub_dir,
             machine_id,
             paired,
             replace_local: false,
+            bot,
         }
     }
 }
@@ -312,8 +317,14 @@ impl cp::MoveImport for HubMoveImport {
         })?;
         // A move carries only the hosted bot's home (D11): `default` keeps its configured env
         // file, any other bot writes only `~/.ferryx/hubs/<id>/env`.
-        let bot = crate::hub_runtime::hosted_bot();
-        let env_file = move_env_file(&home, &bot, ferryx_hub::hub_env::env_file_path());
+        let Some(bot) = self.bot.as_ref() else {
+            return Err(MoveError::new(
+                503,
+                "SUPERVISOR_UNAVAILABLE",
+                "the hosted supervisor bot is not configured",
+            ));
+        };
+        let env_file = move_env_file(&home, bot, ferryx_hub::hub_env::env_file_path());
         let options = || ferryx_hub::checkpoint_import::ImportOptions {
             memory_root: home.join(".omo").join("memory").join("agents"),
             env_file: env_file.clone(),
@@ -527,6 +538,7 @@ pub async fn move_supervisor_here(
         machine_id,
         paired,
         replace_local,
+        bot: crate::hub_runtime::hosted_bot(),
     };
     let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
     let peer = PairedMovePeer {
@@ -587,6 +599,7 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
         hub_dir.to_owned(),
         crate::hub_runtime::lease_machine_id().await,
         paired,
+        crate::hub_runtime::hosted_bot(),
     );
     if let Err(error) =
         import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id, kind).await
@@ -1054,6 +1067,7 @@ mod tests {
             machine_id: "mach-b".to_owned(),
             paired: Vec::new(),
             replace_local: false,
+            bot: Some(ferryx_hub::supervisor_home::SupervisorId::default()),
         }
     }
 
@@ -1113,6 +1127,30 @@ mod tests {
         assert!(!state.reflects(&id));
     }
 
+    #[tokio::test]
+    async fn an_import_without_a_hosted_bot_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let hub_dir = root.path().join("hub");
+        let importer = HubMoveImport {
+            bot: None,
+            ..importer(hub_dir.clone())
+        };
+
+        let error = cp::MoveImport::import(
+            &importer,
+            &root.path().join("checkpoint.tar.zst"),
+            ImportKind::Restore,
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (503, "SUPERVISOR_UNAVAILABLE")
+        );
+        assert!(!hub_dir.exists(), "nothing staged");
+    }
+
     /// Promotion's own importer never replaces the local supervisor: a hub with another
     /// identity is neither archived nor staged over.
     #[tokio::test]
@@ -1125,8 +1163,12 @@ mod tests {
             .await
             .close()
             .await;
-        let importer =
-            HubMoveImport::for_promotion(hub_dir.clone(), "mach-b".to_owned(), Vec::new());
+        let importer = HubMoveImport::for_promotion(
+            hub_dir.clone(),
+            "mach-b".to_owned(),
+            Vec::new(),
+            Some(ferryx_hub::supervisor_home::SupervisorId::default()),
+        );
         assert!(!importer.replace_local);
 
         let error = import_checkpoint(
@@ -1778,6 +1820,7 @@ mod tests {
             machine_id: "machine-b".into(),
             paired: Vec::new(),
             replace_local: false,
+            bot: Some(ferryx_hub::supervisor_home::SupervisorId::default()),
         };
         cp::MoveImport::preflight(&importer, &archive)
             .await
@@ -1811,6 +1854,7 @@ mod tests {
             machine_id: "machine-b".into(),
             paired: Vec::new(),
             replace_local,
+            bot: Some(ferryx_hub::supervisor_home::SupervisorId::default()),
         };
 
         let error = cp::MoveImport::preflight(&move_into(false), &exported)

@@ -60,6 +60,30 @@ fn default_supervisor_id() -> String {
     ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID.to_owned()
 }
 
+/// Shared serde deserializer for required wire `supervisorId` fields: refuses `null`,
+/// non-strings, malformed bot ids, and over-long (> 32 char) ids.
+pub(crate) fn deserialize_supervisor_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use ferryx_hub::supervisor_home::SupervisorId;
+    let raw = String::deserialize(deserializer)?;
+    let parsed = SupervisorId::parse(&raw).map_err(serde::de::Error::custom)?;
+    Ok(parsed.as_str().to_owned())
+}
+
+/// Shared serde deserializer for optional wire `supervisorId` fields (`#[serde(default)]`
+/// handles absence as `None`, meaning `default`; any present value — including `null` — must be
+/// a valid bot id string).
+pub(crate) fn deserialize_optional_supervisor_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_supervisor_id(deserializer).map(Some)
+}
+
 /// One supervisor lease fence, the relay account user id it was issued for and the bot whose
 /// lease it is (`default` when the wire names none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +91,10 @@ fn default_supervisor_id() -> String {
 pub struct SupervisorFence {
     pub account: String,
     pub fence: u64,
-    #[serde(default = "default_supervisor_id")]
+    #[serde(
+        default = "default_supervisor_id",
+        deserialize_with = "deserialize_supervisor_id"
+    )]
     pub supervisor_id: String,
 }
 
@@ -118,24 +145,22 @@ impl SupervisorFence {
         account: Option<String>,
         supervisor_id: Option<String>,
     ) -> Result<Option<Self>, FenceRefusal> {
+        let supervisor_id = match supervisor_id {
+            None => None,
+            Some(raw) => Some(
+                ferryx_hub::supervisor_home::SupervisorId::parse(&raw)
+                    .map_err(|_| FenceRefusal::Invalid("supervisorId is not a supervisor bot id"))?
+                    .as_str()
+                    .to_owned(),
+            ),
+        };
         match (fence, account) {
             (None, None) => Ok(None),
-            (Some(fence), Some(account)) if !account.trim().is_empty() => {
-                let supervisor_id = match supervisor_id {
-                    None => default_supervisor_id(),
-                    Some(raw) => ferryx_hub::supervisor_home::SupervisorId::parse(&raw)
-                        .map_err(|_| {
-                            FenceRefusal::Invalid("supervisorId is not a supervisor bot id")
-                        })?
-                        .as_str()
-                        .to_owned(),
-                };
-                Ok(Some(Self {
-                    account: account.trim().to_owned(),
-                    fence,
-                    supervisor_id,
-                }))
-            }
+            (Some(fence), Some(account)) if !account.trim().is_empty() => Ok(Some(Self {
+                account: account.trim().to_owned(),
+                fence,
+                supervisor_id: supervisor_id.unwrap_or_else(default_supervisor_id),
+            })),
             _ => Err(FenceRefusal::Invalid(
                 "a supervisor fence needs both supervisorFence and supervisorAccount",
             )),
@@ -924,5 +949,39 @@ mod tests {
             wire(Some(fence("acct", 9).for_bot("work"))),
             (Some(9), Some("acct".into()), Some("work".into()))
         );
+    }
+
+    #[test]
+    fn supervisor_fence_wire_rejects_null_non_string_malformed_and_overlong_ids() {
+        let overlong = "a".repeat(33);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
+        ] {
+            let payload = serde_json::json!({
+                "account": "acct",
+                "fence": 4,
+                "supervisorId": bad,
+            });
+            assert!(
+                serde_json::from_value::<SupervisorFence>(payload).is_err(),
+                "SupervisorFence must refuse supervisorId {bad}"
+            );
+        }
+        let ok: SupervisorFence = serde_json::from_value(serde_json::json!({
+            "account": "acct",
+            "fence": 4,
+            "supervisorId": "work",
+        }))
+        .unwrap();
+        assert_eq!(ok.supervisor_id, "work");
     }
 }

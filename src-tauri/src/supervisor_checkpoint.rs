@@ -75,10 +75,16 @@ pub fn supervisor_conversation_provider() -> Option<ferryx_hub::checkpoint::Prov
     })
 }
 
-/// The hosted bot's checkpoint store ([`checkpoint_dir_for`]), `None` when the data dir
+/// The hosted bot's checkpoint store ([`checkpoint_dir_for`]), `None` when the hosted bot
+/// has not been resolved, this machine hosts no bot, settings are unreadable, or the data dir
 /// cannot be resolved.
 pub fn checkpoint_dir() -> Option<PathBuf> {
-    checkpoint_dir_for(&crate::hub_runtime::hosted_bot())
+    checkpoint_dir_with(crate::remote::auth::canonical_remote_dir().as_deref())
+}
+
+pub(crate) fn checkpoint_dir_with(remote_dir: Option<&Path>) -> Option<PathBuf> {
+    let bot = crate::hub_runtime::hosted_bot()?;
+    remote_dir.map(|dir| dir.join(checkpoint_dir_name(&bot)))
 }
 
 /// Bot `bot`'s checkpoint store: `<data>/supervisor-checkpoint` for `default` (unchanged),

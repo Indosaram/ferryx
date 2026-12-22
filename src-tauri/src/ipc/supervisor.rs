@@ -734,13 +734,13 @@ fn team_request(
         .and_then(|value| value.as_str().map(str::to_string));
     let supervisor_id = match fields.remove("supervisorId") {
         None => None,
-        Some(serde_json::Value::String(id)) => Some(id),
-        Some(_) => {
-            return Err(IpcError::new(
-                IpcErrorCode::InvalidArgument,
-                "supervisorId must be a string",
-            ))
-        }
+        Some(value) => crate::agent_control::fence::deserialize_optional_supervisor_id(value)
+            .map_err(|error| {
+                IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    format!("invalid supervisorId: {error}"),
+                )
+            })?,
     };
     fields.insert("op".into(), serde_json::json!(op_name));
     let request = match serde_json::from_value::<AgentControlOp>(body) {
@@ -1250,10 +1250,18 @@ mod tests {
             let error = team_request("triage", triage(bad), "studio").unwrap_err();
             assert_eq!(error.code, IpcErrorCode::InvalidArgument);
         }
+        let overlong = "a".repeat(33);
         for bad in [
+            serde_json::json!(null),
             serde_json::json!(123),
             serde_json::json!(true),
             serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
         ] {
             let body = serde_json::json!({
                 "requestId": "r-bad-bot",

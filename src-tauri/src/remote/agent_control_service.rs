@@ -4040,7 +4040,10 @@ pub(crate) struct FenceBody {
     account: String,
     fence: u64,
     /// The bot whose lease raised the fence; absent = `default` (an older holder).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 
@@ -4296,7 +4299,10 @@ pub(crate) struct SendBody {
     #[serde(default)]
     supervisor_account: Option<String>,
     /// The bot whose lease issued the fence; absent = `default`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 
@@ -4313,7 +4319,10 @@ pub(crate) struct AnswerBody {
     #[serde(default)]
     supervisor_account: Option<String>,
     /// The bot whose lease issued the fence; absent = `default`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 
@@ -4327,7 +4336,10 @@ pub(crate) struct StopBody {
     #[serde(default)]
     supervisor_account: Option<String>,
     /// The bot whose lease issued the fence; absent = `default`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 
@@ -4535,12 +4547,16 @@ pub(crate) async fn http_team(
         .and_then(|value| value.as_str().map(str::to_string));
     let supervisor_id = match fields.remove("supervisorId") {
         None => None,
-        Some(serde_json::Value::String(id)) => Some(id),
-        Some(_) => {
-            return reference_chat_error(
-                ScopeErrorCode::InvalidRequest,
-                "supervisorId must be a string",
-            )
+        Some(value) => {
+            match crate::agent_control::fence::deserialize_optional_supervisor_id(value) {
+                Ok(id) => id,
+                Err(error) => {
+                    return reference_chat_error(
+                        ScopeErrorCode::InvalidRequest,
+                        format!("invalid supervisorId: {error}"),
+                    )
+                }
+            }
         }
     };
     fields.insert("op".into(), serde_json::json!(op_name));
@@ -4626,7 +4642,10 @@ pub(crate) struct SpawnBody {
     #[serde(default)]
     supervisor_account: Option<String>,
     /// The bot whose lease issued the fence; absent = `default`.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
     supervisor_id: Option<String>,
 }
 
@@ -4715,7 +4734,7 @@ pub(crate) async fn http_stop(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
-    body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
@@ -4732,11 +4751,20 @@ async fn stop_session(
     device: &DeviceInfo,
     host_id: Option<String>,
     session_id: String,
-    body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
+    body: axum::body::Bytes,
 ) -> Response {
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(_) => StopBody::default(),
+    let body = if body.is_empty() {
+        StopBody::default()
+    } else {
+        match serde_json::from_slice::<StopBody>(&body) {
+            Ok(body) => body,
+            Err(_) => {
+                return reference_chat_error(
+                    ScopeErrorCode::InvalidRequest,
+                    "the stop body is not readable",
+                )
+            }
+        }
     };
     let op = AgentControlOp::Stop {
         session_id,
@@ -4933,7 +4961,7 @@ pub(crate) async fn http_session_ref_stop(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_ref): AxumPath<String>,
-    body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
@@ -8481,10 +8509,18 @@ mod tests {
             header::AUTHORIZATION,
             format!("Bearer {token}").parse().expect("header"),
         );
+        let overlong = "a".repeat(33);
         for bad in [
+            serde_json::json!(null),
             serde_json::json!(123),
             serde_json::json!(true),
             serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
         ] {
             let response = http_team(
                 State(Arc::clone(&state)),
@@ -10013,5 +10049,216 @@ mod tests {
         .await;
         finish(&server, outcome).await;
         drop(root_dir);
+    }
+
+    #[test]
+    fn every_agent_control_http_body_enforces_one_supervisor_id_wire_rule() {
+        let overlong = "a".repeat(33);
+        let bad_ids = [
+            serde_json::json!(null),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
+        ];
+
+        assert_eq!(
+            serde_json::from_value::<FenceBody>(serde_json::json!({"account": "a", "fence": 1}))
+                .unwrap()
+                .supervisor_id,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<SendBody>(serde_json::json!({"text": "hi"}))
+                .unwrap()
+                .supervisor_id,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<AnswerBody>(serde_json::json!({
+                "promptId": "p1",
+                "screenRevision": "r1",
+                "answer": { "optionIndex": 0 }
+            }))
+            .unwrap()
+            .supervisor_id,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<StopBody>(serde_json::json!({}))
+                .unwrap()
+                .supervisor_id,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<SpawnBody>(serde_json::json!({
+                "agent": "codex",
+                "cwd": "/tmp",
+                "requestId": "req-1"
+            }))
+            .unwrap()
+            .supervisor_id,
+            None
+        );
+
+        assert_eq!(
+            serde_json::from_value::<StopBody>(serde_json::json!({"supervisorId": "work"}))
+                .unwrap()
+                .supervisor_id
+                .as_deref(),
+            Some("work")
+        );
+
+        for bad in &bad_ids {
+            assert!(
+                serde_json::from_value::<FenceBody>(serde_json::json!({
+                    "account": "a",
+                    "fence": 1,
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "FenceBody must refuse {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SendBody>(serde_json::json!({
+                    "text": "hi",
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "SendBody must refuse {bad}"
+            );
+            assert!(
+                serde_json::from_value::<AnswerBody>(serde_json::json!({
+                    "promptId": "p1",
+                    "screenRevision": "r1",
+                    "answer": { "optionIndex": 0 },
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "AnswerBody must refuse {bad}"
+            );
+            assert!(
+                serde_json::from_value::<StopBody>(serde_json::json!({
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "StopBody must refuse {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SpawnBody>(serde_json::json!({
+                    "agent": "codex",
+                    "cwd": "/tmp",
+                    "requestId": "req-1",
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "SpawnBody must refuse {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_stop_with_invalid_body_stops_nothing_and_empty_body_still_works() {
+        let session_id = "agent-control-stop-invalid-body";
+        let (backend, state) = pane(session_id, CLAUDE_APPROVAL);
+        state
+            .set_agent_control(true, Vec::new())
+            .expect("enable in memory");
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(
+                crate::remote::auth::DevicePermission::Control,
+                crate::remote::auth::DeviceAccessScope::Machine,
+            )
+            .expect("machine control pin");
+        let (token, device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "hub")
+            .expect("exchange");
+        state.agent_control_policy.restrict_to([device.id]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = crate::remote::server::create_remote_router(Arc::clone(&state));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let invalid_bodies = [
+            "not json".to_owned(),
+            r#"{"supervisorId":null}"#.to_owned(),
+            r#"{"supervisorId":123}"#.to_owned(),
+            r#"{"supervisorId":true}"#.to_owned(),
+            r#"{"supervisorId":[]}"#.to_owned(),
+            format!(r#"{{"supervisorId":"{}"}}"#, "a".repeat(33)),
+            r#"{"supervisorFence":"bad"}"#.to_owned(),
+        ];
+
+        for route in [
+            format!("http://{addr}/api/v1/agent-control/sessions/{session_id}/stop"),
+            format!("http://{addr}/api/v1/sessions/local:{session_id}/stop"),
+        ] {
+            for raw in &invalid_bodies {
+                let response = client
+                    .post(&route)
+                    .bearer_auth(&token)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(raw.clone())
+                    .send()
+                    .await
+                    .expect("stop response");
+                assert_eq!(response.status().as_u16(), 400, "{route} body={raw}");
+                let body: serde_json::Value = response.json().await.expect("json");
+                assert_eq!(
+                    body["error"]["code"], "INVALID_REQUEST",
+                    "{route} body={raw} -> {body}"
+                );
+                assert_eq!(
+                    backend
+                        .write_attempts
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "invalid stop body must stop nothing"
+                );
+            }
+        }
+
+        // Empty body still works on both routes.
+        for (expected_writes, route) in [
+            (
+                1,
+                format!("http://{addr}/api/v1/agent-control/sessions/{session_id}/stop"),
+            ),
+            (
+                2,
+                format!("http://{addr}/api/v1/sessions/local:{session_id}/stop"),
+            ),
+        ] {
+            let response = client
+                .post(&route)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("empty stop response");
+            assert_eq!(response.status().as_u16(), 200, "{route}");
+            assert_eq!(
+                backend
+                    .write_attempts
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                expected_writes,
+                "{route} empty body must still stop"
+            );
+        }
+
+        server.abort();
     }
 }
