@@ -2,13 +2,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
-import { BROWSER_SHORTCUT_EVENT, type DownloadRecord } from "../lib/browserTauri";
+import { BROWSER_SHORTCUT_EVENT, type BrowserShortcutAction, type DownloadRecord } from "../lib/browserTauri";
 import { saveBrowserSettings } from "../lib/browserSettings";
 import { BrowserPane } from "./BrowserPane";
 import { BROWSER_MODE_SHORTCUT_EVENT } from "./browser/maho/browserModeShortcutEvent";
 
 const callbackState = vi.hoisted(() => ({
-  shortcutListeners: new Set<(payload: { browserId: string; action: "focus-address" | "reload" | "back" | "forward" | "find" }) => void>(),
+  shortcutListeners: new Set<(payload: { browserId: string; action: BrowserShortcutAction }) => void>(),
   download: null as null | ((payload: { browserId: string; targetUrl: string; requiresConfirmation?: boolean }) => void),
 }));
 
@@ -34,7 +34,7 @@ const browserMocks = vi.hoisted(() => ({
   getBrowserState: vi.fn(),
   setBrowserBounds: vi.fn(async () => undefined),
   setBrowserVisible: vi.fn(async () => undefined),
-  onBrowserShortcutRequested: vi.fn(async (listener: (payload: { browserId: string; action: "focus-address" | "reload" | "back" | "forward" | "find" }) => void) => {
+  onBrowserShortcutRequested: vi.fn(async (listener: (payload: { browserId: string; action: BrowserShortcutAction }) => void) => {
     callbackState.shortcutListeners.add(listener);
     return () => { callbackState.shortcutListeners.delete(listener); };
   }),
@@ -100,6 +100,11 @@ const baseTab: BrowserTab = {
 };
 
 afterEach(cleanup);
+
+/** A native page chord reaches every subscriber, as the host event does. */
+function emitShortcut(action: BrowserShortcutAction) {
+  for (const listener of callbackState.shortcutListeners) listener({ browserId: "browser-1", action });
+}
 
 beforeEach(() => {
   callbackState.shortcutListeners.clear();
@@ -405,9 +410,9 @@ describe("BrowserPane parity affordances", () => {
     const onModeShortcut = (event: Event) => modeEvents.push((event as CustomEvent).detail);
     window.addEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
     render(<BrowserPane tab={baseTab} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={vi.fn()} />);
-    await waitFor(() => expect(callbackState.shortcut).not.toBeNull());
+    await waitFor(() => expect(callbackState.shortcutListeners.size).toBeGreaterThan(0));
 
-    act(() => callbackState.shortcut?.({ browserId: "browser-1", action: "focus-address" }));
+    act(() => emitShortcut("focus-address"));
 
     expect(modeEvents).toEqual([]);
     window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
@@ -416,12 +421,13 @@ describe("BrowserPane parity affordances", () => {
   it("bookmarks the page from page-focused Mod+D when the pane has no Ferryx toolbar", async () => {
     bookmarkMocks.addBookmark.mockClear();
     render(<BrowserPane tab={{ ...baseTab, title: "Page" }} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={vi.fn()} />);
-    await waitFor(() => expect(callbackState.shortcut).not.toBeNull());
+    await waitFor(() => expect(callbackState.shortcutListeners.size).toBeGreaterThan(0));
 
     await act(async () => {
-      callbackState.shortcut?.({ browserId: "browser-1", action: "bookmark-page" as "find" });
+      emitShortcut("bookmark-page");
     });
 
+    expect(bookmarkMocks.addBookmark).toHaveBeenCalledTimes(1);
     expect(bookmarkMocks.addBookmark).toHaveBeenCalledWith("Page", "https://example.com/page");
   });
 
@@ -431,15 +437,16 @@ describe("BrowserPane parity affordances", () => {
     const onModeShortcut = (event: Event) => modeEvents.push((event as CustomEvent).detail);
     window.addEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
     render(<BrowserPane tab={baseTab} onNavigate={vi.fn()} onReload={vi.fn()} />);
-    await waitFor(() => expect(callbackState.shortcut).not.toBeNull());
+    await waitFor(() => expect(callbackState.shortcutListeners.size).toBeGreaterThan(0));
 
     await act(async () => {
-      callbackState.shortcut?.({ browserId: "browser-1", action: "focus-address" });
-      callbackState.shortcut?.({ browserId: "browser-1", action: "bookmark-page" as "find" });
+      emitShortcut("focus-address");
+      emitShortcut("bookmark-page");
     });
 
     expect(modeEvents).toEqual([]);
-    expect(bookmarkMocks.addBookmark).not.toHaveBeenCalled();
+    // Once, by the toolbar: a second call would be the pane answering the chord too.
+    expect(bookmarkMocks.addBookmark).toHaveBeenCalledTimes(1);
     window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, onModeShortcut);
   });
 

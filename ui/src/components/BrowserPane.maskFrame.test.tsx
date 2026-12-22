@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
 import { resetNativeTerminalVisibilityForTests } from "../lib/nativeTerminalVisibility";
-import { browserStore } from "../state/browserStore";
+import { browserStore, createDefaultBrowserState } from "../state/browserStore";
 import { BrowserPane } from "./BrowserPane";
 
 const eventMocks = vi.hoisted(() => ({
@@ -90,9 +90,10 @@ function appendToast(overlayRects: WeakMap<Element, DOMRect>, rect: DOMRect): HT
 
 describe("BrowserPane masked still frame fallback", () => {
   beforeEach(() => {
+    browserStore.setState(() => createDefaultBrowserState());
+    // Cleared after the store reset, which persists: the private-tab test expects empty storage.
     window.localStorage.clear();
     window.sessionStorage.clear();
-    browserStore.setState((prev) => ({ ...prev, tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} }));
     resetNativeTerminalVisibilityForTests();
     browserMocks.setBrowserBounds.mockReset().mockResolvedValue(undefined);
     browserMocks.setBrowserVisible.mockReset().mockResolvedValue(undefined);

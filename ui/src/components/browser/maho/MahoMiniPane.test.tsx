@@ -120,6 +120,21 @@ describe("MahoMiniPane", () => {
     expect(screen.getByTestId("maho-mini-space-chip")).toHaveTextContent("Personal");
   });
 
+  it("keeps the bar's room for the host: the shortcut lives in the tooltip, not as bar text", () => {
+    const store = makeStore();
+    seed(store, "mini-1", "https://example.com/docs");
+    expect(store.setMini("mini-1").ok).toBe(true);
+
+    render(<MahoMiniPane store={store} scheme="dark" onDestroyMiniSession={vi.fn()} />);
+
+    const promote = screen.getByRole("button", { name: "Open in Personal" });
+    expect(promote.querySelector("kbd")).toBeNull();
+    expect(promote.getAttribute("aria-keyshortcuts")).toMatch(/^(Meta|Control)\+O$/);
+    expect(promote.getAttribute("title")).toMatch(/\((⌘O|Ctrl\+O)\)$/);
+    // The Space name is its own element, so the stylesheet can collapse the chip to its icon.
+    expect(screen.getByTestId("maho-mini-space-chip").querySelector(".maho-mini-space-name")).toHaveTextContent("Personal");
+  });
+
   it("replaces a single slot and destroys the previous transient session", () => {
     const store = makeStore();
     seed(store, "mini-1");
@@ -626,9 +641,9 @@ describe("MahoMiniPane as Peek's card", () => {
     fireEvent.keyDown(window, { key: "]", metaKey: true });
     expect(vi.mocked(reloadBrowser)).not.toHaveBeenCalled();
 
-    lastBrowserPaneOnReload?.({ hard: true });
+    lastBrowserPaneOnReload?.({ ignoreCache: true });
     expect(vi.mocked(reloadBrowser)).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(reloadBrowser)).toHaveBeenCalledWith("mini-1", { hard: true });
+    expect(vi.mocked(reloadBrowser)).toHaveBeenCalledWith("mini-1", { ignoreCache: true });
   });
 
   it("offsets docked mini by rightOffset and keeps dragged mini out of the agent panel and reachable on 900px windows", () => {
@@ -683,6 +698,6 @@ describe("MahoMiniPane as Peek's card", () => {
 
     lastBrowserPaneOnReload?.();
     await vi.waitFor(() => expect(vi.mocked(toast.error)).toHaveBeenCalledTimes(1));
-    expect(vi.mocked(toast.error)).toHaveBeenCalledWith("Reload failed", { description: "mini-reload-boom" });
+    expect(vi.mocked(toast.error)).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
   });
 });

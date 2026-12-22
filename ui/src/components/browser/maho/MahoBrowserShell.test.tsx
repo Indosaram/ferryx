@@ -28,6 +28,9 @@ vi.mock("./BrowserModeCanvas", () => ({
     return null;
   },
 }));
+// The mini card mounts a real `BrowserPane` otherwise; these cases are about the shell around it,
+// and the pane's own suite covers the native page surface.
+vi.mock("../../BrowserPane", () => ({ BrowserPane: () => null }));
 vi.mock("./MahoBrowserSidebar", () => ({
   MahoBrowserSidebar: (props: Record<string, unknown>) => {
     shellCaptured.sidebarProps = props;
@@ -902,7 +905,11 @@ describe("Maho browser shell parity wiring", () => {
         fireEvent.change(input, { target: { value: `>${name}` } });
         expect(screen.queryByRole("option", { name: new RegExp(`^${name}$`, "i") })).toBeNull();
       }
+      // The first Escape clears the command query, the second closes the bar: each check opens it
+      // afresh, which is when the shell re-reads the page's DOM.
       fireEvent.keyDown(input, { key: "Escape" });
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(screen.queryByRole("combobox")).toBeNull();
     };
     const pageCommands = ["Find in page", "Pick element", "Bookmark page", "Zoom in", "Zoom out", "Reset zoom", "Print page", "Developer Tools"];
 
@@ -958,6 +965,8 @@ describe("Maho browser shell parity wiring", () => {
         fakePane.setAttribute("data-browser-id", "tab-1");
       });
       await vi.waitFor(() => expect(host.invoke).toHaveBeenCalledWith("cmd_browser_snapshot_capability", { browserId: "tab-1" }));
+      // Let the capability answer reach the shell's state.
+      await act(async () => {});
       shortcut("command-bar");
       const input = screen.getByRole("combobox");
       fireEvent.change(input, { target: { value: ">Find in page" } });

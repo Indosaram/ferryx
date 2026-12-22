@@ -1016,7 +1016,6 @@ fn macos_focused_browser_guest(
     manager: &browser::BrowserManager,
     event: &objc2_app_kit::NSEvent,
 ) -> Option<String> {
-    use objc2::rc::Retained;
     use objc2_app_kit::NSView;
 
     if !manager.has_guest_views() {
@@ -1025,9 +1024,18 @@ fn macos_focused_browser_guest(
     let mtm = objc2::MainThreadMarker::new()?;
     let window = event.window(mtm)?;
     let responder = window.firstResponder()?;
-    let mut view: Option<Retained<NSView>> = responder.downcast::<NSView>().ok();
+    macos_browser_guest_containing(manager, responder.downcast::<NSView>().ok())
+}
+
+/// The browser whose guest WKWebView is `view` or one of its ancestors.
+#[cfg(target_os = "macos")]
+fn macos_browser_guest_containing(
+    manager: &browser::BrowserManager,
+    view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
+) -> Option<String> {
+    let mut view = view;
     while let Some(current) = view {
-        let ptr = Retained::as_ptr(&current) as usize;
+        let ptr = objc2::rc::Retained::as_ptr(&current) as usize;
         if let Some(browser_id) = manager.browser_for_guest_view(ptr) {
             return Some(browser_id);
         }
@@ -1044,29 +1052,18 @@ fn macos_hit_browser_guest(
     ns_window: &objc2_app_kit::NSWindow,
     event: &objc2_app_kit::NSEvent,
 ) -> Option<String> {
-    use objc2::rc::Retained;
-    use objc2_app_kit::NSView;
-
     if !manager.has_guest_views() {
         return None;
     }
     let content_view = ns_window.contentView()?;
     // `hitTest:` takes a point in the receiver's superview coordinate space.
-    let point = if let Some(superview) = content_view.superview() {
+    // SAFETY: the superview is retained by the returned `Retained` while it is used here.
+    let point = if let Some(superview) = unsafe { content_view.superview() } {
         superview.convertPoint_fromView(event.locationInWindow(), None)
     } else {
         event.locationInWindow()
     };
-    let mut view: Option<Retained<NSView>> = content_view.hitTest(point);
-    while let Some(current) = view {
-        let ptr = Retained::as_ptr(&current) as usize;
-        if let Some(browser_id) = manager.browser_for_guest_view(ptr) {
-            return Some(browser_id);
-        }
-        // SAFETY: the superview is retained by the returned `Retained` for this iteration.
-        view = unsafe { current.superview() };
-    }
-    None
+    macos_browser_guest_containing(manager, content_view.hitTest(point))
 }
 
 /// Whether the key window's first responder (WKWebView's content view in a guest) is
@@ -1695,6 +1692,9 @@ fn install_macos_browser_focus_monitor<R: tauri::Runtime>(
                     if let Some(browser_id) =
                         macos_hit_browser_guest(&browser_manager, ns_window, event)
                     {
+                        // A mouse press is the user's own, never the echo of a programmatic focus.
+                        browser_manager
+                            .end_programmatic_page_focus(Some(window.label()), &browser_id);
                         crate::ipc::browser::note_user_page_focused(
                             &app_handle,
                             &browser_manager,

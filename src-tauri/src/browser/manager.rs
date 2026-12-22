@@ -1789,6 +1789,15 @@ impl BrowserManager {
         }
     }
 
+    /// Drops a pending programmatic-focus window for `browser_id`, for a source that knows the
+    /// focus change comes from the user (a mouse press seen by the app).
+    pub fn end_programmatic_page_focus(&self, window_label: Option<&str>, browser_id: &str) {
+        let mut bridge = self.bridge.lock();
+        if let Some(entry) = bridge.page_focus.get_mut(window_label.unwrap_or_default()) {
+            entry.suppressed_until.remove(browser_id);
+        }
+    }
+
     /// Records that native focus entered `browser_id` in `window_label`. Returns `true` only on
     /// an actual change that is not suppressed by a recent programmatic focus.
     pub fn record_user_page_focus(&self, window_label: Option<&str>, browser_id: &str) -> bool {
@@ -3427,6 +3436,19 @@ mod tests {
         assert!(!manager.record_user_page_focus_at(
             Some("main"),
             "page-a",
+            start + Duration::from_millis(100)
+        ));
+        // A mouse press inside a page that was just shown is the user's and is not swallowed.
+        manager.begin_programmatic_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(340),
+            false,
+        );
+        manager.end_programmatic_page_focus(Some("main"), "page-b");
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
             start + Duration::from_millis(100)
         ));
         // Secondary window state stays isolated from main.

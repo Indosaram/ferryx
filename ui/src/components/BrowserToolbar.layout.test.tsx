@@ -51,7 +51,7 @@ class CapturingResizeObserver {
   disconnect() {}
 }
 
-function renderToolbar(width: number, props: Partial<BrowserTab> = {}, openTabs?: Array<{ browserId: string; url: string; title?: string }>) {
+function renderToolbar(width: number, props: Partial<BrowserTab> = {}, openTabs?: Array<{ browserId: string; url: string; title: string | null }>) {
   toolbarWidth = width;
   return render(<BrowserToolbar tab={{ ...tab, ...props }} openTabs={openTabs} onNavigate={vi.fn()} onReload={vi.fn()} />);
 }

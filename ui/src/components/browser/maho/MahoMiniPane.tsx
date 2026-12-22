@@ -20,7 +20,7 @@
 // hands the native surface over without a reload.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
-import { Check, ChevronDown, ChevronUp, Globe, Link, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, ChevronUp, Globe, Link, X } from "lucide-react";
 
 import {
   browserStore,
@@ -486,8 +486,9 @@ export function MahoMiniPane({
       aria-hidden={visible ? undefined : true}
       style={cardStyle}
     >
-      {/* One row, Maho Mini's own order: `[Space chip | centered host | copy] [Open in <Space>
-          ⌘O | Space selector] [x]`. The row is the card's drag handle. */}
+      {/* One row, Maho Mini's own order: `[Space chip | centered host | copy] [Open in <Space> |
+          Space selector] [x]`. The row is the card's drag handle. The host comes first: a narrow
+          card collapses the chip and the button (maho.css) before it truncates the address. */}
       <div
         className="maho-mini-bar"
         role="toolbar"
@@ -502,7 +503,7 @@ export function MahoMiniPane({
           title={`Space: ${chosenSpace?.name ?? ""}`}
         >
           <Globe className="size-3.5 shrink-0" style={{ color: chosenSpace?.color }} aria-hidden="true" />
-          <span className="truncate">{chosenSpace?.name ?? "Space"}</span>
+          <span className="maho-mini-space-name truncate">{chosenSpace?.name ?? "Space"}</span>
         </span>
         <input
           ref={addressRef}
@@ -545,10 +546,11 @@ export function MahoMiniPane({
           className="maho-mini-promote"
           aria-label={`Open in ${chosenSpace?.name ?? "Space"}`}
           title={`Open in ${chosenSpace?.name ?? "Space"} (${shortcutLabel})`}
+          aria-keyshortcuts={isMacShortcutPlatform() ? "Meta+O" : "Control+O"}
           onClick={promote}
         >
-          <span className="max-w-28 truncate">Open in {chosenSpace?.name ?? "Space"}</span>
-          <kbd>{shortcutLabel}</kbd>
+          <span className="maho-mini-promote-label max-w-28 truncate">Open in {chosenSpace?.name ?? "Space"}</span>
+          <ArrowUpRight className="maho-mini-promote-icon size-3.5 shrink-0" aria-hidden="true" />
         </button>
         <label className="maho-mini-choose">
         <ChevronDown aria-hidden="true" />

@@ -138,8 +138,8 @@ function pickBestClaim(claims: OwnerState[]): OwnerState | null {
  *
  * Several panes can render the same `browserId` over a session (a worktree split, then browser
  * fullscreen, then the transient mini pane). The native webview is one OS surface, so exactly one
- * of them may move and reveal it: whichever claimed last, and once it leaves, the pane that still
- * holds a claim (see `release`). Every geometry request also carries a
+ * of them may move and reveal it: the visible claim with the highest priority, the latest one on a
+ * tie. Once it leaves, the best remaining claim takes over (see `release`). Every geometry request also carries a
  * per-browser monotonic sequence, so an acknowledgement that arrives after a newer request (or
  * from a surface that already lost ownership) is dropped instead of revealing the webview at a
  * stale frame.

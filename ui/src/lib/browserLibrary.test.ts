@@ -2,7 +2,12 @@ import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
-const listen = vi.hoisted(() => vi.fn(async () => () => {}));
+const listen = vi.hoisted(() =>
+  vi.fn(
+    async (_event: string, _listener: (event: { payload: { kind: "bookmarks" | "history" } }) => void): Promise<() => void> =>
+      () => {},
+  ),
+);
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen }));
 
@@ -181,8 +186,9 @@ describe("useBookmarks", () => {
   });
 
   it("ignores bookmark-changed events received after unmount while listener cleanup is pending", async () => {
-    let capturedListener: ((event: { payload: { kind: "bookmarks" | "history" } }) => void) | null = null;
-    let resolveListen: ((cleanup: () => void) => void) | null = null;
+    // Asserted, not annotated: assignments inside the mock are invisible to narrowing.
+    let capturedListener = null as ((event: { payload: { kind: "bookmarks" | "history" } }) => void) | null;
+    let resolveListen = null as ((cleanup: () => void) => void) | null;
     const unlisten = vi.fn();
     listen.mockImplementation((_event: string, listener: (event: { payload: { kind: "bookmarks" | "history" } }) => void) => {
       capturedListener = listener;

@@ -7,9 +7,9 @@ import { browserViewportCoordinator } from "../lib/browserViewportCoordinator";
 import { parseDagRunSnapshot } from "../lib/dagTypes";
 import { ADVANCED_FEATURES_STORAGE_KEY, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import type { TerminalSession, Worktree } from "../lib/types";
-import { browserStore } from "../state/browserStore";
+import { browserStore, createDefaultBrowserState } from "../state/browserStore";
 import { dagStore } from "../state/dagStore";
-import { clearWorkspaceSnapshots, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
+import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import { EmptyWorkspaceView } from "./EmptyWorkspaceView";
 import { SettingsDialog } from "./SettingsDialog";
 import { Sidebar } from "./Sidebar";
@@ -184,9 +184,9 @@ const ALL_ENTRIES = {
 
 beforeEach(() => {
   localStorage.clear();
-  browserStore.setState((prev) => ({ ...prev, tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} }));
+  browserStore.setState(() => createDefaultBrowserState());
   browserViewportCoordinator.reset();
-  clearWorkspaceSnapshots();
+  clearWorkspaceSnapshot();
   setAdvancedFeaturesFallbackForTests(null);
   native.getTerminalPreferences.mockResolvedValue({
     fontFamily: "Noto Sans KR",
@@ -203,9 +203,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  browserStore.setState((prev) => ({ ...prev, tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} }));
+  browserStore.setState(() => createDefaultBrowserState());
   browserViewportCoordinator.reset();
-  clearWorkspaceSnapshots();
+  clearWorkspaceSnapshot();
   dagStore.reset();
   localStorage.clear();
 });
@@ -267,27 +267,31 @@ describe("advanced features progressive disclosure", () => {
   it("keeps Settings > Browser reachable when an open browser exists or settings opens to Browser directly", () => {
     expect(loadAdvancedFeatures()).toBe(false);
 
-    browserStore.setState({
+    browserStore.setState((prev) => ({
+      ...prev,
       tabs: {
         "b-open": {
           browserId: "b-open",
+          spaceId: prev.activeSpaceId,
+          section: "today",
+          order: 0,
+          lastActiveAt: 0,
           url: "https://example.com",
           title: "Example",
           profileId: "default",
-          loading: false,
-          canGoBack: false,
-          canGoForward: false,
         },
       },
-      activeTabId: "b-open",
-    });
+      activeBrowserIdBySpace: { [prev.activeSpaceId]: "b-open" },
+    }));
 
     const { unmount } = render(<SettingsDialog open onClose={vi.fn()} />);
     expect(settingsSections()).toContain("Browser");
     unmount();
 
-    browserStore.setState({ tabs: {}, activeTabId: null, miniBrowserId: null, splitAttachments: {} });
+    browserStore.setState(() => createDefaultBrowserState());
     setWorkspaceSnapshot("ws-browser", {
+      worktrees: [],
+      activeWorktreePath: null,
       layout: {
         tabs: [
           {
@@ -304,15 +308,16 @@ describe("advanced features progressive disclosure", () => {
         activeTabId: "tab-browser",
         layoutsByTabId: {},
       },
-      sessions: [],
-      pendingTerminalSessions: [],
+      sessions: {},
+      unreadTabIds: {},
+      unreadWorktreePaths: {},
     });
 
     const second = render(<SettingsDialog open onClose={vi.fn()} />);
     expect(settingsSections()).toContain("Browser");
     second.unmount();
 
-    clearWorkspaceSnapshots();
+    clearWorkspaceSnapshot();
     const third = render(<SettingsDialog open onClose={vi.fn()} hasActiveWorkspaceBrowser />);
     expect(settingsSections()).toContain("Browser");
     third.unmount();

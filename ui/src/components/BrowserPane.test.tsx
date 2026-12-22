@@ -35,7 +35,9 @@ const browserMocks = vi.hoisted(() => ({
   })),
   setBrowserBounds: vi.fn(async () => undefined),
   setBrowserVisible: vi.fn(async () => undefined),
-  onBrowserShortcutRequested: vi.fn(async () => () => undefined),
+  onBrowserShortcutRequested: vi.fn(
+    async (_listener: (payload: { browserId: string; action: string }) => void) => () => undefined,
+  ),
   onBrowserDownloadRequested: vi.fn(async () => () => undefined),
   onBrowserChallenge: vi.fn(async () => () => undefined),
   onBrowserChallengeClosed: vi.fn(async () => () => undefined),
@@ -240,15 +242,21 @@ describe("BrowserPane shortcuts without mounted Ferryx toolbar", () => {
   });
 
   it("handles reload, reload-hard, back, and forward once for its browserId in maho-minimal chrome", async () => {
-    let nativeListener: ((payload: { browserId: string; action: string }) => void) | undefined;
+    const nativeListeners = new Set<(payload: { browserId: string; action: string }) => void>();
     browserMocks.onBrowserShortcutRequested.mockImplementation(async (listener) => {
-      nativeListener = listener as (payload: { browserId: string; action: string }) => void;
-      return () => undefined;
+      nativeListeners.add(listener);
+      return () => {
+        nativeListeners.delete(listener);
+      };
     });
+    const emitNative = (browserId: string, action: string) =>
+      act(() => {
+        for (const listener of nativeListeners) listener({ browserId, action });
+      });
     const onReload = vi.fn();
 
     render(<BrowserPane tab={tab} chromeMode="maho-minimal" onNavigate={vi.fn()} onReload={onReload} />);
-    await waitFor(() => expect(nativeListener).toBeDefined());
+    await waitFor(() => expect(nativeListeners.size).toBeGreaterThan(0));
 
     fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "reload" } }));
     fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "reload-hard" } }));
@@ -258,17 +266,17 @@ describe("BrowserPane shortcuts without mounted Ferryx toolbar", () => {
     fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "other-browser", action: "reload" } }));
 
     expect(onReload).toHaveBeenCalledTimes(2);
-    expect(onReload).toHaveBeenNthCalledWith(1, undefined);
+    expect(onReload).toHaveBeenNthCalledWith(1);
     expect(onReload).toHaveBeenNthCalledWith(2, { ignoreCache: true });
     await waitFor(() => {
       expect(browserMocks.goBackBrowser).toHaveBeenCalledTimes(1);
       expect(browserMocks.goForwardBrowser).toHaveBeenCalledTimes(1);
     });
 
-    act(() => nativeListener?.({ browserId: "browser-1", action: "reload-hard" }));
-    act(() => nativeListener?.({ browserId: "browser-1", action: "back" }));
-    act(() => nativeListener?.({ browserId: "browser-1", action: "forward" }));
-    act(() => nativeListener?.({ browserId: "other-browser", action: "back" }));
+    emitNative("browser-1", "reload-hard");
+    emitNative("browser-1", "back");
+    emitNative("browser-1", "forward");
+    emitNative("other-browser", "back");
 
     expect(onReload).toHaveBeenCalledTimes(3);
     await waitFor(() => {
