@@ -29,6 +29,9 @@ pub struct SessionSummaryEntry {
     pub running: bool,
     pub daemon_epoch: Option<String>,
     pub incarnation: Option<String>,
+    /// See `DaemonSessionDetails::target_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_epoch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -627,6 +630,10 @@ pub struct DaemonSessionDetails {
     /// Absent from older daemons and from sessions served by a legacy peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_attachments: Option<StreamAttachmentCounts>,
+    /// For a paired proxy, the epoch of the paired machine's daemon that a pane binding carries.
+    /// The serving daemon's own epoch is a different value and changes when it is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_epoch: Option<String>,
 }
 
 /// Live attach streams of one session as counted by the daemon serving it.
@@ -711,6 +718,7 @@ impl DaemonSessionDetails {
             is_paired_proxy: None,
             generation: None,
             stream_attachments: None,
+            target_epoch: None,
         }
     }
 }
@@ -4270,6 +4278,7 @@ mod tests {
                 running: true,
                 daemon_epoch: Some("7".into()),
                 incarnation: Some("inc-1".into()),
+                target_epoch: Some("41".into()),
             },
             SessionSummaryEntry {
                 session_id: "legacy".into(),
@@ -4277,6 +4286,7 @@ mod tests {
                 running: false,
                 daemon_epoch: None,
                 incarnation: None,
+                target_epoch: None,
             },
         ];
         let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
@@ -6576,6 +6586,7 @@ mod tests {
                 is_paired_proxy: None,
                 generation: None,
                 stream_attachments: None,
+                target_epoch: None,
             },
         };
         let desc_resp_json = serde_json::to_string(&desc_resp).expect("serialize describe resp");

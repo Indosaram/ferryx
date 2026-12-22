@@ -211,10 +211,8 @@ struct Owner {
     task: tokio::task::JoinHandle<()>,
     identity: Arc<()>,
     target: crate::remote::machine_protocol::RemoteTerminalTarget,
-    /// Lifetime incarnation of this proxy actor, minted by the runtime at install time.
-    ///
-    /// Constant for as long as this actor owns the id; a replacement actor (a reattach, or a
-    /// reincarnation after the previous actor died) mints a different one.
+    /// Identity of the remote session behind this proxy (`proxy_incarnation`). A replacement actor
+    /// reports the same one; `identity` is what tells two actors of one session apart.
     incarnation: String,
     /// Live identity the actor republishes on every loop turn.
     live: Arc<Mutex<super::paired_daemon::PairedLive>>,
@@ -1077,10 +1075,10 @@ impl Runtime {
             .map_err(|code| crate::paired_host::client::ClientError::local(&code))?;
         Ok((id, Epoch(0)))
     }
-    /// Lifetime incarnation of the proxy actor that currently owns `id`.
+    /// Incarnation of the session `id`, reported by the proxy actor that currently owns it.
     ///
     /// `None` once no live actor owns the id: a session cannot be attached through a proxy that
-    /// is gone, and the next reattach installs a new incarnation the caller must re-bind to.
+    /// is gone. The next reattach installs an actor that reports the same incarnation again.
     pub fn session_incarnation(&self, id: &str) -> Option<String> {
         self.owners
             .lock()
@@ -1219,9 +1217,7 @@ impl Runtime {
         #[cfg(any(test, feature = "local-split-qa"))]
         let status_events = self.status_events.clone();
         let identity = Arc::new(());
-        // The session's lifetime incarnation, minted by this runtime: it stays constant for as
-        // long as this actor owns the id, and every replacement actor mints a different one.
-        let incarnation = uuid::Uuid::new_v4().to_string();
+        let incarnation = crate::remote::machine_protocol::proxy_incarnation(&id);
         let actor_incarnation = incarnation.clone();
         let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(PairedRecoveryOutcome {
             backend_session_id: id.clone(),
@@ -3754,7 +3750,7 @@ mod tests {
     /// The identity the attach fence proves for a paired session: minted by the runtime per
     /// actor, constant for that actor's life, and never reused by a replacement actor.
     #[tokio::test]
-    async fn paired_session_incarnation_is_stable_per_actor_and_distinct_across_reincarnation() {
+    async fn paired_session_incarnation_survives_actor_replacement_and_names_one_session() {
         let runtime = Runtime::default();
         let descriptor = Descriptor {
             host_id: "https://relay.example.com".into(),
@@ -3794,7 +3790,7 @@ mod tests {
         );
         let second = runtime
             .install(
-                Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32)))
+                Proxy::new(descriptor.clone(), Arc::new(TerminalOutputHub::new(32)))
                     .expect("proxy construction"),
             )
             .expect("install replacement proxy");
@@ -3802,10 +3798,18 @@ mod tests {
             second, first,
             "the same descriptor names the same paired session id"
         );
-        assert_ne!(
+        assert_eq!(
             runtime.session_incarnation(&second).as_deref(),
             Some(incarnation.as_str()),
-            "a replacement actor must not reuse the previous incarnation"
+            "a replacement actor serves the same remote session"
+        );
+        assert_eq!(
+            runtime
+                .retry_owned(&second, "10", &incarnation)
+                .await
+                .unwrap(),
+            RetryOwnedResult::admitted(),
+            "a binding saved under the previous actor must be admitted"
         );
     }
 
@@ -3853,6 +3857,20 @@ mod tests {
                 session_id: "cancel-session".into(),
             },
             after_sequence: None,
+
+        let mut other_session = descriptor.clone();
+        other_session.target.session_id = "another-session".into();
+        let mut other_epoch = descriptor;
+        other_epoch.target.daemon_epoch = Epoch(11);
+        for other in [other_session, other_epoch] {
+            let id = runtime
+                .install(Proxy::new(other, Arc::new(TerminalOutputHub::new(32))).unwrap())
+                .unwrap();
+            assert_ne!(
+                runtime.session_incarnation(&id).as_deref(),
+                Some(incarnation.as_str())
+            );
+        }
         };
         let id = runtime
             .install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap())

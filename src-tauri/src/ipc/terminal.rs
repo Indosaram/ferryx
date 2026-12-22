@@ -838,6 +838,9 @@ pub struct TerminalSessionSummary {
     pub daemon_epoch: Option<String>,
     #[serde(default)]
     pub incarnation: Option<String>,
+    /// See `DaemonSessionDetails::target_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_epoch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1089,6 +1092,16 @@ pub(crate) fn effective_paired_repo_root(
 /// succeed and every paired pane died at the attach fence with `SESSION_NOT_FOUND`.
 pub(crate) fn paired_spawn_epoch(remote_session: &crate::remote::machine_protocol::Session) -> u64 {
     remote_session.target.daemon_epoch.0
+}
+
+/// The epoch a spawned pane's binding carries: the paired machine's for a proxy, which includes
+/// every new pane of an SSH project, and the serving daemon's for a local session.
+fn spawn_epoch(spawned: &crate::daemon::client::DaemonSpawnResult) -> String {
+    spawned
+        .session
+        .target_epoch
+        .clone()
+        .unwrap_or_else(|| spawned.epoch.to_string())
 }
 
 pub(crate) fn infer_worktree_slug(
@@ -4013,6 +4026,18 @@ mod qa_split_producers {
             details
         }
 
+        #[test]
+        fn spawn_epoch_names_the_paired_machine_for_a_proxy_and_this_daemon_otherwise() {
+            let mut spawned = crate::daemon::client::DaemonSpawnResult {
+                session_id: "session-1".into(),
+                epoch: 41,
+                session: session_details(),
+            };
+            assert_eq!(super::super::spawn_epoch(&spawned), "41");
+            spawned.session.target_epoch = Some("7".into());
+            assert_eq!(super::super::spawn_epoch(&spawned), "7");
+        }
+
         fn binding() -> PaneAttachTuple {
             PaneAttachTuple {
                 backend_session_id: "session-1".into(),
@@ -5592,9 +5617,10 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             }
         };
 
+        let target_epoch = paired_spawn_epoch(&remote_session);
         crate::daemon::client::DaemonSpawnResult {
             session_id: proxy_session_id.clone(),
-            epoch: paired_spawn_epoch(&remote_session),
+            epoch: target_epoch,
             session: crate::daemon::protocol::DaemonSessionDetails {
                 session_id: proxy_session_id,
                 workspace_id: Some(request.workspace_id.clone()),
@@ -5620,6 +5646,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                 is_paired_proxy: Some(true),
                 generation,
                 stream_attachments: None,
+                target_epoch: Some(target_epoch.to_string()),
             },
         }
     } else {
@@ -5806,7 +5833,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
 
     Ok(SpawnTerminalResponse {
         session_id,
-        daemon_epoch: spawn_result.epoch.to_string(),
+        daemon_epoch: spawn_epoch(&spawn_result),
         session: spawn_result.session,
     })
 }
@@ -6518,6 +6545,7 @@ pub async fn cmd_terminal_list(
                 session_id: entry.session_id,
                 worktree_path: entry.cwd.map(PathBuf::from),
                 running: entry.running,
+                target_epoch: entry.target_epoch,
                 daemon_epoch: entry.daemon_epoch,
                 incarnation: entry.incarnation,
             })
@@ -6534,6 +6562,7 @@ pub async fn cmd_terminal_list(
                 session_id,
                 worktree_path: details.cwd.map(PathBuf::from),
                 running: details.running,
+                target_epoch: details.target_epoch,
                 daemon_epoch,
                 incarnation: details.incarnation,
             })
@@ -6900,6 +6929,7 @@ mod tests {
                             last_output_age_ms: None,
                             suspended: false,
                         },
+                    details.target_epoch = Some("5".into());
                     );
                     details.incarnation = Some("owner-incarnation".into());
                     let response = match (step, request) {
@@ -6925,6 +6955,7 @@ mod tests {
                                         session_id: "owned".into(),
                                         cwd: Some("/workspace".into()),
                                         running: true,
+                                        target_epoch: Some("5".into()),
                                         daemon_epoch: Some("9007199254740993".into()),
                                         incarnation: Some("owner-incarnation".into()),
                                     },
@@ -6932,6 +6963,7 @@ mod tests {
                                         session_id: "legacy".into(),
                                         cwd: None,
                                         running: false,
+                                        target_epoch: None,
                                         daemon_epoch: None,
                                         incarnation: Some("legacy-incarnation".into()),
                                     },
@@ -6953,6 +6985,7 @@ mod tests {
                         (3, DaemonRequest::DescribeSession { session_id })
                             if session_id == "legacy" =>
                         {
+                            details.target_epoch = None;
                             details.session_id = session_id;
                             details.incarnation = Some("legacy-incarnation".into());
                             DaemonResponse::DescribeSessionOk {
@@ -6979,6 +7012,8 @@ mod tests {
                 cmd_terminal_list(app.state::<Arc<DaemonClient>>()),
             )
             .await
+            assert_eq!(summaries[0].target_epoch.as_deref(), Some("5"));
+            assert_eq!(summaries[1].target_epoch, None);
             .unwrap()
             .unwrap();
             assert_eq!(

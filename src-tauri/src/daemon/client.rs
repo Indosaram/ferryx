@@ -64,6 +64,7 @@ mod paired_host_compatibility_tests {
                 running: true,
                 daemon_epoch: Some("9007199254740993".into()),
                 incarnation: Some("inc-1".into()),
+                target_epoch: Some("41".into()),
             },
             SessionSummaryEntry {
                 session_id: "legacy".into(),
@@ -71,6 +72,7 @@ mod paired_host_compatibility_tests {
                 running: false,
                 daemon_epoch: None,
                 incarnation: None,
+                target_epoch: None,
             },
         ];
         for capable in [true, false, true] {
@@ -550,6 +552,7 @@ mod paired_host_compatibility_tests {
             running: true,
             daemon_epoch: Some("55".into()),
             incarnation: Some("inc-2".into()),
+            target_epoch: None,
         }];
 
         for new_daemon_capable in [true, false] {

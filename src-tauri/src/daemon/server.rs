@@ -11125,6 +11125,7 @@ impl DaemonServer {
                                 let history_segments = history_ranges
                                     .iter()
                                     .map(|r| HistorySegmentWire {
+                                        target_epoch: session.target_epoch,
                                         cols: r.cols,
                                         rows: r.rows,
                                         bytes: history_flat.slice(r.start..r.end),
