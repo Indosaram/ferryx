@@ -762,7 +762,7 @@ impl ForeignMemory {
         Ok(())
     }
 
-    fn names(&self, harness: &str, id: &AgentMemoryKey) -> bool {
+    pub(super) fn names(&self, harness: &str, id: &AgentMemoryKey) -> bool {
         self.keys.contains(&(harness.to_owned(), id.clone()))
     }
 
