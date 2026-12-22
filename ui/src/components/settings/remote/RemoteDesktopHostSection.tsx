@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Copy, KeyRound, Laptop, ShieldCheck, Users } from "lucide-react";
+import { Check, Copy, KeyRound, Laptop, Mic, ShieldCheck, Users } from "lucide-react";
 import {
   createPairingCode,
   listRemoteDevices,
@@ -10,16 +10,22 @@ import {
 } from "../../../lib/tauri";
 import {
   onRdHostConsent,
+  onRdHostMic,
   rdErrorMessage,
+  rdHostMicDriver,
   rdHostRespond,
   rdHostSet,
   rdHostState,
   useRemoteDesktopSupported,
   type RdHostConsentRequest,
+  type RdHostMicDriverAction,
+  type RdHostMicSink,
+  type RdHostMicState,
   type RdHostSettings,
   type RdHostState,
 } from "../../../lib/remoteDesktop";
 import { cn } from "../../../lib/cn";
+import { isMacHost } from "../../../lib/platform";
 import { Button } from "../../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../ui/dialog";
 import { Switch } from "../../ui/switch";
@@ -31,7 +37,52 @@ const TOGGLES: ReadonlyArray<{ key: ToggleKey; label: string; description: strin
   { key: "enabled", label: "Allow remote desktop", description: "Let your paired devices view this machine's screen." },
   { key: "allowInput", label: "Allow input", description: "Viewers can control the mouse and keyboard." },
   { key: "allowClipboard", label: "Allow clipboard", description: "Share the clipboard with viewers." },
+  {
+    key: "allowMicrophone",
+    label: "Allow microphone",
+    description: "Viewers can talk into this machine's apps through Ferryx Microphone.",
+  },
 ];
+
+const MIC_SINK_TEXT: Record<RdHostMicSink, string> = {
+  ready: "Ferryx Microphone is installed.",
+  notInstalled: "Ferryx Microphone is not installed.",
+  needsUpdate: "Ferryx Microphone needs an update.",
+  unsupported: "This machine has no virtual microphone.",
+  failed: "Ferryx Microphone could not start.",
+};
+
+type MicDriverStep = { action: RdHostMicDriverAction; label: string; title: string; confirm: string };
+
+const MIC_INSTALL: MicDriverStep = {
+  action: "install",
+  label: "Install",
+  title: "Install Ferryx Microphone?",
+  confirm: "Installing needs administrator approval and may briefly interrupt sound on this machine.",
+};
+const MIC_UPDATE: MicDriverStep = {
+  action: "install",
+  label: "Update",
+  title: "Update Ferryx Microphone?",
+  confirm: "Updating needs administrator approval and may briefly interrupt sound on this machine.",
+};
+const MIC_UNINSTALL: MicDriverStep = {
+  action: "uninstall",
+  label: "Uninstall",
+  title: "Remove Ferryx Microphone?",
+  confirm: "Removing needs administrator approval and may briefly interrupt sound on this machine.",
+};
+
+/** Which installer buttons the microphone state offers: one primary step and an optional removal. */
+export function micDriverSteps(mic: RdHostMicState): { primary: MicDriverStep | null; uninstall: boolean } {
+  if (!mic.installable) return { primary: null, uninstall: false };
+  const installed = mic.installedVersion !== null || mic.sink === "ready" || mic.sink === "needsUpdate";
+  if (!installed) return { primary: MIC_INSTALL, uninstall: false };
+  const outdated =
+    mic.sink === "needsUpdate" ||
+    (mic.installedVersion !== null && mic.bundledVersion !== null && mic.installedVersion < mic.bundledVersion);
+  return { primary: outdated ? MIC_UPDATE : null, uninstall: true };
+}
 
 export type RemoteDesktopHostSectionProps = {
   /** When embedded inside an existing panel card (e.g. Computers library), omit the redundant outer frame and heading. */
@@ -87,10 +138,17 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
       if (disposed) dispose();
       else unlisten = dispose;
     });
+    // A guest starting or stopping to talk changes the microphone line.
+    let unlistenMic: (() => void) | null = null;
+    void onRdHostMic(() => refresh()).then((dispose) => {
+      if (disposed) dispose();
+      else unlistenMic = dispose;
+    });
     return () => {
       mountedRef.current = false;
       disposed = true;
       unlisten?.();
+      unlistenMic?.();
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [refresh]);
@@ -101,6 +159,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
       enabled: state.enabled,
       allowInput: state.allowInput,
       allowClipboard: state.allowClipboard,
+      allowMicrophone: state.allowMicrophone ?? false,
       [key]: value,
     };
     setBusy(true);
@@ -227,6 +286,8 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         {TOGGLES.map(({ key, label, description }) => {
           const id = `remote-desktop-host-${key}`;
           const dependent = key !== "enabled";
+          // The grant needs a background service that knows it; an older one would drop it.
+          const unavailable = key === "allowMicrophone" && (!state?.mic || state.mic.daemonOutdated);
           return (
             <div key={key} className="flex items-center justify-between gap-3 py-3">
               <div className="min-w-0">
@@ -238,14 +299,27 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
               <Switch
                 id={id}
                 aria-label={label}
-                checked={state ? state[key] : false}
-                disabled={!state || busy || (dependent && !state.enabled)}
+                checked={state ? (state[key] ?? false) : false}
+                disabled={!state || busy || (dependent && !state.enabled) || unavailable}
                 onCheckedChange={(value) => handleToggle(key, value)}
               />
             </div>
           );
         })}
       </div>
+
+      {state?.mic ? (
+        <RemoteDesktopHostMicrophone
+          mic={state.mic}
+          granted={state.allowMicrophone ?? false}
+          embedded={embedded}
+          disabled={busy}
+          onState={(next) => {
+            if (mountedRef.current) setState(next);
+          }}
+          onSettled={refresh}
+        />
+      ) : null}
 
       <div
         className={cn("space-y-2.5 py-3.5", !embedded && "px-4")}
@@ -383,6 +457,143 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         )}
       </div>
     </section>
+  );
+}
+
+type MicDriverError = { code: string; message: string };
+
+/**
+ * Host settings' virtual microphone: who is talking into it, its install state, and the one-step
+ * installer. On macOS every driver change asks first, since it interrupts system audio.
+ */
+function RemoteDesktopHostMicrophone({
+  mic,
+  granted,
+  embedded,
+  disabled,
+  onState,
+  onSettled,
+}: {
+  mic: RdHostMicState;
+  granted: boolean;
+  embedded: boolean;
+  disabled: boolean;
+  onState: (next: RdHostState) => void;
+  onSettled: () => void;
+}) {
+  const [running, setRunning] = useState<MicDriverStep | null>(null);
+  const [confirming, setConfirming] = useState<MicDriverStep | null>(null);
+  const [driverError, setDriverError] = useState<MicDriverError | null>(null);
+  const { primary, uninstall } = micDriverSteps(mic);
+  const talking = mic.activeGuests.length > 0;
+
+  const run = (step: MicDriverStep) => {
+    setConfirming(null);
+    setRunning(step);
+    setDriverError(null);
+    rdHostMicDriver(step.action)
+      .then(onState, (err: unknown) => {
+        const ipcError = toIpcError(err);
+        setDriverError({ code: ipcError.code, message: rdErrorMessage(ipcError) });
+        // The prompt may have been dismissed or the step may have half-run; show what is there now.
+        onSettled();
+      })
+      .finally(() => setRunning(null));
+  };
+
+  const start = (step: MicDriverStep) => {
+    if (isMacHost()) setConfirming(step);
+    else run(step);
+  };
+
+  const busy = disabled || running !== null;
+
+  return (
+    <div className={cn("space-y-2 py-3.5", !embedded && "px-4")} data-testid="rd-host-microphone">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-foreground">
+          <Mic aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          <span>Virtual microphone</span>
+        </h3>
+        {primary || uninstall ? (
+          <span className="flex shrink-0 gap-1.5">
+            {primary ? (
+              <Button
+                type="button"
+                size="sm"
+                className="h-7 min-w-[5.5rem] px-2.5 text-[12px]"
+                disabled={busy}
+                onClick={() => start(primary)}
+              >
+                {running === primary ? "Waiting…" : primary.label}
+              </Button>
+            ) : null}
+            {uninstall ? (
+              <MicroButton
+                type="button"
+                variant="ghost"
+                className="min-w-[5.5rem] text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                disabled={busy}
+                onClick={() => start(MIC_UNINSTALL)}
+              >
+                {running === MIC_UNINSTALL ? "Waiting…" : MIC_UNINSTALL.label}
+              </MicroButton>
+            ) : null}
+          </span>
+        ) : null}
+      </div>
+      {mic.daemonOutdated ? null : (
+        <p className="text-[12.5px] text-muted-foreground" data-testid="rd-host-mic-sink" data-sink={mic.sink}>
+          {MIC_SINK_TEXT[mic.sink]}
+        </p>
+      )}
+      {talking ? (
+        <p
+          role="status"
+          className="flex items-center gap-2 rounded-lg bg-status-warning-container px-2.5 py-1.5 text-[12.5px] font-medium text-status-warning-on"
+          data-testid="rd-host-mic-in-use"
+        >
+          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-warning" />
+          <span className="truncate">Microphone in use by {mic.activeGuests.join(", ")}</span>
+        </p>
+      ) : granted ? null : (
+        <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground">
+          Viewers cannot talk into this machine until you allow the microphone.
+        </p>
+      )}
+      {mic.notice ? (
+        <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground" data-testid="rd-host-mic-notice">
+          {mic.notice}
+        </p>
+      ) : null}
+      {driverError ? (
+        <p
+          role="alert"
+          data-testid="rd-host-mic-error"
+          data-code={driverError.code}
+          className="break-words rounded-lg bg-destructive/10 px-3 py-2 text-[12.5px] text-destructive"
+        >
+          {driverError.message}
+        </p>
+      ) : null}
+      <Dialog open={confirming !== null} onOpenChange={(open) => { if (!open) setConfirming(null); }}>
+        <DialogContent
+          className="max-w-[420px] gap-3 border-border bg-popover p-5 shadow-elevation-4"
+          data-testid="rd-host-mic-confirm"
+        >
+          <DialogTitle>{confirming?.title}</DialogTitle>
+          <DialogDescription>{confirming?.confirm}</DialogDescription>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" size="sm" autoFocus onClick={() => setConfirming(null)}>
+              Cancel
+            </Button>
+            <Button type="button" size="sm" onClick={() => confirming && run(confirming)}>
+              {confirming?.label}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
   );
 }
 

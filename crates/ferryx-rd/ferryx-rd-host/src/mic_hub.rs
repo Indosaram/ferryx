@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,10 @@ const SINK_STATE_UNKNOWN: u8 = u8::MAX;
 pub type SinkFactory = Arc<dyn Fn() -> Box<dyn VirtualMicSink> + Send + Sync>;
 /// Reports what [`SinkFactory`] would produce, without creating a device.
 pub type SinkProbe = Arc<dyn Fn() -> MicSinkState + Send + Sync>;
+/// Called whenever [`MicMixerHub::generation`] moves. It runs on whichever
+/// thread made the change, possibly under the hub's lock, so it must only hand
+/// the news on (send to a channel) and never call back into the hub.
+pub type ChangeListener = Box<dyn Fn() + Send + Sync>;
 
 /// Mixes every active guest into the host's virtual microphone. One per
 /// `HostServer`; each session holds a [`MicGuest`] from [`MicMixerHub::join`].
@@ -53,6 +57,7 @@ struct Shared {
     epoch: Instant,
     /// Bumped whenever the parts of `MicStatus` all sessions share change.
     generation: AtomicU64,
+    listener: OnceLock<ChangeListener>,
     sink_state: AtomicU8,
     active: AtomicUsize,
     control: Mutex<Control>,
@@ -72,6 +77,8 @@ struct Control {
 
 struct Slot {
     id: u64,
+    /// The guest's device name, shown to the host owner while it talks.
+    label: String,
     active: AtomicBool,
     inbox: Mutex<VecDeque<Arrival>>,
     playout: Mutex<Option<Playout>>,
@@ -128,6 +135,7 @@ impl MicMixerHub {
                 probe,
                 epoch: Instant::now(),
                 generation: AtomicU64::new(0),
+                listener: OnceLock::new(),
                 sink_state: AtomicU8::new(SINK_STATE_UNKNOWN),
                 active: AtomicUsize::new(0),
                 control: Mutex::default(),
@@ -144,11 +152,13 @@ impl MicMixerHub {
         )
     }
 
-    /// A slot for one session's guest; inactive until [`MicGuest::set_active`].
-    pub fn join(&self) -> MicGuest {
+    /// A slot for one session's guest, named `label` (its device name);
+    /// inactive until [`MicGuest::set_active`].
+    pub fn join(&self, label: impl Into<String>) -> MicGuest {
         let mut control = self.shared.lock();
         let slot = Arc::new(Slot {
             id: control.next_slot,
+            label: label.into(),
             active: AtomicBool::new(false),
             inbox: Mutex::new(VecDeque::with_capacity(INBOX_FRAMES)),
             playout: Mutex::new(None),
@@ -171,6 +181,23 @@ impl MicMixerHub {
     /// Guests whose frames currently reach the virtual microphone.
     pub fn active_guests(&self) -> usize {
         self.shared.active.load(Ordering::Acquire)
+    }
+
+    /// Device names of the active guests, in the order they joined.
+    pub fn active_guest_names(&self) -> Vec<String> {
+        self.shared
+            .lock()
+            .slots
+            .iter()
+            .filter(|slot| slot.active.load(Ordering::Acquire))
+            .map(|slot| slot.label.clone())
+            .collect()
+    }
+
+    /// Installs the one [`ChangeListener`]; a later call is ignored and
+    /// returns false.
+    pub fn set_change_listener(&self, listener: ChangeListener) -> bool {
+        self.shared.listener.set(listener).is_ok()
     }
 
     /// The live sink's state while guests are active, else what opening it
@@ -230,7 +257,14 @@ impl Shared {
 
     fn publish_sink_state(&self, state: MicSinkState) {
         if self.sink_state.swap(state as u8, Ordering::AcqRel) != state as u8 {
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            self.changed();
+        }
+    }
+
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(listener) = self.listener.get() {
+            listener();
         }
     }
 
@@ -263,7 +297,7 @@ impl Shared {
             *slot.playout.lock().expect("mic playout poisoned") = None;
             self.wake.notify_all();
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.changed();
     }
 }
 
@@ -618,7 +652,7 @@ mod tests {
     fn mic_hub_drops_frames_from_an_inactive_guest_and_opens_nothing() {
         let log = Log::new();
         let hub = recording_hub(&log, MicSinkState::Ready);
-        let mut guest = hub.join();
+        let mut guest = hub.join("guest-1");
         for frame in tone_frames(10, 0.25) {
             assert_eq!(guest.push(frame, Instant::now()), MicPush::Inactive);
         }
@@ -631,7 +665,7 @@ mod tests {
     fn mic_hub_active_guest_reaches_the_sink_at_100_frames_per_second() {
         let log = Log::new();
         let hub = recording_hub(&log, MicSinkState::Ready);
-        let mut guest = hub.join();
+        let mut guest = hub.join("guest-2");
         guest.set_active(true);
         let frames = tone_frames(150, 0.25);
         feed_in_step(&log, &mut [(&mut guest, frames)], 150);
@@ -657,8 +691,8 @@ mod tests {
     fn mic_hub_mixes_two_loud_guests_without_reaching_full_scale() {
         let log = Log::new();
         let hub = recording_hub(&log, MicSinkState::Ready);
-        let mut first = hub.join();
-        let mut second = hub.join();
+        let mut first = hub.join("guest-3");
+        let mut second = hub.join("guest-4");
         first.set_active(true);
         second.set_active(true);
         assert_eq!(hub.active_guests(), 2);
@@ -703,7 +737,7 @@ mod tests {
     fn mic_hub_flood_admits_at_most_150_frames_per_second() {
         let log = Log::new();
         let hub = recording_hub(&log, MicSinkState::Ready);
-        let mut guest = hub.join();
+        let mut guest = hub.join("guest-5");
         guest.set_active(true);
         let frame = tone_frames(1, 0.25).remove(0);
         let start = Instant::now();
@@ -725,7 +759,7 @@ mod tests {
     fn mic_hub_opens_the_sink_only_while_a_guest_is_active() {
         let log = Log::new();
         let hub = recording_hub(&log, MicSinkState::Ready);
-        let mut guest = hub.join();
+        let mut guest = hub.join("guest-6");
         guest.set_active(true);
         log.wait("the sink to open", |recorded| recorded.opened == 1);
         guest.set_active(false);
@@ -745,7 +779,7 @@ mod tests {
     fn mic_hub_status_follows_grant_activity_and_sink_state() {
         let log = Log::new();
         let hub = recording_hub(&log, MicSinkState::Ready);
-        let mut guest = hub.join();
+        let mut guest = hub.join("guest-7");
         let idle = hub.generation();
         assert_eq!(
             hub.status(false),
@@ -769,7 +803,7 @@ mod tests {
         let log = Log::new();
         let hub = recording_hub(&log, MicSinkState::NotInstalled);
         assert_eq!(hub.status(true).sink, MicSinkState::NotInstalled);
-        let mut guest = hub.join();
+        let mut guest = hub.join("guest-8");
         guest.set_active(true);
         for frame in tone_frames(20, 0.25) {
             assert_eq!(guest.push(frame, Instant::now()), MicPush::Accepted);
@@ -798,7 +832,7 @@ mod tests {
         );
         assert_eq!(hub.sink_state(), MicSinkState::Ready);
         let before = hub.generation();
-        let mut guest = hub.join();
+        let mut guest = hub.join("guest-9");
         guest.set_active(true);
         // The pacer publishes the opened sink's state before it ever retries it.
         log.wait("a sink retry", |recorded| recorded.opened == 2);
@@ -808,5 +842,48 @@ mod tests {
         let pacer = hub.shared.lock().pacer.take().expect("a pacer ran");
         pacer.join().unwrap();
         assert_eq!(hub.sink_state(), MicSinkState::Ready);
+    }
+
+    #[test]
+    fn mic_hub_names_active_guests_and_signals_every_change() {
+        let log = Log::new();
+        let hub = recording_hub(&log, MicSinkState::Ready);
+        let (changes, changed) = std::sync::mpsc::channel();
+        assert!(hub.set_change_listener(Box::new(move || {
+            let _ = changes.send(());
+        })));
+        assert!(!hub.set_change_listener(Box::new(|| {})));
+        let mut laptop = hub.join("Laptop");
+        let mut phone = hub.join("Phone");
+        assert!(hub.active_guest_names().is_empty());
+        phone.set_active(true);
+        changed.recv_timeout(BOUND).expect("a start is signalled");
+        laptop.set_active(true);
+        assert_eq!(hub.active_guest_names(), ["Laptop", "Phone"]);
+        phone.set_active(false);
+        assert_eq!(hub.active_guest_names(), ["Laptop"]);
+        drop(laptop);
+        assert!(hub.active_guest_names().is_empty());
+        // Every start and stop above reached the listener.
+        assert!(changed.try_iter().count() >= 3);
+    }
+
+    #[test]
+    fn mic_hub_refresh_sink_state_picks_up_an_install() {
+        let installed = Arc::new(AtomicU8::new(MicSinkState::NotInstalled as u8));
+        let probe_state = Arc::clone(&installed);
+        let hub = MicMixerHub::new(
+            Arc::new(|| -> Box<dyn VirtualMicSink> { unreachable!("no guest is active") }),
+            Arc::new(move || MicSinkState::try_from(probe_state.load(Ordering::SeqCst)).unwrap()),
+        );
+        assert_eq!(hub.sink_state(), MicSinkState::NotInstalled);
+        installed.store(MicSinkState::Ready as u8, Ordering::SeqCst);
+        // The probe result is kept until somebody asks again.
+        assert_eq!(hub.sink_state(), MicSinkState::NotInstalled);
+        let before = hub.generation();
+        hub.refresh_sink_state();
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+        assert_eq!(hub.status(true).sink, MicSinkState::Ready);
+        assert!(hub.generation() > before, "sessions resend MicStatus");
     }
 }
