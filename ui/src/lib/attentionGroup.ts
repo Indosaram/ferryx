@@ -165,6 +165,22 @@ export function isPairedSessionStale(session: Pick<FleetSession, "hostId" | "sta
   return !isLocalHostId(session.hostId) && session.stale;
 }
 
+/** A working or needs-you claim whose local lease ran out. */
+export function isSessionLeaseStale(session: FleetSession, nowMs = Date.now()): boolean {
+  const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
+  return leaseExpiresAtMs != null && nowMs > leaseExpiresAtMs;
+}
+
+/**
+ * Whether a fleet session's demand counts on any attention surface (Dock, Inbox, Worktrees rail,
+ * Supervisor screen): the session is still in the fleet, its local working lease has not
+ * expired and its paired host is reachable. A needsYou session or a decision that fails this
+ * counts nowhere; a reported completion (unread) still counts.
+ */
+export function isDemandLive(session: FleetSession | undefined, nowMs: number): session is FleetSession {
+  return session !== undefined && !isSessionLeaseStale(session, nowMs) && !isPairedSessionStale(session);
+}
+
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
 export function attentionBySessionIdOf(sessions: readonly FleetSession[]): AttentionBySessionId {
   const result: Record<string, SessionAttention> = {};

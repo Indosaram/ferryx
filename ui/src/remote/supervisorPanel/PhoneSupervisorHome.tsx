@@ -272,7 +272,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const waitingSessions = allSessions.filter((s) => s.bucket === "waiting");
   const runningSessions = allSessions.filter((s) => s.bucket === "running");
   const finishedSessions = allSessions.filter((s) => s.bucket === "finished");
-  const waitingRows = view ? view.sessions.filter((row) => row.glyph === "needsYou" || row.glyph === "failed") : [];
+  const waitingRows = view ? view.sessions.filter((row) => row.waiting) : [];
 
   // A deep link (alert tap) names a decision card or a waiting row; it is shown even while the
   // list is held under a finger.
