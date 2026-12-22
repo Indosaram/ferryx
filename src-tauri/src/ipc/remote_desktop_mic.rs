@@ -795,8 +795,9 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     pub(crate) struct FakeMicState {
-        sink: Mutex<Option<MicFrameSink>>,
-        events: Mutex<Option<SyncSender<AudioInputEvent>>>,
+        /// The newest stream's sink and events, tagged with its open number.
+        sink: Mutex<Option<(usize, MicFrameSink)>>,
+        events: Mutex<Option<(usize, SyncSender<AudioInputEvent>)>>,
         opens: AtomicUsize,
         deny_permission: std::sync::atomic::AtomicBool,
         /// Set by `hold_next_open`: (stream started, release the open).
@@ -809,12 +810,14 @@ pub(crate) mod tests {
     #[derive(Default, Clone)]
     pub(crate) struct FakeMic(Arc<FakeMicState>);
 
-    struct FakeInput(Arc<FakeMicState>);
+    struct FakeInput(Arc<FakeMicState>, usize);
 
     impl Drop for FakeInput {
         fn drop(&mut self) {
-            self.0.sink.lock().take();
-            self.0.events.lock().take();
+            // An old stream closes on its own thread, possibly after a newer one opened.
+            let own = self.1;
+            self.0.sink.lock().take_if(|(open, _)| *open == own);
+            self.0.events.lock().take_if(|(open, _)| *open == own);
             if let Some(closed) = self.0.closed.lock().as_ref() {
                 // The test may have stopped listening.
                 closed.try_send(()).ok();
@@ -835,13 +838,13 @@ pub(crate) mod tests {
             sink: MicFrameSink,
             events: SyncSender<AudioInputEvent>,
         ) -> Result<Box<dyn MicInput>, AudioError> {
-            self.0.opens.fetch_add(1, Ordering::SeqCst);
+            let open = self.0.opens.fetch_add(1, Ordering::SeqCst);
             if self.0.deny_permission.load(Ordering::SeqCst) {
                 return Err(AudioError::PermissionDenied);
             }
-            *self.0.sink.lock() = Some(sink);
-            *self.0.events.lock() = Some(events);
-            let input = Box::new(FakeInput(Arc::clone(&self.0)));
+            *self.0.sink.lock() = Some((open, sink));
+            *self.0.events.lock() = Some((open, events));
+            let input = Box::new(FakeInput(Arc::clone(&self.0), open));
             let hold = self.0.hold.lock().take();
             if let Some((started, release)) = hold {
                 // Like a device whose stream already runs while the open has not returned yet.
@@ -885,7 +888,7 @@ pub(crate) mod tests {
             signal: fn(usize) -> [f32; MIC_FRAME_SAMPLES],
         ) -> bool {
             let mut sink = self.0.sink.lock();
-            let Some(sink) = sink.as_mut() else {
+            let Some((_, sink)) = sink.as_mut() else {
                 return false;
             };
             for index in first..first + count {
@@ -895,7 +898,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn unplug(&self) {
-            let events = self.0.events.lock().clone().expect("stream open");
+            let (_, events) = self.0.events.lock().clone().expect("stream open");
             events
                 .send(AudioInputEvent::Disconnected("device removed".to_owned()))
                 .unwrap();
@@ -1308,6 +1311,23 @@ pub(crate) mod tests {
         // The encoder outlives the capture stream: no restart from 0, and a new talkspurt.
         assert!(resumed.frame_seq >= 30, "frame_seq {}", resumed.frame_seq);
         assert_eq!(resumed.flags, MIC_FLAG_TALKSPURT_START);
+    }
+
+    #[test]
+    fn remote_desktop_mic_keeps_an_unplug_that_arrives_while_the_device_opens() {
+        let (mut uplink, _host, mic) = uplink(true);
+        let now = Instant::now();
+        uplink.on_status(granted(MicSinkState::Ready));
+        let (started, release) = mic.hold_next_open();
+        uplink.set_enabled(true);
+        started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stream started");
+        mic.unplug();
+        release.send(()).expect("the open waits for its release");
+        uplink.settle(now);
+        uplink.poll(now);
+        assert_eq!(uplink.state().reason, Some(MicUnavailable::DeviceError));
     }
 
     #[test]
