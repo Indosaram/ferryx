@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::agent_memory::MAX_SUPERSEDES;
 use super::*;
 use crate::supervisor_home::SupervisorId;
 

@@ -24,7 +24,7 @@
 //! | `upsertHarness` | `{harness: HarnessView}` (refused `FORBIDDEN` for [`ChatCaller::Device`]) |
 //! | `deleteHarness` | `{deleted, harnessId}` (refused `FORBIDDEN` for [`ChatCaller::Device`]) |
 //! | `runtimeStamps` | `{stamps: RuntimeStamp[]}` |
-//! | `queryMemories` | `{memories: SyncedMemory[]}` |
+//! | `queryMemories` | `{memories: SyncedMemory[]}`, from the daemon also `sync` (`hub.memorySync`) |
 //! | `putMemory` | `{memory: SyncedMemory}` |
 //! | `forgetMemory` | `{forgotten: true, memoryId}` (`NOT_FOUND` when unknown) |
 //! | `outboxList` | [`OutboxList`] (daemon only) |

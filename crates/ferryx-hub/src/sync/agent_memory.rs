@@ -45,7 +45,7 @@ pub const AGENT_ROW_MAX_BYTES: usize = 256 * 1024;
 /// ancestors a store adds to it on the way.
 const ROW_WIRE_MAX_BYTES: usize = EXCHANGE_PAGE_BYTES - 64 * 1024;
 /// Ancestors a version names at most, nearest first.
-const MAX_SUPERSEDES: usize = 200;
+pub(super) const MAX_SUPERSEDES: usize = 200;
 const MAX_KEY_BYTES: usize = 4 * 1024;
 const MAX_NAME_BYTES: usize = 512;
 /// Bounds what the ancestors of a row take on the wire with [`MAX_SUPERSEDES`].
@@ -78,7 +78,7 @@ pub struct Ancestor {
 }
 
 impl Ancestor {
-    fn names(&self, other: &Self) -> bool {
+    pub(super) fn names(&self, other: &Self) -> bool {
         self.content_sha256 == other.content_sha256 && self.deleted == other.deleted
     }
 }
@@ -141,7 +141,7 @@ impl std::fmt::Debug for AgentMemoryRow {
 }
 
 impl AgentMemoryRow {
-    fn version(&self) -> Ancestor {
+    pub(super) fn version(&self) -> Ancestor {
         Ancestor {
             content_sha256: self.content_sha256.clone(),
             deleted: self.deleted,

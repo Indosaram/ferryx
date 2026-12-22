@@ -284,6 +284,41 @@ export type OutboxEntry = {
 
 export type OutboxList = { readonly machineId: string; readonly entries: readonly OutboxEntry[] };
 
+/** One agent harness's memory sync on the answering machine; `error` reads `CODE: message`. */
+export type MemorySyncHarness = {
+  readonly harness: string;
+  readonly enabled: boolean;
+  readonly error: string | null;
+  /** Memory identities that could not be read, exported or applied. */
+  readonly identityErrors: Readonly<Record<string, string>>;
+  /** Memories per identity that are not shared: secret, malformed or too large. */
+  readonly leftOut: Readonly<Record<string, number>>;
+};
+
+/** How one memory identity of a harness stands in the bot's group. */
+export type MemorySyncIdentity = {
+  readonly harness: string;
+  readonly identityKey: string;
+  readonly memories: number;
+  readonly conflicts: number;
+  readonly pending: number;
+  readonly refused: number;
+  readonly withheld: number;
+};
+
+/** Memory sync on the answering machine (`hub.memorySync`, `memory_sync::snapshot`). */
+export type MemorySync = {
+  readonly status: {
+    readonly holderOutdated: string | null;
+    readonly storeError: { readonly code: string; readonly message: string } | null;
+    readonly holderOffline: boolean;
+    readonly holderUnsupported: readonly string[];
+    readonly harnesses: readonly MemorySyncHarness[];
+  };
+  /** Absent while no store is open. */
+  readonly agentMemory?: readonly MemorySyncIdentity[];
+};
+
 /** One supervisor chat operation (`ChatOp`, tagged by `op`). */
 export type ChatOp =
   | { readonly op: "listThreads"; readonly query?: ThreadListQuery }
@@ -318,7 +353,8 @@ export type ChatAnswers = {
   readonly upsertHarness: { readonly harness: HarnessView };
   readonly deleteHarness: { readonly deleted: boolean; readonly harnessId: string };
   readonly runtimeStamps: { readonly stamps: readonly RuntimeStamp[] };
-  readonly queryMemories: { readonly memories: readonly SyncedMemory[] };
+  /** `sync` is absent from an older daemon. */
+  readonly queryMemories: { readonly memories: readonly SyncedMemory[]; readonly sync?: MemorySync };
   readonly putMemory: { readonly memory: SyncedMemory };
   readonly forgetMemory: { readonly forgotten: true; readonly memoryId: string };
   readonly outboxList: OutboxList;

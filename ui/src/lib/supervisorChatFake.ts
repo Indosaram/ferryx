@@ -13,6 +13,7 @@ import {
   type SupervisorChatTransport,
   type SupervisorThread,
   type SupervisorTurn,
+  type MemorySync,
   type SyncedMemory,
   chatEventTouchesThread,
   MAX_TURN_IMAGES,
@@ -24,6 +25,8 @@ export type FakeChatState = {
   turns: SupervisorTurn[];
   harnesses: HarnessView[];
   memories: SyncedMemory[];
+  /** Sent with `queryMemories` when set. */
+  memorySync?: MemorySync;
   outbox: OutboxEntry[];
   sent: Map<string, SendTurnResult>;
 };
@@ -189,7 +192,7 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
       case "queryMemories": {
         const q = op.query?.q?.toLowerCase();
         const memories = state.memories.filter((m) => !m.deleted && (!q || m.content.toLowerCase().includes(q)));
-        return { ok: true, value: { memories } };
+        return { ok: true, value: { memories, ...(state.memorySync ? { sync: state.memorySync } : {}) } };
       }
       case "putMemory": {
         const memory: SyncedMemory = {

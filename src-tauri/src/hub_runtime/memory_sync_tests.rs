@@ -1588,5 +1588,21 @@ async fn agent_rows_that_arrive_wake_the_agent_driver_and_other_rounds_do_not() 
     let shown = snapshot().await;
     assert_eq!(shown["status"]["harnesses"][0]["harness"], "fake");
     assert_eq!(shown["agentMemory"][0]["memories"], 2);
+    assert_eq!(shown["status"]["holderUnsupported"], json!([]));
+
+    // A holder that does not sync the harness, and the memory panel's read of all this.
+    let round = ledger.prepare("mach-holder").await.unwrap();
+    let answer = sync::apply_exchange_with(&holder, StoreLedger::request(&round).clone(), &[])
+        .await
+        .unwrap();
+    ledger.complete(round, answer).await.unwrap();
+    let panel = backend
+        .run(ChatOp::QueryMemories {
+            query: MemoryQuery::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(panel["sync"]["status"]["holderUnsupported"], json!(["fake"]));
+    assert_eq!(panel["sync"], snapshot().await);
     use_test_paths(None);
 }

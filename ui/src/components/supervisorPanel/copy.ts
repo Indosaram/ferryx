@@ -34,6 +34,28 @@ export const SUPERVISOR_COPY = {
   noSessions: 'No active sessions yet.',
 } as const;
 
+/** Memory sync in the synced memory drawer. */
+export const MEMORY_SYNC_COPY = {
+  title: 'Agent memory sync',
+  holderOffline: "Waiting: the supervisor's computer is offline.",
+  holderOutdated: "Update Ferryx on the supervisor's computer to sync memory.",
+  storeError: 'Memory is not syncing on this computer.',
+  synced: 'Synced',
+  notSynced: 'Not synced',
+  unreadable: 'Could not be synced',
+  harnessTooOld: (harness: string) => `Update ${harness} to sync its memory.`,
+  harnessMissing: (harness: string) => `${harness} is not installed on this computer.`,
+  harnessNoIdentities: (harness: string) => `${harness} has memory here but lists none to sync.`,
+  harnessFailed: (harness: string) => `${harness} memory is not syncing.`,
+  harnessUnsupported: (harness: string) => `This computer does not sync ${harness} memory.`,
+  holderUnsupported: (harness: string) => `The supervisor's computer does not sync ${harness} memory yet.`,
+  conflicts: (count: number) => `${count} ${count === 1 ? 'conflict' : 'conflicts'} to resolve`,
+  pending: (count: number) => `${count} arriving`,
+  refused: (count: number) => `${count} refused`,
+  withheld: (count: number) => `${count} kept out: from another supervisor`,
+  leftOut: (count: number) => `${count} not shared: secret, too large or unreadable`,
+} as const;
+
 /** "Undone: <summary>" after an accepted undo. */
 export function undoneNotice(summary: string): string {
   return `Undone: ${summary}`;

@@ -24,7 +24,8 @@
 //! - Beside the exchange driver runs [`super::agent_memory`], which moves the memory of this
 //!   machine's agent harnesses in and out of the same store; its rows travel in the same rounds,
 //!   to a peer with `supervisorAgentMemorySyncV1` only.
-//! - [`snapshot`]: the supervisor snapshot's `hub.memorySync` (`{status, peers, agentMemory}`).
+//! - [`snapshot`]: the supervisor snapshot's `hub.memorySync` (`{status, peers, agentMemory}`), which
+//!   `queryMemories` answers too, as `sync`: the memory panel shows it.
 //!
 //! Every memory write here is stamped with this machine's lease machine id
 //! ([`writer_machine_id`]) through `ops::run_memory_op`, the function the hub's `run_op` uses.
@@ -916,6 +917,8 @@ pub(crate) struct SyncStatus {
     /// This machine hosts no bot and no reachable machine holds the bot of its group: the
     /// group's sync waits for one (D10).
     pub holder_offline: bool,
+    /// Agent harnesses that sync here and that the holder does not sync: their rows wait.
+    pub holder_unsupported: Vec<String>,
     /// The agent harnesses here: enabled or why not.
     pub harnesses: Vec<HarnessStatus>,
 }
@@ -1047,9 +1050,13 @@ impl MemoryBackend for StoreMemoryBackend {
                 "the supervisor memory store is not open on this machine",
             )
         })?;
-        let answer = run_memory_op(&store, op, &writer_machine_id().await).await?;
+        let query = matches!(op, ChatOp::QueryMemories { .. });
+        let mut answer = run_memory_op(&store, op, &writer_machine_id().await).await?;
         if answer.wrote {
             wake_for(&bot).notify_one();
+        }
+        if query {
+            answer.value["sync"] = snapshot().await;
         }
         Ok(answer.value)
     }
@@ -1200,9 +1207,25 @@ impl ExchangeLedger for StoreLedger {
         round: PreparedExchange,
         answer: MemoryExchangeResponse,
     ) -> Result<RoundRecord, RequestFailure> {
+        let offered = round.request.agent_memory.iter();
+        let unsupported = offered
+            .flat_map(|offer| &offer.harnesses)
+            .map(|push| push.harness.clone())
+            .filter(|harness| {
+                !answer
+                    .agent_memory
+                    .iter()
+                    .flat_map(|agent| &agent.harnesses)
+                    .any(|page| page.harness == *harness)
+            })
+            .collect();
         let outcome = sync::complete_exchange(&self.store()?, round, answer)
             .await
             .map_err(hub_failure)?;
+        status_arc_for(&self.bot)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .holder_unsupported = unsupported;
         if outcome.agent_applied > 0 {
             wakes_for(&self.bot).agent.notify_one();
         }
@@ -1262,11 +1285,11 @@ impl<L: ExchangeLedger> Driver<L> {
         self.channel.holder().and_then(|holder| holder.machine_id)
     }
 
+    /// What the driver found out about the holder it follows, or nothing about a new one.
     fn set_outdated(&self, holder: Option<&str>) {
-        self.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .holder_outdated = holder.map(str::to_owned);
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        status.holder_outdated = holder.map(str::to_owned);
+        status.holder_unsupported.clear();
     }
 
     /// Runs until the daemon ends or `stop` is signalled.
