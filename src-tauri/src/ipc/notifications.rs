@@ -1403,7 +1403,11 @@ mod tests {
         let mut trace = BadgeTrace::new();
         trace
             .writes(
-                &[("main", (1, 1), 1), ("ws-b", (2, 1), 3), ("ws-a", (3, 1), 2)],
+                &[
+                    ("main", (1, 1), 1),
+                    ("ws-b", (2, 1), 3),
+                    ("ws-a", (3, 1), 2),
+                ],
                 &[0, 1, 2],
             )
             .await;
