@@ -1625,10 +1625,13 @@ mod tests {
         .unwrap()
     }
 
-    fn issue_principal_lease(principal: &str, home: &Path) -> uuid::Uuid {
-        let store = identity_store(home).unwrap();
+    fn issue_principal_lease(
+        principal: &str,
+        home: &Path,
+        store: &dyn keyferryx_core::identity::IdentityStore,
+    ) -> uuid::Uuid {
         let device = device_id(home).unwrap();
-        let identity = keyferryx_core::identity::load_for_broker(store.as_ref(), device).unwrap();
+        let identity = keyferryx_core::identity::load_for_broker(store, device).unwrap();
         let mut vault =
             keyferryx_core::store::Store::open(home, &identity, &[identity.recipient()]).unwrap();
         let mut leases = keyferryx_core::lease::open_anchored(home, &identity, &vault).unwrap();
@@ -1697,6 +1700,25 @@ mod tests {
         unsafe {
             std::env::set_var("KEYFERRYX_ALLOW_FILE_IDENTITY", "1");
         }
+    }
+
+    fn memory_identity() -> Arc<dyn keyferryx_core::identity::IdentityStore + Send + Sync> {
+        Arc::new(keyferryx_core::identity::MemoryStore::default())
+    }
+
+    async fn start_with_identity(
+        home: &Path,
+        runtime: &Path,
+        identity: Arc<dyn keyferryx_core::identity::IdentityStore + Send + Sync>,
+    ) -> VaultBrokerHost {
+        VaultBrokerHost::start_in_with_identity(
+            home.to_path_buf(),
+            runtime.to_path_buf(),
+            scripted(),
+            Duration::ZERO,
+            identity,
+        )
+        .await
     }
 
     async fn start(home: &Path, runtime: &Path) -> VaultBrokerHost {
@@ -1890,9 +1912,8 @@ mod tests {
     #[tokio::test]
     async fn session_capability_from_real_socket_mints_principal_and_rejects_forgery() {
         let (home, runtime) = isolated("session-capability");
-        allow_file_identity();
-        let host = start(&home, &runtime).await;
-        assert!(host.status().ready);
+        let host = start_with_identity(&home, &runtime, memory_identity()).await;
+        assert!(host.status().ready, "{:?}", host.status());
         let slot = VaultBrokerSlot::new();
         slot.publish(host).await;
         assert!(slot.is_ready());
@@ -1930,16 +1951,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_exit_revokes_the_lease_of_the_minted_principal() {
-        allow_file_identity();
         let (home, runtime) = isolated("session-exit-revoke");
-        let host = start(&home, &runtime).await;
-        assert!(host.status().ready);
+        let identity = memory_identity();
+        let host = start_with_identity(&home, &runtime, Arc::clone(&identity)).await;
+        assert!(host.status().ready, "{:?}", host.status());
         let slot = VaultBrokerSlot::new();
         slot.publish(host).await;
         assert!(slot.is_ready());
         let principal = super::super::session_principal(Some("ws-exit"), "session-exit");
         let capability = slot.mint_session_capability(&principal).await.unwrap();
-        let lease_id = issue_principal_lease(&principal, &home);
+        let lease_id = issue_principal_lease(&principal, &home, identity.as_ref());
         // The same path the daemon's PTY exit callback takes, with no presence prompt.
         slot.revoke_session_capability(&principal, &capability)
             .await;
@@ -1976,15 +1997,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_exit_revoke_by_principal_needs_no_capability_token() {
-        allow_file_identity();
         let (home, runtime) = isolated("session-exit-revoke-no-token");
-        let host = start(&home, &runtime).await;
-        assert!(host.status().ready);
+        let identity = memory_identity();
+        let host = start_with_identity(&home, &runtime, Arc::clone(&identity)).await;
+        assert!(host.status().ready, "{:?}", host.status());
         let slot = VaultBrokerSlot::new();
         slot.publish(host).await;
         let principal = super::super::session_principal(Some("ws-exit"), "session-no-token");
         let capability = slot.mint_session_capability(&principal).await.unwrap();
-        let lease_id = issue_principal_lease(&principal, &home);
+        let lease_id = issue_principal_lease(&principal, &home, identity.as_ref());
 
         // A post-handover successor has the principal but never the token: revocation is keyed
         // by principal, so the empty capability must still retire the lease and capability.
@@ -2507,10 +2528,9 @@ mod tests {
             Some(abort_root.path().join("config")),
             Some(abort_root.path().join("auth")),
         ));
-        abort_server
-            .vault
-            .publish(start(&abort_home, &abort_runtime).await)
-            .await;
+        let abort_host =
+            start_with_identity(&abort_home, &abort_runtime, memory_identity()).await;
+        abort_server.vault.publish(abort_host).await;
         let epoch = match exchange(&abort_server, DaemonRequest::VaultStatusV1).await {
             DaemonResponse::VaultStatusV1Ok { status } => {
                 assert!(status.ready);
@@ -2589,14 +2609,18 @@ mod tests {
         // Path 2: CommitHandover drains the broker and releases broker.lock for the successor.
         let commit_root = tempfile::tempdir().unwrap();
         let (commit_home, commit_runtime) = isolated("daemon-wire-commit");
+        let commit_identity = memory_identity();
         let commit_server = Arc::new(DaemonServer::new_with_paths(
             Some(commit_root.path().join("config")),
             Some(commit_root.path().join("auth")),
         ));
-        commit_server
-            .vault
-            .publish(start(&commit_home, &commit_runtime).await)
-            .await;
+        let commit_host = start_with_identity(
+            &commit_home,
+            &commit_runtime,
+            Arc::clone(&commit_identity),
+        )
+        .await;
+        commit_server.vault.publish(commit_host).await;
         let commit_epoch = commit_server.vault.status().writer_epoch;
         commit_server
             .handover_manager
@@ -2618,7 +2642,8 @@ mod tests {
             commit_server.vault.status().code,
             Some(VaultBrokerErrorCode::BrokerUnavailable)
         );
-        let mut successor = start(&commit_home, &commit_runtime).await;
+        let mut successor =
+            start_with_identity(&commit_home, &commit_runtime, commit_identity).await;
         assert!(successor.status().ready, "{:?}", successor.status());
         assert_eq!(successor.status().writer_epoch, commit_epoch + 1);
         successor.stop().await.unwrap();

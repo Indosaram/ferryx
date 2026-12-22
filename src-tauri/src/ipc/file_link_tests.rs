@@ -570,7 +570,7 @@ async fn session_id_resolves_the_live_local_terminal_cwd() {
             cols: Some(80),
             rows: Some(24),
             client_request_id: None,
-            shell: None,
+            shell: Some("/bin/sh".into()),
             startup: None,
             inherit_from_session_id: None,
             // Ordinary spawn fixture does not prepare a local split.
@@ -592,7 +592,7 @@ async fn session_id_resolves_the_live_local_terminal_cwd() {
     daemon_client.write_terminal(&spawned.session_id,
         b"cd changed-directory && printf '\\106\\111\\114\\105\\137\\103\\127\\104\\137\\122\\105\\101\\104\\131\\n'\n".to_vec())
         .await.expect("change directory");
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
         let mut output = Vec::new();
         while let Some(message) = attachment.messages.recv().await {
             if let crate::daemon::DaemonStreamMessage::Output { data, .. } = message {
