@@ -120,10 +120,11 @@ async function setUpViewerAudio(work) {
   await loadModule("module-remap-source", "master=rdmic_in.monitor", "source_name=rdmic_mic", "channels=1", "channel_map=mono");
   await loadModule("module-null-sink", "sink_name=rdmic_out", "rate=48000");
   const coupling = await loadModule("module-loopback", "source=rdmic_out.monitor", "sink=rdmic_in", "latency_msec=40");
+  // 52057 of 65536 is -6 dB on PulseAudio's cubic volume scale.
   const inputs = await run("pactl", ["list", "sink-inputs"]);
   const input = inputs.split("Sink Input #").find((block) => new RegExp(`Owner Module: ${coupling}\\b`).test(block));
   if (!input) throw new Error("the coupling loopback has no sink input");
-  await run("pactl", ["set-sink-input-volume", input.split("\n")[0].trim(), "--", "-6dB"]);
+  await run("pactl", ["set-sink-input-volume", input.split("\n")[0].trim(), "52057"]);
 
   // Only the probe sees these devices as its defaults.
   const alsa = path.join(work, "asound.conf");
