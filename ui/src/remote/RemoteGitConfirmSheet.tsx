@@ -21,7 +21,6 @@ import {
 } from "../lib/gitWriteTypes";
 import type { GitWriteReceipt } from "../lib/scopedContracts";
 import { MobileSheet } from "./chat/MobileSheet";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { OPERATION_OUTCOME_UNKNOWN } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
 import type { StructuredIpcError } from "../lib/types";
@@ -349,9 +348,6 @@ export function RemoteGitConfirmSheet({
 
   const label = GIT_ACTION_LABEL[action];
   const submitting = phase.kind === "submitting";
-  useOverlayHistory(true, () => {
-    if (!submitting) onClose();
-  });
   return (
     <MobileSheet
       open

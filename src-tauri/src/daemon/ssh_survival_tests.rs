@@ -924,7 +924,8 @@ async fn ssh_daemon_restart_restores_identity_without_local_pty() {
         reply,
         DaemonResponse::RemoteSessionDetailsOk {
             details: Some(_),
-            legacy_direct_ssh: false
+            legacy_direct_ssh: false,
+            ..
         }
     ));
     write.write_all(b"{\"type\":\"attach\",\"sessionId\":\"original-pane-backend\",\"afterSequence\":999}\n").await.unwrap();
@@ -1483,6 +1484,51 @@ async fn ssh_handover_remote_details_route_to_legacy_peer_instead_of_null() {
     ));
 }
 
+/// A pane on an SSH target's own daemon that a draining predecessor still serves is asked for its
+/// proxy outcome: a predecessor that predates `paired` would call it an older direct SSH session.
+#[tokio::test]
+async fn ssh_handover_paired_details_ask_the_peer_for_the_proxy_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Arc::new(DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    ));
+    let id = "daemon-session:peer-owned";
+    let legacy = FakeLegacyDaemon::start(serde_json::json!({
+        "type": "pairedRecoveryOutcomeResult",
+        "outcome": {
+            "backendSessionId": id, "daemonEpoch": "7", "incarnation": "inc",
+            "generation": 6, "state": "proxy_attached", "blockedReason": null, "exitCode": null
+        }
+    }));
+    server
+        .session_router
+        .add_legacy_peer(legacy.peer(vec![id.into()]));
+
+    let reply = request_response(
+        &server,
+        serde_json::json!({"type":"remoteSessionDetails","sessionId":id}),
+    )
+    .await;
+
+    let DaemonResponse::RemoteSessionDetailsOk {
+        details: None,
+        legacy_direct_ssh: false,
+        paired: Some(paired),
+    } = reply
+    else {
+        panic!("expected the proxy's status, got {reply:?}");
+    };
+    assert_eq!(
+        (paired.state, paired.generation),
+        (crate::terminal::remote::RemoteConnectionState::Connected, 6)
+    );
+    assert!(matches!(
+        legacy.recorded().as_slice(),
+        [DaemonRequest::PairedRecoveryOutcome { backend_session_id }] if backend_session_id == id
+    ));
+}
+
 /// A session neither runtime owns keeps the existing local answer, and a peer transport
 /// failure must surface as an error rather than an authoritative "session is gone".
 #[tokio::test]
@@ -1510,7 +1556,8 @@ async fn ssh_handover_remote_details_fall_back_when_peer_lacks_session() {
         reply,
         DaemonResponse::RemoteSessionDetailsOk {
             details: None,
-            legacy_direct_ssh: false
+            legacy_direct_ssh: false,
+            ..
         }
     ));
     assert!(server
@@ -1581,7 +1628,8 @@ async fn local_pty_is_not_routed_to_stale_legacy_peer() {
             reply,
             DaemonResponse::RemoteSessionDetailsOk {
                 details: None,
-                legacy_direct_ssh: false
+                legacy_direct_ssh: false,
+                ..
             }
         ),
         "local pty must be classified locally, got {reply:?}"
@@ -1830,6 +1878,7 @@ async fn restored_terminal_remote_record_answers_expired_for_the_pane() {
     let DaemonResponse::RemoteSessionDetailsOk {
         details,
         legacy_direct_ssh,
+        ..
     } = reply
     else {
         panic!("expected remoteSessionDetailsOk, got {reply:?}");

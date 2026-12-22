@@ -2866,6 +2866,10 @@ pub enum DaemonResponse {
     RemoteSessionDetailsOk {
         details: Option<Box<crate::terminal::remote::RemoteSessionDetails>>,
         legacy_direct_ssh: bool,
+        /// Set instead of `details` for a pane that runs on its SSH target's own daemon, reached
+        /// through a paired proxy. Daemons older than this field omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired: Option<crate::terminal::paired_runtime::PairedSessionStatus>,
     },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]

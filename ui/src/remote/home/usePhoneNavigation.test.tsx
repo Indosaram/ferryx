@@ -51,6 +51,27 @@ describe("usePhoneNavigation", () => {
     expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
   });
 
+  it("keeps the tab a menu item chose when that menu's own entry is popped", () => {
+    const { result } = renderHook(() => usePhoneNavigation(true));
+    act(() => result.current.selectTab("supervisor"));
+    const underMenu = window.history.state;
+    const menu = renderHook(() => useOverlayHistory(true, vi.fn()));
+    act(() => result.current.selectTab("worktrees"));
+    menu.unmount();
+    popTo(underMenu);
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+  });
+
+  it("opens a session from a menu in that menu's entry, so one back returns home", () => {
+    const { result } = renderHook(() => usePhoneNavigation(true));
+    renderHook(() => useOverlayHistory(true, vi.fn()));
+    const withMenu = window.history.length;
+    act(() => result.current.openSession());
+    expect(window.history.length).toBe(withMenu);
+    expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBeUndefined();
+    expect(result.current.screen).toEqual({ kind: "session", from: "worktrees" });
+  });
+
   it("neither reads nor writes history while disabled", () => {
     window.history.replaceState({ other: 1 }, "");
     const start = window.history.length;

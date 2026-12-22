@@ -209,7 +209,9 @@ export function httpChatError(response: SupervisorHttpResponse): ChatError {
   const envelope = objectOf(data?.error) ?? data;
   const details = objectOf(envelope?.details) ?? envelope;
   const code = text(envelope?.code) ?? `HTTP_${response.status}`;
-  const message = text(envelope?.message) ?? `Supervisor chat request failed (${response.status})`;
+  // A route that is missing answers its code as the message; a code is not a sentence to show.
+  const sent = text(envelope?.message);
+  const message = sent && !/^[A-Z][A-Z0-9_]*$/.test(sent) ? sent : "The supervisor couldn't answer that. Try again.";
   return chatError(code, message, response.status, details);
 }
 
@@ -246,7 +248,9 @@ export function phoneChatTransport({ fetch, machineId, bus, pollIntervalMs = PHO
         body: route.body === undefined ? undefined : JSON.stringify(route.body),
       });
     } catch (error) {
-      return { ok: false, error: chatError(CHAT_OFFLINE, error instanceof Error ? error.message : String(error), null, null) };
+      // The transport's own text ("STREAM_CLOSED: ...") is for the log, never for the screen.
+      console.warn("[supervisorChat] request failed", route.path, error);
+      return { ok: false, error: chatError(CHAT_OFFLINE, CHAT_UNREACHABLE_COPY, null, null) };
     }
     if (response.status >= 200 && response.status < 300) {
       return { ok: true, value: decode(response.body) as ChatAnswer<O> };

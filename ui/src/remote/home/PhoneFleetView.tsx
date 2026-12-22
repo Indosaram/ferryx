@@ -23,7 +23,7 @@ import {
 import type { HostEndpoint } from "../../state/remoteHostStore";
 import { cn } from "../../lib/cn";
 import { Switch } from "../../components/ui/switch";
-import { PhoneHomeHeader } from "./PhoneHomeHeader";
+import { HOME_HEADER_ICON, PhoneHomeHeader } from "./PhoneHomeHeader";
 
 export type PhoneFleetHost = Pick<HostEndpoint, "hostId" | "generation" | "name" | "displayName">;
 
@@ -128,9 +128,9 @@ export function PhoneFleetView({
             type="button"
             aria-label="Refresh fleet"
             onClick={sampleAll}
-            className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className={HOME_HEADER_ICON}
           >
-            <RefreshCw aria-hidden="true" className="size-5" />
+            <RefreshCw aria-hidden="true" className="size-[19px]" />
           </button>
         }
       />

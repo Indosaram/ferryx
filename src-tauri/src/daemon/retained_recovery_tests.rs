@@ -412,6 +412,123 @@ async fn retained_recovery_rearms_paired_actor_with_unchanged_remote_identity() 
     daemon.terminal_service.paired().detach(&id).await.unwrap();
 }
 
+/// A pane opened on an SSH target's own daemon has no SSH helper session. It must answer with its
+/// proxy's status, not as a session an older version started, and a retry must bring a proxy back.
+#[tokio::test]
+async fn ssh_pane_on_the_targets_daemon_reports_and_retries_its_proxy() {
+    let (dir, daemon) = fixture();
+    let descriptor: crate::terminal::paired_daemon::Descriptor =
+        serde_json::from_value(serde_json::json!({
+            "hostId":"https://relay.example.test/host/ssh-target", "generation":"1",
+            "target":{"machineId":"ssh-target","daemonEpoch":"7","sessionId":"pane"},
+            "afterSequence":"3"
+        }))
+        .unwrap();
+    let id =
+        crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
+            .unwrap();
+    let path = dir.path().join("paired_descriptors.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({id.clone():descriptor})).unwrap(),
+    )
+    .unwrap();
+    daemon.terminal_service.paired().set_store_path(path);
+    daemon
+        .session_service
+        .record_ssh_paired_pane_for_test(&id, "ssh:project");
+    let details = || {
+        request(
+            &daemon,
+            DaemonRequest::RemoteSessionDetails {
+                session_id: id.clone(),
+            },
+        )
+    };
+
+    let DaemonResponse::RemoteSessionDetailsOk {
+        details: None,
+        legacy_direct_ssh: false,
+        paired: Some(paired),
+    } = details().await
+    else {
+        panic!("an SSH pane on the target's daemon must report its proxy");
+    };
+    assert_eq!(
+        paired,
+        crate::terminal::paired_runtime::PairedSessionStatus::owner_unavailable()
+    );
+
+    // A restarted daemon keeps the descriptor but not the pane's in-memory records.
+    daemon
+        .session_service
+        .forget_in_memory_ownership_for_test(&id);
+    let retried = request(
+        &daemon,
+        DaemonRequest::RetryRemoteSession {
+            session_id: id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(retried, DaemonResponse::RetryRemoteSessionOk),
+        "{retried:?}"
+    );
+    assert_eq!(daemon.terminal_service.paired().list(), vec![id.clone()]);
+    assert!(matches!(
+        details().await,
+        DaemonResponse::RemoteSessionDetailsOk {
+            legacy_direct_ssh: false,
+            paired: Some(_),
+            ..
+        }
+    ));
+    daemon.terminal_service.paired().detach(&id).await.unwrap();
+}
+
+#[test]
+fn paired_outcomes_map_to_ssh_connection_states() {
+    use crate::terminal::paired_runtime::{PairedRecoveryOutcome, PairedSessionStatus};
+    use crate::terminal::remote::{RemoteConnectionState as State, RemoteFailureKind as Kind};
+    for (state, generation, reason, expected, kind) in [
+        ("proxy_attached", Some(6), None, State::Connected, None),
+        ("proxy_attached", None, None, State::Reconnecting, None),
+        ("owner_unavailable", None, None, State::Reconnecting, None),
+        ("affirmative_exit", None, None, State::Expired, None),
+        (
+            "blocked",
+            None,
+            Some("CONTROL_CONFLICT"),
+            State::Disconnected,
+            Some(Kind::Disconnected),
+        ),
+        (
+            "blocked",
+            None,
+            Some("SESSION_EXPIRED"),
+            State::Expired,
+            Some(Kind::Expired),
+        ),
+    ] {
+        let status = PairedSessionStatus::from(&PairedRecoveryOutcome {
+            backend_session_id: "daemon-session:pane".into(),
+            daemon_epoch: "7".into(),
+            incarnation: "inc".into(),
+            generation,
+            state: state.into(),
+            blocked_reason: reason.map(str::to_owned),
+            exit_code: None,
+        });
+        assert_eq!(status.state, expected, "{state} {reason:?}");
+        assert_eq!(status.generation, generation.unwrap_or(0), "{state}");
+        assert_eq!(
+            status.failure.map(|failure| failure.kind),
+            kind,
+            "{state} {reason:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_restores_on_successor(

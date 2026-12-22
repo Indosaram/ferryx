@@ -271,7 +271,7 @@ import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { reconnectAgentSession } from "./lib/agentReconnect";
-import { isChatCapablePane, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
+import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
 import { previewRequestForSource } from "./lib/filePreviewTabRegistry";
 import { healMissingSshRegistrations } from "./lib/sshRegistrationHeal";
 import { hasValidProjectTarget, projectRootWorktree, sshProjectWorktrees } from "./lib/projectIdentity";
@@ -692,6 +692,17 @@ export function secondaryWindowBootstrap(
   const candidates = [recovered?.activeProjectId, loadWindowActiveProjectId(), loadActiveProjectId()];
   const activeProjectId = candidates.find((id) => id && projects.some((project) => project.workspaceId === id)) ?? "";
   return { projects, activeProjectId };
+}
+
+/**
+ * The live proxy that took over a pane's proxy id, or null when nothing was replaced. The id hashes
+ * the exact host, machine, epoch and session, while its incarnation is minted again whenever the
+ * local daemon is replaced (an app update), so a live proxy under the same id is the same session.
+ */
+async function replacedProxy(captured: { backendSessionId: string; incarnation?: string | null }) {
+  const details = await tauriApi.describeTerminal(captured.backendSessionId);
+  return details?.sessionId === captured.backendSessionId && details.isPairedProxy &&
+    details.incarnation && details.incarnation !== captured.incarnation ? details : null;
 }
 
 /** A paired host key is `<relay origin>/host/<machineId>`; a descriptor's target names the bare machine id. */
@@ -3174,13 +3185,14 @@ function WorkspaceApp({
       } catch (error) {
         console.warn("SSH status read after retry failed; waiting for status event", error);
       }
-      if (cancelled || settled || connectedStatus || current?.details?.state !== "connected") return;
+      const observed = current?.details ?? current?.paired;
+      if (cancelled || settled || connectedStatus || observed?.state !== "connected") return;
       connectedStatus = {
         sessionId: captured.backendSessionId,
         state: "connected",
-        generation: current.details.generation,
-        failure: current.details.failure,
-        replayGap: current.details.replayGap,
+        generation: observed.generation,
+        failure: observed.failure,
+        replayGap: current?.details?.replayGap ?? null,
       };
       settleIfConnected();
     }).catch((error) => {
@@ -3434,11 +3446,27 @@ function WorkspaceApp({
           });
         }).then((outcome) => {
           if (!outcome || !live || settled || !checkCurrent()) return;
-          if (outcome.blocked || outcome.staleTuple) {
+          if (outcome.staleTuple) {
+            return replacedProxy(captured).then((details) => {
+              if (!live || settled || !checkCurrent()) return;
+              if (!details) {
+                settle({ kind: "blocked", reason: "identity_conflict" });
+                return;
+              }
+              dispatchToWorkspace(captured.workspaceId, {
+                type: "REBIND_SESSION_BACKEND",
+                sessionId,
+                backendSessionId: captured.backendSessionId,
+                daemonEpoch: captured.daemonEpoch,
+                incarnation: details.incarnation,
+              });
+              settle({ kind: "rebound" });
+            });
+          }
+          if (outcome.blocked) {
             // A block carries the owner's own reason (a revoked pairing, a control conflict, a
-            // protocol rejection); a stale tuple is a genuine identity mismatch. Naming the real
-            // cause is the difference between an actionable message and "identity conflict" for
-            // every distinct failure.
+            // protocol rejection). Naming the real cause is the difference between an actionable
+            // message and "identity conflict" for every distinct failure.
             const reason = localRecoveryBlockReason(outcome.blockedCode);
             settle({ kind: "blocked", reason });
           } else if (outcome.affirmativeExit) {
@@ -3482,18 +3510,39 @@ function WorkspaceApp({
         let live = true;
         const release = operation.acquire();
         onResult({ kind: "pending" });
-        const waiting = operation.promise;
         const stopListening = () => {
           live = false;
           release();
         };
-        void waiting.then((status) => {
-          if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
+        const currentOwner = () => {
           const current = stateRef.current.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
-          if (!current || current.backendSessionId !== captured.backendSessionId ||
-              current.daemonEpoch !== captured.daemonEpoch || current.incarnation !== captured.incarnation ||
-              current.recoveryKey !== captured.recoveryKey || current.recoveryToken !== captured.recoveryToken) {
+          return current && current.backendSessionId === captured.backendSessionId &&
+            current.daemonEpoch === captured.daemonEpoch && current.incarnation === captured.incarnation &&
+            current.recoveryKey === captured.recoveryKey && current.recoveryToken === captured.recoveryToken
+            ? current : null;
+        };
+        // An SSH project's pane can still run through a paired proxy. The SSH retry carries no
+        // identity, so a replaced proxy has to be recognized before it, or attach keeps refusing.
+        const replaced = isPairedProxySessionId(captured.backendSessionId)
+          ? replacedProxy(captured) : Promise.resolve(null);
+        void replaced.then(async (details) => {
+          const status = details ? null : await operation.promise;
+          if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
+          const current = currentOwner();
+          if (!current) {
             onResult({ kind: "cancelled" });
+            return;
+          }
+          if (!status) {
+            dispatchToWorkspace(session.workspaceId, {
+              type: "REBIND_SESSION_BACKEND",
+              sessionId,
+              backendSessionId: captured.backendSessionId,
+              // These panes are fenced on the serving daemon's epoch, which moved with the proxy.
+              daemonEpoch: details?.daemonEpoch ?? captured.daemonEpoch,
+              incarnation: details?.incarnation,
+            });
+            onResult({ kind: "rebound" });
             return;
           }
           onResult({ kind: "ready", session: { ...current, remoteConnectionState: "connected", remoteGeneration: status.generation } });
@@ -3517,6 +3566,7 @@ function WorkspaceApp({
           case "pending":
             return;
           case "ready":
+          case "rebound":
           case "exited":
             settled = true;
             resolve();

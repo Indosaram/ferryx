@@ -388,7 +388,7 @@ describe("RemoteApp phone home", () => {
     const filterPopover = await screen.findByTestId("worktrees-filter-popover");
     const linuxChip = await within(filterPopover).findByRole("tab", { name: /Linux Box/ });
     act(() => fireEvent.click(linuxChip));
-    act(() => fireEvent.click(within(filterPopover).getByRole("button", { name: "Done" })));
+    act(() => fireEvent.click(screen.getByTestId("worktrees-filter-backdrop")));
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "New worktree" }));

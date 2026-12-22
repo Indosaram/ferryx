@@ -272,10 +272,26 @@ export function SupervisorChatSurface({
           ? null
           : row,
       );
+    } else if (result.error.status === 404) {
+      // An older Ferryx has no outbox: nothing is queued there.
+      setOutbox(null);
+      setOutboxError(null);
     } else {
       setOutboxError(result.error.message);
     }
   }, [client]);
+
+  // Read again when the holder comes back: what failed while it was away must not stay on screen.
+  const holderUnavailable = Boolean(holderUnavailableReason);
+  const wasUnavailable = useRef(holderUnavailable);
+  const [reconnects, setReconnects] = useState(0);
+  useEffect(() => {
+    if (wasUnavailable.current && !holderUnavailable) {
+      setReconnects((count) => count + 1);
+      if (selectedRef.current) void reloadDetail(selectedRef.current);
+    }
+    wasUnavailable.current = holderUnavailable;
+  }, [holderUnavailable, reloadDetail]);
 
   useEffect(() => {
     void reloadThreads();
@@ -294,7 +310,7 @@ export function SupervisorChatSurface({
     return () => {
       cancelled = true;
     };
-  }, [client, reloadThreads, reloadOutbox]);
+  }, [client, reloadThreads, reloadOutbox, reconnects]);
 
   useEffect(() => {
     setDetail(null);
@@ -604,7 +620,7 @@ export function SupervisorChatSurface({
   const threadRows = (
     <>
       {threadsLoading && threads.length === 0 && !threadsError ? (
-        <div role="status" aria-label="Loading threads" className="flex flex-col gap-1.5 px-1">
+        <div role="status" aria-label="Loading threads" className={cn("flex flex-col gap-1.5", !mobile && "px-1")}>
           {[0, 1, 2].map((i) => (
             <span key={i} className="h-7 animate-pulse rounded-md bg-chat-surface-raised motion-reduce:animate-none" />
           ))}
@@ -767,7 +783,7 @@ export function SupervisorChatSurface({
     ) : null;
 
   const feedColumn = (
-    <div ref={feedRef} className={cn("min-h-0 flex-1 overflow-y-auto scrollbar-sleek", mobile ? "px-3" : "px-6")} data-testid="chat-feed">
+    <div ref={feedRef} className={cn("min-h-0 flex-1 overflow-y-auto", mobile ? "scrollbar-none px-5" : "scrollbar-sleek px-6")} data-testid="chat-feed">
       {emptyIntro}
       {selectedId !== null && detail === null && !detailError ? (
         <div role="status" aria-label="Loading conversation" className="mx-auto flex max-w-[672px] flex-col gap-4 py-6">
@@ -821,7 +837,7 @@ export function SupervisorChatSurface({
                   </div>
                 </div>
               ))}
-              {outboxError && !threadsError ? (
+              {outboxError && !threadsError && !holderUnavailable ? (
                 <p role="alert" data-testid="chat-outbox-list-error" className={cn("text-chat-danger", textSm)}>
                   {outboxError}
                 </p>
@@ -837,7 +853,7 @@ export function SupervisorChatSurface({
   );
 
   const composer = (
-    <form onSubmit={onSubmit} className={cn("shrink-0", mobile ? "px-3 pb-3 pt-2" : "px-6 pb-5 pt-2")}>
+    <form onSubmit={onSubmit} className={cn("shrink-0", mobile ? "px-4 pb-3 pt-2" : "px-6 pb-5 pt-2")}>
       <div className={cn("mx-auto flex w-full flex-col gap-1.5", !mobile && "max-w-[672px]")}>
         {sendError ? (
           <div className="flex flex-wrap items-center gap-2 px-1">
@@ -858,7 +874,7 @@ export function SupervisorChatSurface({
             ) : null}
           </div>
         ) : null}
-        {harnessError && !threadsError ? (
+        {harnessError && !threadsError && !holderUnavailable ? (
           <p role="alert" data-testid="chat-harness-error" className={cn("px-1 text-chat-danger", textSm)}>
             {harnessError}
           </p>
@@ -890,7 +906,7 @@ export function SupervisorChatSurface({
   );
 
   const topBar = (
-    <div className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", mobile ? "px-2 py-1.5" : "h-12 px-4")}>
+    <div className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", mobile ? cn("py-1.5 pr-2.5", selectedId ? "pl-2" : "pl-5") : "h-12 px-4")}>
       {mobile && selectedId ? (
         <button
           type="button"
@@ -925,7 +941,7 @@ export function SupervisorChatSurface({
     <div data-testid="chat-main-panel" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
       {topBar}
       {mobile ? null : memoryDrawer}
-      {banner ? <div className={cn("shrink-0", mobile ? "px-3 pt-2" : "px-6 pt-3")}><div className={cn("mx-auto flex w-full flex-col gap-2", !mobile && "max-w-[672px]")}>{banner}</div></div> : null}
+      {banner ? <div className={cn("shrink-0", mobile ? "px-5 pt-2" : "px-6 pt-3")}><div className={cn("mx-auto flex w-full flex-col gap-2", !mobile && "max-w-[672px]")}>{banner}</div></div> : null}
       {detailError ? (
         <p role="alert" data-testid="chat-detail-error" className={cn("shrink-0 px-6 pt-3 text-chat-danger", textSm)}>
           {detailError}
@@ -971,7 +987,7 @@ export function SupervisorChatSurface({
       className={cn("flex h-full min-h-0 flex-col text-phone-body text-chat-foreground", className)}
     >
       {showList ? (
-        <div data-testid="chat-thread-list-panel" className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-4 pb-4 pt-2">
+        <div data-testid="chat-thread-list-panel" className="flex min-w-0 flex-1 flex-col gap-3 overflow-y-auto px-5 pb-4 pt-2">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-phone-title font-semibold text-chat-foreground">Chats</h3>
             <div className="flex items-center gap-1.5">

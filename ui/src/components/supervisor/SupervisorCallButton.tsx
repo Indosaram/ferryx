@@ -70,15 +70,13 @@ export function SupervisorCallButton({
           variant === "pill"
             ? "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] bg-primary/15 px-2.5 text-[12.5px] font-semibold text-status-working transition-colors hover:bg-primary/25 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             : variant === "mobile"
-              ? "grid size-11 shrink-0 place-items-center rounded-full text-status-working transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              ? "grid size-11 shrink-0 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               : "inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-white/[0.08] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           className,
         )}
       >
         {variant === "mobile" ? (
-          <span className="grid size-[34px] place-items-center rounded-full bg-primary/15">
-            <Phone className="size-4" aria-hidden />
-          </span>
+          <Phone className="size-[19px]" aria-hidden />
         ) : (
           <>
             <Phone className={variant === "pill" ? "size-3.5" : "size-3"} aria-hidden />

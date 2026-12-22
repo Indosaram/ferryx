@@ -1,8 +1,9 @@
 import { Check, ChevronDown, Search, ShieldCheck, Star, X } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
+import { LINE_WINDOW_ROW_ATTRIBUTE, useLineWindow } from "../../lib/useLineWindow";
 import { useOverlayHistory } from "../home/usePhoneNavigation";
 import type { StructuredModelInfo, StructuredPermissionMode } from "../../lib/structuredChatTypes";
 
@@ -74,6 +75,9 @@ const PERMISSION_OPTIONS: readonly { readonly id: StructuredPermissionMode; read
   { id: "supervised", label: "Supervised" },
 ];
 
+const MODEL_WINDOW_THRESHOLD = 100;
+const MODEL_ROW_ESTIMATED_HEIGHT = 54;
+
 const FAVORITES_STORAGE_KEY = "ferryx.mobile.favoriteModels.v1";
 
 function readFavoriteModels(): string[] {
@@ -132,6 +136,7 @@ export function ModelReasoningSheet({
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [favorites, setFavorites] = useState<string[]>(() => readFavoriteModels());
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   const harnesses = useMemo(() => {
     if (!availableHarnesses || availableHarnesses.length === 0) return HARNESS_CATALOG;
@@ -206,6 +211,21 @@ export function ModelReasoningSheet({
     return match?.name ?? selectedModelId;
   }, [activeHarness.label, modelRows, selectedModelId]);
 
+  const modelWindow = useLineWindow({
+    count: modelRows.length,
+    enabled: open && modelRows.length > MODEL_WINDOW_THRESHOLD,
+    estimatedRowHeight: MODEL_ROW_ESTIMATED_HEIGHT,
+    contentKey: `${activeHarness.id}:${favoritesOnly ? 1 : 0}:${search}`,
+  });
+
+  useEffect(() => {
+    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = 0;
+  }, [activeHarness.id, favoritesOnly, search]);
+
+  const visibleModelRows = modelWindow.active
+    ? modelRows.slice(modelWindow.start, modelWindow.end)
+    : modelRows;
+
   const effortIndex = Math.max(
     0,
     REASONING_EFFORTS.findIndex((item) => item.id === selectedEffort),
@@ -234,25 +254,17 @@ export function ModelReasoningSheet({
           <span aria-hidden="true" className="h-1 w-9 rounded-full bg-chat-border/80" />
         </div>
 
-        <div className="flex items-center justify-between px-3 py-2">
-          <button
-            type="button"
-            aria-label="Collapse"
-            onClick={onClose}
-            className="grid size-10 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
-          >
-            <ChevronDown aria-hidden="true" className="size-5" />
-          </button>
-          <h2 className="text-[15.5px] font-semibold tracking-[-0.01em] text-chat-foreground">
+        <div className="flex items-center justify-between py-1 pl-4 pr-2">
+          <h2 className="text-[0.9375rem] font-semibold text-chat-foreground">
             Model &amp; reasoning
           </h2>
           <button
             type="button"
             aria-label="Close"
             onClick={onClose}
-            className="grid size-10 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
+            className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-foreground"
           >
-            <X aria-hidden="true" className="size-5" />
+            <X aria-hidden="true" className="size-4" />
           </button>
         </div>
 
@@ -326,57 +338,84 @@ export function ModelReasoningSheet({
             ) : null}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-chat-border/25 scrollbar-sleek">
+          <div
+            ref={(el) => {
+              scrollContainerRef.current = el;
+              modelWindow.scrollRef(el);
+            }}
+            data-testid="model-sheet-list"
+            data-windowed={modelWindow.active ? "true" : undefined}
+            className="min-h-0 flex-1 overflow-y-auto scrollbar-sleek"
+          >
             {modelRows.length === 0 ? (
               <div className="px-4 py-6 text-center text-xs text-chat-foreground-tertiary">
                 No matching models
               </div>
             ) : (
-              modelRows.map((row) => {
-                const isSelected = selectedModelId === row.id;
-                const favKey = `${activeHarness.id}:${row.id ?? "default"}`;
-                const isFav = favorites.includes(favKey);
-                return (
+              <div ref={modelWindow.listRef}>
+                {modelWindow.padTop > 0 ? (
                   <div
-                    key={favKey}
-                    className={cn(
-                      "flex items-center gap-2 transition-colors",
-                      isSelected && "bg-chat-surface-raised/90",
-                    )}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectModel(activeHarness.id, row.id);
-                        onClose();
-                      }}
-                      className="flex min-h-[50px] min-w-0 flex-1 flex-col justify-center px-3.5 py-2 text-left hover:bg-chat-row-hover"
-                    >
-                      <span
+                    aria-hidden="true"
+                    data-testid="model-sheet-spacer-top"
+                    style={{ height: modelWindow.padTop }}
+                  />
+                ) : null}
+                <div className="divide-y divide-chat-border/25">
+                  {visibleModelRows.map((row) => {
+                    const isSelected = selectedModelId === row.id;
+                    const favKey = `${activeHarness.id}:${row.id ?? "default"}`;
+                    const isFav = favorites.includes(favKey);
+                    return (
+                      <div
+                        key={favKey}
+                        {...{ [LINE_WINDOW_ROW_ATTRIBUTE]: "" }}
                         className={cn(
-                          "truncate text-[14.5px] leading-snug text-chat-foreground",
-                          isSelected ? "font-semibold" : "font-medium",
+                          "flex items-center gap-2 transition-colors",
+                          isSelected && "bg-chat-surface-raised/90",
                         )}
                       >
-                        {row.name}
-                      </span>
-                      {row.provider ? (
-                        <span className="truncate text-xs text-chat-foreground-tertiary">
-                          {row.provider}
-                        </span>
-                      ) : null}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={isFav ? `Unfavorite ${row.name}` : `Favorite ${row.name}`}
-                      onClick={() => toggleFavorite(favKey)}
-                      className="mr-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-chat-foreground-tertiary hover:bg-chat-row-hover hover:text-chat-foreground"
-                    >
-                      <Star aria-hidden="true" className={cn("size-4", isFav && "fill-current text-status-warning")} />
-                    </button>
-                  </div>
-                );
-              })
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectModel(activeHarness.id, row.id);
+                            onClose();
+                          }}
+                          className="flex min-h-[50px] min-w-0 flex-1 flex-col justify-center px-3.5 py-2 text-left hover:bg-chat-row-hover"
+                        >
+                          <span
+                            className={cn(
+                              "truncate text-[14.5px] leading-snug text-chat-foreground",
+                              isSelected ? "font-semibold" : "font-medium",
+                            )}
+                          >
+                            {row.name}
+                          </span>
+                          {row.provider ? (
+                            <span className="truncate text-xs text-chat-foreground-tertiary">
+                              {row.provider}
+                            </span>
+                          ) : null}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={isFav ? `Unfavorite ${row.name}` : `Favorite ${row.name}`}
+                          onClick={() => toggleFavorite(favKey)}
+                          className="mr-1.5 grid size-11 shrink-0 place-items-center rounded-lg text-chat-foreground-tertiary hover:bg-chat-row-hover hover:text-chat-foreground"
+                        >
+                          <Star aria-hidden="true" className={cn("size-4", isFav && "fill-current text-status-warning")} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                {modelWindow.padBottom > 0 ? (
+                  <div
+                    aria-hidden="true"
+                    data-testid="model-sheet-spacer-bottom"
+                    style={{ height: modelWindow.padBottom }}
+                  />
+                ) : null}
+              </div>
             )}
             {activeLiveModels.length === 0 && search.trim().length === 0 && !favoritesOnly ? (
               <div
@@ -385,7 +424,9 @@ export function ModelReasoningSheet({
               >
                 {loadingModels
                   ? `Loading ${activeHarness.label} models from host…`
-                  : `Open a ${activeHarness.label} session to load live models from the host.`}
+                  : liveHarnessId === activeHarness.id
+                    ? "The computer did not return a model list."
+                    : `Models appear once ${activeHarness.label} is running on your computer.`}
               </div>
             ) : null}
           </div>

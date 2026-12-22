@@ -2,7 +2,6 @@ import { Plus, SquarePen, Terminal, type LucideIcon } from "lucide-react";
 import type { RemoteTerminalTabInfo } from "../RemoteSessionList";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
-import { useOverlayHistory } from "../home/usePhoneNavigation";
 import { sessionLabels } from "../sessionLabel";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 
@@ -56,7 +55,6 @@ export function MobileSessionSwitcherSheet({
   onNewTerminal,
   onNewChat,
 }: MobileSessionSwitcherSheetProps) {
-  useOverlayHistory(open, () => onOpenChange(false));
   const isPending = Boolean(pending);
   const rowLabels = sessionRowLabels(tabs, worktreeLabel);
 

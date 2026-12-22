@@ -36,6 +36,13 @@ describe("viewModeAfterOpen", () => {
     expect(viewModeAfterOpen("chat", { sameWorktree: true, createTerminal: true })).toBe("chat");
   });
 
+  it("lands on terminal when preferTerminal is set, even from chat in the same or another worktree", () => {
+    for (const current of ["chat", "terminal", "browser", "mail"] as const) {
+      expect(viewModeAfterOpen(current, { sameWorktree: false, createTerminal: false, preferTerminal: true })).toBe("terminal");
+      expect(viewModeAfterOpen(current, { sameWorktree: true, createTerminal: false, preferTerminal: true })).toBe("terminal");
+    }
+  });
+
   it("never carries a browser or mail view onto a picked session", () => {
     expect(viewModeAfterOpen("browser", { sameWorktree: true, createTerminal: false })).toBe("chat");
     expect(viewModeAfterOpen("mail", { sameWorktree: true, createTerminal: false })).toBe("chat");

@@ -542,6 +542,79 @@ pub struct PairedRecoveryOutcome {
     pub exit_code: Option<i32>,
 }
 
+impl PairedRecoveryOutcome {
+    /// This outcome in the connection terms SSH panes report.
+    pub(crate) fn connection(
+        &self,
+    ) -> (
+        super::remote::RemoteConnectionState,
+        Option<super::remote::RemoteFailure>,
+    ) {
+        use super::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        let state = match self.state.as_str() {
+            "proxy_attached" => RemoteConnectionState::Connected,
+            "affirmative_exit" => RemoteConnectionState::Expired,
+            "blocked" => RemoteConnectionState::Disconnected,
+            _ => RemoteConnectionState::Reconnecting,
+        };
+        let reason = self
+            .blocked_reason
+            .clone()
+            .or_else(|| (self.state == "blocked").then(|| "blocked".to_owned()));
+        let failure = reason.map(|message| RemoteFailure {
+            kind: RemoteFailureKind::Disconnected,
+            message,
+        });
+        (state, failure)
+    }
+}
+
+/// Connection status of a paired proxy, as `RemoteSessionDetails` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedSessionStatus {
+    pub state: super::remote::RemoteConnectionState,
+    pub generation: u64,
+    pub failure: Option<super::remote::RemoteFailure>,
+}
+
+impl PairedSessionStatus {
+    /// The target's daemon is known but no proxy runs for it here; a retry installs one.
+    pub(crate) fn owner_unavailable() -> Self {
+        Self {
+            state: super::remote::RemoteConnectionState::Disconnected,
+            generation: 0,
+            failure: Some(super::remote::RemoteFailure {
+                kind: super::remote::RemoteFailureKind::Disconnected,
+                message: "OWNER_UNAVAILABLE".into(),
+            }),
+        }
+    }
+}
+
+impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
+    fn from(outcome: &PairedRecoveryOutcome) -> Self {
+        use super::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        let (mut state, mut failure) = outcome.connection();
+        if state == RemoteConnectionState::Connected && outcome.generation.is_none() {
+            state = RemoteConnectionState::Reconnecting;
+        }
+        // The target's daemon says this exact session is gone, so no retry can reach it.
+        if outcome.blocked_reason.as_deref() == Some("SESSION_EXPIRED") {
+            state = RemoteConnectionState::Expired;
+            failure = Some(RemoteFailure {
+                kind: RemoteFailureKind::Expired,
+                message: "SESSION_EXPIRED".into(),
+            });
+        }
+        Self {
+            state,
+            generation: outcome.generation.unwrap_or(0),
+            failure,
+        }
+    }
+}
+
 /// Publishes `next` only when it differs from the current outcome, so a subscriber wakes once
 /// per real change and never for a republish of the same tuple.
 fn publish_outcome(

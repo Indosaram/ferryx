@@ -52,7 +52,7 @@ pub fn validate_create_startup(value: &serde_json::Value) -> Result<(), &'static
         };
         if provider
             .keys()
-            .any(|key| !matches!(key.as_str(), "key" | "id"))
+            .any(|key| !matches!(key.as_str(), "key" | "id" | "launcher"))
         {
             return Err("INVALID_REQUEST");
         }
