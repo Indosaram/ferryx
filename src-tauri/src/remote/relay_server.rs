@@ -19360,22 +19360,24 @@ mod tests {
             platform: "slack".into(),
             sha256: "0".repeat(64),
         }];
-        let send = |machine: &str, supervisor_id: &str, fingerprints: Vec<_>, replace| {
+        let send = |machine: &str, supervisor_id: &str, fingerprints: Vec<_>, release: Option<u64>| {
             state.answer_supervisor_bot(
                 machine,
                 &SupervisorBotRequest::SupervisorTokenClaim(SupervisorTokenClaim {
                     request_id: "claim".into(),
                     supervisor_id: supervisor_id.into(),
                     fingerprints,
-                    replace,
-                    release_before_revision: None,
+                    replace: release.is_some(),
+                    release_before_revision: release,
                 }),
                 LEASE_T0,
             )
         };
         let claim =
-            |supervisor_id: &str| send("owned-machine", supervisor_id, token.clone(), false);
-        assert_eq!(claim("default").outcome, SupervisorBotOutcome::Ok);
+            |supervisor_id: &str| send("owned-machine", supervisor_id, token.clone(), None);
+        let claimed = claim("default");
+        assert_eq!(claimed.outcome, SupervisorBotOutcome::Ok);
+        assert!(claimed.claim_revision.is_some());
         let refused = claim("work");
         assert_eq!(refused.outcome, SupervisorBotOutcome::Refused);
         assert_eq!(refused.reason_code.as_deref(), Some("CHAT_TOKEN_IN_USE"));
@@ -19385,9 +19387,19 @@ mod tests {
 
         // Only the machine holding the bot's lease frees a claim.
         state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
-        send("second-machine", "default", Vec::new(), true);
+        send(
+            "second-machine",
+            "default",
+            Vec::new(),
+            claimed.claim_revision,
+        );
         assert_eq!(claim("work").outcome, SupervisorBotOutcome::Refused);
-        send("owned-machine", "default", Vec::new(), true);
+        send(
+            "owned-machine",
+            "default",
+            Vec::new(),
+            claimed.claim_revision,
+        );
         assert_eq!(claim("work").outcome, SupervisorBotOutcome::Ok);
 
         set_standby(&account, true);

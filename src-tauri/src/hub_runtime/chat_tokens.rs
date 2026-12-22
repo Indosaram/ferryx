@@ -67,6 +67,7 @@ fn configured(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<Vec<Claim>> {
 }
 
 enum Answer {
+    /// The claim's revision; a relay that does not number its claims sends none.
     Ok(Option<u64>),
     InUse(SupervisorTokenConflict),
     /// The relay has no bot registry, so the account has no bot but `default`.
@@ -74,11 +75,12 @@ enum Answer {
     Unreachable,
 }
 
+/// Adds `tokens` to the bot's claims. With a revision, the relay then frees the bot's other
+/// claims made at or before it.
 async fn claim(
     transport: &Transport,
     bot: &SupervisorId,
     tokens: &[Claim],
-    replace: bool,
     release_before_revision: Option<u64>,
 ) -> Answer {
     let Some(transport) = transport else {
@@ -95,7 +97,7 @@ async fn claim(
                 sha256: token.sha256.clone(),
             })
             .collect(),
-        replace,
+        replace: release_before_revision.is_some(),
         release_before_revision,
     });
     let ack = match transport.bot_call(request).await {
@@ -170,15 +172,14 @@ fn view(check: &Check) -> (Vec<Vec<Claim>>, Claims) {
     )
 }
 
-fn claim_again(gate: &ChatGate) {
-    gate.forget_wanted();
-    gate.wake();
-}
-
 /// Claims the bot's configured and rejected tokens and records what the relay confirmed. The
 /// claims lock is never held across a relay call, so a save is not kept waiting: the lock is
 /// taken again before writing, and a save that landed meanwhile wins.
 async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
+    // The empty claim only asks the relay for a revision, the bound of this round's release. It
+    // comes before the view: a save holds the lock from its claim to its file, so the view has
+    // every claim this machine made up to the bound; a later claim, from any machine, is above.
+    let opened = claim(transport, &check.bot, &[], None).await;
     let Some(held) = lock(check.home.clone()).await else {
         return;
     };
@@ -191,7 +192,6 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
         }
     }
     let mut kept = Vec::new();
-    let mut max_revision: Option<u64> = None;
     let mut reasons = BTreeMap::new();
     let mut no_registry = false;
     let mut unreachable = false;
@@ -199,12 +199,14 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
         let Some(platform) = group.first().and_then(|t| platform_name(&t.platform)) else {
             continue;
         };
-        let answer = claim(transport, &check.bot, group, false, None).await;
+        // A relay that did not answer the first call is not waited for once per platform.
+        let answer = match opened {
+            Answer::Ok(_) => claim(transport, &check.bot, group, None).await,
+            Answer::NoRegistry => Answer::NoRegistry,
+            Answer::InUse(_) | Answer::Unreachable => Answer::Unreachable,
+        };
         let withheld = match answer {
-            Answer::Ok(revision) => {
-                if let Some(rev) = revision {
-                    max_revision = Some(max_revision.map_or(rev, |cur| cur.max(rev)));
-                }
+            Answer::Ok(_) => {
                 kept.extend(group.iter().cloned());
                 None
             }
@@ -238,7 +240,8 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
         return;
     };
     if view(check) != seen {
-        claim_again(gate);
+        gate.forget_wanted();
+        gate.wake();
         return;
     }
     if no_registry && check.bot.is_default() {
@@ -261,22 +264,17 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
             tokens: kept.clone(),
         },
     );
-    let written = view(check);
     drop(held);
     gate.publish(reasons);
+    let Answer::Ok(Some(bound)) = opened else {
+        return;
+    };
     // The holder's other claims are freed only once nothing here uses them any more.
     if tokio::time::timeout(SEND_WAIT, gate.stopped_using(&kept))
         .await
         .is_ok()
     {
-        claim(transport, &check.bot, &kept, true, max_revision).await;
-        // A save that landed during the release may have lost its claim to it.
-        let Some(_held) = lock(check.home.clone()).await else {
-            return;
-        };
-        if view(check) != written {
-            claim_again(gate);
-        }
+        claim(transport, &check.bot, &kept, Some(bound)).await;
     }
 }
 
@@ -446,7 +444,7 @@ pub(super) async fn start_warnings() -> Vec<String> {
 /// nothing; the saving command records the confirmation itself, under its claims lock.
 async fn claim_saved(bot: &SupervisorId, transport: &Transport, sha256: String) -> Value {
     let token = Claim::new(chat_gate::TELEGRAM, sha256);
-    match claim(transport, bot, &[token], false, None).await {
+    match claim(transport, bot, &[token], None).await {
         Answer::Ok(_) => json!({"status": "ok"}),
         Answer::InUse(conflict) => json!({
             "status": "failed",
@@ -507,7 +505,7 @@ pub(super) fn save_telegram(
         return write().map(Saved::Active);
     }
     let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, bot);
-    // Held until the file is written, so no claim round releases the claim in between.
+    // Held until the file is written, so a claim round that may release the claim sees the token.
     let _lock = chat_gate::lock_claims(&bot_home).map_err(|error| error.to_string())?;
     let sha256 = sha256_hex(token);
     match ask(sha256.clone()) {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::account::store::{AccountStore, UserRecord};
+use crate::account::store::{AccountStore, MachineRecord, UserRecord};
 use crate::account::supervisor_bots::{self as bots, BotError};
 use crate::account::supervisor_lease::{self as lease, lease_transaction};
 use crate::remote::protocol::{SupervisorBotAck, SupervisorLeaseAck, SupervisorLeaseRequest};
@@ -26,8 +26,9 @@ pub(in crate::hub_runtime) struct Relay {
     hold: Mutex<Option<Hold>>,
 }
 
-/// Parks the next claim: it reports that it arrived, then waits to be let through.
+/// Parks the next claim `on` picks: it reports that it arrived, then waits to be let through.
 struct Hold {
+    on: fn(&SupervisorTokenClaim) -> bool,
     arrived: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
@@ -42,6 +43,23 @@ impl Relay {
                 user_id: USER.into(),
                 email: "u1@test.local".into(),
                 created_at: 1,
+            },
+        );
+        store.machines.insert(
+            "rec-holder".into(),
+            MachineRecord {
+                machine_record_id: "rec-holder".into(),
+                owner_user_id: USER.into(),
+                machine_id: HOLDER.into(),
+                display_name: "Holder".into(),
+                public_key: "pk".into(),
+                attach_public_key: "apk".into(),
+                relay_origin: "https://relay.test".into(),
+                platform: "linux".into(),
+                enrollment_epoch: 1,
+                enrolled_at: 1,
+                last_seen_at: 0,
+                device_key: None,
             },
         );
         store.save(dir.path()).unwrap();
@@ -69,6 +87,30 @@ impl Relay {
     fn set_reachable(&self, reachable: bool) {
         *self.reachable.lock() = reachable;
         self.session.send_replace(Some(true));
+    }
+
+    /// Runs `round`, and `landing` while the first claim `on` picks is on its way to the relay.
+    async fn while_parked(
+        &self,
+        on: fn(&SupervisorTokenClaim) -> bool,
+        round: impl std::future::Future<Output = ()>,
+        landing: impl std::future::Future<Output = ()>,
+    ) {
+        let (arrived, pending) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        *self.hold.lock() = Some(Hold {
+            on,
+            arrived,
+            release: held,
+        });
+        tokio::join!(round, async {
+            tokio::time::timeout(BOUND, pending)
+                .await
+                .expect("the claim arrives")
+                .unwrap();
+            landing.await;
+            release.send(()).unwrap();
+        });
     }
 
     /// `work` already claims `token`.
@@ -127,7 +169,7 @@ impl LeaseTransport for Session {
         let SupervisorBotRequest::SupervisorTokenClaim(claim) = request else {
             panic!("only token claims are sent");
         };
-        let hold = relay.hold.lock().take();
+        let hold = relay.hold.lock().take_if(|hold| (hold.on)(&claim));
         if let Some(hold) = hold {
             let _ = hold.arrived.send(());
             let _ = hold.release.await;
@@ -337,21 +379,15 @@ async fn a_refused_save_changes_nothing_and_an_accepted_one_is_usable_at_once() 
 async fn a_save_during_a_pending_round_does_not_wait_and_wins() {
     let relay = Relay::new(true);
     let work = Host::new(&relay, HOLDER, &relay.work, &[(TG, "1:old")]);
-    let (arrived, pending) = tokio::sync::oneshot::channel();
-    let (release, held) = tokio::sync::oneshot::channel();
-    *relay.hold.lock() = Some(Hold {
-        arrived,
-        release: held,
-    });
     let saving = async {
-        pending.await.unwrap();
         let saved = tokio::time::timeout(BOUND, work.save("2:new"))
             .await
             .expect("the save does not wait for the round");
         assert!(matches!(saved, Ok(Saved::Active(_))));
-        release.send(()).unwrap();
     };
-    tokio::join!(work.round(), saving);
+    relay
+        .while_parked(|claim| !claim.fingerprints.is_empty(), work.round(), saving)
+        .await;
     assert!(work.read("telegram", "2:new").is_some());
     let default = Host::new(&relay, HOLDER, &SupervisorId::default(), &[(TG, "2:new")]);
     default.round().await;
@@ -523,70 +559,67 @@ async fn a_relay_without_the_registry_keeps_default_working_and_refuses_other_bo
 }
 
 #[tokio::test]
-async fn a_save_between_round_write_and_release_keeps_its_relay_claim() {
+async fn a_save_between_a_rounds_write_and_its_release_keeps_its_claim() {
     let relay = Relay::new(true);
-    let default = Host::new(&relay, HOLDER, &SupervisorId::default(), &[(TG, "tg-a")]);
-    default.round().await;
+    let holder = Host::new(&relay, HOLDER, &SupervisorId::default(), &[(TG, "1:old")]);
+    let saving = async {
+        assert!(matches!(holder.save("2:new").await, Ok(Saved::Active(_))));
+    };
+    relay
+        .while_parked(|claim| claim.replace, holder.round(), saving)
+        .await;
+    assert!(holder.read("telegram", "2:new").is_some());
 
-    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-
-    // Hold `tg-a` in `ChatGate` so `round()` blocks in `stopped_using` after writing
-    // `token-claims.json`, then arm `relay.hold` for the `replace=true` release.
-    let _using = default
-        .gate
-        .use_token(chat_gate::TELEGRAM, &sha256_hex("tg-a"))
-        .expect("tg-a is confirmed");
-
-    let round_task = tokio::spawn({
-        let default_gate = default.gate.clone();
-        let default_bot = default.bot.clone();
-        let default_home = default.bot_home();
-        let transport = default.transport();
-        async move {
-            let check = Check {
-                bot: default_bot,
-                home: default_home,
-                lookup: Arc::new(|name| (name == TG).then(|| "tg-a".to_string())),
-            };
-            round(&check, &default_gate, &transport).await;
-        }
-    });
-
-    tokio::task::yield_now().await;
-    *relay.hold.lock() = Some(Hold {
-        arrived: arrived_tx,
-        release: release_rx,
-    });
-    drop(_using);
-
-    tokio::time::timeout(BOUND, arrived_rx)
-        .await
-        .expect("replace=true release arrived")
-        .unwrap();
-
-    // Meanwhile, `set-token` saves a new token `xoxb-b` for `default` on the relay.
-    lease_transaction(relay.dir.path(), |tx| {
-        bots::claim_tokens(
-            tx,
-            USER,
-            "default",
-            &[SupervisorTokenFingerprint {
-                platform: chat_gate::SLACK.into(),
-                sha256: sha256_hex("xoxb-b"),
-            }],
-            2,
-        )
-    })
-    .unwrap();
-
-    let _ = release_tx.send(());
-    tokio::time::timeout(BOUND, round_task)
-        .await
-        .expect("round finished")
-        .unwrap();
-
-    let work = Host::new(&relay, HOLDER, &relay.work, &[(BOT, "xoxb-b")]);
+    let work = Host::new(&relay, HOLDER, &relay.work, &[(TG, "2:new")]);
     work.round().await;
-    assert_eq!(work.refusal("slack"), Some("CHAT_TOKEN_IN_USE"));
+    assert_eq!(work.refusal("telegram"), Some("CHAT_TOKEN_IN_USE"));
+}
+
+#[tokio::test]
+async fn removing_the_last_token_frees_it_for_another_bot() {
+    let relay = Relay::new(true);
+    let holder = Host::new(&relay, HOLDER, &SupervisorId::default(), &[(TG, "1:only")]);
+    holder.round().await;
+    let work = Host::new(&relay, HOLDER, &relay.work, &[(TG, "1:only")]);
+    work.round().await;
+    assert_eq!(work.refusal("telegram"), Some("CHAT_TOKEN_IN_USE"));
+
+    holder.set(&[]);
+    holder.round().await;
+    work.round().await;
+    assert!(work.gate.all().is_empty());
+    assert!(work.read("telegram", "1:only").is_some());
+}
+
+#[tokio::test]
+async fn a_claim_another_machine_makes_between_two_groups_survives_the_release() {
+    let relay = Relay::new(true);
+    let bot = SupervisorId::default();
+    let holder = Host::new(
+        &relay,
+        HOLDER,
+        &bot,
+        &[(BOT, "xoxb-holder"), ("DISCORD_BOT_TOKEN", "discord-holder")],
+    );
+    let standby = Host::new(&relay, STANDBY, &bot, &[]);
+    let saving = async {
+        assert!(matches!(
+            standby.save("1:standby").await,
+            Ok(Saved::Active(_))
+        ));
+    };
+    // Slack is claimed by then and Discord is not.
+    let discord = |claim: &SupervisorTokenClaim| {
+        claim
+            .fingerprints
+            .iter()
+            .any(|token| token.platform == chat_gate::DISCORD)
+    };
+    relay.while_parked(discord, holder.round(), saving).await;
+    let sent = relay.sent.lock().join("\n");
+    assert!(sent.contains("replace"), "the round released: {sent}");
+
+    let work = Host::new(&relay, HOLDER, &relay.work, &[(TG, "1:standby")]);
+    work.round().await;
+    assert_eq!(work.refusal("telegram"), Some("CHAT_TOKEN_IN_USE"));
 }

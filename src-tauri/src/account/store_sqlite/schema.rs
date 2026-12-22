@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 9;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -30,6 +30,7 @@ const NO_HOLDER_REPORT_SCHEMA_VERSION: u32 = 8;
 /// Supervisor lease rows keyed by (account, supervisor bot), the bot registry and the chat
 /// token fingerprints.
 const SUPERVISOR_BOTS_SCHEMA_VERSION: u32 = 9;
+/// Schema version written by the token claim revision migration.
 const TOKEN_CLAIM_REVISION_SCHEMA_VERSION: u32 = 10;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
@@ -669,18 +670,22 @@ fn migrate_to_v9(conn: &mut Connection) -> Result<(), String> {
 }
 
 /// Adds per-account claim revision tracking so a delayed holder release cannot delete claims
-/// recorded after the round's snapshot.
+/// recorded after the round's snapshot. As in v7, an existing column is not added twice.
 fn migrate_to_v10(conn: &mut Connection) -> Result<(), String> {
     let tx = conn
         .transaction()
         .map_err(|error| format!("Failed to begin v10 migration transaction: {error}"))?;
-    tx.execute_batch(
-        r#"
-        ALTER TABLE supervisor_token_keys ADD COLUMN last_revision INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE supervisor_token_fingerprints ADD COLUMN claim_revision INTEGER NOT NULL DEFAULT 0;
-        "#,
-    )
-    .map_err(|error| format!("Failed to apply v10 token claim revision migration: {error}"))?;
+    for (table, column) in [
+        ("supervisor_token_keys", "last_revision"),
+        ("supervisor_token_fingerprints", "claim_revision"),
+    ] {
+        if !super::codec::column_exists(&tx, table, column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+            ))
+            .map_err(|error| format!("Failed to add {table}.{column}: {error}"))?;
+        }
+    }
     tx.pragma_update(None, "user_version", TOKEN_CLAIM_REVISION_SCHEMA_VERSION)
         .map_err(|error| {
             format!("Failed to set user_version to {TOKEN_CLAIM_REVISION_SCHEMA_VERSION}: {error}")
