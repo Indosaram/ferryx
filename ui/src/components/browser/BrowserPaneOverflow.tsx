@@ -53,7 +53,7 @@ export function BrowserPaneOverflow({ items }: BrowserPaneOverflowProps) {
         <MoreHorizontal className="size-3.5" aria-hidden="true" />
       </button>
       {open ? (
-        <div id={menuId} role="menu" aria-label="Browser actions" data-testid="browser-pane-overflow-menu" className="flex flex-wrap justify-end gap-1 py-1">
+        <div id={menuId} role="menu" aria-label="Browser actions" data-testid="browser-pane-overflow-menu" className="flex max-h-32 flex-wrap justify-end gap-1 overflow-y-auto py-1">
           {items.map((item) => {
             const Icon = item.icon;
             const chord = item.shortcut ? shortcutLabel(item.shortcut) : "";

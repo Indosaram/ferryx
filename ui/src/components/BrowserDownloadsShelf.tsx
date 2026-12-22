@@ -8,6 +8,7 @@ import {
   type DownloadStatus,
 } from "../lib/browserTauri";
 import { pauseBrowserDownload } from "../lib/browserSystem";
+import { browserErrorText, describeBrowserError, logBrowserError } from "../lib/browserErrorText";
 import { AlertCircle, Download, X } from "lucide-react";
 import { BrowserDownloadRow } from "./BrowserDownloadRow";
 
@@ -63,6 +64,8 @@ export function isMissingFilePathError(error: unknown): boolean {
 export function useBrowserDownloads(refreshToken = 0) {
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
   const [loadErrorCode, setLoadErrorCode] = useState<string | null>(null);
+  // Apart from the read's error: a list that loads does not bring live updates back.
+  const [listenerErrorCode, setListenerErrorCode] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   // Overlapping list reads can resolve out of order; only the newest request may apply.
   const fetchSeqRef = useRef(0);
@@ -77,7 +80,10 @@ export function useBrowserDownloads(refreshToken = 0) {
       setDownloads((current) => mergeDownloadRecords(current, records));
       setLoadErrorCode(null);
     } catch (error) {
-      if (seq === fetchSeqRef.current) setLoadErrorCode(extractBrowserErrorCode(error));
+      if (seq === fetchSeqRef.current) {
+        logBrowserError("downloads-list", error);
+        setLoadErrorCode(extractBrowserErrorCode(error));
+      }
     }
   }, []);
 
@@ -109,7 +115,10 @@ export function useBrowserDownloads(refreshToken = 0) {
         else unlisten = cleanup;
       })
       .catch((error: unknown) => {
-        if (!disposed) setLoadErrorCode(extractBrowserErrorCode(error));
+        if (!disposed) {
+          logBrowserError("downloads-listener", error);
+          setListenerErrorCode(extractBrowserErrorCode(error));
+        }
       });
 
     return () => {
@@ -127,81 +136,108 @@ export function useBrowserDownloads(refreshToken = 0) {
     });
   }, [fetchDownloads, refreshToken]);
 
-  return { downloads, loadErrorCode, loading };
+  const clearLoadError = useCallback(() => {
+    setLoadErrorCode(null);
+    setListenerErrorCode(null);
+  }, []);
+
+  return { downloads, loadErrorCode: loadErrorCode ?? listenerErrorCode, clearLoadError, loading };
 }
 
-/** Cancel, pause/resume, open and reveal for download rows, with each row's last error. */
+/** Cancel, pause/resume, open and reveal for download rows, with each row's last error. A row can
+ * belong to a private tab and its errors name the file, so every failure is logged by code only. */
 export function useBrowserDownloadActions() {
   const [missingFileIds, setMissingFileIds] = useState<Set<string>>(() => new Set());
-  const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
+  const [actionErrors, setActionErrors] = useState<Record<string, { seq: number; message: string }>>({});
+  const actionSeqRef = useRef<Record<string, number>>({});
+  const lastSuccessSeqRef = useRef<Record<string, number>>({});
+
+  const clearActionError = (id: string, seq?: number) => {
+    setActionErrors((prev) => {
+      const existing = prev[id];
+      if (!existing) return prev;
+      if (seq !== undefined && seq <= existing.seq) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const setActionError = (id: string, seq: number, message: string) => {
+    if (seq < (lastSuccessSeqRef.current[id] ?? 0)) return;
+    setActionErrors((prev) => {
+      const existing = prev[id];
+      if (existing && seq < existing.seq) return prev;
+      return { ...prev, [id]: { seq, message } };
+    });
+  };
 
   const handleCancel = async (id: string) => {
+    const seq = (actionSeqRef.current[id] = (actionSeqRef.current[id] ?? 0) + 1);
     try {
       await invoke<boolean>("cmd_browser_download_cancel", { downloadId: id });
+      lastSuccessSeqRef.current[id] = Math.max(lastSuccessSeqRef.current[id] ?? 0, seq);
+      clearActionError(id, seq);
     } catch (error) {
-      setActionErrors((prev) => ({
-        ...prev,
-        [id]: extractBrowserErrorCode(error),
-      }));
+      setActionError(id, seq, describeBrowserError(error, { context: "Cancel download", privateTab: true }));
     }
   };
 
   const handlePause = async (id: string, pause: boolean) => {
+    const seq = (actionSeqRef.current[id] = (actionSeqRef.current[id] ?? 0) + 1);
     try {
       await pauseBrowserDownload(id, pause);
+      lastSuccessSeqRef.current[id] = Math.max(lastSuccessSeqRef.current[id] ?? 0, seq);
+      clearActionError(id, seq);
     } catch (error) {
-      setActionErrors((prev) => ({
-        ...prev,
-        [id]: extractBrowserErrorCode(error),
-      }));
+      setActionError(id, seq, describeBrowserError(error, { context: pause ? "Pause download" : "Resume download", privateTab: true }));
     }
   };
 
   const handleOpen = async (record: DownloadRecord) => {
     if (missingFileIds.has(record.id)) return;
+    const seq = (actionSeqRef.current[record.id] = (actionSeqRef.current[record.id] ?? 0) + 1);
     try {
       await invoke<boolean>("cmd_open_file_path", {
         path: record.filePath,
         editor: "system",
       });
-      setActionErrors((prev) => {
-        const next = { ...prev };
-        delete next[record.id];
-        return next;
-      });
+      lastSuccessSeqRef.current[record.id] = Math.max(lastSuccessSeqRef.current[record.id] ?? 0, seq);
+      clearActionError(record.id, seq);
     } catch (error) {
       if (isMissingFilePathError(error)) {
         setMissingFileIds((prev) => new Set(prev).add(record.id));
-        setActionErrors((prev) => ({
-          ...prev,
-          [record.id]: "File missing on disk",
-        }));
+        logBrowserError("open-download", error, { privateTab: true });
+        setActionError(record.id, seq, "File missing on disk");
       } else {
-        setActionErrors((prev) => ({
-          ...prev,
-          [record.id]: extractBrowserErrorCode(error),
-        }));
+        setActionError(record.id, seq, describeBrowserError(error, { context: "Open download", privateTab: true }));
       }
     }
   };
 
   const handleReveal = async (record: DownloadRecord) => {
+    const seq = (actionSeqRef.current[record.id] = (actionSeqRef.current[record.id] ?? 0) + 1);
     try {
       await revealDownloadedFile(record.filePath);
+      lastSuccessSeqRef.current[record.id] = Math.max(lastSuccessSeqRef.current[record.id] ?? 0, seq);
+      clearActionError(record.id, seq);
     } catch (error) {
-      setActionErrors((prev) => ({
-        ...prev,
-        [record.id]: extractBrowserErrorCode(error),
-      }));
+      setActionError(record.id, seq, describeBrowserError(error, { context: "Reveal download", privateTab: true }));
     }
   };
 
-  return { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal };
+  const flatActionErrors = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const [id, entry] of Object.entries(actionErrors)) out[id] = entry.message;
+    return out;
+  }, [actionErrors]);
+
+  return { missingFileIds, actionErrors: flatActionErrors, clearActionError, handleCancel, handlePause, handleOpen, handleReveal };
 }
 
 export function BrowserDownloadsShelf({ browserId, onClose, className = "", refreshToken = 0 }: BrowserDownloadsShelfProps) {
-  const { downloads, loadErrorCode } = useBrowserDownloads(refreshToken);
-  const { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal } =
+  const { downloads, loadErrorCode, clearLoadError } = useBrowserDownloads(refreshToken);
+  const { missingFileIds, actionErrors, clearActionError, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
 
@@ -245,14 +281,23 @@ export function BrowserDownloadsShelf({ browserId, onClose, className = "", refr
       <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
         {loadErrorCode ? (
           <div
+            role="alert"
             className="flex items-center gap-2 rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
             data-testid="downloads-load-error"
+            data-error-code={loadErrorCode}
           >
             <AlertCircle className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">Could not read the download list</span>
-            <span className="shrink-0 rounded bg-destructive/10 px-1 py-0.2 font-mono text-[10px]">
-              {loadErrorCode}
+            <span className="min-w-0 flex-1 truncate">
+              Could not read the download list: {browserErrorText(loadErrorCode)}
             </span>
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={clearLoadError}
+              className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <X className="size-3" aria-hidden="true" />
+            </button>
           </div>
         ) : null}
 
@@ -262,6 +307,7 @@ export function BrowserDownloadsShelf({ browserId, onClose, className = "", refr
             record={item}
             missing={missingFileIds.has(item.id)}
             actionError={actionErrors[item.id]}
+            onClearError={clearActionError}
             onCancel={(id) => void handleCancel(id)}
             onPause={(id, pause) => void handlePause(id, pause)}
             onOpen={(record) => void handleOpen(record)}

@@ -533,7 +533,7 @@ export function GeneralSection() {
           </SettingRow>
           <SettingRow
             label="Advanced features"
-            description="Show the built-in browser, agent run graph, supervisor, and the Browser and Notifications settings. Open browser panes and keyboard shortcuts keep working either way."
+            description="Show the built-in browser creation entry points, agent run graph, supervisor, and the Browser and Notifications settings. Open browser panes, their settings, and keyboard shortcuts keep working either way."
           >
             <Switch
               id="general-advanced-features"

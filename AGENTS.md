@@ -39,6 +39,7 @@ ferryx/
 | CPU/Memory Perf Gate | `scripts/perf/perf-gate.mjs` | idle/busy/gui scenarios, `--compare` against baselines; see `docs/perf/README.md` |
 | Native Terminal Engine | `src-tauri/src/native_terminal/` | `libghostty-vt` FFI, WGPU child view rendering across OS targets |
 | Worktree Git Management | `src-tauri/src/worktree/` | `<prefix>/<ws-id>/<slug>` branch allocation (`naming.rs`), root jail safety |
+| Split Crates | `crates/ferryx-{foundation,remote-chat,browser,vault,cloud-host}` | Extracted from `src-tauri`, which re-exports them at the old module paths; listed in `crates/split-crates.txt` |
 | Native OS Notifications | `src-tauri/src/notification/` | Rodio audio cues, macOS Cocoa Dock badges, preflight checks |
 | UI Component Hierarchy | `ui/src/components/` | Multi-pane split views, DnD tab transplants, native surface canvas bridge |
 | UI IPC & Output Scheduling | `ui/src/lib/` | Native terminal lifecycle, PTY event bus and transport, IPC error mapping |
@@ -59,7 +60,7 @@ ferryx/
 - **Storage Keys**: Use canonical `ferryx.*` key prefix; auto-migrates legacy `rorca.*` and `orca.*` keys on read.
 - **Thread Safety**: All synchronous disk I/O, Git subprocesses, and OS dialogs must run via `crate::ipc::run_blocking`.
 - **Identity Triad**: Strict separation between visual `leafId`, frontend `sessionId`, and daemon `backendSessionId`.
-- **Worktree Isolation**: Managed worktrees reside in `.ferryx-worktrees/<ws-id>/<slug>` on branch `<prefix>/<ws-id>/<slug>`, where `<prefix>` defaults to `ferryx` and is configurable per repo in `<data>/worktree-settings.json` (`cmd_worktree_settings_get/set`). `src-tauri/src/worktree/naming.rs` is the single source of these names; never hardcode them elsewhere. A repo that already has `.orca-worktrees` keeps the `orca` prefix and dir unless the user sets a prefix. Every parser also accepts the legacy `.orca-worktrees` dir, the `orca/` prefix and the old SSH `.orca-worktrees/wt-<slug>` layout; existing worktrees and branches are never moved or renamed.
+- **Worktree Isolation**: Managed worktrees reside in `.ferryx-worktrees/<ws-id>/<slug>` on branch `<prefix>/<ws-id>/<slug>`, where `<prefix>` defaults to `ferryx` and is configurable per repo in `<data>/worktree-settings.json` (`cmd_worktree_settings_get/set`). `crates/ferryx-foundation/src/worktree_naming.rs` is the single source of these names; never hardcode them elsewhere. A repo that already has `.orca-worktrees` keeps the `orca` prefix and dir unless the user sets a prefix. Every parser also accepts the legacy `.orca-worktrees` dir, the `orca/` prefix and the old SSH `.orca-worktrees/wt-<slug>` layout; existing worktrees and branches are never moved or renamed.
 - **Agent Worktree Location (dev/verify checkouts)**: Every throwaway checkout an agent creates for development, verification, gates, or QA must be a `git worktree` of the host's canonical clone under ONE fixed root per host, never a loose copy or extracted tarball in `$HOME`, `/tmp`, `%TEMP%`, or ad-hoc names (`ferryx-*-2026xxxx`, `task*`, `wt-*`, `herdr-*`, `plv-*`, `fx-*`):
   | Host | Canonical clone | Worktree root | Cargo target |
   |------|-----------------|---------------|--------------|
@@ -179,6 +180,22 @@ Linux build facts that cost a full experiment to learn — apply them when a rem
 - **Zig 0.17.0 is required** (`REQUIRED_ZIG_VERSION`). Match it exactly; a partial version prefix also fails.
 - **Never delete `.git`.** `build_ghostty.rs` verifies the ghostty submodule SHA with `git rev-parse HEAD`, so a `.git`-less checkout fails with `Failed to resolve git HEAD in submodule`.
 - **Remote builds only see GitHub HEAD.** Uncommitted local edits and untracked files are not included.
+
+## GATES, SPLIT CRATES & BUILD HOST DISK
+### Gate preflight and split crates
+- `scripts/build-remote.sh` and `scripts/farm-test.sh` run rustfmt first (exit 10), then `cargo check` with tests (exit 11), before an expensive cargo test. `FERRYX_PREFLIGHT_CHECK=auto|always|never` controls the check; `--no-preflight` or `FERRYX_NO_PREFLIGHT=1` skips both.
+- `crates/split-crates.txt` lists the crates split out of `src-tauri`. Each has its own `[workspace]` and a committed lockfile; `.gitignore` ignores `Cargo.lock`, so add a new one with `git add -f`. Never move them under one workspace root: with equal metadata hashes in a shared target, cargo can run another worktree's build.
+- A split keeps `cargo check` of `src-tauri` about as slow as before (any real edit re-checks `ferryx_lib`), so after an edit in a split crate, run that crate's own tests first: `cargo test --locked --manifest-path crates/<crate>/Cargo.toml` (measured on nirvana-build after a one-function edit: 1.5-4 s to rebuild, against about 103 s for the `src-tauri --lib` test build). `src-tauri --lib` no longer contains them, so a full gate runs both.
+
+### Batch gate
+- Merge several finished branches and gate once: repeat `--ref <branch>` (`--base`, default `origin/main`). The merge happens in a throwaway worktree and `ci/*` ref. Exit 12: merge conflict. Exit 13: worktree setup failed and the command did not run. `--attribute` reruns each ref alone after a failure.
+- An unfiltered `src-tauri --lib` run goes to a real host through `build-remote.sh`; hosted runners die on it. Use `farm-test.sh` for checks and filtered tests.
+
+### Build host disk
+- `ferryx-disk-janitor.timer` runs every 2 hours on each Linux build host and is installed by `provision-linux-build-host.sh` and `build-remote.sh`. `DRY_RUN=1` lists without deleting. It keeps targets in use, and worktrees with changes or commits missing from the remote.
+- Every worktree adds its own incremental variant of a crate to a shared target, so each crate keeps only its 2 newest (1 below 30 GB free), regardless of age.
+- The shared target records which checkout built it last; a run from another checkout recompiles the in-root crates and reruns their build scripts.
+- Cargo always runs through `sccache-wrap` on Linux and macOS, even when a command exports a bare `sccache`. Not covered: Windows and `cargo --config build.rustc-wrapper`.
 
 ## LOCAL RELEASES
 - Releases are local-only: GitHub Actions may run pull-request checks, while the site deploys

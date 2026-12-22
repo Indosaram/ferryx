@@ -544,6 +544,20 @@ jobs:
       - name: Cargo Check
         run: cargo check --manifest-path src-tauri/Cargo.toml --features server --target ${{ matrix.target }}
 
+      - name: Cargo Check (split crates)
+        shell: bash
+        run: |
+          if [ "${{ matrix.os_name }}" = "windows" ] && [ -d "/c/Strawberry/perl/bin" ]; then
+            export PATH="/c/Strawberry/perl/bin:$PATH"
+          fi
+          source scripts/lib/split-crates.sh
+          split_list=$(fx_split_crates_list .)
+          while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            echo "Checking split crate: $m"
+            cargo check --manifest-path "$m" --target ${{ matrix.target }}
+          done <<< "$split_list"
+
       # cargo check does not invoke link.exe, so it cannot catch mismatched Ghostty static and
       # import library directives. Link the Windows binary before allowing a release-tag PR through.
       - name: Cargo Link (Windows)
@@ -608,6 +622,13 @@ jobs:
             --lib \
             -- daemon::server::agent_state_transport_tests \
             --test-threads=1
+          source scripts/lib/split-crates.sh
+          split_list=$(fx_split_crates_list .)
+          while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            echo "Testing split crate: $m"
+            cargo test --manifest-path "$m" --target ${{ matrix.target }} -- --test-threads=1
+          done <<< "$split_list"
 
       # Suites that cannot run on a hosted runner, each skipped with the reason it was measured
       # to fail. They stay verified on real hosts: the gateway suites on a tailnet, the PTY
@@ -677,6 +698,13 @@ jobs:
             --skip ssh::transport_unix::own_executable_tests::supervisor_program_survives_replacement_of_the_running_executable \
             --skip daemon::server::identity_admission_tests:: \
             --skip daemon::session_service::machine_tests::
+          source scripts/lib/split-crates.sh
+          split_list=$(fx_split_crates_list .)
+          while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            echo "Testing split crate: $m"
+            cargo test --manifest-path "$m" --target ${{ matrix.target }} -- --test-threads=1
+          done <<< "$split_list"
 
       # The remote grid mirror spans Rust and TypeScript: this asserts real serialized
       # backend frames parse in the actual frontend parser. It lives here, not in the ui

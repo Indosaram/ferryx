@@ -344,6 +344,45 @@ describe("SSH reconnect after daemon exit", () => {
     expect(screen.getByTestId("native-terminal")).toHaveAttribute("data-backend-id", "ssh-started");
   });
 
+  it("replaces a disconnected SSH pane through replaceExitedShellSession and clears auto-retry pause", async () => {
+    const spawn = vi.fn().mockResolvedValue({
+      sessionId: "ssh-replacement",
+      session: { cwd: "/srv/project", incarnation: "inc-2" },
+      daemonEpoch: "epoch-2",
+    });
+    function Harness() {
+      const [state, dispatch] = useReducer(workspaceReducer, connectedWorkspace(), (base): WorkspaceState => ({
+        ...base,
+        sessions: {
+          pane: {
+            ...base.sessions.pane,
+            remoteConnectionState: "disconnected",
+            remoteAutoRetryPaused: true,
+          },
+        },
+      }));
+      const handleOpenNewShell = (sessionId: string) =>
+        replaceExitedShellSession(
+          sessionId,
+          { getSessions: () => state.sessions, dispatch, spawn, createRequestId: () => "ssh-escape" },
+          { clearAgent: Boolean(state.sessions[sessionId]?.agentType), allowSshEscape: true },
+        ).then(() => undefined);
+      return <TerminalPane session={state.sessions.pane} active onReconnect={vi.fn()} onOpenNewShell={handleOpenNewShell} />;
+    }
+
+    render(<Harness />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open new shell" }));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm replacing running session" }));
+    });
+
+    expect(spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ workspaceId: "ssh:host-one:project" }));
+    expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
+    expect(screen.getByTestId("native-terminal")).toHaveAttribute("data-backend-id", "ssh-replacement");
+  });
+
   it("still rejects replacing a local agent with a fresh shell", async () => {
     const session: TerminalSession = {
       ...connectedWorkspace().sessions.pane,

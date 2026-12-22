@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Camera, CircleAlert, MapPinOff, Mic, MonitorUp, ShieldQuestion, X } from "lucide-react";
 
+import { browserErrorText, describeBrowserError } from "../lib/browserErrorText";
 import {
   decideBrowserPermission,
   describeSitePermissionKinds,
@@ -10,7 +11,6 @@ import {
   onBrowserPermissionPrompt,
   onBrowserPermissionPromptClosed,
   onBrowserPermissionRefused,
-  sitePermissionErrorCode as extractBrowserErrorCode,
   type BrowserMediaCapture,
   type BrowserPermissionPrompt,
   type BrowserPermissionRefusedCode,
@@ -27,16 +27,20 @@ const PERMISSION_REFUSED_TEXT: Record<BrowserPermissionRefusedCode, string> = {
  * The browser pane's site permission prompt: which site, what it wants, Allow or Block, and
  * whether to remember the answer. Requests the user never answers stay denied by the host.
  */
-export function BrowserPermissionPrompts({ browserId }: { browserId: string }) {
+export function BrowserPermissionPrompts({ browserId, privateTab = false }: { browserId: string; privateTab?: boolean }) {
   const [prompts, setPrompts] = useState<BrowserPermissionPrompt[]>([]);
   const [remember, setRemember] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refusal, setRefusal] = useState<BrowserPermissionRefusedPayload | null>(null);
+  const requestSeqRef = useRef(0);
+  const privateTabRef = useRef(privateTab);
+  privateTabRef.current = privateTab;
 
   useEffect(() => {
     setPrompts([]);
     setRefusal(null);
     let cancelled = false;
+    const seq = ++requestSeqRef.current;
     void getPendingBrowserPermissions(browserId).then(
       (pending) => {
         if (!cancelled) {
@@ -47,7 +51,9 @@ export function BrowserPermissionPrompts({ browserId }: { browserId: string }) {
         }
       },
       (failure: unknown) => {
-        if (!cancelled) setError(extractBrowserErrorCode(failure));
+        if (!cancelled && seq === requestSeqRef.current) {
+          setError(describeBrowserError(failure, { context: "Site permissions", privateTab: privateTabRef.current }));
+        }
       },
     );
     return () => {
@@ -63,7 +69,10 @@ export function BrowserPermissionPrompts({ browserId }: { browserId: string }) {
       else cleanups.push(unlisten);
     };
     const fail = (failure: unknown) => {
-      if (!disposed) setError(extractBrowserErrorCode(failure));
+      if (!disposed) {
+        requestSeqRef.current += 1;
+        setError(describeBrowserError(failure, { context: "Site permissions listener", privateTab: privateTabRef.current }));
+      }
     };
     void onBrowserPermissionPrompt((prompt) => {
       if (prompt.browserId !== browserId) return;
@@ -95,7 +104,7 @@ export function BrowserPermissionPrompts({ browserId }: { browserId: string }) {
       <MapPinOff className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1">
         <span className="font-mono">{refusal.origin}</span>{" "}
-        {PERMISSION_REFUSED_TEXT[refusal.code] ?? `was refused ${refusal.kind}: ${refusal.code}`}
+        {PERMISSION_REFUSED_TEXT[refusal.code] ?? `was refused ${refusal.kind}: ${browserErrorText(refusal.code)}`}
       </span>
       <button
         type="button"
@@ -109,18 +118,33 @@ export function BrowserPermissionPrompts({ browserId }: { browserId: string }) {
   ) : null;
   if (!prompt) {
     return error ? (
-      <div role="alert" className="border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
-        Site permission prompts unavailable: {error}
+      <div role="alert" className="flex items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
+        <span className="min-w-0 flex-1 truncate">Site permission prompts unavailable: {error}</span>
+        <button
+          type="button"
+          aria-label="Dismiss"
+          onClick={() => setError(null)}
+          className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
+        >
+          <X className="size-3" aria-hidden="true" />
+        </button>
       </div>
     ) : refusalNotice;
   }
 
   const answer = (allow: boolean) => {
     const keep = prompt.canRemember && remember;
+    const seq = ++requestSeqRef.current;
     setPrompts((current) => current.filter((pending) => pending.requestId !== prompt.requestId));
     void decideBrowserPermission(prompt.requestId, allow, keep).then(
-      () => setError(null),
-      (failure: unknown) => setError(extractBrowserErrorCode(failure)),
+      () => {
+        if (seq === requestSeqRef.current) setError(null);
+      },
+      (failure: unknown) => {
+        if (seq === requestSeqRef.current) {
+          setError(describeBrowserError(failure, { context: "Site permission response", privateTab: privateTabRef.current }));
+        }
+      },
     );
   };
 
@@ -171,12 +195,14 @@ export function BrowserPermissionPrompts({ browserId }: { browserId: string }) {
 const EMPTY_CAPTURE = { camera: false, microphone: false, screen: false };
 
 /** Camera, microphone and screen-sharing icons while the tab's page uses them. */
-export function BrowserMediaCaptureIndicator({ browserId }: { browserId: string }) {
+export function BrowserMediaCaptureIndicator({ browserId, privateTab = false }: { browserId: string; privateTab?: boolean }) {
   const [capture, setCapture] = useState<Pick<BrowserMediaCapture, "camera" | "microphone" | "screen"> & { origin?: string | null }>(
     EMPTY_CAPTURE,
   );
   // Without capture state the indicator cannot vouch that nothing is recording, so it says so.
   const [failure, setFailure] = useState<string | null>(null);
+  const privateTabRef = useRef(privateTab);
+  privateTabRef.current = privateTab;
 
   useEffect(() => {
     setCapture(EMPTY_CAPTURE);
@@ -188,7 +214,9 @@ export function BrowserMediaCaptureIndicator({ browserId }: { browserId: string 
         if (!cancelled) setCapture(current ?? EMPTY_CAPTURE);
       },
       (error: unknown) => {
-        if (!cancelled) setFailure(extractBrowserErrorCode(error));
+        if (!cancelled) {
+          setFailure(describeBrowserError(error, { context: "Media capture status", privateTab: privateTabRef.current }));
+        }
       },
     );
     return () => {
@@ -207,7 +235,9 @@ export function BrowserMediaCaptureIndicator({ browserId }: { browserId: string 
         else cleanup = unlisten;
       },
       (error: unknown) => {
-        if (!disposed) setFailure(extractBrowserErrorCode(error));
+        if (!disposed) {
+          setFailure(describeBrowserError(error, { context: "Media capture listener", privateTab: privateTabRef.current }));
+        }
       },
     );
     return () => {

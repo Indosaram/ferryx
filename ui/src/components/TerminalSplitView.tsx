@@ -67,6 +67,7 @@ import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
 import { TabBar } from "./TabBar";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
+import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
 import { isChatSupportedAgent } from "../lib/paneChatPreferences";
 import { useAttentionFrameEnabled } from "../lib/notificationSettings";
@@ -268,7 +269,7 @@ type TerminalSplitViewProps = {
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
   onNavigateBrowserTab?: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab?: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab?: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane?: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   /** Places a fresh browser surface beside this pane instead of in its own tab. */
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -913,7 +914,7 @@ type TabGroupViewProps = {
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   onMoveTabToSplit?: (
     tabId: string,
@@ -1340,7 +1341,7 @@ type PaneRendererProps = {
     bindingKey?: string | null,
   ) => void;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   /** Places a browser surface beside this leaf instead of in its own tab. */
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -1654,7 +1655,7 @@ type PaneLeafViewProps = {
     bindingKey?: string | null,
   ) => void;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -1769,6 +1770,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const broadcastSelected = broadcastSelection.has(leafId);
   const [browserMenu, setBrowserMenu] = React.useState<BrowserPaneMenuState>(null);
   const [isFocusedWithin, setIsFocusedWithin] = React.useState(false);
+  const advancedFeatures = useAdvancedFeatures();
   // A pointer press focuses the drag handle (browser panes have no terminal focus sink to take
   // it back); Enter/Space typed afterwards belongs to the page, not to a keyboard pane drag.
   const handleFocusedByPointerRef = React.useRef(false);
@@ -2218,7 +2220,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
           >
             <Rows2 className="size-3" />
           </IconButton>
-          {onSplitWithBrowser ? (
+          {advancedFeatures && onSplitWithBrowser ? (
             <IconButton
               label="Split pane right with browser"
               data-testid="pane-split-browser"

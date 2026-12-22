@@ -492,4 +492,34 @@ describe("browser viewport coordinator when the owner leaves while another pane 
     expect(ownerChanges).not.toHaveBeenCalled();
     expect(setVisible).not.toHaveBeenCalled();
   });
+
+  it("does not let a hidden or lower-priority claim steal ownership, and promotes on visibility change", () => {
+    const { ipc } = createImmediateIpc();
+    const coordinator = createBrowserViewportCoordinator(ipc);
+    const ownerChanges = vi.fn();
+    const miniChanges = vi.fn();
+
+    const fullscreen = coordinator.claim("browser-1", "fullscreen", 10, ownerChanges);
+    const hiddenSplit = coordinator.claim("browser-1", "hidden-split", 0, undefined, { visible: false });
+    const visibleSplit = coordinator.claim("browser-1", "visible-split", 0, undefined, { visible: true });
+    const hiddenMini = coordinator.claim("browser-1", "hidden-mini", 20, miniChanges, { visible: false });
+
+    expect(fullscreen.isOwner()).toBe(true);
+    expect(hiddenSplit.isOwner()).toBe(false);
+    expect(visibleSplit.isOwner()).toBe(false);
+    expect(hiddenMini.isOwner()).toBe(false);
+    expect(coordinator.getOwner("browser-1")).toEqual({ surfaceId: "fullscreen", priority: 10 });
+
+    hiddenMini.setClaimState({ visible: true });
+    expect(hiddenMini.isOwner()).toBe(true);
+    expect(fullscreen.isOwner()).toBe(false);
+    expect(ownerChanges).toHaveBeenLastCalledWith(false);
+    expect(miniChanges).toHaveBeenLastCalledWith(true);
+
+    hiddenMini.setClaimState({ visible: false });
+    expect(fullscreen.isOwner()).toBe(true);
+    expect(hiddenMini.isOwner()).toBe(false);
+    expect(ownerChanges).toHaveBeenLastCalledWith(true);
+    expect(miniChanges).toHaveBeenLastCalledWith(false);
+  });
 });

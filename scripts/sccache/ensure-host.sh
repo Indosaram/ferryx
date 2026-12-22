@@ -54,4 +54,12 @@ fx_scc_stats=$($fx_scc_to sh "$fx_scc_wrap" --show-stats 2>&1) \
   || { printf '%s\n' "$fx_scc_stats" | tail -5 >&2; fx_scc_fail "the sccache server did not answer"; }
 printf '%s\n' "$fx_scc_stats" | grep -E '^Cache location' | sed 's/^/sccache-setup: /' >&2
 [ -f "$fx_scc_cfg/s3.env" ] || echo "sccache-setup: no s3.env on this host; using the local disk cache only" >&2
+if [ "$(uname -s)" = "Linux" ] && [ -f "$fx_scc_stage/ferryx-disk-janitor.sh" ] && [ -f "$fx_scc_stage/install-disk-janitor.sh" ]; then
+  fx_j_canon=${FERRYX_CANONICAL_ROOT:-$HOME/code/ferryx}
+  [ -d "$fx_j_canon" ] || [ ! -d "$HOME/code/project/ferryx" ] || fx_j_canon=$HOME/code/project/ferryx
+  fx_j_wt=${FERRYX_WORKTREE_ROOT:-$(dirname "$fx_j_canon")/ferryx-wt}
+  if ! sh "$fx_scc_stage/install-disk-janitor.sh" "$fx_scc_stage/ferryx-disk-janitor.sh" "$fx_j_canon" "$fx_j_wt" "$fx_j_wt/.target" >&2; then
+    echo "sccache-setup: warning: disk janitor installer failed; continuing build" >&2
+  fi
+fi
 echo "__FERRYX_SCCACHE_READY__"

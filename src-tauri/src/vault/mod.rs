@@ -10,16 +10,13 @@ pub mod broker_host;
 #[cfg(feature = "desktop")]
 pub mod browser_fill_handler;
 pub mod browser_fill_proxy;
-pub mod browser_sync_keys;
 pub mod cli;
-pub mod cloud_secrets;
-pub mod device_sync;
-pub mod joiner;
-pub mod joiner_cli;
 // Test builds and QA builds only. `cfg(test)` keeps the unit tests runnable without turning the
 // feature on; a non-test build without the feature does not compile this module at all, so a
 // release binary has no scripted-presence code path.
-pub mod mcp_register;
+#[cfg(test)]
+mod device_sync_ipc_tests;
+mod mcp_on_ready;
 pub mod owner_ipc;
 #[cfg(any(test, feature = "vault-scripted-presence"))]
 pub mod qa_presence;
@@ -27,7 +24,15 @@ pub mod remote_lease;
 pub mod remote_service;
 #[cfg(test)]
 mod remote_service_tests;
-pub mod store_lock;
+
+pub use ferryx_vault::{
+    browser_sync_keys, cloud_secrets, device_sync, joiner, joiner_cli, store_lock,
+};
+
+pub mod mcp_register {
+    pub use super::mcp_on_ready::auto_register_on_ready;
+    pub use ferryx_vault::mcp_register::*;
+}
 
 pub use broker_host::{
     session_socket, vault_home, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost,

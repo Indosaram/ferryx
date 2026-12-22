@@ -45,3 +45,21 @@ cargo test "${mode_flags[@]}" --manifest-path src-tauri/Cargo.toml \
   -- --test-threads=1 \
   --skip native_terminal::renderer:: \
   --skip terminal::tests::test_spawn_startup_command_omo
+
+# shellcheck source=lib/split-crates.sh
+. "$(cd "$(dirname "$0")" && pwd)/lib/split-crates.sh"
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+split_list=$(fx_split_crates_list "$repo_root")
+while IFS= read -r split_manifest; do
+  [ -n "$split_manifest" ] || continue
+  if [ "$TEST_SUITE" = "full" ]; then
+    cargo test "${mode_flags[@]}" --manifest-path "$split_manifest" \
+      --target aarch64-apple-darwin \
+      --no-fail-fast
+  elif [ -d "$(dirname "$split_manifest")/tests" ]; then
+    cargo test "${mode_flags[@]}" --manifest-path "$split_manifest" \
+      --target aarch64-apple-darwin \
+      --no-fail-fast \
+      --test '*'
+  fi
+done <<< "$split_list"

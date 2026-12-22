@@ -24,6 +24,7 @@ import {
   type ReactNode,
 } from "react";
 
+import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { cycleAppearanceTheme, openAppearanceSurface } from "../lib/appearanceCommands";
 import { focusAppWebview } from "../lib/browserTauri";
 import {
@@ -125,6 +126,7 @@ export function CommandPalette({
   const dialogRef = useRef<HTMLDivElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const publishedThemes = usePublishedEnvironmentThemes();
+  const advancedFeatures = useAdvancedFeatures();
   const isMac = isMacShortcutPlatform();
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset(isMac);
@@ -151,7 +153,7 @@ export function CommandPalette({
     const commands: PaletteCommand[] = [];
     if (onNewWindow) commands.push({ id: "window.new", title: "New Window", run: onNewWindow, icon: AppWindow });
     if (onOpenMail) commands.push({ id: "mail.open", title: "Open Mail", run: onOpenMail, icon: Mail });
-    if (onSplitWithBrowser) {
+    if (advancedFeatures && onSplitWithBrowser) {
       commands.push({ id: "pane.splitWithBrowser", title: "Split right with browser", run: onSplitWithBrowser, icon: Globe });
     }
     if (onSplitWithRemoteDesktop) {
@@ -207,6 +209,7 @@ export function CommandPalette({
     }
     return filterFuzzy(commands, normalizedQuery, (command) => command.title);
   }, [
+    advancedFeatures,
     appearance,
     isMac,
     normalizedQuery,

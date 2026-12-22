@@ -1440,7 +1440,12 @@ pub(crate) enum NodeInstallMode<'a> {
 ///
 /// On POSIX, install.sh is downloaded to a temp file (curl, else wget) rather than piped into
 /// `sh -s`: a piped script would occupy sh's stdin, and `--key-stdin` must read the key line
-/// from the ssh stdin instead. A failed installer download exits [`NODE_INSTALL_DOWNLOAD_EXIT`].
+/// from the ssh stdin instead. Output is redirected by the shell (`> "$1"`) rather than passed
+/// via `curl -o` so snap-confined `curl` builds do not fail writing to `/tmp`; when the default
+/// temp directory is full or unwritable (e.g. `ENOSPC` / `curl` exit 23), it falls back to a
+/// private temp directory under `$HOME/.ferryx` and exports `TMPDIR` so `install.sh`'s own
+/// download avoids the full `/tmp` as well. A failed installer download exits
+/// [`NODE_INSTALL_DOWNLOAD_EXIT`].
 pub(crate) fn node_install_command(
     executor: crate::ssh::runtime::RemoteExecutor,
     origin: &str,
@@ -1466,11 +1471,28 @@ pub(crate) fn node_install_command(
                 ),
             };
             format!(
-                "tmp=$(mktemp 2>/dev/null || mktemp -t ferryx-install) || exit {download}; \
-                 trap 'rm -f \"$tmp\"' EXIT; \
-                 if command -v curl >/dev/null 2>&1; then curl -fsSL {script_url} -o \"$tmp\" || exit {download}; \
-                 elif command -v wget >/dev/null 2>&1; then wget -qO \"$tmp\" {script_url} || exit {download}; \
+                "dl() {{ \
+                 if command -v curl >/dev/null 2>&1; then curl -fsSL {script_url} </dev/null > \"$1\"; \
+                 elif command -v wget >/dev/null 2>&1; then wget -qO- {script_url} </dev/null > \"$1\"; \
                  else echo 'ferryx: curl or wget is required' >&2; exit {download}; fi; \
+                 }}; \
+                 tmp=$(mktemp 2>/dev/null || mktemp -t ferryx-install 2>/dev/null) || tmp=''; \
+                 tmpd=''; \
+                 trap 'if [ -n \"$tmp\" ]; then rm -f \"$tmp\"; fi; if [ -n \"$tmpd\" ]; then rm -rf \"$tmpd\"; fi' EXIT; \
+                 rc=0; \
+                 if [ -n \"$tmp\" ]; then dl \"$tmp\" || rc=$?; else rc=1; fi; \
+                 if [ \"$rc\" -ne 0 ]; then \
+                 case \"$rc\" in 1|2|3|23) \
+                 [ -n \"$tmp\" ] && rm -f \"$tmp\"; tmp=''; \
+                 if [ -n \"${{HOME:-}}\" ] && mkdir -p \"$HOME/.ferryx\" 2>/dev/null; then \
+                 tmpd=$(mktemp -d \"$HOME/.ferryx/install.XXXXXX\" 2>/dev/null || TMPDIR=\"$HOME/.ferryx\" mktemp -d 2>/dev/null) || exit {download}; \
+                 tmp=\"$tmpd/install.sh\"; \
+                 TMPDIR=\"$tmpd\"; export TMPDIR; \
+                 dl \"$tmp\" || exit {download}; \
+                 else exit {download}; fi ;; \
+                 *) exit {download} ;; \
+                 esac; \
+                 fi; \
                  {run}"
             )
         }
@@ -2850,6 +2872,161 @@ Host dev-box
         for absent in ["--key", "--json", "FERRYX_INSTALL_KEY", " up", "fxk_"] {
             assert!(!command.contains(absent), "{absent}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_install_command_sh_falls_back_to_home_when_primary_tmp_fails_with_curl_23() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::{Command, Stdio};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let bin = root.path().join("bin");
+        let primary_tmp = root.path().join("full-tmp");
+        let home = root.path().join("home");
+        let marker = root.path().join("observed.txt");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&primary_tmp).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Fake curl: simulate ENOSPC / snap confinement (exit 23) when TMPDIR points at the
+        // full primary temp mount, and serve an installer script once TMPDIR falls back to $HOME.
+        let curl_path = bin.join("curl");
+        let curl_script = format!(
+            "#!/bin/sh\n\
+             case \"${{TMPDIR:-}}\" in\n\
+               \"{home}\"/.ferryx/*)\n\
+                 cat <<'EOF'\n\
+#!/bin/sh\n\
+IFS= read -r key\n\
+printf 'TMPDIR=%s\\nKEY=%s\\nARGS=%s\\n' \"$TMPDIR\" \"$key\" \"$*\" > \"{marker}\"\n\
+EOF\n\
+                 exit 0 ;;\n\
+               *)\n\
+                 echo 'curl: (23) Failure writing output to destination, passed 15910 returned 0' >&2\n\
+                 exit 23 ;;\n\
+             esac\n",
+            home = home.display(),
+            marker = marker.display(),
+        );
+        std::fs::write(&curl_path, curl_script).unwrap();
+        let mut perms = std::fs::metadata(&curl_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&curl_path, perms).unwrap();
+
+        let command = account_install_command("https://relay.ferryx.dev");
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("TMPDIR", &primary_tmp)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&node_install_stdin(TEST_KEY).unwrap())
+            .unwrap();
+        let output = child.wait_with_output().expect("wait sh");
+        assert!(
+            output.status.success(),
+            "expected fallback install to succeed, status={:?}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let observed = std::fs::read_to_string(&marker).expect("installer ran");
+        let expected_prefix = format!("TMPDIR={}/.ferryx/install.", home.display());
+        assert!(
+            observed.contains(&expected_prefix),
+            "installer must inherit fallback TMPDIR: {observed}"
+        );
+        assert!(
+            observed.contains(&format!("KEY={TEST_KEY}")),
+            "curl fallback must preserve stdin for --key-stdin: {observed}"
+        );
+        assert!(observed.contains("ARGS=--key-stdin --json"), "{observed}");
+
+        // EXIT trap must remove both the failed primary temp file and the fallback temp directory.
+        let primary_leftovers: Vec<_> = std::fs::read_dir(&primary_tmp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            primary_leftovers.is_empty(),
+            "primary temp file leaked: {primary_leftovers:?}"
+        );
+        let fallback_leftovers: Vec<_> = std::fs::read_dir(home.join(".ferryx"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            fallback_leftovers.is_empty(),
+            "fallback temp dir leaked: {fallback_leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_install_command_sh_does_not_retry_http_errors_and_exits_download_code() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let bin = root.path().join("bin");
+        let primary_tmp = root.path().join("tmp");
+        let home = root.path().join("home");
+        let calls = root.path().join("calls");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&primary_tmp).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let curl_path = bin.join("curl");
+        std::fs::write(
+            &curl_path,
+            format!(
+                "#!/bin/sh\necho call >> \"{}\"\necho 'curl: (22) 404' >&2\nexit 22\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&curl_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&curl_path, perms).unwrap();
+
+        let command = node_install_command(
+            crate::ssh::runtime::RemoteExecutor::Sh,
+            "https://relay.ferryx.dev",
+            NodeInstallMode::DaemonOnly {
+                version: "2026.1216.1",
+            },
+        );
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&command)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("TMPDIR", &primary_tmp)
+            .env("HOME", &home)
+            .output()
+            .expect("run sh");
+        assert_eq!(
+            output.status.code(),
+            Some(NODE_INSTALL_DOWNLOAD_EXIT as i32)
+        );
+        let count = std::fs::read_to_string(&calls)
+            .expect("curl called")
+            .lines()
+            .count();
+        assert_eq!(
+            count, 1,
+            "HTTP 404 (exit 22) must not trigger temp-dir retry"
+        );
     }
 
     #[test]

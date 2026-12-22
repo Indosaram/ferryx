@@ -116,6 +116,7 @@ pub(crate) fn install<R: tauri::Runtime>(
     let outcome = std::sync::Arc::new(std::sync::Mutex::new(None::<TrustedBridgeKind>));
     let slot = std::sync::Arc::clone(&outcome);
     let app = webview.app_handle().clone();
+    let window_label = webview.window().label().to_string();
     let ctx = ctx.clone();
     // `install` runs on the main thread, where tauri-runtime-wry runs this closure inline
     // (send_user_message). If it were ever deferred, the slot stays empty and the tab keeps
@@ -125,6 +126,7 @@ pub(crate) fn install<R: tauri::Runtime>(
 
         let guest = platform_webview.inner();
         install_navigation_observers(&guest, &app, &ctx);
+        install_focus_source(&guest, &app, &ctx, &window_label);
         install_key_source(&guest, app, ctx.browser_id.clone());
         let kind = match guest.user_content_manager() {
             Some(ucm) => install_world(&GtkWorldApi { ucm: &ucm, ctx: &ctx }),
@@ -556,6 +558,56 @@ fn install_navigation_observers<R: tauri::Runtime>(
     guest.connect_load_changed(move |guest, _| {
         report_history_flags(guest, &manager, &browser_id, false)
     });
+}
+
+fn install_focus_source<R: tauri::Runtime>(
+    guest: &webkit2gtk::WebView,
+    app: &tauri::AppHandle<R>,
+    ctx: &BridgeInstallCtx,
+    window_label: &str,
+) {
+    use gtk::prelude::WidgetExt;
+
+    let in_app = app.clone();
+    let in_manager = std::sync::Arc::clone(&ctx.manager);
+    let in_id = ctx.browser_id.clone();
+    let in_window = window_label.to_string();
+    guest.connect_focus_in_event(move |_, _| {
+        crate::ipc::browser::note_user_page_focused(&in_app, &in_manager, Some(&in_window), &in_id);
+        glib::Propagation::Proceed
+    });
+
+    let out_manager = std::sync::Arc::clone(&ctx.manager);
+    let out_id = ctx.browser_id.clone();
+    let out_window = window_label.to_string();
+    guest.connect_focus_out_event(move |_, _| {
+        out_manager.clear_user_page_focus_if(Some(&out_window), &out_id);
+        glib::Propagation::Proceed
+    });
+}
+
+/// Clears the window's tracked focused page when the Ferryx app webview takes focus back from a
+/// guest or Chromium pane, so clicking back into that same page emits `browser_page_focused`.
+pub(crate) fn install_app_webview_focus_observer<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) {
+    use gtk::prelude::WidgetExt;
+    use tauri::Manager;
+
+    let app = window.app_handle().clone();
+    let window_label = window.label().to_string();
+    if let Err(error) = window.with_webview(move |platform_webview| {
+        platform_webview
+            .inner()
+            .connect_focus_in_event(move |_, _| {
+                if let Some(manager) = app.try_state::<std::sync::Arc<BrowserManager>>() {
+                    manager.clear_user_page_focus(Some(&window_label));
+                }
+                glib::Propagation::Proceed
+            });
+    }) {
+        tracing::warn!(%error, "could not attach app webview focus observer on Linux");
+    }
 }
 
 fn install_key_source<R: tauri::Runtime>(

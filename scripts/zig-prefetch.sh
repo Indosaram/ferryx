@@ -13,7 +13,8 @@
 #
 # Codeberg refuses some networks outright (Daytona's egress IPs get HTTP 429), so a package whose
 # Codeberg repository has a GitHub copy is fetched from that copy when Codeberg fails. A git
-# package is pinned by commit id, so the copy yields the same tree.
+# package is pinned by commit id, and the copy is accepted only after `zig fetch` hashes it to the
+# pinned hash.
 set -euo pipefail
 
 root=${1:-src-tauri/vendor/ghostty}
@@ -65,6 +66,16 @@ fetch() {
   esac
 }
 
+# A mirror's tree in $1 is only trusted when zig itself hashes it to the pinned hash.
+verify() {
+  local dir=$1 url=$2 hash=$3 got
+  command -v zig >/dev/null 2>&1 || { echo "zig-prefetch: no zig to verify $url" >&2; return 1; }
+  got=$(zig fetch --cache-dir "$tmp/zig-cache" --pkg-dir "$tmp/zig-pkg" "$dir") ||
+    { echo "zig-prefetch: zig cannot hash $url" >&2; return 1; }
+  [ "$got" = "$hash" ] ||
+    { echo "zig-prefetch: $url hashes to $got, build.zig.zon pins $hash" >&2; return 1; }
+}
+
 unpack() {
   local url=$1 hash=$2 x="$tmp/x" mirror src
   rm -rf "$tmp/dl" "$x"; mkdir -p "$x"
@@ -73,6 +84,7 @@ unpack() {
     echo "zig-prefetch: $url failed; fetching $mirror"
     rm -rf "$tmp/dl" "$x"; mkdir -p "$x"
     fetch "$mirror" "$x" || { echo "zig-prefetch: cannot fetch $mirror" >&2; return 1; }
+    verify "$x" "$mirror" "$hash" || return 1
   fi
   # Zig strips a single top-level directory, as its own fetch does.
   src=$x

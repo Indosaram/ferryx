@@ -107,7 +107,11 @@ describe("BrowserPermissionPrompts", () => {
     await subscribed("browser_permission_prompt");
     fire("browser_permission_prompt", cameraPrompt);
     fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("INTERNAL_ERROR");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("An internal browser error occurred.");
+    expect(alert).not.toHaveTextContent("INTERNAL_ERROR");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("explains a geolocation refusal by its code and lets it be dismissed", async () => {
