@@ -45,6 +45,7 @@
     "newFolderPlaceholder": "New folder name",
     "folderActions": "Actions for {{name}}",
     "deleteSavedSearch": "Delete {{name}}",
+    "copyEmail": "Copy {{email}}",
     "views": "Views",
     "collapseItem": "Collapse {{name}}",
     "expandItem": "Expand {{name}}",

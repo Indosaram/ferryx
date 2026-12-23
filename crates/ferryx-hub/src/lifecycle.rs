@@ -94,8 +94,8 @@ impl TaskRegistry {
 const RUNS_END_WAIT: Duration = Duration::from_secs(10);
 
 /// The cron runs of the open hub, started by its scheduler or over its cron socket. They outlive
-/// the task that started them: a parked hub keeps its database, so its running jobs finish and
-/// are recorded. A hub that closes ends them ([`Runs::end`]).
+/// the task that started them: a stopped hub that stays open to follow another holder lets its
+/// running jobs finish. A hub that closes its database ends them ([`Runs::end`]).
 #[derive(Default)]
 pub struct Runs(Mutex<RunsState>);
 
