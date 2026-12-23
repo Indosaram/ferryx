@@ -130,9 +130,9 @@ export function botPlace(view: BotsView, bot: SupervisorBot, here: string, machi
   if (bot.deleted) return "Deleted from the account";
   if (heldElsewhere(view, bot)) {
     const elsewhere = `Runs on ${holderLabel(bot)}`;
-    return bot.hostedHere ? `${elsewhere}. ${here} stands by` : elsewhere;
+    return bot.hostedHere ? `${elsewhere}. Standing by on ${here}` : elsewhere;
   }
-  if (bot.holder) return bot.hostedHere ? `Runs on ${here}` : `${here} still holds it but does not host it`;
+  if (bot.holder) return bot.hostedHere ? `Runs on ${here}` : `Still held by ${here}, not hosted`;
   if (bot.hostedHere) {
     return view.registryError ? `Hosted on ${here}` : `Hosted on ${here}, not started`;
   }

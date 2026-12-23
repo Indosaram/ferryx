@@ -460,8 +460,12 @@ export function SupervisorPanelHost({
   // read (the hub's holder view or this panel's own read says so) the last view read stays on
   // screen read-only. A routine events reconnect is neither, so it never flashes the banner.
   const holderShown = showsHolderSupervisor(hub.hub);
-  const holder = holderName(hub.hub);
-  const holderFailure = holderShown ? (readFailure ?? hub.hub.holderView?.error ?? null) : null;
+  // A bot read on the machine that holds it: nothing is queued here for it, and what only this
+  // computer's hub offers is not shown. It has no holder view here, so its own refused read is
+  // what says the holder is out of reach.
+  const awayBot = bot?.heldBy ? bot.name : null;
+  const holder = bot?.heldBy ?? holderName(hub.hub);
+  const holderFailure = holderShown ? (readFailure ?? hub.hub.holderView?.error ?? null) : awayBot ? readFailure : null;
   // The base view (the holder's last one read while this panel has none of its own, else this
   // panel's read), with the owner's pending triage marks painted on.
   const baseSnapshot = holderShown && !fromRead ? store.getLastPanelSnapshot(holderMachineId) : snapshot;
@@ -479,12 +483,9 @@ export function SupervisorPanelHost({
   // One time for the banner and the header: while the holder is out of reach it is when this
   // panel last read the holder, or, before any read here, when the hub last reached it.
   const holderTimeMs = holderFailure ? (fromRead ? heardAtMs : (hub.hub.holderView?.reachedAtMs ?? null)) : heardAtMs;
-  // A bot another machine holds: nothing is queued here for it, and what only this computer's hub
-  // offers is not shown.
-  const awayBot = bot?.heldBy ? bot.name : null;
   const here = bot?.heldBy ?? 'This computer';
   const holderBanner = (variant: 'strip' | 'card') =>
-    holderShown ? (
+    holderShown || (awayBot && holderFailure) ? (
       <HolderBanner
         holder={holder}
         failure={holderFailure}
@@ -499,8 +500,9 @@ export function SupervisorPanelHost({
       />
     ) : null;
   // The voice call runs on this computer's hub, so a bot held elsewhere has none.
-  const call =
-    lastUnified && !holderFailure && !awayBot
+  const call = awayBot
+    ? null
+    : lastUnified && !holderFailure
       ? { view: lastUnified, client: unifiedClient, projectId: lastUnified.projects[0]?.projectId ?? null }
       : undefined;
 
@@ -534,7 +536,7 @@ export function SupervisorPanelHost({
         connection={{
           updatedAtMs: holderTimeMs,
           error: shownSnapshot || !offlineText ? shownReadError : offlineText,
-          onRetry: holderShown ? retry : reload,
+          onRetry: holderShown || awayBot ? retry : reload,
         }}
         trafficLightClearancePx={trafficLightClearancePx}
         holder={holderBanner('strip')}

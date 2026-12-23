@@ -19,7 +19,7 @@ import {
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from '../supervisorPanel/SupervisorPanelHost';
 import { BotSwitcher } from './BotSwitcher';
 
-const HERE = 'This computer';
+const HERE = 'this computer';
 
 export type SupervisorBotHostProps = SupervisorPanelHostProps & {
   /** Test seams; the defaults talk to the daemon. */

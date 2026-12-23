@@ -169,12 +169,13 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly prLane?: PrLane | null;
   readonly worktrees?: readonly WorktreeOnBranch[];
   readonly projectMemory?: ProjectMemoryActions;
+  /** The voice call; null draws no call button (there is none to make for this bot). */
   readonly call?: {
     readonly view: UnifiedSupervisorView | null;
     readonly client: UnifiedSupervisorClient | null;
     readonly projectId: string | null;
     readonly port?: (() => VoiceCallPort) | null;
-  };
+  } | null;
   /** The stored owner/supervisor conversation; omitted, no Conversation section. */
   readonly transcript?: Pick<TranscriptSource, "messages" | "exportFile">;
   /** Free-form voice inside the composer; absent hides the talk button. */
@@ -690,7 +691,7 @@ export function DesktopSupervisorWorkspace({
     const headerActions = (
       <>
         {sectionTabs}
-        {!readOnly ? (
+        {!readOnly && call !== null ? (
           <SupervisorCallButton
             variant="icon"
             view={call?.view ?? null}
@@ -892,7 +893,7 @@ export function DesktopSupervisorWorkspace({
           ) : null}
           {(ready && view) || menuItems.length > 0 ? (
             <div className="ml-auto flex items-center gap-1.5">
-              {ready && view && !readOnly ? (
+              {ready && view && !readOnly && call !== null ? (
                 <SupervisorCallButton
                   variant="pill"
                   view={call?.view ?? null}

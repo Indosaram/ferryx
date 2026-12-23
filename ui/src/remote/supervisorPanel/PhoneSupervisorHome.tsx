@@ -665,7 +665,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     <header className="flex flex-col gap-0.5" data-testid="supervisor-status-line">
                   <div className="flex min-h-11 items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <h1 className="min-w-0 shrink truncate pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
+                      <h1 className="shrink-0 pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
                         {SUPERVISOR_COPY.title}
                       </h1>
                       {props.switcher}

@@ -6,6 +6,8 @@ import { useEffect, useRef, useState } from "react";
 
 import {
   botPlace,
+  heldElsewhere,
+  holderLabel,
   selectBot,
   DEFAULT_BOT_ID,
   type BotAction,
@@ -43,8 +45,8 @@ function plain(view: BotsView): boolean {
 
 export function hostConsequence(view: BotsView, bot: SupervisorBot, here: string): string {
   const current = view.bots.find((other) => other.id === view.hostedBot && other.id !== bot.id);
-  const parts = [`${here} will host ${bot.name}.`];
-  if (current) parts.push(`It stops hosting ${current.name}: ${current.name} does not run here until it is hosted again.`);
+  const parts = [`${bot.name} will be hosted on ${here}.`];
+  if (current) parts.push(`${current.name} stops being hosted there and does not run there until it is hosted again.`);
   if (bot.holder && bot.holder.machineId !== view.machineId) {
     parts.push(`${bot.holder.label || bot.holder.machineId} runs it now and keeps it until it gives it up.`);
   }
@@ -84,6 +86,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
 
   const shown = view.bots.find((bot) => bot.id === shownId) ?? view.bots[0];
   const compact = plain(view);
+  const away = heldElsewhere(view, shown) ? holderLabel(shown) : null;
   const size = touch ? "h-11" : "h-8";
   const registry = view.registryError;
 
@@ -126,8 +129,8 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
         data-testid="supervisor-bot-switcher"
         data-bot={shown.id}
         aria-haspopup="dialog"
-        aria-label={compact ? "Supervisor bots" : `Supervisor bot: ${shown.name}. Choose a bot`}
-        title={compact ? "Supervisor bots" : shown.name}
+        aria-label={compact ? "Supervisor bots" : `Supervisor bot: ${shown.name}${away ? `, runs on ${away}` : ""}. Choose a bot`}
+        title={compact ? "Supervisor bots" : away ? `${shown.name} · ${away}` : shown.name}
         onClick={() => {
           setReport(null);
           setPending(null);
@@ -144,6 +147,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
         {compact ? null : (
           <>
             <span className="min-w-0 truncate">{shown.name}</span>
+            {away ? <span className="max-w-[45%] shrink-0 truncate font-normal text-muted-foreground">· {away}</span> : null}
             <ChevronDown aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
           </>
         )}
@@ -221,7 +225,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                             setPending({
                               botId: bot.id,
                               action: { action: "unhost" },
-                              consequence: `${here} will host no bot. ${bot.name} does not run here until it is hosted again.`,
+                              consequence: `No bot will be hosted on ${here}. ${bot.name} does not run there until it is hosted again.`,
                             });
                           })
                         : actionButton(touch ? `Host on ${here}` : "Host here", `Host ${bot.name} on ${here}`, () => {

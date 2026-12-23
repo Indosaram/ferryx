@@ -61,6 +61,33 @@ it("drops a read of the previous bot that lands after switching", async () => {
   expect(screen.queryAllByTestId("decision-card")).toHaveLength(0);
 });
 
+// The voice call reaches only this computer's hub, so on another machine's bot it would be dead.
+it("offers no voice call for a bot another machine holds", async () => {
+  const { sourcesFor } = sources(() => Promise.resolve(quiet));
+  const { directory } = fakeDirectory(twoBots());
+  await act(async () => {
+    render(<SupervisorBotHost layout="workspace" onFocusSession={vi.fn()} directory={directory} sourcesFor={sourcesFor} />);
+  });
+  const call = () => screen.queryByRole("button", { name: "Start a voice call with the supervisor" });
+  expect(call()).not.toBeNull();
+  await act(async () => selectBot("work"));
+  expect(call()).toBeNull();
+});
+
+// A bot on another machine has no holder view here: without its own refused read the panel would
+// stay writable with no reason shown.
+it("says why a bot on an unreachable machine is read-only", async () => {
+  const { sourcesFor } = sources((botId) =>
+    botId === "default" ? Promise.resolve(quiet) : Promise.reject({ code: "SUPERVISOR_HOLDER_UNREACHABLE", message: "omarchy did not answer" }),
+  );
+  const { directory } = fakeDirectory(twoBots());
+  await act(async () => {
+    render(<SupervisorBotHost layout="workspace" onFocusSession={vi.fn()} directory={directory} sourcesFor={sourcesFor} />);
+  });
+  await act(async () => selectBot("work"));
+  expect(screen.getByTestId("supervisor-holder-banner").getAttribute("data-code")).toBe("SUPERVISOR_HOLDER_UNREACHABLE");
+});
+
 // What was typed for one bot would otherwise be sent to the next one.
 it("does not carry a draft from one bot to another", async () => {
   const { sourcesFor } = sources(() => Promise.resolve(quiet));

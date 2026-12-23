@@ -35,7 +35,7 @@ it("shows the chosen bot without any action on it, and remembers the choice", as
 it("says what hosting stops before it runs it", async () => {
   const { runs, row } = await open();
   fireEvent.click(within(row("work")).getByRole("button", { name: "Host Work on This computer" }));
-  expect(within(row("work")).getByTestId("bot-consequence").textContent).toContain("stops hosting Default");
+  expect(within(row("work")).getByTestId("bot-consequence").textContent).toContain("Default");
   expect(runs).toEqual([]);
   await act(async () => {
     fireEvent.click(within(row("work")).getByRole("button", { name: "Continue" }));
