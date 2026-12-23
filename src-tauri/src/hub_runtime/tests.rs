@@ -605,6 +605,8 @@ async fn own_process_origin() -> crate::daemon::supervisor_peer::PeerOrigin {
 }
 
 mod bridge;
+#[cfg(unix)]
+mod chat_wiring;
 mod cli;
 mod cron;
 #[cfg(unix)]

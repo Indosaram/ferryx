@@ -342,8 +342,8 @@ pub struct SupervisorTokenFingerprint {
     pub sha256: String,
 }
 
-/// Claims the bot's chat tokens: the set replaces the bot's previous claim, and a token
-/// another bot of the account claimed is refused with `CHAT_TOKEN_IN_USE`.
+/// Adds chat tokens to the bot's claims; a token another bot of the account claimed is refused
+/// with `CHAT_TOKEN_IN_USE` and nothing changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorTokenClaim {
@@ -352,6 +352,14 @@ pub struct SupervisorTokenClaim {
     pub supervisor_id: String,
     #[serde(default)]
     pub fingerprints: Vec<SupervisorTokenFingerprint>,
+    /// Also release the bot's other claims. Honoured only for the machine that holds the
+    /// bot's lease; from any other machine the claim stays additive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
+    /// Release only claims made at or before this per-account revision. When `None`, `replace`
+    /// frees nothing so an older client never deletes a newer claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_before_revision: Option<u64>,
 }
 
 /// Daemon-to-relay supervisor bot registry frames (`supervisorLeaseV2`), tagged like the lease
@@ -440,6 +448,9 @@ pub struct SupervisorBotAck {
     pub reason_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<SupervisorTokenConflict>,
+    /// `SupervisorTokenClaim`: the per-account revision stamped on the accepted claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1248,6 +1259,8 @@ mod tests {
                     platform: "slack".into(),
                     sha256: "ab".repeat(32),
                 }],
+                replace: false,
+                release_before_revision: None,
             }),
             json!({"type": "SupervisorTokenClaim", "requestId": "t", "supervisorId": "work",
                 "fingerprints": [{"platform": "slack", "sha256": "ab".repeat(32)}]}),
@@ -1271,6 +1284,7 @@ mod tests {
                     name: "Home".into(),
                     platform: "slack".into(),
                 }),
+                claim_revision: None,
             },
             json!({"type": "SupervisorBotAck", "requestId": "c", "outcome": "refused",
                 "reasonCode": "CHAT_TOKEN_IN_USE",
@@ -1294,6 +1308,7 @@ mod tests {
                 bot: None,
                 reason_code: None,
                 conflict: None,
+                claim_revision: None,
             },
             json!({"type": "SupervisorBotAck", "requestId": "l", "outcome": "ok",
                 "bots": [{"supervisorId": "default", "name": "default",

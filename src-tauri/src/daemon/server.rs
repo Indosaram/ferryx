@@ -12291,6 +12291,12 @@ impl DaemonServer {
                         },
                     }
                 }
+                Ok(DaemonRequest::SupervisorChatToken { sha256, .. }) => {
+                    DaemonResponse::SupervisorChatTokenOk {
+                        value: crate::hub_runtime::chat_token_request(self.remote_state(), sha256)
+                            .await,
+                    }
+                }
                 Ok(DaemonRequest::SupervisorMoveHere { force, replace_local, .. }) => {
                     match crate::supervisor_move::move_supervisor_here(
                         self.remote_state(),

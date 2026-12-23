@@ -637,6 +637,13 @@ pub async fn status_report_with(
     {
         problems.push(format!("lease unavailable: {}", reason.message));
     }
+    let gate = crate::chat_gate::gate();
+    problems.extend(
+        gate.all()
+            .into_iter()
+            .filter(|reason| gate.is_current(reason, crate::config::configured_secret))
+            .map(|reason| reason.message),
+    );
     if live.running && !live.http_bound {
         problems.push(format!("http {} is not bound", live.http_addr));
     }

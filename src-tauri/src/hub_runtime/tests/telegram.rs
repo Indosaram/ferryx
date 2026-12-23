@@ -119,7 +119,7 @@ fn telegram_setup_stores_the_token_as_a_hub_secret_and_the_owner_in_the_env_file
     let home = tempfile::tempdir().unwrap();
     let fake = "123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     for bad in ["", "   ", "4242", "123:short-secret-value!"] {
-        let error = store_telegram_token(bad, home.path()).unwrap_err();
+        let error = check_telegram_token(bad).unwrap_err();
         if !bad.trim().is_empty() {
             assert!(
                 !error.contains(bad.trim()),
@@ -131,7 +131,25 @@ fn telegram_setup_stores_the_token_as_a_hub_secret_and_the_owner_in_the_env_file
         .path()
         .join(".ferryx/hub/secrets/telegram-bot-token")
         .exists());
-    let path = store_telegram_token(&format!(" {fake}\n"), home.path()).unwrap();
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let save = |raw: &str, bot: &ferryx_hub::supervisor_home::SupervisorId| {
+        let token = check_telegram_token(raw).unwrap();
+        let unanswered = |_| chat_tokens::Asked::Unanswered;
+        match chat_tokens::save_telegram(token, home.path(), bot, false, unanswered).unwrap() {
+            chat_tokens::Saved::Active(path) | chat_tokens::Saved::Inactive(path) => path,
+        }
+    };
+    let work_path = save(fake, &work);
+    assert_eq!(
+        work_path,
+        home.path()
+            .join(".ferryx/hubs/work/secrets/telegram-bot-token")
+    );
+    assert!(!home
+        .path()
+        .join(".ferryx/hub/secrets/telegram-bot-token")
+        .exists());
+    let path = save(&format!(" {fake}\n"), &Default::default());
     assert_eq!(
         path,
         home.path().join(".ferryx/hub/secrets/telegram-bot-token")

@@ -12,6 +12,7 @@ pub mod autonomy;
 pub mod browser;
 pub mod browser_bridge;
 pub mod chat;
+pub mod chat_gate;
 pub mod checkpoint;
 pub mod checkpoint_import;
 pub mod child_env;

@@ -130,7 +130,14 @@ pub(super) async fn control_reply(
             "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
         }
         Ok(ferryx_hub::control::ControlOp::Start) => match start_generation(&running, &launch).await {
-            Ok(_) => "{\"status\":\"ok\",\"op\":\"start\"}\n",
+            Ok(_) => {
+                let warnings = chat_tokens::start_warnings().await;
+                let mut reply = json!({"status": "ok", "op": "start"});
+                if !warnings.is_empty() {
+                    reply["warnings"] = json!(warnings);
+                }
+                return format!("{reply}\n");
+            }
             Err(HubStartError::HandedOver) => {
                 "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
             }

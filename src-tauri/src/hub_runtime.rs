@@ -20,6 +20,8 @@ pub(crate) mod chat_events;
 pub(crate) mod chat_outbox;
 pub(crate) mod chat_push;
 pub(crate) mod chat_seams;
+mod chat_tokens;
+pub(crate) use chat_tokens::chat_token_request;
 mod group_holder;
 pub(crate) mod memory_sync;
 
