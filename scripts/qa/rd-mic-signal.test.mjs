@@ -173,3 +173,19 @@ test.each([
 
   expect(judge({ passes })).toEqual([expect.stringContaining(reason)]);
 });
+
+const unsure = (over) => verdict({
+  passes: [{ name: "latency", count: 60, arrived: 60, fault: null, agrees: true, uncertaintyMs: 4 }],
+  speech: null, directPath: true, p50: 30, p95: 50, ...over,
+});
+
+test.each([
+  [{ p50: 37 }],
+  [{ p95: 67 }],
+])("uncertainty counts against the latency target (%o)", (over) => {
+  expect(unsure(over).target.met).toBe(false);
+});
+
+test("a figure inside the target with its uncertainty passes", () => {
+  expect(unsure({ p50: 36, p95: 66 }).failures).toEqual([]);
+});

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -64,7 +64,8 @@ test("the stamper ties the samples to the monotonic clock", async () => {
   const child = spawn("python3", ["-u", "-c", STAMPER, "1", path.join(dir, "out.raw")], { stdio: ["pipe", "pipe", "inherit"] });
   let said = "";
   child.stdout.on("data", (chunk) => (said += chunk));
-  const before = Number(process.hrtime.bigint());
+  // The stampers' clock, not this runtime's `hrtime`, which starts with the process.
+  const before = Number(spawnSync("python3", ["-c", "import time; print(time.monotonic_ns())"]).stdout);
   // Two reads of half a second each, so one delivery period is seen.
   child.stdin.write(Buffer.alloc(96_000), () => child.stdin.end(Buffer.alloc(96_000)));
   await new Promise((resolve) => child.on("close", resolve));

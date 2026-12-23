@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 
 import { clockOffset, measureOffset, oneWay } from "./rd-mic-clock.mjs";
 import { CLOCK_ECHO } from "./rd-mic-host.mjs";
-import { verdict } from "./rd-mic-signal.mjs";
 
 const MS = 1e6;
 // Their clock is 1000 ms ahead; a request takes `out` ms and the answer `back` ms.
@@ -61,18 +60,3 @@ test("a recording that lost a chirp measures nothing", () => {
   expect(oneWay({ ...input, heard: input.heard.slice(1) })).toBeNull();
 });
 
-const run = (over) => verdict({
-  passes: [{ name: "latency", count: 60, arrived: 60, fault: null, agrees: true, uncertaintyMs: 4 }],
-  speech: null, directPath: true, p50: 30, p95: 50, ...over,
-});
-
-test.each([
-  [{ p50: 37 }],
-  [{ p95: 67 }],
-])("uncertainty counts against the latency target (%o)", (over) => {
-  expect(run(over).target.met).toBe(false);
-});
-
-test("a figure inside the target with its uncertainty passes", () => {
-  expect(run({ p50: 36, p95: 66 }).failures).toEqual([]);
-});
