@@ -23,7 +23,7 @@ jobs:
         if: matrix.variant == 'before'
         run: |
           git fetch -q --depth=1 origin 1188b359c3ee89486c277e8f933b94a9ba94321e
-          git checkout FETCH_HEAD -- crates/ferryx-rd/ferryx-rd-voice/src/decoder.rs
+          git checkout FETCH_HEAD -- crates/ferryx-rd/ferryx-rd-voice/src/decoder.rs crates/ferryx-rd/ferryx-rd-host/src/virtual_mic.rs
       - name: Build
         env:
           SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
