@@ -34,7 +34,9 @@ impl RemoteSessionBackend for Sessions {
         Box::pin(async { vec!["local".into(), "remote".into(), "feat".into()] })
     }
     fn live_cwd<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Option<PathBuf>> {
-        let cwd = (session_id == "local").then(|| self.live_cwd.lock().clone()).flatten();
+        let cwd = (session_id == "local")
+            .then(|| self.live_cwd.lock().clone())
+            .flatten();
         Box::pin(async move { cwd })
     }
     fn describe_session<'a>(

@@ -1264,7 +1264,11 @@ mod tests {
         assert!(before.as_deref().is_some_and(|s| s.contains("hello world")));
 
         for button in [MouseButton::Right, MouseButton::Middle] {
-            for action in [MouseAction::Press, MouseAction::Motion, MouseAction::Release] {
+            for action in [
+                MouseAction::Press,
+                MouseAction::Motion,
+                MouseAction::Release,
+            ] {
                 let event = MouseEvent {
                     action,
                     button: Some(button),

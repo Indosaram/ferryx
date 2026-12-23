@@ -885,7 +885,13 @@ mod tests {
     #[test]
     fn control_path_differs_across_process_ids() {
         let key = ConnectionKey::of(&host("multi.example"));
-        assert_ne!(control_path_for_pid(&key, 1001), control_path_for_pid(&key, 1002));
-        assert_eq!(control_path(&key), control_path_for_pid(&key, std::process::id()));
+        assert_ne!(
+            control_path_for_pid(&key, 1001),
+            control_path_for_pid(&key, 1002)
+        );
+        assert_eq!(
+            control_path(&key),
+            control_path_for_pid(&key, std::process::id())
+        );
     }
 }
