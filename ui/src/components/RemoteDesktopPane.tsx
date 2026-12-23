@@ -38,7 +38,7 @@ import {
 import { useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { toIpcError } from "../lib/tauri";
-import { isMacHost } from "../lib/platform";
+import { isMacHost, isWindowsHost } from "../lib/platform";
 import {
   classifyWheelEvent,
   domEventModifiersMask,
@@ -968,6 +968,25 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   useEffect(() => {
     reportSurfaceGeometry();
   }, [surfaceVisible, presentBackend, dockControlsInFlow, reportSurfaceGeometry]);
+
+  // A menu or dialog over the Windows video window hides it and shows the canvas instead, whose
+  // picture dates from before the window took over: drop it and ask for the current one.
+  const canvasStandsIn =
+    isWindowsHost() && presentBackend === "wgpu" && isConnected && visible && !surfaceVisible;
+  useEffect(() => {
+    if (!rdSessionId || !canvasStandsIn) return;
+    const present = (canvasPresentation: boolean) => {
+      void rdSetOptions(rdSessionId, { canvasPresentation }).catch((error: unknown) => {
+        console.warn("Remote desktop canvas presentation update failed", error);
+      });
+    };
+    const canvas = canvasRef.current;
+    if (canvas && fitModeRef.current !== "actual") {
+      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    present(true);
+    return () => present(fitModeRef.current === "actual");
+  }, [rdSessionId, canvasStandsIn]);
 
   // The native surface tracks layout through ResizeObserver and monitor-DPR changes through
   // `resize` (ResizeObserver does not fire when only the pixel density changes).
