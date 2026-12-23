@@ -2031,8 +2031,12 @@ pub(crate) fn binding_discovery(
     found: String,
     source: crate::ipc::agents::DiscoverySource,
 ) -> Option<String> {
+    use crate::agent_detect::registry::{discovery, Discovery};
     let launch_only = source == crate::ipc::agents::DiscoverySource::LaunchArgv;
-    (!(launch_only && agent_has_no_process_bound_session(agent))).then_some(found)
+    // omo and maho switch conversations in the TUI under an unchanged argv too.
+    let argv_goes_stale = agent_has_no_process_bound_session(agent)
+        || discovery(agent) == Some(Discovery::EnvironmentThenOpenFiles);
+    (!(launch_only && argv_goes_stale)).then_some(found)
 }
 
 /// What one attempt to apply a corrected identity achieved.
@@ -20028,6 +20032,10 @@ mod tests {
         // Measured: after `claude --resume A` then `/clear`, claude writes session B while its
         // argv still names A. For claude and omp the argv id is dropped, so B is admitted on its
         // own store file instead of being refused as a mismatch.
+        for agent in ["omo", "maho"] {
+            let found = binding_discovery(agent, stale.into(), DiscoverySource::LaunchArgv);
+            assert_eq!(found, None, "{agent}");
+        }
         for agent in ["claude", "omp", "cline", "crush"] {
             let found = binding_discovery(agent, stale.into(), DiscoverySource::LaunchArgv);
             assert_eq!(found, None, "{agent}");

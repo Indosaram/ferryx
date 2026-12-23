@@ -121,10 +121,13 @@ pub(crate) fn discover_agent_session(
     let live = |id: Option<String>| id.map(|id| (id, DiscoverySource::Live));
     let strategy = crate::agent_detect::registry::discovery(normalized);
     match (strategy, agent_pid) {
+        // A native mhc opens its transcript only for each append, so while it idles nothing but the
+        // argv it was resumed with names the conversation.
         (Some(Discovery::EnvironmentThenOpenFiles), Some(pid)) => live(
             omo_session_id_from_environment(pid, normalized)
                 .or_else(|| lsof_session_id(pid, normalized)),
-        ),
+        )
+        .or_else(|| resumed_id(pid)),
         (Some(Discovery::AntigravityStore), pid) => live(antigravity_session_id(pid, root_pid)),
         (Some(Discovery::OpencodeStore), pid) => live(opencode_session_id(pid, root_pid)),
         (Some(Discovery::PiStore), pid) => live(pi_session_id(pid, root_pid)),
@@ -1798,6 +1801,35 @@ mod tests {
             Some("11111111-2222-3333-4444-555555555555".to_string())
         );
         assert_eq!(extract_session_id_from_path("opencode", "/tmp/id"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_mhc_that_holds_no_transcript_is_found_by_its_argv() {
+        use std::io::BufRead;
+        let id = "01a27518-5364-7ee1-a45e-5b828597d008";
+        let root = tempfile::tempdir().unwrap();
+        let mhc = root.path().join("mhc");
+        std::os::unix::fs::symlink("/bin/sh", &mhc).unwrap();
+        // The pane's shell, with an mhc below it that waits on stdin.
+        let mut pane = std::process::Command::new("/bin/sh")
+            .args(["-c", r#""$0" -c "echo ready; read line" --session "$1"; true"#])
+            .arg(&mhc)
+            .arg(id)
+            .env_remove("PI_SESSION_FILE")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(pane.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let found = discover_agent_session(pane.id(), "maho");
+        drop(pane.stdin.take());
+        pane.wait().unwrap();
+        assert_eq!(ready, "ready\n");
+        assert_eq!(found, Some((id.to_string(), DiscoverySource::LaunchArgv)));
     }
 
     // The path is the one a running mhc holds open: the transcript's lock file, not the transcript.

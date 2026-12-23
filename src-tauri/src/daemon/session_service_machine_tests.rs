@@ -167,6 +167,9 @@ async fn provider_resume_uses_only_remote_validated_identity() {
 /// The conversation id both store files below name; the pane's own session id is unrelated.
 #[cfg(unix)]
 const PATH_PROBE_ID: &str = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+/// A conversation kept in the home directory's omo store, not under an override.
+#[cfg(unix)]
+const HOME_STORE_ID: &str = "01a221fd-9b70-7170-860b-44b73e550dd3";
 
 /// Clause 12 of the identity plan: on an `mhc`-owned pane a path-bearing report is admitted only
 /// after the path is stripped and the id is proven against the pane's own cwd, so the claimed path
@@ -281,8 +284,18 @@ async fn path_bearing_report_child() {
         last_action: None,
         degraded_policy_reason: None,
     };
+    let discovered = crate::daemon::protocol::AgentStateReport {
+        agent: Some("maho".into()),
+        provider_session: Some(crate::daemon::protocol::AgentProviderSession {
+            launcher: None,
+            key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
+            id: HOME_STORE_ID.into(),
+            transcript_path: None,
+        }),
+        ..report.clone()
+    };
     let admitted = service
-        .validate_machine_agent_report(target, report)
+        .validate_machine_agent_report(target.clone(), report)
         .await
         .expect("an mhc-owned pane admits the report");
     assert_eq!(admitted.agent_type.as_deref(), Some("omo"));
@@ -295,6 +308,24 @@ async fn path_bearing_report_child() {
     assert!(
         provider.transcript_path.is_none(),
         "the reported path must not survive admission on an mhc-owned pane"
+    );
+    // What the foreground observer reports after a handover: maho, no launcher, and a conversation
+    // that lives in the user's own omo store.
+    let store = root.join(".omo/sessions/project");
+    std::fs::create_dir_all(&store).unwrap();
+    let project = std::fs::canonicalize(root.join("project")).unwrap();
+    std::fs::write(
+        store.join(format!("fixture_{HOME_STORE_ID}.jsonl")),
+        serde_json::json!({"type":"session","id":HOME_STORE_ID,"cwd":project}).to_string(),
+    )
+    .unwrap();
+    let admitted = service
+        .validate_machine_agent_report(target, discovered)
+        .await
+        .expect("the pane's mhc owner opens the omo store to a discovered maho conversation");
+    assert_eq!(
+        admitted.provider_session.map(|provider| provider.id),
+        Some(HOME_STORE_ID.to_string())
     );
     for id in service.terminal_service.list_sessions() {
         service.terminal_service.close_session(&id).await.unwrap();
