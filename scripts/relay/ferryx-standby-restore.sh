@@ -23,6 +23,8 @@ fi
 tmp="$(mktemp "$DATA_DIR/.restore.XXXXXXXX")"
 rm -f "$tmp"
 trap 'rm -f "$tmp" "$tmp-wal" "$tmp-shm"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 litestream restore -config "$CONFIG" -if-replica-exists -o "$tmp" "$DB"
 if [[ ! -f "$tmp" ]]; then

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh staged canonical TLS cache on warm standby every 6 hours
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=6h
+AccuracySec=1m
+
+[Install]
+WantedBy=timers.target

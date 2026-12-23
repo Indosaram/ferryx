@@ -3,13 +3,29 @@
   "command": "promote-standby",
   "publicHostname": "relay.ferryx.dev",
   "blockedOn": null,
+  "nextReplicaGeneration": 2,
+  "nextReplicaPath": "account-store/gen-2",
   "steps": [
+    {
+      "id": "verify-standby-role",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "confirm the promotion target is a warm standby (not already role=primary; swap primary and standby in config before failback)",
+      "command": "sudo test -f '/var/lib/ferryx/account-data/standby.readonly' || { echo \"promotion target is missing standby.readonly; swap primary and standby in config before failback\" >&2; exit 1; }; if body=$(curl -sf --max-time 5 --resolve 'relay-2.ferryx.dev:443:127.0.0.1' 'https://relay-2.ferryx.dev/healthz' 2>/dev/null); then echo \"$body\" | grep -q '\"role\":\"standby\"' || { echo \"promotion target is not role=standby ($body); swap primary and standby in config before failback\" >&2; exit 1; }; elif sudo systemctl is-active --quiet ferryx-relay.service; then echo \"promotion target relay is active but /healthz failed\" >&2; exit 1; fi"
+    },
+    {
+      "id": "verify-tls-cache",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "verify the staged canonical TLS cache exists and is non-empty before anything is stopped",
+      "command": "sudo test -d '/var/lib/ferryx-relay-tls-staged' && found=$(sudo find '/var/lib/ferryx-relay-tls-staged' -mindepth 1 -maxdepth 1 -print -quit) && [ -n \"$found\" ]"
+    },
     {
       "id": "fence-primary",
       "host": "root@primary.example.net",
       "kind": "run",
-      "description": "stop and verify the old primary's relay and replicator are inactive; if unreachable, power it off in the provider console, confirm it is off, and rerun with --confirm-power-off",
-      "command": "sudo systemctl disable --now ferryx-relay.service litestream.service && ! sudo systemctl is-active --quiet ferryx-relay.service && ! sudo systemctl is-active --quiet litestream.service",
+      "description": "stop the old primary's relay, then its replicator so the last writes are shipped, and verify both are inactive; if unreachable, power it off in the provider console, confirm it is off, and rerun with --confirm-power-off",
+      "command": "for u in ferryx-tls-stage-sync; do sudo systemctl disable --now \"$u.timer\" 2>/dev/null || true; sudo systemctl stop \"$u.service\" 2>/dev/null || true; done; sudo systemctl disable --now ferryx-relay.service && sudo systemctl disable --now litestream.service && ! sudo systemctl is-active --quiet ferryx-relay.service && ! sudo systemctl is-active --quiet litestream.service",
       "overridableBy": "--confirm-power-off"
     },
     {
@@ -30,8 +46,8 @@
       "id": "final-restore",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "restore the newest replicated state while standby.readonly is still present",
-      "command": "sudo systemctl start ferryx-standby-restore.service"
+      "description": "stop any in-flight restore job, then restore the newest replicated state while standby.readonly is still present",
+      "command": "sudo systemctl stop ferryx-standby-restore.service && sudo systemctl start ferryx-standby-restore.service && sudo test -s '/var/lib/ferryx/account-data/account-store.sqlite3'"
     },
     {
       "id": "remove-marker",
@@ -52,21 +68,30 @@
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "install the staged canonical TLS cache and drop standby.conf so the relay serves the public hostname",
-      "command": "sudo test -d '/var/lib/ferryx-relay-tls-staged' && sudo rm -rf '/var/lib/ferryx/relay-tls' && sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/relay-tls' && sudo find '/var/lib/ferryx-relay-tls-staged' -mindepth 1 -maxdepth 1 -exec cp -a {} '/var/lib/ferryx/relay-tls/' + && sudo chown -R 'ferryx:ferryx' '/var/lib/ferryx/relay-tls' && sudo chmod 700 '/var/lib/ferryx/relay-tls' && sudo rm -f /etc/systemd/system/ferryx-relay.service.d/standby.conf && sudo systemctl daemon-reload"
+      "command": "sudo test -d '/var/lib/ferryx-relay-tls-staged' && sudo rm -rf '/var/lib/ferryx/relay-tls' && sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/relay-tls' && sudo cp -a '/var/lib/ferryx-relay-tls-staged/.' '/var/lib/ferryx/relay-tls/' && sudo chown -R 'ferryx:ferryx' '/var/lib/ferryx/relay-tls' && sudo chmod 700 '/var/lib/ferryx/relay-tls' && sudo rm -f /etc/systemd/system/ferryx-relay.service.d/standby.conf && sudo systemctl daemon-reload"
+    },
+    {
+      "id": "promoted-litestream-config",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/litestream.yml",
+      "path": "/etc/litestream.yml",
+      "mode": "0644",
+      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store/gen-2\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n"
     },
     {
       "id": "start-replication",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "start Litestream replication and the promoted relay",
-      "command": "sudo systemctl enable --now litestream.service && sudo systemctl start ferryx-relay.service"
+      "description": "start Litestream replication on generation 2 (account-store/gen-2) and the promoted relay",
+      "command": "sudo systemctl enable litestream.service ferryx-relay.service && sudo systemctl restart litestream.service ferryx-relay.service"
     },
     {
       "id": "promoted-health",
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "direct-TLS /healthz on relay.ferryx.dev answers role=primary",
-      "command": "curl -sf --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz' | grep -q '\"role\":\"primary\"'"
+      "command": "end=$(( $(date +%s) + 60 )); while :; do if curl -sf --max-time 5 --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz' | grep -q '\"role\":\"primary\"'; then exit 0; fi; if [ \"$(date +%s)\" -ge \"$end\" ]; then echo 'health check timed out for relay.ferryx.dev (expected role=primary)' >&2; exit 1; fi; sleep 1; done"
     },
     {
       "id": "update-dns",
@@ -74,9 +99,8 @@
       "kind": "api",
       "description": "point DNS-only A record relay.ferryx.dev -> 198.51.100.20 (TTL 60)",
       "method": "PUT",
-      "lookupPath": "/zones/{zone_id}/dns_records?type=A&name=relay.ferryx.dev",
+      "lookupPath": "/zones/{zone_id}/dns_records?name=relay.ferryx.dev",
       "path": "/zones/{zone_id}/dns_records/{record_id}",
-      "createPath": "/zones/{zone_id}/dns_records",
       "body": {
         "type": "A",
         "name": "relay.ferryx.dev",

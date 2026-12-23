@@ -23,7 +23,7 @@
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "install litestream 0.3.13",
-      "command": "command -v litestream >/dev/null && litestream version | grep -q 'v0.3.13' || { curl -fsSL https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz | tar -xz -C /tmp litestream && sudo install -m 0755 /tmp/litestream /usr/local/bin/litestream; }"
+      "command": "command -v litestream >/dev/null && litestream version | grep -q 'v0.3.13' || (case \"$(uname -m)\" in x86_64|amd64) arch=linux-amd64; sha='eb75a3de5cab03875cdae9f5f539e6aedadd66607003d9b1e7a9077948818ba0' ;; aarch64|arm64) arch=linux-arm64; sha='9585f5a508516bd66af2b2376bab4de256a5ef8e2b73ec760559e679628f2d59' ;; *) echo \"unsupported arch: $(uname -m)\" >&2; exit 1 ;; esac; tgz=$(mktemp /tmp/litestream.XXXXXX.tar.gz); bin=$(mktemp -d /tmp/litestream-bin.XXXXXX); trap 'rm -rf \"$tgz\" \"$bin\"' EXIT; curl -fsSL -o \"$tgz\" \"https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-$arch.tar.gz\" && echo \"$sha  $tgz\" | sha256sum -c - && tar -xz -C \"$bin\" -f \"$tgz\" litestream && sudo install -m 0755 \"$bin/litestream\" /usr/local/bin/litestream)"
     },
     {
       "id": "primary-litestream-config",
@@ -44,18 +44,45 @@
       "content": "# Continuous replication of the account database. Enabled on the primary only; on the\n# standby it stays disabled until `relay-failover.mjs promote-standby` enables it.\n[Unit]\nDescription=Litestream replication of the Ferryx account database\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nEnvironmentFile=/etc/ferryx/litestream.env\nExecStart=/usr/local/bin/litestream replicate -config /etc/litestream.yml\nRestart=always\nRestartSec=5s\n\n[Install]\nWantedBy=multi-user.target\n"
     },
     {
+      "id": "primary-tls-stage-sync-script",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /usr/local/bin/ferryx-tls-stage-sync.sh",
+      "path": "/usr/local/bin/ferryx-tls-stage-sync.sh",
+      "mode": "0755",
+      "content": "#!/usr/bin/env bash\n# Refreshes the standby's root-only (0700) staged canonical TLS cache on a schedule, so renewed\n# ACME certificates are available at promotion time without exposing private keys to the standby\n# relay process. The new copy is complete before it is renamed into place.\n#\n# Usage: ferryx-tls-stage-sync.sh <tls-cache-dir> <account-data-dir> <standby-ssh> <staged-dir>\nset -euo pipefail\n\nif [[ $# -ne 4 ]]; then\n  echo \"usage: ferryx-tls-stage-sync.sh <tls-cache-dir> <account-data-dir> <standby-ssh> <staged-dir>\" >&2\n  exit 2\nfi\nTLS_DIR=\"$1\"\nACCOUNT_DATA_DIR=\"$2\"\nSTANDBY_SSH=\"$3\"\nSTAGED_DIR=\"$4\"\n\nif [[ -f \"$ACCOUNT_DATA_DIR/standby.readonly\" ]]; then\n  echo \"ferryx-tls-stage-sync: standby.readonly present; skipping TLS staging\" >&2\n  exit 0\nfi\nif [[ -z \"$(find \"$TLS_DIR\" -mindepth 1 -maxdepth 1 -print -quit)\" ]]; then\n  echo \"ferryx-tls-stage-sync: $TLS_DIR is empty; keeping the staged cache\" >&2\n  exit 1\nfi\n\n# Runs on the standby inside single quotes, so it must not contain any.\nremote_script='\nset -euo pipefail\nstaged=\"$1\"\ntmp=\"$(mktemp -d \"$staged.tmp.XXXXXXXX\")\"\nprev=\"$tmp.prev\"\ncleanup() {\n  if [ ! -e \"$staged\" ] && [ -e \"$prev\" ]; then\n    mv \"$prev\" \"$staged\"\n  fi\n  rm -rf \"$tmp\" \"$prev\"\n}\ntrap cleanup EXIT\ntar -C \"$tmp\" -xf -\nchown -R root:root \"$tmp\"\nfind \"$tmp\" -type d -exec chmod 0700 {} +\nfind \"$tmp\" -type f -exec chmod 0600 {} +\nif [ -e \"$staged\" ]; then\n  mv \"$staged\" \"$prev\"\nfi\nmv \"$tmp\" \"$staged\"\n'\n\ntar -C \"$TLS_DIR\" -cf - . | ssh \"$STANDBY_SSH\" \"sudo bash -c '$remote_script' -- '$STAGED_DIR'\"\necho \"ferryx-tls-stage-sync: staged $STANDBY_SSH:$STAGED_DIR (0700)\"\n"
+    },
+    {
+      "id": "primary-tls-stage-sync-unit",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-tls-stage-sync.service",
+      "path": "/etc/systemd/system/ferryx-tls-stage-sync.service",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Refresh staged canonical TLS cache on warm standby (root-only 0700, atomic)\nConditionPathExists=!/var/lib/ferryx/account-data/standby.readonly\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser=root\nExecStart=/usr/local/bin/ferryx-tls-stage-sync.sh /var/lib/ferryx/relay-tls /var/lib/ferryx/account-data root@standby.example.net /var/lib/ferryx-relay-tls-staged\n"
+    },
+    {
+      "id": "primary-tls-stage-sync-timer",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-tls-stage-sync.timer",
+      "path": "/etc/systemd/system/ferryx-tls-stage-sync.timer",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Refresh staged canonical TLS cache on warm standby every 6 hours\n\n[Timer]\nOnBootSec=5m\nOnUnitActiveSec=6h\nAccuracySec=1m\n\n[Install]\nWantedBy=timers.target\n"
+    },
+    {
       "id": "primary-replicate",
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "start replicating the primary account database",
-      "command": "sudo systemctl daemon-reload && sudo systemctl enable --now litestream.service"
+      "command": "sudo systemctl daemon-reload && sudo systemctl enable litestream.service && sudo systemctl restart litestream.service"
     },
     {
       "id": "primary-replica-exists",
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "the replica has a generation",
-      "command": "litestream generations -config /etc/litestream.yml '/var/lib/ferryx/account-data/account-store.sqlite3' | grep -q ."
+      "command": "sudo sh -c 'set -a && . /etc/ferryx/litestream.env && set +a && end=$(( $(date +%s) + 60 )); while :; do if out=$(litestream generations -config /etc/litestream.yml '\\''/var/lib/ferryx/account-data/account-store.sqlite3'\\'' 2>&1) && printf '\\''%s\\n'\\'' \"$out\" | grep -qE '\\''^[[:space:]]*[^[:space:]]+[[:space:]]+[0-9a-f]{8,}'\\''; then exit 0; fi; if [ \"$(date +%s)\" -ge \"$end\" ]; then echo \"no litestream generation found: $out\" >&2; exit 1; fi; sleep 1; done'"
     },
     {
       "id": "standby-secrets-present",
@@ -83,28 +110,35 @@
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "copy the served remote web client from the primary",
-      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' --delete '/var/lib/ferryx/ui-dist/' 'root@standby.example.net:/var/lib/ferryx/ui-dist/'"
+      "command": "sudo rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' --delete '/var/lib/ferryx/ui-dist/' 'root@standby.example.net:/var/lib/ferryx/ui-dist/'"
     },
     {
       "id": "copy-signing-key",
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "same account signing key, so grants verify on both hosts",
-      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/var/lib/ferryx/account-data/account-signing-key.json' 'root@standby.example.net:/var/lib/ferryx/account-data/account-signing-key.json'"
+      "command": "sudo rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/var/lib/ferryx/account-data/account-signing-key.json' 'root@standby.example.net:/var/lib/ferryx/account-data/account-signing-key.json'"
     },
     {
       "id": "copy-relay-keys",
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "same durable machine key registry",
-      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/var/lib/ferryx/relay/machine_keys.json' 'root@standby.example.net:/var/lib/ferryx/relay/machine_keys.json'"
+      "command": "sudo rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/var/lib/ferryx/relay/machine_keys.json' 'root@standby.example.net:/var/lib/ferryx/relay/machine_keys.json'"
     },
     {
       "id": "copy-tls-cache",
       "host": "root@primary.example.net",
       "kind": "run",
-      "description": "stage the primary's canonical TLS cache root-only on the standby; installed only at promotion",
-      "command": "sudo rsync -a --rsync-path='sudo rsync' --chown=root:root --chmod=D0700,F0600 --delete '/var/lib/ferryx/relay-tls/' 'root@standby.example.net:/var/lib/ferryx-relay-tls-staged/'"
+      "description": "stage the primary's canonical TLS cache atomically as root-only 0700 on the standby; installed only at promotion",
+      "command": "sudo /usr/local/bin/ferryx-tls-stage-sync.sh '/var/lib/ferryx/relay-tls' '/var/lib/ferryx/account-data' 'root@standby.example.net' '/var/lib/ferryx-relay-tls-staged'"
+    },
+    {
+      "id": "primary-sync-timers",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "enable the periodic staged TLS cache refresh",
+      "command": "sudo systemctl daemon-reload && sudo systemctl enable ferryx-tls-stage-sync.timer && sudo systemctl restart ferryx-tls-stage-sync.timer"
     },
     {
       "id": "copy-binary",
@@ -125,7 +159,7 @@
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "install litestream 0.3.13",
-      "command": "command -v litestream >/dev/null && litestream version | grep -q 'v0.3.13' || { curl -fsSL https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz | tar -xz -C /tmp litestream && sudo install -m 0755 /tmp/litestream /usr/local/bin/litestream; }"
+      "command": "command -v litestream >/dev/null && litestream version | grep -q 'v0.3.13' || (case \"$(uname -m)\" in x86_64|amd64) arch=linux-amd64; sha='eb75a3de5cab03875cdae9f5f539e6aedadd66607003d9b1e7a9077948818ba0' ;; aarch64|arm64) arch=linux-arm64; sha='9585f5a508516bd66af2b2376bab4de256a5ef8e2b73ec760559e679628f2d59' ;; *) echo \"unsupported arch: $(uname -m)\" >&2; exit 1 ;; esac; tgz=$(mktemp /tmp/litestream.XXXXXX.tar.gz); bin=$(mktemp -d /tmp/litestream-bin.XXXXXX); trap 'rm -rf \"$tgz\" \"$bin\"' EXIT; curl -fsSL -o \"$tgz\" \"https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-$arch.tar.gz\" && echo \"$sha  $tgz\" | sha256sum -c - && tar -xz -C \"$bin\" -f \"$tgz\" litestream && sudo install -m 0755 \"$bin/litestream\" /usr/local/bin/litestream)"
     },
     {
       "id": "standby-litestream-config",
@@ -143,7 +177,7 @@
       "description": "write /usr/local/bin/ferryx-standby-restore.sh",
       "path": "/usr/local/bin/ferryx-standby-restore.sh",
       "mode": "0755",
-      "content": "#!/usr/bin/env bash\n# Refreshes a warm standby's account database from the Litestream replica.\n#\n# Runs only while the data directory carries the standby marker (`standby.readonly`). A\n# promoted host has no marker, so a stray timer run can never overwrite a writable database.\n# The restore lands in a temporary file in the same directory and replaces the live file with\n# an atomic rename; the relay opens a fresh SQLite connection per request, so the next read\n# sees the new copy.\n#\n# Usage: ferryx-standby-restore.sh <account data dir> [litestream config]\nset -euo pipefail\n\nDATA_DIR=\"${1:?usage: ferryx-standby-restore.sh <account data dir> [litestream config]}\"\nCONFIG=\"${2:-/etc/litestream.yml}\"\nDB=\"$DATA_DIR/account-store.sqlite3\"\nMARKER=\"$DATA_DIR/standby.readonly\"\n\nif [[ ! -f \"$MARKER\" ]]; then\n  echo \"ferryx-standby-restore: $MARKER is absent; this host is writable, refusing to restore\" >&2\n  exit 0\nfi\n\ntmp=\"$(mktemp \"$DATA_DIR/.restore.XXXXXXXX\")\"\nrm -f \"$tmp\"\ntrap 'rm -f \"$tmp\" \"$tmp-wal\" \"$tmp-shm\"' EXIT\n\nlitestream restore -config \"$CONFIG\" -if-replica-exists -o \"$tmp\" \"$DB\"\nif [[ ! -f \"$tmp\" ]]; then\n  echo \"ferryx-standby-restore: no replica yet; keeping the current copy\" >&2\n  exit 0\nfi\n\nchmod 600 \"$tmp\"\nmv -f \"$tmp\" \"$DB\"\nrm -f \"$DB-wal\" \"$DB-shm\"\necho \"ferryx-standby-restore: refreshed $DB\"\n"
+      "content": "#!/usr/bin/env bash\n# Refreshes a warm standby's account database from the Litestream replica.\n#\n# Runs only while the data directory carries the standby marker (`standby.readonly`). A\n# promoted host has no marker, so a stray timer run can never overwrite a writable database.\n# The restore lands in a temporary file in the same directory and replaces the live file with\n# an atomic rename; the relay opens a fresh SQLite connection per request, so the next read\n# sees the new copy.\n#\n# Usage: ferryx-standby-restore.sh <account data dir> [litestream config]\nset -euo pipefail\n\nDATA_DIR=\"${1:?usage: ferryx-standby-restore.sh <account data dir> [litestream config]}\"\nCONFIG=\"${2:-/etc/litestream.yml}\"\nDB=\"$DATA_DIR/account-store.sqlite3\"\nMARKER=\"$DATA_DIR/standby.readonly\"\n\nif [[ ! -f \"$MARKER\" ]]; then\n  echo \"ferryx-standby-restore: $MARKER is absent; this host is writable, refusing to restore\" >&2\n  exit 0\nfi\n\ntmp=\"$(mktemp \"$DATA_DIR/.restore.XXXXXXXX\")\"\nrm -f \"$tmp\"\ntrap 'rm -f \"$tmp\" \"$tmp-wal\" \"$tmp-shm\"' EXIT\ntrap 'exit 143' TERM\ntrap 'exit 130' INT\n\nlitestream restore -config \"$CONFIG\" -if-replica-exists -o \"$tmp\" \"$DB\"\nif [[ ! -f \"$tmp\" ]]; then\n  echo \"ferryx-standby-restore: no replica yet; keeping the current copy\" >&2\n  exit 0\nfi\n\nchmod 600 \"$tmp\"\nmv -f \"$tmp\" \"$DB\"\nrm -f \"$DB-wal\" \"$DB-shm\"\necho \"ferryx-standby-restore: refreshed $DB\"\n"
     },
     {
       "id": "standby-relay-unit",
@@ -202,21 +236,21 @@
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "start the relay and the restore timer; the standby never replicates",
-      "command": "sudo systemctl disable --now litestream.service && sudo systemctl enable --now ferryx-relay.service ferryx-standby-restore.timer"
+      "command": "sudo systemctl disable --now litestream.service && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer"
     },
     {
       "id": "standby-health",
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "direct-TLS /healthz on relay-2.ferryx.dev answers role=standby",
-      "command": "curl -sf --resolve 'relay-2.ferryx.dev:443:127.0.0.1' 'https://relay-2.ferryx.dev/healthz' | grep -q '\"role\":\"standby\"'"
+      "command": "end=$(( $(date +%s) + 60 )); while :; do if curl -sf --max-time 5 --resolve 'relay-2.ferryx.dev:443:127.0.0.1' 'https://relay-2.ferryx.dev/healthz' | grep -q '\"role\":\"standby\"'; then exit 0; fi; if [ \"$(date +%s)\" -ge \"$end\" ]; then echo 'health check timed out for relay-2.ferryx.dev (expected role=standby)' >&2; exit 1; fi; sleep 1; done"
     },
     {
       "id": "standby-refuses-writes",
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "an enrollment against the standby gets the typed read-only error",
-      "command": "curl -s --resolve 'relay-2.ferryx.dev:443:127.0.0.1' -X POST -H 'content-type: application/json' -d '{}' 'https://relay-2.ferryx.dev/api/account/v1/machines/enroll' | grep -q ACCOUNT_STORE_READ_ONLY"
+      "command": "curl -s --max-time 5 --resolve 'relay-2.ferryx.dev:443:127.0.0.1' -X POST -H 'content-type: application/json' -d '{}' 'https://relay-2.ferryx.dev/api/account/v1/machines/enroll' | grep -q ACCOUNT_STORE_READ_ONLY"
     }
   ]
 }

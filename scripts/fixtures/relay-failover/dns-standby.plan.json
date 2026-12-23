@@ -11,9 +11,8 @@
       "kind": "api",
       "description": "point DNS-only A record relay.ferryx.dev -> 198.51.100.20 (TTL 60)",
       "method": "PUT",
-      "lookupPath": "/zones/{zone_id}/dns_records?type=A&name=relay.ferryx.dev",
+      "lookupPath": "/zones/{zone_id}/dns_records?name=relay.ferryx.dev",
       "path": "/zones/{zone_id}/dns_records/{record_id}",
-      "createPath": "/zones/{zone_id}/dns_records",
       "body": {
         "type": "A",
         "name": "relay.ferryx.dev",

@@ -23,8 +23,9 @@ Exactly one host writes account data. The standby's data directory carries the m
 - does not start the commercial suspension and billing notice sweepers;
 - answers `GET /healthz` with `{"ok":true,"role":"standby"}` (the primary says `"primary"`).
 
-Relay tunnels (control, data, browser sessions) work on the standby, so paired machines keep
-working through a failover. On a commercial standby the entitlement check behind every tunnel
+Relay tunnels (control, data, browser sessions) work on the standby too, so once DNS moves to
+the promoted host, paired machines keep working through a failover (while the primary still holds
+DNS, machines continue reaching the primary). On a commercial standby the entitlement check behind every tunnel
 evaluates the replica without persisting the grace transition (and sends no transition notice);
 the primary persists it once it is back. Sign-in, enrollment, grants and billing changes wait for the primary
 or a promotion. The marker is created before the first restore and removed only by
@@ -153,7 +154,14 @@ and `--apply` refuses to run. `bun test scripts/relay-failover.test.mjs` pins th
 `scripts/fixtures/relay-failover/`; regenerate a fixture with the dry run when a plan changes
 on purpose.
 
-Secrets never enter a plan, argv, or log. Before `deploy-standby`, create on both hosts:
+Secrets never enter a plan, argv, or log. SSH logins for `primary.ssh` and `standby.ssh`
+must be root or have passwordless `sudo`, because `deploy-standby` reads mode-`0700` `ferryx`
+directories via `sudo rsync` (`copy-ui`, `copy-signing-key`, `copy-relay-keys`) and runs
+`ferryx-tls-stage-sync.sh` as root (`copy-tls-cache`) while managing systemd
+units. The copies and the sync timers run `ssh <standby.ssh>` as root on the primary, so root there
+needs a key and a known host entry for the standby. Redeploying
+restarts `litestream.service`, `ferryx-relay.service`, and enabled timers so updated units take
+effect. Before `deploy-standby`, create on both hosts:
 
 - `/etc/ferryx/litestream.env`: `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY` for
   the S3-compatible bucket named in the config (hosted in a different provider or region from the
@@ -162,9 +170,11 @@ Secrets never enter a plan, argv, or log. Before `deploy-standby`, create on bot
   (machine tokens, mail and Lemon Squeezy keys).
 
 `deploy-standby` also copies the account signing key and the relay machine key registry from
-the primary, so grants and control-channel keys verify on either host, and stages the primary's
-canonical TLS certificate cache root-only (`0700`) at `/var/lib/ferryx-relay-tls-staged` so it is
-installed only at promotion.
+the primary, so grants and control-channel keys verify on either host. On the primary it enables:
+
+- `ferryx-tls-stage-sync.timer` (every 6 h): refreshes the root-only (`0700`) copy of the
+  canonical TLS certificate cache at `/var/lib/ferryx-relay-tls-staged`, so renewed certificates
+  are staged before a promotion without exposing private keys to the standby relay.
 
 ## Cloudflare DNS failover
 
@@ -200,28 +210,47 @@ interrupting the primary.
 
 ## Promotion and failback
 
-`promote-standby` follows the D13 sequence:
+`promote-standby` follows the D13 sequence (after preflighting Cloudflare DNS to confirm exactly
+one `A` record and no `AAAA`/`CNAME` records exist for `publicHostname`):
 
-1. `fence-primary`: disables and stops the old primary's `ferryx-relay.service` and
-   `litestream.service` and verifies both are inactive. If the fence fails or cannot be
-   confirmed, promotion stops immediately without touching DNS. If the host is unreachable,
-   power it off in the provider console, confirm it is powered off, and rerun with
-   `--apply --confirm-power-off` (a confirmed provider power-off counts as a fence).
-2. `stop-restore-timer` and `stop-relay`: stops `ferryx-standby-restore.timer` and
+1. `verify-standby-role`: requires `standby.readonly` on the target and, when its `/healthz`
+   answers, `"role":"standby"`; refuses to promote a host that already acts as primary.
+2. `verify-tls-cache`: requires a non-empty `/var/lib/ferryx-relay-tls-staged`. Both checks run
+   before the fence, so a standby that cannot take over never causes an outage.
+3. `fence-primary`: stops the old primary's sync jobs, then `ferryx-relay.service`, then
+   `litestream.service`, which ships the last writes as it stops, and verifies that both services
+   are inactive. If the fence fails or cannot be confirmed, promotion stops immediately without
+   touching DNS. If the host is unreachable, power it off in the provider console, confirm it is
+   powered off, and rerun with `--apply --confirm-power-off` (a confirmed provider power-off counts
+   as a fence).
+4. `stop-restore-timer` and `stop-relay`: stops `ferryx-standby-restore.timer` and
    `ferryx-relay.service` before the store turns writable.
-3. `final-restore`: restores the newest replicated state while `standby.readonly` is still
-   present.
-4. `remove-marker`: removes `standby.readonly`.
-5. `bump-lease-epoch`: runs `ferryx-relay bump-lease-epoch` (with `FERRYX_ACCOUNT_DATA_DIR`)
+5. `final-restore`: stops any in-flight `ferryx-standby-restore.service` run, then runs a fresh
+   restore while `standby.readonly` is still present, and requires a database afterwards.
+6. `remove-marker`: removes `standby.readonly`.
+7. `bump-lease-epoch`: runs `ferryx-relay bump-lease-epoch` (with `FERRYX_ACCOUNT_DATA_DIR`)
    to raise the supervisor lease epoch in one write transaction.
-6. `install-tls-cache`: installs `/var/lib/ferryx-relay-tls-staged` into the standby's TLS
+8. `install-tls-cache`: copies `/var/lib/ferryx-relay-tls-staged/.` into the standby's TLS
    cache directory, removes `/etc/systemd/system/ferryx-relay.service.d/standby.conf`, and
    reloads systemd.
-7. `start-replication`: enables and starts `litestream.service` and starts `ferryx-relay.service`.
-8. `promoted-health`: runs `curl --resolve <publicHostname>:<port>:127.0.0.1` against
-   `/healthz` and requires `"role":"primary"`.
-9. `update-dns`: updates the Cloudflare DNS-only A record (`ttl: 60`, `proxied: false`) to the
-   promoted host's IPv4 address only after the health check succeeds.
+9. `promoted-litestream-config` and `start-replication`: writes `/etc/litestream.yml` for the next
+   replica generation (`<path>/gen-<N+1>`), records that generation atomically in the failover
+   config, then enables and starts `litestream.service` and `ferryx-relay.service`. Because each
+   promotion moves to a new replica path, an un-disabled old primary that boots later after
+   `--confirm-power-off` cannot write into the live replica.
+10. `promoted-health`: polls `curl -sf --max-time 5 --resolve <publicHostname>:<port>:127.0.0.1`
+    against `/healthz` with a bounded 60 s deadline and requires `"role":"primary"`.
+11. `update-dns`: updates the Cloudflare DNS-only A record (`ttl: 60`, `proxied: false`) to the
+    promoted host's IPv4 address only after the health check succeeds, then reads DNS back to
+    verify the record set and values.
+
+If promotion stops part way, what to do depends on the step it stopped at:
+
+- up to `final-restore`: fix the cause and rerun;
+- `remove-marker` to `promoted-litestream-config`: the promoted relay has not started, so put the
+  marker back (`sudo -u <user> touch <dataDir>/standby.readonly`), fix the cause and rerun;
+- `start-replication` or later: do not rerun. The host is the writer now. Fix the failing unit
+  there, check `/healthz` for `"role":"primary"`, and finish with `dns standby --apply`.
 
 The epoch bump is what keeps fences safe across a promotion. The restored replica can lag the
 old primary, so it may not know the newest fence. After the bump every fence the new primary
@@ -234,9 +263,18 @@ relay's startup quarantine keeps every machine except the restored row's holder 
 `TTL_SECS + GRACE_SECS` after it starts. Executing daemons refuse any send stamped with an
 older fence.
 
-When the old primary comes back, run `demote primary` so it gets `standby.readonly` and
-`standby.conf` and rejoins as a warm standby. Never remove a marker by hand while the other
-host is writable, and never start a promoted relay before `bump-lease-epoch` succeeded.
+When the old primary comes back, it still has its units enabled if it was powered off rather than
+fenced, so run `demote primary --apply` at once. It stops replication, adds `standby.readonly` and
+`standby.conf`, points `/etc/litestream.yml` at the current replica generation, and restarts the
+host as a warm standby. Writes the old primary accepted after the promotion are discarded.
+
+Then swap the `primary` and `standby` objects in the failover config and run
+`deploy-standby --apply`. The config now names the hosts by the roles they have, the new primary
+stages its TLS cache and machine keys on the new standby. To fail back later, run `promote-standby --apply` with that swapped config. Without the swap,
+`promote-standby` refuses, because its target is already the primary.
+
+Never remove a marker by hand while the other host is writable, and never start a promoted relay
+before `bump-lease-epoch` succeeded.
 
 ## Status page
 
