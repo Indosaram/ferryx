@@ -371,9 +371,15 @@ mod tests {
     fn a_stop_that_precedes_its_turn_stops_it_when_it_registers() {
         let reg = TurnCancellationRegistry::new();
         let first = reg.cancel_turn("thr-1", "req-early");
-        assert_eq!((first.cancelled, first.status.as_str()), (true, "cancelling"));
+        assert_eq!(
+            (first.cancelled, first.status.as_str()),
+            (true, "cancelling")
+        );
         let again = reg.cancel_turn("thr-1", "req-early");
-        assert_eq!((again.cancelled, again.status.as_str()), (false, "cancelling"));
+        assert_eq!(
+            (again.cancelled, again.status.as_str()),
+            (false, "cancelling")
+        );
 
         assert!(!reg.register("thr-1", "req-other").is_cancelled());
         assert!(reg.register("thr-1", "req-early").is_cancelled());
