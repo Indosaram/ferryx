@@ -238,7 +238,7 @@ impl RdNativeSurface {
             wgpu::PresentMode::Fifo,
         ]
         .into_iter()
-        .find(|mode| capabilities.present_modes.contains(mode))
+        .find(|mode| capabilities.present_modes.contains(mode) && covers_page(&gpu, *mode))
         .ok_or_else(|| {
             RdSurfaceUnavailable::CompositionUnsupported(
                 "Surface supports none of Mailbox, Immediate or Fifo presentation".into(),
@@ -704,6 +704,15 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(yuv_to_rgb(y, chroma.r, chroma.g), 1.0);
 }
 "#;
+
+/// NVIDIA's Vulkan driver draws Mailbox and Immediate frames into the parent's own bitmap, which
+/// Windows composites below the WebView2 page, so the video never shows. Fifo frames get their own
+/// layer above it, like the terminal's.
+fn covers_page(gpu: &GpuContext, mode: wgpu::PresentMode) -> bool {
+    !cfg!(target_os = "windows")
+        || gpu.adapter_info.backend != wgpu::Backend::Vulkan
+        || mode == wgpu::PresentMode::Fifo
+}
 
 /// The window must belong to the main thread, which pumps its messages; attach runs on a worker
 /// and holds no lock here.
