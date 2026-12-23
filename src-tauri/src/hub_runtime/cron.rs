@@ -503,9 +503,9 @@ pub(super) fn cron_runs() -> &'static ferryx_hub::lifecycle::Runs {
     }
 }
 
-/// Ends cron with the bot's hub: the scheduler, the sockets and every run still going, each told
-/// to its caller and recorded as interrupted while the database is open. Unlike a parked hub,
-/// whose running jobs finish, the next bot shares this process and must not run their next step.
+/// Ends cron with a hub that parks or switches its bot: the scheduler, the sockets and every run
+/// still going, each told to its caller and recorded as interrupted. The caller closes the
+/// database after it, where no later step of a run could be recorded.
 pub(super) async fn end_cron() {
     CRON_TASKS.abort_all();
     cron_runs().end().await;

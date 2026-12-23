@@ -67,7 +67,7 @@ pub(super) fn note_open(opened: Result<(), String>) -> Result<(), String> {
 }
 
 /// Parks the hub after `hub stop`: the lease client, its followers and the checkpoint
-/// publisher end and the database closes, so only the control listener stays. The hub stays
+/// publisher end, running cron jobs are ended and recorded, and the database closes, so only the control listener stays. The hub stays
 /// open under FERRYX_HUB=on, while a generation runs (a start won the race), and on a machine
 /// that may follow another holder (see [`follows_holder`]).
 #[cfg(unix)]
@@ -87,7 +87,7 @@ pub(super) async fn park() {
     }
     BOOT_TASKS.abort_all();
     LEASE_CLIENT.abort_all();
-    CRON_TASKS.abort_all();
+    end_cron().await;
     forget_cron_pool();
     slot_set(&LEASE_HANDLE, None);
     install_lease_stop(None);
