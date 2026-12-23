@@ -707,6 +707,7 @@ impl Operation {
             Self::Resources => {
                 path = "resources";
                 r.capability = Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+                r.response_limit = m::RESOURCES_JSON_MAX_BYTES;
             }
             Self::BrowserSessions => {
                 path = "browser/sessions";
@@ -1012,6 +1013,7 @@ impl Operation {
                         path = "resources";
                         r.capability =
                             Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+                        r.response_limit = m::RESOURCES_JSON_MAX_BYTES;
                     }
                     crate::agent_control::AgentControlOp::Read { session_id }
                     | crate::agent_control::AgentControlOp::Send { session_id, .. }

@@ -111,6 +111,11 @@ pub(crate) fn redact_paths(mut snapshot: HostResourceSnapshot) -> HostResourceSn
         proc.name = crate::daemon::resource_usage::sanitize_process_name(&proc.name);
     }
     snapshot.top_processes.retain(|proc| !proc.name.is_empty());
+    snapshot.host_name = snapshot
+        .host_name
+        .take()
+        .map(|name| crate::daemon::resource_usage::sanitize_host_name(&name))
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("localhost"));
     snapshot
 }
 
@@ -177,6 +182,7 @@ mod tests {
             cpu_percent: None,
             resident_bytes: Some(2048),
         }];
+        raw.host_name = Some("box\u{202e}\x1b.local".into());
         let redacted = redact_paths(raw);
         let paths: Vec<_> = redacted
             .sessions
@@ -192,6 +198,7 @@ mod tests {
         assert_eq!(redacted.sessions[0].process_name.as_deref(), Some("rustc"));
         assert_eq!(redacted.sessions[0].processes[0].name, "cargo");
         assert_eq!(redacted.top_processes[0].name, "worker.exe");
+        assert_eq!(redacted.host_name.as_deref(), Some("box.local"));
     }
 
     #[test]

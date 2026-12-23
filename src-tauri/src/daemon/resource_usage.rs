@@ -295,9 +295,19 @@ impl ResourceSampler {
         }
         let (sessions, top_processes) = match processes {
             Some(rows) => {
+                let children = children_index(&rows);
+                let by_pid = pid_index(&rows);
                 let sessions = probes
                     .iter()
-                    .map(|probe| session_usage(probe, &rows, reading.process_cpu))
+                    .map(|probe| {
+                        session_usage_with_index(
+                            probe,
+                            &rows,
+                            &children,
+                            &by_pid,
+                            reading.process_cpu,
+                        )
+                    })
                     .collect();
                 let top_processes =
                     build_top_host_processes(&rows, reading.process_cpu, MAX_TOP_PROCESSES);
@@ -496,11 +506,9 @@ fn apply_process_cpu_deltas(state: &mut SampleState, rows: &mut [ProcessRow], no
     }
 }
 
-/// Strips control/bidi characters and any leading filesystem path from a process name, keeping
-/// non-path slashes such as Linux kernel thread names (`kworker/0:1`).
-pub fn sanitize_process_name(raw: &str) -> String {
-    let stripped: String = raw
-        .chars()
+/// Strips control and bidirectional override characters and trims whitespace.
+fn strip_control_and_bidi(raw: &str) -> String {
+    raw.chars()
         .filter(|ch| {
             !ch.is_control()
                 && !matches!(
@@ -508,8 +516,20 @@ pub fn sanitize_process_name(raw: &str) -> String {
                     '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
                 )
         })
-        .collect();
-    let trimmed = stripped.trim();
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Sanitizes a host name without applying process-path or shell-wrapper stripping rules.
+pub fn sanitize_host_name(raw: &str) -> String {
+    strip_control_and_bidi(raw)
+}
+
+/// Strips control/bidi characters and any leading filesystem path from a process name, keeping
+/// non-path slashes such as Linux kernel thread names (`kworker/0:1`).
+pub fn sanitize_process_name(raw: &str) -> String {
+    let trimmed = strip_control_and_bidi(raw);
     if trimmed.is_empty() {
         return String::new();
     }
@@ -517,7 +537,7 @@ pub fn sanitize_process_name(raw: &str) -> String {
     let candidate = trimmed
         .strip_prefix('-')
         .filter(|rest| looks_like_path(rest))
-        .unwrap_or(trimmed);
+        .unwrap_or(&trimmed);
     let base = if looks_like_path(candidate) {
         candidate
             .rsplit(['/', '\\'])
@@ -575,22 +595,56 @@ fn is_shell_wrapper(name: &str) -> bool {
     )
 }
 
-/// Filters a list of interface IPs down to private/Tailscale addresses for machine deduplication
-/// (tailnet first, then RFC 1918 LAN; never loopback, link-local, or public).
-pub fn filter_host_addresses(ips: &[std::net::IpAddr]) -> Vec<String> {
-    let mut tailnet: Vec<String> = ips
+/// True for local container, VM, bridge, and host-internal interfaces whose RFC 1918 subnets
+/// (`172.17.0.1`, `192.168.64.1`, `192.168.122.1`, etc.) repeat identically across unrelated
+/// machines and must never be used to deduplicate SSH hosts. Tailscale interfaces are never
+/// excluded here because tailnet IPs are accepted unconditionally before checking interface names.
+fn is_virtual_or_bridge_interface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "lo"
+        || lower.starts_with("lo") && lower[2..].chars().all(|c| c.is_ascii_digit())
+        || lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("podman")
+        || lower.starts_with("cni")
+        || lower.starts_with("flannel")
+        || lower.starts_with("cali")
+        || lower.starts_with("kube")
+        || lower.starts_with("bridge")
+        || lower.starts_with("vmnet")
+        || lower.starts_with("vboxnet")
+        || lower.starts_with("anpi")
+        || lower.starts_with("awdl")
+        || lower.starts_with("llw")
+        || lower.starts_with("vethernet")
+        || lower.contains("hyper-v")
+        || lower.contains("wsl")
+}
+
+/// Filters `(interface_name, ip)` pairs down to private/Tailscale addresses for machine
+/// deduplication: tailnet IPs are always kept first regardless of interface name, while RFC 1918
+/// LAN IPs skip virtual/container/bridge interfaces so `docker0`/`virbr0`/`bridge100` cannot
+/// collide across unrelated machines or evict real LAN IPs.
+pub fn filter_interface_addresses(interfaces: &[(&str, std::net::IpAddr)]) -> Vec<String> {
+    let mut tailnet: Vec<String> = interfaces
         .iter()
-        .copied()
-        .filter(|ip| crate::remote::endpoint_hints::is_tailnet_ip(*ip))
-        .map(|ip| ip.to_string())
+        .filter(|(_, ip)| crate::remote::endpoint_hints::is_tailnet_ip(*ip))
+        .map(|(_, ip)| ip.to_string())
         .collect();
     tailnet.sort();
     tailnet.dedup();
-    let mut lan: Vec<String> = ips
+    let mut lan: Vec<String> = interfaces
         .iter()
-        .copied()
-        .filter(|ip| crate::remote::endpoint_hints::is_rfc1918_ip(*ip))
-        .map(|ip| ip.to_string())
+        .filter(|(name, ip)| {
+            crate::remote::endpoint_hints::is_rfc1918_ip(*ip)
+                && !is_virtual_or_bridge_interface(name)
+        })
+        .map(|(_, ip)| ip.to_string())
         .collect();
     lan.sort();
     lan.dedup();
@@ -599,12 +653,22 @@ pub fn filter_host_addresses(ips: &[std::net::IpAddr]) -> Vec<String> {
     tailnet
 }
 
+/// Filters a list of interface IPs down to private/Tailscale addresses for machine deduplication
+/// (tailnet first, then RFC 1918 LAN; never loopback, link-local, or public).
+pub fn filter_host_addresses(ips: &[std::net::IpAddr]) -> Vec<String> {
+    let pairs: Vec<(&str, std::net::IpAddr)> = ips.iter().copied().map(|ip| ("", ip)).collect();
+    filter_interface_addresses(&pairs)
+}
+
 fn collect_host_addresses() -> Vec<String> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let ips: Vec<std::net::IpAddr> = interfaces.into_iter().map(|iface| iface.ip()).collect();
-    filter_host_addresses(&ips)
+    let pairs: Vec<(&str, std::net::IpAddr)> = interfaces
+        .iter()
+        .map(|iface| (iface.name.as_str(), iface.ip()))
+        .collect();
+    filter_interface_addresses(&pairs)
 }
 
 #[cfg(unix)]
@@ -615,14 +679,14 @@ fn local_host_name() -> Option<String> {
         return None;
     }
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = sanitize_process_name(std::str::from_utf8(&buf[..len]).ok()?);
+    let name = sanitize_host_name(std::str::from_utf8(&buf[..len]).ok()?);
     (!name.is_empty() && !name.eq_ignore_ascii_case("localhost")).then_some(name)
 }
 
 #[cfg(windows)]
 fn local_host_name() -> Option<String> {
     let raw = std::env::var("COMPUTERNAME").ok()?;
-    let name = sanitize_process_name(&raw);
+    let name = sanitize_host_name(&raw);
     (!name.is_empty() && !name.eq_ignore_ascii_case("localhost")).then_some(name)
 }
 
@@ -631,9 +695,22 @@ fn local_host_name() -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn session_usage(
     probe: &SessionProbe,
     rows: &[ProcessRow],
+    process_cpu: bool,
+) -> SessionResourceUsage {
+    let children = children_index(rows);
+    let by_pid = pid_index(rows);
+    session_usage_with_index(probe, rows, &children, &by_pid, process_cpu)
+}
+
+fn session_usage_with_index(
+    probe: &SessionProbe,
+    rows: &[ProcessRow],
+    children: &HashMap<u32, Vec<usize>>,
+    by_pid: &HashMap<u32, usize>,
     process_cpu: bool,
 ) -> SessionResourceUsage {
     let mut usage = SessionResourceUsage {
@@ -649,8 +726,7 @@ fn session_usage(
     let Some(root) = probe.pid else {
         return usage;
     };
-    let children = children_index(rows);
-    let Some(collected) = collect_tree(root, rows, &children) else {
+    let Some(collected) = collect_tree(root, rows, children, by_pid) else {
         return usage;
     };
     usage.cpu_percent = process_cpu.then_some(collected.cpu);
@@ -678,6 +754,13 @@ fn children_index(rows: &[ProcessRow]) -> HashMap<u32, Vec<usize>> {
     children
 }
 
+fn pid_index(rows: &[ProcessRow]) -> HashMap<u32, usize> {
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| (row.pid, index))
+        .collect()
+}
+
 struct CollectedTree<'a> {
     cpu: f32,
     resident: u64,
@@ -691,8 +774,8 @@ fn collect_tree<'a>(
     root: u32,
     rows: &'a [ProcessRow],
     children: &HashMap<u32, Vec<usize>>,
+    by_pid: &HashMap<u32, usize>,
 ) -> Option<CollectedTree<'a>> {
-    let by_pid: HashMap<u32, usize> = rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
     let root_index = *by_pid.get(&root)?;
     let mut cpu = 0.0f32;
     let mut resident = 0u64;
@@ -724,6 +807,14 @@ fn collect_tree<'a>(
     })
 }
 
+fn finite_cpu(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
 fn pick_primary_process_name(tree: &[(&ProcessRow, usize)], process_cpu: bool) -> Option<String> {
     let named: Vec<(&ProcessRow, usize)> = tree
         .iter()
@@ -743,12 +834,12 @@ fn pick_primary_process_name(tree: &[(&ProcessRow, usize)], process_cpu: bool) -
     } else {
         &non_shell
     };
-    let active_cpu = process_cpu && pool.iter().any(|(row, _)| row.cpu_percent >= 1.0);
+    let active_cpu = process_cpu
+        && pool
+            .iter()
+            .any(|(row, _)| finite_cpu(row.cpu_percent) >= 1.0);
     let best = pool.iter().max_by(|(a, depth_a), (b, depth_b)| {
-        let cpu_cmp = a
-            .cpu_percent
-            .partial_cmp(&b.cpu_percent)
-            .unwrap_or(std::cmp::Ordering::Equal);
+        let cpu_cmp = finite_cpu(a.cpu_percent).total_cmp(&finite_cpu(b.cpu_percent));
         if active_cpu {
             cpu_cmp
                 .then_with(|| a.resident_bytes.cmp(&b.resident_bytes))
@@ -792,7 +883,7 @@ fn build_process_list(
             !row.name.is_empty()
                 && (!require_nonzero_cost
                     || row.resident_bytes > 0
-                    || (process_cpu && row.cpu_percent > 0.0))
+                    || (process_cpu && finite_cpu(row.cpu_percent) > 0.0))
         })
         .collect();
     if candidates.is_empty() || limit == 0 {
@@ -807,15 +898,14 @@ fn build_process_list(
     if process_cpu && candidates.len() > limit {
         let mut by_cpu = candidates.clone();
         by_cpu.sort_by(|a, b| {
-            b.cpu_percent
-                .partial_cmp(&a.cpu_percent)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            finite_cpu(b.cpu_percent)
+                .total_cmp(&finite_cpu(a.cpu_percent))
                 .then_with(|| b.resident_bytes.cmp(&a.resident_bytes))
                 .then_with(|| a.pid.cmp(&b.pid))
         });
         for row in by_cpu
             .into_iter()
-            .filter(|row| row.cpu_percent >= 0.5)
+            .filter(|row| finite_cpu(row.cpu_percent) >= 0.5)
             .take(limit / 2)
         {
             if chosen_pids.insert(row.pid) {
@@ -827,11 +917,7 @@ fn build_process_list(
     candidates.sort_by(|a, b| {
         b.resident_bytes
             .cmp(&a.resident_bytes)
-            .then_with(|| {
-                b.cpu_percent
-                    .partial_cmp(&a.cpu_percent)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .then_with(|| finite_cpu(b.cpu_percent).total_cmp(&finite_cpu(a.cpu_percent)))
             .then_with(|| a.pid.cmp(&b.pid))
     });
     for row in candidates {
@@ -846,11 +932,7 @@ fn build_process_list(
     chosen.sort_by(|a, b| {
         b.resident_bytes
             .cmp(&a.resident_bytes)
-            .then_with(|| {
-                b.cpu_percent
-                    .partial_cmp(&a.cpu_percent)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .then_with(|| finite_cpu(b.cpu_percent).total_cmp(&finite_cpu(a.cpu_percent)))
             .then_with(|| a.pid.cmp(&b.pid))
     });
 
@@ -863,7 +945,7 @@ fn build_process_list(
             } else {
                 row.name.clone()
             },
-            cpu_percent: process_cpu.then_some(row.cpu_percent),
+            cpu_percent: process_cpu.then_some(finite_cpu(row.cpu_percent)),
             resident_bytes: (row.resident_bytes > 0).then_some(row.resident_bytes),
         })
         .collect()
@@ -1948,6 +2030,62 @@ SReclaimable:     100000 kB
             filter_host_addresses(&ips),
             vec!["100.90.254.115", "10.0.0.5", "192.168.1.40"]
         );
+    }
+
+    #[test]
+    fn filter_interface_addresses_drops_virtual_bridges_but_keeps_tailnet_on_utun() {
+        let interfaces: Vec<(&str, std::net::IpAddr)> = vec![
+            ("utun4", "100.90.254.115".parse().unwrap()),
+            ("tailscale0", "fd7a:115c:a1e0::42".parse().unwrap()),
+            ("docker0", "172.17.0.1".parse().unwrap()),
+            ("br-abcdef0123", "172.18.0.1".parse().unwrap()),
+            ("virbr0", "192.168.122.1".parse().unwrap()),
+            ("bridge100", "192.168.64.1".parse().unwrap()),
+            ("vmnet8", "172.16.42.1".parse().unwrap()),
+            ("en0", "192.168.1.40".parse().unwrap()),
+            ("eth0", "10.0.0.5".parse().unwrap()),
+        ];
+        assert_eq!(
+            filter_interface_addresses(&interfaces),
+            vec![
+                "100.90.254.115",
+                "fd7a:115c:a1e0::42",
+                "10.0.0.5",
+                "192.168.1.40"
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitize_host_name_preserves_non_path_names_and_strips_control_chars() {
+        assert_eq!(sanitize_host_name("bad\u{202e}\x1b-host"), "bad-host");
+        assert_eq!(sanitize_host_name("-bash"), "-bash");
+    }
+
+    #[test]
+    fn build_process_list_handles_nan_cpu_without_panicking() {
+        let table = vec![
+            ProcessRow {
+                pid: 1,
+                parent: 0,
+                name: "nan-proc".into(),
+                resident_bytes: 1024,
+                cpu_percent: f32::NAN,
+                cpu_time_ns: None,
+            },
+            ProcessRow {
+                pid: 2,
+                parent: 0,
+                name: "ok-proc".into(),
+                resident_bytes: 2048,
+                cpu_percent: 5.0,
+                cpu_time_ns: None,
+            },
+        ];
+        let top = build_top_host_processes(&table, true, MAX_TOP_PROCESSES);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].name, "ok-proc");
+        assert_eq!(top[1].cpu_percent, Some(0.0));
     }
 
     #[test]

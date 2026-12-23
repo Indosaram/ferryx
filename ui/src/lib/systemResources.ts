@@ -262,12 +262,16 @@ export function sortProcesses(
       const byCpu = (right.cpuPercent ?? -1) - (left.cpuPercent ?? -1);
       if (byCpu !== 0) return byCpu;
       const byMem = (right.residentBytes ?? -1) - (left.residentBytes ?? -1);
-      return byMem !== 0 ? byMem : left.name.localeCompare(right.name);
+      if (byMem !== 0) return byMem;
+      const byName = left.name.localeCompare(right.name);
+      return byName !== 0 ? byName : left.pid - right.pid;
     }
     const byMem = (right.residentBytes ?? -1) - (left.residentBytes ?? -1);
     if (byMem !== 0) return byMem;
     const byCpu = (right.cpuPercent ?? -1) - (left.cpuPercent ?? -1);
-    return byCpu !== 0 ? byCpu : left.name.localeCompare(right.name);
+    if (byCpu !== 0) return byCpu;
+    const byName = left.name.localeCompare(right.name);
+    return byName !== 0 ? byName : left.pid - right.pid;
   });
 }
 
