@@ -494,7 +494,7 @@ async fn starting_the_checks_again_clears_what_the_previous_bot_left() {
 async fn switch_to(
     server: &Arc<crate::daemon::server::DaemonServer>,
     target: Option<&SupervisorId>,
-) -> Result<Option<LeftBot>, RequestFailure> {
+) -> Result<Option<LeftBot>, ferryx_hub::supervisor::request::RequestFailure> {
     let home = ferryx_hub::hub_env::home_dir().unwrap();
     let unopened = |_, _| async { Err("the database is locked".to_owned()) };
     switch_hosted_bot_in(&home, Arc::clone(server), target.cloned(), unopened).await

@@ -1088,6 +1088,7 @@ impl LeaseTransport for TestRegistry {
             bot,
             reason_code,
             conflict: None,
+            claim_revision: None,
         })
     }
 }
