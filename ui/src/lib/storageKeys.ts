@@ -67,6 +67,8 @@ export const RD_TOOLBAR_POSITION_STORAGE_KEY = "ferryx.rd.toolbarPosition";
 export const SUPERVISOR_HARNESS_STORAGE_KEY = "ferryx.supervisor.harness";
 /** Starred models in the supervisor composer's model picker: a JSON list of `<harnessId>/<modelId>`. */
 export const SUPERVISOR_MODEL_FAVORITES_STORAGE_KEY = "ferryx.supervisor.modelFavorites";
+/** The supervisor bot the panel and the chat show; absent = the one this machine hosts. */
+export const SUPERVISOR_BOT_STORAGE_KEY = "ferryx.supervisor.bot";
 export const WORKTREE_DISK_UNUSED_DAYS_KEY = "ferryx.worktree-disk.unused-days";
 export const FILE_OPEN_TARGETS_STORAGE_KEY = "ferryx.fileOpen.targets";
 /** General > "Advanced features": shows the browser, DAG, supervisor and their settings. */
