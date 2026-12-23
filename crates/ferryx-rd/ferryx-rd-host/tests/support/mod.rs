@@ -166,6 +166,7 @@ pub fn rig(before_connect: impl FnOnce(u16)) -> Rig {
             width: 16,
             height: 16,
             frame_interval: Duration::from_secs(1) / 60,
+            refuses_input: false,
         },
     )
     .unwrap();

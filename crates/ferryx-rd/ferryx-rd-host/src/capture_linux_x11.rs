@@ -196,6 +196,18 @@ struct ManagedXvfb {
     _session_children: Vec<Child>,
 }
 
+/// `-noreset`: the host opens short-lived probe connections, and without it Xvfb resets when the
+/// last one leaves and refuses the next, which failed the session that was starting.
+const MANAGED_XVFB_ARGS: [&str; 7] = [
+    "-noreset",
+    "-screen",
+    "0",
+    "1280x800x24",
+    "-nolisten",
+    "tcp",
+    "-ac",
+];
+
 static MANAGED_XVFB: OnceLock<Mutex<Option<ManagedXvfb>>> = OnceLock::new();
 
 /// Serializes every Xlib and XTest call in the process. XInitThreads is not enough on
@@ -274,15 +286,8 @@ pub fn ensure_display() -> Result<CString, String> {
     let display_str = format!(":{num}");
     let display_name = CString::new(display_str.as_str()).map_err(|e| e.to_string())?;
     let mut child = Command::new("Xvfb")
-        .args([
-            &display_str,
-            "-screen",
-            "0",
-            "1280x800x24",
-            "-nolisten",
-            "tcp",
-            "-ac",
-        ])
+        .arg(&display_str)
+        .args(MANAGED_XVFB_ARGS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -885,5 +890,73 @@ mod thread_tests {
                 .expect("libX11 exports _Xglobal_lock")
         };
         assert!(!unsafe { **global_lock }.is_null());
+    }
+}
+
+#[cfg(test)]
+mod managed_xvfb_tests {
+    use super::*;
+    use std::io::BufRead;
+
+    struct Server(Child);
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Atoms live until the server resets, so one that survives a disconnect proves it did not.
+    #[test]
+    fn the_managed_server_does_not_reset_when_its_last_client_leaves() {
+        let spawned = Command::new("Xvfb")
+            .args(["-displayfd", "1"])
+            .args(MANAGED_XVFB_ARGS)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut server = match spawned {
+            Ok(child) => Server(child),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Xvfb is not installed; no managed server to test");
+                return;
+            }
+            Err(error) => panic!("failed to launch Xvfb: {error}"),
+        };
+        let stdout = server.0.stdout.take().expect("piped stdout");
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+            let _ = ready_tx.send(line);
+        });
+        let number = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Xvfb reports its display number");
+        let display = CString::new(format!(":{}", number.trim())).expect("display name");
+
+        let lib = X11Lib::load().expect("libX11 ships with Xvfb");
+        let client = unsafe { libloading::Library::new("libX11.so.6") }.expect("libX11");
+        let intern_atom = unsafe {
+            client.get::<unsafe extern "C" fn(DisplayPtr, *const c_char, c_int) -> c_ulong>(
+                b"XInternAtom\0",
+            )
+        }
+        .expect("XInternAtom");
+        let name = c"FERRYX_RESET_PROBE";
+        let intern = |only_if_exists: c_int| {
+            let _xlib = xlib_lock();
+            unsafe {
+                let connection = (lib.open_display)(display.as_ptr());
+                assert!(!connection.is_null(), "the server refused a connection");
+                let atom = intern_atom(connection, name.as_ptr(), only_if_exists);
+                (lib.close_display)(connection);
+                atom
+            }
+        };
+        assert_ne!(intern(0), 0);
+        assert_ne!(intern(1), 0, "the server reset after its last client left");
     }
 }

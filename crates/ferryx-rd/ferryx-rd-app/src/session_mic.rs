@@ -208,6 +208,35 @@ mod tests {
     }
 
     #[test]
+    fn input_unavailable_does_not_survive_a_reconnect() {
+        let mut fixture = Fixture::connect(
+            Capabilities::AUTHENTICATED_UDP_REGISTRATION | Capabilities::INPUT_STATUS,
+        );
+        fixture.host_says(ControlMessage::InputUnavailable);
+        fixture.session.receive_tcp_event().unwrap();
+        assert!(fixture.session.session_info().unwrap().input_unavailable);
+        // The scripted host is gone, so the dial fails; the per-connection reset has
+        // happened by then, as it has before a reconnect that succeeds.
+        fixture.control.take();
+        fixture.worker.take().unwrap().join().unwrap();
+        fixture
+            .session
+            .connect_with_pairing(PairingRecord {
+                id: "mic".into(),
+                name: "mic_fixture".into(),
+                key: KEY.to_vec(),
+                added_at_unix_ms: 0,
+                last_endpoint: None,
+                endpoint_aliases: Vec::new(),
+                relay_url: None,
+                relay_host_id: None,
+                trust: ferryx_rd_proto::PairingTrust::Owner,
+            })
+            .unwrap_err();
+        assert!(!fixture.session.session_info().unwrap().input_unavailable);
+    }
+
+    #[test]
     fn mic_lane_closes_with_the_session() {
         let fixture = Fixture::connect(
             Capabilities::AUTHENTICATED_UDP_REGISTRATION | Capabilities::MIC_UPLINK,
