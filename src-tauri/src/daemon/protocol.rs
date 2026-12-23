@@ -14,6 +14,8 @@ use std::path::PathBuf;
 
 /// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
+/// The daemon serves `PairedBrowserAttach`.
+pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
 /// Batched terminal identities for listing without per-session requests.
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
@@ -2020,6 +2022,14 @@ pub enum DaemonRequest {
         host_id: String,
         generation: crate::scoped_contracts::Epoch,
     },
+    /// Turns this connection into the message stream of one browser tab on a paired host
+    /// (`/api/v1/browser/{browserId}`), framed like [`Self::PairedExecAttach`].
+    #[serde(rename_all = "camelCase")]
+    PairedBrowserAttach {
+        host_id: String,
+        generation: crate::scoped_contracts::Epoch,
+        browser_id: String,
+    },
     #[serde(rename_all = "camelCase")]
     PairedTcpForwardAttach {
         host_id: String,
@@ -2689,6 +2699,7 @@ pub enum DaemonResponse {
         error: crate::paired_host::client::ClientError,
     },
     PairedExecAttachOk,
+    PairedBrowserAttachOk,
     RemoteSshGrantOk {
         grant: crate::remote::auth::SshLoginGrant,
     },

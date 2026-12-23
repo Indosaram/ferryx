@@ -6433,6 +6433,7 @@ impl DaemonServer {
             capabilities
                 .push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY.into());
             capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY.into());
+            capabilities.push(super::protocol::PAIRED_BROWSER_CAPABILITY.into());
             capabilities.push("pairedHostE2EV1".into());
         }
         capabilities.push(crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY.into());
@@ -9927,6 +9928,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::SubscribeRemoteEvents)
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
+                            | Ok(DaemonRequest::PairedBrowserAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
                             | Ok(DaemonRequest::PairedSshAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
@@ -11648,7 +11650,43 @@ impl DaemonServer {
                             {
                                 return;
                             }
-                            bridge_paired_exec_stream(reader.into_inner(), write_half, stream).await;
+                            bridge_paired_message_stream(
+                                reader.into_inner(),
+                                write_half,
+                                stream.socket,
+                                stream.lease,
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
+                Ok(DaemonRequest::PairedBrowserAttach {
+                    host_id,
+                    generation,
+                    browser_id,
+                }) => {
+                    match Box::pin(crate::paired_host::client::MachineClient::new()
+                        .attach_browser(&self.paired_hosts, host_id, generation, &browser_id))
+                        .await
+                    {
+                        Ok(stream) => {
+                            let mut resp_json =
+                                serde_json::to_string(&DaemonResponse::PairedBrowserAttachOk).unwrap();
+                            resp_json.push('\n');
+                            if write_half.write_all(resp_json.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            Box::pin(bridge_paired_message_stream(
+                                reader.into_inner(),
+                                write_half,
+                                stream.socket,
+                                stream.lease,
+                            ))
+                            .await;
                             return;
                         }
                         Err(error) => DaemonResponse::PairedHostOperationError { error },
@@ -16863,10 +16901,13 @@ mod live_relay_apply_tests {
     }
 }
 
-async fn bridge_paired_exec_stream<R, W>(
+/// Carries a paired host's WebSocket messages over the local socket, each as a kind byte
+/// (`0x01` binary, `0x02` text, `0x00` closed), a big-endian length and the payload.
+async fn bridge_paired_message_stream<R, W>(
     mut uds_read: R,
     mut uds_write: W,
-    stream: crate::paired_host::client::PairedExecStream,
+    socket: crate::paired_host::secure_http::PairedSocket,
+    _lease: crate::paired_host::inventory::CredentialLease,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -16875,10 +16916,9 @@ async fn bridge_paired_exec_stream<R, W>(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-    let (mut ws_tx, mut ws_rx) = stream.socket.split();
-    let _lease = stream.lease;
+    let (mut ws_tx, mut ws_rx) = socket.split();
 
-    // Resolves to true when the CLI side ended (EOF, a read error, a close frame or a bad
+    // Resolves to true when the local side ended (EOF, a read error, a close frame or a bad
     // frame). That always closes the socket, so the remote job and this lease end now rather
     // than at the next output.
     let mut inbound = tokio::spawn(async move {

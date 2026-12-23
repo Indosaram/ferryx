@@ -2060,6 +2060,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedTerminalDescriptor { .. } => "pairedTerminalDescriptor",
         DaemonRequest::PairedHostOperation { .. } => "pairedHostOperation",
         DaemonRequest::PairedExecAttach { .. } => "pairedExecAttach",
+        DaemonRequest::PairedBrowserAttach { .. } => "pairedBrowserAttach",
         DaemonRequest::PairedTcpForwardAttach { .. } => "pairedTcpForwardAttach",
         DaemonRequest::PairedSshAttach { .. } => "pairedSshAttach",
         DaemonRequest::PairedHostRead { .. } => "pairedHostRead",
@@ -2590,6 +2591,13 @@ where
         },
     )
     .await
+}
+
+/// The two directions of [`DaemonClient::attach_paired_browser`]. An incoming message is a kind
+/// byte (`0x01` binary, `0x02` text) followed by its payload.
+pub struct PairedBrowserMessages {
+    pub outgoing: mpsc::Sender<String>,
+    pub incoming: mpsc::Receiver<Vec<u8>>,
 }
 
 struct ActiveConnection {
@@ -4850,7 +4858,10 @@ impl DaemonClient {
             | Operation::Operation { .. } => None,
             // A browser command carries no journal id: the host's driver lease, not a replay
             // token, is what keeps a repeated command from applying twice.
-            Operation::Browser { .. } => None,
+            Operation::Browser { .. }
+            | Operation::BrowserSessions
+            | Operation::BrowserOpen { .. }
+            | Operation::BrowserClose { .. } => None,
             // Idempotent: a holder's fence push raises a maximum and never types anything.
             Operation::SupervisorFence { .. } => None,
             Operation::AgentControl { op, .. } => op.mutation_request_id(),
@@ -7100,6 +7111,110 @@ impl DaemonClient {
     ) -> Result<mpsc::Receiver<DaemonStreamMessage<'static>>, IpcError> {
         self.subscribe_dag_bound(workspace_id, project_path, None)
             .await
+    }
+
+    /// Opens the message stream of one browser tab on a paired host: a sender for the client's
+    /// text messages and a receiver for the host's. Dropping both closes the host's socket.
+    pub async fn attach_paired_browser(
+        &self,
+        host_id: String,
+        generation: crate::scoped_contracts::Epoch,
+        browser_id: String,
+    ) -> Result<PairedBrowserMessages, crate::paired_host::client::ClientError> {
+        use tokio::io::AsyncReadExt;
+        let failed = |code: &str| crate::paired_host::client::ClientError {
+            code: code.to_owned(),
+            machine_error: None,
+            request_id: None,
+            ambiguous: false,
+        };
+        let unavailable = || failed("DAEMON_UNAVAILABLE");
+        let ActiveConnection {
+            mut reader,
+            mut writer,
+            ..
+        } = self
+            .connect_and_handshake()
+            .await
+            .map_err(|_| unavailable())?;
+        let mut line = String::new();
+        for request in [
+            DaemonRequest::GetCapabilities,
+            DaemonRequest::PairedBrowserAttach {
+                host_id,
+                generation,
+                browser_id,
+            },
+        ] {
+            let mut json = serde_json::to_vec(&request).map_err(|_| failed("INVALID_REQUEST"))?;
+            json.push(b'\n');
+            writer.write_all(&json).await.map_err(|_| unavailable())?;
+            writer.flush().await.map_err(|_| unavailable())?;
+            line.clear();
+            reader
+                .read_line(&mut line)
+                .await
+                .map_err(|_| unavailable())?;
+            match serde_json::from_str(line.trim()).map_err(|_| unavailable())? {
+                DaemonResponse::CapabilitiesOk { capabilities } => {
+                    if !capabilities
+                        .iter()
+                        .any(|c| c == super::protocol::PAIRED_BROWSER_CAPABILITY)
+                    {
+                        return Err(failed("DAEMON_UPDATE_REQUIRED"));
+                    }
+                }
+                DaemonResponse::PairedBrowserAttachOk => {}
+                DaemonResponse::PairedHostOperationError { error } => return Err(error),
+                _ => return Err(unavailable()),
+            }
+        }
+
+        let (incoming_tx, incoming) = mpsc::channel(8);
+        let (outgoing, mut outgoing_rx) = mpsc::channel::<String>(64);
+        tokio::spawn(async move {
+            while let Some(text) = outgoing_rx.recv().await {
+                let Ok(len) = u32::try_from(text.len()) else {
+                    break;
+                };
+                let mut frame = Vec::with_capacity(5 + text.len());
+                frame.push(0x02);
+                frame.extend_from_slice(&len.to_be_bytes());
+                frame.extend_from_slice(text.as_bytes());
+                if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let frame = async {
+                    let mut header = [0u8; 5];
+                    reader.read_exact(&mut header).await.ok()?;
+                    let len =
+                        u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+                    if header[0] == 0x00
+                        || len > crate::paired_host::client::BROWSER_MAX_FRAME_BYTES
+                    {
+                        return None;
+                    }
+                    // The kind byte stays in front of the payload for the renderer.
+                    let mut message = vec![0u8; 1 + len];
+                    message[0] = header[0];
+                    reader.read_exact(&mut message[1..]).await.ok()?;
+                    Some(message)
+                };
+                let message = tokio::select! {
+                    _ = incoming_tx.closed() => break,
+                    message = frame => message,
+                };
+                let Some(message) = message else { break };
+                if incoming_tx.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(PairedBrowserMessages { outgoing, incoming })
     }
 
     /// Opens a `SubscribeGrid` frame stream and the sender for its resizes. `None`: this daemon

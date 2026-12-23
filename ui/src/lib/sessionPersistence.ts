@@ -26,6 +26,7 @@ import {
   createBrowserPaneContent,
   createDagPaneContent,
   createMailPaneContent,
+  createRemoteBrowserPaneContent,
   createRemoteDesktopPaneContent,
   createTerminalPaneContent,
   isTerminalTab,
@@ -233,7 +234,7 @@ export function serializeWorkspaceState(
               runId: rawDag.runId ?? null,
             });
             sessionIdsByLeafId[leafId] = "";
-          } else if (content.kind === "file" || content.kind === "remoteDesktop" || content.kind === "mail") {
+          } else if (content.kind === "file" || content.kind === "remoteDesktop" || content.kind === "remoteBrowser" || content.kind === "mail") {
             contentsByLeafId[leafId] = content;
             sessionIdsByLeafId[leafId] = "";
           } else {
@@ -317,6 +318,18 @@ export function serializeWorkspaceState(
           label: tab.label,
           pinned: Boolean(tab.pinned),
           remoteDesktop: { hostId: tab.hostId },
+          ...serializeMixedPaneFields(tab),
+        });
+        continue;
+      }
+
+      if (tab.kind === "remoteBrowser") {
+        persistedTabs.push({
+          id: tab.id,
+          kind: "remoteBrowser",
+          label: tab.label,
+          pinned: Boolean(tab.pinned),
+          remoteBrowser: { hostId: tab.hostId, browserId: tab.browserId, title: tab.title },
           ...serializeMixedPaneFields(tab),
         });
         continue;
@@ -1015,6 +1028,22 @@ export function deserializeWorkspaceState(
         continue;
       }
 
+      if (persistedTab.kind === "remoteBrowser") {
+        const target = persistedTab.remoteBrowser;
+        if (!target?.hostId || !target.browserId) continue;
+        tabs.push({
+          id: persistedTab.id,
+          kind: "remoteBrowser",
+          label: persistedTab.label,
+          hostId: target.hostId,
+          browserId: target.browserId,
+          title: target.title,
+          sessionId: "",
+          pinned: Boolean(persistedTab.pinned),
+        });
+        continue;
+      }
+
       if (persistedTab.kind === "mail") {
         tabs.push({ id: persistedTab.id, kind: "mail", label: persistedTab.label, sessionId: "", pinned: Boolean(persistedTab.pinned) });
         continue;
@@ -1191,7 +1220,7 @@ export function deserializeWorkspaceState(
               runId: rawDag.runId ?? null,
             });
             sessionIdsByLeafId[leafId] = "";
-          } else if (rawContent.kind === "file" || rawContent.kind === "remoteDesktop" || rawContent.kind === "mail") {
+          } else if (rawContent.kind === "file" || rawContent.kind === "remoteDesktop" || rawContent.kind === "remoteBrowser" || rawContent.kind === "mail") {
             contentsByLeafId[leafId] = rawContent;
             sessionIdsByLeafId[leafId] = "";
           } else {
@@ -1263,6 +1292,21 @@ export function deserializeWorkspaceState(
           sessionIdsByLeafId: { [leafId]: "" },
           contentsByLeafId: { [leafId]: createBrowserPaneContent(browserState) },
         };
+        continue;
+      }
+
+      if (persistedTab.kind === "remoteBrowser") {
+        const target = persistedTab.remoteBrowser;
+        if (!target?.hostId || !target.browserId) continue;
+        const leafId = `leaf-remote-browser:${persistedTab.id}`;
+        layoutsByTabId[persistedTab.id] =
+          (hasPersistedPaneTree(persistedTab) ? restorePaneTreeLayout(persistedTab, "") : null) ?? {
+            root: createLeafNode(leafId),
+            activeLeafId: leafId,
+            expandedLeafId: null,
+            sessionIdsByLeafId: { [leafId]: "" },
+            contentsByLeafId: { [leafId]: createRemoteBrowserPaneContent(target.hostId, target.browserId) },
+          };
         continue;
       }
 

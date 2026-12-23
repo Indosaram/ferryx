@@ -4562,7 +4562,7 @@ pub async fn cmd_browser_set_visible<R: tauri::Runtime>(
 }
 
 /// `#rrggbb` (the app theme's CSS background) as an opaque tauri colour.
-fn parse_hex_color(css: &str) -> Option<tauri::window::Color> {
+pub(crate) fn parse_hex_color(css: &str) -> Option<tauri::window::Color> {
     let hex = css.trim().strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -4828,6 +4828,29 @@ pub fn focus_browser_session<R: tauri::Runtime>(
         BrowserError::Internal(format!("failed to focus browser webview: {error}"))
     })?;
     Ok(())
+}
+
+/// Selects the tab that owns `browser_id` in the app window.
+///
+/// Which page view is on screen is the GUI's call: it shows this tab and hides the one it was
+/// showing in one handoff. Revealing the tab here as well left both on screen whenever the GUI
+/// drew the tab somewhere else (or could not draw it at all).
+pub fn switch_to_browser_tab<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<(), IpcError> {
+    present_browser_session_window(app, manager, browser_id)?;
+    app.emit(
+        "browser_tab_switch",
+        serde_json::json!({ "browserId": browser_id }),
+    )
+    .map_err(|error| {
+        IpcError::new(
+            IpcErrorCode::BrowserHostUnavailable,
+            format!("failed to ask the GUI to activate the tab: {error}"),
+        )
+    })
 }
 
 /// Raises the app window that hosts `browser_id` and makes it the CLI's most recent tab, without
@@ -10015,6 +10038,7 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
         >,
     > {
         Box::pin(async move {
+            use crate::browser::agent::page;
             use crate::remote::browser_backend::{BrowserCommandResult, RemoteBrowserError};
 
             // Only a driver (a lease holder) is an agent at work: a remote viewer's reads leave
@@ -10075,12 +10099,9 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                     })
                 }
                 "show" => {
-                    // The phone's "Show on computer" for a page the desktop is not showing (its
-                    // viewer is parked while hidden): the `browser focus` CLI step without moving
-                    // keyboard focus into the page.
-                    set_browser_session_visible(&self.app, &self.manager, &ctx.browser_id, true)
-                        .map_err(ipc_to_remote)?;
-                    present_browser_session_window(&self.app, &self.manager, &ctx.browser_id)
+                    // A viewer's "Show on computer" for a page the desktop is not showing (the
+                    // viewer is parked while it is hidden).
+                    switch_to_browser_tab(&self.app, &self.manager, &ctx.browser_id)
                         .map_err(ipc_to_remote)?;
                     Ok(BrowserCommandResult {
                         success: true,
@@ -10176,17 +10197,9 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         RemoteBrowserError::InvalidRequest("click requires params".into())
                     })?;
                     let script = remote_click_script(&self.manager, &ctx.browser_id, p)?;
-                    let state = self
-                        .manager
-                        .get_state(&ctx.browser_id)
-                        .map_err(|_| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&state.webview_label)
-                        .ok_or_else(|| RemoteBrowserError::NotFound(state.webview_label.clone()))?;
-                    let res_str = eval_webview(webview, script)
+                    let res_str = page::eval(&self.app, &self.manager, &ctx.browser_id, script)
                         .await
-                        .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
+                        .map_err(|e| ipc_to_remote(e.into()))?;
                     crate::browser::remote_input::decode_point_click_result(&res_str)
                         .map_err(point_click_decode_error_to_remote)?;
                     Ok(BrowserCommandResult {
@@ -10195,22 +10208,14 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                     })
                 }
                 "fill" => {
-                    let state = self
-                        .manager
-                        .get_state(&ctx.browser_id)
-                        .map_err(|_| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&state.webview_label)
-                        .ok_or_else(|| RemoteBrowserError::NotFound(state.webview_label.clone()))?;
                     let p = ctx.params.as_ref().ok_or_else(|| {
                         RemoteBrowserError::InvalidRequest("fill requires params".into())
                     })?;
 
                     let script = build_fill_script(Some(&self.manager), &ctx.browser_id, p)?;
-                    let res_str = eval_webview(webview, script)
+                    let res_str = page::eval(&self.app, &self.manager, &ctx.browser_id, script)
                         .await
-                        .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
+                        .map_err(|e| ipc_to_remote(e.into()))?;
                     crate::browser::remote_input::decode_action_result(&res_str)
                         .map_err(fill_decode_error_to_remote)?;
                     Ok(BrowserCommandResult {
@@ -10218,24 +10223,18 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         value: Some(serde_json::json!({ "filled": true })),
                     })
                 }
-                "keypress" => {
+                "keypress" | "scroll" | "insertText" => {
                     let p = ctx.params.as_ref().ok_or_else(|| {
-                        RemoteBrowserError::InvalidRequest("keypress requires params".into())
+                        RemoteBrowserError::InvalidRequest(format!(
+                            "{} requires params",
+                            ctx.command
+                        ))
                     })?;
-                    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let script = remote_keypress_script(key)
+                    let script = crate::browser::remote_input::build_input_script(&ctx.command, p)
                         .map_err(|e| RemoteBrowserError::InvalidRequest(e.to_string()))?;
-                    let state = self
-                        .manager
-                        .get_state(&ctx.browser_id)
-                        .map_err(|_| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&state.webview_label)
-                        .ok_or_else(|| RemoteBrowserError::NotFound(state.webview_label.clone()))?;
-                    let _ = eval_webview(webview, script)
+                    let _ = page::eval(&self.app, &self.manager, &ctx.browser_id, script)
                         .await
-                        .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
+                        .map_err(|e| ipc_to_remote(e.into()))?;
                     Ok(BrowserCommandResult {
                         success: true,
                         value: Some(serde_json::json!({ "dispatched": true })),
@@ -10329,13 +10328,14 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         .manager
                         .get_state(&ctx.browser_id)
                         .map_err(|_| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&state.webview_label)
-                        .ok_or_else(|| RemoteBrowserError::NotFound(state.webview_label.clone()))?;
-                    let result = eval_webview(webview, AUTOMATION_SNAPSHOT_SCRIPT.to_string())
-                        .await
-                        .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
+                    let result = page::eval(
+                        &self.app,
+                        &self.manager,
+                        &ctx.browser_id,
+                        AUTOMATION_SNAPSHOT_SCRIPT.to_string(),
+                    )
+                    .await
+                    .map_err(|e| ipc_to_remote(e.into()))?;
                     remote_snapshot_result(
                         &self.manager,
                         &ctx.browser_id,
@@ -10372,23 +10372,6 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
             }
         })
     }
-}
-
-/// Validates a remote page keypress against the page-key allowlist and builds the
-/// script that dispatches it to the focused element.
-pub(crate) fn remote_keypress_script(
-    key: &str,
-) -> Result<String, crate::browser::remote_input::RemoteInputError> {
-    let key = crate::browser::remote_input::validate_page_key(key)?;
-    let key_json = serde_json::to_string(&key).unwrap_or_default();
-    Ok(format!(
-        r#"(function() {{
-            const target = document.activeElement || document.body;
-            target.dispatchEvent(new KeyboardEvent("keydown", {{ key: {key_json}, bubbles: true }}));
-            target.dispatchEvent(new KeyboardEvent("keyup", {{ key: {key_json}, bubbles: true }}));
-            return JSON.stringify({{ ok: true }});
-        }})()"#
-    ))
 }
 
 /// The script a remote `click` runs in the page: a recorded reference (`snapshotId` and
@@ -11284,6 +11267,45 @@ mod r6_fill_tests {
         assert!(!after.loading);
     }
 
+    #[tokio::test]
+    async fn show_selects_the_tab_and_leaves_revealing_it_to_the_gui() {
+        use crate::remote::browser_backend::{BrowserCommandContext, BrowserCommandExecutor};
+        use tauri::Listener;
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let state = manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: Some("b-remote-show".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com/".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(false),
+            })
+            .unwrap();
+        let _webview = open_mock_webview(&app, &state.webview_label);
+        let (switched_tx, switched_rx) = std::sync::mpsc::channel();
+        app.listen("browser_tab_switch", move |event| {
+            let _ = switched_tx.send(event.payload().to_string());
+        });
+        GuiBrowserCommandExecutor::new(app.handle().clone(), Arc::clone(&manager))
+            .execute(BrowserCommandContext {
+                browser_id: state.browser_id.clone(),
+                command: "show".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("show the tab");
+        let payload: serde_json::Value =
+            serde_json::from_str(&switched_rx.try_recv().expect("a tab switch request")).unwrap();
+        assert_eq!(payload["browserId"], "b-remote-show");
+        assert!(!manager.is_visible("b-remote-show").unwrap());
+    }
+
     /// r3 D: a generation mismatch is a stale generation, never Forbidden, so a client keeps its
     /// lease after a navigation; the command does not run.
     #[tokio::test]
@@ -11456,20 +11478,6 @@ mod r6_fill_tests {
             matches!(res, Err(RemoteBrowserError::InvalidRequest(_))),
             "remote keypress with a control character must be InvalidRequest, got {res:?}"
         );
-    }
-
-    #[test]
-    fn remote_keypress_dispatches_the_validated_trimmed_key() {
-        let script = remote_keypress_script(" a ").expect("padded single char is allowed");
-        assert!(
-            script.contains(r#"key: "a","#),
-            "must dispatch the trimmed key that was validated, got {script}"
-        );
-        assert!(
-            !script.contains(r#"" a ""#),
-            "raw padded key must not be dispatched"
-        );
-        assert!(remote_keypress_script("\u{1b}").is_err());
     }
 
     #[tokio::test]

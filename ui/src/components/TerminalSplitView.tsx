@@ -62,6 +62,7 @@ import {
 } from "../state/paneTree";
 import { BrowserPane } from "./BrowserPane";
 import { FilePreviewPane } from "./FilePreviewPane";
+import { RemoteBrowserPane } from "./RemoteBrowserPane";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
@@ -258,6 +259,8 @@ type TerminalSplitViewProps = {
   /** Multi-window: omit to hide the "Move to Window" tab menu entries. */
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
+  /** Opens the picker of browser tabs on paired machines. Omit to hide its menu entry. */
+  onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab?: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -347,6 +350,7 @@ export function TerminalSplitView({
   onMoveTabToWindow,
   listOtherWindows,
   onAddBrowserTab = NOOP,
+  onAddRemoteBrowserTab,
   onDuplicateBrowserTab = NOOP,
   onAddMarkdown,
   onAddMobileEmulator,
@@ -659,6 +663,7 @@ export function TerminalSplitView({
     onMoveTabToWindow,
     listOtherWindows,
     onAddBrowserTab,
+    onAddRemoteBrowserTab,
     onDuplicateBrowserTab,
     onAddMarkdown,
     onAddMobileEmulator,
@@ -754,6 +759,7 @@ export function TerminalSplitView({
             onClose={onCloseTab}
             onAdd={onAddTab}
             onAddBrowser={onAddBrowserTab}
+            onAddRemoteBrowser={onAddRemoteBrowserTab}
             onDuplicateBrowser={onDuplicateBrowserTab}
             onAddMarkdown={onAddMarkdown}
             onAddMobileEmulator={onAddMobileEmulator}
@@ -904,6 +910,7 @@ type TabGroupViewProps = {
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
   onAddBrowserTab: (url?: string, profileId?: string) => void;
+  onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -990,6 +997,7 @@ function TabGroupView({
   onMoveTabToWindow,
   listOtherWindows,
   onAddBrowserTab,
+  onAddRemoteBrowserTab,
   onAddMarkdown,
   onDuplicateBrowserTab,
   onAddMobileEmulator,
@@ -1181,6 +1189,14 @@ function TabGroupView({
           focusGroup();
           onAddBrowserTab(url, profileId);
         }}
+        onAddRemoteBrowser={
+          onAddRemoteBrowserTab
+            ? () => {
+                focusGroup();
+                onAddRemoteBrowserTab();
+              }
+            : undefined
+        }
         onDuplicateBrowser={onDuplicateBrowserTab}
         onAddMarkdown={
           onAddMarkdown
@@ -1422,6 +1438,8 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
       return b.kind === "terminal" && a.sessionId === b.sessionId;
     case "remoteDesktop":
       return b.kind === "remoteDesktop" && a.hostId === b.hostId;
+    case "remoteBrowser":
+      return b.kind === "remoteBrowser" && a.hostId === b.hostId && a.browserId === b.browserId;
     case "mail":
       return b.kind === "mail";
     case "dag":
@@ -2500,6 +2518,14 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   label={tab.label}
                   visible={tabVisible && !hiddenByZoom}
                   occluded={showsDropFeedback}
+                />
+              );
+            case "remoteBrowser":
+              return (
+                <RemoteBrowserPane
+                  hostId={content.hostId}
+                  browserId={content.browserId}
+                  visible={tabVisible && !hiddenByZoom}
                 />
               );
             case "dag": {

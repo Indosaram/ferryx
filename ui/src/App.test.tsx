@@ -6591,7 +6591,7 @@ describe("App project workspace flow", () => {
   });
 
   describe("T9 browser_tab_switch activates the owning layout tab", () => {
-    type TabSwitchPayload = { browserId: string; index: number };
+    type TabSwitchPayload = { browserId: string };
 
     async function mountTabSwitchListener() {
       const browser = await import("./lib/browserTauri");
@@ -6621,7 +6621,7 @@ describe("App project workspace flow", () => {
         workspace.activateTab.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-third", index: 0 });
+          listener()({ browserId: "browser-third" });
         });
 
         expect(workspace.activateTab).toHaveBeenCalledWith("tab-browser-third");
@@ -6660,7 +6660,7 @@ describe("App project workspace flow", () => {
         workspace.activateTab.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-in-pane", index: 1 });
+          listener()({ browserId: "browser-in-pane" });
         });
 
         expect(workspace.activateTab).toHaveBeenCalledWith("tab-1");
@@ -6690,7 +6690,7 @@ describe("App project workspace flow", () => {
         workspace.activateTab.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-split-only", index: 0 });
+          listener()({ browserId: "browser-split-only" });
         });
 
         expect(workspace.activateTab).toHaveBeenCalledWith("tab-browser-split");
@@ -6716,7 +6716,7 @@ describe("App project workspace flow", () => {
         workspace.activateTab.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-absent", index: 0 });
+          listener()({ browserId: "browser-absent" });
         });
 
         expect(toastWarningSpy).toHaveBeenCalledWith(
@@ -6748,7 +6748,7 @@ describe("App project workspace flow", () => {
         visibility.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-back", index: 2 });
+          listener()({ browserId: "browser-back" });
         });
 
         await waitFor(() => expect(visibility).toHaveBeenCalledWith("browser-back", true));
@@ -6785,7 +6785,7 @@ describe("App project workspace flow", () => {
         visibility.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-back", index: 2 });
+          listener()({ browserId: "browser-back" });
         });
 
         await waitFor(() => expect(visibility).toHaveBeenCalledWith("browser-back", true));

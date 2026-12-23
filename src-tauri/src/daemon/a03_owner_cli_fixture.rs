@@ -197,6 +197,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
         capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY);
         capabilities.push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY);
         capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY);
+        capabilities.push(crate::daemon::protocol::PAIRED_BROWSER_CAPABILITY);
         capabilities.push("pairedHostE2EV1");
     }
     capabilities.push(crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY);

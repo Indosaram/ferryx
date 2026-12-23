@@ -508,6 +508,21 @@ export type RemoteDesktopTab = {
   pinned?: boolean;
 };
 
+/** A browser tab that runs on a paired machine; this tab only shows and drives it. */
+export type RemoteBrowserTab = {
+  kind: "remoteBrowser";
+  id: string;
+  label: string;
+  hostId: string;
+  /** The tab's id on its host. */
+  browserId: string;
+  /** The page title last seen. The label follows it until the user renames the tab. */
+  title?: string;
+  /** Always "", like `RemoteDesktopTab.sessionId`. */
+  sessionId: "";
+  pinned?: boolean;
+};
+
 /** The mail client (one per window: every account, one daemon-owned store). Holds no PTY session. */
 export type MailTab = {
   kind: "mail";
@@ -518,13 +533,14 @@ export type MailTab = {
   pinned?: boolean;
 };
 
-export type WorkspaceTab = TerminalTab | BrowserTab | FileTab | RemoteDesktopTab | MailTab;
+export type WorkspaceTab = TerminalTab | BrowserTab | FileTab | RemoteDesktopTab | RemoteBrowserTab | MailTab;
 
 export function isTerminalTab(tab: WorkspaceTab): tab is TerminalTab {
   return (
     tab.kind !== "browser" &&
     tab.kind !== "file" &&
     tab.kind !== "remoteDesktop" &&
+    tab.kind !== "remoteBrowser" &&
     tab.kind !== "mail"
   );
 }
@@ -686,6 +702,12 @@ export type RemoteDesktopPaneContent = {
   readonly hostId: string;
 };
 
+export type RemoteBrowserPaneContent = {
+  readonly kind: "remoteBrowser";
+  readonly hostId: string;
+  readonly browserId: string;
+};
+
 export type MailPaneContent = {
   readonly kind: "mail";
 };
@@ -696,6 +718,7 @@ export type PaneContent =
   | DagPaneContent
   | FilePaneContent
   | RemoteDesktopPaneContent
+  | RemoteBrowserPaneContent
   | MailPaneContent;
 
 export function createMailPaneContent(): MailPaneContent {
@@ -704,6 +727,10 @@ export function createMailPaneContent(): MailPaneContent {
 
 export function createRemoteDesktopPaneContent(hostId: string): RemoteDesktopPaneContent {
   return { kind: "remoteDesktop", hostId };
+}
+
+export function createRemoteBrowserPaneContent(hostId: string, browserId: string): RemoteBrowserPaneContent {
+  return { kind: "remoteBrowser", hostId, browserId };
 }
 
 export function createFilePaneContent(file: Omit<FilePaneContent, "kind">): FilePaneContent {
@@ -1074,9 +1101,14 @@ export interface PersistedTab {
   id: string;
   label: string;
   /** Compat: `changes` is the retired Changes tab; restore drops it and nothing writes it. */
-  kind?: "terminal" | "browser" | "file" | "changes" | "remoteDesktop" | "mail";
+  kind?: "terminal" | "browser" | "file" | "changes" | "remoteDesktop" | "remoteBrowser" | "mail";
   remoteDesktop?: {
     hostId: string;
+  };
+  remoteBrowser?: {
+    hostId: string;
+    browserId: string;
+    title?: string;
   };
   /** Compat: the retired Changes tab's target. Read only to recognise and drop that tab. */
   changes?: {

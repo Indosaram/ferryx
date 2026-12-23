@@ -140,6 +140,16 @@ pub enum Operation {
     },
     /// Host and per-session resource sample (`resourceUsageV1`); read-only.
     Resources,
+    /// The browser tabs the paired host shares (`browserRemoteV1`); read-only.
+    BrowserSessions,
+    /// Opens a headless browser tab on the paired host (`browserHeadlessV1`).
+    BrowserOpen {
+        url: String,
+    },
+    /// Closes a headless browser tab on the paired host (`browserHeadlessV1`).
+    BrowserClose {
+        browser_id: String,
+    },
     /// One browser command on the paired host (`browserRemoteV1`). The host's browser backend
     /// validates it exactly as it validates a remote UI client: a closed command whitelist,
     /// `eval` refused because a forwarded operation never carries an approval, and every
@@ -261,7 +271,7 @@ pub enum OperationResult {
     /// A layout write whose base revision the host had already moved past.
     LayoutConflict(m::SharedLayout),
     AgentControl(serde_json::Value),
-    /// One browser command's answer from the paired host.
+    /// The paired host's answer to a browser command, tab listing or tab open.
     Browser(serde_json::Value),
     Resources(crate::daemon::resource_usage::HostResourceSnapshot),
     /// The holder's answer to a supervisor request or observation.
@@ -470,7 +480,15 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "DAEMON_RETIRING"
         | "HANDOVER_BUSY"
         | "SPAWN_FAILED"
-        | "STALE_SUPERVISOR_FENCE" => error.code.as_str(),
+        | "STALE_SUPERVISOR_FENCE"
+        // Browser tab refusals of the session routes (`headless_browser_refusal`).
+        | "BROWSER_NOT_FOUND"
+        | "BROWSER_UNAVAILABLE"
+        | "BROWSER_FORBIDDEN"
+        | "BROWSER_INVALID_REQUEST"
+        | "BROWSER_URL_SCHEME_DENIED"
+        | "BROWSER_ENGINE_NOT_INSTALLED"
+        | "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
         // a code of the wire shape passes; the contract's prefix rules accept any suffix.
@@ -656,6 +674,7 @@ impl Operation {
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: false,
         };
+        let close_path;
         let mut path;
         match self {
             Self::Capabilities => {
@@ -664,6 +683,34 @@ impl Operation {
             Self::Resources => {
                 path = "resources";
                 r.capability = Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+            }
+            Self::BrowserSessions => {
+                path = "browser/sessions";
+                r.capability = Some(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
+            }
+            Self::BrowserOpen { url } => {
+                path = "browser/sessions";
+                r.method = Method::POST;
+                r.capability =
+                    Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
+                // A replay would open a second tab.
+                r.idempotent = false;
+                r.body = Some(
+                    serde_json::to_vec(&serde_json::json!({ "url": url }))
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::BrowserClose { browser_id } => {
+                if !crate::remote::server::valid_socket_target(&format!(
+                    "/api/v1/browser/{browser_id}"
+                )) {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                close_path = format!("browser/sessions/{browser_id}");
+                path = &close_path;
+                r.method = Method::DELETE;
+                r.capability =
+                    Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
             }
             Self::Browser {
                 browser_id,
@@ -1662,6 +1709,15 @@ pub(crate) fn map_websocket_upgrade_error(
     }
 }
 
+/// A refused upgrade carries no request id, and a body without one does not parse on the other side
+/// of the daemon socket. The code alone says what the caller needs.
+fn without_unidentified_body(mut error: ClientError) -> ClientError {
+    error.machine_error = error
+        .machine_error
+        .filter(|body| !body.request_id.is_empty());
+    error
+}
+
 /// Records a non-revoking probe outcome for one exact generation. Returns the state now
 /// recorded (`Checking` when the generation is no longer current).
 async fn record_outcome(
@@ -1701,6 +1757,12 @@ pub struct PairedExecStream {
     pub lease: CredentialLease,
 }
 
+/// A live authenticated screencast and input stream of one browser tab (`browserRemoteV1`).
+pub struct PairedBrowserStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
 /// A live authenticated generic TCP forward stream (`tcp_forward_v1`).
 pub struct PairedTcpForward {
     pub socket: super::secure_http::PairedSocket,
@@ -1719,6 +1781,9 @@ pub struct PairedDagStream {
     pub socket: super::secure_http::PairedSocket,
     pub lease: CredentialLease,
 }
+
+/// Largest browser message, the gateway's own limit: one encoded frame plus its metadata.
+pub(crate) const BROWSER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Ticket target of the machine event socket.
 pub const MACHINE_EVENTS_SOCKET_TARGET: &str = "/api/v1/events";
@@ -2272,6 +2337,49 @@ impl MachineClient {
             .current_generation(host.host_id.clone(), generation)
             .await?;
         Ok(PairedExecStream { socket, lease })
+    }
+
+    /// Opens the screencast and input socket of one browser tab on the paired host. The host
+    /// decides whether the tab is in its shared inventory; the capability round trip binds its
+    /// identity and grant before a socket exists.
+    pub async fn attach_browser(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+        browser_id: &str,
+    ) -> Result<PairedBrowserStream> {
+        let target = format!("/api/v1/browser/{browser_id}");
+        if !crate::remote::server::valid_socket_target(&target) {
+            return Err(ClientError::local("INVALID_REQUEST"));
+        }
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::Capabilities,
+            },
+            Some(crate::remote::server::BROWSER_REMOTE_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "browser", browser_id].map(str::to_owned),
+                &[],
+                &target,
+                BROWSER_MAX_FRAME_BYTES,
+            )
+            .await
+            .map_err(without_unidentified_body)?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedBrowserStream { socket, lease })
     }
 
     pub async fn attach_tcp_forward(
@@ -3709,7 +3817,10 @@ fn map_result(
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),
-        Operation::Browser { .. } => OperationResult::Browser(decode(bytes)?),
+        Operation::Browser { .. }
+        | Operation::BrowserSessions
+        | Operation::BrowserOpen { .. }
+        | Operation::BrowserClose { .. } => OperationResult::Browser(decode(bytes)?),
         Operation::SupervisorRequest { .. }
         | Operation::SupervisorObserve { .. }
         | Operation::LaneLifecycle { .. }
@@ -4101,6 +4212,26 @@ mod rd_dgram_header_tests {
             "overflows u64"
         );
         assert_eq!(rd_dgram_channel_id(&HeaderMap::new()), None);
+    }
+}
+
+#[cfg(test)]
+mod browser_attach_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_browser_upgrade_keeps_its_code_over_the_daemon_socket() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(403)
+            .body(Some(br#"{"code":"BROWSER_FORBIDDEN"}"#.to_vec()))
+            .unwrap();
+        let refused = without_unidentified_body(map_websocket_upgrade_error(
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(response)),
+            true,
+        ));
+        let wire = serde_json::to_string(&refused).unwrap();
+        let read: ClientError = serde_json::from_str(&wire).unwrap();
+        assert_eq!(read.code, "BROWSER_FORBIDDEN");
     }
 }
 

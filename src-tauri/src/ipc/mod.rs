@@ -77,6 +77,8 @@ pub mod native_terminal_disabled;
 pub mod native_terminal_hyperlink;
 #[cfg(feature = "desktop")]
 pub mod notifications;
+#[cfg(feature = "desktop")]
+pub mod paired_browser;
 pub mod paired_host;
 #[cfg(test)]
 pub mod pane_liveness_contract;
@@ -176,6 +178,8 @@ pub use native_terminal_disabled::*;
 pub use native_terminal_hyperlink::*;
 #[cfg(feature = "desktop")]
 pub use notifications::*;
+#[cfg(feature = "desktop")]
+pub use paired_browser::*;
 #[cfg(feature = "desktop")]
 pub use permissions::*;
 #[cfg(feature = "desktop")]

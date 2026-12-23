@@ -10,7 +10,7 @@ use crate::ipc::browser::{
     browser_get_dialogs, browser_handle_dialog, browser_set_dialog_policy, close_browser_session,
     create_browser_session, focus_browser_session, highlight_browser_session,
     highlight_browser_session_with_duration, identify_browser_session, navigate_browser_session,
-    navigate_browser_session_with_context, present_browser_session_window,
+    navigate_browser_session_with_context, switch_to_browser_tab,
 };
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
@@ -867,10 +867,10 @@ fn remote_url_error_to_ipc(e: IpcError) -> IpcError {
 }
 
 #[cfg(feature = "desktop")]
-/// Builds the script for a remote-operation keypress. It reuses the remote executor's
-/// builder, which dispatches the trimmed key that validate_page_key returns.
+/// Builds the script for a remote-operation keypress with the remote executor's builder.
 fn keypress_operation_script(key: &str) -> Result<String, IpcError> {
-    crate::ipc::browser::remote_keypress_script(key)
+    let params = serde_json::json!({ "key": key });
+    crate::browser::remote_input::build_input_script("keypress", &params)
         .map_err(|e| IpcError::new(IpcErrorCode::InvalidArgument, e.to_string()))
 }
 
@@ -1251,6 +1251,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
                 "url": state.url,
                 "title": state.title,
                 "loading": state.loading,
+                "visible": state.visible,
                 "generation": state.generation.to_string(),
                 "viewportRevision": viewport_revision.to_string(),
                 "bounds": bounds,
@@ -3682,27 +3683,8 @@ async fn execute_request<R: tauri::Runtime>(
                 }
             };
 
-            // Which page view is on screen is the GUI's call: it shows this tab and hides the one
-            // it was showing in one handoff. Revealing the tab here as well left both on screen
-            // whenever the GUI drew the tab somewhere else (or could not draw it at all).
-            if let Err(error) = present_browser_session_window(app, manager, &session.browser_id) {
+            if let Err(error) = switch_to_browser_tab(app, manager, &session.browser_id) {
                 return error_response(error);
-            }
-
-            // The layout tab index space differs from this CLI list, so the GUI resolves the
-            // owning tab from browserId alone; a shortcut index here would activate the wrong tab.
-            if let Err(error) = app.emit(
-                "browser_tab_switch",
-                serde_json::json!({
-                    "browserId": session.browser_id,
-                    "index": final_index
-                }),
-            ) {
-                return BrowserCliResponse::Error {
-                    code: ipc_error_code_string(IpcErrorCode::BrowserHostUnavailable),
-                    details: None,
-                    message: format!("failed to ask the GUI to activate the tab: {error}"),
-                };
             }
 
             BrowserCliResponse::TabSwitched {
@@ -4898,7 +4880,7 @@ mod tests {
     fn remote_operation_keypress_dispatches_the_validated_trimmed_key() {
         let script = keypress_operation_script(" a ").expect("padded single char is allowed");
         assert!(
-            script.contains(r#"key: "a","#),
+            script.contains(r#"const name = "a";"#),
             "must dispatch the trimmed key that was validated, got {script}"
         );
         assert!(
@@ -7419,6 +7401,15 @@ mod tests {
         assert_eq!(value["browserInstanceId"], instance_id.as_str());
         assert_eq!(value["viewportRevision"], "2");
         assert_eq!(value["bounds"]["width"], 640.0);
+
+        // A viewer is told the page is hidden from this field alone.
+        for visible in [false, true] {
+            manager.set_visible("b-identity", visible).unwrap();
+            let value = execute_remote_operation(&app.handle().clone(), &manager, get_state())
+                .await
+                .expect("live browser state");
+            assert_eq!(value["visible"], visible);
+        }
 
         manager.remove_session("b-identity");
         let err = execute_remote_operation(&app.handle().clone(), &manager, get_state())

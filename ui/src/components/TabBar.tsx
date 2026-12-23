@@ -73,6 +73,8 @@ type TabBarProps = {
   onMoveTabToSplit?: (tabId: string, edge: TabDropEdge) => void;
   onAdd: (shell?: string) => void;
   onAddBrowser?: (url?: string, profileId?: string) => void;
+  /** Opens the picker of browser tabs on paired machines. */
+  onAddRemoteBrowser?: () => void;
   onDuplicateBrowser?: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -178,6 +180,7 @@ export function TabBar({
   onMoveTabToSplit,
   onAdd,
   onAddBrowser,
+  onAddRemoteBrowser,
   onDuplicateBrowser,
   onAddMarkdown,
   onAddMobileEmulator,
@@ -342,6 +345,9 @@ export function TabBar({
         label: "New Browser Tab",
         shortcut: shortcutLabel("tab.newBrowser", isMac, shortcutOverrides),
       });
+      if (onAddRemoteBrowser) {
+        items.push({ kind: "item", id: "remote-browser", label: "Browser Tab on Another Machine…" });
+      }
     }
     if (onAddMarkdown) {
       items.push({
@@ -396,6 +402,7 @@ export function TabBar({
     const actions: Record<string, () => void> = {
       "new-terminal": () => onAdd(),
       "new-browser": () => onAddBrowser?.(newBrowserTabUrl(browserSettings)),
+      "remote-browser": () => onAddRemoteBrowser?.(),
       "agent-settings": () => onOpenSettings?.(),
     };
     if (isWindows) {

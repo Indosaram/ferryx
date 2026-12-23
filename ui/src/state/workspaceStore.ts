@@ -15,6 +15,7 @@ import { attentionBySessionIdOf, backendSessionIdOf, isPairedSessionStale, LOCAL
 import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
 import { agentDisplayNameForType, classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { workspaceName } from "../lib/branchFilter";
+import { onPairedBrowserTitle } from "../lib/pairedBrowserTabs";
 import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { registerWorktreeBrowserTab } from "../lib/worktreeBrowserBridge";
@@ -84,6 +85,7 @@ import type {
   TerminalLifecycle,
   TerminalLifecyclePayload,
   FileTab,
+  RemoteBrowserTab,
   RemoteDesktopTab,
   MailTab,
   SessionRecoveryState,
@@ -964,6 +966,7 @@ export type WorkspaceAction =
   | { type: "UPDATE_FILE_TAB"; tabId: string; line: number | null; col: number | null; path?: string; remote?: FilePreviewOpenRequest["remote"] }
   | { type: "REORDER_TAB"; tabId: string; targetIndex: number }
   | { type: "RENAME_TAB"; tabId: string; label: string }
+  | { type: "SET_REMOTE_BROWSER_TITLE"; hostId: string; browserId: string; title: string }
   | { type: "SET_TAB_PINNED"; tabId: string; pinned: boolean }
   | { type: "SET_LANE_LIFECYCLE_MODEL"; rows: Record<string, LaneLifecycleState>; pinnedTabs: Record<string, string[]>; order: Record<string, string[]>; pullRequests?: Record<string, LanePullRequestView | null>; revisions?: Record<string, number>; frameRevisions?: Record<string, number>; keyFormat?: number }
   | { type: "SET_LANE_OWNERS"; owners: Record<string, LaneOwner> | undefined }
@@ -3833,6 +3836,29 @@ function useWorkspaceStoreCore({
     [dispatch],
   );
 
+  useEffect(
+    () => onPairedBrowserTitle((page) => dispatch({ type: "SET_REMOTE_BROWSER_TITLE", ...page })),
+    [dispatch],
+  );
+
+  /** Opens (or focuses) the view of one browser tab running on a paired host. */
+  const openRemoteBrowserTab = useCallback(
+    (hostId: string, browserId: string, label: string): string => {
+      const existing = stateRef.current.layout.tabs.find(
+        (tab) => tab.kind === "remoteBrowser" && tab.hostId === hostId && tab.browserId === browserId,
+      );
+      if (existing) {
+        dispatch({ type: "ACTIVATE_TAB", tabId: existing.id });
+        return existing.id;
+      }
+      const tabId = createId("tab");
+      const tab: RemoteBrowserTab = { kind: "remoteBrowser", id: tabId, label, title: label, hostId, browserId, sessionId: "" };
+      dispatch({ type: "ADD_TAB_WITH_SESSION", tab });
+      return tabId;
+    },
+    [dispatch],
+  );
+
   /**
    * Creates a browser session and places it beside `targetLeafId` as a pane of that tab instead of
    * opening a browser tab of its own. The webview is created hidden: `BrowserPane` reveals it once
@@ -4091,6 +4117,7 @@ function useWorkspaceStoreCore({
     createBrowserTab,
     openFilePreviewTab,
     openRemoteDesktopTab,
+    openRemoteBrowserTab,
     openMailTab,
     openBrowserPane,
     adoptBrowserSession,
@@ -5163,6 +5190,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "REORDER_TAB":
       return { ...state, layout: layoutReducer(state.layout, action) };
     case "RENAME_TAB":
+    case "SET_REMOTE_BROWSER_TITLE":
       return { ...state, layout: layoutReducer(state.layout, action) };
     case "SET_TAB_PINNED": {
       const layout = layoutReducer(state.layout, action);

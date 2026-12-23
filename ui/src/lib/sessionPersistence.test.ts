@@ -131,6 +131,23 @@ describe("sessionPersistence v3 serialization and migration", () => {
     expect(paneLayout?.sessionIdsByLeafId[leafId]).toBe("");
   });
 
+  it("round trips a remote browser tab by its host and tab, without a terminal session", () => {
+    const state = workspaceState();
+    state.layout = layoutReducer(state.layout, {
+      type: "ADD_TAB",
+      tab: { kind: "remoteBrowser", id: "tab-rb", label: "Docs", hostId: "host-1", browserId: "browser-1", title: "Docs", sessionId: "" },
+    });
+    const saved = serializeWorkspaceState("default", "/workspace/main", state);
+    const restored = deserializeWorkspaceState("default", saved, ["backend-1", "backend-2", "backend-3"]);
+    expect(restored?.layout.tabs.find((tab) => tab.id === "tab-rb")).toMatchObject({
+      kind: "remoteBrowser", label: "Docs", hostId: "host-1", browserId: "browser-1", title: "Docs", sessionId: "",
+    });
+    const paneLayout = restored?.layout.layoutsByTabId["tab-rb"];
+    const leafId = paneLayout?.activeLeafId ?? "";
+    expect(paneLayout?.contentsByLeafId?.[leafId]).toEqual({ kind: "remoteBrowser", hostId: "host-1", browserId: "browser-1" });
+    expect(paneLayout?.sessionIdsByLeafId[leafId]).toBe("");
+  });
+
   it("round trips the mail tab without inventing a terminal session", () => {
     const state = workspaceState();
     state.layout = layoutReducer(state.layout, {

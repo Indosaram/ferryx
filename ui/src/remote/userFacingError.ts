@@ -63,6 +63,9 @@ const CODE_COPY: Record<string, CodeCopy> = {
   UNSUPPORTED: { message: "That computer's Ferryx version doesn't support this yet.", hint: "Update Ferryx on it." },
   AGENT_PROVIDER_UNREACHABLE: { message: "The agent couldn't reach its model provider" },
   AGENT_FAILED: { message: "The agent hit an error" },
+  BROWSER_NOT_FOUND: { message: "That tab is closed, or that computer is showing another worktree." },
+  BROWSER_ENGINE_NOT_INSTALLED: { message: "That computer has no background browser installed." },
+  DAEMON_UPDATE_REQUIRED: { message: "Ferryx's background service is still the older version.", hint: "It updates once its sessions end." },
   BROWSER_INVALID_REFERENCE: { message: "That page element is no longer there.", hint: "Refresh the page view and try again." },
 };
 

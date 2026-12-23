@@ -682,6 +682,13 @@ function rebuildPaneLayout(
         contentsByLeafId[node.leafId] = localContent ?? createTerminalPaneContent(localSessionId);
         return { type: "leaf", leafId: node.leafId };
       }
+      // These panes are local to a window and are published as an empty leaf, so the document
+      // coming back must not replace them.
+      if (!backendSessionId && (localContent?.kind === "mail" || localContent?.kind === "remoteBrowser")) {
+        sessionIdsByLeafId[node.leafId] = "";
+        contentsByLeafId[node.leafId] = localContent;
+        return { type: "leaf", leafId: node.leafId };
+      }
       let frontendSessionId = backendSessionId ? resolveSession(backendSessionId, node) : null;
       if (!frontendSessionId && backendSessionId) unattached.add(backendSessionId);
       const reusable = frontendSessionId ? reuse.get(frontendSessionId) : undefined;

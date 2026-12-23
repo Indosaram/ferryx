@@ -3,6 +3,7 @@ import {
   createDagPaneContent,
   createFilePaneContent,
   createMailPaneContent,
+  createRemoteBrowserPaneContent,
   createRemoteDesktopPaneContent,
   createTerminalPaneContent,
   isTerminalTab,
@@ -10,6 +11,7 @@ import {
   type DagPaneState,
   type LayoutState,
   type PaneContent,
+  type RemoteBrowserTab,
   type TabGroup,
   type TabGroupLayoutNode,
   type TabPaneLayout,
@@ -45,6 +47,7 @@ export type LayoutAction =
   | { type: "UPDATE_FILE_TAB"; tabId: string; line: number | null; col: number | null; path?: string; remote?: import("../lib/filePreviewTypes").RemotePreviewOrigin }
   | { type: "REORDER_TAB"; tabId: string; targetIndex: number }
   | { type: "RENAME_TAB"; tabId: string; label: string }
+  | { type: "SET_REMOTE_BROWSER_TITLE"; hostId: string; browserId: string; title: string }
   | { type: "SET_TAB_PINNED"; tabId: string; pinned: boolean }
   | {
       type: "SPLIT_PANE";
@@ -175,7 +178,7 @@ export function layoutReducer(inputState: LayoutState, action: LayoutAction): La
           tabs,
           activeTabId: action.activate === false ? state.activeTabId : action.tab.id,
           returnTabIdByTabId:
-            !exists && action.activate !== false && (action.tab.kind === "file" || action.tab.kind === "browser" || action.tab.kind === "remoteDesktop" || action.tab.kind === "mail") && state.activeTabId
+            !exists && action.activate !== false && (action.tab.kind === "file" || action.tab.kind === "browser" || action.tab.kind === "remoteDesktop" || action.tab.kind === "remoteBrowser" || action.tab.kind === "mail") && state.activeTabId
               ? { ...state.returnTabIdByTabId, [action.tab.id]: state.activeTabId }
               : state.returnTabIdByTabId,
           layoutsByTabId,
@@ -376,6 +379,18 @@ export function layoutReducer(inputState: LayoutState, action: LayoutAction): La
         },
         true,
       );
+    }
+    case "SET_REMOTE_BROWSER_TITLE": {
+      const { hostId, browserId, title } = action;
+      const stale = (tab: WorkspaceTab): tab is RemoteBrowserTab =>
+        tab.kind === "remoteBrowser" && tab.hostId === hostId && tab.browserId === browserId && tab.title !== title;
+      if (!state.tabs.some(stale)) return state;
+      return {
+        ...state,
+        tabs: state.tabs.map((tab) =>
+          stale(tab) ? { ...tab, title, label: tab.label === tab.title ? title : tab.label } : tab,
+        ),
+      };
     }
     case "SET_TAB_PINNED": {
       if (!state.tabs.some((tab) => tab.id === action.tabId)) return state;
@@ -942,6 +957,12 @@ export function toPaneContent(raw: unknown, fallbackSessionId = ""): PaneContent
       const hostId = (item as { hostId?: unknown }).hostId;
       if (typeof hostId === "string" && hostId) return createRemoteDesktopPaneContent(hostId);
     }
+    if (item.kind === "remoteBrowser") {
+      const { hostId, browserId } = item as { hostId?: unknown; browserId?: unknown };
+      if (typeof hostId === "string" && hostId && typeof browserId === "string" && browserId) {
+        return createRemoteBrowserPaneContent(hostId, browserId);
+      }
+    }
     if (item.kind === "mail") return createMailPaneContent();
     if (item.kind === "dag") {
       const dagState: DagPaneState = (item as { dag?: DagPaneState }).dag
@@ -981,6 +1002,9 @@ export function defaultContentForTab(tab: WorkspaceTab, sessionIdOverride?: stri
   }
   if (tab.kind === "remoteDesktop") {
     return createRemoteDesktopPaneContent(tab.hostId);
+  }
+  if (tab.kind === "remoteBrowser") {
+    return createRemoteBrowserPaneContent(tab.hostId, tab.browserId);
   }
   if (tab.kind === "mail") {
     return createMailPaneContent();
@@ -1085,6 +1109,8 @@ export function createTabForPaneContent(
       };
     case "remoteDesktop":
       return { kind: "remoteDesktop", ...base, hostId: content.hostId, sessionId: "" };
+    case "remoteBrowser":
+      return { kind: "remoteBrowser", ...base, hostId: content.hostId, browserId: content.browserId, sessionId: "" };
     case "mail":
       return { kind: "mail", ...base, sessionId: "" };
     default:

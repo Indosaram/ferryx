@@ -1127,7 +1127,6 @@ export const BROWSER_TAB_SWITCH_EVENT = "browser_tab_switch";
 
 export type BrowserTabSwitchPayload = {
   browserId: string;
-  index: number;
 };
 
 /**

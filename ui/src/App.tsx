@@ -24,6 +24,7 @@ import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
 import { MailPane } from "./components/MailPane";
+import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
@@ -2139,6 +2140,7 @@ function WorkspaceApp({
     closeTabsToLeft,
     splitPane,
     openBrowserPane,
+    openRemoteBrowserTab,
     moveTabToGroup,
     moveTabToSplit,
     detachPaneToTab,
@@ -6080,6 +6082,8 @@ function WorkspaceApp({
     // exactly as it was. The detach runs in the dialog's onDeleted, after deletion is confirmed.
     setDeleteTarget(worktree);
   }, []);
+  const [isRemoteBrowserPickerOpen, setIsRemoteBrowserPickerOpen] = useState(false);
+  const handlePickRemoteBrowserTab = useCallback(() => setIsRemoteBrowserPickerOpen(true), []);
   const handleAddBrowserTab = useCallback(
     (url?: string, profileId?: string) => {
       const targetUrl = url ?? newBrowserTabUrl();
@@ -8155,6 +8159,7 @@ function WorkspaceApp({
             listOtherWindows={isNativeRuntime ? handleListOtherWindows : undefined}
             onAddTab={handleAddTerminalTab}
             onAddBrowserTab={handleAddBrowserTab}
+            onAddRemoteBrowserTab={isNativeRuntime ? handlePickRemoteBrowserTab : undefined}
             onOpenSettings={handleOpenSettings}
             onOpenCommandPalette={handleOpenCommandPalette}
             agents={launchableAgents}
@@ -8300,6 +8305,9 @@ function WorkspaceApp({
         <Suspense fallback={null}>
           <SystemResourcesDialog onClose={() => setIsResourcesOpen(false)} />
         </Suspense>
+      ) : null}
+      {isRemoteBrowserPickerOpen ? (
+        <RemoteBrowserPickerDialog onOpen={openRemoteBrowserTab} onClose={() => setIsRemoteBrowserPickerOpen(false)} />
       ) : null}
       <RemoteDesktopConsentDialog />
       <MailOtpBanner

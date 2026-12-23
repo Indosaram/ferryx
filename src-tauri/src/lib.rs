@@ -2747,6 +2747,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         .manage(workspace_registry)
         .manage(ipc::worktree_disk::WorktreeDiskScans::default())
         .manage(ipc::terminal_grid::TerminalGridStreams::default())
+        .manage(ipc::paired_browser::PairedBrowserStreams::default())
         .manage(notification_audio)
         .manage(notification_activations)
         .manage(driver_broker)
@@ -2898,6 +2899,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_terminal_grid_attach,
         cmd_terminal_grid_resize,
         cmd_terminal_grid_detach,
+        cmd_paired_browser_attach,
+        cmd_paired_browser_send,
+        cmd_paired_browser_detach,
         cmd_terminal_preferences,
         cmd_terminal_apply_overrides,
         cmd_terminal_set_appearance,

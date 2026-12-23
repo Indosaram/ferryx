@@ -1650,6 +1650,16 @@ fn merge_feature_lists(switches: Vec<String>) -> Vec<String> {
 /// The app theme every engine follows: the last [`set_engine_appearance`] for all profiles.
 static APPEARANCE: Mutex<Option<BrowserAppearance>> = Mutex::new(None);
 
+/// The colour an engine tab shows behind a page that sets no background of its own.
+pub fn page_background() -> [u8; 3] {
+    APPEARANCE
+        .lock()
+        .as_ref()
+        .and_then(|appearance| appearance.background.as_deref())
+        .and_then(crate::ipc::browser::parse_hex_color)
+        .map_or([255; 3], |color| [color.0, color.1, color.2])
+}
+
 fn appearance_command(appearance: &BrowserAppearance) -> EngineCommand {
     EngineCommand::Appearance {
         dark: appearance.dark,

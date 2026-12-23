@@ -15,7 +15,8 @@ import {
 } from "./RemoteBrowser";
 import { RemoteBrowserControls } from "./RemoteBrowserControls";
 import { reconcileMapRevision, type BrowserSubscribeOptions } from "./browserProtocol";
-import { useRemoteBrowser } from "./useRemoteBrowser";
+import { createRemoteInputQueue, type RemoteInput } from "./remoteInputQueue";
+import { useRemoteBrowser, type UseRemoteBrowserOptions } from "./useRemoteBrowser";
 import { useRemoteBrowserDriver } from "./useRemoteBrowserDriver";
 import { userFacingError } from "./userFacingError";
 import {
@@ -43,6 +44,10 @@ export interface RemoteBrowserWorkspaceProps {
   onBack?: () => void;
   /** Closes this tab on the host; offered for tabs the phone can close (headless tabs). */
   onCloseTab?: () => Promise<void>;
+  openSocket?: UseRemoteBrowserOptions["openSocket"];
+  /** A mouse and keyboard drive the page directly, taking control on first use. */
+  directInput?: boolean;
+  onTitle?: (title: string) => void;
   className?: string;
 }
 
@@ -80,6 +85,9 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
   capabilities,
   onBack,
   onCloseTab,
+  openSocket,
+  directInput = false,
+  onTitle,
   className = "",
 }) => {
   const phone = useCoarsePointer();
@@ -89,6 +97,7 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
     browserId,
     deviceToken,
     options,
+    openSocket,
   });
 
   const {
@@ -99,6 +108,11 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
     client,
     subscriptionId,
   } = session;
+
+  const pageTitle = browserState?.title?.trim();
+  useEffect(() => {
+    if (pageTitle) onTitle?.(pageTitle);
+  }, [pageTitle, onTitle]);
 
   // Extract browser identity guards for command dispatcher
   // No invented instance/epoch fallbacks: a missing identity must make the driver's guard checks refuse the command.
@@ -184,14 +198,38 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
       setActionError(err instanceof Error ? err : new Error(String(err)));
     });
   };
+  const runPageAction = (action: () => Promise<unknown>) =>
+    surfaceAction(directInput && driver.driverState === "viewing" ? driver.claim().then(action) : action());
   // Per (target, lease) latest queued revision tracking (R5-13)
   const latestQueuedRevRef = useRef<Map<string, number>>(new Map());
 
   // Wire point click with normalized (u, v) coordinates when in driving mode
+  const lastClickRef = useRef<Promise<unknown>>(Promise.resolve());
   const handlePointClick = (point: RemoteBrowserPointClickEvent) => {
-    if (driver.driverState !== "driving" || !canPointClick || !pointClickEnabled) {
-      return;
-    }
+    if (!canPointClick || !pointClickEnabled) return;
+    if (driver.driverState === "driving") return (lastClickRef.current = clickPoint(point));
+    if (directInput && driver.driverState === "viewing") return (lastClickRef.current = driver.claim().then(() => clickPoint(point)));
+  };
+  const supportsInput = ["scroll", "insertText"].every((command) => hello?.supportedCommands?.includes(command));
+  const sendInput = async (input: RemoteInput) => {
+    // Typing right after a click belongs to the field that click focuses.
+    await lastClickRef.current.catch(() => undefined);
+    const { driverState, claim, input: send } = driverRef.current;
+    if (driverState === "viewing") await claim();
+    else if (driverState !== "driving") return;
+    await send(input);
+  };
+  const driverRef = useRef(driver);
+  driverRef.current = driver;
+  const sendInputRef = useRef(sendInput);
+  sendInputRef.current = sendInput;
+  const [queueInput] = useState(() =>
+    createRemoteInputQueue(
+      (input) => sendInputRef.current(input),
+      (err) => setActionError(err instanceof Error ? err : new Error(String(err))),
+    ),
+  );
+  const clickPoint = (point: RemoteBrowserPointClickEvent) => {
     return driver.click({
       ...point,
       u: point.u,
@@ -432,10 +470,11 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
         onTogglePointClick={() => setPointClickEnabled((prev) => !prev)}
         onClaim={() => surfaceAction(driver.claim())}
         onRelease={driver.release}
-        onNavigate={(url) => surfaceAction(driver.navigate(url))}
-        onBack={() => surfaceAction(driver.back())}
-        onForward={() => surfaceAction(driver.forward())}
-        onReload={() => surfaceAction(driver.reload())}
+        directInput={directInput}
+        onNavigate={(url) => runPageAction(() => driver.navigate(url))}
+        onBack={() => runPageAction(driver.back)}
+        onForward={() => runPageAction(driver.forward)}
+        onReload={() => runPageAction(driver.reload)}
         onFill={driver.fill}
         onKeypress={driver.keypress}
         onEval={driver.evalJs}
@@ -521,6 +560,7 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
         session={session}
         controls={controls}
         onPointClick={handlePointClick}
+        onInput={directInput && supportsInput ? queueInput : undefined}
         onShowOnComputer={canShowOnComputer ? () => surfaceAction(driver.show()) : undefined}
       />
     </div>

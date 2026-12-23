@@ -22,6 +22,8 @@ import {
   type RemoteBrowserStatus,
   type UseRemoteBrowserResult,
 } from "./useRemoteBrowser";
+import { RemoteBrowserKeyboard } from "./RemoteBrowserKeyboard";
+import type { RemoteInput } from "./remoteInputQueue";
 import { userFacingError } from "./userFacingError";
 
 export const BROWSER_FOCUS_RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
@@ -213,6 +215,8 @@ export interface RemoteBrowserProps {
   refusal?: RemoteInputRefusal | null;
   onRefusal?: (refusal: RemoteInputRefusal) => void;
   onClearRefusal?: () => void;
+  /** Wheel and keyboard input for the page; omitted where the host or the device has none. */
+  onInput?: (input: RemoteInput) => void;
   /** Present when the host can bring a hidden page forward: the paused-while-hidden state then
    * offers it as its primary action. */
   onShowOnComputer?: () => void;
@@ -247,6 +251,7 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
   refusal: propRefusal,
   onRefusal,
   onClearRefusal,
+  onInput,
   onShowOnComputer,
 }) => {
   const {
@@ -259,6 +264,8 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
     confirmPresented,
     sendAck,
   } = session;
+  // Typing goes straight to the page only in a desktop tab, where "your computer" is this one.
+  const hostName = onInput ? "that computer" : "your computer";
   const showAction = status === "paused" && browserState?.pauseReason === "hidden" && onShowOnComputer ? (
     <button
       type="button"
@@ -266,7 +273,7 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
       onClick={onShowOnComputer}
       className={`pointer-events-auto min-h-11 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 ${BROWSER_FOCUS_RING}`}
     >
-      Show on computer
+      {onInput ? "Show on that computer" : "Show on computer"}
     </button>
   ) : null;
 
@@ -285,6 +292,7 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
   const suppressClickRef = useRef(false);
   const reconnectButtonRef = useRef<HTMLButtonElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const keyboardRef = useRef<HTMLTextAreaElement>(null);
   const displayedFrameRef = useRef<DecodedBrowserFrame | null>(null);
   displayedFrameRef.current = displayedFrame;
   const framesByUrlRef = useRef<Map<string, DecodedBrowserFrame>>(new Map());
@@ -345,7 +353,8 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
   }, []);
 
   useEffect(() => {
-    if (status === "closed") reconnectButtonRef.current?.focus();
+    // Only when nothing else has the keyboard: the owner may be typing in another pane.
+    if (status === "closed" && document.activeElement === document.body) reconnectButtonRef.current?.focus();
   }, [status]);
 
   useEffect(() => {
@@ -438,7 +447,26 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
     if (e.touches.length === 0) gestureRef.current = null;
   };
 
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (status === "closed" || !onInput || !displayedFrame || !viewportRef.current) return;
+    const rect = viewportRef.current.getBoundingClientRect();
+    const point = resolveViewportClickParams(
+      e.clientX - rect.left,
+      e.clientY - rect.top,
+      rect.width,
+      rect.height,
+      displayedFrame,
+      displayedFrame.seq,
+    );
+    if (!point) return;
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? rect.height : 1;
+    onInput({ command: "scroll", u: point.u, v: point.v, deltaX: e.deltaX * unit, deltaY: e.deltaY * unit });
+  };
+
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    // The Reconnect overlay sits inside the viewport; the last frame under it takes no input.
+    if (status === "closed") return;
+    keyboardRef.current?.focus({ preventScroll: true });
     if (suppressClickRef.current) {
       suppressClickRef.current = false;
       return;
@@ -594,6 +622,7 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
         data-zoom-scale={zoom.scale}
         className={`relative flex-1 w-full h-full flex items-center justify-center overflow-hidden ${coarsePointer ? "touch-none" : "touch-manipulation"} [@media(pointer:fine)]:cursor-crosshair`}
         onClick={handleViewportClick}
+        onWheel={handleWheel}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
@@ -625,13 +654,21 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
             {status === "paused" && (
               <>
                 <span>
-                  {browserState?.pauseReason === "hidden" ? "Paused while the page is hidden on your computer" : "Paused"}
+                  {browserState?.pauseReason === "hidden" ? `Paused while the page is hidden on ${hostName}` : "Paused"}
                 </span>
                 {showAction ? <span className="mt-3">{showAction}</span> : null}
               </>
             )}
             {/* closed is told by the overlay below; a second line here would sit under its copy */}
           </div>
+        )}
+
+        {onInput && (
+          <RemoteBrowserKeyboard
+            ref={keyboardRef}
+            onText={(text) => onInput({ command: "insertText", text })}
+            onKey={(key) => onInput({ command: "keypress", key, repeat: 1 })}
+          />
         )}
 
         {tapMarker && (
@@ -664,7 +701,7 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
             role="status"
             className="absolute top-2 right-2 px-2 py-1 bg-chat-surface-raised text-status-warning border border-chat-border text-xs rounded font-medium pointer-events-none"
           >
-            {browserState?.pauseReason === "hidden" ? "Paused while hidden on your computer" : "Paused"}
+            {browserState?.pauseReason === "hidden" ? `Paused while hidden on ${hostName}` : "Paused"}
           </div>
         )}
         {status === "paused" && imageUrl && showAction ? (

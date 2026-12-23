@@ -695,7 +695,30 @@ impl BrowserRemoteService {
                     qp.lock().remove(&b_id);
                 });
 
-                let source = snapshot_source_holder.read().clone();
+                let webview_source = snapshot_source_holder.read().clone();
+                #[cfg(all(
+                    feature = "desktop",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                ))]
+                let engine_source = crate::browser::agent::cef_backend::EngineSnapshotSource {
+                    browser_id: &browser_id_clone,
+                };
+                #[cfg(all(
+                    feature = "desktop",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                ))]
+                // A Chromium tab paints outside the webview its label names.
+                let source: &dyn crate::browser::snapshot_source::BrowserSnapshotSource =
+                    if crate::browser::agent::page::is_engine_tab(&browser_id_clone) {
+                        &engine_source
+                    } else {
+                        &*webview_source
+                    };
+                #[cfg(not(all(
+                    feature = "desktop",
+                    any(target_os = "windows", target_os = "macos", target_os = "linux")
+                )))]
+                let source = &*webview_source;
                 let snapshot_res = source
                     .take_snapshot_coordinated(
                         &state.webview_label,

@@ -306,6 +306,16 @@ async fn test_browser_websocket_full_lifecycle_and_reconnection() {
         .await
         .expect("Send heartbeat");
 
+    // The first heartbeat tells the viewer which page it is on.
+    let page_state = ws_stream
+        .next()
+        .await
+        .expect("Receive page state")
+        .expect("Valid frame");
+    let page_json: serde_json::Value =
+        serde_json::from_str(&page_state.into_text().unwrap()).unwrap();
+    assert_eq!(page_json["type"], "browserState");
+
     let hb_reply = ws_stream
         .next()
         .await

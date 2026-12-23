@@ -398,7 +398,7 @@ fn unix_now_secs() -> u64 {
 }
 
 /// A ticket may only name a socket route on this gateway.
-fn valid_socket_target(target: &str) -> bool {
+pub(crate) fn valid_socket_target(target: &str) -> bool {
     target == "/api/v1/events"
         || target.strip_prefix("/api/v1/terminal/").is_some_and(|id| {
             !id.is_empty()
