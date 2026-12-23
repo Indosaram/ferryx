@@ -1283,7 +1283,14 @@ mod tests {
         assert!(tear_down(encoder, deadline, Duration::ZERO, &PARKED).is_none());
         assert_eq!(
             log.iter().collect::<Vec<_>>(),
-            ["waiting", "event", "waiting", "event", "shut down", "released"]
+            [
+                "waiting",
+                "event",
+                "waiting",
+                "event",
+                "shut down",
+                "released"
+            ]
         );
     }
 
@@ -1336,7 +1343,11 @@ mod tests {
                 .expect("a busy encoder must be parked");
             parked.join().unwrap();
             let log: Vec<_> = log.try_iter().collect();
-            assert_eq!(log.ends_with(&["shut down", "released"]), released, "{log:?}");
+            assert_eq!(
+                log.ends_with(&["shut down", "released"]),
+                released,
+                "{log:?}"
+            );
             assert_eq!(PARKED.load(Ordering::Acquire), usize::from(!released));
         }
     }
@@ -1481,9 +1492,14 @@ mod tests {
             slowest = slowest.max(took);
             println!("cycle {cycle}: {submitted} frames, teardown {took:?}");
         }
-        println!("{busy_drops} of {CYCLES} drops had frames in flight; slowest teardown {slowest:?}");
+        println!(
+            "{busy_drops} of {CYCLES} drops had frames in flight; slowest teardown {slowest:?}"
+        );
         assert!(busy_drops > 0, "no drop hit a frame in flight");
         assert_eq!(PARKED.load(Ordering::Acquire), 0, "encoders were parked");
-        assert!(slowest < Duration::from_secs(1), "slowest teardown {slowest:?}");
+        assert!(
+            slowest < Duration::from_secs(1),
+            "slowest teardown {slowest:?}"
+        );
     }
 }
