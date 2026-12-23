@@ -411,6 +411,8 @@ describe("SupervisorChatSurface", () => {
     ["an empty identity list", { harnesses: [syncHarness({ enabled: false, error: "IDENTITIES_EMPTY: none" })] }, [], "mhc has memory here but lists none to sync."],
     ["a missing harness", { harnesses: [syncHarness({ enabled: false, error: "NOT_INSTALLED: none" })] }, [], "mhc is not installed on this computer."],
     ["any other failure", { harnesses: [syncHarness({ enabled: false, error: "MHC_FAILED: exited with 1" })] }, [], "mhc memory is not syncing."],
+    ["a missing harness whose memory the group has", { harnesses: [syncHarness({ harness: "codex", enabled: false, error: "NOT_INSTALLED: none" })] }, [syncIdentity({ harness: "codex", identityKey: "codex" })], "Codex is not installed on this computer."],
+    ["memory in another folder", { harnesses: [syncHarness({ harness: "claude_code", enabled: false, error: "UNSUPPORTED_PATH: moved" })] }, [], "Claude Code keeps its memory in a folder that does not sync."],
     ["an offline holder", { holderOffline: true }, [], "Waiting: the supervisor's computer is offline."],
     ["an outdated holder", { holderOutdated: "mach-holder" }, [], "Update Ferryx on the supervisor's computer to sync memory."],
     ["a closed store", { storeError: { code: "STORAGE", message: "locked" } }, [], "Memory could not be opened on this computer, so it does not sync."],
@@ -437,6 +439,31 @@ describe("SupervisorChatSurface", () => {
     }
     expect(lines[1]).toHaveTextContent("Synced");
     expect(lines[2]).toHaveTextContent("Could not be synced");
+  });
+
+  it("names what a Claude Code project needs", async () => {
+    const identityErrors = { long: "INDEX_OVER_CAP: long", twice: "OTHER_CHECKOUT: two", odd: "UNSUPPORTED_PATH: odd" };
+    await openMemoryWith(memorySync({ harnesses: [syncHarness({ harness: "claude_code", identityErrors })] }));
+    expect(screen.getByTestId("memory-sync")).toHaveAttribute("open");
+    const lines = screen.getAllByTestId("memory-sync-identity").map((line) => line.textContent);
+    expect(lines).toEqual([
+      "long · Claude CodeMEMORY.md is too long: a session reads only its first 200 lines or 25 KB",
+      "twice · Claude CodeAnother checkout of this project keeps its own memory, which does not sync",
+      "odd · Claude CodeNot synced: its memory folder on this computer is not known",
+    ]);
+  });
+
+  it("does not call for attention over harnesses that are not used or cannot sync", async () => {
+    const off = (harness: string, error: string) => syncHarness({ harness, enabled: false, error, identities: [] });
+    const claude = syncHarness({ harness: "claude_code", identityErrors: { odd: "UNSUPPORTED_PATH: odd" } });
+    const harnesses = [syncHarness(), claude, off("codex", "NO_MEMORY: none"), off("opencode", "UNSUPPORTED: no"), off("cursor", "UNSUPPORTED: no")];
+    await openMemoryWith(memorySync({ harnesses }, [syncIdentity()]));
+    expect(screen.getByTestId("memory-sync")).not.toHaveAttribute("open");
+    expect(screen.queryByTestId("memory-sync-problem")).toBeNull();
+    expect(screen.getAllByTestId("memory-sync-absence").map((line) => line.textContent)).toEqual([
+      "Codex keeps no memory on this computer.",
+      "Memory of OpenCode, Cursor is not synced.",
+    ]);
   });
 
   it("says what waits for a project this computer does not have and what was not checked yet", async () => {
