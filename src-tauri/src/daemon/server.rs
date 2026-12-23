@@ -5140,7 +5140,8 @@ fn legacy_routed_request_session_id(request: &DaemonRequest) -> Option<&str> {
         DaemonRequest::RetryPairedSession {
             backend_session_id, ..
         }
-        | DaemonRequest::PairedRecoveryOutcome { backend_session_id } => {
+        | DaemonRequest::PairedRecoveryOutcome { backend_session_id }
+        | DaemonRequest::PairedLoadHistory { backend_session_id } => {
             Some(backend_session_id.as_str())
         }
         _ => None,
@@ -11500,7 +11501,8 @@ impl DaemonServer {
                 // reports `owner_unavailable` for every retained pane and they never recover. The
                 // successor still loads the stored descriptor, so ownership is the only test.
                 Ok(ref request @ (DaemonRequest::RetryPairedSession { ref backend_session_id, .. }
-                    | DaemonRequest::PairedRecoveryOutcome { ref backend_session_id }))
+                    | DaemonRequest::PairedRecoveryOutcome { ref backend_session_id }
+                    | DaemonRequest::PairedLoadHistory { ref backend_session_id }))
                     if self.session_router.find_legacy_peer_for_session(backend_session_id).is_some() =>
                 {
                     let peer = self.session_router.find_legacy_peer_for_session(backend_session_id)
@@ -11520,6 +11522,12 @@ impl DaemonServer {
                             affirmative_exit: result.affirmative_exit,
                             blocked_code: result.blocked_code,
                         },
+                        Err(code) => daemon_error(code),
+                    }
+                }
+                Ok(DaemonRequest::PairedLoadHistory { backend_session_id }) => {
+                    match self.terminal_service.paired().load_history(&backend_session_id).await {
+                        Ok(()) => DaemonResponse::PairedHistoryRequested,
                         Err(code) => daemon_error(code),
                     }
                 }

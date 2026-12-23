@@ -1317,6 +1317,15 @@ export async function pairedTerminalReattach(descriptor: {
   return invokeCommand<string>("cmd_paired_terminal_reattach", { descriptor });
 }
 
+/**
+ * Fetches the older history a paired host held back at attach. Other sessions have nothing held
+ * back, so nothing is sent for them.
+ */
+export async function loadPairedHistory(backendSessionId: string): Promise<void> {
+  if (!backendSessionId.startsWith("daemon-session:")) return;
+  await invokeCommand<void>("cmd_paired_load_history", { backendSessionId });
+}
+
 export async function retryPairedSession(request: {
   backendSessionId: string;
   daemonEpoch: string;

@@ -36,7 +36,8 @@ const nativeQaReceipts = await import("../lib/nativeQaReceipts");
 import type { TerminalSession } from "../lib/types";
 
 const tauriInvoke = vi.fn<(cmd: string, args?: any) => Promise<any>>(async () => undefined);
-const tauriIsTauri = vi.fn(() => true);
+// Read while the imports above run: the remote host store checks the runtime as it loads.
+const tauriIsTauri = vi.hoisted(() => vi.fn(() => true));
 const tauriListen = vi.fn<(event?: string, handler?: any) => Promise<any>>(async () => () => undefined);
 
 const tauriCoreMocks = {

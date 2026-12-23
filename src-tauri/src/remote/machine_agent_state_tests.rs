@@ -179,6 +179,114 @@ async fn register_workspace(
     .map_err(|e| anyhow::anyhow!("{e:?}"))
 }
 
+/// Through a real relay and host: attach carries the newest tail, and the rest crosses the wire
+/// only once this side asks for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn older_history_crosses_the_relay_only_when_asked_for() {
+    let root = tempfile::tempdir().unwrap();
+    let host_root = root.path().join("remote-workspace");
+    std::fs::create_dir_all(&host_root).unwrap();
+    let host_root = std::fs::canonicalize(&host_root).unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let host_view = fixture.pair().await.unwrap();
+    let workspace_id = register_workspace(&fixture.host_state, &host_root)
+        .await
+        .unwrap();
+    let client = MachineClient::new();
+    let created = client
+        .execute(
+            &fixture.paired_service,
+            OperationRequest {
+                host_id: host_view.host_id.clone(),
+                generation: host_view.generation,
+                operation: Operation::CreateSession {
+                    request: m::CreateSessionRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        workspace_id,
+                        worktree: None,
+                        worktree_path: None,
+                        cols: 80,
+                        rows: 24,
+                        inherit_from_session_id: None,
+                        cwd_relative: None,
+                        startup: m::Startup::Shell,
+                        shell: None,
+                    },
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let OperationResult::CreateSession(session) = created.result else {
+        panic!("expected a created session");
+    };
+    let target = session.target.clone();
+    let line = |index: usize| format!("HISTORY_{index:05}_{}\r\n", "z".repeat(700));
+    let host_hub = fixture.host.terminal_service().output_hub();
+    for index in 0..4000 {
+        host_hub
+            .publish(&target.session_id, line(index).into_bytes())
+            .unwrap();
+    }
+
+    let hub = Arc::new(TerminalOutputHub::for_daemon());
+    let mut proxy = Proxy::new(
+        Descriptor {
+            host_id: host_view.host_id.clone(),
+            generation: host_view.generation,
+            target,
+            after_sequence: None,
+        },
+        hub.clone(),
+    )
+    .unwrap();
+    let mut output = hub
+        .subscribe_with_sequence(proxy.id(), None)
+        .unwrap()
+        .receiver;
+    proxy
+        .reattach(&client, &fixture.paired_service)
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    let mut receive_until = async |proxy: &mut Proxy, needle: &[u8]| {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let from = received.len();
+            loop {
+                while let Ok(chunk) = output.try_recv() {
+                    received.extend_from_slice(&chunk.bytes);
+                }
+                if memchr::memmem::find(&received[from..], needle).is_some() {
+                    return received[from..].to_vec();
+                }
+                proxy.receive().await.unwrap();
+            }
+        })
+        .await
+        .expect("bounded receive")
+    };
+    let tail = receive_until(&mut proxy, line(3999).as_bytes()).await;
+    assert!(memchr::memmem::find(&tail, line(0).as_bytes()).is_none());
+    assert!(tail.len() <= crate::terminal::machine_output::MACHINE_OUTPUT_BYTES);
+
+    proxy.load_history().await.unwrap();
+    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    let rebuilt = receive_until(&mut proxy, marker).await;
+    for index in [0, 1999, 3999] {
+        assert!(
+            memchr::memmem::find(&rebuilt, line(index).as_bytes()).is_some(),
+            "line {index} missing after the history landed"
+        );
+    }
+    eprintln!(
+        "attach_bytes={} history_bytes={}",
+        tail.len(),
+        rebuilt.len()
+    );
+    drop(proxy);
+    fixture.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_ignores_unrelated() {
     let root = tempfile::tempdir().unwrap();

@@ -161,6 +161,7 @@ enum Command {
     Write(u64, Vec<u8>, Reply),
     Resize(u64, u16, u16, Reply),
     AcknowledgeOutcome(Reply),
+    LoadHistory(Reply),
     Interrupt(u64, Option<String>, Reply),
     Rearm(Reply),
     RetryOwned {
@@ -1378,6 +1379,9 @@ impl Runtime {
                             let gen = if g == 0 { proxy.controller().unwrap_or(Epoch(0)) } else { Epoch(g) };
                             let _ = reply.send(proxy.resize(gen, cols, rows).await.map_err(|e| e.code));
                         }
+                        Some(Command::LoadHistory(reply)) => {
+                            let _ = reply.send(proxy.load_history().await.map_err(|e| e.code));
+                        }
                         Some(Command::AcknowledgeOutcome(reply)) => {
                             let generation = proxy.controller().unwrap_or(Epoch(0));
                             let _ = reply.send(proxy.acknowledge_agent_outcome(generation).await.map_err(|e| e.code));
@@ -1544,7 +1548,7 @@ impl Runtime {
                                             break Err(crate::paired_host::client::ClientError::local("HOST_UNAVAILABLE"));
                                         },
                                         command = receiver.recv() => match command {
-                                            Some(Command::Write(_, _, reply)) | Some(Command::Interrupt(_, _, reply)) | Some(Command::AcknowledgeOutcome(reply)) => {
+                                            Some(Command::Write(_, _, reply)) | Some(Command::Interrupt(_, _, reply)) | Some(Command::AcknowledgeOutcome(reply)) | Some(Command::LoadHistory(reply)) => {
                                                 let _ = reply.send(Err("PAIRED_NOT_SENT".into()));
                                             }
                                             Some(Command::Resize(generation, cols, rows, reply)) => {
@@ -1831,6 +1835,15 @@ impl Runtime {
         self.operation(id, move |reply| {
             Command::Resize(generation, cols, rows, reply)
         })
+    }
+    /// Fetches the history the host held back at attach; the session is rebuilt when it lands.
+    pub async fn load_history(&self, id: &str) -> Result<(), String> {
+        let (reply, result) = oneshot::channel();
+        self.sender(id)?
+            .send(Command::LoadHistory(reply))
+            .await
+            .map_err(|_| "HOST_UNAVAILABLE".to_string())?;
+        result.await.map_err(|_| "HOST_UNAVAILABLE".to_string())?
     }
     pub fn acknowledge_agent_outcome(
         &self,
