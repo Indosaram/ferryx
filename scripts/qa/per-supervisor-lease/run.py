@@ -12,6 +12,10 @@ host plays which machine:
     b  work group, hosts the bot `work`             d  syncs with no group at first, joins home late
     w  optional: a Windows machine of the home group with core.autocrlf=true
 
+omarchy.json plays all but w on one Linux host. three-hosts.json puts b on this Mac and w on Windows;
+set each BINARY with --set. A Mac or Windows daemon must be built with the feature local-split-qa:
+the port of its gateway is fixed otherwise, and the owner's daemon has it.
+
 Exit 0: every step held. 1: a step failed. 3: none failed and some did not run. Nothing of the
 hosts' owner is used: see agent.py for the isolation and rig.py for the relay and the account.
 """
