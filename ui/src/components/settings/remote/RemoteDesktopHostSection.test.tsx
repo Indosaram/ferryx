@@ -283,24 +283,37 @@ describe("RemoteDesktopHostSection microphone", () => {
     expect(screen.getByRole("button", { name: "Install" })).toBeEnabled();
   });
 
+  const SUBTITLE = "Viewers can talk into this machine's apps through Ferryx Microphone.";
+  const STORE = "Host microphone needs the standalone Ferryx installer";
+  const NO_DRIVER = "This Ferryx build does not include the virtual microphone driver";
+  const OUTDATED = "Update the Ferryx background service to enable host microphone settings";
+
   it.each([
-    ["on a Store install", "notInstalled", "Host microphone needs the standalone Ferryx installer"],
-    ["in a build without a signed driver", "unsupported", "This Ferryx build does not include the virtual microphone driver"],
-  ] as const)("offers no installer %s and shows why", async (_case, sink, notice) => {
+    ["a Store install once a driver ships", false, "notInstalled", STORE, false, STORE, true],
+    ["a Store install without a driver", false, "unsupported", STORE, false, NO_DRIVER, false],
+    ["a Windows build without a driver", false, "unsupported", NO_DRIVER, false, NO_DRIVER, false],
+    ["an outdated background service", false, "unsupported", OUTDATED, true, OUTDATED, true],
+    ["a Linux host without a microphone", false, "unsupported", null, false, null, true],
+    ["a ready Linux host", false, "ready", null, false, null, true],
+    ["a macOS build without a driver", true, "unsupported", NO_DRIVER, false, NO_DRIVER, true],
+    ["a macOS host with a driver to install", true, "notInstalled", null, false, null, true],
+  ] as const)("words the card truthfully on %s", async (_case, mac, sink, notice, daemonOutdated, shown, subtitle) => {
+    macHost.value = mac;
     serveHost({
       ...baseState,
       enabled: true,
       running: true,
-      mic: { ...readyMic, sink, installedVersion: null, bundledVersion: null, installable: false, notice },
+      mic: { ...readyMic, sink, installedVersion: null, installable: false, notice, daemonOutdated },
     });
     render(<RemoteDesktopHostSection />);
-    expect(await screen.findByTestId("rd-host-mic-notice")).toHaveTextContent(notice);
-    // A host without a virtual microphone shows the reason alone.
+    await screen.findByRole("switch", { name: "Allow microphone" });
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Allow remote desktop" })).toBeChecked());
+    expect(screen.queryByTestId("rd-host-mic-notice")?.textContent ?? null).toBe(shown);
+    expect(screen.queryByText(SUBTITLE) !== null).toBe(subtitle);
     expect(screen.queryByTestId("rd-host-mic-sink")?.getAttribute("data-sink") ?? null).toBe(
-      sink === "unsupported" ? null : sink,
+      sink === "unsupported" && notice ? null : sink,
     );
     expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Uninstall" })).toBeNull();
   });
 
   it("asks before a macOS driver change, and Cancel changes nothing", async () => {
