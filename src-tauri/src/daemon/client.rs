@@ -13799,6 +13799,9 @@ mod forwarded_timeout_tests {
                 request: Box::new(turn),
             },
         };
-        assert_eq!(request_timeout(&forwarded), SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT);
+        assert_eq!(
+            request_timeout(&forwarded),
+            SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT
+        );
     }
 }

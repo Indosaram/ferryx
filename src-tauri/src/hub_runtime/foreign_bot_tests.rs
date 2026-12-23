@@ -191,8 +191,11 @@ async fn a_recovery_card_answer_for_a_bot_held_elsewhere_reaches_its_holder() {
             session_id: "session".into(),
             prompt_id: format!("{}1", ferryx_hub::supervisor::recovery::CARD_PREFIX),
             screen_revision: "r1".into(),
-            option_index: 1,
-            request_id: "request".into(),
+            answer: crate::remote::reference_chat::types::ReferencePromptAnswer {
+                option_index: Some(1),
+                ..Default::default()
+            },
+            request_id: Some("request".into()),
         },
         host_id: None,
         supervisor_fence: None,
