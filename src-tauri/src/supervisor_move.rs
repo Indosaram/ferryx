@@ -1566,6 +1566,7 @@ mod tests {
             account_machine_count: Some(2),
             reason_code: Some("LEASE_HELD".into()),
             lease_capable_machines: None,
+            account_lease_machines: None,
             released: None,
             no_holder: None,
         }

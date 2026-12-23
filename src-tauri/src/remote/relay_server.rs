@@ -1030,18 +1030,24 @@ fn lease_quarantine_end(started_at: u64) -> u64 {
 /// days still counts; a relay restart forgets every contact until each machine speaks again.
 pub const LEASE_CONTACT_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Machines that spoke the lease protocol to this relay, keyed by account, supervisor bot and
-/// relay machine id, with the relay-clock time of their last enrolled lease request for that
-/// bot. In memory only.
+/// Machines that spoke the lease protocol to this relay. In memory only.
 #[derive(Default)]
-struct LeaseContacts(Mutex<HashMap<(String, String, String), u64>>);
+struct LeaseContacts {
+    /// Keyed by account, supervisor bot and relay machine id: the relay-clock time of the
+    /// machine's last enrolled lease request for that bot.
+    bots: Mutex<HashMap<(String, String, String), u64>>,
+    /// Keyed by account and relay machine id: the machine's last enrolled lease or bot registry
+    /// request. Speaking the protocol is about the machine, which may run any bot or none; every
+    /// daemon with bots reports what it hosts when its relay session opens.
+    machines: Mutex<HashMap<(String, String), u64>>,
+}
 
 impl LeaseContacts {
     /// Records `machine_id`'s lease request for bot `supervisor_id` at `now` and returns the
     /// machines seen for that bot of the account within [`LEASE_CONTACT_WINDOW_SECS`], sorted;
     /// contacts past the window are dropped.
     fn note(&self, user_id: &str, supervisor_id: &str, machine_id: &str, now: u64) -> Vec<String> {
-        let mut contacts = self.0.lock();
+        let mut contacts = self.bots.lock();
         contacts.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
         let seen = contacts
             .entry((
@@ -1055,6 +1061,24 @@ impl LeaseContacts {
             .keys()
             .filter(|(user, bot, _)| user == user_id && bot == supervisor_id)
             .map(|(_, _, machine)| machine.clone())
+            .collect();
+        machines.sort();
+        machines
+    }
+
+    /// Records that `machine_id` spoke at `now` and returns the account's machines that did
+    /// within [`LEASE_CONTACT_WINDOW_SECS`], sorted; contacts past the window are dropped.
+    fn note_machine(&self, user_id: &str, machine_id: &str, now: u64) -> Vec<String> {
+        let mut contacts = self.machines.lock();
+        contacts.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
+        let seen = contacts
+            .entry((user_id.to_owned(), machine_id.to_owned()))
+            .or_insert(now);
+        *seen = (*seen).max(now);
+        let mut machines: Vec<String> = contacts
+            .keys()
+            .filter(|(user, _)| user == user_id)
+            .map(|(_, machine)| machine.clone())
             .collect();
         machines.sort();
         machines
@@ -1080,6 +1104,7 @@ fn lease_ack(request_id: String, outcome: SupervisorLeaseOutcome) -> SupervisorL
         account_machine_count: None,
         reason_code: None,
         lease_capable_machines: None,
+        account_lease_machines: None,
         released: None,
         no_holder: None,
     }
@@ -1270,6 +1295,7 @@ fn primary_lease_step(
     let base = SupervisorLeaseAck {
         account_machine_count: Some(account_machine_count(conn, &user_id)?),
         lease_capable_machines: Some(contacts.note(&user_id, supervisor, machine_id, now)),
+        account_lease_machines: Some(contacts.note_machine(&user_id, machine_id, now)),
         ..lease_ack(
             request.request_id().to_string(),
             SupervisorLeaseOutcome::Refused,
@@ -1564,9 +1590,10 @@ impl RelayState {
             SupervisorBotRequest::SupervisorHolderLookup(_) => true,
             _ => false,
         };
+        let contacts = &self.inner.lease_contacts;
         let result = if read {
             lease::lease_read(&account.data_dir, |conn| {
-                supervisor_bot_step(conn, machine_id, &public_key, request, true, now)
+                supervisor_bot_step(conn, contacts, machine_id, &public_key, request, true, now)
             })
         } else if account.is_read_only() {
             return bot_reason(
@@ -1575,7 +1602,7 @@ impl RelayState {
             );
         } else {
             lease::lease_transaction(&account.data_dir, |tx| {
-                supervisor_bot_step(tx, machine_id, &public_key, request, false, now)
+                supervisor_bot_step(tx, contacts, machine_id, &public_key, request, false, now)
             })
         };
         result.unwrap_or_else(|error| bot_error_ack(request_id, &error))
@@ -1629,6 +1656,7 @@ fn answer_standby_lease(
         let base = SupervisorLeaseAck {
             account_machine_count: Some(account_machine_count(conn, &user_id)?),
             lease_capable_machines: Some(contacts.note(&user_id, supervisor, machine_id, now)),
+            account_lease_machines: Some(contacts.note_machine(&user_id, machine_id, now)),
             ..lease_ack(request_id, SupervisorLeaseOutcome::Refused)
         };
         match request {
@@ -1753,10 +1781,11 @@ fn bot_error_ack(request_id: String, error: &BotError) -> SupervisorBotAck {
 }
 
 /// Answers one bot registry request for the account of the socket's machine on `conn` (the
-/// lease transaction for a change, a plain read connection for a list or holder lookup). Never
-/// records a lease contact: a holder lookup is not a lease request.
+/// lease transaction for a change, a plain read connection for a list or holder lookup). Records
+/// the machine as one that speaks the protocol, never as one that asked for a bot's lease.
 fn supervisor_bot_step(
     conn: &rusqlite::Connection,
+    contacts: &LeaseContacts,
     machine_id: &str,
     public_key: &str,
     request: &SupervisorBotRequest,
@@ -1777,6 +1806,7 @@ fn supervisor_bot_step(
         }
         Err(error) => return Err(error.into()),
     };
+    contacts.note_machine(&user_id, machine_id, now);
     Ok(match request {
         SupervisorBotRequest::SupervisorBotList(list) => {
             if let Some(hosting) = list.hosting.as_deref().filter(|_| !read) {
@@ -19196,6 +19226,11 @@ pub(crate) mod tests {
             "lease contacts are per bot"
         );
         assert_eq!(
+            office.account_lease_machines,
+            Some(vec!["owned-machine".into(), "second-machine".into()]),
+            "the protocol is spoken by the machine, whichever bot it runs"
+        );
+        assert_eq!(
             bot_lease_row(&account, &work).unwrap().holder_machine_id,
             "second-machine"
         );
@@ -19297,6 +19332,11 @@ pub(crate) mod tests {
             query.lease_capable_machines,
             Some(vec!["owned-machine".into()]),
             "the lookup did not add second-machine"
+        );
+        assert_eq!(
+            query.account_lease_machines,
+            Some(vec!["owned-machine".into(), "second-machine".into()]),
+            "a machine that runs no bot still speaks the protocol"
         );
         // A machine of another account sees nothing of this bot.
         let foreign =
