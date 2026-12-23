@@ -96,6 +96,8 @@ What it guarantees, and what it does not:
   what the command needs.
 - Not supported: request signing (AWS SigV4), mTLS, secrets in request bodies, WebSocket to a bound
   host, replies compressed although `identity` was requested, and tools that need a login file.
+- Node reads proxy variables only from 22.21 and 24 on. An older Node connects directly and sends the
+  placeholder, so its request is rejected; use `--base-url` or a newer Node.
 - Redirects are returned to the client, never followed with a credential attached.
 - Ferryx sets no egress policy; traffic to unbound hosts is the provider's to limit.
 
@@ -106,7 +108,15 @@ A timeout exits 124 and an interrupt 130. Both end the command on the box (signa
 
 | Provider | Channel | Live check |
 | --- | --- | --- |
-@@STATUS@@
+| `daytona`, `daytona-alt` | SSH | `daytona`: full run passed. `daytona-alt` is the same adapter on another account and was not run |
+| `freestyle` | SSH | full run passed |
+| `blaxel` | WebSocket, private preview | full run passed, with Node and Python (the image has no `curl`) |
+| `e2b` | WebSocket, private port | full run passed with curl, git and Python; its Node 20.9 cannot use the proxy |
+| `codespaces`, `instabox` | none verified | `create --profile bare` is refused with `BARE_UNSUPPORTED` |
+
+A full run is: sync a workspace in, a streamed model call, a private `git clone` and API calls with
+bound credentials, an exact non-zero exit code, a patch with a changed, a deleted and a new binary
+file, and no machine left behind.
 
 Wire facts measured on 2026-12-23:
 

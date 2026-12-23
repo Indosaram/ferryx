@@ -156,7 +156,7 @@ impl CredentialProxy {
         let mut io = BufReader::new(io);
         // 0x16 opens every TLS handshake and no HTTP request.
         let tls = match io.fill_buf().await {
-            Ok(head) if head.is_empty() => return Ok(()),
+            Ok([]) => return Ok(()),
             Ok(head) => head[0] == 0x16,
             Err(error) => return Err(error.to_string()),
         };

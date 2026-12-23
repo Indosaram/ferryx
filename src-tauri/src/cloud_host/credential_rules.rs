@@ -346,7 +346,7 @@ impl Credential {
         let (value, lifetime) = resolve(&self.spec, self.ttl)
             .await
             .map_err(|error| format!("cannot resolve {}: {error}", self.spec.env))?;
-        if value.len() < MIN_SECRET_LEN || value.bytes().any(|byte| byte < 0x20 || byte > 0x7e) {
+        if value.len() < MIN_SECRET_LEN || value.bytes().any(|byte| !(0x20..=0x7e).contains(&byte)) {
             return Err(format!(
                 "{} is not usable: a value needs at least {MIN_SECRET_LEN} printable ASCII characters",
                 self.spec.env

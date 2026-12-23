@@ -3,7 +3,6 @@
 //! Every one of them goes through [`proxy_tunnel`], which streams output, returns the command's own
 //! exit code and kills it when this side stops. Real credentials never leave this process.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -697,6 +696,8 @@ async fn open_websocket(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     fn cli(words: &[&str]) -> Result<CloudCliCommand, String> {
