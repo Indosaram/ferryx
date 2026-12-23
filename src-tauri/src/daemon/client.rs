@@ -13779,3 +13779,26 @@ mod local_split_transport_tests {
         assert_eq!(resolved, None);
     }
 }
+
+#[cfg(test)]
+mod forwarded_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_request_waits_as_long_as_the_request_it_wraps() {
+        let turn = DaemonRequest::SupervisorChatV1 {
+            op: ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn {
+                thread_id: "t".into(),
+                input: serde_json::from_value(serde_json::json!({ "prompt": "p" })).unwrap(),
+            },
+            supervisor_id: None,
+        };
+        let forwarded = DaemonRequest::SupervisorBots {
+            request: crate::daemon::protocol::SupervisorBotsAction::Forward {
+                supervisor_id: "work".into(),
+                request: Box::new(turn),
+            },
+        };
+        assert_eq!(request_timeout(&forwarded), SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT);
+    }
+}
