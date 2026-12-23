@@ -4849,7 +4849,9 @@ pub mod commands {
             if canvas {
                 let entry = Arc::clone(&entry);
                 crate::ipc::run_blocking(move || {
-                    entry.shared.send_last_picture(entry.runtime.frames_channel());
+                    entry
+                        .shared
+                        .send_last_picture(entry.runtime.frames_channel());
                     Ok(())
                 })
                 .await?;
