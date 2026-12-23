@@ -7,8 +7,9 @@ const phone = { width: 390, height: 844, isMobile: true, hasTouch: true };
 const shots: { name: string; query: string; size: typeof desktop; open?: boolean; click?: string }[] = [
   { name: "desktop-light-default", query: "theme=light", size: desktop },
   { name: "desktop-dark-list", query: "theme=dark", size: desktop, open: true },
-  { name: "desktop-light-confirm", query: "theme=light", size: desktop, open: true, click: 'button[aria-label="Host Work on This computer"]' },
+  { name: "desktop-light-confirm", query: "theme=light", size: desktop, open: true, click: 'button[aria-label="Host Work on this computer"]' },
   { name: "desktop-dark-elsewhere", query: "theme=dark&shown=work", size: desktop },
+  { name: "desktop-light-unreachable", query: "theme=light&shown=work&unreachable=1", size: desktop },
   { name: "desktop-light-idle", query: "theme=light&shown=release", size: desktop },
   { name: "desktop-dark-only-default", query: "theme=dark&bots=one", size: desktop },
   { name: "phone-light-long-name", query: "surface=phone&theme=light&shown=release", size: phone },

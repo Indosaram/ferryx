@@ -1,5 +1,5 @@
 // Visual QA for the supervisor bot switcher: the real desktop host and phone home over a fake
-// backend. `?surface=desktop|phone&theme=light|dark&bots=many|one&shown=<id>`.
+// backend. `?surface=desktop|phone&theme=light|dark&bots=many|one&shown=<id>&unreachable=1`.
 import React from "react";
 import ReactDOM from "react-dom/client";
 
@@ -75,7 +75,11 @@ const actions: PanelActions = {
 function sourcesFor(botId: string): DesktopBotSources {
   return {
     store: createSupervisorStore(botId),
-    load: async () => panelSnapshotFixture,
+    // The other machine stops answering after nothing was read from it.
+    load: async () => {
+      if (botId !== "default" && params.has("unreachable")) throw { code: "SUPERVISOR_HOLDER_UNREACHABLE", message: "" };
+      return panelSnapshotFixture;
+    },
     subscribe: async () => () => undefined,
     actionsFor: () => actions,
     triagePortFor: () => null,
