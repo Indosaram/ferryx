@@ -596,7 +596,8 @@ impl SandboxProvider for BlaxelProvider {
         }
         let created: Preview = parse_json(&created.body, "open_tunnel")?;
 
-        let expires_at = time::OffsetDateTime::now_utc() + time::Duration::seconds(MAX_TTL_SECONDS as i64);
+        let expires_at =
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(MAX_TTL_SECONDS as i64);
         let expires_at = expires_at
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|error| config("token_expiry", &error.to_string()))?;

@@ -128,7 +128,8 @@ impl CredentialProxy {
         credentials: Vec<Arc<Credential>>,
         client: reqwest::Client,
     ) -> Result<Arc<Self>, String> {
-        let ca = SessionCa::new().map_err(|error| format!("cannot create the run's CA: {error}"))?;
+        let ca =
+            SessionCa::new().map_err(|error| format!("cannot create the run's CA: {error}"))?;
         Ok(Arc::new(Self {
             credentials,
             ca,
@@ -168,7 +169,10 @@ impl CredentialProxy {
         });
         if tls {
             let acceptor = tokio_rustls::TlsAcceptor::from(self.ca.server_config(host)?);
-            let stream = acceptor.accept(io).await.map_err(|error| error.to_string())?;
+            let stream = acceptor
+                .accept(io)
+                .await
+                .map_err(|error| error.to_string())?;
             self.serve_http(target, stream).await
         } else {
             self.serve_http(target, io).await
@@ -232,7 +236,10 @@ impl CredentialProxy {
             headers.remove(name);
         }
         // Redaction only sees plain bytes.
-        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
         let path = parts
             .uri
             .path_and_query()
@@ -306,8 +313,7 @@ impl CredentialProxy {
                 if done || !wanted {
                     continue;
                 }
-                let (secret, generation) =
-                    credential.value(rejected.get(&index).copied()).await?;
+                let (secret, generation) = credential.value(rejected.get(&index).copied()).await?;
                 place(how, &credential.placeholder, &secret, path, headers)?;
                 used.push((index, generation));
             }
@@ -518,7 +524,10 @@ impl Redactor {
                     }
                 }
                 for form in forms {
-                    patterns.push((form.into_bytes(), credential.placeholder.clone().into_bytes()));
+                    patterns.push((
+                        form.into_bytes(),
+                        credential.placeholder.clone().into_bytes(),
+                    ));
                 }
             }
         }
@@ -542,8 +551,10 @@ impl Redactor {
         while at < data.len() {
             let rest = &data[at..];
             if self.starts[usize::from(rest[0])] {
-                if let Some((form, with)) =
-                    self.patterns.iter().find(|(form, _)| rest.starts_with(form))
+                if let Some((form, with)) = self
+                    .patterns
+                    .iter()
+                    .find(|(form, _)| rest.starts_with(form))
                 {
                     out.extend_from_slice(with);
                     at += form.len();
@@ -616,7 +627,11 @@ mod tests {
             let name: HeaderName = name.parse().unwrap();
             let proxy = CredentialProxy::new(vec![credential.clone()], Default::default()).unwrap();
             let sent = sent.replace("{}", &credential.placeholder);
-            for (given, wanted) in [(Some(sent.as_str()), expected), (None, expected), (Some("mine"), "mine")] {
+            for (given, wanted) in [
+                (Some(sent.as_str()), expected),
+                (None, expected),
+                (Some("mine"), "mine"),
+            ] {
                 let mut request = ("/".to_string(), HeaderMap::new());
                 if let Some(given) = given {
                     request.1.insert(name.clone(), given.parse().unwrap());
@@ -651,7 +666,10 @@ mod tests {
         let query = credential("T@h.example:query:key");
         let proxy = CredentialProxy::new(vec![query.clone()], Default::default()).unwrap();
         for (path, wanted) in [
-            (format!("/a?x=1&key={}", query.placeholder), "/a?x=1&key=real%2Bsecret%2Fvalue"),
+            (
+                format!("/a?x=1&key={}", query.placeholder),
+                "/a?x=1&key=real%2Bsecret%2Fvalue",
+            ),
             ("/a?x=1".to_string(), "/a?x=1&key=real%2Bsecret%2Fvalue"),
             ("/a?key=mine".to_string(), "/a?key=mine"),
         ] {

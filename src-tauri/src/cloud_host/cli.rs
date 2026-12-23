@@ -1474,7 +1474,7 @@ async fn acquire_box(
     };
     let pid = owner_pid.unwrap_or_else(std::process::id);
 
-    if let Ok(mut current) = catalog.load().await {
+    if let Ok(current) = catalog.load().await {
         let ready_names: Vec<String> = current
             .rows
             .iter()
@@ -4469,13 +4469,34 @@ mod tests {
             })
         );
         assert!(matches!(
-            parse(&["ferryx-cli", "cloud", "create", "--provider", "e2b", "--name", "b", "--profile", "bare"]),
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "create",
+                "--provider",
+                "e2b",
+                "--name",
+                "b",
+                "--profile",
+                "bare"
+            ]),
             Ok(CloudCliCommand::Create {
                 profile: Profile::Bare,
                 ..
             })
         ));
-        assert!(parse(&["ferryx-cli", "cloud", "create", "--provider", "e2b", "--name", "b", "--profile", "x"]).is_err());
+        assert!(parse(&[
+            "ferryx-cli",
+            "cloud",
+            "create",
+            "--provider",
+            "e2b",
+            "--name",
+            "b",
+            "--profile",
+            "x"
+        ])
+        .is_err());
         assert_eq!(
             parse(&[
                 "ferryx-cli",
@@ -4576,6 +4597,7 @@ mod tests {
                 name: "box-1".into(),
                 argv: vec!["uname".into(), "-a".into()],
                 timeout_secs: EXEC_TIMEOUT_SECONDS,
+                proxy: run::ProxyOptions::default(),
             })
         );
         // Without `--` there is no way to tell the remote argv from this parser's own flags.
@@ -4599,6 +4621,7 @@ mod tests {
             name: "box-1".into(),
             argv: vec!["make".into()],
             timeout_secs: 7_200,
+            proxy: run::ProxyOptions::default(),
         };
         assert_eq!(parse(&args), Ok(expected));
         // `mhc` keeps refusing every option before `--`.
@@ -5240,7 +5263,11 @@ mod housekeeping_tests {
         )
         .await
         .expect_err("verify_bare failed");
-        assert!(failure.detail.starts_with("verify_bare"), "{}", failure.detail);
+        assert!(
+            failure.detail.starts_with("verify_bare"),
+            "{}",
+            failure.detail
+        );
         assert_eq!(
             steps.reached(),
             vec![
@@ -5249,7 +5276,10 @@ mod housekeeping_tests {
                 CreateStep::VerifyBare
             ]
         );
-        assert!(provider.live_ids().is_empty(), "the bare machine is still billing");
+        assert!(
+            provider.live_ids().is_empty(),
+            "the bare machine is still billing"
+        );
     }
 
     /// Every step a relay create runs, in order, so a step added to `run_steps` without a case

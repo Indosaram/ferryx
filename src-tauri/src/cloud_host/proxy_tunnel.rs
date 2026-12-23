@@ -234,7 +234,10 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, Strin
         return Err("the box sent an oversized frame".into());
     }
     let mut payload = vec![0u8; size];
-    reader.read_exact(&mut payload).await.map_err(|_| "the box closed the tunnel")?;
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|_| "the box closed the tunnel")?;
     Ok(Frame {
         kind,
         stream,
@@ -389,7 +392,9 @@ where
             }
             () = &mut silence => return Err("the box stopped answering".into()),
         };
-        silence.as_mut().reset(tokio::time::Instant::now() + SILENCE);
+        silence
+            .as_mut()
+            .reset(tokio::time::Instant::now() + SILENCE);
         match frame.kind {
             OPEN => {
                 #[derive(serde::Deserialize)]
@@ -417,7 +422,13 @@ where
                 }
                 let inbox = Inbox::register(&peers, frame.stream, &link);
                 let host = open.host.to_ascii_lowercase();
-                tasks.spawn(serve_stream(peers.clone(), inbox, proxy.clone(), host, open.port));
+                tasks.spawn(serve_stream(
+                    peers.clone(),
+                    inbox,
+                    proxy.clone(),
+                    host,
+                    open.port,
+                ));
             }
             DATA => {
                 // Data for a stream that just ended is dropped.
@@ -482,9 +493,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// Present a WebSocket of binary messages as one byte stream, kept alive with pings.
-pub fn websocket_stream<S>(
-    socket: tokio_tungstenite::WebSocketStream<S>,
-) -> tokio::io::DuplexStream
+pub fn websocket_stream<S>(socket: tokio_tungstenite::WebSocketStream<S>) -> tokio::io::DuplexStream
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {

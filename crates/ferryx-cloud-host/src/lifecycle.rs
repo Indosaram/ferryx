@@ -330,7 +330,16 @@ pub async fn create_with_reaper(
     profile: Profile,
 ) -> Result<Created, LifecycleError> {
     let reaper = HostReaper::from_env().map_err(LifecycleError::Reaper)?;
-    create_with_scheduler(provider, provider_name, request, catalog, slots, &reaper, profile).await
+    create_with_scheduler(
+        provider,
+        provider_name,
+        request,
+        catalog,
+        slots,
+        &reaper,
+        profile,
+    )
+    .await
 }
 
 /// [`create_with_reaper`] against an explicit scheduler, so a test can control what is loaded.

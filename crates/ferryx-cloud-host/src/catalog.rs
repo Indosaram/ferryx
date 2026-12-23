@@ -484,8 +484,7 @@ mod tests {
 
     #[test]
     fn a_row_written_before_profiles_existed_is_an_omo_machine() {
-        let mut value =
-            serde_json::to_value(row("fx-a", SandboxState::Ready)).expect("serialize");
+        let mut value = serde_json::to_value(row("fx-a", SandboxState::Ready)).expect("serialize");
         value.as_object_mut().expect("object").remove("profile");
         let old: CatalogRow = serde_json::from_value(value).expect("an old row still loads");
         assert_eq!(old.profile, Profile::Omo);

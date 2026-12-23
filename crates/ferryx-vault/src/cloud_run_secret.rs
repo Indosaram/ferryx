@@ -116,7 +116,11 @@ pub fn resolve_with_presence(
     let summary = match matches.len() {
         1 => matches.remove(0),
         0 => return Err(refused("no vault item has that id or title")),
-        _ => return Err(refused("several vault items have that title; use the item id")),
+        _ => {
+            return Err(refused(
+                "several vault items have that title; use the item id",
+            ))
+        }
     };
 
     let item_id = uuid::Uuid::parse_str(&summary.id.to_string())
@@ -184,7 +188,10 @@ mod tests {
     #[test]
     fn an_origin_yields_only_its_host() {
         assert_eq!(origin_host("https://api.example.com/v1"), "api.example.com");
-        assert_eq!(origin_host("https://api.example.com:8443"), "api.example.com");
+        assert_eq!(
+            origin_host("https://api.example.com:8443"),
+            "api.example.com"
+        );
         assert_eq!(origin_host("api.example.com"), "api.example.com");
     }
 

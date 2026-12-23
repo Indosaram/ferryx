@@ -109,7 +109,9 @@ pub(super) fn parse(rest: &[String]) -> Result<RunCommand, String> {
         argv: argv.to_vec(),
     };
     if argv.is_empty() {
-        return Err(format!("`cloud run` needs a command after `--`\n{CLOUD_USAGE}"));
+        return Err(format!(
+            "`cloud run` needs a command after `--`\n{CLOUD_USAGE}"
+        ));
     }
     let mut index = 0;
     while index < head.len() {
@@ -164,9 +166,10 @@ fn interrupt_token() -> CancellationToken {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{signal, SignalKind};
-            let (Ok(mut term), Ok(mut hangup)) =
-                (signal(SignalKind::terminate()), signal(SignalKind::hangup()))
-            else {
+            let (Ok(mut term), Ok(mut hangup)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) else {
                 return;
             };
             loop {
@@ -195,7 +198,11 @@ pub(super) async fn run_command(registry: &ProviderRegistry, command: RunCommand
         Some(provider) => vec![provider.clone()],
         None => secrets::configured_providers_in_order()
             .into_iter()
-            .filter(|name| registry.get(name).is_some_and(|found| found.supports_bare()))
+            .filter(|name| {
+                registry
+                    .get(name)
+                    .is_some_and(|found| found.supports_bare())
+            })
             .map(str::to_string)
             .collect(),
     };
@@ -237,8 +244,7 @@ pub(super) async fn run_command(registry: &ProviderRegistry, command: RunCommand
             .unwrap_or_else(|| format!("fx-run-{}-{attempt}", unix_seconds()));
         // Never raced against an interrupt: a create that is cut off can leave a machine that no
         // catalog row names. An interrupt is honoured as soon as the machine can be deleted.
-        created =
-            provision_machine(&context, provider, &name, Some(ttl), Profile::Bare).await;
+        created = provision_machine(&context, provider, &name, Some(ttl), Profile::Bare).await;
         match &created {
             Err((_, detail)) if !interrupt.is_cancelled() => {
                 eprintln!("[cloud] {provider} failed: {detail}");
@@ -337,7 +343,10 @@ async fn run_on(
             () = interrupt.cancelled() => return Ok(finished),
         };
         if synced.skipped_large > 0 {
-            eprintln!("[cloud] {} large files were not synced", synced.skipped_large);
+            eprintln!(
+                "[cloud] {} large files were not synced",
+                synced.skipped_large
+            );
         }
         cwd = Some(synced.remote_cwd);
         remote_home = Some(synced.remote_home);
@@ -356,10 +365,30 @@ async fn run_on(
     finished.outcome = if command.json {
         // stdout carries the one JSON line, so the command's own output goes to stderr.
         let out = tokio::io::stderr();
-        tunnelled(row, provider, proxy, spec, out, tokio::io::stderr(), || {}, stop).await?
+        tunnelled(
+            row,
+            provider,
+            proxy,
+            spec,
+            out,
+            tokio::io::stderr(),
+            || {},
+            stop,
+        )
+        .await?
     } else {
         let out = tokio::io::stdout();
-        tunnelled(row, provider, proxy, spec, out, tokio::io::stderr(), || {}, stop).await?
+        tunnelled(
+            row,
+            provider,
+            proxy,
+            spec,
+            out,
+            tokio::io::stderr(),
+            || {},
+            stop,
+        )
+        .await?
     };
 
     // A command that failed or ran out of time may still have changed files worth keeping.
@@ -383,13 +412,26 @@ async fn run_on(
     let stderr = tokio::io::stderr();
     let stop = interrupt.cancelled();
     let (outcome, read) = tokio::join!(
-        tunnelled(row, provider, no_credentials, spec, sink, stderr, || {}, stop),
+        tunnelled(
+            row,
+            provider,
+            no_credentials,
+            spec,
+            sink,
+            stderr,
+            || {},
+            stop
+        ),
         captured.read_to_end(&mut diff)
     );
     read.map_err(|error| format!("cannot read the patch: {error}"))?;
     match outcome? {
         Outcome::Exited(0) => {}
-        other => return Err(format!("the patch could not be read from the box: {other:?}")),
+        other => {
+            return Err(format!(
+                "the patch could not be read from the box: {other:?}"
+            ))
+        }
     }
     // A binary patch is ASCII, but a text hunk keeps its file's own bytes.
     let diff = String::from_utf8(diff)
@@ -413,7 +455,8 @@ fn remote_argv(argv: &[String]) -> Vec<String> {
 
 /// Refuse a limit the machine cannot live to see, before the command starts.
 fn time_limit(row: &CatalogRow, timeout_secs: u64) -> Result<Duration, String> {
-    let left = u64::try_from(row.hard_deadline.saturating_sub(now_ms())).unwrap_or_default() / 1_000;
+    let left =
+        u64::try_from(row.hard_deadline.saturating_sub(now_ms())).unwrap_or_default() / 1_000;
     if timeout_secs > left {
         return Err(format!(
             "--timeout {timeout_secs}s is longer than the {left}s {} has left before it is deleted",
@@ -521,8 +564,10 @@ where
         () = &mut interrupt => return Ok(Outcome::Interrupted),
     };
     let (reader, writer) = (channel.reader, channel.writer);
-    let result =
-        proxy_tunnel::run(reader, writer, proxy, spec, stdout, stderr, ready, interrupt).await;
+    let result = proxy_tunnel::run(
+        reader, writer, proxy, spec, stdout, stderr, ready, interrupt,
+    )
+    .await;
     match (result, channel.ssh.as_mut()) {
         (Err(error), Some(ssh)) => {
             // ssh explains a refused or lost connection on its own stderr.
@@ -570,9 +615,7 @@ async fn open_channel(
             let mut writer = ssh.stdin.take().ok_or("ssh has no stdin")?;
             let reader = ssh.stdout.take().ok_or("ssh has no stdout")?;
             // A refused connection is reported by the session with ssh's own message.
-            let _ = writer
-                .write_all(proxy_tunnel::BOX_SCRIPT.as_bytes())
-                .await;
+            let _ = writer.write_all(proxy_tunnel::BOX_SCRIPT.as_bytes()).await;
             Ok(Channel {
                 reader: Box::new(reader),
                 writer: Box::new(writer),
@@ -663,8 +706,22 @@ mod tests {
     #[test]
     fn run_with_a_command_is_bare_and_run_with_a_prompt_is_not() {
         let parsed = cli(&[
-            "run", "--provider", "auto", "--sync", ".", "--patch-out", "p.diff", "--timeout", "2m",
-            "--secret", "openai", "--inject", "KEY@h.example:X-Key", "--", "make", "--json",
+            "run",
+            "--provider",
+            "auto",
+            "--sync",
+            ".",
+            "--patch-out",
+            "p.diff",
+            "--timeout",
+            "2m",
+            "--secret",
+            "openai",
+            "--inject",
+            "KEY@h.example:X-Key",
+            "--",
+            "make",
+            "--json",
         ]);
         let Ok(CloudCliCommand::RunCommand(command)) = parsed else {
             panic!("{parsed:?}");
@@ -684,7 +741,9 @@ mod tests {
             &["run", "--"],
             &["run", "--patch-out", "p", "--", "ls"],
             &["run", "--sync", ".", "--cwd", "/x", "--", "ls"],
-            &["run", "--secret", "openai", "--secret", "openai", "--", "ls"],
+            &[
+                "run", "--secret", "openai", "--secret", "openai", "--", "ls",
+            ],
         ] {
             assert!(cli(bad).is_err(), "{bad:?}");
         }
@@ -692,9 +751,9 @@ mod tests {
 
     #[test]
     fn exec_and_proxy_take_credential_options() {
-        let Ok(CloudCliCommand::Exec { proxy, argv, .. }) =
-            cli(&["exec", "b", "--secret", "github", "--cwd", "/w", "--", "git", "--cwd"])
-        else {
+        let Ok(CloudCliCommand::Exec { proxy, argv, .. }) = cli(&[
+            "exec", "b", "--secret", "github", "--cwd", "/w", "--", "git", "--cwd",
+        ]) else {
             panic!("exec");
         };
         assert_eq!(proxy.secrets[0].env, "GITHUB_TOKEN");
@@ -713,9 +772,13 @@ mod tests {
         let bare: BTreeSet<&str> = registry
             .names()
             .into_iter()
-            .filter(|name| registry.get(name).is_some_and(|found| found.supports_bare()))
+            .filter(|name| {
+                registry
+                    .get(name)
+                    .is_some_and(|found| found.supports_bare())
+            })
             .collect();
-        let expected = ["blaxel", "daytona", "daytona-alt", "freestyle"];
+        let expected = ["blaxel", "daytona", "daytona-alt", "e2b", "freestyle"];
         assert_eq!(bare, expected.into_iter().collect());
     }
 }

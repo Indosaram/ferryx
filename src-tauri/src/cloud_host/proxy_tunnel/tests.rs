@@ -32,8 +32,10 @@ impl Session {
             "TOKEN@bound.test:{}=[\"echo\",\"{SECRET}\"]",
             upstream.port()
         );
-        let credential =
-            Credential::new(parse_inject_command(&rule).unwrap(), Duration::from_secs(600));
+        let credential = Credential::new(
+            parse_inject_command(&rule).unwrap(),
+            Duration::from_secs(600),
+        );
         let placeholder = credential.placeholder.clone();
         let client = client.resolve("bound.test", upstream).build().unwrap();
         let proxy = CredentialProxy::new(vec![credential], client).unwrap();
@@ -159,7 +161,10 @@ async fn a_bound_https_host_gets_the_secret_and_its_events_stream_back_redacted(
     )
     .await;
     let placeholder = session.placeholder.clone();
-    assert_eq!(session.line().await, format!("data: you sent {placeholder}"));
+    assert_eq!(
+        session.line().await,
+        format!("data: you sent {placeholder}")
+    );
     seen_first.send(()).unwrap();
     let (outcome, rest) = session.finish().await;
     assert_eq!((outcome, rest.trim()), (Outcome::Exited(0), "data: done"));
@@ -222,7 +227,11 @@ fn alive(pid: &str) -> bool {
     unsafe { libc::kill(pid.parse().unwrap(), 0) == 0 }
 }
 
-const SLEEPER: &[&str] = &["sh", "-c", "trap '' TERM INT; echo $$; while :; do sleep 1; done"];
+const SLEEPER: &[&str] = &[
+    "sh",
+    "-c",
+    "trap '' TERM INT; echo $$; while :; do sleep 1; done",
+];
 
 #[tokio::test]
 async fn a_timeout_and_an_interrupt_kill_a_command_that_ignores_signals() {
@@ -263,8 +272,10 @@ struct FakeBox {
 impl FakeBox {
     async fn start(upstream: std::net::SocketAddr) -> Self {
         let rule = format!("TOKEN@bound.test:{}=echo {SECRET}", upstream.port());
-        let credential =
-            Credential::new(parse_inject_command(&rule).unwrap(), Duration::from_secs(600));
+        let credential = Credential::new(
+            parse_inject_command(&rule).unwrap(),
+            Duration::from_secs(600),
+        );
         let client = upstream_client().resolve("bound.test", upstream);
         let proxy = CredentialProxy::new(vec![credential], client.build().unwrap()).unwrap();
         let (mut io, host) = tokio::io::duplex(1 << 20);
@@ -332,7 +343,11 @@ async fn a_forged_open_is_refused_and_a_flood_ends_the_session() {
         ("bound.test", 443),
     ];
     for (stream, (host, port)) in (16..).zip(targets) {
-        assert_eq!(fake.open(stream, host, port).await, REFUSED, "{host}:{port}");
+        assert_eq!(
+            fake.open(stream, host, port).await,
+            REFUSED,
+            "{host}:{port}"
+        );
     }
     assert_eq!(fake.open(99, "bound.test", port).await, OPENED);
     for _ in 0..8 {
@@ -363,7 +378,8 @@ async fn a_stalled_stream_does_not_block_another() {
         }
     });
     let mut fake = FakeBox::start(address).await;
-    let request = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    let request =
+        |path: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     assert_eq!(fake.open(20, "bound.test", address.port()).await, OPENED);
     fake.send(DATA, 20, request("/large").as_bytes()).await;
     // No credit is ever returned for stream 20, so it stops at exactly one window.

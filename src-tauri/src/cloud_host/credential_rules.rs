@@ -127,7 +127,10 @@ fn preset(name: &str) -> Option<SecretSpec> {
         ),
         "google" => (
             "GEMINI_API_KEY",
-            vec![("generativelanguage.googleapis.com", header("x-goog-api-key"))],
+            vec![(
+                "generativelanguage.googleapis.com",
+                header("x-goog-api-key"),
+            )],
             Some((
                 "GOOGLE_GEMINI_BASE_URL",
                 "generativelanguage.googleapis.com",
@@ -141,11 +144,7 @@ fn preset(name: &str) -> Option<SecretSpec> {
             ],
             None,
         ),
-        "npm" => (
-            "NPM_TOKEN",
-            vec![("registry.npmjs.org", bearer())],
-            None,
-        ),
+        "npm" => ("NPM_TOKEN", vec![("registry.npmjs.org", bearer())], None),
         "pypi" => (
             "TWINE_PASSWORD",
             vec![("upload.pypi.org", basic("__token__"))],
@@ -177,16 +176,14 @@ pub fn parse_secret(text: &str) -> Result<SecretSpec, String> {
             let item = source
                 .strip_prefix("vault:")
                 .filter(|item| !item.is_empty())
-                .ok_or_else(|| {
-                    format!("--secret `{target}`: the source must be `vault:<item>`")
-                })?;
+                .ok_or_else(|| format!("--secret `{target}`: the source must be `vault:<item>`"))?;
             (target, Some(Source::Vault(item.into())))
         }
         None => (text, None),
     };
     if target.contains('@') {
-        let source = source
-            .ok_or_else(|| format!("--secret `{target}` needs a source: `=vault:<item>`"))?;
+        let source =
+            source.ok_or_else(|| format!("--secret `{target}` needs a source: `=vault:<item>`"))?;
         return parse_target(target, source);
     }
     let mut spec = preset(target).ok_or_else(|| {
@@ -422,11 +419,9 @@ async fn host_command(argv: &[String]) -> Result<(Zeroizing<String>, Option<Dura
     let lifetime = reply
         .expires_at
         .map(|at| {
-            let at = time::OffsetDateTime::parse(
-                &at,
-                &time::format_description::well_known::Rfc3339,
-            )
-            .map_err(|_| format!("`{}`: expiresAt is not RFC 3339", argv[0]))?;
+            let at =
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                    .map_err(|_| format!("`{}`: expiresAt is not RFC 3339", argv[0]))?;
             Ok::<_, String>(
                 Duration::try_from(at - time::OffsetDateTime::now_utc()).unwrap_or_default(),
             )
@@ -497,7 +492,16 @@ mod tests {
             shape("T@h.example:query:key"),
             Injection::Query { name: "key".into() }
         );
-        for bad in ["T", "@h", "1T@h", "T@", "T@h/x", "T@*.", "T@h:query", "T@h:bad name"] {
+        for bad in [
+            "T",
+            "@h",
+            "1T@h",
+            "T@",
+            "T@h/x",
+            "T@*.",
+            "T@h:query",
+            "T@h:bad name",
+        ] {
             assert!(parse_inject(bad).is_err(), "{bad}");
         }
     }
@@ -519,7 +523,9 @@ mod tests {
         assert!(parse_secret("nope").is_err());
         assert!(parse_secret("T@h.example").is_err());
         // A mistyped source may be the secret itself, so it is not echoed.
-        assert!(!parse_secret("openai=sk-live-1").unwrap_err().contains("sk-live-1"));
+        assert!(!parse_secret("openai=sk-live-1")
+            .unwrap_err()
+            .contains("sk-live-1"));
     }
 
     #[cfg(unix)]

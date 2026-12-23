@@ -20,7 +20,6 @@ use keyferryx_core::store::Store;
 use serde_json::{json, Value};
 
 use super::broker_host::VaultBrokerError;
-use super::{cloud_run_secret, cloud_secrets};
 use super::device_sync::{
     apply_device_introduction_with_lock, apply_sync_batch, approve_device_join_with_sink,
     auto_enroll_device_with_lock, build_device_introduction, build_sync_batches,
@@ -34,6 +33,7 @@ use super::joiner_cli;
 use super::remote_lease::{
     sha256_hex, RemoteExecPin, RemoteExecPinStore, RemoteLeaseError, RemotePinParam,
 };
+use super::{cloud_run_secret, cloud_secrets};
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use crate::ipc::vault_mcp::{mcp_error_to_ipc, set_agent_registration, SetMcpRequest};
 use crate::paired_host::client as paired_host_client;
