@@ -368,10 +368,13 @@ impl VoiceDecoder {
     /// covers a late or lost packet. Runs before catch-up is judged: those
     /// ticks are not backlog.
     fn collapse_pause(&mut self) {
-        if !self.jitter.is_clean() || self.loss.permille() > 0 {
+        if !matches!(self.slots.front(), Some(None))
+            || !first_packet(&self.slots).is_some_and(|(_, next)| next.starts_talkspurt())
+        {
             return;
         }
-        if !first_packet(&self.slots).is_some_and(|(_, next)| next.starts_talkspurt()) {
+        // The history scan, last: it only runs when there is a pause to skip.
+        if self.loss.permille() > 0 || !self.jitter.is_clean() {
             return;
         }
         let target = self.jitter.target_frames();
@@ -826,55 +829,108 @@ mod tests {
         }
     }
 
-    /// Plays 120 evenly arriving frames, then returns the decoder.
-    fn settled(tone: &[Vec<u8>], uneven_us: u64) -> VoiceDecoder {
+    /// The arrivals a link must have delivered on time to count as clean.
+    const HISTORY: u32 = 2_000;
+
+    /// Plays `frames` frames, then returns the decoder. Every other one is
+    /// `uneven_us` late, and frame `hiccup` is 40 ms late.
+    fn played(
+        tone: &[Vec<u8>],
+        frames: u32,
+        uneven_us: u64,
+        hiccup: Option<u32>,
+    ) -> VoiceDecoder {
         let mut decoder = VoiceDecoder::new().unwrap();
-        for seq in 0..120u32 {
-            let at = u64::from(seq) * FRAME_US + u64::from(seq % 2) * uneven_us;
+        for seq in 0..frames {
+            let late = if hiccup == Some(seq) {
+                40_000
+            } else {
+                u64::from(seq % 2) * uneven_us
+            };
+            let at = u64::from(seq) * FRAME_US + late;
             decoder.push(seq, 0, 0, tone[seq as usize].clone(), at);
             decoder.pull_10ms();
         }
         decoder
     }
 
-    /// Frame 123 starts a talkspurt and arrives before the pull that follows
-    /// frame 119, so two unsent ticks are buffered ahead of it.
-    fn resume(decoder: &mut VoiceDecoder, tone: &[Vec<u8>]) -> [f32; FRAME_SAMPLES] {
+    /// A history long enough to count as clean.
+    fn settled(tone: &[Vec<u8>], uneven_us: u64) -> VoiceDecoder {
+        played(tone, HISTORY, uneven_us, None)
+    }
+
+    /// Frame `frames + 3` starts a talkspurt and arrives before the pull that
+    /// follows the last one, so unsent ticks are buffered ahead of it.
+    fn resume_after(
+        decoder: &mut VoiceDecoder,
+        tone: &[Vec<u8>],
+        frames: u32,
+    ) -> [f32; FRAME_SAMPLES] {
+        let seq = frames + 3;
         let flags = MIC_FLAG_TALKSPURT_START;
-        decoder.push(123, flags, 0, tone[123].clone(), 123 * FRAME_US);
+        let at = u64::from(seq) * FRAME_US;
+        decoder.push(seq, flags, 0, tone[seq as usize].clone(), at);
         decoder.pull_10ms()
+    }
+
+    fn resume(decoder: &mut VoiceDecoder, tone: &[Vec<u8>]) -> [f32; FRAME_SAMPLES] {
+        resume_after(decoder, tone, HISTORY)
+    }
+
+    /// The talkspurt waited a tick, with one unsent tick still ahead of it.
+    fn assert_margin_kept(decoder: &VoiceDecoder) {
+        let stats = decoder.stats();
+        assert_eq!(
+            (stats.last_pull, stats.buffered_ms),
+            (FrameKind::Silence, 20)
+        );
+    }
+
+    #[test]
+    fn a_rare_hiccup_keeps_the_extra_frame_long_after_it() {
+        let tone = packets(2_004, 0.2);
+        // Five seconds of on-time audio since the hiccup: not yet clean.
+        let mut decoder = played(&tone, HISTORY, 300, Some(1_500));
+        resume(&mut decoder, &tone);
+        assert_margin_kept(&decoder);
+    }
+
+    #[test]
+    fn a_new_stream_is_not_clean_before_the_whole_history() {
+        let tone = packets(2_003, 0.2);
+        let mut decoder = played(&tone, HISTORY - 2, 300, None);
+        resume_after(&mut decoder, &tone, HISTORY - 2);
+        assert_margin_kept(&decoder);
     }
 
     #[test]
     fn a_quiet_onset_is_not_taken_for_backlog() {
-        let tone = packets(124, 0.0025);
+        let tone = packets(2_004, 0.0025);
         let mut decoder = settled(&tone, 0);
         resume(&mut decoder, &tone);
         let stats = decoder.stats();
-        assert_eq!((stats.last_pull_seq, stats.dropped_frames), (Some(123), 0));
+        assert_eq!(
+            (stats.last_pull_seq, stats.dropped_frames),
+            (Some(HISTORY + 3), 0)
+        );
     }
 
     #[test]
     fn a_collapsed_pause_does_not_step() {
-        let tone = packets(124, 0.2);
+        let tone = packets(2_004, 0.2);
         let mut decoder = settled(&tone, 0);
         let last = decoder.last_sample;
         let out = resume(&mut decoder, &tone);
-        assert_eq!(decoder.stats().last_pull_seq, Some(123));
+        assert_eq!(decoder.stats().last_pull_seq, Some(HISTORY + 3));
         assert_eq!(out[0], last);
     }
 
     #[test]
     fn a_jittery_link_keeps_the_extra_frame_after_a_pause() {
-        let tone = packets(124, 0.2);
+        let tone = packets(2_004, 0.2);
         let mut decoder = settled(&tone, 8_000);
         resume(&mut decoder, &tone);
-        let stats = decoder.stats();
-        // One unsent tick stays ahead of the talkspurt.
-        assert_eq!(
-            (stats.last_pull, stats.buffered_ms),
-            (FrameKind::Silence, 20)
-        );
+        assert_margin_kept(&decoder);
     }
 
     #[test]

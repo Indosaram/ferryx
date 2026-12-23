@@ -10,9 +10,9 @@ const MAX_SAMPLES: usize = 512;
 const MIN_TARGET_US: u64 = 10_000;
 const MAX_TARGET_US: u64 = 60_000;
 /// Arrivals, counted rather than timed so that a pause does not empty the
-/// history, that must all be on time before a link counts as clean.
-const CLEAN_MIN_SAMPLES: usize = 100;
-const CLEAN_HISTORY: usize = 200;
+/// history, that must all be on time before a link counts as clean: 20 s of
+/// speech, so that a hiccup every few seconds keeps the margin.
+const CLEAN_HISTORY: usize = 2_000;
 /// Spread of transit times a clean link (a LAN) stays within.
 const CLEAN_SPREAD_US: i64 = 2_000;
 
@@ -77,7 +77,7 @@ impl JitterEstimator {
     pub(crate) fn is_clean(&self) -> bool {
         let fastest = self.history.iter().min();
         let slowest = self.history.iter().max();
-        self.history.len() >= CLEAN_MIN_SAMPLES
+        self.history.len() == CLEAN_HISTORY
             && fastest
                 .zip(slowest)
                 .is_some_and(|(fast, slow)| slow - fast <= CLEAN_SPREAD_US)
