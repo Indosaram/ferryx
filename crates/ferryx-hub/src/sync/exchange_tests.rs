@@ -98,6 +98,7 @@ async fn an_echoed_version_is_skipped_without_a_revision_bump() {
             pull_since: stored.revision,
             limit: None,
             supervisor_id: None,
+            agent_memory: None,
         },
     )
     .await
@@ -333,6 +334,7 @@ async fn an_oversize_row_never_holds_up_the_stream() {
             pull_since: 0,
             limit: None,
             supervisor_id: None,
+            agent_memory: None,
         },
     )
     .await
@@ -427,6 +429,7 @@ async fn secrets_are_blocked_on_push_and_on_pull() {
             pull_since: 0,
             limit: None,
             supervisor_id: None,
+            agent_memory: None,
         },
     )
     .await
@@ -807,7 +810,7 @@ async fn three_stores_converge_under_random_interleavings() {
         let default_bot = crate::supervisor_home::SupervisorId::default();
         let work_bot = crate::supervisor_home::SupervisorId::parse("work").unwrap();
 
-        let default_req = prepare_exchange_for(&store, &default_bot, "alpha", "holder", None)
+        let default_req = prepare_exchange_for(&store, &default_bot, "alpha", "holder", None, &[])
             .await
             .unwrap()
             .request;
@@ -818,7 +821,7 @@ async fn three_stores_converge_under_random_interleavings() {
             .get("supervisorId")
             .is_none());
 
-        let work_req = prepare_exchange_for(&store, &work_bot, "alpha", "holder", None)
+        let work_req = prepare_exchange_for(&store, &work_bot, "alpha", "holder", None, &[])
             .await
             .unwrap()
             .request;
@@ -835,6 +838,7 @@ async fn three_stores_converge_under_random_interleavings() {
             pull_since: 0,
             limit: None,
             supervisor_id: Some("../escape".into()),
+            agent_memory: None,
         };
         assert!(bad.parse_supervisor_id().is_err());
 
@@ -919,6 +923,7 @@ async fn three_stores_converge_under_random_interleavings() {
             rows_through: 0,
             more: false,
             supervisor_id: Some(overlong),
+            agent_memory: None,
         };
         assert!(manual_overlong.parse_supervisor_id().is_err());
         assert!(!manual_overlong

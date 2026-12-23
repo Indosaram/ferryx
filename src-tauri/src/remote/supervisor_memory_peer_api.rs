@@ -69,8 +69,13 @@ pub(crate) async fn serve_peer_memory_sync(
         Ok(answer) => answer,
         Err(failure) => return supervisor_api::service_refusal(&failure),
     };
-    if answer.applied > 0 {
-        emit_memory_changed(state, answer.applied);
+    let applied = answer.applied
+        + answer
+            .agent_memory
+            .as_ref()
+            .map_or(0, |agent| agent.applied());
+    if applied > 0 {
+        emit_memory_changed(state, applied);
     }
     match serde_json::to_value(&answer) {
         Ok(value) => supervisor_api::no_store(value),

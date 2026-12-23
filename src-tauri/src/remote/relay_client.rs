@@ -2344,6 +2344,7 @@ mod tests {
                         }),
                         reason_code: None,
                         conflict: None,
+                        claim_revision: None,
                     };
                     for request_id in ["stale-id", request.request_id()] {
                         socket

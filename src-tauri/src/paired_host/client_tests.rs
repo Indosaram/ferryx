@@ -3315,6 +3315,25 @@ fn supervisor_peer_operations_serialize_supervisor_id_by_peer_capability() {
     assert_eq!(sent(Some("work"), false).0, Some(bots));
 }
 
+/// A peer without `supervisorAgentMemorySyncV1` gets the body of today, byte for byte.
+#[test]
+fn a_memory_exchange_carries_agent_memory_only_to_a_peer_that_syncs_it() {
+    let old = json!({ "fromMachineId": "mach-a", "pushed": [], "pullSince": 0 });
+    let mut new = old.clone();
+    new["agentMemory"] = json!({ "harnesses": [{ "harness": "mhc", "pullSince": 0, "rows": [] }] });
+    let sent = |exchange: &serde_json::Value, peer_syncs_agents: bool| {
+        let operation = Operation::SupervisorPeerMemorySync {
+            exchange: exchange.clone(),
+        };
+        let mut route = operation.route().unwrap();
+        strip_agent_memory(&mut route, &operation, peer_syncs_agents).unwrap();
+        route.body.unwrap()
+    };
+    assert_eq!(sent(&new, false), sent(&old, true));
+    let kept: serde_json::Value = serde_json::from_slice(&sent(&new, true)).unwrap();
+    assert_eq!(kept["agentMemory"], new["agentMemory"]);
+}
+
 /// The frontend hands `Operation` to the daemon: an explicit `null` must not fence `default`.
 #[test]
 fn a_fence_push_refuses_a_supervisor_id_that_is_not_a_bot_id() {

@@ -643,16 +643,16 @@ fn keyed_fingerprint(key: &[u8], sha256: &str) -> String {
         .collect()
 }
 
-/// Claims `fingerprints` for the bot: refused with [`BotError::TokenInUse`] (naming the other
-/// bot) when another bot of the account claimed one of them; otherwise the set replaces the
-/// bot's previous claim. Claiming the same set again succeeds and changes nothing.
+/// Adds `fingerprints` to the bot's claims: refused with [`BotError::TokenInUse`] (naming the
+/// other bot), changing nothing, when another bot of the account claimed one of them. Claiming
+/// the same token again succeeds. Only [`release_other_tokens`] frees a claim.
 pub fn claim_tokens(
     conn: &Connection,
     user_id: &str,
     supervisor_id: &str,
     fingerprints: &[SupervisorTokenFingerprint],
     now: u64,
-) -> Result<(), BotError> {
+) -> Result<u64, BotError> {
     live_bot(conn, user_id, supervisor_id)?;
     if fingerprints.len() > MAX_TOKEN_FINGERPRINTS
         || fingerprints
@@ -692,17 +692,78 @@ pub fn claim_tokens(
         }
     }
     conn.execute(
-        "DELETE FROM supervisor_token_fingerprints WHERE user_id = ?1 AND supervisor_id = ?2",
-        params![user_id, supervisor_id],
+        "UPDATE supervisor_token_keys SET last_revision = last_revision + 1 WHERE user_id = ?1",
+        params![user_id],
     )
-    .map_err(sql_error("Failed to replace the bot's token claims"))?;
+    .map_err(sql_error("Failed to advance the token claim revision"))?;
+    let revision: u64 = conn
+        .query_row(
+            "SELECT last_revision FROM supervisor_token_keys WHERE user_id = ?1",
+            params![user_id],
+            |row| row.get::<_, i64>(0).map(|value| value.max(0) as u64),
+        )
+        .map_err(sql_error("Failed to read the token claim revision"))?;
     for (fingerprint, platform) in &claims {
         conn.execute(
             "INSERT INTO supervisor_token_fingerprints (user_id, supervisor_id, fingerprint, \
-             platform) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(user_id, fingerprint) DO NOTHING",
-            params![user_id, supervisor_id, fingerprint, platform],
+             platform, claim_revision) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(user_id, fingerprint) DO UPDATE SET claim_revision = excluded.claim_revision",
+            params![user_id, supervisor_id, fingerprint, platform, revision as i64],
         )
         .map_err(sql_error("Failed to record a token claim"))?;
+    }
+    Ok(revision)
+}
+
+/// Frees every claim of the bot that is not in `keep` and was made at or before
+/// `release_before_revision`, when `machine_id` holds the bot's lease; anyone else's view may
+/// be partial or stale, and `None` frees nothing so an older client never drops a newer claim.
+pub fn release_other_tokens(
+    conn: &Connection,
+    user_id: &str,
+    supervisor_id: &str,
+    keep: &[SupervisorTokenFingerprint],
+    machine_id: &str,
+    release_before_revision: Option<u64>,
+    now: u64,
+) -> Result<(), BotError> {
+    let Some(max_revision) = release_before_revision else {
+        return Ok(());
+    };
+    let holds = lease::current(conn, user_id, supervisor_id)?
+        .is_some_and(|row| !row.released && row.holder_machine_id == machine_id);
+    if !holds {
+        return Ok(());
+    }
+    let key = token_key(conn, user_id, now)?;
+    let keep: Vec<String> = keep
+        .iter()
+        .map(|claim| keyed_fingerprint(&key, &claim.sha256))
+        .collect();
+    let claimed: Vec<(String, u64)> = conn
+        .prepare(
+            "SELECT fingerprint, claim_revision FROM supervisor_token_fingerprints \
+             WHERE user_id = ?1 AND supervisor_id = ?2",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![user_id, supervisor_id], |row| {
+                    let fp: String = row.get(0)?;
+                    let rev: i64 = row.get(1)?;
+                    Ok((fp, rev.max(0) as u64))
+                })?
+                .collect()
+        })
+        .map_err(sql_error("Failed to read the bot's token claims"))?;
+    for (fingerprint, _claim_revision) in claimed
+        .iter()
+        .filter(|(fingerprint, rev)| !keep.contains(fingerprint) && *rev <= max_revision)
+    {
+        conn.execute(
+            "DELETE FROM supervisor_token_fingerprints WHERE user_id = ?1 AND fingerprint = ?2",
+            params![user_id, fingerprint],
+        )
+        .map_err(sql_error("Failed to release a token claim"))?;
     }
     Ok(())
 }
@@ -1081,9 +1142,36 @@ mod tests {
         assert_eq!(store.supervisor_token_keys[USER].hmac_key.len(), 32);
         assert!(!format!("{:?}", store.supervisor_token_keys[USER]).contains("hmac_key: ["));
 
-        // Dropping the claim (empty set) frees the token for the other bot.
-        tx(dir.path(), |c| {
+        // Only the lease holder's release frees a claim; an empty claim adds nothing.
+        let rev = tx(dir.path(), |c| {
             claim_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], T0)
+        })
+        .unwrap();
+        tx(dir.path(), |c| {
+            lease::acquire(c, USER, DEFAULT_SUPERVISOR_ID, A, T0, None, false).unwrap();
+            release_other_tokens(
+                c,
+                USER,
+                DEFAULT_SUPERVISOR_ID,
+                &[],
+                "mach-standby",
+                Some(rev),
+                T0,
+            )
+        })
+        .unwrap();
+        assert!(matches!(
+            tx(dir.path(), |c| claim_tokens(
+                c,
+                USER,
+                "work",
+                &[slack.clone()],
+                T0
+            )),
+            Err(BotError::TokenInUse(_))
+        ));
+        tx(dir.path(), |c| {
+            release_other_tokens(c, USER, DEFAULT_SUPERVISOR_ID, &[], A, Some(rev), T0)
         })
         .unwrap();
         tx(dir.path(), |c| {
@@ -1213,9 +1301,19 @@ mod tests {
         let stale = AccountStore::load(dir.path()).unwrap();
         assert_eq!(stale.supervisor_token_fingerprints[USER].len(), 2);
 
-        // `work` replaces its claim set, `lab` is deleted (dropping its claim).
+        // `work`'s holder replaces its claim set, `lab` is deleted (dropping its claim).
         tx(dir.path(), |c| {
-            claim_tokens(c, USER, "work", &[claim("slack", sha('c'))], T0)
+            lease::acquire(c, USER, "work", A, T0, None, false).unwrap();
+            let rev = claim_tokens(c, USER, "work", &[claim("slack", sha('c'))], T0)?;
+            release_other_tokens(
+                c,
+                USER,
+                "work",
+                &[claim("slack", sha('c'))],
+                A,
+                Some(rev),
+                T0,
+            )
         })
         .unwrap();
         tx(dir.path(), |c| delete(c, USER, "lab", T0)).unwrap();
@@ -1238,6 +1336,85 @@ mod tests {
             )
         })
         .expect("the replaced token stays released");
+    }
+
+    #[test]
+    fn release_other_tokens_respects_claim_revision_and_none_frees_nothing() {
+        let dir = seeded();
+        tx(dir.path(), |c| create(c, USER, "work", T0)).unwrap();
+        tx(dir.path(), |c| {
+            lease::acquire(c, USER, "work", A, T0, None, false).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        let rev_a = tx(dir.path(), |c| {
+            claim_tokens(c, USER, "work", &[claim("slack", sha('a'))], T0)
+        })
+        .unwrap();
+        let rev_b = tx(dir.path(), |c| {
+            claim_tokens(c, USER, "work", &[claim("discord", sha('b'))], T0)
+        })
+        .unwrap();
+        let rev_c = tx(dir.path(), |c| {
+            claim_tokens(c, USER, "work", &[claim("telegram", sha('c'))], T0)
+        })
+        .unwrap();
+        assert!(rev_a < rev_b && rev_b < rev_c);
+
+        // Releasing at `rev_b` keeping `b` deletes `a` (older) and keeps `c` (newer).
+        tx(dir.path(), |c| {
+            release_other_tokens(
+                c,
+                USER,
+                "work",
+                &[claim("discord", sha('b'))],
+                A,
+                Some(rev_b),
+                T0,
+            )
+        })
+        .unwrap();
+        let store = AccountStore::load(dir.path()).unwrap();
+        let fps = &store.supervisor_token_fingerprints[USER];
+        assert_eq!(fps.len(), 2, "only a should be released, b and c remain");
+
+        // Re-claiming `b` bumps its revision above `rev_c`, protecting it from a release at `rev_c`.
+        let rev_b2 = tx(dir.path(), |c| {
+            claim_tokens(c, USER, "work", &[claim("discord", sha('b'))], T0)
+        })
+        .unwrap();
+        assert!(rev_b2 > rev_c);
+        tx(dir.path(), |c| {
+            release_other_tokens(
+                c,
+                USER,
+                "work",
+                &[claim("telegram", sha('c'))],
+                A,
+                Some(rev_c),
+                T0,
+            )
+        })
+        .unwrap();
+        let store = AccountStore::load(dir.path()).unwrap();
+        assert_eq!(
+            store.supervisor_token_fingerprints[USER].len(),
+            2,
+            "re-claimed b must survive a release at rev_c"
+        );
+
+        // A release without `release_before_revision` (`None`) frees nothing.
+        tx(dir.path(), |c| {
+            release_other_tokens(c, USER, "work", &[], A, None, T0)
+        })
+        .unwrap();
+        let store = AccountStore::load(dir.path()).unwrap();
+        assert_eq!(
+            store.supervisor_token_fingerprints[USER].len(),
+            2,
+            "None release_before_revision must free nothing"
+        );
     }
 
     /// A store serialized before bots existed (flat `userId -> lease` map, records without

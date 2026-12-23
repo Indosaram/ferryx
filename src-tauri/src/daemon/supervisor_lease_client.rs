@@ -6252,6 +6252,7 @@ mod tests {
                 bot,
                 reason_code: self.reason_code.clone(),
                 conflict: None,
+                claim_revision: None,
             })
         }
     }

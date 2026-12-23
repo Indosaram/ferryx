@@ -1965,6 +1965,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorGoal { .. } => "supervisorGoal",
         DaemonRequest::SupervisorEngine { .. } => "supervisorEngine",
         DaemonRequest::SupervisorMoveHere { .. } => "supervisorMoveHere",
+        DaemonRequest::SupervisorChatToken { .. } => "supervisorChatToken",
         DaemonRequest::SupervisorRequestV1 { .. } => "supervisorRequestV1",
         DaemonRequest::SupervisorReadV1 { .. } => "supervisorReadV1",
         DaemonRequest::Mail { .. } => "mail",

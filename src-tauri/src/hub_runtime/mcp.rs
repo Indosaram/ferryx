@@ -293,6 +293,7 @@ pub fn run_mcp(args: &[String]) -> i32 {
             return 1;
         }
     };
+    chat_tokens::install_enrollment();
     runtime.block_on(async {
         let bridge = Arc::new(DaemonBridge::new(DaemonClient::new(), None));
         let hosted = read_hosted_bot().await;

@@ -361,7 +361,7 @@ pub const BOOT_LEASE_UNAVAILABLE: &str = "BOOT_LEASE_UNAVAILABLE";
 /// This standby reports that no machine has held the supervisor lease past its TTL. A code of
 /// its own, about one span ([`BootFacts::no_holder_span`]): each span is told in one line, kept
 /// in [`BOOT_NO_HOLDER_TOLD_KEY`] apart from the announced outcome, so neither a restart nor an
-/// outcome in between (the relay session down for a moment) tells it again ([`self_check`]).
+/// outcome in between (the relay session down for a moment) tells it again ([`queue_self_check`]).
 pub const BOOT_NO_HOLDER: &str = "BOOT_NO_HOLDER";
 
 /// `hub_meta`: how many scheduled jobs the hub had the last time it had any (start or stop).
@@ -583,26 +583,34 @@ async fn boot_check_in(conn: &mut sqlx::SqliteConnection, facts: &BootFacts) -> 
     check
 }
 
-/// Runs [`boot_check`] and posts its line to `home_session` when the outcome differs from the
+/// What [`queue_self_check`] recorded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelfCheckLines {
+    /// The no-holder line of the current span (new, or told already, so the caller can still
+    /// report exactly that line), else the line this run queued.
+    pub line: Option<i64>,
+    /// Every self-check line that still has to go out, oldest first: neither delivered nor
+    /// cancelled, and not posted with an unknown outcome.
+    pub unsent: Vec<i64>,
+    /// The line this run queued, with its text.
+    pub queued: Option<(i64, String)>,
+}
+
+/// Runs [`boot_check`] and queues its line for `home_session` when the outcome differs from the
 /// last one announced. A healthy outcome is silent; it only resets the record so the next
 /// failure is told again. A line an earlier outcome queued and nobody posted is cancelled, so a
 /// promoted standby never flushes a stale standby line.
 ///
 /// A no-holder span is told once: while its line ([`BOOT_NO_HOLDER_TOLD_KEY`]) stands (queued
 /// or delivered, not cancelled), a later outcome with the same span leaves it out of any new
-/// line, whatever was announced in between. Returns the outbox id of the no-holder line for the
-/// current span (new, or told already, so the caller can still post or report exactly that
-/// line), else of the line it queued, `None` when there is neither. Everything runs in one
-/// write transaction, so a concurrent run cannot hand back a line it replaced.
-///
-/// A standby's chat sends wait for the lease holder, but this line is about this machine (it is
-/// the standby, or it cannot learn the lease), so it is posted under a holder gate of its own:
-/// at most once per outcome, never for anything else.
-pub async fn self_check(
+/// line, whatever was announced in between. Everything runs in one write transaction, so a
+/// concurrent run cannot hand back a line it replaced. Nothing is posted: a holder calls
+/// [`post_queued_line`], a standby's daemon [`deliver_self_check_line`].
+pub async fn queue_self_check(
     pool: &sqlx::SqlitePool,
     home_session: &str,
     facts: &BootFacts,
-) -> crate::error::Result<Option<i64>> {
+) -> crate::error::Result<SelfCheckLines> {
     use crate::storage::WriteTx;
     // One write transaction from the job count to the recorded state: a concurrent run (an old
     // and a new lease client during a rebind) waits for it and then finds the state told.
@@ -633,8 +641,13 @@ pub async fn self_check(
         .fetch_optional(&mut *tx)
         .await?;
     if told.as_deref() == Some(state.as_str()) {
+        let unsent = unsent_self_check_lines(&mut tx).await?;
         tx.commit().await?;
-        return Ok(told_line);
+        return Ok(SelfCheckLines {
+            line: told_line,
+            unsent,
+            queued: None,
+        });
     }
     if told_line.is_some() {
         // This span is told already: any new line says only what else changed.
@@ -698,15 +711,44 @@ pub async fn self_check(
     .bind(&state)
     .execute(&mut *tx)
     .await?;
+    let unsent = unsent_self_check_lines(&mut tx).await?;
     tx.commit().await?;
-    if let Some((id, line)) = &queued {
-        match post_line(pool, *id, home_session, line).await {
-            Ok(true) => {}
-            Ok(false) => tracing::warn!("hub self-check line is queued; no transport took it"),
-            Err(error) => tracing::warn!(%error, "hub self-check line not posted; retried later"),
-        }
+    Ok(SelfCheckLines {
+        line: told_line.or(queued.as_ref().map(|(id, _)| *id)),
+        unsent,
+        queued,
+    })
+}
+
+/// The self-check lines still to be posted, oldest first ([`SelfCheckLines::unsent`]).
+async fn unsent_self_check_lines(
+    conn: &mut sqlx::SqliteConnection,
+) -> crate::error::Result<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM chat_outbox
+          WHERE delivered_at IS NULL AND cancelled_at IS NULL AND send_uncertain_at IS NULL
+            AND id IN (SELECT outbox_id FROM report_delivery_parts
+                        WHERE json_extract(report_json, '$.topic_key') = ?)
+          ORDER BY id",
+    )
+    .bind(BOOT_CHECK_TOPIC)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Posts the line `lines` queued, if any, right after [`queue_self_check`].
+///
+/// A standby's chat sends wait for the lease holder, but this line is about this machine, so it
+/// is posted under a holder gate of its own: at most once per outcome, never for anything else.
+pub async fn post_queued_line(pool: &sqlx::SqlitePool, home_session: &str, lines: &SelfCheckLines) {
+    let Some((id, line)) = &lines.queued else {
+        return;
+    };
+    match post_line(pool, *id, home_session, line).await {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!("hub self-check line is queued; no transport took it"),
+        Err(error) => tracing::warn!(%error, "hub self-check line not posted; retried later"),
     }
-    Ok(told_line.or(queued.map(|(id, _)| id)))
 }
 
 /// The last told no-holder span (`<fence>:<since>`) and its line, while that line stands:
@@ -761,21 +803,27 @@ pub enum LineDelivery {
     Delivered,
     /// It is still queued: no transport took it yet.
     Pending,
-    /// No such self-check line, or it was cancelled (a newer outcome replaced it).
+    /// Nothing left to post: no such self-check line, it was cancelled (a newer outcome
+    /// replaced it), or a post of it ended with an unknown outcome and is never repeated.
     Missing,
 }
 
-/// Posts self-check line `id` (the outbox id [`self_check`] returned) again when it is still
-/// queued, under its own holder gate like [`self_check`]: the daemon retries a standby's line
+/// Posts self-check line `id` (an outbox id of [`SelfCheckLines`]) when it is still queued,
+/// under its own holder gate like [`post_queued_line`]: the daemon delivers a standby's line
 /// this way, since a standby never runs the holder's flush of queued replies. Only that exact
-/// row counts, never another self-check line delivered earlier. Reports where it stands.
+/// row counts, never another self-check line delivered earlier. A queued line first waits for
+/// `ready`; one queued before this machine knew its home channel goes to `home_session`.
+/// Reports where it stands.
 pub async fn deliver_self_check_line(
     pool: &sqlx::SqlitePool,
     id: i64,
+    home_session: &str,
+    ready: impl std::future::Future<Output = ()>,
 ) -> crate::error::Result<LineDelivery> {
     let row: Option<(String, String, bool)> = sqlx::query_as(
         "SELECT session_key, text, delivered_at IS NOT NULL FROM chat_outbox
           WHERE id = ? AND cancelled_at IS NULL
+            AND (delivered_at IS NOT NULL OR send_uncertain_at IS NULL)
             AND id IN (SELECT outbox_id FROM report_delivery_parts
                         WHERE json_extract(report_json, '$.topic_key') = ?)",
     )
@@ -783,13 +831,26 @@ pub async fn deliver_self_check_line(
     .bind(BOOT_CHECK_TOPIC)
     .fetch_optional(pool)
     .await?;
-    let Some((home_session, line, delivered)) = row else {
+    let Some((mut session, line, delivered)) = row else {
         return Ok(LineDelivery::Missing);
     };
     if delivered {
         return Ok(LineDelivery::Delivered);
     }
-    match post_line(pool, id, &home_session, &line).await {
+    let addressed = |key: &str| {
+        crate::chat::session::SessionKey::from_storage_key(key)
+            .is_ok_and(|session| !session.channel_id.trim().is_empty())
+    };
+    if !addressed(&session) && addressed(home_session) {
+        sqlx::query("UPDATE chat_outbox SET session_key = ? WHERE id = ?")
+            .bind(home_session)
+            .bind(id)
+            .execute(pool)
+            .await?;
+        session = home_session.to_owned();
+    }
+    ready.await;
+    match post_line(pool, id, &session, &line).await {
         Ok(true) => Ok(LineDelivery::Delivered),
         Ok(false) => Ok(LineDelivery::Pending),
         Err(error) => {
@@ -1028,10 +1089,82 @@ mod tests {
         let gate: crate::holder::HolderGate = std::sync::Arc::new(move || holder);
         crate::chat::reply::with_transport(
             transport.clone(),
-            crate::holder::scope(gate, self_check(pool, &home(), facts)),
+            crate::holder::scope(gate, async {
+                let lines = queue_self_check(pool, &home(), facts).await?;
+                post_queued_line(pool, &home(), &lines).await;
+                crate::error::Result::Ok(lines.line)
+            }),
         )
         .await
         .expect("self-check")
+    }
+
+    async fn deliver(
+        pool: &sqlx::SqlitePool,
+        transport: &std::sync::Arc<Sent>,
+        id: i64,
+    ) -> LineDelivery {
+        let ready = std::future::ready(());
+        crate::chat::reply::with_transport(
+            transport.clone(),
+            deliver_self_check_line(pool, id, &home(), ready),
+        )
+        .await
+        .expect("delivery pass")
+    }
+
+    /// A line the owner has not got is handed back though its outcome was told already (a
+    /// restarted daemon), until it is delivered.
+    #[tokio::test]
+    async fn an_unsent_line_of_a_told_outcome_is_handed_back() {
+        let pool = crate::storage::memory().await.unwrap();
+        let facts = BootFacts {
+            lease: Some(standby(Some("Laptop B"))),
+            ..healthy()
+        };
+        let first = queue_self_check(&pool, &home(), &facts).await.unwrap();
+        let id = first.line.expect("queued");
+        assert_eq!(first.unsent, [id]);
+        let again = queue_self_check(&pool, &home(), &facts).await.unwrap();
+        assert_eq!((again.line, again.queued), (None, None));
+        assert_eq!(again.unsent, [id]);
+        assert_eq!(
+            deliver(&pool, &sent(true), id).await,
+            LineDelivery::Delivered
+        );
+        let told = queue_self_check(&pool, &home(), &facts).await.unwrap();
+        assert_eq!(told, SelfCheckLines::default());
+    }
+
+    /// A line queued before the checkpoint gave this machine a channel goes to the channel it
+    /// knows now; a post with an unknown outcome is never repeated.
+    #[tokio::test]
+    async fn a_line_without_a_channel_goes_to_the_home_known_later() {
+        let pool = crate::storage::memory().await.unwrap();
+        let nowhere =
+            crate::chat::session::SessionKey::new("slack", None::<String>, "", None::<String>, "");
+        let facts = BootFacts {
+            lease: Some(standby(Some("Laptop B"))),
+            ..healthy()
+        };
+        let lines = queue_self_check(&pool, &nowhere.storage_key(), &facts).await;
+        let id = lines.unwrap().line.expect("queued");
+        assert_eq!(
+            deliver(&pool, &sent(false), id).await,
+            LineDelivery::Pending
+        );
+        let key: String = sqlx::query_scalar("SELECT session_key FROM chat_outbox WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(key, home());
+        sqlx::query("UPDATE chat_outbox SET send_uncertain_at = 'now' WHERE id = ?")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(deliver(&pool, &sent(true), id).await, LineDelivery::Missing);
     }
 
     async fn queued_lines(pool: &sqlx::SqlitePool) -> Vec<(String, bool)> {
@@ -1316,11 +1449,7 @@ mod tests {
         assert_ne!(id, older);
         let retry = |transport: std::sync::Arc<Sent>| {
             let pool = pool.clone();
-            async move {
-                crate::chat::reply::with_transport(transport, deliver_self_check_line(&pool, id))
-                    .await
-                    .expect("delivery pass")
-            }
+            async move { deliver(&pool, &transport, id).await }
         };
         assert_eq!(
             retry(sent(false)).await,
@@ -1364,12 +1493,7 @@ mod tests {
             Some(first)
         );
         let transport = sent(true);
-        crate::chat::reply::with_transport(
-            transport.clone(),
-            deliver_self_check_line(&pool, first),
-        )
-        .await
-        .unwrap();
+        deliver(&pool, &transport, first).await;
         assert_eq!(
             start_id(&pool, &transport, &no_holder(100), false).await,
             Some(first),

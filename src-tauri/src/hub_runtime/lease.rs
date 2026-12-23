@@ -243,6 +243,8 @@ pub(crate) fn hosted_state() -> HostedBot {
 
 /// Updates the daemon's hosted bot state (and the hub env active bot outside unit tests).
 pub(crate) fn set_hosted_state(hosted: HostedBot) {
+    // First, so no bot is ever served whose tokens the gate takes for an unenrolled machine's.
+    super::chat_tokens::install_enrollment();
     #[cfg(not(test))]
     ferryx_hub::hub_env::set_active_bot(hosted.bot().cloned().unwrap_or_default());
     with_hosted(|slot| *slot = Some(hosted));
@@ -1446,8 +1448,8 @@ where
     BOOT_TASKS.track(&archiving);
     let checks = tokio::spawn(self_check_on_lease_change(gate_roles, no_holder, settled));
     BOOT_TASKS.track(&checks);
-    let retries = tokio::spawn(retry_no_holder_line(
-        NO_HOLDER_LINE.subscribe(),
+    let retries = tokio::spawn(retry_unsent_lines(
+        UNSENT_LINES.subscribe(),
         client_alive,
         move |span| delivered_state.note_no_holder_delivered(span),
         retry_self_check_line,
@@ -1506,97 +1508,136 @@ async fn self_check_on_lease_change(
     tokio::join!(forward, rerun);
 }
 
-/// First wait between attempts to post a queued no-holder line; doubled after each attempt up
-/// to [`NO_HOLDER_RETRY_MAX`].
-const NO_HOLDER_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
-/// Longest wait between attempts to post a queued no-holder line.
-const NO_HOLDER_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// First wait between attempts to post an unsent self-check line; doubled after each attempt up
+/// to [`UNSENT_RETRY_MAX`].
+const UNSENT_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest wait between attempts to post an unsent self-check line.
+const UNSENT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// A no-holder line: its outbox id and the span it is about (the relay's anchor,
 /// [`ferryx_hub::readiness::BootFacts::no_holder_span`]).
 type NoHolderLine = (i64, Option<(u64, u64)>);
 
-/// The no-holder line the newest self-check returned: set when a self-check run that saw the
-/// account without a holder queued its line, or found it queued for the same span already (a
-/// restarted daemon), cleared when a later run queued any other line
-/// ([`note_self_check_line`]). The retry delivers exactly this row.
-pub(super) static NO_HOLDER_LINE: std::sync::LazyLock<
-    tokio::sync::watch::Sender<Option<NoHolderLine>>,
-> = std::sync::LazyLock::new(|| tokio::sync::watch::channel(None).0);
-
-/// Records the line a self-check run with `facts` returned (`line`, its outbox id): a standby's
-/// no-holder line becomes [`NO_HOLDER_LINE`] with its span, any other line clears it, and a
-/// run that returned none (the outcome was told already) leaves it.
-pub(super) fn note_self_check_line(facts: &ferryx_hub::readiness::BootFacts, line: Option<i64>) {
-    note_self_check_line_on(&NO_HOLDER_LINE, facts, line);
+/// The self-check lines [`retry_unsent_lines`] delivers, by outbox id.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct UnsentLines {
+    pub(super) ids: Vec<i64>,
+    /// The one of `ids` that says no machine holds the lease. It stays listed once delivered,
+    /// so a rebound lease client hears of it too.
+    no_holder: Option<NoHolderLine>,
 }
 
-fn note_self_check_line_on(
-    kept: &tokio::sync::watch::Sender<Option<NoHolderLine>>,
+/// What the newest self-check left to deliver ([`note_self_check_lines`]).
+pub(super) static UNSENT_LINES: std::sync::LazyLock<tokio::sync::watch::Sender<UnsentLines>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(UnsentLines::default()).0);
+
+/// Whether a self-check with `facts` ran on the machine that runs the hub.
+pub(super) fn runs_hub(facts: &ferryx_hub::readiness::BootFacts) -> bool {
+    let holder = ferryx_hub::control::LeaseRole::Holder;
+    facts
+        .lease
+        .as_ref()
+        .is_none_or(|lease| lease.role == holder)
+}
+
+/// Hands `lines`, recorded by a self-check with `facts`, to [`retry_unsent_lines`]. A holder
+/// posts its own lines, so there only a line still left from its standby time stays listed.
+pub(super) fn note_self_check_lines(
     facts: &ferryx_hub::readiness::BootFacts,
-    line: Option<i64>,
+    lines: &ferryx_hub::readiness::SelfCheckLines,
 ) {
-    let Some(id) = line else { return };
+    note_self_check_lines_on(&UNSENT_LINES, facts, lines);
+}
+
+fn note_self_check_lines_on(
+    unsent: &tokio::sync::watch::Sender<UnsentLines>,
+    facts: &ferryx_hub::readiness::BootFacts,
+    lines: &ferryx_hub::readiness::SelfCheckLines,
+) {
     let no_holder = facts.lease.as_ref().is_some_and(|lease| {
         lease.role == ferryx_hub::control::LeaseRole::Standby && lease.no_holder_past_ttl
     });
-    let next = no_holder.then_some((id, facts.no_holder_span));
-    kept.send_if_modified(|current| {
+    unsent.send_if_modified(|current| {
+        let mut ids = lines.unsent.clone();
+        if runs_hub(facts) {
+            ids.retain(|id| current.ids.contains(id));
+        }
+        let told = match lines.line {
+            Some(id) => Some((id, facts.no_holder_span)),
+            // Told already, about a span the relay did not anchor.
+            None => current.no_holder,
+        };
+        let told = told.filter(|_| no_holder);
+        if let Some((id, _)) = told.filter(|(id, _)| !ids.contains(id)) {
+            ids.insert(0, id);
+        }
+        let next = UnsentLines {
+            ids,
+            no_holder: told,
+        };
         let changed = *current != next;
         *current = next;
         changed
     });
 }
 
-/// Posts the queued no-holder line [`NO_HOLDER_LINE`] names again (`attempt`) until it reached
-/// the owner, waiting [`NO_HOLDER_RETRY_FIRST`], then twice as long each time up to
-/// [`NO_HOLDER_RETRY_MAX`]: a standby never runs the holder's flush of queued replies, so a line
-/// its first post missed would otherwise stay queued. Only once that exact line was delivered
-/// does `delivered` tell the lease client the span it was about (the client reports it to the
-/// relay only while that is the current span, so no other machine raises it); a newer line, or
-/// a cancelled one, ends the attempts on it. Ends with the lease client (`client` closes).
-async fn retry_no_holder_line<A, F>(
-    mut lines: tokio::sync::watch::Receiver<Option<NoHolderLine>>,
+/// Delivers the self-check lines `lines` names: tries each at once (`attempt`), and those that
+/// did not go out again after [`UNSENT_RETRY_FIRST`], then after twice as long each time up to
+/// [`UNSENT_RETRY_MAX`]. A standby never runs the holder's flush of queued replies, so nothing
+/// else would post them. A line leaves once it was delivered or is no longer to be posted (a
+/// newer outcome replaced it); newer lines are tried at once. Only once the no-holder line
+/// itself was delivered does `delivered` tell the lease client the span it was about (the
+/// client reports it to the relay only while that is the current span, so no other machine
+/// raises it). What an attempt returns with its outcome (the loan of the token it used)
+/// replaces the one before and is kept until no line is left; `None` keeps the one before.
+/// Ends with the lease client (`client` closes).
+pub(super) async fn retry_unsent_lines<A, F, K>(
+    mut lines: tokio::sync::watch::Receiver<UnsentLines>,
     mut client: tokio::sync::watch::Receiver<bool>,
     delivered: impl Fn(Option<(u64, u64)>),
     attempt: A,
 ) where
     A: Fn(i64) -> F,
-    F: std::future::Future<Output = ferryx_hub::readiness::LineDelivery>,
+    F: std::future::Future<Output = (ferryx_hub::readiness::LineDelivery, Option<K>)>,
 {
     use ferryx_hub::readiness::LineDelivery;
     let closed = async move { while client.changed().await.is_ok() {} };
     let run = async move {
+        let mut kept: Option<K> = None;
         loop {
-            let line = *lines.borrow_and_update();
-            // A newer line replaced this one while it was being retried.
-            let mut replaced = false;
-            if let Some((id, span)) = line {
-                let mut wait = NO_HOLDER_RETRY_FIRST;
-                loop {
-                    match attempt(id).await {
+            let UnsentLines { mut ids, no_holder } = lines.borrow_and_update().clone();
+            let mut wait = UNSENT_RETRY_FIRST;
+            loop {
+                let mut left = Vec::new();
+                for id in ids {
+                    let (outcome, keep) = attempt(id).await;
+                    if keep.is_some() {
+                        kept = keep;
+                    }
+                    match outcome {
                         LineDelivery::Delivered => {
-                            delivered(span);
-                            break;
-                        }
-                        LineDelivery::Missing => break,
-                        LineDelivery::Pending => {}
-                    }
-                    tokio::select! {
-                        () = tokio::time::sleep(wait) => {}
-                        changed = lines.changed() => {
-                            if changed.is_err() {
-                                return;
+                            if let Some((_, span)) = no_holder.filter(|(told, _)| *told == id) {
+                                delivered(span);
                             }
-                            replaced = true;
-                            break;
                         }
+                        LineDelivery::Missing => {}
+                        LineDelivery::Pending => left.push(id),
                     }
-                    wait = wait.saturating_mul(2).min(NO_HOLDER_RETRY_MAX);
                 }
-            }
-            if !replaced && lines.changed().await.is_err() {
-                return;
+                ids = left;
+                if ids.is_empty() {
+                    drop(kept.take());
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(wait), if !ids.is_empty() => {}
+                    changed = lines.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                }
+                wait = wait.saturating_mul(2).min(UNSENT_RETRY_MAX);
             }
         }
     };
@@ -1606,93 +1647,159 @@ async fn retry_no_holder_line<A, F>(
     }
 }
 
+/// [`retry_unsent_lines`] of a hub that waits for a relay: no lease client to tell. Runs until
+/// it is aborted.
+pub(super) async fn retry_unsent_lines_without_client() {
+    let (_open, client) = tokio::sync::watch::channel(true);
+    retry_unsent_lines(
+        UNSENT_LINES.subscribe(),
+        client,
+        |_| {},
+        retry_self_check_line,
+    )
+    .await;
+}
+
 /// One delivery pass over self-check line `id` (see
-/// [`ferryx_hub::readiness::deliver_self_check_line`]), with this machine's delivery keys.
-async fn retry_self_check_line(id: i64) -> ferryx_hub::readiness::LineDelivery {
+/// [`ferryx_hub::readiness::deliver_self_check_line`]), with this machine's delivery keys. A
+/// line queued during the hub start waits for the hub to be published. With a lent token the
+/// post first waits, bounded, for the relay's answer about it. Returns the loan of that token,
+/// `None` when the lease view or the checkpoint could not be read.
+pub(super) async fn retry_self_check_line(
+    id: i64,
+) -> (
+    ferryx_hub::readiness::LineDelivery,
+    Option<ferryx_hub::chat_gate::Loan<'static>>,
+) {
     use ferryx_hub::readiness::LineDelivery;
+    let mut published = HUB_PUBLISHED.subscribe();
+    if published.wait_for(|open| *open).await.is_err() {
+        return (LineDelivery::Pending, None);
+    }
     let Some(launch) = supervisor_launch() else {
-        return LineDelivery::Pending;
+        return (LineDelivery::Pending, None);
     };
-    let Some(delivery) = self_check_delivery(&launch).await else {
-        return LineDelivery::Pending;
+    let Some(settings) = delivery_settings(&launch).await else {
+        return (LineDelivery::Pending, None);
     };
-    match delivery
-        .run(ferryx_hub::readiness::deliver_self_check_line(
-            &launch.hub.pool,
-            id,
-        ))
-        .await
-    {
+    let delivery = SelfCheckDelivery::new(settings);
+    let settings = &delivery.settings;
+    let ready = async {
+        if settings.env.contains_key("SLACK_BOT_TOKEN") {
+            let _ = super::chat_tokens::settle(ferryx_hub::chat_gate::SLACK).await;
+        }
+    };
+    let pool = &launch.hub.pool;
+    let pass = ferryx_hub::readiness::deliver_self_check_line(pool, id, &settings.home, ready);
+    let outcome = match settings.run(pass).await {
         Ok(state) => state,
         Err(error) => {
             tracing::warn!(%error, "hub self-check line was not retried");
             LineDelivery::Pending
         }
-    }
+    };
+    (outcome, settings.complete.then_some(delivery.lent))
 }
 
 /// What the hub's self-check line goes out with: the home session it is queued to and the
 /// Slack delivery keys this machine sets nowhere itself, taken from its newest stored
 /// checkpoint. A standby that never held the lease got no import, so without them its owner
 /// line (the account without a holder above all) has no token or channel to go to.
-pub(super) struct SelfCheckDelivery {
+pub(super) struct DeliverySettings {
     pub(super) home: String,
-    env: std::collections::BTreeMap<String, String>,
+    pub(super) env: std::collections::BTreeMap<String, String>,
+    /// False when the stored checkpoint could not be read, so `env` lacks its keys.
+    pub(super) complete: bool,
 }
 
-impl SelfCheckDelivery {
+impl DeliverySettings {
     /// Runs `future` with the delivery keys as the hub env's last fallback, in this task only.
     pub(super) async fn run<F: std::future::Future>(&self, future: F) -> F::Output {
         ferryx_hub::hub_env::with_fallback(self.env.clone(), future).await
     }
 }
 
-/// The self-check's delivery, `None` while this daemon's lease view is not settled (see
-/// [`crate::daemon::supervisor_lease_client::SupervisorLeaseState::view_settled`]): an
+/// [`DeliverySettings`] of a post, with the checkpoint's chat token kept claimed for it.
+pub(super) struct SelfCheckDelivery {
+    pub(super) settings: DeliverySettings,
+    lent: ferryx_hub::chat_gate::Loan<'static>,
+}
+
+impl SelfCheckDelivery {
+    pub(super) fn new(settings: DeliverySettings) -> Self {
+        let secrets = settings
+            .env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()));
+        let lent = ferryx_hub::chat_gate::gate().lend(&hosted_bot_or_default(), secrets);
+        Self { settings, lent }
+    }
+}
+
+/// The self-check's delivery settings, `None` while this daemon's lease view is not settled
+/// (see [`crate::daemon::supervisor_lease_client::SupervisorLeaseState::view_settled`]): an
 /// outcome recorded then could reset the record of a line already told.
-pub(super) async fn self_check_delivery(launch: &HubLaunch) -> Option<SelfCheckDelivery> {
+pub(super) async fn delivery_settings(launch: &HubLaunch) -> Option<DeliverySettings> {
     if lease_gate().is_some_and(|gate| !gate.view_settled()) {
         return None;
     }
-    let local_home = launch.hub.home_session();
+    let mut local_home = launch.hub.home_session();
+    if launch.hub.missing_owner_variable().is_some() && local_home.channel_id == local_home.user_id
+    {
+        // The DM of an owner nobody set: a stand-in name that addresses no one.
+        local_home.channel_id.clear();
+        local_home.user_id.clear();
+    }
     let home_channel_set = !local_home.channel_id.trim().is_empty();
+    let on_slack = local_home.platform.eq_ignore_ascii_case("slack");
+    let bot = hosted_bot_or_default();
     // The local secret chain reads files: off the async runtime threads.
     let local = crate::ipc::run_blocking(move || {
+        // Another bot's token is in its own home, never in the gateway secrets file.
+        let token = ferryx_hub::config::configured_secret_for("SLACK_BOT_TOKEN", &bot);
+        let gateway_home = ferryx_hub::config::secret_home().filter(|_| bot.is_default());
         Ok(slack_delivery_set_locally(
             |key| ferryx_hub::hub_env::var(key).ok(),
             |path| std::fs::read_to_string(path).ok(),
-            ferryx_hub::config::secret_home().as_deref(),
-            home_channel_set,
+            gateway_home.as_deref(),
+            home_channel_set || token.is_some(),
         ))
     })
     .await
     .unwrap_or(true);
     // Never mixed: a machine with any Slack delivery setting of its own posts with its own.
-    let env = if local {
-        std::collections::BTreeMap::new()
+    let checkpoint = if local || !on_slack {
+        Some(std::collections::BTreeMap::new())
     } else {
         checkpoint_delivery_env().await
     };
+    let complete = checkpoint.is_some();
+    let env = checkpoint.unwrap_or_default();
     let home = home_with_fallback(local_home, &env).storage_key();
-    Some(SelfCheckDelivery { home, env })
+    Some(DeliverySettings {
+        home,
+        env,
+        complete,
+    })
 }
 
 /// Whether this machine sets any Slack delivery setting itself, through the full local chain
 /// the hub reads (`lookup` is the daemon environment and the hub env file): the bot token by
 /// `SLACK_BOT_TOKEN_FILE`, `SLACK_BOT_TOKEN` or the gateway secrets file under `home`
 /// ([`ferryx_hub::config::secret_from_lookup`]), the home channel or owner by their keys or
-/// `_FILE` pointers, or a home channel the hub config resolves (`home_channel_set`).
+/// `_FILE` pointers, or one the caller found (`found`: a home channel the hub config resolves,
+/// the token of a bot other than `default`).
 fn slack_delivery_set_locally(
     lookup: impl Fn(&str) -> Option<String>,
     read: impl Fn(&std::path::Path) -> Option<String>,
     home: Option<&std::path::Path>,
-    home_channel_set: bool,
+    found: bool,
 ) -> bool {
     let set = |key: &str| {
         lookup(key).is_some_and(|value| !value.trim().is_empty())
             || lookup(&format!("{key}_FILE")).is_some()
     };
-    home_channel_set
+    found
         || ferryx_hub::config::secret_from_lookup("SLACK_BOT_TOKEN", &lookup, &read, home).is_some()
         || set("SLACK_HOME_CHANNEL")
         || set("FERRYX_HUB_SLACK_OWNER")
@@ -1734,24 +1841,23 @@ fn home_with_fallback(
 }
 
 /// The Slack delivery keys of the newest checkpoint stored here, read once per checkpoint.
-static DELIVERY_ENV: std::sync::Mutex<
+pub(super) static DELIVERY_ENV: std::sync::Mutex<
     Option<(String, std::collections::BTreeMap<String, String>)>,
 > = std::sync::Mutex::new(None);
 
 /// [`ferryx_hub::hub_env::archive_delivery_env`] of the newest checkpoint this machine stores
-/// (its own export or one pulled from the holder); empty without one. Values are never logged.
-async fn checkpoint_delivery_env() -> std::collections::BTreeMap<String, String> {
+/// (its own export or one pulled from the holder); empty without one, `None` when it cannot be
+/// read. Values are never logged.
+async fn checkpoint_delivery_env() -> Option<std::collections::BTreeMap<String, String>> {
     let Some(newest) = crate::supervisor_checkpoint::shared().local() else {
-        return std::collections::BTreeMap::new();
+        return Some(std::collections::BTreeMap::new());
     };
     if let Some((id, env)) = &*DELIVERY_ENV.lock().unwrap_or_else(|e| e.into_inner()) {
         if *id == newest.id {
-            return env.clone();
+            return Some(env.clone());
         }
     }
-    let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() else {
-        return std::collections::BTreeMap::new();
-    };
+    let dir = crate::supervisor_checkpoint::checkpoint_dir()?;
     let path = crate::supervisor_checkpoint::CheckpointStore::new(dir).path_of(&newest.id);
     let read = crate::ipc::run_blocking(move || {
         let internal = |error: String| crate::ipc::error::IpcError::internal(error);
@@ -1764,11 +1870,11 @@ async fn checkpoint_delivery_env() -> std::collections::BTreeMap<String, String>
         Ok(env) => {
             *DELIVERY_ENV.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((newest.id, env.clone()));
-            env
+            Some(env)
         }
         Err(error) => {
             tracing::warn!(checkpoint = %newest.id, %error, "checkpoint delivery keys were not read");
-            std::collections::BTreeMap::new()
+            None
         }
     }
 }
@@ -1992,13 +2098,61 @@ mod no_holder_status_tests {
         }));
     }
 
+    fn unsent(id: i64, span: Option<(u64, u64)>) -> UnsentLines {
+        UnsentLines {
+            ids: vec![id],
+            no_holder: Some((id, span)),
+        }
+    }
+
+    /// The token lent to a line stays lent between its attempts and is given back after them.
+    #[tokio::test(start_paused = true)]
+    async fn what_an_attempt_borrows_is_kept_until_the_line_settles() {
+        use ferryx_hub::readiness::LineDelivery;
+        let (line, lines) = tokio::sync::watch::channel(unsent(1, None));
+        let (_client, client_alive) = tokio::sync::watch::channel(true);
+        let loan = Arc::new(());
+        let lent = Arc::clone(&loan);
+        let (tried, mut tries) = tokio::sync::mpsc::unbounded_channel();
+        let retry = tokio::spawn(retry_unsent_lines(
+            lines,
+            client_alive,
+            |_| {},
+            move |id| {
+                tried.send((id, Arc::strong_count(&lent))).unwrap();
+                // Line 4 cannot read the checkpoint: it has no loan to give.
+                let keep = (id != 4).then(|| Arc::clone(&lent));
+                async move {
+                    if id == 2 {
+                        (LineDelivery::Delivered, keep)
+                    } else {
+                        (LineDelivery::Pending, keep)
+                    }
+                }
+            },
+        ));
+        // Held here and by the closure; from the second attempt on also by the one before.
+        assert_eq!(tries.recv().await, Some((1, 2)));
+        assert_eq!(tries.recv().await, Some((1, 3)));
+        assert_eq!(tries.recv().await, Some((1, 3)));
+        // A newer line takes over what is lent; once it is delivered nothing is.
+        line.send_replace(unsent(2, None));
+        assert_eq!(tries.recv().await, Some((2, 3)));
+        line.send_replace(unsent(3, None));
+        assert_eq!(tries.recv().await, Some((3, 2)));
+        line.send_replace(unsent(4, None));
+        assert_eq!(tries.recv().await, Some((4, 3)));
+        assert_eq!(tries.recv().await, Some((4, 3)));
+        retry.abort();
+    }
+
     /// The retry works on exactly the no-holder line the self-check queued: an older line that
     /// was delivered never counts. A line no transport took is posted again after 30 s, then
     /// 60 s; only once it was delivered is the lease client told. A newer line replaces it.
     #[tokio::test(start_paused = true)]
     async fn a_queued_no_holder_line_is_retried_with_backoff_until_delivered() {
         use ferryx_hub::readiness::LineDelivery;
-        let (line, lines) = tokio::sync::watch::channel(Some((3_i64, Some((1_u64, 100_u64)))));
+        let (line, lines) = tokio::sync::watch::channel(unsent(3, Some((1, 100))));
         let (client, client_alive) = tokio::sync::watch::channel(true);
         let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
         // Row 3 (an older line) was delivered; row 7 fails twice, then goes out; row 9 at once.
@@ -2014,7 +2168,7 @@ mod no_holder_status_tests {
         let retry = tokio::spawn({
             let attempts = Arc::clone(&attempts);
             let spans = Arc::clone(&spans);
-            retry_no_holder_line(
+            retry_unsent_lines(
                 lines,
                 client_alive,
                 move |span| {
@@ -2027,7 +2181,7 @@ mod no_holder_status_tests {
                         .unwrap()
                         .push((id, tokio::time::Instant::now()));
                     let outcome = outcomes.lock().unwrap().pop_front().unwrap();
-                    async move { outcome }
+                    async move { (outcome, Some(())) }
                 },
             )
         });
@@ -2040,7 +2194,7 @@ mod no_holder_status_tests {
         .expect("retry alive");
 
         let start = tokio::time::Instant::now();
-        line.send_replace(Some((7, Some((1, 100)))));
+        line.send_replace(unsent(7, Some((1, 100))));
         tokio::time::timeout(
             std::time::Duration::from_secs(600),
             delivered.wait_for(|n| *n == 2),
@@ -2059,13 +2213,13 @@ mod no_holder_status_tests {
             tries,
             [
                 std::time::Duration::ZERO,
-                NO_HOLDER_RETRY_FIRST,
-                NO_HOLDER_RETRY_FIRST * 3
+                UNSENT_RETRY_FIRST,
+                UNSENT_RETRY_FIRST * 3
             ],
             "told only after row 7 itself went out"
         );
 
-        line.send_replace(Some((9, Some((2, 900)))));
+        line.send_replace(unsent(9, Some((2, 900))));
         tokio::time::timeout(
             std::time::Duration::from_secs(600),
             delivered.wait_for(|n| *n == 3),
@@ -2083,30 +2237,50 @@ mod no_holder_status_tests {
         retry.await.expect("the retry ends with the lease client");
     }
 
-    /// A self-check run records its line for the retry only when it was a standby's no-holder
-    /// line; any other queued line clears it, and a run that queued nothing leaves it.
+    /// Every line a standby's self-check left unsent goes to the retry, a no-holder line with
+    /// its span; one told already stays listed for the lease client. The same lines again start
+    /// no new pass. A holder posts its own lines and keeps only one left from before.
     #[test]
-    fn only_a_no_holder_line_is_kept_for_the_retry() {
-        let facts = |no_holder_past_ttl| ferryx_hub::readiness::BootFacts {
+    fn every_unsent_line_of_a_standby_is_kept_for_the_retry() {
+        use ferryx_hub::control::LeaseRole;
+        use ferryx_hub::readiness::SelfCheckLines;
+        let facts = |role, no_holder_past_ttl: bool| ferryx_hub::readiness::BootFacts {
             owner_missing: None,
             workspace: Ok(()),
             lease: Some(ferryx_hub::control::LiveLease {
-                role: ferryx_hub::control::LeaseRole::Standby,
+                role,
                 no_holder_past_ttl,
                 ..Default::default()
             }),
             no_holder_span: no_holder_past_ttl.then_some((1, 100)),
         };
-        let (line, mut lines) = tokio::sync::watch::channel(None);
-        note_self_check_line_on(&line, &facts(true), Some(11));
-        assert_eq!(*lines.borrow_and_update(), Some((11, Some((1, 100)))));
-        note_self_check_line_on(&line, &facts(true), None);
+        let found = |line, unsent: &[i64]| SelfCheckLines {
+            line,
+            unsent: unsent.to_vec(),
+            queued: None,
+        };
+        let (slot, mut lines) = tokio::sync::watch::channel(UnsentLines::default());
+        let no_holder = facts(LeaseRole::Standby, true);
+        let standby = facts(LeaseRole::Standby, false);
+        let holder = facts(LeaseRole::Holder, false);
+        let told = Some((11, Some((1, 100))));
+        note_self_check_lines_on(&slot, &no_holder, &found(Some(11), &[11]));
+        assert_eq!(*lines.borrow_and_update(), unsent(11, Some((1, 100))));
+        // The same line again, unsent or delivered.
+        note_self_check_lines_on(&slot, &no_holder, &found(Some(11), &[11]));
+        note_self_check_lines_on(&slot, &no_holder, &found(Some(11), &[]));
         assert!(!lines.has_changed().unwrap());
-        // The same line handed back again (a restarted daemon's check): no new retry pass.
-        note_self_check_line_on(&line, &facts(true), Some(11));
+        // What else failed in the same span is a line of its own.
+        note_self_check_lines_on(&slot, &no_holder, &found(Some(11), &[12]));
+        assert_eq!(lines.borrow_and_update().ids, [11, 12]);
+        assert_eq!(slot.borrow().no_holder, told);
+        note_self_check_lines_on(&slot, &standby, &found(Some(13), &[13]));
+        let kept = lines.borrow_and_update().clone();
+        assert_eq!((kept.ids, kept.no_holder), (vec![13], None));
+        note_self_check_lines_on(&slot, &holder, &found(None, &[13]));
         assert!(!lines.has_changed().unwrap());
-        note_self_check_line_on(&line, &facts(false), Some(12));
-        assert_eq!(*lines.borrow_and_update(), None);
+        note_self_check_lines_on(&slot, &holder, &found(Some(14), &[14]));
+        assert_eq!(*lines.borrow_and_update(), UnsentLines::default());
     }
 
     /// A machine with any Slack delivery setting of its own (the gateway secrets file

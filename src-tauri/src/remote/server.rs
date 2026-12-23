@@ -6564,6 +6564,7 @@ fn gateway_capability_names(
             capabilities.push(supervisor_api::SUPERVISOR_PEER_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY);
         }
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());

@@ -26,18 +26,29 @@
 //!   and not on another.)
 //! - Echoes: the same version again is skipped without a revision bump, and a row records the
 //!   peer it came from (`received_from`) so an exchange never sends it back there.
+//! - Memory of the agent harnesses follows its own rule (compare-and-append, both versions of a
+//!   conflict kept) in [`agent_memory`]; it shares the rounds, the page and the route.
 //! - Session events are append-only and deduplicated by `event_id` while preserving
 //!   `parent_thread_id` for delegated child-thread folding.
 
+mod agent_memory;
+#[cfg(test)]
+mod agent_memory_tests;
 pub mod api;
 mod exchange;
 #[cfg(test)]
 mod exchange_tests;
 
+pub use agent_memory::{
+    append_export, export_cursor, pending_rows, record_outcomes, retry_refused, summary,
+    AgentExport, AgentIdentitySummary, AgentMemoryAnswer, AgentMemoryKey, AgentMemoryOffer,
+    AgentMemoryPage, AgentMemoryPush, AgentMemoryRow, Ancestor, AppendReport, ForeignMemory,
+    RowOutcome, AGENT_ROW_MAX_BYTES,
+};
 pub use exchange::{
-    apply_exchange, complete_exchange, import_from_hub, list_sync_peers, prepare_exchange,
-    prepare_exchange_for, record_exchange_failure, ExchangeOutcome, MemorySyncPeer,
-    PreparedExchange, EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
+    apply_exchange, apply_exchange_with, complete_exchange, import_from_hub, list_sync_peers,
+    prepare_exchange, prepare_exchange_for, record_exchange_failure, ExchangeOutcome,
+    MemorySyncPeer, PreparedExchange, EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
 };
 
 /// Most bytes one memory's text (content, project binding and thread id together) may hold.
@@ -252,6 +263,10 @@ pub struct MemoryExchangeRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub supervisor_id: Option<String>,
+    /// Agent memory of the bot's group. Sent only to a peer that advertises
+    /// `supervisorAgentMemorySyncV1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_memory: Option<AgentMemoryOffer>,
 }
 
 impl MemoryExchangeRequest {
@@ -288,6 +303,9 @@ pub struct MemoryExchangeResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub supervisor_id: Option<String>,
+    /// The answer to the request's `agentMemory`; absent when it had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_memory: Option<AgentMemoryAnswer>,
 }
 
 impl MemoryExchangeResponse {

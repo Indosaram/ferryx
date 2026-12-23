@@ -27,6 +27,7 @@ impl FakeBackend {
                 rows_through: 9,
                 more: false,
                 supervisor_id: None,
+                agent_memory: None,
             },
         }
     }
@@ -299,6 +300,7 @@ async fn a_malformed_or_foreign_bot_round_is_refused() {
                 rows_through: 10,
                 more: false,
                 supervisor_id,
+                agent_memory: None,
             })
         }
     }

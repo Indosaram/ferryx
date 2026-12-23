@@ -41,6 +41,11 @@ pub(crate) const SUPERVISOR_MEMORY_SYNC_CAPABILITY: &str = "supervisorMemorySync
 
 #[path = "supervisor_bots_api.rs"]
 pub(crate) mod bots;
+
+/// Capability of a machine whose memory exchange also carries the memory of its agent harnesses
+/// (`agentMemory` in the same rounds). Which harnesses it supports is in each round, not here.
+pub(crate) const SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY: &str = "supervisorAgentMemorySyncV1";
+
 #[path = "supervisor_peer_api.rs"]
 pub(crate) mod peer;
 

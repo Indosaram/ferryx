@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
-import type { ChatOp, HarnessView, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
+import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
@@ -55,6 +55,29 @@ function memory(memoryId: string, content: string, editedByUser = false): Synced
     contentSha256: "",
     updatedAt: AT,
   };
+}
+
+function syncHarness(overrides: Partial<MemorySyncHarness> = {}): MemorySyncHarness {
+  return { harness: "mhc", enabled: true, error: null, identities: ["ferryx-1", "quiet-2"], identityErrors: {}, leftOut: {}, ...overrides };
+}
+
+function syncIdentity(overrides: Partial<MemorySyncIdentity> = {}): MemorySyncIdentity {
+  return { harness: "mhc", identityKey: "ferryx-1", memories: 4, conflicts: 0, pending: 0, refused: 0, withheld: 0, ...overrides };
+}
+
+function memorySync(status: Partial<MemorySync["status"]> = {}, agentMemory: readonly MemorySyncIdentity[] = []): MemorySync {
+  return {
+    status: { holderOutdated: null, storeError: null, holderOffline: false, holderUnsupported: [], harnesses: [syncHarness()], ...status },
+    agentMemory,
+  };
+}
+
+async function openMemoryWith(sync: MemorySync | undefined) {
+  const fake = createFakeChatTransport();
+  fake.state.memorySync = sync;
+  render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" />);
+  fireEvent.click(await screen.findByTestId("chat-memory-button"));
+  await screen.findByTestId(sync ? "memory-sync" : "memory-empty");
 }
 
 function outboxEntry(requestId: string, state: "queued" | "failed", lastError?: string): OutboxEntry {
@@ -381,6 +404,61 @@ describe("SupervisorChatSurface", () => {
     fake.state.memories = [...fake.state.memories, memory("mem-c", "Synced from the studio")];
     await act(async () => fake.emit({ kind: "memoryChanged", applied: 1 }));
     await waitFor(() => expect(screen.getAllByTestId("memory-row")).toHaveLength(2));
+  });
+
+  it.each<[string, Partial<MemorySync["status"]>, MemorySyncIdentity[], string]>([
+    ["a too old harness", { harnesses: [syncHarness({ enabled: false, error: "MHC_TOO_OLD: mhc too old" })] }, [], "Update mhc to sync its memory."],
+    ["an empty identity list", { harnesses: [syncHarness({ enabled: false, error: "IDENTITIES_EMPTY: none" })] }, [], "mhc has memory here but lists none to sync."],
+    ["a missing harness", { harnesses: [syncHarness({ enabled: false, error: "NOT_INSTALLED: none" })] }, [], "mhc is not installed on this computer."],
+    ["any other failure", { harnesses: [syncHarness({ enabled: false, error: "MHC_FAILED: exited with 1" })] }, [], "mhc memory is not syncing."],
+    ["an offline holder", { holderOffline: true }, [], "Waiting: the supervisor's computer is offline."],
+    ["an outdated holder", { holderOutdated: "mach-holder" }, [], "Update Ferryx on the supervisor's computer to sync memory."],
+    ["a closed store", { storeError: { code: "STORAGE", message: "locked" } }, [], "Memory could not be opened on this computer, so it does not sync."],
+    ["a harness the holder lacks", { holderUnsupported: ["mhc"] }, [], "The supervisor's computer does not sync mhc memory yet."],
+    ["a harness this machine lacks", {}, [syncIdentity({ harness: "claude" })], "This computer does not sync claude memory."],
+  ])("names %s in the memory drawer", async (_name, status, identities, text) => {
+    await openMemoryWith(memorySync(status, identities));
+    expect(screen.getByTestId("memory-sync")).toHaveAttribute("open");
+    expect(screen.getAllByTestId("memory-sync-problem").map((problem) => problem.textContent)).toEqual([text]);
+  });
+
+  it("counts what each memory identity holds back", async () => {
+    await openMemoryWith(
+      memorySync({ harnesses: [syncHarness({ identityErrors: { broken: "UNREADABLE: why" }, leftOut: { "ferryx-1": 2 } })] }, [
+        syncIdentity({ conflicts: 1, refused: 3, withheld: 5, pending: 6 }),
+        syncIdentity({ identityKey: "quiet-2" }),
+      ]),
+    );
+    expect(screen.getByTestId("memory-sync")).toHaveAttribute("open");
+    const lines = screen.getAllByTestId("memory-sync-identity");
+    expect(lines.map((line) => line.dataset.identity)).toEqual(["mhc/ferryx-1", "mhc/quiet-2", "mhc/broken"]);
+    for (const part of ["1 conflict to resolve", "3 refused", "5 not shared here: memory stays with the supervisor it first synced with", "2 not shared", "6 arriving"]) {
+      expect(lines[0]).toHaveTextContent(part);
+    }
+    expect(lines[1]).toHaveTextContent("Synced");
+    expect(lines[2]).toHaveTextContent("Could not be synced");
+  });
+
+  it("says what waits for a project this computer does not have and what was not checked yet", async () => {
+    await openMemoryWith(memorySync({}, [syncIdentity({ identityKey: "elsewhere-3", pending: 6 })]));
+    expect(screen.getByTestId("memory-sync-identity")).toHaveTextContent("6 waiting: this computer has no memory of this project yet");
+    cleanup();
+    await openMemoryWith(memorySync({ harnesses: [syncHarness({ enabled: false })] }, [syncIdentity()]));
+    expect(screen.queryByTestId("memory-sync-problem")).toBeNull();
+    expect(screen.getByTestId("memory-sync-identity")).toHaveTextContent("Checking…");
+  });
+
+  it("does not call memory empty that could not be opened", async () => {
+    await openMemoryWith(memorySync({ storeError: { code: "STORAGE", message: "locked" } }));
+    expect(screen.queryByTestId("memory-empty")).toBeNull();
+  });
+
+  it("folds the memory sync state while nothing needs attention and hides it for an older daemon", async () => {
+    await openMemoryWith(memorySync({}, [syncIdentity()]));
+    expect(screen.getByTestId("memory-sync")).not.toHaveAttribute("open");
+    cleanup();
+    await openMemoryWith(undefined);
+    expect(screen.queryByTestId("memory-sync")).toBeNull();
   });
 
   it("keeps the draft and shows the refusal when a memory looks like a secret", async () => {

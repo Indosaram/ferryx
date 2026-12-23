@@ -14,11 +14,16 @@ pub(crate) mod holder_refs;
 
 // Supervisor chat (plan `goat-supervisor-lease-chat-ui` rev 4). `chat_seams` is the frozen
 // contract; each other module is owned by the lane its doc comment names.
+mod agent_memory;
+mod agent_memory_mhc;
 pub(crate) mod chat_dispatch;
 pub(crate) mod chat_events;
 pub(crate) mod chat_outbox;
 pub(crate) mod chat_push;
 pub(crate) mod chat_seams;
+mod chat_tokens;
+pub(crate) use chat_tokens::chat_token_request;
+mod group_holder;
 pub(crate) mod memory_sync;
 
 /// Daemon start, every lease role: opens this machine's memory store and starts the chat outbox

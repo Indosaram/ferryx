@@ -357,15 +357,34 @@ impl GenerationEffects for DaemonEffects {
     }
 
     async fn self_check(&self, launch: &HubLaunch) {
-        // Skipped while the lease view settles; a standby posts with its checkpoint's keys.
-        let Some(delivery) = self_check_delivery(launch).await else {
+        use ferryx_hub::readiness::{post_queued_line, queue_self_check};
+        // Concurrent runs hand their lines over in the order they recorded them.
+        static ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let order = ORDER.lock().await;
+        // Skipped while the lease view settles.
+        let Some(settings) = delivery_settings(launch).await else {
             return;
         };
         let facts = boot_facts(launch).await;
-        let check = ferryx_hub::readiness::self_check(&launch.hub.pool, &delivery.home, &facts);
-        match delivery.run(check).await {
-            Ok(queued) => note_self_check_line(&facts, queued),
-            Err(error) => tracing::warn!(%error, "hub start self-check did not run"),
+        let pool = &launch.hub.pool;
+        let check = queue_self_check(pool, &settings.home, &facts);
+        let lines = match settings.run(check).await {
+            Ok(lines) => lines,
+            Err(error) => {
+                tracing::warn!(%error, "hub start self-check did not run");
+                return;
+            }
+        };
+        note_self_check_lines(&facts, &lines);
+        drop(order);
+        // A standby's lines go out through `retry_unsent_lines` alone, which may wait for the
+        // relay; the hub start and the lease client that wait for this check may not.
+        if runs_hub(&facts) {
+            let delivery = SelfCheckDelivery::new(settings);
+            let settings = &delivery.settings;
+            settings
+                .run(post_queued_line(pool, &settings.home, &lines))
+                .await;
         }
     }
 
@@ -522,6 +541,8 @@ pub(super) async fn follow_lease<F, Fut>(
     while wanted.changed().await.is_ok() {
         let run = *wanted.borrow_and_update();
         if run {
+            // Only the holder's round frees the tokens the bot no longer uses.
+            ferryx_hub::chat_gate::gate().wake();
             let mut slot = running.lock().await;
             if crate::supervisor_checkpoint::shared()
                 .pending_import()
@@ -1088,7 +1109,7 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     // Neither bot is served until the new one is set below.
     set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));
     holder_link::LINK.note_holder(None);
-    let _ = NO_HOLDER_LINE.send_replace(None);
+    let _ = UNSENT_LINES.send_replace(UnsentLines::default());
     ferryx_hub::meta::mhc_supervisor::clear_installed();
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         forget_cron_pool();
@@ -1583,7 +1604,11 @@ where
             // client is published; `follow_relay` then aborts the wait and binds the client.
             let gate: Arc<dyn LeaseGate> = pending.clone();
             install_holder_gate(Some(Arc::clone(&gate)));
-            let wait = tokio::spawn(provisional_after_boot_wait(pending, wanted.clone()));
+            let boot_wait = provisional_after_boot_wait(pending, wanted.clone());
+            let wait = tokio::spawn(async move {
+                tokio::join!(boot_wait, retry_unsent_lines_without_client());
+            });
+            BOOT_TASKS.track(&wait);
             Some((gate, wait))
         }
         (None, None) => {
@@ -1598,6 +1623,8 @@ where
     let lease = bound.as_ref().map(|(gate, _)| Arc::clone(gate));
     set_lease_gate(lease.clone());
     let standby = lease.as_ref().is_some_and(|lease| !lease.allows_hub());
+    // Before anything sends: the self-check line, cron and the boot flush use chat tokens.
+    chat_tokens::start(Arc::clone(launch.server.remote_state())).await;
     // Before the boot generation's flush, so a line an earlier outcome left queued is
     // cancelled rather than posted late.
     launch.effects.self_check(&launch).await;
@@ -1663,7 +1690,7 @@ pub(super) fn live_hub(
             .unwrap_or_else(|| "127.0.0.1:9119".into()),
         http_bound: running && HTTP_BOUND.load(std::sync::atomic::Ordering::SeqCst),
         #[cfg(feature = "hub-slack")]
-        slack_configured: ferryx_hub::chat::slack::app_token().is_some(),
+        slack_configured: ferryx_hub::config::configured_secret("SLACK_APP_TOKEN").is_some(),
         #[cfg(feature = "hub-slack")]
         slack: Some(ferryx_hub::chat::slack::socket_mode_status()),
         #[cfg(not(feature = "hub-slack"))]
@@ -1671,7 +1698,8 @@ pub(super) fn live_hub(
         #[cfg(not(feature = "hub-slack"))]
         slack: None,
         #[cfg(feature = "hub-discord")]
-        discord_configured: ferryx_hub::chat::discord::active_bot_token().is_some(),
+        discord_configured: ferryx_hub::chat::discord::enabled()
+            && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some(),
         #[cfg(not(feature = "hub-discord"))]
         discord_configured: false,
         telegram_configured: cfg!(feature = "hub-telegram") && telegram_setup.token,

@@ -64,7 +64,10 @@ pub(super) async fn telegram_setup(config_owner: Option<String>) -> TelegramSetu
     #[cfg(feature = "hub-telegram")]
     {
         tokio::task::spawn_blocking(move || TelegramSetup {
-            token: ferryx_hub::chat::telegram::bot_token().is_some(),
+            // A withheld token is still configured: the connector waits for the gate.
+            token: ferryx_hub::chat::telegram::bot_token().is_some()
+                || ferryx_hub::config::configured_secret(ferryx_hub::chat::telegram::TOKEN_KEY)
+                    .is_some(),
             owner: telegram_owner_now(
                 std::env::var(TELEGRAM_OWNER_KEY).ok(),
                 &ferryx_hub::hub_env::read_file_env(),
@@ -638,11 +641,17 @@ pub(super) async fn spawn_generation(
         // omo's missed-message backfill: answer what arrived while the hub was down, then
         // reconcile every few minutes. It reads with the bot token; Socket Mode is untouched.
         if let Some(config) = ferryx_hub::chat::slack_turn::installed() {
-            if ferryx_hub::chat::slack::app_token().is_some() {
+            if ferryx_hub::config::configured_secret("SLACK_APP_TOKEN").is_some() {
                 // After a takeover the backfill waits out the old holder's lease like the socket.
-                tasks.push(spawn_after_takeover(
-                    ferryx_hub::chat::slack_backfill::run_forever(config, launch.hub.pool.clone()),
-                ));
+                let pool = launch.hub.pool.clone();
+                tasks.push(spawn_after_takeover(async move {
+                    ferryx_hub::chat_gate::gate()
+                        .supervise(
+                            || vec![ferryx_hub::secret_from_env("SLACK_BOT_TOKEN")],
+                            || ferryx_hub::chat::slack_backfill::run_forever(config, pool.clone()),
+                        )
+                        .await;
+                }));
             }
         }
     }
@@ -804,7 +813,7 @@ pub(super) async fn spawn_generation(
     // The cron scheduler and sockets run outside the generation, on every lease role
     // (`cron::start_cron`).
     #[cfg(feature = "hub-slack")]
-    if ferryx_hub::chat::slack::app_token().is_some() {
+    if ferryx_hub::config::configured_secret("SLACK_APP_TOKEN").is_some() {
         let owner = launch.config.owner_slack_id.clone().unwrap_or_default();
         let slack_bridge = launch.bridge.clone();
         let slack_profiles = launch.profiles.clone();
@@ -812,51 +821,76 @@ pub(super) async fn spawn_generation(
         let slack_pool = launch.hub.pool.clone();
         // Two sockets never overlap: a new holder opens Slack only after the previous holder's
         // lease deadline (+5s) passed on this machine's monotonic clock.
-        tasks.push(spawn_after_takeover(async move {
-            let owner_for_frames = owner.clone();
-            if let Err(error) = ferryx_hub::chat::slack::connect_socket_mode(move |text| {
-                let bridge = slack_bridge.clone();
-                let profiles = slack_profiles.clone();
-                let meta = slack_meta.clone();
-                let owner = owner_for_frames.clone();
-                let pool = slack_pool.clone();
-                async move {
-                    if let Err(error) = ferryx_hub::chat::slack::apply_frame_with(
-                        &text,
-                        &owner,
-                        &meta,
-                        &profiles,
-                        bridge.as_ref(),
-                        Some(&pool),
-                        ferryx_hub::hub_env::var("SLACK_BOT_USER_ID")
-                            .ok()
-                            .as_deref(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "slack frame was not applied");
+        let socket = move || {
+            let (slack_bridge, slack_profiles) = (slack_bridge.clone(), slack_profiles.clone());
+            let (slack_meta, slack_pool) = (slack_meta.clone(), slack_pool.clone());
+            let owner = owner.clone();
+            async move {
+                let owner_for_frames = owner.clone();
+                if let Err(error) = ferryx_hub::chat::slack::connect_socket_mode(move |text| {
+                    let bridge = slack_bridge.clone();
+                    let profiles = slack_profiles.clone();
+                    let meta = slack_meta.clone();
+                    let owner = owner_for_frames.clone();
+                    let pool = slack_pool.clone();
+                    async move {
+                        if let Err(error) = ferryx_hub::chat::slack::apply_frame_with(
+                            &text,
+                            &owner,
+                            &meta,
+                            &profiles,
+                            bridge.as_ref(),
+                            Some(&pool),
+                            ferryx_hub::hub_env::var("SLACK_BOT_USER_ID")
+                                .ok()
+                                .as_deref(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "slack frame was not applied");
+                        }
                     }
+                })
+                .await
+                {
+                    tracing::warn!(%error, "slack socket mode stopped");
                 }
-            })
-            .await
-            {
-                tracing::warn!(%error, "slack socket mode stopped");
             }
+        };
+        tasks.push(spawn_after_takeover(async move {
+            let tokens = || {
+                vec![
+                    ferryx_hub::secret_from_env("SLACK_APP_TOKEN"),
+                    ferryx_hub::secret_from_env("SLACK_BOT_TOKEN"),
+                ]
+            };
+            ferryx_hub::chat_gate::gate()
+                .supervise(tokens, socket)
+                .await;
         }));
     }
     #[cfg(feature = "hub-discord")]
-    if ferryx_hub::chat::discord::bot_token().is_some() && !ferryx_hub::chat::discord::enabled() {
+    if ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some()
+        && !ferryx_hub::chat::discord::enabled()
+    {
         tracing::info!("discord is off (set FERRYX_HUB_DISCORD=1 to enable it)");
     }
     #[cfg(feature = "hub-discord")]
-    if ferryx_hub::chat::discord::active_bot_token().is_some() {
+    if ferryx_hub::chat::discord::enabled()
+        && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some()
+    {
         let discord_owner = launch.config.owner_discord_id.clone().unwrap_or_default();
         let discord_bridge = launch.bridge.clone();
         let discord_profiles = launch.profiles.clone();
         let discord_meta = launch.meta_session_id.clone();
         let discord_pool = launch.hub.pool.clone();
-        tasks.push(spawn_discord_gateway(async move {
-            if let Err(error) = ferryx_hub::chat::discord::connect_gateway(move |frame| {
+        let gateway = move || {
+            let (discord_bridge, discord_profiles) =
+                (discord_bridge.clone(), discord_profiles.clone());
+            let (discord_meta, discord_pool) = (discord_meta.clone(), discord_pool.clone());
+            let discord_owner = discord_owner.clone();
+            async move {
+                if let Err(error) = ferryx_hub::chat::discord::connect_gateway(move |frame| {
                 let bridge = discord_bridge.clone();
                 let profiles = discord_profiles.clone();
                 let meta = discord_meta.clone();
@@ -881,14 +915,35 @@ pub(super) async fn spawn_generation(
             {
                 tracing::warn!(%error, "discord gateway stopped");
             }
+            }
+        };
+        tasks.push(spawn_discord_gateway(async move {
+            let tokens = || vec![ferryx_hub::chat::discord::bot_token()];
+            ferryx_hub::chat_gate::gate()
+                .supervise(tokens, gateway)
+                .await;
         }));
     }
     #[cfg(feature = "hub-telegram")]
-    if let Some(telegram) = telegram_connector(
-        launch,
-        &telegram_setup(launch.config.owner_telegram_id.clone()).await,
-    ) {
-        tasks.push(spawn_telegram_poller(telegram.serve()));
+    {
+        let setup = telegram_setup(launch.config.owner_telegram_id.clone()).await;
+        if telegram_connector(launch, &setup).is_some() {
+            let armed = Arc::new((launch.clone(), setup));
+            tasks.push(spawn_telegram_poller(async move {
+                let tokens = || vec![ferryx_hub::chat::telegram::bot_token()];
+                let connector = || {
+                    let armed = Arc::clone(&armed);
+                    async move {
+                        if let Some(telegram) = telegram_connector(&armed.0, &armed.1) {
+                            telegram.serve().await;
+                        }
+                    }
+                };
+                ferryx_hub::chat_gate::gate()
+                    .supervise(tokens, connector)
+                    .await;
+            }));
+        }
     }
     if ferryx_hub::inbox_watch::inbox_enabled() {
         // The inbox reads mail from this daemon's mail backend.
@@ -1191,6 +1246,18 @@ async fn assistant_owner_home() -> Option<String> {
 pub(super) async fn post_cron_delivery(item: &ferryx_hub::schedule::DueDelivery) -> Option<String> {
     let mut errors = Vec::new();
     for target in &item.targets {
+        let platform = match target.platform.as_str() {
+            "slack" => Some(ferryx_hub::chat_gate::SLACK),
+            "discord" => Some(ferryx_hub::chat_gate::DISCORD),
+            _ => None,
+        };
+        if let Some(platform) = platform {
+            // A token nobody answered about yet is waited for, not reported as unconfigured.
+            if let Some(reason) = chat_tokens::settle(platform).await {
+                errors.push(reason);
+                continue;
+            }
+        }
         let posted = match target.platform.as_str() {
             "slack" => {
                 post_slack_delivery(&target.chat_id, target.thread_id.as_deref(), &item.text).await

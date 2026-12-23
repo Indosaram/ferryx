@@ -1848,6 +1848,10 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
             id: 1,
             supervisor_id: Some("ops".into()),
         },
+        DaemonRequest::SupervisorChatToken {
+            sha256: Some("ab".into()),
+            supervisor_id: Some("ops".into()),
+        },
         DaemonRequest::SupervisorChatV1 {
             op: ferryx_hub::supervisor_chat::ops::ChatOp::PutMemory {
                 input: ferryx_hub::supervisor_chat::ops::PutMemoryInput {

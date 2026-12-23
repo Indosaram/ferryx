@@ -224,7 +224,7 @@ fn is_bot_own_agent_dir(agent_name: &str, bot: &SupervisorId) -> bool {
     agent_name == own_name || own_hashed.as_deref() == Some(agent_name)
 }
 
-fn scope_includes_agent(scope: &OmoMemoryScope, agent_name: &str) -> bool {
+pub(super) fn scope_includes_agent(scope: &OmoMemoryScope, agent_name: &str) -> bool {
     if is_bot_own_agent_dir(agent_name, &scope.bot) {
         true
     } else if is_supervisor_agent_dir(agent_name) {

@@ -54,6 +54,7 @@ impl LeaseTransport for Relay {
             }),
             reason_code: None,
             conflict: None,
+            claim_revision: None,
         })
     }
 }
@@ -97,4 +98,40 @@ async fn a_holder_that_no_longer_hosts_the_bot_is_looked_up_again_once() {
     assert_eq!(sent[0].0, "host-mach-old");
     assert_eq!(sent[1].0, "host-mach-new");
     assert_eq!(sent[0].1, sent[1].1, "the retry keeps the request id");
+}
+
+/// Memory cursors are kept for each machine, so an exchange is never answered by another one.
+#[tokio::test]
+async fn a_call_to_one_holder_is_not_answered_by_the_next() {
+    let hosts = FakeHosts::default();
+    let mut refusal = crate::hub_runtime::holder_link::tests::service_forbidden(Default::default());
+    if let Some(machine) = refusal.machine_error.as_mut() {
+        machine.code = "SUPERVISOR_NOT_HOSTED".into();
+    }
+    hosts.replies.lock().push_back(Err(refusal));
+    let account = FakeAccount {
+        session: true,
+        grants: Default::default(),
+    };
+
+    let answer = call_known_holder(
+        &HolderLookup::new(),
+        &HolderLink::new(),
+        &hosts,
+        &account,
+        &SupervisorId::parse("work").unwrap(),
+        &Holder {
+            machine_id: Some("mach-old".into()),
+            label: None,
+        },
+        Operation::SupervisorPeerMemorySync {
+            exchange: json!({}),
+        },
+    )
+    .await;
+
+    assert_eq!(answer.unwrap_err().code, "SUPERVISOR_NOT_HOSTED");
+    let sent = hosts.sent.lock();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "host-mach-old");
 }

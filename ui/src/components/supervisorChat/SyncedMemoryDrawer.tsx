@@ -1,13 +1,15 @@
 // Lane 10 (plan goat-supervisor-lease-chat-ui rev 4): search, scope filter, user-edited badge,
 // the remember form (a secret-blocked refusal shows its error and keeps the draft), forget, and
-// a refresh on every `memoryChanged` event. The props are frozen by task 1.
+// a refresh on every `memoryChanged` event, and how agent memory syncs (it comes with the list).
+// The props are frozen by task 1.
 import { X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { cn } from "../../lib/cn";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { MemoryScope, SyncedMemory } from "../../lib/supervisorChatTypes";
+import type { MemoryScope, MemorySync, SyncedMemory } from "../../lib/supervisorChatTypes";
+import { MemorySyncStatus } from "./MemorySyncStatus";
 
 export type SyncedMemoryDrawerProps = {
   readonly client: SupervisorChatClient;
@@ -49,6 +51,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
   const [search, setSearch] = useState("");
   const [filterScope, setFilterScope] = useState<MemoryScope>("all_projects");
   const [load, setLoad] = useState<LoadState>({ kind: "loading" });
+  const [sync, setSync] = useState<MemorySync | null>(null);
   const [draft, setDraft] = useState("");
   const [draftScope, setDraftScope] = useState<MemoryScope>("all_projects");
   const [remembering, setRemembering] = useState(false);
@@ -69,6 +72,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
     if (ticket !== requestRef.current) return;
     if (result.ok) {
       setLoad({ kind: "ready", memories: result.value.memories });
+      setSync(result.value.sync ?? null);
     } else {
       setLoad({ kind: "error", message: result.error.message });
     }
@@ -185,6 +189,8 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
         </div>
       </div>
 
+      {sync ? <MemorySyncStatus sync={sync} mobile={mobile} /> : null}
+
       <div className="min-h-0 flex-1 overflow-y-auto">
         {load.kind === "loading" ? (
           <p role="status" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
@@ -194,7 +200,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
           <p role="alert" data-testid="memory-load-error" className={cn("py-2 text-chat-danger", mobile ? "text-sm" : "text-xs")}>
             {load.message}
           </p>
-        ) : load.memories.length === 0 ? (
+        ) : sync?.status.storeError ? null : load.memories.length === 0 ? (
           <p data-testid="memory-empty" className={cn("py-2 text-chat-foreground-secondary", mobile ? "text-sm" : "text-xs")}>
             {search.trim() ? "No memories match this search." : "No memories remembered yet."}
           </p>
