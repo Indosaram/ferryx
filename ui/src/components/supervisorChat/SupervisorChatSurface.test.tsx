@@ -699,6 +699,9 @@ describe("SupervisorChatSurface", () => {
     fireEvent.change(input, { target: { files: [new File(["pasted log"], "pasted.txt", { type: "text/plain" })] } });
     await waitFor(() => expect(screen.getByTestId<HTMLTextAreaElement>("chat-composer-input").value).toBe("pasted log"));
     expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
+    fireEvent.change(input, { target: { files: [new File(["%PDF"], "plan.pdf", { type: "application/pdf" })] } });
+    expect(await screen.findByTestId("chat-composer-attach-note")).toHaveTextContent("plan.pdf was not attached");
+    expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
   });
 
   it("pins Goal Contract and approval shelf above composer outside scrollable feed and guards composer digits", async () => {

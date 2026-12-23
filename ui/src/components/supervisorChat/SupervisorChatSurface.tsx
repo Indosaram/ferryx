@@ -125,6 +125,8 @@ const QUEUED_COPY = "Queued, will be delivered automatically";
 const DEFAULT_OUTBOX_CAP = 200;
 /** Composer choices made before any thread is open, carried into the thread the first send starts. */
 const NEW_THREAD_KEY = "";
+
+const isPlainText = (file: File) => file.type.split(";")[0]?.trim().toLowerCase() === "text/plain";
 const MAX_IMAGE_MB = MAX_TURN_IMAGE_BYTES / (1024 * 1024);
 
 const ACCESS_MODES: Record<PermissionMode, { readonly label: string; readonly description: string }> = {
@@ -691,15 +693,21 @@ export function SupervisorChatSurface({
     (files: readonly File[]) => {
       if (effectiveReadOnly) return;
       // A reply reads images only. A long pasted text arrives as a text file: it goes in the message.
-      for (const file of files) {
-        if (file.type.split(";")[0]?.trim().toLowerCase() !== "text/plain") continue;
+      for (const file of files.filter(isPlainText)) {
         void file.text().then((text) => handleDraftChange(draftRef.current ? `${draftRef.current}\n${text}` : text));
       }
       const picked = files.filter(isImageFile);
       const fitting = picked.filter((file) => file.size <= MAX_TURN_IMAGE_BYTES);
       const room = Math.max(0, MAX_TURN_IMAGES - images.length);
       const staged = fitting.slice(0, room);
-      setAttachNote(staged.length < picked.length ? `Up to ${MAX_TURN_IMAGES} images, ${MAX_IMAGE_MB} MB each.` : null);
+      const refused = files.find((file) => !isImageFile(file) && !isPlainText(file));
+      setAttachNote(
+        refused
+          ? `${refused.name} was not attached: only images can be.`
+          : staged.length < picked.length
+            ? `Up to ${MAX_TURN_IMAGES} images, ${MAX_IMAGE_MB} MB each.`
+            : null,
+      );
       if (staged.length === 0) return;
       setImages((current) => [
         ...current,
