@@ -7,7 +7,20 @@ import { ArrowUp, Gauge, Infinity as InfinityIcon, Loader2, Mic, Plus, Shield, S
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
-import { MAX_TURN_IMAGE_BYTES, MAX_TURN_IMAGES, type HarnessModelView, type HarnessView, type PermissionMode } from "../../lib/supervisorChatTypes";
+import {
+  ATTACHMENT_MAX_FILES_PER_TURN,
+  ATTACHMENT_MAX_FILE_BYTES,
+  ATTACHMENT_MAX_TURN_BYTES,
+} from "../../lib/scopedContracts";
+import {
+  CHAT_ATTACHMENTS_NOT_QUEUEABLE,
+  MAX_TURN_IMAGE_BYTES,
+  MAX_TURN_IMAGES,
+  type AttachmentRef,
+  type HarnessModelView,
+  type HarnessView,
+  type PermissionMode,
+} from "../../lib/supervisorChatTypes";
 import { readModelFavorites, writeModelFavorites } from "../../lib/supervisorHarnessSetting";
 import { isImageFile } from "../../remote/chat/composer/composerLimits";
 import { isImeConfirmingKey } from "../../remote/chat/imeKeys";
@@ -44,8 +57,22 @@ export function resolveEffort(model: HarnessModelView | null, picked: string | n
   return efforts[Math.floor((efforts.length - 1) / 2)] ?? null;
 }
 
+const ALLOWED_ATTACHMENT_MEDIA_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "text/plain",
+  "application/pdf",
+]);
+
 /** An image staged in the composer: the file and an object URL for its preview chip. */
-export type StagedImage = { readonly id: string; readonly file: File; readonly url: string };
+export type StagedImage = {
+  readonly id: string;
+  readonly file: File;
+  readonly url: string;
+  readonly ref?: AttachmentRef;
+  readonly uploading?: boolean;
+};
 
 const MAX_IMAGE_MB = MAX_TURN_IMAGE_BYTES / (1024 * 1024);
 
@@ -57,6 +84,10 @@ export type SupervisorComposerProps = {
   /** Images staged for the next send; the surface owns them so a send (or its retry) clears them. */
   readonly images: readonly StagedImage[];
   readonly onImagesChange: (images: readonly StagedImage[]) => void;
+  /** Optional direct upload hook used by `+`, drag-and-drop, and clipboard paste. */
+  readonly stageAttachment?: (file: File, signal: AbortSignal) => Promise<AttachmentRef>;
+  /** When true, sending with attachments shows CHAT_ATTACHMENTS_NOT_QUEUEABLE without clearing draft. */
+  readonly offline?: boolean;
   readonly sending: boolean;
   /** Read-only view: nothing can be typed or sent. */
   readonly readOnly: boolean;
@@ -83,6 +114,8 @@ export function SupervisorComposer({
   onSend,
   images,
   onImagesChange,
+  stageAttachment,
+  offline = false,
   sending,
   readOnly,
   sendBlocked,
@@ -104,7 +137,19 @@ export function SupervisorComposer({
   const [width, setWidth] = useState<number | null>(null);
   const [menu, setMenu] = useState<"access" | "model" | null>(null);
   const [attachNote, setAttachNote] = useState<string | null>(null);
+  const [offlineNotice, setOfflineNotice] = useState<string | null>(null);
   const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const imagesRef = useRef<readonly StagedImage[]>(images);
+  imagesRef.current = images;
+
+  useEffect(() => {
+    const controllers = uploadControllersRef.current;
+    return () => {
+      for (const controller of controllers.values()) controller.abort();
+      controllers.clear();
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const box = boxRef.current;
@@ -168,29 +213,105 @@ export function SupervisorComposer({
   const access = ACCESS_MODES[accessMode];
   const hasText = draft.trim().length > 0;
   const hasImages = images.length > 0;
+  const hasUploading = images.some((image) => image.uploading === true);
   const imagesAccepted = model?.images === true;
   const modelName = model?.name ?? modelId ?? "This model";
-  const canSend = hasText && (!hasImages || imagesAccepted) && !sending && !readOnly && !sendBlocked;
+  const canSend = hasText && (!hasImages || imagesAccepted) && !sending && !hasUploading && !readOnly && !sendBlocked;
 
   const send = () => {
-    if (canSend) onSend();
+    if (!canSend) return;
+    if (offline && hasImages) {
+      setOfflineNotice(
+        `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
+      );
+      return;
+    }
+    setOfflineNotice(null);
+    onSend();
   };
 
-  const stageFiles = (files: FileList | null) => {
-    const picked = Array.from(files ?? []).filter(isImageFile);
-    const fitting = picked.filter((file) => file.size <= MAX_TURN_IMAGE_BYTES);
-    const room = Math.max(0, MAX_TURN_IMAGES - images.length);
-    const staged = fitting.slice(0, room);
-    setAttachNote(staged.length < picked.length ? `Up to ${MAX_TURN_IMAGES} images, ${MAX_IMAGE_MB} MB each.` : null);
-    if (staged.length === 0) return;
-    onImagesChange([
-      ...images,
-      ...staged.map((file, index) => ({ id: `${Date.now()}-${index}-${file.name}`, file, url: URL.createObjectURL(file) })),
-    ]);
+  const stageFiles = (files: FileList | File[] | null) => {
+    if (!files) return;
+    setOfflineNotice(null);
+    const list = Array.from(files);
+    if (!stageAttachment) {
+      const picked = list.filter(isImageFile);
+      const fitting = picked.filter((file) => file.size <= MAX_TURN_IMAGE_BYTES);
+      const room = Math.max(0, MAX_TURN_IMAGES - images.length);
+      const staged = fitting.slice(0, room);
+      setAttachNote(staged.length < picked.length ? `Up to ${MAX_TURN_IMAGES} images, ${MAX_IMAGE_MB} MB each.` : null);
+      if (staged.length === 0) return;
+      onImagesChange([
+        ...images,
+        ...staged.map((file, index) => ({ id: `${Date.now()}-${index}-${file.name}`, file, url: URL.createObjectURL(file) })),
+      ]);
+      return;
+    }
+    let nextCount = imagesRef.current.length;
+    let nextBytes = imagesRef.current.reduce((sum, img) => sum + img.file.size, 0);
+    const added: StagedImage[] = [];
+    for (let index = 0; index < list.length; index += 1) {
+      const file = list[index];
+      const mime = file.type.split(";")[0]?.trim().toLowerCase() ?? "";
+      if (!ALLOWED_ATTACHMENT_MEDIA_TYPES.has(mime)) {
+        setAttachNote(`Unsupported file type "${mime || file.name}".`);
+        continue;
+      }
+      if (file.size > ATTACHMENT_MAX_FILE_BYTES) {
+        setAttachNote(`"${file.name}" exceeds the ${Math.round(ATTACHMENT_MAX_FILE_BYTES / (1024 * 1024))} MB limit.`);
+        continue;
+      }
+      if (nextCount + 1 > ATTACHMENT_MAX_FILES_PER_TURN) {
+        setAttachNote(`Up to ${ATTACHMENT_MAX_FILES_PER_TURN} attachments per turn.`);
+        break;
+      }
+      if (nextBytes + file.size > ATTACHMENT_MAX_TURN_BYTES) {
+        setAttachNote(`Total attachments exceed ${Math.round(ATTACHMENT_MAX_TURN_BYTES / (1024 * 1024))} MB.`);
+        continue;
+      }
+      nextCount += 1;
+      nextBytes += file.size;
+      const id = `${Date.now()}-${index}-${file.name}`;
+      const url = typeof URL !== "undefined" && typeof URL.createObjectURL === "function" ? URL.createObjectURL(file) : "";
+      const controller = new AbortController();
+      uploadControllersRef.current.set(id, controller);
+      added.push({ id, file, url, uploading: true });
+      stageAttachment(file, controller.signal).then(
+        (receipt) => {
+          uploadControllersRef.current.delete(id);
+          if (controller.signal.aborted) return;
+          const next = imagesRef.current.map((entry) =>
+            entry.id === id ? { ...entry, uploading: false, ref: receipt } : entry,
+          );
+          imagesRef.current = next;
+          onImagesChange(next);
+        },
+        (error: unknown) => {
+          uploadControllersRef.current.delete(id);
+          if (controller.signal.aborted) return;
+          setAttachNote(error instanceof Error ? error.message : "Upload failed.");
+          const next = imagesRef.current.filter((entry) => entry.id !== id);
+          imagesRef.current = next;
+          onImagesChange(next);
+        },
+      );
+    }
+    if (added.length > 0) {
+      setAttachNote(null);
+      const next = [...imagesRef.current, ...added];
+      imagesRef.current = next;
+      onImagesChange(next);
+    }
   };
 
   const removeImage = (id: string) => {
+    const controller = uploadControllersRef.current.get(id);
+    if (controller) {
+      controller.abort();
+      uploadControllersRef.current.delete(id);
+    }
     setAttachNote(null);
+    setOfflineNotice(null);
     onImagesChange(images.filter((image) => image.id !== id));
   };
 
@@ -295,12 +416,41 @@ export function SupervisorComposer({
               send();
             }
           }}
+          onPaste={(event) => {
+            if (!stageAttachment) return;
+            const pasted: File[] = [];
+            for (const item of Array.from(event.clipboardData?.items ?? [])) {
+              if (item.kind === "file") {
+                const file = item.getAsFile();
+                if (file && file.type.startsWith("image/")) pasted.push(file);
+              }
+            }
+            if (pasted.length > 0) {
+              event.preventDefault();
+              stageFiles(pasted);
+            }
+          }}
+          onDragOver={(event) => {
+            if (stageAttachment) event.preventDefault();
+          }}
+          onDrop={(event) => {
+            if (!stageAttachment) return;
+            const dropped = Array.from(event.dataTransfer?.files ?? []);
+            if (dropped.length > 0) {
+              event.preventDefault();
+              stageFiles(dropped);
+            }
+          }}
           className={cn(
             "block max-h-48 w-full resize-none bg-transparent text-chat-foreground placeholder:text-chat-foreground-tertiary focus:outline-none disabled:opacity-60",
             mobile ? "min-h-11 py-2 text-base" : "min-h-[44px] text-[14px] leading-relaxed",
           )}
         />
-        {hasImages && !imagesAccepted ? (
+        {offlineNotice ? (
+          <p role="status" data-testid="chat-attachments-not-queueable" className="pt-1 text-xs text-chat-danger">
+            {offlineNotice}
+          </p>
+        ) : hasImages && !imagesAccepted ? (
           <p role="status" data-testid="chat-composer-attach-note" className="pt-1 text-xs text-chat-foreground-secondary">
             {modelName} can't read images. Remove them or pick another model to send.
           </p>
@@ -319,7 +469,7 @@ export function SupervisorComposer({
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*"
+          accept={stageAttachment ? "image/png,image/jpeg,image/webp,text/plain,application/pdf" : "image/*"}
           multiple
           hidden
           data-testid="chat-composer-file-input"
