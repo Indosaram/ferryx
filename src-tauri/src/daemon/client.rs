@@ -2767,9 +2767,7 @@ fn answered_after_a_turn(request: &DaemonRequest) -> bool {
         DaemonRequest::SupervisorBots {
             request: SupervisorBotsAction::Forward { request, .. },
         } => answered_after_a_turn(request),
-        DaemonRequest::SupervisorBots { request } => {
-            !matches!(request, SupervisorBotsAction::List)
-        }
+        DaemonRequest::SupervisorBots { request } => !matches!(request, SupervisorBotsAction::List),
         _ => false,
     }
 }
@@ -14238,13 +14236,11 @@ mod turn_connection_tests {
                             ],
                             admission_time_unix_ms: None,
                         }),
-                        "getCapabilities" => {
-                            serde_json::to_value(DaemonResponse::CapabilitiesOk {
-                                capabilities: vec![
-                                    crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
-                                ],
-                            })
-                        }
+                        "getCapabilities" => serde_json::to_value(DaemonResponse::CapabilitiesOk {
+                            capabilities: vec![
+                                crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
+                            ],
+                        }),
                         _ if elsewhere && !forwarded && line.contains("\"work\"") => {
                             serde_json::to_value(DaemonResponse::Error {
                                 message: "hosted elsewhere".into(),
