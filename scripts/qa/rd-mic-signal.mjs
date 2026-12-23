@@ -220,12 +220,12 @@ const HOP = COARSE_RATE / 10;
 const MATCH = 0.5;
 
 /** The offset in [from, to] at which `window` of `sent` best matches `received`, or null. */
-function offsetOf(sent, received, at, from, to) {
+function offsetOf(sent, received, at, from, to, atLeast = MATCH) {
   let template = 0;
   for (let i = 0; i < WINDOW; i += 1) template += sent[at + i] ** 2;
   if (Math.sqrt(template / WINDOW) < 1e-3) return null;
   let best = null;
-  let score = MATCH;
+  let score = atLeast;
   for (let offset = from; offset <= to; offset += 1) {
     const start = at + offset;
     if (start < 0 || start + WINDOW > received.length) continue;
@@ -254,8 +254,12 @@ export function offsetTrack(sent, received) {
     near = offsetOf(from, to, at, -COARSE_RATE / 2, 10 * COARSE_RATE);
   }
   const track = [];
+  let last = near;
   for (let at = 0; at + WINDOW <= from.length; at += HOP) {
-    const offset = near === null ? null : offsetOf(from, to, at, near - COARSE_RATE / 2, near + (3 * COARSE_RATE) / 2);
+    // Where the window before lay is nearly always right; only a change costs the whole search.
+    const offset = near === null ? null
+      : offsetOf(from, to, at, last - 2, last + 2, 0.9) ?? offsetOf(from, to, at, near - COARSE_RATE / 2, near + (3 * COARSE_RATE) / 2);
+    last = offset ?? last;
     track.push({ at: at * DECIMATE, end: (at + WINDOW) * DECIMATE, offset: offset === null ? null : offset * DECIMATE, sounding: rms(from, at, at + WINDOW) >= 1e-3 });
   }
   return track;
@@ -303,7 +307,9 @@ export function recovery(sent, received, { spikeStart, spikeEnd, bufferedMs }) {
   const base = percentile(before.map(({ offset }) => offset), 0.5);
   const added = ({ offset }) => (offset === null ? null : ((offset - base) * 1000) / RATE);
   const hit = track.filter(({ end }) => end > spikeStart);
+  // Infinite where audio was cut outright.
   const worst = Math.max(...hit.map((window) => added(window) ?? Number.POSITIVE_INFINITY));
+  const heard = hit.map(added).filter((ms) => ms !== null);
   // A spike that neither delayed nor cut the audio did not happen, and nothing recovered from it.
   if (!(worst >= 50)) return unmeasured;
   const back = (window) => added(window) !== null && bufferedMs + added(window) < BUFFERED_LIMIT_MS;
@@ -313,7 +319,7 @@ export function recovery(sent, received, { spikeStart, spikeEnd, bufferedMs }) {
   // Three windows at least: one lucky window at the very end shows nothing.
   return {
     recovery_ms: after.length - first >= 3 ? Math.round(((after[first].end - spikeEnd) * 1000) / RATE) : null,
-    added_latency_ms: Number.isFinite(worst) ? Math.round(worst) : null,
+    added_latency_ms: heard.length ? Math.round(Math.max(...heard)) : null,
   };
 }
 
