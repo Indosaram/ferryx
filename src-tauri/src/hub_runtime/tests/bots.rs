@@ -57,7 +57,8 @@ async fn within<T>(name: &str, step: impl std::future::Future<Output = T>) -> T 
     }
 }
 
-/// `hub stop`.
+/// `hub stop`, which comes over the hub's control socket (unix only).
+#[cfg(unix)]
 async fn stop_hub() -> String {
     let stop = control_reply(Ok(ferryx_hub::control::ControlOp::Stop));
     within("the hub stops", stop).await
