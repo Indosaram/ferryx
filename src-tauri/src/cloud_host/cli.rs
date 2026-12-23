@@ -121,6 +121,8 @@ pub const EXIT_NO_RELAY_SLOT: i32 = enroll::EXIT_NO_RELAY_SLOT;
 /// How long a created machine gets to reach `ready`. A provider that has not provisioned in five
 /// minutes is reported rather than waited on: the machine exists, and `list` will show it.
 pub const READY_BUDGET: Duration = Duration::from_secs(300);
+mod run;
+
 const READY_POLL: Duration = Duration::from_secs(5);
 /// The bootstrap installs a pinned Node and then a pinned engine over the network.
 const BOOTSTRAP_TIMEOUT_SECONDS: u64 = 900;
@@ -208,15 +210,24 @@ release <name> [--lease <id>] [--delete] [--force]\n  \
 sync-in <name> --local-cwd <dir> --task-id <id> [--json]\n  \
 sync-out <name> --task-id <id> --patch-out <file> [--cleanup] [--json]\n  \
 run [--provider <p|auto>] [--name <n>] [--ttl 30m] [--cwd <dir>] [--model <m>] [--keep] [--json] --prompt <text>\n  \
+run [--provider <p|auto>] [--name <n>] [--ttl 30m] [--timeout 10m] [--sync <dir>] [--patch-out <file>] [--keep] [--json] [<credentials>] -- <cmd...>\n  \
 providers [--json]\n  \
 create --provider <p> --name <n> [--profile omo|bare] [--ttl 30m] [--json]\n  \
 list [--json]\n  \
 stop <name> | resume <name> | delete <name>\n  \
 socket <name>            (MODE=A: prints the local socket path)\n  \
 mhc <name> -- <args...>  (MODE=B: runs the engine on the box)\n  \
-exec <name> [--timeout 10m] -- <cmd...>  (one-shot command on the box, exit code passthrough;\n    \
-one <cmd> is a shell line, several are an argv)\n  \
-reconcile                (the reaper entry calls this every 5 minutes)";
+exec <name> [--timeout 10m] [--cwd <dir>] [<credentials>] -- <cmd...>  (one-shot command on the box, exit code\n    \
+passthrough; one <cmd> is a shell line, several are an argv)\n  \
+proxy <name> [<credentials>]  (hold a bare box's credential proxy open; other shells source ~/.ferryx-cloud/proxy-env)\n  \
+reconcile                (the reaper entry calls this every 5 minutes)\n\
+<credentials>, bare boxes only; the box sees a placeholder and the value stays on this host:\n  \
+--secret anthropic|openai|google|github|npm|pypi[=vault:<item>]\n  \
+--secret ENV@host[,host][:<shape>]=vault:<item>\n  \
+--inject ENV@host[:port][,host][:<shape>]            (value of ENV on this host)\n  \
+--inject-cmd ENV@host[:port][,host][:<shape>]=<cmd>  (output of a command on this host)\n  \
+--base-url                                           (also point SDK base URLs at the proxy)\n  \
+<shape>: <Header>[:<prefix>] | basic[:<user>] | query:<name>; default Authorization: Bearer";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudCliCommand {
@@ -293,6 +304,14 @@ pub enum CloudCliCommand {
         name: String,
         argv: Vec<String>,
         timeout_secs: u64,
+        proxy: run::ProxyOptions,
+    },
+    /// `run -- <cmd...>`: a command on a bare machine that is deleted afterwards.
+    RunCommand(run::RunCommand),
+    /// Hold a bare machine's credential proxy open until interrupted.
+    Proxy {
+        name: String,
+        proxy: run::ProxyOptions,
     },
     Reconcile,
 }
@@ -509,6 +528,24 @@ where
             }
             Ok(CloudCliCommand::Providers { json })
         }
+        "run" if rest.iter().any(|arg| arg == "--") => {
+            run::parse(rest).map(CloudCliCommand::RunCommand)
+        }
+        "proxy" => {
+            let mut proxy = run::ProxyOptions::default();
+            let mut names = Vec::new();
+            let mut index = 0;
+            while index < rest.len() {
+                if !proxy.take(rest, &mut index)? {
+                    names.push(rest[index].clone());
+                    index += 1;
+                }
+            }
+            Ok(CloudCliCommand::Proxy {
+                name: single_name(&names, verb)?,
+                proxy,
+            })
+        }
         "run" => {
             let mut provider: Option<String> = None;
             let mut name: Option<String> = None;
@@ -675,9 +712,13 @@ where
             };
             let mut timeout_secs: Option<u64> = None;
             let mut names = Vec::new();
+            let mut proxy = run::ProxyOptions::default();
             let head = &rest[..separator];
             let mut index = 0;
             while index < head.len() {
+                if verb == "exec" && proxy.take(head, &mut index)? {
+                    continue;
+                }
                 match head[index].as_str() {
                     "--timeout" if verb == "exec" && timeout_secs.is_none() => {
                         let value = value_after(head, index, "--timeout")?;
@@ -704,6 +745,7 @@ where
                     name,
                     argv,
                     timeout_secs: timeout_secs.unwrap_or(EXEC_TIMEOUT_SECONDS),
+                    proxy,
                 }
             })
         }
@@ -915,7 +957,10 @@ async fn run(command: CloudCliCommand) -> i32 {
             name,
             argv,
             timeout_secs,
-        } => exec(&registry, &name, &argv, timeout_secs).await,
+            proxy,
+        } => exec(&registry, &name, &argv, timeout_secs, proxy).await,
+        CloudCliCommand::RunCommand(command) => run::run_command(&registry, command).await,
+        CloudCliCommand::Proxy { name, proxy } => run::hold_proxy(&registry, &name, proxy).await,
         CloudCliCommand::Reconcile => reconcile(&registry).await,
     }
 }
@@ -1605,6 +1650,60 @@ async fn release_box(
     EXIT_OK
 }
 
+/// A workspace on the box, committed as the baseline a later diff is taken against.
+struct SyncedWorkspace {
+    remote_home: String,
+    remote_cwd: String,
+    file_count: usize,
+    skipped_large: usize,
+    archive_bytes: usize,
+}
+
+async fn upload_workspace(
+    access: &Access,
+    task_id: &str,
+    local_cwd: &str,
+) -> Result<SyncedWorkspace, String> {
+    let packed = sync::pack_local_workspace(Path::new(local_cwd))?;
+    let remote_home = access.home().await?;
+    let archive_bytes = packed.archive_bytes.len();
+    access
+        .push(
+            &remote_home,
+            &sync::remote_archive_rel(task_id),
+            packed.archive_bytes,
+            0o600,
+        )
+        .await
+        .map_err(|error| format!("sync-in upload failed: {error}"))?;
+    let script = sync::build_remote_unpack_script(&remote_home, task_id);
+    let result = access
+        .run(&script, EXEC_TIMEOUT_SECONDS)
+        .await
+        .map_err(|error| format!("sync-in unpack failed: {error}"))?;
+    if result.exit_code != Some(0) {
+        return Err(format!(
+            "sync-in remote unpack exited {:?}: {}",
+            result.exit_code,
+            tail(&result.stderr, 300)
+        ));
+    }
+    let remote_cwd = result
+        .stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| sync::remote_workspace_dir(&remote_home, task_id));
+    Ok(SyncedWorkspace {
+        remote_home,
+        remote_cwd,
+        file_count: packed.file_count,
+        skipped_large: packed.skipped_large,
+        archive_bytes,
+    })
+}
+
 async fn sync_in_workspace(
     registry: &ProviderRegistry,
     name: &str,
@@ -1620,48 +1719,15 @@ async fn sync_in_workspace(
         Ok(found) => found,
         Err(code) => return code,
     };
-    let packed = match sync::pack_local_workspace(Path::new(local_cwd)) {
-        Ok(packed) => packed,
-        Err(error) => return fail(EXIT_FAILURE, &error),
-    };
     let access = match open_access(&provider, &row).await {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
-    let remote_home = match access.home().await {
-        Ok(home) => home,
+    let synced = match upload_workspace(&access, &task_id, local_cwd).await {
+        Ok(synced) => synced,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
-    let archive_bytes_len = packed.archive_bytes.len();
-    let archive_rel = sync::remote_archive_rel(&task_id);
-    if let Err(error) = access
-        .push(&remote_home, &archive_rel, packed.archive_bytes, 0o600)
-        .await
-    {
-        return fail(EXIT_FAILURE, &format!("sync-in upload failed: {error}"));
-    }
-    let script = sync::build_remote_unpack_script(&remote_home, &task_id);
-    let result = match access.run(&script, EXEC_TIMEOUT_SECONDS).await {
-        Ok(result) => result,
-        Err(error) => return fail(EXIT_FAILURE, &format!("sync-in unpack failed: {error}")),
-    };
-    if result.exit_code != Some(0) {
-        return fail(
-            EXIT_FAILURE,
-            &format!(
-                "sync-in remote unpack exited {:?}: {}",
-                result.exit_code,
-                tail(&result.stderr, 300)
-            ),
-        );
-    }
-    let remote_cwd = result
-        .stdout
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| sync::remote_workspace_dir(&remote_home, &task_id));
+    let remote_cwd = synced.remote_cwd;
 
     if json {
         println!(
@@ -1670,9 +1736,9 @@ async fn sync_in_workspace(
                 "machine": row.name,
                 "taskId": task_id,
                 "remoteCwd": remote_cwd,
-                "fileCount": packed.file_count,
-                "skippedLarge": packed.skipped_large,
-                "archiveBytes": archive_bytes_len,
+                "fileCount": synced.file_count,
+                "skippedLarge": synced.skipped_large,
+                "archiveBytes": synced.archive_bytes,
             })
         );
     } else {
@@ -1772,6 +1838,12 @@ async fn provision_machine(
             ),
         ));
     };
+    if profile == Profile::Bare && !provider.supports_bare() {
+        return Err((
+            EXIT_REFUSED,
+            format!("BARE_UNSUPPORTED: the credential tunnel is not verified on {provider_name}"),
+        ));
+    }
     sweep_after(registry, catalog).await;
 
     let request = CreateSandbox {
@@ -3045,11 +3117,28 @@ async fn mhc(registry: &ProviderRegistry, name: &str, argv: &[String]) -> i32 {
 }
 
 /// One-shot command on the box, exit code passed through unchanged.
-async fn exec(registry: &ProviderRegistry, name: &str, argv: &[String], timeout_secs: u64) -> i32 {
+async fn exec(
+    registry: &ProviderRegistry,
+    name: &str,
+    argv: &[String],
+    timeout_secs: u64,
+    proxy: run::ProxyOptions,
+) -> i32 {
     let (catalog, _current, row, provider) = match load_row(registry, name).await {
         Ok(found) => found,
         Err(code) => return code,
     };
+    if row.profile == Profile::Bare {
+        let code = run::exec_bare(&catalog, &row, &provider, argv, timeout_secs, proxy).await;
+        sweep_after(registry, &catalog).await;
+        return code;
+    }
+    if proxy != run::ProxyOptions::default() {
+        return fail(
+            EXIT_REFUSED,
+            &format!("NOT_BARE: {name} was created with the omo profile; credential options and --cwd need `cloud create --profile bare`"),
+        );
+    }
     let access = match open_access(&provider, &row).await {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
@@ -5450,7 +5539,7 @@ mod housekeeping_tests {
         let context = fixture.context(&registry);
 
         assert_eq!(
-            create_with(&context, "nope", "box-1", None, false).await,
+            create_with(&context, "nope", "box-1", None, Profile::Omo, false).await,
             EXIT_USAGE
         );
         // The pre-create sweep lists every provider, so a check moved after it shows up here.

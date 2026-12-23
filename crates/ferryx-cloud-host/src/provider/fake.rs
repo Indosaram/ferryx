@@ -474,6 +474,10 @@ impl SandboxProvider for FakeProvider {
         })
     }
 
+    fn supports_bare(&self) -> bool {
+        true
+    }
+
     async fn list(&self) -> Result<Vec<ListedSandbox>, SandboxError> {
         if let Some(error) = self.injected() {
             return Err(error);

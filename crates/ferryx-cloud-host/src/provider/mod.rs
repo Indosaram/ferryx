@@ -149,6 +149,23 @@ pub struct SshTarget {
     pub certificate_file: Option<PathBuf>,
 }
 
+/// A private WebSocket endpoint on a box, and the headers the provider's edge requires.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TunnelTarget {
+    pub url: String,
+    pub headers: Vec<(&'static str, String)>,
+}
+
+impl fmt::Debug for TunnelTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.headers.iter().map(|(name, _)| *name).collect();
+        f.debug_struct("TunnelTarget")
+            .field("url", &self.url)
+            .field("headers", &names)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SshIdentity {
     /// A private key file the provider already wrote for this machine.
@@ -301,6 +318,29 @@ pub trait SandboxProvider: Send + Sync {
             "trait-default",
             "ssh_unsupported",
             "this provider has no SSH endpoint; reach the machine over the relay",
+        ))
+    }
+
+    /// Whether a bare machine can be used here: the credential tunnel has passed a live check over
+    /// this provider's own channel. `create` refuses the profile on every other provider.
+    fn supports_bare(&self) -> bool {
+        false
+    }
+
+    /// Start `command` detached on the box and return the private WebSocket endpoint in front of
+    /// the `port` it listens on. Only for a provider without an SSH endpoint.
+    async fn open_tunnel(
+        &self,
+        sandbox_id: &str,
+        port: u16,
+        command: &str,
+    ) -> Result<TunnelTarget, SandboxError> {
+        let _ = (sandbox_id, port, command);
+        Err(SandboxError::new(
+            ErrorKind::Config,
+            "trait-default",
+            "tunnel_unsupported",
+            "this provider has no private port the credential tunnel can use",
         ))
     }
 

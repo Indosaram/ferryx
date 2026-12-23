@@ -16,13 +16,18 @@
 //!   box's daemon for the relay, and prove the record is reachable before the create reports
 //!   success.
 //! - `bootstrap` - the pinned, checksummed mhc install script.
+//! - `credential_rules`, `credential_proxy`, `proxy_tunnel` - run a command on a bare box while
+//!   its credentials stay on this host.
 //! - `cli` - `ferryx-cli cloud ...`.
 //!
 //! Two rules hold across every module here: a status check never wakes a stopped machine, and a
 //! secret is never put on a command line, in a log, or in the catalog.
 
 pub mod cli;
+mod credential_proxy;
+mod credential_rules;
 pub mod enroll;
+mod proxy_tunnel;
 
 pub use ferryx_cloud_host::{
     bootstrap, catalog, lifecycle, pool, provider, reaper, secrets, slots, sync,

@@ -363,6 +363,10 @@ impl SandboxProvider for DaytonaProvider {
         })
     }
 
+    fn supports_bare(&self) -> bool {
+        true
+    }
+
     async fn list(&self) -> Result<Vec<ListedSandbox>, SandboxError> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;

@@ -61,7 +61,7 @@ use serde_json::{json, Value};
 
 use super::{
     Capabilities, CreateSandbox, ErrorKind, ExecResult, ListedSandbox, SandboxError, SandboxInfo,
-    SandboxProvider, SandboxState, Transport,
+    SandboxProvider, SandboxState, Transport, TunnelTarget,
 };
 
 const PROVIDER: &str = "blaxel";
@@ -249,6 +249,26 @@ impl BlaxelProvider {
             }],
         })
     }
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    spec: PreviewSpec,
+}
+
+#[derive(Deserialize)]
+struct PreviewSpec {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct PreviewToken {
+    spec: PreviewTokenSpec,
+}
+
+#[derive(Deserialize)]
+struct PreviewTokenSpec {
+    token: String,
 }
 
 struct ApiResponse {
@@ -527,6 +547,77 @@ impl SandboxProvider for BlaxelProvider {
                 ),
             ))
         }
+    }
+
+    fn supports_bare(&self) -> bool {
+        true
+    }
+
+    async fn open_tunnel(
+        &self,
+        sandbox_id: &str,
+        port: u16,
+        command: &str,
+    ) -> Result<TunnelTarget, SandboxError> {
+        let base = self.data_base(sandbox_id).await?;
+        let started = self
+            .data(
+                reqwest::Method::POST,
+                &base,
+                "/process",
+                Some(json!({
+                    "command": command,
+                    "waitForCompletion": false,
+                    "timeout": 0,
+                    "keepAlive": true,
+                    "stdin": false,
+                })),
+                None,
+            )
+            .await?;
+        if !matches!(started.status, 200 | 201 | 202) {
+            return Err(status_error(started.status, &started.body, "open_tunnel"));
+        }
+
+        let preview = format!("ferryx-{port}");
+        let previews = format!("/sandboxes/{sandbox_id}/previews");
+        let created = self
+            .control(
+                reqwest::Method::POST,
+                &previews,
+                Some(json!({
+                    "metadata": { "name": preview },
+                    "spec": { "port": port, "public": false },
+                })),
+            )
+            .await?;
+        if !matches!(created.status, 200 | 201) {
+            return Err(status_error(created.status, &created.body, "open_tunnel"));
+        }
+        let created: Preview = parse_json(&created.body, "open_tunnel")?;
+
+        let expires_at = time::OffsetDateTime::now_utc() + time::Duration::seconds(MAX_TTL_SECONDS as i64);
+        let expires_at = expires_at
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|error| config("token_expiry", &error.to_string()))?;
+        let minted = self
+            .control(
+                reqwest::Method::POST,
+                &format!("{previews}/{preview}/tokens"),
+                Some(json!({
+                    "metadata": { "name": preview },
+                    "spec": { "expiresAt": expires_at },
+                })),
+            )
+            .await?;
+        if !matches!(minted.status, 200 | 201) {
+            return Err(status_error(minted.status, &minted.body, "open_tunnel"));
+        }
+        let minted: PreviewToken = parse_json(&minted.body, "open_tunnel")?;
+        Ok(TunnelTarget {
+            url: created.spec.url.replacen("https://", "wss://", 1),
+            headers: vec![("X-Blaxel-Preview-Token", minted.spec.token)],
+        })
     }
 
     async fn list(&self) -> Result<Vec<ListedSandbox>, SandboxError> {
