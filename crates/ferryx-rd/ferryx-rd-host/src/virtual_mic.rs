@@ -546,9 +546,8 @@ impl std::error::Error for MicInstallError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        SHED_KEEP_SAMPLES,
         discard_backlog, reported_sink_state, samples_duration, write_block, MicInstallError,
-        MicSinkState, SinkFeed, MIC_BLOCK_SAMPLES, RING_SAMPLES,
+        MicSinkState, SinkFeed, MIC_BLOCK_SAMPLES, RING_SAMPLES, SHED_KEEP_SAMPLES,
     };
     use std::sync::atomic::Ordering;
 
