@@ -1,34 +1,162 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { insertAtCaret } from "../referenceDictation";
+import {
+  draftKey,
+  loadDraft,
+  revokeDrafts,
+  saveDraft,
+  type ChatDraftTarget,
+  type DraftAttachment,
+} from "./draftStorage";
 import { INITIAL_RECALL, type RecallState } from "./recallHistory";
+
+export type DraftSaveError = "quota_exceeded" | "storage_error" | null;
+
+function resolveStorage(
+  storage: Storage | null | undefined,
+  target: ChatDraftTarget | null | undefined,
+): Storage | null {
+  if (storage !== undefined) return storage;
+  if (!target) return null;
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The draft text and the one textarea it lives in.
  *
  * The draft belongs to the owner when `value` is passed (owner-scoped draft); otherwise the
- * composer keeps its own copy. Every insertion (dictation, chips, citations, slash commands)
- * goes through `writeAt`, which keeps the caret where the insertion ended.
+ * composer keeps its own copy. When `target` is supplied, draft text and staged attachment
+ * metadata are persisted per `(hostId, supervisorId | sessionId, threadId)` (or legacy
+ * `TargetRef`). Passing `revoked: true` immediately clears all `ferryx.chatDraft.*` keys.
+ *
+ * Every insertion (dictation, chips, citations, slash commands) goes through `writeAt`,
+ * which keeps the caret where the insertion ended and respects active IME composition.
  */
 export function useComposerDraft({
   value,
   onValueChange,
   onClearDraft,
+  target,
+  storage,
+  attachments: controlledAttachments,
+  onAttachmentsChange,
+  revoked = false,
 }: {
   readonly value: string | undefined;
   readonly onValueChange: ((text: string) => void) | undefined;
   readonly onClearDraft: (() => void) | undefined;
+  readonly target?: ChatDraftTarget | null;
+  readonly storage?: Storage | null;
+  readonly attachments?: readonly DraftAttachment[];
+  readonly onAttachmentsChange?: ((attachments: readonly DraftAttachment[]) => void) | undefined;
+  readonly revoked?: boolean;
 }) {
   const isControlled = value !== undefined;
-  const [internalText, setInternalText] = useState("");
+  const areAttachmentsControlled = controlledAttachments !== undefined;
+  const resolvedStorage = resolveStorage(storage, target);
+  const storageKey = target ? draftKey(target) : null;
+
+  const [internalText, setInternalText] = useState(() => {
+    if (isControlled || revoked || !resolvedStorage || !target) return "";
+    return loadDraft(resolvedStorage, target).text;
+  });
+  const [internalAttachments, setInternalAttachments] = useState<readonly DraftAttachment[]>(() => {
+    if (areAttachmentsControlled || revoked || !resolvedStorage || !target) return [];
+    return loadDraft(resolvedStorage, target).attachments;
+  });
+  const [draftSaveError, setDraftSaveError] = useState<DraftSaveError>(null);
+
   const text = isControlled ? value : internalText;
+  const attachments = areAttachmentsControlled ? controlledAttachments : internalAttachments;
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const textRef = useRef(text);
   textRef.current = text;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const targetRef = useRef(target);
+  targetRef.current = target;
+  const storageRef = useRef(resolvedStorage);
+  storageRef.current = resolvedStorage;
+  const revokedRef = useRef(revoked);
+  revokedRef.current = revoked;
+  const hydratedKeyRef = useRef<string | null>(storageKey);
+
   const partialSpanRef = useRef<{ start: number; end: number } | null>(null);
   const pendingCaretRef = useRef<number | null>(null);
   const recallRef = useRef<RecallState>(INITIAL_RECALL);
   const [caretPos, setCaretPos] = useState(0);
+
+  const persist = useCallback(
+    (nextText: string, nextAttachments: readonly DraftAttachment[]) => {
+      if (revokedRef.current) return;
+      const store = storageRef.current;
+      const currentTarget = targetRef.current;
+      if (!store || !currentTarget) return;
+      const result = saveDraft(store, currentTarget, {
+        text: nextText,
+        attachments: nextAttachments,
+      });
+      if (result.ok) {
+        setDraftSaveError(null);
+      } else {
+        setDraftSaveError(result.quotaExceeded ? "quota_exceeded" : "storage_error");
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!revoked) return;
+    const store = storageRef.current;
+    if (store) revokeDrafts(store);
+    setDraftSaveError(null);
+    if (!isControlled) setInternalText("");
+    else if (value !== "") onValueChange?.("");
+    if (!areAttachmentsControlled) setInternalAttachments([]);
+    else if (controlledAttachments.length > 0) onAttachmentsChange?.([]);
+    textRef.current = "";
+    attachmentsRef.current = [];
+  }, [
+    revoked,
+    resolvedStorage,
+    isControlled,
+    value,
+    onValueChange,
+    areAttachmentsControlled,
+    controlledAttachments,
+    onAttachmentsChange,
+  ]);
+
+  useEffect(() => {
+    if (hydratedKeyRef.current === storageKey) return;
+    hydratedKeyRef.current = storageKey;
+    if (revoked || !resolvedStorage || !target) {
+      if (!isControlled) setInternalText("");
+      if (!areAttachmentsControlled) setInternalAttachments([]);
+      return;
+    }
+    const loaded = loadDraft(resolvedStorage, target);
+    setDraftSaveError(null);
+    if (!isControlled) setInternalText(loaded.text);
+    if (!areAttachmentsControlled) setInternalAttachments(loaded.attachments);
+    textRef.current = isControlled ? value : loaded.text;
+    attachmentsRef.current = areAttachmentsControlled ? controlledAttachments : loaded.attachments;
+  }, [
+    storageKey,
+    revoked,
+    resolvedStorage,
+    target,
+    isControlled,
+    value,
+    areAttachmentsControlled,
+    controlledAttachments,
+  ]);
 
   useLayoutEffect(() => {
     const next = pendingCaretRef.current;
@@ -46,10 +174,22 @@ export function useComposerDraft({
 
   const setText = useCallback(
     (next: string) => {
+      textRef.current = next;
       if (!isControlled) setInternalText(next);
       onValueChange?.(next);
+      persist(next, attachmentsRef.current);
     },
-    [isControlled, onValueChange],
+    [isControlled, onValueChange, persist],
+  );
+
+  const setAttachments = useCallback(
+    (next: readonly DraftAttachment[]) => {
+      attachmentsRef.current = next;
+      if (!areAttachmentsControlled) setInternalAttachments(next);
+      onAttachmentsChange?.(next);
+      persist(textRef.current, next);
+    },
+    [areAttachmentsControlled, onAttachmentsChange, persist],
   );
 
   const writeAt = useCallback((start: number, end: number, insertion: string) => {
@@ -75,12 +215,15 @@ export function useComposerDraft({
   }, [text, adjustHeight]);
 
   const clearDraft = useCallback(() => {
+    attachmentsRef.current = [];
+    if (!areAttachmentsControlled) setInternalAttachments([]);
+    onAttachmentsChange?.([]);
     setText("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "36px";
     }
     onClearDraft?.();
-  }, [setText, onClearDraft]);
+  }, [areAttachmentsControlled, onAttachmentsChange, setText, onClearDraft]);
 
   const focus = useCallback(() => {
     textareaRef.current?.focus();
@@ -100,11 +243,14 @@ export function useComposerDraft({
   }, [caretPos]);
 
   const clearSentField = useCallback(() => {
+    attachmentsRef.current = [];
+    if (!areAttachmentsControlled) setInternalAttachments([]);
+    onAttachmentsChange?.([]);
     setText("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "36px";
     }
-  }, [setText]);
+  }, [areAttachmentsControlled, onAttachmentsChange, setText]);
 
   const activeCaret = caretPos;
   const activeCaretRef = useRef(activeCaret);
@@ -113,6 +259,9 @@ export function useComposerDraft({
   return {
     text,
     setText,
+    attachments,
+    setAttachments,
+    draftSaveError,
     textareaRef,
     textRef,
     isComposingRef,
