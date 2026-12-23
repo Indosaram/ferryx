@@ -88,7 +88,8 @@ struct Slot(&'static AtomicBool);
 
 impl Slot {
     fn take(busy: &'static AtomicBool) -> Option<Self> {
-        (!busy.swap(true, Ordering::AcqRel)).then_some(Self(busy))
+        // Not `then_some`: that would make, and so drop, a slot that was not taken.
+        (!busy.swap(true, Ordering::AcqRel)).then(|| Self(busy))
     }
 }
 

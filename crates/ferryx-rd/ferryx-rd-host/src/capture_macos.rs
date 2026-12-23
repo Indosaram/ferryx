@@ -1161,8 +1161,10 @@ mod macos {
             self.display_info
         }
 
+        /// macOS answers within milliseconds, but not at all while coreaudiod hangs. The stop then
+        /// finishes by itself, so the session's end need not wait for it.
         pub fn stop(self) -> Result<(), CaptureError> {
-            self.stop_with_timeout(Duration::from_secs(5))
+            self.stop_with_timeout(Duration::from_millis(300))
         }
 
         fn stop_with_timeout(mut self, timeout: Duration) -> Result<(), CaptureError> {
