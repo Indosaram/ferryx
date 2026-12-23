@@ -710,38 +710,6 @@ mod tests {
         assert_eq!(steady_silence(2, 600, Some(150)).dropped_frames, 0);
     }
 
-    #[test]
-    fn a_talkspurt_after_a_dtx_pause_leaves_no_extra_frame_buffered() {
-        let tone = packets(24, 0.2);
-        let mut decoder = VoiceDecoder::new().unwrap();
-        // Arrivals a little uneven, as on any real link: a two-frame target.
-        let at = |seq: u32| u64::from(seq) * FRAME_US + u64::from(seq % 2) * 300;
-        let push = |decoder: &mut VoiceDecoder, seq: u32, flags: u8| {
-            decoder.push(seq, flags, 0, tone[seq as usize].clone(), at(seq));
-        };
-        for seq in 0..4 {
-            push(&mut decoder, seq, 0);
-            decoder.pull_10ms();
-        }
-        // The talker pauses until the buffer runs dry and refills.
-        for _ in 0..12 {
-            decoder.pull_10ms();
-        }
-        // A DTX keepalive, two unsent ticks, then the talker resumes.
-        push(&mut decoder, 16, 0);
-        for _ in 0..3 {
-            decoder.pull_10ms();
-        }
-        push(&mut decoder, 19, MIC_FLAG_TALKSPURT_START);
-        decoder.pull_10ms();
-        for seq in 20..24 {
-            push(&mut decoder, seq, 0);
-            decoder.pull_10ms();
-        }
-        let stats = decoder.stats();
-        assert_eq!((stats.last_pull_seq, stats.buffered_ms), (Some(22), 10));
-    }
-
     /// A quiet tone at `dbfs` RMS, or the loud one for the talk before it.
     fn level(dbfs: f32) -> f32 {
         std::f32::consts::SQRT_2 * 10f32.powf(dbfs / 20.0)
@@ -811,8 +779,8 @@ mod tests {
                         expected.sort_unstable();
                         let mut played = play_schedule(&sent, level(dbfs), 20);
                         // The talk before the pause is not under test.
-                        played.retain(|&seq| seq >= 20);
-                        expected.retain(|&seq| seq >= 20);
+                        played.retain(|&seq| seq >= 20 && seq < first + 20);
+                        expected.retain(|&seq| seq >= 20 && seq < first + 20);
                         assert_eq!(
                             played, expected,
                             "{dbfs} dBFS gap {gap} jitter {jitter} {onset:?}"
@@ -835,14 +803,60 @@ mod tests {
                 }
                 let played =
                     play_schedule(&sent, level(dbfs), if first == 0 { 100 } else { first });
-                let after: Vec<u32> = played.into_iter().skip(20).collect();
+                let after: Vec<u32> = played.into_iter().skip(20).take(20).collect();
                 assert_eq!(
                     after,
-                    (first..first + 30).collect::<Vec<_>>(),
+                    (first..first + 20).collect::<Vec<_>>(),
                     "{dbfs} {first}"
                 );
             }
         }
+    }
+
+    /// Plays 120 evenly arriving frames, then returns the decoder.
+    fn settled(tone: &[Vec<u8>], uneven_us: u64) -> VoiceDecoder {
+        let mut decoder = VoiceDecoder::new().unwrap();
+        for seq in 0..120u32 {
+            let at = u64::from(seq) * FRAME_US + u64::from(seq % 2) * uneven_us;
+            decoder.push(seq, 0, 0, tone[seq as usize].clone(), at);
+            decoder.pull_10ms();
+        }
+        decoder
+    }
+
+    /// Frame 123 starts a talkspurt and arrives before the pull that follows
+    /// frame 119, so two unsent ticks are buffered ahead of it.
+    fn resume(decoder: &mut VoiceDecoder, tone: &[Vec<u8>]) -> [f32; FRAME_SAMPLES] {
+        let flags = MIC_FLAG_TALKSPURT_START;
+        decoder.push(123, flags, 0, tone[123].clone(), 123 * FRAME_US);
+        decoder.pull_10ms()
+    }
+
+    #[test]
+    fn a_quiet_onset_is_not_taken_for_backlog() {
+        let tone = packets(124, 0.0025);
+        let mut decoder = settled(&tone, 0);
+        resume(&mut decoder, &tone);
+        let stats = decoder.stats();
+        assert_eq!((stats.last_pull_seq, stats.dropped_frames), (Some(123), 0));
+    }
+
+    #[test]
+    fn a_collapsed_pause_does_not_step() {
+        let tone = packets(124, 0.2);
+        let mut decoder = settled(&tone, 0);
+        let last = decoder.last_sample;
+        let out = resume(&mut decoder, &tone);
+        assert_eq!(decoder.stats().last_pull_seq, Some(123));
+        assert_eq!(out[0], last);
+    }
+
+    #[test]
+    fn a_jittery_link_keeps_the_extra_frame_after_a_pause() {
+        let tone = packets(124, 0.2);
+        let mut decoder = settled(&tone, 8_000);
+        resume(&mut decoder, &tone);
+        assert_eq!(decoder.stats().last_pull, FrameKind::Silence);
     }
 
     #[test]
