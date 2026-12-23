@@ -148,6 +148,7 @@ bun scripts/relay-failover.mjs backup-status   --config ~/ferryx-relay-failover.
 bun scripts/relay-failover.mjs dns primary     --config ~/ferryx-relay-failover.json --apply
 bun scripts/relay-failover.mjs promote-standby --config ~/ferryx-relay-failover.json --apply
 bun scripts/relay-failover.mjs resume-primary  --config ~/ferryx-relay-failover.json --apply   # cancel a stopped promotion
+bun scripts/relay-failover.mjs resume-primary  --confirm-standby-off --config ~/ferryx-relay-failover.json --apply   # same, standby lost
 bun scripts/relay-failover.mjs demote primary  --config ~/ferryx-relay-failover.json --apply
 ```
 
@@ -206,6 +207,7 @@ Both hosts run `ferryx-backup-status.timer` (every 60 s). On the primary its ser
 replica is missing or unreadable, or when a write has been missing from it for more than 120 s. An
 idle relay does not fail: the check compares the newest replica time with the last change of the
 database files, and before it reports `BACKUP_STALE` it restores the replica and compares the contents.
+It also compares them when both times are the same second, because a write in that second may be missing.
 A write that has not arrived yet is watched until it does or passes the limit, so one check can take
 two minutes. A standby cannot be behind its own replica; there the check fails only when the replica
 is missing or unreadable. `relay-failover.mjs backup-status` runs the same check on the primary over
@@ -299,7 +301,8 @@ procedure on a Linux host with `sqlite3` and a real `ferryx-relay` (built with `
 server`) and Litestream 0.3.13, pinned by SHA-256. It needs no root and touches no real host. Every
 step goes through the real CLI with `--apply`: deploy, kill the primary under a fixed-rate writer,
 promote with `--confirm-power-off`, boot the old primary again, demote it, let the backup alarm
-fire, and fail back. In between it injects the cases that must be refused: a primary that answers ssh
+fire, and fail back. Before that it loses the standby at three steps of a promotion and once after DNS
+moved, brings the old primary back each time, and lets the standby return. In between it injects the cases that must be refused: a primary that answers ssh
 but cannot be stopped, a replica that rejects writes, a deployment with the roles not swapped, and a
 replica that is too old. Shims stand in for `ssh`, `sudo`, `systemctl`, the S3 bucket, TLS and the
 Cloudflare API; the header of the script lists them. The run fails unless the newest restored write
@@ -325,14 +328,22 @@ one `A` record and no `AAAA`/`CNAME` records exist for `publicHostname`):
      acknowledged write cannot get lost unnoticed. `--confirm-power-off` skips none of this.
    - SSH cannot connect at all (timeout, no route). Power the host off in the provider console,
      confirm it is powered off, and rerun with `--apply --confirm-power-off`. The relay port of
-     `primary.ip` must be silent too. The tool prints the age of the newest replicated write; above 60 s
-     it also needs `--accept-stale-replica`. The age counts from now, so it includes the outage so far
-     and any idle time, and it does not say how many writes are missing.
+     `primary.ip` must be silent too. The tool prints the time of the newest replicated write. Compare it
+     with when the outage began: writes that the old primary accepted in between are lost. If that
+     write is older than 60 s now, `--accept-stale-replica` is needed too. The age includes the
+     outage so far and any idle time, and it does not say how many writes are missing.
    - Anything else is refused with `PRIMARY_NOT_PROVEN_OFF`, whatever the flags: a refused connection,
      a failed login or host key, a dropped session, an unknown name or a jump host do not show that the
      host is off. `primary.ssh` has to connect directly for the power-off path to work.
+
+   A primary that answers SSH but cannot replicate (`verify-replication` or `prove-last-write` fails and
+   Litestream or the bucket access cannot be repaired) cannot be promoted away from while it runs. Its
+   newest writes are only on its own disk. If it can still serve, keep it (`resume-primary` if it was
+   fenced). Otherwise power it off in the provider console, confirm it is off, and use the power-off path
+   above. The writes after the printed time are then lost unless that disk is recovered.
 4. `stop-restore-timer` and `stop-relay`: stops `ferryx-standby-restore.timer` and
-   `ferryx-relay.service` before the store turns writable.
+   `ferryx-relay.service` before the store turns writable, and disables both. A standby that loses power
+   from here on starts neither a relay nor a replicator when it returns, until step 12.
 5. `final-restore`: stops any in-flight `ferryx-standby-restore.service` run, then runs a fresh
    restore while `standby.readonly` is still present, and requires a database afterwards.
 6. `remove-marker`: removes `standby.readonly`.
@@ -343,7 +354,7 @@ one `A` record and no `AAAA`/`CNAME` records exist for `publicHostname`):
    reloads systemd.
 9. `promoted-litestream-config` and `start-replication`: writes `/etc/litestream.yml` for the next
    replica generation (`<path>/gen-<N+1>`), records that generation atomically in the failover
-   config, then enables and starts `litestream.service` and `ferryx-relay.service`. Because each
+   config, then starts `litestream.service` and `ferryx-relay.service`. Because each
    promotion moves to a new replica path, an un-disabled old primary that boots later after
    `--confirm-power-off` cannot write into the live replica.
 10. `promoted-health`: polls `curl -sf --max-time 5 --resolve <publicHostname>:<port>:127.0.0.1`
@@ -351,6 +362,8 @@ one `A` record and no `AAAA`/`CNAME` records exist for `publicHostname`):
 11. `update-dns`: updates the Cloudflare DNS-only A record (`ttl: 60`, `proxied: false`) to the
     promoted host's IPv4 address only after the health check succeeds, then reads DNS back to
     verify the record set and values.
+12. `enable-promoted`: enables `litestream.service` and `ferryx-relay.service`, so the promoted host
+    serves again after a reboot. `dns standby --apply` does this too.
 
 If promotion stops part way, what to do depends on the step it stopped at:
 
@@ -360,12 +373,95 @@ If promotion stops part way, what to do depends on the step it stopped at:
 - `remove-marker` to `promoted-litestream-config`: the promoted relay has not started, so put the
   marker back (`sudo -u <user> touch <dataDir>/standby.readonly`), then rerun or resume as above;
 - `start-replication` or later: do not rerun or resume. The host is the writer now. Fix the failing
-  unit there, check `/healthz` for `"role":"primary"`, and finish with `dns standby --apply`.
+  unit there, check `/healthz` for `"role":"primary"`, and finish with `dns standby --apply`;
+- the standby itself is lost, at any step after the fence: see "The standby is lost during a promotion".
+
+The error message prints these commands with the hosts and the config path filled in.
 
 `resume-primary` enables and starts the old primary's relay, replicator and sync timers, waits for
 `"role":"primary"`, and puts the standby back to following it. It refuses with `STANDBY_PROMOTED` when
 the standby has no marker, replicates, or answers as primary, or when the replica generation has moved
-on; putting the marker back by hand does not hide that last one.
+on; putting the marker back by hand does not hide that last one. After a resume, wait until
+`backup-status` succeeds before promoting again: the promotion needs a replica that has caught up.
+
+### The standby is lost during a promotion
+
+The old primary is fenced and the standby is gone, so nothing serves. Power the standby off in the
+provider console, confirm it is off, and run:
+
+```bash
+bun scripts/relay-failover.mjs resume-primary --confirm-standby-off --config ~/ferryx-relay-failover.json --apply
+```
+
+If the old primary was powered off for the promotion, start it first. The flag skips nothing on a standby
+that answers SSH: it is asked as usual. For a standby that does not, the command
+
+1. needs the same proof as `--confirm-power-off`: SSH cannot connect at all, and the relay port of
+   `standby.ip` is silent from the old primary. Anything else is `STANDBY_NOT_PROVEN_OFF`;
+2. requires that `publicHostname` still points at `primary.ip`. If it does not, the command refuses with
+   `DNS_NOT_AT_PRIMARY` and the manual procedure below applies;
+3. requires that the old primary was never demoted and uses the replica of this config;
+4. raises the lease epoch by two, above the epoch the standby may have started;
+5. records an unused replica generation in the config, two above the recorded one, and points the old
+   primary at it. The standby may have used the generation in between;
+6. starts the old primary and waits for `"role":"primary"`.
+
+This works from every step between the fence and `update-dns`. Run it again if it stops part way. Then
+wait until `backup-status` succeeds.
+
+A standby that returns later starts neither its relay nor Litestream, because the promotion enables them
+only after DNS moved. Make it a standby again with `demote standby --apply`; it discards what that host
+wrote. If it is gone for good, put a new host into the config and run `deploy-standby --apply`.
+
+### The standby was lost after DNS moved
+
+Clients were sent to the promoted standby, so it may hold writes that the old primary does not have.
+`resume-primary` refuses. If the host can be started again, do that: it is the writer. Run
+`dns standby --apply` if the promotion stopped at `enable-promoted`, after starting both units there
+(`systemctl restart litestream.service ferryx-relay.service`).
+
+If it is lost for good, move its replicated writes to the old primary:
+
+1. Power the standby off, confirm it is off, and start the old primary if it was powered off.
+2. In a root `bash` on the old primary, set these from the failover config. `GENERATION` is the recorded
+   `litestream.generation`:
+
+   ```bash
+   DATA_DIR=/var/lib/ferryx/account-data   # primary.dataDir
+   RELAY_USER=ferryx                       # primary.user
+   BINARY=/usr/local/bin/ferryx-relay      # primary.binary
+   REPLICA=account-store                   # litestream.path
+   GENERATION=2
+   ```
+
+   Then run this in the same shell. It stops at the first error:
+
+```bash
+set -euo pipefail  # on the old primary
+DB="$DATA_DIR/account-store.sqlite3"
+systemctl disable --now ferryx-relay.service litestream.service
+sed -i "s#^        path: .*#        path: $REPLICA/gen-$GENERATION#" /etc/litestream.yml
+(set -a; . /etc/ferryx/litestream.env; litestream restore -config /etc/litestream.yml -o "$DATA_DIR/recovered.sqlite3" "$DB")
+ASIDE="$(mktemp -d "$DATA_DIR/before-recovery.XXXXXX")"
+for file in "$DB" "$DB-wal" "$DB-shm" "$DATA_DIR/.account-store.sqlite3-litestream"; do
+  if [ -e "$file" ]; then mv "$file" "$ASIDE/"; fi
+done
+mv "$DATA_DIR/recovered.sqlite3" "$DB"
+chown "$RELAY_USER:$RELAY_USER" "$DB"
+chmod 600 "$DB"
+sudo -u "$RELAY_USER" env FERRYX_ACCOUNT_DATA_DIR="$DATA_DIR" "$BINARY" bump-lease-epoch
+sed -i "s#^        path: .*#        path: $REPLICA/gen-$((GENERATION + 1))#" /etc/litestream.yml
+systemctl enable --now litestream.service ferryx-relay.service ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer
+```
+
+3. Set `litestream.generation` in the failover config to `GENERATION + 1`, then run
+   `dns primary --apply`. It refuses unless the old primary serves and uses that generation.
+4. When `backup-status` succeeds, demote or replace the lost standby as above. If it returns by itself, its
+   units are enabled, so run `demote standby --apply` at once.
+
+If the restore finds no replica, the standby never replicated and its writes exist only on its own disk.
+The old database is still in place. To give those writes up, run the last three commands, with
+`bump-lease-epoch` twice, and go on with step 3.
 
 `dns` and `demote` are guarded the same way: `dns` refuses a target that is not the live primary, and
 `demote` refuses unless the *other* host is, because the demoted host's database is replaced by the

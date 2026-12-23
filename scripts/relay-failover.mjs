@@ -28,12 +28,14 @@
 //      and start Litestream and `ferryx-relay.service`,
 //   7. verify HTTPS `/healthz` answers `role=primary` using `curl --resolve`,
 //   8. update the Cloudflare DNS-only A record (TTL 60) and read it back.
-// Until step 4, `resume-primary` puts the old primary back into service.
+// Until step 4, `resume-primary` puts the old primary back into service. If the standby itself is lost
+// before step 8, `resume-primary --confirm-standby-off` does. The promoted units start at boot only
+// after step 8, so a standby that was lost earlier cannot come back as a second primary.
 //
 // Usage:
 //   bun scripts/relay-failover.mjs deploy-standby  --config <file> [--apply] [--relay-bin <file>] [--new-relay]
 //   bun scripts/relay-failover.mjs promote-standby --config <file> [--apply] [--confirm-power-off [--accept-stale-replica]]
-//   bun scripts/relay-failover.mjs resume-primary  --config <file> [--apply]
+//   bun scripts/relay-failover.mjs resume-primary  --config <file> [--apply] [--confirm-standby-off]
 //   bun scripts/relay-failover.mjs demote <primary|standby> --config <file> [--apply]
 //   bun scripts/relay-failover.mjs dns    <primary|standby> --config <file> [--apply]
 //   bun scripts/relay-failover.mjs backup-status   --config <file>   (read-only, runs at once)
@@ -60,6 +62,8 @@ const HOST_PLACEHOLDER = "<standby-ssh-host>";
 const IP_PLACEHOLDER = "<standby-ip>";
 /** The operator's confirmation that the old primary is powered off in the provider console. */
 export const CONFIRM_POWER_OFF = "--confirm-power-off";
+/** The operator's confirmation that a lost standby is powered off, so the old primary may resume. */
+export const CONFIRM_STANDBY_OFF = "--confirm-standby-off";
 /** The operator's acceptance of losing writes newer than an unreachable primary's replica. */
 export const ACCEPT_STALE_REPLICA = "--accept-stale-replica";
 /** States that the primary has never enrolled a machine, so it has no key registry to copy. */
@@ -443,8 +447,8 @@ function localHealth(config, hostname, options = "-sf") {
 }
 
 /** Shell condition: the host's Litestream config names the replica this failover config names. */
-function namesReplica(config, host) {
-  const lines = litestreamYml(config, host).split("\n").filter((line) => /^ +(- path|bucket|path|endpoint|region):/.test(line));
+function namesReplica(config, host, fields = "- path|bucket|path|endpoint|region") {
+  const lines = litestreamYml(config, host).split("\n").filter((line) => new RegExp(`^ +(${fields}):`).test(line));
   return lines.map((line) => `sudo grep -qxF -- ${q(line)} /etc/litestream.yml`).join(" && ");
 }
 
@@ -483,6 +487,43 @@ function verifyReplacedDirs(id, target, host) {
 
 const withReplicaCredentials = (command) => `sudo sh -c ${q(`set -a && . /etc/ferryx/litestream.env && set +a && ${command}`)}`;
 const backupStatus = (host, limit = "") => withReplicaCredentials(`/usr/local/bin/ferryx-backup-status.sh ${q(`${host.dataDir}/${DB_FILENAME}`)}${limit}`);
+
+/** Asks whether `role`'s host runs commands over ssh, or whether ssh cannot even connect to it. */
+const probe = (config, role) => ({
+  id: `probe-${role}`,
+  host: hostTarget(config, role),
+  kind: "probe",
+  role,
+  description: `does the ${role} run commands over ssh, or can ssh not even connect to it`,
+  command: `echo ${PROBE_TOKEN}`,
+});
+
+/** The other half of the proof that `role`'s host is off, seen from the other host. */
+function verifySilent(config, role) {
+  return run(
+    hostTarget(config, role === "primary" ? "standby" : "primary"),
+    `verify-${role}-silent`,
+    `nothing accepts connections on the unreachable ${role}'s relay port, seen from the other host`,
+    // A connect time of zero means that no TCP connection was made; a hung host has one.
+    `connected=$(curl -sk -o /dev/null -w '%{time_connect}' --max-time 5 --resolve ${q(`${config.publicHostname}:${config.port}:${hostIp(config, role)}`)} ${q(httpsUrl(config.publicHostname, config.port, "/healthz"))}); ` +
+      `[ "$connected" = 0.000000 ] || ${refuse(`${role.toUpperCase()}_NOT_PROVEN_OFF`, `the ${role} still accepts connections on the relay port`)}`,
+    { when: `${role}-unreachable` },
+  );
+}
+
+const bumpLeaseEpoch = (host) => `sudo -u ${q(host.user)} env FERRYX_ACCOUNT_DATA_DIR=${q(host.dataDir)} ${q(host.binary)} bump-lease-epoch`;
+const recordGeneration = (generation, extra = {}) => ({
+  id: "record-generation",
+  host: "local",
+  kind: "record",
+  description: `record replica generation ${generation} in the failover config before anything replicates to it`,
+  generation,
+  ...extra,
+});
+
+/** Last, after DNS: a host that is lost before the promotion is complete must not start as a primary. */
+const enablePromoted = (config) =>
+  run(hostTarget(config, "standby"), "enable-promoted", "start the promoted units at boot from now on", "sudo systemctl enable litestream.service ferryx-relay.service");
 
 function healthCheck(id, host, config, hostname, role) {
   const check = `${localHealth(config, hostname)} | grep -q '"role":"${role}"'`;
@@ -750,7 +791,7 @@ export function deployStandbyPlan(config, { relayBin = null, newRelay = false } 
  *   (answers) verify replication -> fence -> prove its last write is replicated, or
  *   (never connected) confirm it is silent -> read the replica's age ->
  *   stop -> restore -> remove marker -> bump epoch -> install TLS -> advance replica
- *   generation -> start -> health -> DNS.
+ *   generation -> start -> health -> DNS -> start at boot.
  *
  * Steps with `when` run only for that answer of the probe (see applyPlan).
  * Advancing to a new Litestream replica generation (`gen-N+1`) ensures an un-disabled old
@@ -791,13 +832,7 @@ export function promoteStandbyPlan(config) {
       verifyReplacedDirs("verify-standby-dirs", sh, s),
       // An interrupted promotion can leave the next generation's path here.
       file(sh, "standby-litestream-config", "/etc/litestream.yml", litestreamYml(config, s)),
-      {
-        id: "probe-primary",
-        host: ph,
-        kind: "probe",
-        description: "does the old primary run commands over ssh, or can ssh not even connect to it",
-        command: `echo ${PROBE_TOKEN}`,
-      },
+      probe(config, "primary"),
       run(
         ph,
         "verify-replication",
@@ -828,18 +863,10 @@ export function promoteStandbyPlan(config) {
         withReplicaCredentials(`/usr/local/bin/ferryx-replica-compare.sh ${q(`${p.dataDir}/${DB_FILENAME}`)}`),
         whenReachable,
       ),
-      run(
-        sh,
-        "verify-primary-silent",
-        "nothing accepts connections on the unreachable primary's relay port, seen from the standby",
-        // A connect time of zero means that no TCP connection was made; a hung host has one.
-        `connected=$(curl -sk -o /dev/null -w '%{time_connect}' --max-time 5 --resolve ${q(`${config.publicHostname}:${config.port}:${p.ip}`)} ${q(httpsUrl(config.publicHostname, config.port, "/healthz"))}); ` +
-          `[ "$connected" = 0.000000 ] || ${refuse("PRIMARY_NOT_PROVEN_OFF", "the old primary still accepts connections on the relay port")}`,
-        whenUnreachable,
-      ),
+      verifySilent(config, "primary"),
       run(sh, "replica-age", "how old the newest replicated write is", backupStatus(s), whenUnreachable),
       run(sh, "stop-restore-timer", "stop refreshing from the replica", "sudo systemctl disable --now ferryx-standby-restore.timer"),
-      run(sh, "stop-relay", "stop the standby relay before final restore and marker removal", "sudo systemctl stop ferryx-relay.service"),
+      run(sh, "stop-relay", "stop the standby relay before final restore and marker removal, and keep it from starting at boot", "sudo systemctl disable --now ferryx-relay.service"),
       run(
         sh,
         "final-restore",
@@ -852,7 +879,7 @@ export function promoteStandbyPlan(config) {
         sh,
         "bump-lease-epoch",
         "every supervisor lease fence and route epoch from here on is above any epoch the old primary issued",
-        `sudo -u ${q(s.user)} env FERRYX_ACCOUNT_DATA_DIR=${q(s.dataDir)} ${q(s.binary)} bump-lease-epoch`,
+        bumpLeaseEpoch(s),
       ),
       run(
         sh,
@@ -868,22 +895,29 @@ export function promoteStandbyPlan(config) {
           `sudo systemctl daemon-reload`,
       ),
       file(sh, "promoted-litestream-config", "/etc/litestream.yml", litestreamYml(config, s, nextGeneration)),
+      recordGeneration(nextGeneration),
       run(
         sh,
         "start-replication",
         `start Litestream replication on generation ${nextGeneration} (${nextReplicaPath}) and the promoted relay`,
-        "sudo systemctl enable litestream.service ferryx-relay.service && sudo systemctl restart litestream.service ferryx-relay.service",
+        "sudo systemctl restart litestream.service ferryx-relay.service",
       ),
       healthCheck("promoted-health", sh, config, config.publicHostname, "primary"),
       dnsUpdateStep(config, "standby"),
+      enablePromoted(config),
     ],
   };
 }
 
 /**
  * Cancels a promotion that stopped after the fence: the old primary serves and replicates again.
- * Refuses once the standby lost its marker or the replica generation moved on, because from then
- * on the standby may hold writes that the old primary does not have.
+ * A standby that answers is always asked. It refuses once it lost its marker or the replica generation
+ * moved on, because from then on it may hold writes that the old primary does not have.
+ *
+ * A standby that is proven off (see classifyProbe) and confirmed with `--confirm-standby-off` cannot
+ * be asked. DNS then shows that no client was sent to it. The old primary continues on a replica
+ * generation that nobody has used (the next one may have reached the standby without being
+ * recorded), and in a lease epoch above the one the standby may have started.
  */
 export function resumePrimaryPlan(config) {
   const s = config.standby;
@@ -891,11 +925,17 @@ export function resumePrimaryPlan(config) {
   const sh = hostTarget(config, "standby");
   const ph = hostTarget(config, "primary");
   const promoted = "the standby has been promoted; finish the promotion instead";
+  const whenAnswers = { when: "standby-reachable" };
+  const whenLost = { when: "standby-unreachable" };
+  const unusedGeneration = config.litestream.generation + 2;
+  const notDemoted = `if sudo test -e ${q(`${p.dataDir}/${STANDBY_MARKER}`)}; then ${refuse("PRIMARY_IS_STANDBY", "the configured primary is a standby; swap primary and standby in the config if their roles changed")}; fi; `;
+  const replicaPattern = replicaPathForGeneration(config.litestream.path).replace(/[.+^]/g, "\\$&");
   return {
     command: "resume-primary",
     publicHostname: config.publicHostname,
     blockedOn: standbyMissingReason(config),
     steps: [
+      probe(config, "standby"),
       run(
         sh,
         "verify-standby-not-promoted",
@@ -905,15 +945,47 @@ export function resumePrimaryPlan(config) {
           `sudo test -f ${q(`${s.dataDir}/${STANDBY_MARKER}`)} || ${refuse("STANDBY_PROMOTED", promoted)}; ` +
           `if unit_active litestream.service; then ${refuse("STANDBY_PROMOTED", promoted)}; fi; ` +
           `case "$(${localHealth(config, config.publicHostname, "-skf")} 2>/dev/null)$(${localHealth(config, s.directHostname, "-skf")} 2>/dev/null)" in *'"role":"primary"'*) ${refuse("STANDBY_PROMOTED", promoted)} ;; esac`,
+        whenAnswers,
       ),
+      verifySilent(config, "standby"),
+      {
+        id: "verify-dns-primary",
+        host: "cloudflare",
+        kind: "dns-check",
+        description: `${config.publicHostname} still points at the old primary (${p.ip}), so no client was sent to the standby`,
+        address: p.ip,
+        ...whenLost,
+      },
       run(
         ph,
         "verify-primary-not-replaced",
         "the old primary was never demoted and still names the current replica generation",
         GUARD +
-          `if sudo test -e ${q(`${p.dataDir}/${STANDBY_MARKER}`)}; then ${refuse("PRIMARY_IS_STANDBY", "the configured primary is a standby")}; fi; ` +
+          notDemoted +
           `${namesReplica(config, p)} || ${refuse("STANDBY_PROMOTED", "the replica generation moved on; finish the promotion instead")}`,
+        whenAnswers,
       ),
+      run(
+        ph,
+        "verify-primary-replica",
+        "the old primary was never demoted and replicates to this config's replica, in no newer generation than the config knows",
+        GUARD +
+          notDemoted +
+          `${namesReplica(config, p, "- path|bucket|endpoint|region")} || ${refuse("REPLICA_MISMATCH", "the primary's /etc/litestream.yml names another replica than this config")}; ` +
+          `found=$(sudo sed -nE ${q(`s#^        path: ${replicaPattern}(/gen-([0-9]+))?$#generation \\2#p`)} /etc/litestream.yml); ` +
+          `[ -n "$found" ] || ${refuse("REPLICA_MISMATCH", "the primary's /etc/litestream.yml names another replica path than this config")}; ` +
+          `found=\${found#generation }; [ "\${found:-1}" -le ${config.litestream.generation} ] || ${refuse("CONFIG_OUTDATED", "the primary already uses a newer replica generation than this config names; use the current failover config")}`,
+        whenLost,
+      ),
+      run(
+        ph,
+        "raise-lease-epoch",
+        "stop the relay and its replicator if they run, and raise the lease epoch twice: the standby may have raised its own copy once",
+        `sudo systemctl stop ferryx-relay.service litestream.service && ${bumpLeaseEpoch(p)} && ${bumpLeaseEpoch(p)}`,
+        whenLost,
+      ),
+      recordGeneration(unusedGeneration, whenLost),
+      { ...file(ph, "resumed-litestream-config", "/etc/litestream.yml", litestreamYml(config, p, unusedGeneration)), ...whenLost },
       run(
         ph,
         "resume-primary",
@@ -921,15 +993,16 @@ export function resumePrimaryPlan(config) {
         "sudo systemctl enable --now litestream.service ferryx-relay.service ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer",
       ),
       healthCheck("resumed-health", ph, config, config.publicHostname, "primary"),
-      file(sh, "standby-litestream-config", "/etc/litestream.yml", litestreamYml(config, s)),
-      file(sh, "standby-relay-dropin", "/etc/systemd/system/ferryx-relay.service.d/standby.conf", render(template("standby.conf"), unitVars(config, s))),
+      { ...file(sh, "standby-litestream-config", "/etc/litestream.yml", litestreamYml(config, s)), ...whenAnswers },
+      { ...file(sh, "standby-relay-dropin", "/etc/systemd/system/ferryx-relay.service.d/standby.conf", render(template("standby.conf"), unitVars(config, s))), ...whenAnswers },
       run(
         sh,
         "resume-standby",
         "the standby serves its own hostname and follows the replica again",
         "sudo systemctl daemon-reload && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer",
+        whenAnswers,
       ),
-      healthCheck("standby-health", sh, config, s.directHostname, "standby"),
+      { ...healthCheck("standby-health", sh, config, s.directHostname, "standby"), ...whenAnswers },
     ],
   };
 }
@@ -989,7 +1062,12 @@ export function dnsPlan(config, role) {
     mode: "dns",
     publicHostname: config.publicHostname,
     blockedOn: role === "standby" ? standbyMissingReason(config) : null,
-    steps: [verifyLivePrimary("verify-dns-target", config, role), dnsUpdateStep(config, role)],
+    steps: [
+      verifyLivePrimary("verify-dns-target", config, role),
+      dnsUpdateStep(config, role),
+      // Also finishes a promotion that stopped after its relay started.
+      ...(role === "standby" ? [enablePromoted(config)] : []),
+    ],
   };
 }
 
@@ -1203,7 +1281,7 @@ function execProbe(step) {
 }
 
 /**
- * "reachable": the primary ran the command. "unreachable": every connection attempt ended without
+ * "reachable": the host ran the command. "unreachable": every connection attempt ended without
  * any answer from the host. Everything else is "unproven": a refused connection, a failed login or
  * host key, a dropped session or a proxy all leave open that the host is up and serving.
  */
@@ -1215,54 +1293,132 @@ export function classifyProbe({ code, out = "", err = "" }) {
   return attempts.length > 0 && attempts.every((reason) => silent.test(reason)) ? "unreachable" : "unproven";
 }
 
-function acceptProbe(result, confirmPowerOff) {
+/** Decides what a probe allows; `commands` holds the exact command lines to print. */
+function acceptProbe(role, result, confirmed, commands) {
   const answer = classifyProbe(result);
+  const primary = role === "primary";
+  const name = primary ? "the old primary" : "the standby";
+  const flag = primary ? CONFIRM_POWER_OFF : CONFIRM_STANDBY_OFF;
+  const retry = primary ? commands.promotePoweredOff : commands.resumeLost;
   if (answer === "reachable") {
-    if (confirmPowerOff) console.error(`the old primary answers over ssh, so ${CONFIRM_POWER_OFF} does not apply; it will be fenced`);
+    if (confirmed) console.error(`${name} answers over ssh, so ${flag} does not apply; it will be ${primary ? "fenced" : "asked"}`);
     return answer;
   }
   const said = result.err?.split("\n").filter((line) => line && !line.startsWith("debug") && !line.startsWith("OpenSSH_")).join("; ");
   if (answer === "unproven") {
     throw new Error(
-      `PRIMARY_NOT_PROVEN_OFF: ssh to the old primary failed (exit ${result.code}), but not by failing to connect: ${said}. ` +
-        `The host may still serve and write, so ${CONFIRM_POWER_OFF} is not accepted. Restore ssh access, or power the host off and rerun`,
+      `${role.toUpperCase()}_NOT_PROVEN_OFF: ssh to ${name} failed (exit ${result.code}), but not by failing to connect: ${said}. ` +
+        `The host may still serve and write, so ${flag} is not accepted. Restore ssh access and rerun, or power the host off, confirm it is off, and run: ${retry}`,
     );
   }
-  if (!confirmPowerOff) {
+  if (!confirmed) {
     throw new Error(
-      `FENCE_FAILED: the old primary cannot be reached (${said}); it may still serve and write. ` +
-        `Power it off in the provider console, confirm it is off, and rerun with ${CONFIRM_POWER_OFF}`,
+      `${primary ? "FENCE_FAILED" : "STANDBY_UNREACHABLE"}: ${name} cannot be reached (${said}); it may still serve and write. ` +
+        `Power it off in the provider console, confirm it is off, and run: ${retry}`,
     );
   }
-  console.error(`the old primary cannot be reached (${said}); the confirmed provider power-off counts as its fence`);
+  console.error(`${name} cannot be reached (${said}); the confirmed provider power-off counts as its fence`);
   return answer;
 }
 
-function acceptReplicaAge({ out = "" }, acceptStaleReplica) {
-  const age = Number(out.match(/\bage_seconds=(\d+)/)?.[1] ?? Number.NaN);
-  if (!Number.isInteger(age)) throw new Error("REPLICA_AGE_UNKNOWN: the standby did not report the replica's age");
-  console.error(`the newest replicated write is ${age} s old; writes the old primary accepted after it are lost`);
+function acceptReplicaAge({ out = "" }, acceptStaleReplica, commands) {
+  const [, at, seconds] = out.match(/\bnewest_replica_at=(\S+) age_seconds=(\d+)/) ?? [];
+  if (at === undefined) throw new Error("REPLICA_AGE_UNKNOWN: the standby did not report the replica's age");
+  const age = Number(seconds);
+  const loss = `the newest replicated write is from ${at} (${age} s ago). Compare that time with when the outage began: writes the old primary accepted in between are lost`;
+  console.error(loss);
   if (age > MAX_REPLICA_AGE_SECS && !acceptStaleReplica) {
     throw new Error(
-      `REPLICA_TOO_OLD: the replica is ${age} s old (limit ${MAX_REPLICA_AGE_SECS} s, counted from now, so an outage or an idle relay counts too). ` +
-        `Nothing was promoted. Start the old primary to keep its writes, or accept the loss with ${ACCEPT_STALE_REPLICA}`,
+      `REPLICA_TOO_OLD: ${loss}. The limit is ${MAX_REPLICA_AGE_SECS} s, counted from now, so the outage itself and idle time count too. ` +
+        `Nothing was promoted. Start the old primary to keep its writes, or accept the loss with: ${commands.promoteStale}`,
     );
   }
 }
 
+/** DNS is the only record of whether clients were sent to a standby that cannot be asked. */
+function acceptDnsRecord(step, record, config) {
+  if (record.content === step.address) return;
+  const seen = record.content === config.standby.ip ? "the standby, so it may have accepted writes that the old primary does not have" : "neither host";
+  throw new Error(
+    `DNS_NOT_AT_PRIMARY: ${config.publicHostname} points at ${record.content}, ${seen}. Nothing was started. Follow the manual procedure "The standby was lost after DNS moved" in docs/relay-failover.md`,
+  );
+}
+
+/** The command lines that failure messages name, for this config file. */
+function commandLines(config, configPath, { confirmPowerOff = false, acceptStaleReplica = false } = {}) {
+  const file = configPath ?? "<file>";
+  const line = (args) => `bun scripts/relay-failover.mjs ${args} --config ${/^[\w./<>-]+$/.test(file) ? file : q(file)} --apply`;
+  const s = config.standby;
+  const onStandby = (command) => `ssh ${hostTarget(config, "standby")} ${q(command)}`;
+  const flags = `${confirmPowerOff ? ` ${CONFIRM_POWER_OFF}` : ""}${acceptStaleReplica ? ` ${ACCEPT_STALE_REPLICA}` : ""}`;
+  return {
+    promote: line(`promote-standby${flags}`),
+    promotePoweredOff: line(`promote-standby ${CONFIRM_POWER_OFF}`),
+    promoteStale: line(`promote-standby ${CONFIRM_POWER_OFF} ${ACCEPT_STALE_REPLICA}`),
+    resume: line("resume-primary"),
+    resumeLost: line(`resume-primary ${CONFIRM_STANDBY_OFF}`),
+    demoteStandby: line("demote standby"),
+    dnsStandby: line("dns standby"),
+    putMarkerBack: onStandby(`sudo -u ${s.user} touch ${s.dataDir}/${STANDBY_MARKER}`),
+    startPromoted: onStandby("sudo systemctl restart litestream.service ferryx-relay.service"),
+  };
+}
+
+/** What to run after `step` failed, or null when nothing was stopped and the step says it all. */
+function recoveryAdvice(plan, step, otherHostOff, commands) {
+  const at = (id) => plan.steps.findIndex((other) => other.id === id);
+  const index = plan.steps.indexOf(step);
+  if (step.id === "verify-primary-silent") return `Power the old primary off, confirm it is off in the provider console, and run: ${commands.promotePoweredOff}`;
+  if (step.id === "verify-standby-silent") {
+    return `The old primary has to be up for this check. Power the standby off, confirm it is off in the provider console, and run: ${commands.resumeLost}`;
+  }
+  if (plan.command === "promote-standby") {
+    if (index < at("fence-primary") || step.when === "primary-unreachable") return null;
+    const startFirst = otherHostOff ? "start the old primary, then run" : "run";
+    const lost = `If the standby is lost, power it off, confirm it is off in the provider console, and ${startFirst}: ${commands.resumeLost}`;
+    const cancel = `to put the old primary back into service, ${startFirst}: ${commands.resume}`;
+    if (index < at("remove-marker")) {
+      return `The standby was not promoted and the old primary may be stopped. Fix the cause and rerun: ${commands.promote} . Or, ${cancel} . ${lost}`;
+    }
+    if (index < at("start-replication")) {
+      return `The promoted relay has not started. Put the marker back: ${commands.putMarkerBack} . Then fix the cause and rerun: ${commands.promote} . Or, ${cancel} . ${lost}`;
+    }
+    if (index < at("update-dns")) {
+      return `The standby is the writer now, so do not rerun. Fix the cause there, start it: ${commands.startPromoted} . Then finish: ${commands.dnsStandby} . ${lost}`;
+    }
+    return `The standby is the writer now, so do not rerun. Finish: ${commands.dnsStandby} . ${lost}`;
+  }
+  if (plan.command === "resume-primary") {
+    const giveUp = `If the standby cannot be used, power it off, confirm it is off, and run: ${commands.resumeLost}`;
+    if (step.id === "verify-standby-not-promoted") {
+      return (
+        `First run: ${commands.demoteStandby} . It makes the standby follow the old primary, and refuses if the old primary does not serve. ` +
+        `If it refuses and the promotion stopped at start-replication or later, finish the promotion: ${commands.startPromoted} , then: ${commands.dnsStandby} . ` +
+        `If it stopped earlier, put the marker back: ${commands.putMarkerBack} , then: ${commands.resume} . ${giveUp}`
+      );
+    }
+    if (step.id === "verify-primary-not-replaced") return giveUp;
+    const again = otherHostOff ? commands.resumeLost : commands.resume;
+    // The DNS check names the manual procedure; pointing DNS back by hand would only hide the writes.
+    if (step.kind !== "probe" && step.kind !== "dns-check") return `Fix the cause and rerun: ${again}`;
+  }
+  return null;
+}
+
 /**
- * Runs a plan step by step and stops at the first failure. `probe-primary` decides which steps
- * with `when` run. Between the fence and the removal of the marker nothing is promoted yet, so a
- * failure there says how to put the old primary back into service.
+ * Runs a plan step by step and stops at the first failure. A probe decides which steps with `when`
+ * run. A failure names the exact commands that continue or cancel from that step.
  */
 export async function applyPlan(
   plan,
   config,
   {
     confirmPowerOff = false,
+    confirmStandbyOff = false,
     acceptStaleReplica = false,
     execute = execStep,
     executeApi = applyDnsStep,
+    readDns = verifyDnsPreflight,
     preflightDns = null,
     configPath = null,
     persistGeneration = recordPromotedGeneration,
@@ -1272,34 +1428,42 @@ export async function applyPlan(
   if (preflightDns && plan.steps.some((step) => step.kind === "api")) {
     await preflightDns(config);
   }
-  let primary = null;
-  let resumable = false;
+  const commands = commandLines(config, configPath, { confirmPowerOff, acceptStaleReplica });
+  let answer = null;
   for (const step of plan.steps) {
-    if (step.when && step.when !== `primary-${primary}`) continue;
+    if (step.when && step.when !== answer) continue;
     console.error(`[${step.id}] ${step.host}: ${step.description}`);
-    if (step.kind === "api") {
-      await executeApi(step, config);
-      continue;
-    }
-    if (step.id === "fence-primary") resumable = true;
-    if (step.id === "remove-marker") resumable = false;
     try {
-      const result = await execute(step);
-      if (step.kind === "probe") primary = acceptProbe(result, confirmPowerOff);
-      if (step.id === "replica-age") acceptReplicaAge(result, acceptStaleReplica);
+      if (step.kind === "api") {
+        await executeApi(step, config);
+      } else if (step.kind === "dns-check") {
+        acceptDnsRecord(step, await readDns(config), config);
+      } else if (step.kind === "record") {
+        // Recorded before a replicator starts, so a failure after this point can never lead a
+        // later promotion back to a replica path that is already in use.
+        if (configPath) persistGeneration(configPath, step.generation);
+      } else {
+        const result = await execute(step);
+        if (step.kind === "probe") {
+          const confirmed = step.role === "primary" ? confirmPowerOff : confirmStandbyOff;
+          answer = `${step.role}-${acceptProbe(step.role, result, confirmed, commands)}`;
+        }
+        if (step.id === "replica-age") acceptReplicaAge(result, acceptStaleReplica, commands);
+      }
     } catch (error) {
-      if (!resumable) throw error;
-      const code = step.id === "fence-primary" ? "FENCE_FAILED: the old primary answers over ssh but could not be stopped" : "PROMOTION_STOPPED";
-      throw new Error(
-        `${code}: ${error.message}. The standby was not promoted and the old primary may be stopped. Fix the cause and rerun, ` +
-          "or put the old primary back into service: relay-failover.mjs resume-primary --config <file> --apply",
-      );
+      const advice = recoveryAdvice(plan, step, answer?.endsWith("-unreachable"), commands);
+      if (!advice) throw error;
+      const code =
+        step.id === "fence-primary"
+          ? "FENCE_FAILED: the old primary answers over ssh but could not be stopped"
+          : plan.command === "promote-standby"
+            ? "PROMOTION_STOPPED"
+            : "RESUME_STOPPED";
+      throw new Error(`${code}: ${step.id}: ${error.message}. ${advice}`);
     }
-    // Recorded before the replicator starts, so a failure after this point can never lead a
-    // later promotion back to a replica path that is already in use.
-    if (step.id === "promoted-litestream-config" && plan.nextReplicaGeneration && configPath) {
-      persistGeneration(configPath, plan.nextReplicaGeneration);
-    }
+  }
+  if (answer === "standby-unreachable") {
+    console.error(`the old primary serves again. When the standby returns it starts nothing as a primary; make it a standby again with: ${commands.demoteStandby}`);
   }
 }
 
@@ -1307,6 +1471,7 @@ export async function main(argv) {
   const args = [...argv];
   let apply = false;
   let confirmPowerOff = false;
+  let confirmStandbyOff = false;
   let acceptStaleReplica = false;
   let newRelay = false;
   let relayBin = null;
@@ -1318,6 +1483,8 @@ export async function main(argv) {
       apply = true;
     } else if (arg === CONFIRM_POWER_OFF) {
       confirmPowerOff = true;
+    } else if (arg === CONFIRM_STANDBY_OFF) {
+      confirmStandbyOff = true;
     } else if (arg === ACCEPT_STALE_REPLICA) {
       acceptStaleReplica = true;
     } else if (arg === NEW_RELAY) {
@@ -1346,6 +1513,9 @@ export async function main(argv) {
   if (confirmPowerOff && command !== "promote-standby") {
     throw new FailoverConfigError("USAGE", `${CONFIRM_POWER_OFF} applies only to promote-standby`);
   }
+  if (confirmStandbyOff && command !== "resume-primary") {
+    throw new FailoverConfigError("USAGE", `${CONFIRM_STANDBY_OFF} applies only to resume-primary`);
+  }
   if (acceptStaleReplica && !confirmPowerOff) {
     throw new FailoverConfigError("USAGE", `${ACCEPT_STALE_REPLICA} applies only together with ${CONFIRM_POWER_OFF}`);
   }
@@ -1363,6 +1533,7 @@ export async function main(argv) {
   }
   return applyPlan(plan, config, {
     confirmPowerOff,
+    confirmStandbyOff,
     acceptStaleReplica,
     configPath: resolvedConfigPath,
     preflightDns: command === "promote-standby" ? verifyDnsPreflight : null,

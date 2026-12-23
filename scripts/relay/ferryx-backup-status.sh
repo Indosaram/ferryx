@@ -43,10 +43,9 @@ newest_replica() {
   '
 }
 
+# report <seconds that a write has been missing>
 report() {
-  local lag=0
-  ((replica_epoch >= last_write)) || lag=$((now - last_write))
-  echo "newest_replica_at=$replica_at age_seconds=$((now - replica_epoch)) unreplicated_seconds=$lag max_lag_seconds=$MAX_LAG"
+  echo "newest_replica_at=$replica_at age_seconds=$((now - replica_epoch)) unreplicated_seconds=$1 max_lag_seconds=$MAX_LAG"
 }
 
 if [[ -f "$(dirname "$DB")/standby.readonly" ]]; then
@@ -68,8 +67,9 @@ while :; do
   newest="$(newest_replica)"
   read -r replica_epoch replica_at <<<"$newest"
   now="$(date +%s)"
-  if ((replica_epoch >= last_write || now - replica_epoch <= MAX_LAG)); then
-    report
+  # Both times are whole seconds, so equal times do not say which came first.
+  if ((replica_epoch > last_write || now - replica_epoch <= MAX_LAG)); then
+    report $((replica_epoch >= last_write ? 0 : now - last_write))
     exit 0
   fi
   ((now - last_write <= MAX_LAG)) || break
@@ -78,9 +78,11 @@ done
 
 compared=0
 bash "$(dirname "$0")/ferryx-replica-compare.sh" "$DB" >&2 || compared=$?
-[[ $compared -ne 0 ]] || last_write="$replica_epoch"
-report
-[[ $compared -ne 0 ]] || exit 0
+if [[ $compared -eq 0 ]]; then
+  report 0
+  exit 0
+fi
+report $((now - last_write))
 if [[ $compared -ne 1 ]]; then
   echo "BACKUP_CHECK_FAILED: the newest write may be missing from the replica, and they could not be compared" >&2
   exit 1

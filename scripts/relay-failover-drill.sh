@@ -15,7 +15,7 @@
 # the drill starts the services they trigger.
 #
 # Usage: scripts/relay-failover-drill.sh --relay-bin <path> [--evidence-dir <dir>]
-# Needs Linux, bun, curl, rsync and sqlite3. Takes about six minutes, mostly waiting out the 120 s
+# Needs Linux, bun, curl, rsync and sqlite3. Takes about eight minutes, mostly waiting out the 120 s
 # backup limit twice: once idle, where nothing may fail, and once with replication stopped.
 set -euo pipefail
 
@@ -94,6 +94,13 @@ to_root() {
   sed -E -e "s#($DRILL/(primary|standby))?(/etc/|/usr/local/bin/ferryx-|/var/lib/ferryx-relay-tls-staged|/tmp/ferryx-relay)#$1\\3#g" \
     -e "s#/usr/local/bin/litestream#$DRILL/shim/litestream#g"
 }
+
+# power_off <host>: its processes die at once and ssh cannot connect any more.
+power_off() {
+  touch "$DRILL/$1.off"
+  cat "$DRILL/$1/run/"*.pid 2>/dev/null | xargs -r kill -9 2>/dev/null || true
+  rm -f "$DRILL/$1/run/"*.pid
+}
 EOF
 cat > "$SHIM/ssh" <<'EOF'
 #!/usr/bin/env bash
@@ -109,7 +116,15 @@ if [[ -e "$DRILL/$host.off" || ! -d "$DRILL/$host" ]]; then
   exit 255
 fi
 export DRILL_ROOT="$DRILL/$host"
-exec bash -c "$(printf '%s' "$*" | to_root "$DRILL_ROOT")"
+command="$(printf '%s' "$*" | to_root "$DRILL_ROOT")"
+# "$DRILL/lose" holds "<exit code> <part of a command>": the standby runs that command, then loses power.
+if [[ "$host" == standby && -e "$DRILL/lose" ]] && read -r code part < "$DRILL/lose" && [[ "$*" == *"$part"* ]]; then
+  bash -c "$command"
+  power_off standby
+  rm "$DRILL/lose"
+  exit "$code"
+fi
+exec bash -c "$command"
 EOF
 cat > "$SHIM/scp" <<'EOF'
 #!/usr/bin/env bash
@@ -136,7 +151,7 @@ printf '#!/bin/sh\nexit 0\n' > "$SHIM/chown"
 cat > "$SHIM/curl" <<'EOF'
 #!/usr/bin/env bash
 # The relay answers only for the hostname it was started with, as its certificate would. The
-# address in --resolve picks the host.
+# address in --resolve picks the host. A stopped relay refuses the connection instead.
 args=()
 root="$DRILL_ROOT"
 while [[ $# -gt 0 ]]; do
@@ -150,7 +165,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     https://*)
       rest="${1#https://}"
-      if [[ "${rest%%/*}" != "$(cat "$root/run/tls-domain" 2>/dev/null)" ]]; then
+      if [[ -e "$root/run/ferryx-relay.service.pid" && "${rest%%/*}" != "$(cat "$root/run/tls-domain")" ]]; then
         echo "curl: (60) no certificate for ${rest%%/*}" >&2
         exit 60
       fi
@@ -534,6 +549,82 @@ chmod -R u+w "$DRILL/replica"
 resume replication
 client has "$(db_of primary)" unreplicated@example.test || die "the resumed primary lost its last write"
 until_ok 30 "replication to resume" replica_has primary unreplicated@example.test
+
+# ---- the standby is lost in the middle of a promotion ----
+
+. "$SHIM/lib.sh"
+# boot <host>: only the units that are enabled start.
+boot() {
+  local enabled
+  rm "$DRILL/$1.off"
+  for enabled in "$DRILL/$1/run/"*.enabled; do
+    enabled="$(basename "$enabled" .enabled)"
+    ssh "drill-$1" "systemctl start $enabled"
+  done
+}
+generation() { bun -e 'console.log(JSON.parse(await Bun.file(process.argv[1]).text()).litestream.generation ?? 1)' "$CONFIG"; }
+standby_follows() { ssh drill-standby "systemctl start ferryx-standby-restore.service" && client has "$(db_of standby)" "$1"; }
+standby_rejoins() {
+  failover demote standby --apply > "$DRILL/rejoin-$1.out" 2>&1 || { cat "$DRILL/rejoin-$1.out" >&2; die "demote standby after $1"; }
+  health standby standby || die "the returned standby does not report role=standby"
+  until_ok 20 "the returned standby to follow the primary" standby_follows "$2"
+}
+
+# lost_at <step> <exit code> <command part>: see "$DRILL/lose" above.
+lost_at() {
+  local step="$1" before
+  say "the standby is lost at $step"
+  before="$(generation)"
+  client sign-up primary "before-$step@example.test"
+  echo "$2 $3" > "$DRILL/lose"
+  refuses "promotion whose standby is lost at $step" "PROMOTION_STOPPED: $step:" promote
+  [[ -e "$DRILL/standby.off" ]] || die "the standby was not lost at $step"
+  if health primary primary; then die "the old primary was not fenced"; fi
+  grep -q -- "resume-primary --confirm-standby-off --config $CONFIG --apply" "$DRILL/refusal" || die "the refusal does not name the command for a lost standby"
+  refuses "resuming with a lost standby, unconfirmed" "STANDBY_UNREACHABLE" failover resume-primary --apply
+  failover resume-primary --confirm-standby-off --apply > "$DRILL/resume-lost-$step.out" 2>&1 || { cat "$DRILL/resume-lost-$step.out" >&2; die "resume-primary without a standby"; }
+  health primary primary || die "the resumed primary does not report role=primary"
+  client has "$(db_of primary)" "before-$step@example.test" || die "the resumed primary lost a write"
+  client sign-up primary "after-$step@example.test"
+  until_ok 20 "the resumed primary's replica" replica_has primary "after-$step@example.test"
+  echo "generation at $step: before=$before after=$(generation)" >> "$FAILURES"
+
+  boot standby
+  if health standby primary || health standby standby; then die "the returned standby serves before it is demoted"; fi
+  if [[ -s "$DRILL/standby/run/litestream.service.pid" ]]; then die "the returned standby replicates"; fi
+  if [[ ! -e "$(dirname "$(db_of standby)")/standby.readonly" ]]; then
+    refuses "--confirm-standby-off while the standby answers" "STANDBY_PROMOTED" failover resume-primary --confirm-standby-off --apply
+  fi
+  health primary primary || die "the returned standby stopped the primary"
+  (($(client epoch "$(db_of primary)") > $(client epoch "$(db_of standby)"))) || die "the resumed primary's lease epoch is not above the lost standby's"
+  [[ "$(dns_target)" == 192.0.2.10 ]] || die "DNS moved to the returned standby"
+  standby_rejoins "$step" "after-$step@example.test"
+}
+lost_at final-restore 255 "systemctl start ferryx-standby-restore.service"
+lost_at promoted-litestream-config 0 "rm -f /etc/systemd/system/ferryx-relay.service.d/standby.conf"
+lost_at start-replication 255 "systemctl restart litestream.service ferryx-relay.service"
+
+say "the standby is lost after DNS moved: the manual procedure"
+promote > "$DRILL/promote-then-lost.out" 2>&1 || { cat "$DRILL/promote-then-lost.out" >&2; die "promote-standby"; }
+client sign-up standby after-dns@example.test
+until_ok 20 "the promoted host's replica" replica_has standby after-dns@example.test
+power_off standby
+refuses "resuming the old primary after DNS moved" "DNS_NOT_AT_PRIMARY" failover resume-primary --confirm-standby-off --apply
+grep -q "The standby was lost after DNS moved" "$DRILL/refusal" || die "the refusal does not name the manual procedure"
+MANUAL="$(sed -n '/^set -euo pipefail  # on the old primary$/,/^```$/p' docs/relay-failover.md | sed '$d')"
+[[ -n "$MANUAL" ]] || die "the manual procedure is missing from docs/relay-failover.md"
+NEXT=$(($(generation) + 1))
+ssh drill-primary "DATA_DIR='$LIB/account-data' RELAY_USER='$(id -un)' BINARY='$DRILL/primary/bin/ferryx-relay' REPLICA=account-store GENERATION=$(generation)
+$MANUAL" > "$DRILL/manual.out" 2>&1 || { cat "$DRILL/manual.out" >&2; die "the manual procedure"; }
+bun -e 'const [path, next] = process.argv.slice(1); const c = JSON.parse(await Bun.file(path).text()); c.litestream.generation = Number(next); await Bun.write(path, JSON.stringify(c, null, 2));' "$CONFIG" "$NEXT"
+until_ok 20 "the recovered primary" health primary primary
+failover dns primary --apply > "$DRILL/dns-back.out" 2>&1 || { cat "$DRILL/dns-back.out" >&2; die "dns primary"; }
+[[ "$(dns_target)" == 192.0.2.10 ]] || die "DNS does not point back at the old primary"
+client has "$(db_of primary)" after-dns@example.test || die "the manual procedure lost a write of the promoted host"
+client sign-up primary after-manual@example.test
+until_ok 20 "the recovered primary's replica" replica_has primary after-manual@example.test
+boot standby
+standby_rejoins manual after-manual@example.test
 
 say "write at a fixed rate"
 bun "$DRILL/client.mjs" writer primary "$DRILL/writes.jsonl" 2> "$DRILL/writer.out" &

@@ -27,6 +27,13 @@
         "ttl": 60,
         "proxied": false
       }
+    },
+    {
+      "id": "enable-promoted",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "start the promoted units at boot from now on",
+      "command": "sudo systemctl enable litestream.service ferryx-relay.service"
     }
   ]
 }

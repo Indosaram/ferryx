@@ -40,7 +40,8 @@
       "id": "probe-primary",
       "host": "root@primary.example.net",
       "kind": "probe",
-      "description": "does the old primary run commands over ssh, or can ssh not even connect to it",
+      "role": "primary",
+      "description": "does the primary run commands over ssh, or can ssh not even connect to it",
       "command": "echo ferryx-primary-reachable"
     },
     {
@@ -71,8 +72,8 @@
       "id": "verify-primary-silent",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "nothing accepts connections on the unreachable primary's relay port, seen from the standby",
-      "command": "connected=$(curl -sk -o /dev/null -w '%{time_connect}' --max-time 5 --resolve 'relay.ferryx.dev:443:198.51.100.10' 'https://relay.ferryx.dev/healthz'); [ \"$connected\" = 0.000000 ] || { echo 'PRIMARY_NOT_PROVEN_OFF: the old primary still accepts connections on the relay port' >&2; exit 1; }",
+      "description": "nothing accepts connections on the unreachable primary's relay port, seen from the other host",
+      "command": "connected=$(curl -sk -o /dev/null -w '%{time_connect}' --max-time 5 --resolve 'relay.ferryx.dev:443:198.51.100.10' 'https://relay.ferryx.dev/healthz'); [ \"$connected\" = 0.000000 ] || { echo 'PRIMARY_NOT_PROVEN_OFF: the primary still accepts connections on the relay port' >&2; exit 1; }",
       "when": "primary-unreachable"
     },
     {
@@ -94,8 +95,8 @@
       "id": "stop-relay",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "stop the standby relay before final restore and marker removal",
-      "command": "sudo systemctl stop ferryx-relay.service"
+      "description": "stop the standby relay before final restore and marker removal, and keep it from starting at boot",
+      "command": "sudo systemctl disable --now ferryx-relay.service"
     },
     {
       "id": "final-restore",
@@ -135,11 +136,18 @@
       "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store/gen-2\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n"
     },
     {
+      "id": "record-generation",
+      "host": "local",
+      "kind": "record",
+      "description": "record replica generation 2 in the failover config before anything replicates to it",
+      "generation": 2
+    },
+    {
       "id": "start-replication",
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "start Litestream replication on generation 2 (account-store/gen-2) and the promoted relay",
-      "command": "sudo systemctl enable litestream.service ferryx-relay.service && sudo systemctl restart litestream.service ferryx-relay.service"
+      "command": "sudo systemctl restart litestream.service ferryx-relay.service"
     },
     {
       "id": "promoted-health",
@@ -163,6 +171,13 @@
         "ttl": 60,
         "proxied": false
       }
+    },
+    {
+      "id": "enable-promoted",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "start the promoted units at boot from now on",
+      "command": "sudo systemctl enable litestream.service ferryx-relay.service"
     }
   ]
 }

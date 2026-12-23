@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import {
   ACCEPT_STALE_REPLICA,
   CONFIRM_POWER_OFF,
+  CONFIRM_STANDBY_OFF,
   FailoverConfigError,
   NEW_RELAY,
   PINNED_LITESTREAM_SHA256,
@@ -152,19 +153,19 @@ function configOn(host, role) {
 const UNREACHABLE = { code: 255, out: "", err: "ssh: connect to host primary.example.net port 22: Operation timed out\r\n" };
 const REACHABLE = { code: 0, out: `${PROBE_TOKEN}\n`, err: "" };
 
-/** Runs a promotion with a scripted probe answer; `fail` names steps that fail. */
-async function promote({ probe = REACHABLE, fail = [], age = 5, ...options } = {}) {
+/** Applies a plan with a scripted probe answer; `fail` names steps that fail. */
+async function applyScripted(planOf, { probe = REACHABLE, fail = [], age = 5, ...options } = {}) {
   const config = validateConfig(baseConfig());
   const ran = [];
   let error = null;
   try {
-    await applyPlan(promoteStandbyPlan(config), config, {
+    await applyPlan(planOf(config), config, {
       executeApi: async (step) => ran.push(step.id),
       execute: async (step) => {
         ran.push(step.id);
         if (fail.includes(step.id)) throw new Error(`${step.id} exited 255`);
         if (step.kind === "probe") return probe;
-        return { code: 0, out: step.id === "replica-age" ? `newest_replica_at=x age_seconds=${age}` : "" };
+        return { code: 0, out: step.id === "replica-age" ? `newest_replica_at=2026-12-23T01:02:03Z age_seconds=${age}` : "" };
       },
       ...options,
     });
@@ -173,6 +174,8 @@ async function promote({ probe = REACHABLE, fail = [], age = 5, ...options } = {
   }
   return { ran, error };
 }
+const promote = (options) => applyScripted(promoteStandbyPlan, options);
+const resume = (options) => applyScripted(resumePrimaryPlan, { readDns: async () => ({ content: baseConfig().primary.ip }), ...options });
 
 describe("relay-failover plans and fixtures", () => {
   test.each([
@@ -253,9 +256,11 @@ describe("relay-failover plans and fixtures", () => {
       "bump-lease-epoch",
       "install-tls-cache",
       "promoted-litestream-config",
+      "record-generation",
       "start-replication",
       "promoted-health",
       "update-dns",
+      "enable-promoted",
     ]);
 
     expect(plan.nextReplicaGeneration).toBe(2);
@@ -583,6 +588,12 @@ exit ${exit}`,
       // Idle: the last write is replicated, however long ago that was.
       wroteSecondsAgo(86_400);
       expect(check([row("00000000000000aa", 86_390)]).status).toBe(0);
+      const sameSecond = () => {
+        const seconds = Math.floor(Date.now() / 1000) - 5000;
+        utimesSync(db, new Date(), new Date(seconds * 1000));
+        return check([`s3 00000000000000aa 0s ${at(90_000)} ${new Date(seconds * 1000).toISOString().slice(0, 19)}Z`]);
+      };
+      expect(sameSecond().status).toBe(0);
       // A checkpoint moved the file time, but the contents are the same apart from Litestream's own.
       const bookkeeping = new Database(db);
       bookkeeping.exec("UPDATE _litestream_seq SET seq = 2");
@@ -597,6 +608,11 @@ exit ${exit}`,
       const behind = new Database(db);
       behind.exec("INSERT INTO users VALUES ('second@example.test')");
       behind.close();
+      // A write in the same second as the newest replica row can be missing from it.
+      const hidden = sameSecond();
+      expect(hidden.status).toBe(1);
+      expect(hidden.stderr).toContain("BACKUP_STALE");
+      expect(hidden.stdout).toMatch(/unreplicated_seconds=50\d\d /);
       wroteSecondsAgo(130);
       const stale = check([row("00000000000000aa", 5000)]);
       expect(stale.status).toBe(1);
@@ -734,12 +750,13 @@ describe("fence safety and CLI flags", () => {
     expect(confirmed.error).toBeNull();
     expect(confirmed.ran).not.toContain("fence-primary");
     expect(confirmed.ran.indexOf("replica-age")).toBeLessThan(confirmed.ran.indexOf("remove-marker"));
-    expect(confirmed.ran.slice(-2)).toEqual(["promoted-health", "update-dns"]);
+    expect(confirmed.ran.slice(-3)).toEqual(["promoted-health", "update-dns", "enable-promoted"]);
   });
 
   test("an unreachable primary's replica older than 60 s needs its own acceptance", async () => {
     const old = await promote({ probe: UNREACHABLE, confirmPowerOff: true, age: 61 });
-    expect(old.error).toContain("REPLICA_TOO_OLD: the replica is 61 s old");
+    expect(old.error).toContain("REPLICA_TOO_OLD: the newest replicated write is from 2026-12-23T01:02:03Z (61 s ago). Compare that time with when the outage began");
+    expect(old.error).toContain(`${CONFIRM_POWER_OFF} ${ACCEPT_STALE_REPLICA} --config`);
     expect(old.ran.at(-1)).toBe("replica-age");
     expect((await promote({ probe: UNREACHABLE, confirmPowerOff: true, age: 60 })).error).toBeNull();
     expect((await promote({ probe: UNREACHABLE, confirmPowerOff: true, age: 61, acceptStaleReplica: true })).error).toBeNull();
@@ -759,10 +776,84 @@ describe("fence safety and CLI flags", () => {
       expect(ran.at(-1)).toBe(id);
       expect(error).toContain("resume-primary");
     }
-    // Before the fence nothing is stopped; after the marker the old primary must stay down.
-    for (const id of ["verify-replication", "remove-marker", "bump-lease-epoch"]) {
-      expect((await promote({ fail: [id] })).error).not.toContain("resume-primary");
+    // Before the fence nothing is stopped, so there is nothing to resume.
+    expect((await promote({ fail: ["verify-replication"] })).error).not.toContain("resume-primary");
+  });
+
+  test("a stopped promotion names the exact commands that continue it", async () => {
+    const line = (args) => `bun scripts/relay-failover.mjs ${args} --config '/tmp/my relay.json' --apply`;
+    const stop = async (id, options = {}) =>
+      (await promote({ configPath: "/tmp/my relay.json", persistGeneration: () => {}, fail: [id], ...options })).error;
+    const lost = line(`resume-primary ${CONFIRM_STANDBY_OFF}`);
+    const marker = "ssh root@standby.example.net 'sudo -u ferryx touch /var/lib/ferryx/account-data/standby.readonly'";
+    for (const id of ["stop-relay", "final-restore"]) {
+      const error = await stop(id);
+      for (const command of [line("promote-standby"), line("resume-primary"), lost]) expect(error).toContain(command);
+      expect(error).not.toContain(marker);
     }
+    for (const id of ["remove-marker", "promoted-litestream-config"]) {
+      const error = await stop(id);
+      for (const command of [marker, line("promote-standby"), line("resume-primary"), lost]) expect(error).toContain(command);
+    }
+    for (const id of ["start-replication", "promoted-health"]) {
+      const error = await stop(id);
+      for (const command of ["restart litestream.service ferryx-relay.service'", line("dns standby"), lost]) expect(error).toContain(command);
+      expect(error).not.toContain(line("promote-standby"));
+      expect(error).not.toContain(line("resume-primary"));
+    }
+    expect(await stop("enable-promoted")).toContain(line("dns standby"));
+    const poweredOff = await stop("final-restore", { probe: UNREACHABLE, confirmPowerOff: true });
+    expect(poweredOff).toContain(line(`promote-standby ${CONFIRM_POWER_OFF}`));
+    expect(poweredOff).toContain(`to put the old primary back into service, start the old primary, then run: ${line("resume-primary")}`);
+  });
+
+  test("resume-primary replaces a lost standby's answers with proof that it is off", async () => {
+    const silent = { ...UNREACHABLE, err: UNREACHABLE.err.replace("primary", "standby") };
+    const unconfirmed = await resume({ probe: silent });
+    expect(unconfirmed.error).toContain("STANDBY_UNREACHABLE");
+    expect(unconfirmed.error).toContain(`resume-primary ${CONFIRM_STANDBY_OFF} --config`);
+    for (const err of ["Permission denied (publickey).", "Host key verification failed.", "ssh: connect to host s port 22: Connection refused", "debug1: Connection established.\nConnection closed by 192.0.2.1 port 22"]) {
+      const unproven = await resume({ probe: { code: 255, out: "", err }, confirmStandbyOff: true });
+      expect(unproven.error).toContain("STANDBY_NOT_PROVEN_OFF");
+      expect(unproven.ran).toEqual(["probe-standby"]);
+    }
+
+    const generations = [];
+    const lost = { probe: silent, confirmStandbyOff: true, configPath: "/tmp/f.json" };
+    const persistGeneration = (_path, generation) => generations.push(generation);
+    const resumed = await resume({ ...lost, persistGeneration });
+    expect(resumed.error).toBeNull();
+    expect(resumed.ran).toEqual(["probe-standby", "verify-standby-silent", "verify-primary-replica", "raise-lease-epoch", "resumed-litestream-config", "resume-primary", "resumed-health"]);
+    // Generation 2 may have reached the standby before it was recorded here.
+    expect(generations).toEqual([3]);
+    const config = validateConfig(baseConfig());
+    expect(resumePrimaryPlan(config).steps.find((step) => step.id === "resumed-litestream-config").content).toContain("path: account-store/gen-3\n");
+
+    for (const content of [baseConfig().standby.ip, "203.0.113.9"]) {
+      const moved = await resume({ ...lost, persistGeneration, readDns: async () => ({ content }) });
+      expect(moved.error).toContain("DNS_NOT_AT_PRIMARY");
+      expect(moved.error).toContain("The standby was lost after DNS moved");
+      // Moving DNS by hand and rerunning would drop the standby's writes, so no command is offered.
+      expect(moved.error).not.toContain("resume-primary");
+      expect(moved.ran).toEqual(["probe-standby", "verify-standby-silent"]);
+    }
+    expect(generations).toEqual([3]);
+
+    // A standby that answers is asked, whatever the flag says.
+    const promoted = await resume({ confirmStandbyOff: true, fail: ["verify-standby-not-promoted"] });
+    expect(promoted.ran).toEqual(["probe-standby", "verify-standby-not-promoted"]);
+    expect(promoted.error).toContain("demote standby --config");
+  });
+
+  test("a promoted host starts nothing at boot before DNS points at it", () => {
+    const steps = promoteStandbyPlan(validateConfig(baseConfig())).steps;
+    const at = (id) => steps.findIndex((step) => step.id === id);
+    expect(commandOf({ steps }, "stop-relay")).toContain("disable --now ferryx-relay.service");
+    expect(at("stop-relay")).toBeLessThan(at("remove-marker"));
+    const enabling = steps.filter((step) => /systemctl enable/.test(step.command ?? "")).map((step) => step.id);
+    expect(enabling).toEqual(["enable-promoted"]);
+    expect(at("enable-promoted")).toBeGreaterThan(at("update-dns"));
+    expect(dnsPlan(validateConfig(baseConfig()), "standby").steps.at(-1).id).toBe("enable-promoted");
   });
 
   test("the fence refuses while a unit or the relay port is still alive", () => {
@@ -785,6 +876,11 @@ describe("fence safety and CLI flags", () => {
       // Connected, then hung: the host is up.
       host.stub("curl", "printf 0.012345; exit 28");
       expect(host.run(silent).stderr).toContain("PRIMARY_NOT_PROVEN_OFF");
+      const standbySilent = commandOf(resumePrimaryPlan(validateConfig(baseConfig())), "verify-standby-silent");
+      expect(standbySilent).toContain("198.51.100.20");
+      expect(host.run(standbySilent).stderr).toContain("STANDBY_NOT_PROVEN_OFF");
+      host.stub("curl", "printf 0.000000; exit 7");
+      expect(host.run(standbySilent).status).toBe(0);
     } finally {
       host.remove();
     }
@@ -841,7 +937,7 @@ describe("fence safety and CLI flags", () => {
 
   test("each flag is refused where it means nothing", () => {
     const cli = (...args) => spawnSync(process.execPath, [join(SCRIPTS, "relay-failover.mjs"), ...args, "--config", CONFIG], { encoding: "utf8" });
-    for (const args of [["promote-standby", ACCEPT_STALE_REPLICA], ["promote-standby", NEW_RELAY], ["demote", "primary", "--relay-bin", "x"], ["promote-standby", "standby"]]) {
+    for (const args of [["promote-standby", ACCEPT_STALE_REPLICA], ["promote-standby", CONFIRM_STANDBY_OFF], ["resume-primary", CONFIRM_POWER_OFF], ["promote-standby", NEW_RELAY], ["demote", "primary", "--relay-bin", "x"], ["promote-standby", "standby"]]) {
       const result = cli(...args);
       expect(result.status).toBe(2);
       expect(result.stderr).toContain("USAGE");
@@ -963,6 +1059,23 @@ describe("guards on the hosts", () => {
       expect(own(primary).status).toBe(0);
       primary.litestream.generation = 2;
       expect(own(primary).stderr).toContain("STANDBY_PROMOTED");
+
+      // Without the standby, an advanced generation is fine; a foreign or newer replica is not.
+      const alone = (config) => host.run(commandOf(resumePrimaryPlan(validateConfig(config)), "verify-primary-replica"));
+      expect(alone(primary).status).toBe(0);
+      primary.litestream.generation = 1;
+      expect(alone(primary).status).toBe(0);
+      const own1 = readFileSync(host.path("etc", "litestream.yml"), "utf8");
+      const withPath = (path) => writeFileSync(host.path("etc", "litestream.yml"), own1.replace("path: account-store\n", `path: ${path}\n`));
+      withPath("account-store/gen-2");
+      expect(alone(primary).stderr).toContain("CONFIG_OUTDATED");
+      withPath("other-store");
+      expect(alone(primary).stderr).toContain("REPLICA_MISMATCH");
+      writeFileSync(host.path("etc", "litestream.yml"), own1.replace("bucket: ", "bucket: x"));
+      expect(alone(primary).stderr).toContain("REPLICA_MISMATCH");
+      writeFileSync(host.path("etc", "litestream.yml"), own1);
+      writeFileSync(host.path("data", "standby.readonly"), "");
+      expect(alone(primary).stderr).toContain("PRIMARY_IS_STANDBY");
     } finally {
       host.remove();
     }
@@ -1102,8 +1215,8 @@ describe("config validation", () => {
     }
     const plan = dnsPlan(validateConfig(baseConfig()), "standby");
     expect(plan.mode).toBe("dns");
-    expect(plan.steps.at(-1).body.proxied).toBe(false);
-    expect(plan.steps.at(-1).body.ttl).toBe(60);
+    expect(plan.steps.find((step) => step.id === "update-dns").body.proxied).toBe(false);
+    expect(plan.steps.find((step) => step.id === "update-dns").body.ttl).toBe(60);
   });
 
   test("rejects invalid paths, ssh targets, versions, regions, TTLs, and unpinned litestream versions", () => {
@@ -1278,7 +1391,7 @@ describe("Cloudflare token loading and DNS API execution", () => {
         CLOUDFLARE_ZONE_ID: "zone-abc",
         CLOUDFLARE_API_BASE_URL: `http://127.0.0.1:${server.port}/client/v4`,
       };
-      const step = dnsPlan(config, "standby").steps.at(-1);
+      const step = dnsPlan(config, "standby").steps.find((step) => step.id === "update-dns");
       await verifyDnsPreflight(config, { env });
       await applyDnsStep(step, config, { env });
       expect(requests).toHaveLength(4);
