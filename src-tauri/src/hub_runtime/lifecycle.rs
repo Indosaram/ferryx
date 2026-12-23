@@ -316,15 +316,34 @@ impl GenerationEffects for DaemonEffects {
     }
 
     async fn self_check(&self, launch: &HubLaunch) {
-        // Skipped while the lease view settles; a standby posts with its checkpoint's keys.
-        let Some(delivery) = self_check_delivery(launch).await else {
+        use ferryx_hub::readiness::{post_queued_line, queue_self_check};
+        // Concurrent runs hand their lines over in the order they recorded them.
+        static ORDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let order = ORDER.lock().await;
+        // Skipped while the lease view settles.
+        let Some(settings) = delivery_settings(launch).await else {
             return;
         };
         let facts = boot_facts(launch).await;
-        let check = ferryx_hub::readiness::self_check(&launch.hub.pool, &delivery.home, &facts);
-        match delivery.run(check).await {
-            Ok(queued) => note_self_check_line(&facts, queued),
-            Err(error) => tracing::warn!(%error, "hub start self-check did not run"),
+        let pool = &launch.hub.pool;
+        let check = queue_self_check(pool, &settings.home, &facts);
+        let lines = match settings.run(check).await {
+            Ok(lines) => lines,
+            Err(error) => {
+                tracing::warn!(%error, "hub start self-check did not run");
+                return;
+            }
+        };
+        note_self_check_lines(&facts, &lines);
+        drop(order);
+        // A standby's lines go out through `retry_unsent_lines` alone, which may wait for the
+        // relay; the hub start and the lease client that wait for this check may not.
+        if runs_hub(&facts) {
+            let delivery = SelfCheckDelivery::new(settings);
+            let settings = &delivery.settings;
+            settings
+                .run(post_queued_line(pool, &settings.home, &lines))
+                .await;
         }
     }
 
@@ -708,7 +727,7 @@ where
     // Neither bot is served until the new one is set below.
     set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));
     holder_link::LINK.note_holder(None);
-    let _ = NO_HOLDER_LINE.send_replace(None);
+    let _ = UNSENT_LINES.send_replace(UnsentLines::default());
     ferryx_hub::meta::mhc_supervisor::clear_installed();
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         forget_cron_pool();
@@ -1091,7 +1110,11 @@ where
             // client is published; `follow_relay` then aborts the wait and binds the client.
             let gate: Arc<dyn LeaseGate> = pending.clone();
             install_holder_gate(Some(Arc::clone(&gate)));
-            let wait = tokio::spawn(provisional_after_boot_wait(pending, wanted.clone()));
+            let boot_wait = provisional_after_boot_wait(pending, wanted.clone());
+            let wait = tokio::spawn(async move {
+                tokio::join!(boot_wait, retry_unsent_lines_without_client());
+            });
+            BOOT_TASKS.track(&wait);
             Some((gate, wait))
         }
         (None, None) => {

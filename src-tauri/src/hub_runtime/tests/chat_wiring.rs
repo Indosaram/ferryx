@@ -10,7 +10,7 @@ use ferryx_hub::control::ControlOp;
 use ferryx_hub::supervisor_home::SupervisorId;
 use ferryx_hub::usage::sha256_hex;
 use parking_lot::Mutex;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const APP: &str = "xapp-wiring";
 const BOT: &str = "xoxb-wiring";
@@ -305,7 +305,11 @@ async fn a_standbys_checkpoint_token_outlives_the_round_that_confirmed_it() {
             ferryx_hub::secret_from_env("SLACK_BOT_TOKEN")
         })
     };
-    let delivery = SelfCheckDelivery::new("home".into(), env.clone());
+    let delivery = SelfCheckDelivery::new(DeliverySettings {
+        home: "home".into(),
+        env: env.clone(),
+        complete: true,
+    });
     // Each start runs one whole round.
     for _ in 0..3 {
         chat_tokens::start(Arc::clone(server.remote_state())).await;
@@ -523,4 +527,275 @@ fn set_token_asks_the_daemon_before_storing() {
         ),
         "{sent:?}"
     );
+}
+
+/// A standby that is told `holder`, or that no relay answers (`gone`), or that no machine holds
+/// the lease (neither).
+struct Follower {
+    holder: Option<&'static str>,
+    gone: bool,
+}
+
+const SPAN: Option<(u64, u64)> = Some((3, 100));
+
+#[async_trait]
+impl LeaseGate for Follower {
+    fn allows_hub(&self) -> bool {
+        false
+    }
+
+    fn current_role(&self) -> Role {
+        match self.holder {
+            Some(label) => Role::Standby {
+                holder_machine_id: Some("mach-b".into()),
+                holder_label: Some(label.into()),
+                fence: Some(3),
+            },
+            None => Role::standby_unknown(),
+        }
+    }
+
+    async fn try_acquire(&self) -> Option<Role> {
+        Some(self.current_role())
+    }
+
+    fn no_holder_alert(&self) -> bool {
+        self.holder.is_none() && !self.gone
+    }
+
+    fn no_holder_span(&self) -> Option<(u64, u64)> {
+        SPAN.filter(|_| self.no_holder_alert())
+    }
+
+    fn unavailable(&self) -> Option<(&'static str, &'static str)> {
+        self.gone.then_some(("RELAY_CLIENT_MISSING", "relay-gone"))
+    }
+}
+
+/// A loopback Slack Web API that hands over what each posted message carried.
+async fn slack_stand_in() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (posted, posts) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = BufReader::new(stream);
+            let (mut head, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
+            if head.contains("chat.postMessage") {
+                let _ = posted.send(format!("{head}{}", String::from_utf8_lossy(&body)));
+            }
+            let answer = r#"{"ok":true,"channel":"CHOME","ts":"1.000001"}"#;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                answer.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    (base, posts)
+}
+
+/// A machine with no Slack setting of its own, on standby as `gate` says, whose stored
+/// checkpoint `ck-1` carries a Slack token and home channel.
+struct StandbyMachine {
+    relay: Arc<Relay>,
+    launch: HubLaunch,
+    posts: tokio::sync::mpsc::UnboundedReceiver<String>,
+    _root: tempfile::TempDir,
+}
+
+const NO_SLACK: &[(&str, &str)] = &[
+    ("SLACK_APP_TOKEN", ""),
+    ("SLACK_BOT_TOKEN", ""),
+    ("DISCORD_BOT_TOKEN", ""),
+    ("FERRYX_HUB_DISCORD", ""),
+];
+
+impl StandbyMachine {
+    async fn new(gate: Follower, reachable: bool) -> Self {
+        let (api, posts) = slack_stand_in().await;
+        let hub_home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let hub_home = hub_home.join(".ferryx/hub");
+        std::fs::create_dir_all(&hub_home).unwrap();
+        std::fs::write(
+            hub_home.join("env"),
+            format!("FERRYX_HUB_SLACK_API={api}\n"),
+        )
+        .unwrap();
+        let relay = enrolled(&[]);
+        relay.set_reachable(reachable);
+        let (root, server) = daemon();
+        chat_tokens::start(Arc::clone(server.remote_state())).await;
+        let keys = [
+            ("SLACK_BOT_TOKEN", "xoxb-lent"),
+            ("SLACK_HOME_CHANNEL", "CHOME"),
+        ];
+        let keys = keys.map(|(key, value)| (key.to_owned(), value.to_owned()));
+        *DELIVERY_ENV.lock().unwrap() = Some(("ck-1".into(), keys.into()));
+        store_checkpoint("ck-1");
+        set_lease_gate(Some(Arc::new(gate)));
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let counting = CountingEffects::new();
+        let (launch, _control) = test_launch(pool, HubConfig::default(), &counting);
+        Self {
+            relay,
+            launch,
+            posts,
+            _root: root,
+        }
+    }
+
+    /// The check of the hub start, which waits for no relay and posts nothing itself.
+    async fn self_check(&mut self) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            DaemonEffects.self_check(&self.launch),
+        )
+        .await
+        .expect("the hub start does not wait for the relay");
+        assert!(self.posts.try_recv().is_err());
+    }
+
+    fn publish(&self) {
+        publish_hub(&self.launch, &Arc::new(tokio::sync::Mutex::new(None)));
+    }
+
+    /// The next post, sooner than a second attempt would send it.
+    async fn posted(&mut self) -> String {
+        let post = tokio::time::timeout(std::time::Duration::from_secs(15), self.posts.recv())
+            .await
+            .expect("posted by the first attempt")
+            .unwrap();
+        assert!(post.contains("Bearer xoxb-lent"), "{post}");
+        assert!(post.contains("CHOME"), "{post}");
+        post
+    }
+}
+
+fn store_checkpoint(id: &str) {
+    crate::supervisor_checkpoint::shared().set_local(Some(
+        crate::supervisor_checkpoint::StoredCheckpoint {
+            id: id.into(),
+            at: 1,
+            pulled: true,
+        },
+    ));
+}
+
+#[tokio::test]
+async fn a_standby_line_goes_out_with_the_checkpoints_token() {
+    let name = "a_standby_line_goes_out_with_the_checkpoints_token";
+    if !in_child_with(name, NO_SLACK) {
+        return;
+    }
+    let gate = Follower {
+        holder: Some("LaptopB"),
+        gone: false,
+    };
+    let mut machine = StandbyMachine::new(gate, true).await;
+    machine.self_check().await;
+    let retry = tokio::spawn(retry_unsent_lines_without_client());
+    machine.publish();
+    assert!(machine.posted().await.contains("LaptopB"));
+    retry.abort();
+}
+
+#[tokio::test]
+async fn a_failed_start_check_goes_out_once_the_relay_answers() {
+    let name = "a_failed_start_check_goes_out_once_the_relay_answers";
+    if !in_child_with(name, NO_SLACK) {
+        return;
+    }
+    let gate = Follower {
+        holder: None,
+        gone: true,
+    };
+    let mut machine = StandbyMachine::new(gate, false).await;
+    machine.self_check().await;
+    let mut wakes = ferryx_hub::chat_gate::gate().subscribe_wake();
+    let mut rounds = ferryx_hub::chat_gate::gate().subscribe_rounds();
+    let retry = tokio::spawn(retry_unsent_lines_without_client());
+    machine.publish();
+    // The attempt lent its token, and the round after that got no answer.
+    wakes.changed().await.unwrap();
+    rounds.borrow_and_update();
+    rounds.changed().await.unwrap();
+    assert!(machine.posts.try_recv().is_err());
+    machine.relay.set_reachable(true);
+    assert!(machine.posted().await.contains("relay-gone"));
+    retry.abort();
+}
+
+#[tokio::test]
+async fn a_no_holder_line_goes_out_once_and_its_span_is_told() {
+    let name = "a_no_holder_line_goes_out_once_and_its_span_is_told";
+    if !in_child_with(name, NO_SLACK) {
+        return;
+    }
+    let gate = Follower {
+        holder: None,
+        gone: false,
+    };
+    let mut machine = StandbyMachine::new(gate, true).await;
+    machine.self_check().await;
+    let id = UNSENT_LINES.borrow().ids[0];
+    machine.publish();
+    let (_client, alive) = tokio::sync::watch::channel(true);
+    let (told, mut spans) = tokio::sync::mpsc::unbounded_channel();
+    let retry = tokio::spawn(retry_unsent_lines(
+        UNSENT_LINES.subscribe(),
+        alive,
+        move |span| told.send(span).unwrap(),
+        retry_self_check_line,
+    ));
+    machine.posted().await;
+    let span = tokio::time::timeout(std::time::Duration::from_secs(10), spans.recv()).await;
+    assert_eq!(span.unwrap(), Some(SPAN));
+    // Another check of the same outcome and another attempt find it told.
+    machine.self_check().await;
+    let (outcome, _loan) = retry_self_check_line(id).await;
+    assert_eq!(outcome, ferryx_hub::readiness::LineDelivery::Delivered);
+    assert!(machine.posts.try_recv().is_err());
+    retry.abort();
+}
+
+#[tokio::test]
+async fn an_unreadable_checkpoint_neither_loses_the_line_nor_replaces_its_loan() {
+    let name = "an_unreadable_checkpoint_neither_loses_the_line_nor_replaces_its_loan";
+    if !in_child_with(name, NO_SLACK) {
+        return;
+    }
+    let gate = Follower {
+        holder: Some("LaptopB"),
+        gone: false,
+    };
+    let mut machine = StandbyMachine::new(gate, true).await;
+    machine.publish();
+    store_checkpoint("ck-missing");
+    machine.self_check().await;
+    let id = UNSENT_LINES.borrow().ids[0];
+    let (outcome, loan) = retry_self_check_line(id).await;
+    assert_eq!(outcome, ferryx_hub::readiness::LineDelivery::Pending);
+    assert!(loan.is_none());
+    store_checkpoint("ck-1");
+    let (outcome, loan) = retry_self_check_line(id).await;
+    assert_eq!(outcome, ferryx_hub::readiness::LineDelivery::Delivered);
+    assert!(loan.is_some());
+    machine.posted().await;
 }

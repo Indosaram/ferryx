@@ -368,7 +368,8 @@ fn secret_named(name: &str, bot: &crate::supervisor_home::SupervisorId) -> Optio
 
 /// Token for bot `id` from `bot_home` (`~/.ferryx/hub` for `default`, `~/.ferryx/hubs/<id>`
 /// otherwise). Only `default` consults the daemon process environment; non-default bots read only
-/// `bot_home/env` and `bot_home/secrets/<file>` (D5).
+/// `bot_home/env` and `bot_home/secrets/<file>` (D5), plus what the task lends with
+/// [`crate::hub_env::with_fallback`].
 pub fn secret_from_env_for(
     name: &str,
     bot_home: &Path,
@@ -385,7 +386,10 @@ pub fn secret_from_env_for(
     let env_entries = crate::hub_env::read_env_file_at(&bot_home.join("env"));
     secret_from_bot_lookup(
         name,
-        |key| env_entries.get(key).cloned(),
+        |key| {
+            let own = env_entries.get(key).cloned();
+            own.or_else(|| crate::hub_env::fallback(key))
+        },
         |path| std::fs::read_to_string(path).ok(),
         bot_home,
     )

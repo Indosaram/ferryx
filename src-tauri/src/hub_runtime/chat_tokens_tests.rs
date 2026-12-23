@@ -87,7 +87,7 @@ impl Relay {
         })
     }
 
-    fn set_reachable(&self, reachable: bool) {
+    pub(in crate::hub_runtime) fn set_reachable(&self, reachable: bool) {
         *self.reachable.lock() = reachable;
         self.session.send_replace(Some(true));
     }

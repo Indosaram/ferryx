@@ -309,7 +309,7 @@ pub async fn with_fallback<F: std::future::Future>(
     FALLBACK.scope(entries, future).await
 }
 
-fn fallback(key: &str) -> Option<String> {
+pub(crate) fn fallback(key: &str) -> Option<String> {
     FALLBACK
         .try_with(|entries| entries.get(key).cloned())
         .ok()

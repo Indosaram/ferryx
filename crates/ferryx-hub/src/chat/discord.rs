@@ -1,5 +1,6 @@
 //! Discord gateway dispatch parsing. The live connection is compiled only with `hub-discord`.
-//! The bot token comes from `DISCORD_TOKEN` or `DISCORD_TOKEN_FILE`.
+//! The bot token is the first one set of `DISCORD_BOT_TOKEN` and `DISCORD_TOKEN`, each also by
+//! its `_FILE` form or the bot's secrets file ([`crate::chat_gate::names_of`]).
 use serde_json::Value;
 
 use super::approval::{parse_omon_approval, ApprovalClick};
@@ -726,7 +727,8 @@ async fn answer_sessions(
     }
 }
 
-/// Posts `text` when `DISCORD_TOKEN` is set. No token reports that nothing was sent.
+/// Posts `text` when the bot has a Discord token it may use. No token reports that nothing was
+/// sent.
 #[cfg(feature = "hub-discord")]
 pub async fn post_if_configured(session: &super::session::SessionKey, text: &str) -> Result<bool> {
     Ok(post_if_configured_posted(session, text).await?.is_some())
