@@ -40,11 +40,14 @@ const WS_DISABLED: u32 = 0x0800_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
-const SW_SHOWNOACTIVATE: i32 = 4;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOSIZE: u32 = 0x0001;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const SWP_HIDEWINDOW: u32 = 0x0080;
+// Posts the request when another thread owns the window; the owner still runs it inline.
+const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 const HWND_TOP: isize = 0;
 const HTTRANSPARENT: isize = -1;
 const WM_NCHITTEST: u32 = 0x0084;
@@ -98,8 +101,6 @@ unsafe extern "system" {
         cy: i32,
         flags: u32,
     ) -> i32;
-    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
-    #[cfg(feature = "local-split-qa")]
     fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
     #[cfg(feature = "local-split-qa")]
     fn IsWindowVisible(hwnd: Hwnd) -> i32;
@@ -112,7 +113,6 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Hinstance;
-    #[cfg(feature = "local-split-qa")]
     fn GetCurrentThreadId() -> u32;
 }
 
@@ -227,8 +227,31 @@ pub struct WindowsCompositorTarget {
 unsafe impl Send for WindowsCompositorTarget {}
 unsafe impl Sync for WindowsCompositorTarget {}
 
+/// Runs `create` on the main thread through `dispatch` and waits for its result.
+///
+/// A window belongs to the thread that creates it, and only the main thread pumps messages for
+/// as long as the parent lives. The caller must hold no lock the main thread can take.
+pub fn create_on_main_thread<T: Send + 'static>(
+    dispatch: impl FnOnce(Box<dyn FnOnce() + Send>) -> tauri::Result<()>,
+    create: impl FnOnce() -> Result<T, NativeTerminalError> + Send + 'static,
+) -> Result<T, NativeTerminalError> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    dispatch(Box::new(move || {
+        let _ = sender.send(create());
+    }))
+    .map_err(|error| {
+        NativeTerminalError::GpuPipelineError(format!("Failed to reach the main thread: {error}"))
+    })?;
+    receiver.recv().map_err(|_| {
+        NativeTerminalError::GpuPipelineError(
+            "Main thread stopped before creating the child window".into(),
+        )
+    })?
+}
+
 impl WindowsCompositorTarget {
     /// Creates a hidden child HWND parented to the Tauri window for isolated wgpu rendering.
+    /// Fails on any thread but the one that owns the parent window.
     pub fn new<R: Runtime>(window: &Window<R>) -> Result<Self, NativeTerminalError> {
         let window_handle = window.window_handle().map_err(|e| {
             NativeTerminalError::GpuPipelineError(format!("Failed to get window handle: {e}"))
@@ -251,6 +274,15 @@ impl WindowsCompositorTarget {
     }
 
     pub(crate) fn from_parent_hwnd(parent_hwnd: NonZeroIsize) -> Result<Self, NativeTerminalError> {
+        // SAFETY: Both calls only read thread ids; an invalid parent yields 0, which never matches.
+        let parent_thread =
+            unsafe { GetWindowThreadProcessId(parent_hwnd.get() as Hwnd, std::ptr::null_mut()) };
+        if parent_thread != unsafe { GetCurrentThreadId() } {
+            return Err(NativeTerminalError::GpuPipelineError(
+                "WindowsCompositorTarget must be created on the parent window's thread".into(),
+            ));
+        }
+
         // SAFETY: Passing a null module name returns the handle of the current process image.
         let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
         ensure_child_class(instance)?;
@@ -313,11 +345,13 @@ impl WindowsCompositorTarget {
     }
 
     /// Moves and resizes the child HWND to the pane rectangle in physical pixels.
+    /// When `bounds` is None, the child is hidden until the next reveal.
     pub fn update_viewport(&self, bounds: Option<LogicalBounds>) {
-        let Some(geometry) = bounds
-            .as_ref()
-            .and_then(ChildSurfaceGeometry::from_logical_bounds)
-        else {
+        let Some(bounds) = bounds else {
+            self.hide();
+            return;
+        };
+        let Some(geometry) = ChildSurfaceGeometry::from_logical_bounds(&bounds) else {
             return;
         };
         // Every frame re-sends the pane rectangle; only a real move/resize may reach the
@@ -325,6 +359,8 @@ impl WindowsCompositorTarget {
         if !self.geometry_latch.needs_apply(geometry) {
             return;
         }
+        // Remote desktop calls this from a worker that holds its surface lock, so it must not wait
+        // for the window's thread.
         // SAFETY: The child HWND is owned by this target and remains valid until drop.
         unsafe {
             SetWindowPos(
@@ -334,9 +370,37 @@ impl WindowsCompositorTarget {
                 geometry.y,
                 geometry.width as i32,
                 geometry.height as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
             );
         }
+    }
+
+    fn hide(&self) {
+        let Ok(mut visibility) = self.visibility.lock() else {
+            return;
+        };
+        if !visibility.is_visible() {
+            return;
+        }
+        // SAFETY: The child HWND is owned by this target and remains valid until drop.
+        unsafe {
+            SetWindowPos(
+                self.handle.hwnd.get() as Hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_HIDEWINDOW
+                    | SWP_NOACTIVATE
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_ASYNCWINDOWPOS,
+            );
+        }
+        // Back to the created state, so the next presented frame maps the child again.
+        *visibility = ChildSurfaceVisibility::default();
     }
 
     /// Shows the child HWND once the first frame has been presented.
@@ -370,13 +434,12 @@ impl WindowsCompositorTarget {
         if !visibility.should_map_on_present() {
             return;
         }
+        // WebView2 is created after the terminal child, so it sits above it in the sibling
+        // z-order and would occlude every presented frame. Raise the terminal child to the
+        // top of the parent's child z-order once it has something to show.
         // SAFETY: The child HWND is owned by this target and remains valid until drop.
         #[cfg_attr(not(feature = "local-split-qa"), allow(unused_variables))]
-        let show_res = unsafe { ShowWindow(child_hwnd, SW_SHOWNOACTIVATE) };
-        unsafe {
-            // WebView2 is created after the terminal child, so it sits above it in the sibling
-            // z-order and would occlude every presented frame. Raise the terminal child to the
-            // top of the parent's child z-order once it has something to show.
+        let show_res = unsafe {
             SetWindowPos(
                 child_hwnd,
                 HWND_TOP as Hwnd,
@@ -384,9 +447,9 @@ impl WindowsCompositorTarget {
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
-        }
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+            )
+        };
 
         #[cfg(feature = "local-split-qa")]
         if qa_active {
@@ -446,6 +509,9 @@ mod pointer_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     const WM_NCDESTROY: u32 = 0x0082;
@@ -465,6 +531,7 @@ mod tests {
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn GetClientRect(hwnd: Hwnd, rect: *mut [i32; 4]) -> i32;
         fn IsWindow(hwnd: Hwnd) -> i32;
         fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn SendMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
@@ -478,11 +545,6 @@ mod tests {
             mask: u32,
             flags: u32,
         ) -> u32;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentThreadId() -> u32;
     }
 
     #[link(name = "comctl32")]
@@ -713,5 +775,220 @@ mod tests {
     #[test]
     fn drop_after_parent_destruction_is_harmless() {
         exercise_drop(DropFrom::DestroyedParent);
+    }
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    type Task = Box<dyn FnOnce() + Send>;
+
+    /// A hidden parent owned by the pumping test thread, standing in for the Tauri main window.
+    fn hidden_parent() -> Windows {
+        let static_class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let parent = unsafe {
+            CreateWindowExW(
+                0,
+                static_class.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!parent.is_null(), "native parent creation failed");
+        Windows {
+            parent,
+            child: std::ptr::null_mut(),
+            destroyed_on: Vec::new(),
+        }
+    }
+
+    /// Pumps like the main thread, running dispatched tasks, until `worker` has ended.
+    fn pump_until_ended<T>(worker: &JoinHandle<T>, tasks: &Receiver<Task>, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let handle = worker.as_raw_handle();
+        loop {
+            drain_messages();
+            while let Ok(task) = tasks.try_recv() {
+                task();
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match unsafe {
+                MsgWaitForMultipleObjectsEx(1, &handle, remaining.as_millis() as u32, 0x04ff, 0x0004)
+            } {
+                0 => return true,
+                1 if !remaining.is_zero() => {}
+                _ => return false,
+            }
+        }
+    }
+
+    fn drain_messages() {
+        let mut msg = Msg::default();
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 1) } != 0 {
+            unsafe { DispatchMessageW(&msg) };
+        }
+    }
+
+    /// Creates the target the way remote desktop attach does: from a worker, over the main thread.
+    fn create_from_worker(
+        parent: Hwnd,
+        owner: u32,
+        tasks: &Sender<Task>,
+    ) -> WindowsCompositorTarget {
+        let parent = NonZeroIsize::new(parent as isize).unwrap();
+        create_on_main_thread(
+            |task| {
+                tasks.send(task).expect("main thread is pumping");
+                assert_ne!(unsafe { PostThreadMessageW(owner, 0, 0, 0) }, 0);
+                Ok(())
+            },
+            move || WindowsCompositorTarget::from_parent_hwnd(parent),
+        )
+        .expect("create child from a worker")
+    }
+
+    fn bounds(width: f64, height: f64) -> Option<LogicalBounds> {
+        Some(LogicalBounds {
+            x: 4.0,
+            y: 4.0,
+            width,
+            height,
+            scale_factor: 1.0,
+        })
+    }
+
+    fn client_size(hwnd: Hwnd) -> (i32, i32) {
+        let mut rect = [0; 4];
+        assert_ne!(unsafe { GetClientRect(hwnd, &mut rect) }, 0);
+        (rect[2], rect[3])
+    }
+
+    fn is_shown(hwnd: Hwnd) -> bool {
+        unsafe { GetWindowLongPtrW(hwnd, -16) } & 0x1000_0000 != 0
+    }
+
+    #[test]
+    fn worker_created_child_belongs_to_the_parent_thread() {
+        let owner = unsafe { GetCurrentThreadId() };
+        let mut windows = hidden_parent();
+        let parent = windows.parent as isize;
+        let (sender, tasks) = channel();
+        let worker = std::thread::spawn(move || {
+            let target = create_from_worker(parent as Hwnd, owner, &sender);
+            let child = target.handle.hwnd.get();
+            let child_owner =
+                unsafe { GetWindowThreadProcessId(child as Hwnd, std::ptr::null_mut()) };
+            (target, child_owner)
+        });
+        assert!(pump_until_ended(&worker, &tasks, LIMIT));
+        let (target, child_owner) = worker.join().unwrap();
+        windows.child = target.handle.hwnd.get() as Hwnd;
+        assert_eq!(child_owner, owner);
+    }
+
+    #[test]
+    fn child_survives_the_end_of_the_requesting_worker() {
+        let owner = unsafe { GetCurrentThreadId() };
+        let mut windows = hidden_parent();
+        let parent = windows.parent as isize;
+        let (sender, tasks) = channel();
+        let worker =
+            std::thread::spawn(move || create_from_worker(parent as Hwnd, owner, &sender));
+        assert!(pump_until_ended(&worker, &tasks, LIMIT));
+        let target = worker.join().unwrap();
+        windows.child = target.handle.hwnd.get() as Hwnd;
+        assert_ne!(
+            unsafe { IsWindow(windows.child) },
+            0,
+            "child died with its worker"
+        );
+    }
+
+    #[test]
+    fn move_finishes_while_the_requesting_worker_waits_for_the_surface_lock() {
+        let owner = unsafe { GetCurrentThreadId() };
+        let mut windows = hidden_parent();
+        let parent = windows.parent as isize;
+        let (sender, tasks) = channel();
+        let (target_sender, target_receiver) = channel::<Arc<WindowsCompositorTarget>>();
+        let (locked_sender, locked) = channel();
+        let surface_lock = Arc::new(parking_lot::Mutex::new(()));
+
+        let mover_lock = Arc::clone(&surface_lock);
+        let mover = std::thread::spawn(move || {
+            let _surface = mover_lock.lock();
+            locked_sender.send(()).unwrap();
+            let target = target_receiver.recv().unwrap();
+            target.update_viewport(bounds(40.0, 30.0));
+            target.reveal();
+        });
+        locked.recv_timeout(LIMIT).unwrap();
+        let creator = std::thread::spawn(move || {
+            let target = Arc::new(create_from_worker(parent as Hwnd, owner, &sender));
+            target_sender.send(Arc::clone(&target)).unwrap();
+            // Bounded so a deadlock ends this thread, and with it the window the mover waits for.
+            let _surface = surface_lock.try_lock_for(LIMIT * 2);
+            target
+        });
+
+        let finished = pump_until_ended(&mover, &tasks, LIMIT);
+        assert!(pump_until_ended(&creator, &tasks, LIMIT * 3));
+        assert!(pump_until_ended(&mover, &tasks, LIMIT));
+        let target = creator.join().unwrap();
+        mover.join().unwrap();
+        windows.child = target.handle.hwnd.get() as Hwnd;
+        assert!(finished, "the move waited for the worker blocked on the lock");
+        drain_messages();
+        assert_eq!(client_size(windows.child), (40, 30));
+        assert!(is_shown(windows.child));
+    }
+
+    #[test]
+    fn worker_move_show_and_hide_do_not_wait_for_the_window_thread() {
+        let mut windows = hidden_parent();
+        let target = Arc::new(
+            WindowsCompositorTarget::from_parent_hwnd(
+                NonZeroIsize::new(windows.parent as isize).unwrap(),
+            )
+            .unwrap(),
+        );
+        windows.child = target.handle.hwnd.get() as Hwnd;
+        let (_sender, tasks) = channel();
+        for shown in [true, false, true] {
+            let requested = Arc::clone(&target);
+            let (done_sender, done) = channel();
+            let worker = std::thread::spawn(move || {
+                requested.update_viewport(shown.then(|| bounds(40.0, 30.0)).flatten());
+                if shown {
+                    requested.reveal();
+                }
+                done_sender.send(()).unwrap();
+            });
+            // This thread owns the window and does not pump while it waits.
+            let returned = done.recv_timeout(LIMIT).is_ok();
+            assert!(pump_until_ended(&worker, &tasks, LIMIT));
+            worker.join().unwrap();
+            assert!(returned, "the request waited for the window's thread");
+            drain_messages();
+            assert_eq!(client_size(windows.child), (40, 30));
+            assert_eq!(is_shown(windows.child), shown);
+        }
+    }
+
+    #[test]
+    fn creation_off_the_parent_thread_is_refused() {
+        let windows = hidden_parent();
+        let parent = NonZeroIsize::new(windows.parent as isize).unwrap();
+        let (_sender, tasks) = channel();
+        let worker =
+            std::thread::spawn(move || WindowsCompositorTarget::from_parent_hwnd(parent).is_err());
+        assert!(pump_until_ended(&worker, &tasks, LIMIT));
+        assert!(worker.join().unwrap());
     }
 }

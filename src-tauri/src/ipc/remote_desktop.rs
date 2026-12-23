@@ -5243,7 +5243,7 @@ pub mod commands {
         bounds: RdLogicalBounds,
     ) -> Result<RdSurfaceAttachResponse, IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
-        // Surface creation dispatches synchronously to the UI thread on macOS.
+        // Surface creation dispatches synchronously to the UI thread on macOS and Windows.
         let target = window;
         let created = crate::ipc::run_blocking(move || {
             Ok(RdNativeSurface::new(&target).map(|mut surface| {
