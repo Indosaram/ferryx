@@ -140,9 +140,60 @@ struct RunNow {
     started_by: String,
 }
 
-/// Every hub task in this daemon: the generation (Slack, cron, HTTP, watchers) and the control
-/// listener. A handover commit retires it from a synchronous callback.
-static HUB_TASKS: ferryx_hub::lifecycle::TaskRegistry = ferryx_hub::lifecycle::TaskRegistry::new();
+/// A [`TaskRegistry`](ferryx_hub::lifecycle::TaskRegistry) of this test thread, as [`hub_slot!`]
+/// scopes the hub's other state: a test neither counts nor ends the tasks of one beside it.
+#[cfg(test)]
+struct ThreadTasks(fn() -> &'static ferryx_hub::lifecycle::TaskRegistry);
+
+#[cfg(test)]
+impl std::ops::Deref for ThreadTasks {
+    type Target = ferryx_hub::lifecycle::TaskRegistry;
+
+    fn deref(&self) -> &Self::Target {
+        (self.0)()
+    }
+}
+
+/// Declares a process-wide task registry, one per thread under `cfg(test)`.
+macro_rules! hub_tasks {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[cfg(not(test))]
+        static $name: ferryx_hub::lifecycle::TaskRegistry = ferryx_hub::lifecycle::TaskRegistry::new();
+        $(#[$meta])*
+        #[cfg(test)]
+        static $name: ThreadTasks = ThreadTasks(|| {
+            thread_local! {
+                static TASKS: &'static ferryx_hub::lifecycle::TaskRegistry = Box::leak(Box::default());
+            }
+            TASKS.with(|tasks| *tasks)
+        });
+    };
+}
+
+hub_tasks! {
+    /// Every hub task in this daemon: the generation (Slack, cron, HTTP, watchers) and the control
+    /// listener. A handover commit retires it from a synchronous callback.
+    HUB_TASKS
+}
+
+hub_tasks! {
+    /// The tasks an open hub runs besides its generation and the control listener: the checkpoint
+    /// publisher and the lease client's followers. Aborted when the hub parks again.
+    BOOT_TASKS
+}
+
+hub_tasks! {
+    /// The lease client itself, apart from [`BOOT_TASKS`]: a bot switch ends the followers first
+    /// and the client only after it sent the release.
+    LEASE_CLIENT
+}
+
+hub_tasks! {
+    /// The scheduler and cron sockets of the open hub: restarted on the new pool when a promotion
+    /// swaps an imported database in, aborted when the hub parks, retired at a handover commit.
+    CRON_TASKS
+}
 
 /// The opened hub and its running generation, for the desktop's Supervisor view.
 type SupervisorView = (Arc<Hub>, Arc<tokio::sync::Mutex<Option<Generation>>>);
@@ -186,6 +237,17 @@ macro_rules! hub_slot {
             static $name: std::cell::RefCell<Option<$ty>> = const { std::cell::RefCell::new(None) };
         }
     };
+}
+
+hub_slot! {
+    /// The lease client handle a move drives, installed with the lease gate.
+    LEASE_HANDLE: crate::daemon::supervisor_lease_client::SupervisorLeaseHandle
+}
+
+hub_slot! {
+    /// The lease client's stop signal (the `wanted` watch [`follow_lease`] follows), installed by
+    /// [`spawn_lease_client`].
+    LEASE_STOP: Arc<tokio::sync::watch::Sender<bool>>
 }
 
 hub_slot! {

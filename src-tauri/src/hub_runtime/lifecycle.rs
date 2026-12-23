@@ -1,16 +1,6 @@
 use super::*;
 use ferryx_hub::supervisor::request::RequestFailure;
 
-/// The tasks an open hub runs besides its generation and the control listener: the checkpoint
-/// publisher and the lease client's followers. Aborted when the hub parks again.
-pub(super) static BOOT_TASKS: ferryx_hub::lifecycle::TaskRegistry =
-    ferryx_hub::lifecycle::TaskRegistry::new();
-
-/// The lease client itself, apart from [`BOOT_TASKS`]: a bot switch ends the followers first and
-/// the client only after it sent the release ([`close_hosted_hub`]).
-pub(super) static LEASE_CLIENT: ferryx_hub::lifecycle::TaskRegistry =
-    ferryx_hub::lifecycle::TaskRegistry::new();
-
 /// Serializes opening and parking the hub.
 pub(super) static HUB_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -99,7 +89,7 @@ pub(super) async fn park() {
     LEASE_CLIENT.abort_all();
     CRON_TASKS.abort_all();
     forget_cron_pool();
-    *LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()) = None;
+    slot_set(&LEASE_HANDLE, None);
     install_lease_stop(None);
     set_lease_gate(None);
     install_holder_gate(None);
@@ -1053,10 +1043,8 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     // until it sent the release: without it no release leaves this machine.
     BOOT_TASKS.abort_all();
     CRON_TASKS.abort_all();
-    let previous_lease = LEASE_HANDLE
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    let previous_lease = slot_get(&LEASE_HANDLE);
+    slot_set(&LEASE_HANDLE, None);
     // An unreachable relay does not hold the switch up: the kept release is sent later.
     let release = || async {
         let handle = previous_lease.as_ref()?;
@@ -1145,10 +1133,7 @@ pub(super) async fn die_for_test() {
     BOOT_TASKS.abort_all();
     CRON_TASKS.abort_all();
     LEASE_CLIENT.abort_all();
-    LEASE_HANDLE
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    slot_set(&LEASE_HANDLE, None);
     if let Some((hub, running)) = slot_get(&SUPERVISOR_VIEW) {
         stand_down(&running).await;
         ferryx_hub::storage::close_fully(&hub.pool).await;

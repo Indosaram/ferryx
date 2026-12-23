@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -471,8 +471,18 @@ struct Sources {
     by_bot: BTreeMap<String, Arc<dyn SupervisorFenceSource>>,
 }
 
+#[cfg(test)]
 fn installed() -> &'static RwLock<Sources> {
-    static SOURCE: OnceLock<RwLock<Sources>> = OnceLock::new();
+    // Per test thread: a hub another test closes does not remove this test's source.
+    thread_local! {
+        static SOURCE: &'static RwLock<Sources> = Box::leak(Box::default());
+    }
+    SOURCE.with(|source| *source)
+}
+
+#[cfg(not(test))]
+fn installed() -> &'static RwLock<Sources> {
+    static SOURCE: std::sync::OnceLock<RwLock<Sources>> = std::sync::OnceLock::new();
     SOURCE.get_or_init(|| RwLock::new(Sources::default()))
 }
 

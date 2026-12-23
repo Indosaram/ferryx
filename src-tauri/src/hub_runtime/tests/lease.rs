@@ -1507,6 +1507,8 @@ fn mcp_and_cli_resolve_the_hosted_bots_lease_file_and_fail_closed() {
 #[test]
 fn require_hosted_bot_against_enforces_hosted_default_unhosted_and_preserves_holder() {
     use ferryx_hub::supervisor_home::{InvalidSupervisorId, SupervisorId};
+    // The tests that put a holder of `ops` in the shared [`HOLDER_LOOKUP`] take turns.
+    let _guard = HOSTED_TEST_LOCK.blocking_lock();
     let work = SupervisorId::parse("work").unwrap();
     let work_hosted = HostedBot::Bot(work.clone());
 
