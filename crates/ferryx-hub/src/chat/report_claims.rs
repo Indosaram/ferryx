@@ -149,6 +149,7 @@ pub async fn execute_pending_claim(
         return mark(pool, claim_id, "unmeasurable", None).await;
     };
     let mut command = tokio::process::Command::new(&argv[0]);
+    crate::child_env::withhold(command.as_std_mut());
     command
         .args(&argv[1..])
         .stdout(std::process::Stdio::piped())

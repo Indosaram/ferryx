@@ -1032,12 +1032,12 @@ pub async fn run_turn(
     // so a completion wake runs as a follow-up turn whose reply reaches the owner. It registers
     // before the reply is posted, so the session's next turn always finds it.
     if let (Ok(outcome), Some(followups)) = (&result, request.followups.as_ref()) {
-        let holder = hold(
+        let holder = crate::running_bot::carry(hold(
             Box::new(engine),
             config.clone(),
             register_held(&outcome.thread_id),
             followups.clone(),
-        );
+        ));
         let _holder = match APPROVER.try_with(std::sync::Arc::clone) {
             Ok(approver) => tokio::spawn(APPROVER.scope(approver, holder)),
             Err(_) => tokio::spawn(holder),
@@ -1877,15 +1877,14 @@ fn relay(pending: &mut String, progress: &Option<UnboundedSender<String>>, deliv
     }
 }
 /// The workspace omo-gateway gives Slack turns: `<root>/agents/bot-<persona>` plus
-/// `<root>/shared`, where root is [`workspace_root`] and the persona is
+/// `<root>/shared`, where root is [`crate::hub_env::workspace_root`] and the persona is
 /// `OMON_SLACK_PERSONA_FROM`. Without a configured persona whose directory exists, the turn
 /// runs in the root itself (a configured persona whose directory is missing is logged), so
 /// every Slack bot session lies under the hub-owned root (the owner-memory seed skips sessions
 /// there). The root is created when missing (mode 0700 on unix). Absent only when no root
 /// resolves or it cannot be created. Blocking file IO.
 pub fn slack_workspace() -> Option<protocol::Workspace> {
-    let home = crate::hub_env::home();
-    let root = workspace_root(home.as_deref())?;
+    let root = crate::hub_env::workspace_root()?;
     workspace_in(
         &root,
         crate::hub_env::var("OMON_SLACK_PERSONA_FROM")
@@ -1893,16 +1892,6 @@ pub fn slack_workspace() -> Option<protocol::Workspace> {
             .as_deref(),
     )
 }
-
-/// The hub workspace root Slack turns run under: `OMON_WORKSPACE_ROOT` from hub config, else
-/// `workspace` in the default bot's home.
-pub fn workspace_root(home: Option<&std::path::Path>) -> Option<PathBuf> {
-    workspace_root_from(crate::hub_env::var("OMON_WORKSPACE_ROOT").ok(), home)
-}
-
-/// [`workspace_root`] with the configured `OMON_WORKSPACE_ROOT` value given; a blank value
-/// counts as unset. The rule itself is ungated in [`crate::hub_env`] so headless builds resolve it.
-pub use crate::hub_env::workspace_root_from;
 
 fn workspace_in(root: &std::path::Path, persona: Option<&str>) -> Option<protocol::Workspace> {
     let persona_dir = persona
@@ -3392,20 +3381,6 @@ mod lifecycle_tests {
             }
         }
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn the_workspace_root_is_the_configured_one_or_under_home() {
-        let home = std::path::Path::new("/home/owner");
-        assert_eq!(
-            workspace_root_from(Some("/srv/hub-ws".into()), Some(home)),
-            Some(PathBuf::from("/srv/hub-ws"))
-        );
-        assert_eq!(
-            workspace_root_from(Some("  ".into()), Some(home)),
-            Some(home.join(".ferryx").join("hub").join("workspace"))
-        );
-        assert_eq!(workspace_root_from(None, None), None);
     }
 
     #[test]

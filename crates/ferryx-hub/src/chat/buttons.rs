@@ -1,5 +1,5 @@
 //! Slack `omon:btn:<namespace>:<action>:<arg>` clicks. The command comes from
-//! `button-actions.json` in the default bot's home (override `OMON_BUTTON_ACTIONS_FILE`). The environment is cleared
+//! `button-actions.json` in the active bot's home (override `OMON_BUTTON_ACTIONS_FILE`). The environment is cleared
 //! so gateway credentials are not copied in, then the click's user, channel, and message are added.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -83,14 +83,9 @@ pub fn button_actions_path() -> PathBuf {
     if let Some(path) = crate::hub_env::var_os("OMON_BUTTON_ACTIONS_FILE") {
         return PathBuf::from(path);
     }
-    let home = crate::hub_env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    crate::supervisor_home::supervisor_home_in(
-        &home,
-        &crate::supervisor_home::SupervisorId::default(),
-    )
-    .join("button-actions.json")
+    let home = crate::hub_env::home_dir().unwrap_or_default();
+    crate::supervisor_home::supervisor_home_in(&home, &crate::hub_env::active_bot())
+        .join("button-actions.json")
 }
 
 pub fn load_button_action(path: &Path, namespace: &str) -> Result<Option<ButtonActionConfig>> {

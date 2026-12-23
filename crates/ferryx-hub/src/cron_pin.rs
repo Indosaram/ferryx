@@ -38,6 +38,7 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
+use crate::running_bot::BotSlot;
 
 /// The pin of a job whose machine is not known: no machine runs it until the owner re-pins it.
 pub const UNKNOWN_MACHINE: &str = "unknown";
@@ -92,33 +93,30 @@ pub fn definition_refusal() -> Option<&'static str> {
     standby.then_some(STANDBY_DEFINITION_REFUSAL)
 }
 
-static CLAIM_HOLD: RwLock<Option<&'static str>> = RwLock::new(None);
+static CLAIM_HOLD: BotSlot<Option<&'static str>> = BotSlot::new();
 
 /// Records why this machine's scheduler claims no job right now (`None`: it claims).
 pub fn set_claim_hold(hold: Option<&'static str>) {
-    *CLAIM_HOLD.write().unwrap_or_else(|e| e.into_inner()) = hold;
+    CLAIM_HOLD.set(hold);
 }
 
 /// Why this machine's scheduler claims no job right now, for `hub status`.
 pub fn claim_hold() -> Option<&'static str> {
-    *CLAIM_HOLD.read().unwrap_or_else(|e| e.into_inner())
+    CLAIM_HOLD.get().flatten()
 }
 
-static DEFINITIONS_STALE: RwLock<Option<String>> = RwLock::new(None);
+static DEFINITIONS_STALE: BotSlot<Option<String>> = BotSlot::new();
 
 /// Records why this machine runs its jobs on definitions that may be stale, and which double
 /// run that leaves possible: its hold timed out before a fresh holder checkpoint arrived
 /// (`None`: they are current).
 pub fn set_definitions_stale(stale: Option<String>) {
-    *DEFINITIONS_STALE.write().unwrap_or_else(|e| e.into_inner()) = stale;
+    DEFINITIONS_STALE.set(stale);
 }
 
 /// Why this machine's job definitions may be stale, for `hub status`.
 pub fn definitions_stale() -> Option<String> {
-    DEFINITIONS_STALE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    DEFINITIONS_STALE.get().flatten()
 }
 
 /// `hub_meta` key holding the last relay session's lease answer (`capable` or `unsupported`).
@@ -171,7 +169,7 @@ impl UnsettledClock {
     }
 }
 
-static UNSETTLED: UnsettledClock = UnsettledClock(std::sync::Mutex::new(None));
+static UNSETTLED: BotSlot<UnsettledClock> = BotSlot::new();
 
 /// Unpinned rows on a machine with an account machine id, and how long this process has seen
 /// them waiting: no enrolled machine runs them until a relay-granted lease or the owner's
@@ -190,7 +188,7 @@ async fn observe_unpinned(pool: &SqlitePool) -> Result<Option<(u64, Duration)>> 
             .await?;
     let count = u64::try_from(count).unwrap_or(0);
     Ok(UNSETTLED
-        .observe(count, std::time::Instant::now())
+        .with(|clock| clock.observe(count, std::time::Instant::now()))
         .map(|age| (count, age)))
 }
 

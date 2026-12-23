@@ -1073,15 +1073,15 @@ pub struct Remediator {
     pub runtime: Arc<dyn Runtime>,
 }
 
-static REMEDIATOR: OnceLock<Arc<Remediator>> = OnceLock::new();
+static REMEDIATOR: crate::running_bot::BotSlot<Arc<Remediator>> =
+    crate::running_bot::BotSlot::new();
 
-pub fn install(remediator: Arc<Remediator>) -> Result<()> {
-    REMEDIATOR
-        .set(remediator)
-        .map_err(|_| HubError::message("cron remediator already installed"))
+/// Makes `remediator` the hub's, in place of an earlier generation's.
+pub fn install(remediator: Arc<Remediator>) {
+    REMEDIATOR.set(remediator);
 }
 
-pub fn installed() -> Option<&'static Arc<Remediator>> {
+pub fn installed() -> Option<Arc<Remediator>> {
     REMEDIATOR.get()
 }
 
@@ -1106,12 +1106,11 @@ pub async fn owner_approve(id: i64) -> Result<()> {
             "cron problem {id} is not awaiting owner approval"
         )));
     }
-    let remediator = Arc::clone(remediator);
-    tokio::spawn(async move {
+    tokio::spawn(crate::running_bot::carry(async move {
         if let Err(error) = remediator.verify_once(id).await {
             tracing::warn!(%error, problem = id, "owner-approved cron rerun failed");
         }
-    });
+    }));
     Ok(())
 }
 
@@ -2285,10 +2284,8 @@ impl HubRuntime {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let hub_dir = crate::supervisor_home::supervisor_home_in(
-            &home,
-            &crate::supervisor_home::SupervisorId::default(),
-        );
+        let hub_dir =
+            crate::supervisor_home::supervisor_home_in(&home, &crate::hub_env::active_bot());
         Self {
             pool,
             briefs: hub_dir.join("cron-briefs"),
@@ -3042,7 +3039,7 @@ async fn cancel_recovered(
         &goal,
         revision,
         &detail,
-        crate::sessions::live::control(),
+        crate::sessions::live::installed().as_ref(),
     )
     .await
     {
@@ -3258,9 +3255,7 @@ pub async fn serve(
             ..HubRuntime::new(pool.clone(), owner_session)
         }),
     });
-    if install(Arc::clone(&remediator)).is_err() {
-        tracing::debug!("cron remediator was already installed");
-    }
+    install(Arc::clone(&remediator));
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {

@@ -393,7 +393,7 @@ pub fn replay_event(mut message: Value, channel: &str, thread: &str, bot: &str) 
 
 /// The startup pass, then a settled sweep every [`RECONCILE_INTERVAL`] (omo
 /// `SLACK_MISSED_BACKFILL`, default on).
-pub async fn run_forever(config: &'static SlackTurnConfig, pool: SqlitePool) {
+pub async fn run_forever(config: std::sync::Arc<SlackTurnConfig>, pool: SqlitePool) {
     if !super::slack_ingress::flag("MISSED_BACKFILL", true) {
         tracing::info!("slack missed-message backfill is off (SLACK_MISSED_BACKFILL)");
         return;
@@ -409,7 +409,7 @@ pub async fn run_forever(config: &'static SlackTurnConfig, pool: SqlitePool) {
     };
     let mut settle = None;
     loop {
-        match run(config, &pool, &bot, settle).await {
+        match run(&config, &pool, &bot, settle).await {
             Ok(0) => {}
             Ok(routed) if settle.is_none() => {
                 tracing::info!(routed, "slack missed-message backfill routed messages");

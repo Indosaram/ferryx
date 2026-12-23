@@ -348,12 +348,7 @@ fn default_allowed_upload_roots() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(workspace) = crate::hub_env::workspace_root_from(
-        crate::hub_env::var("OMON_WORKSPACE_ROOT").ok(),
-        crate::hub_env::home_dir().as_deref(),
-    ) {
-        roots.push(workspace);
-    }
+    roots.extend(crate::hub_env::workspace_root());
     roots
 }
 

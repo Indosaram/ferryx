@@ -154,7 +154,7 @@ impl HubEnv {
     /// This process's ENABLE_KEY, which may turn the engine off but never on.
     fn process(&self) -> Option<String> {
         match self {
-            Self::Live => std::env::var(ENABLE_KEY).ok(),
+            Self::Live => ferryx_hub::hub_env::process_setting(ENABLE_KEY),
             #[cfg(test)]
             Self::At { process, .. } => process.clone(),
         }

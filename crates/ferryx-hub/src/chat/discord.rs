@@ -513,14 +513,14 @@ async fn answer_voice(data: &Value) -> Result<String> {
     {
         if crate::discord_surface::voice_subcommand(data) == Some("join") {
             let owned = data.clone();
-            tokio::spawn(async move {
+            tokio::spawn(crate::running_bot::carry(async move {
                 let text = crate::discord_voice::answer(&owned)
                     .await
                     .unwrap_or_else(|error| error);
                 if let Some(channel) = crate::discord_surface::interaction_channel(&owned) {
                     let _ = deliver(&channel, &text).await;
                 }
-            });
+            }));
             Ok(String::new())
         } else {
             crate::discord_voice::answer(data)
@@ -1102,11 +1102,11 @@ where
                 .await
                 .map_err(|error| HubError::message(error.to_string()))?;
             let register_token = token.to_owned();
-            tokio::spawn(async move {
+            tokio::spawn(crate::running_bot::carry(async move {
                 if let Err(error) = register_global_commands(&register_token).await {
                     tracing::warn!(%error, "discord slash registration failed");
                 }
-            });
+            }));
             identified = true;
             continue;
         }
