@@ -18,6 +18,7 @@
 //
 // The harness never grants the microphone and never changes a default device. It exits 2 with
 // {"error":"not_granted"} when the host owner has not allowed microphones.
+import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { watch } from "node:fs";
@@ -25,8 +26,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, impairedAudio, percentile, readFloats, readWav, rms, roundTripUplinkMs, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
+import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, chirpStarts, impairedAudio, percentile, readFloats, readWav, rms, roundTripUplinkMs, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
 import { netem } from "./rd-mic-netem.mjs";
+import { clockOffset, oneWay } from "./rd-mic-clock.mjs";
+import { CLOCK_ECHO, LINUX_HOST_RECORD, LINUX_WAIT_MIC, STAMPER, clockWindows } from "./rd-mic-host.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -154,12 +157,16 @@ async function record(work, name, sources) {
   // Raw samples: pw-record cannot write a WAV file with the three channels recorded here.
   const file = path.join(work, `${name}.f32`);
   const node = `rdmic_rec_${name}`;
+  // pw-record writes through the stamper, which ties the samples to this machine's clock.
   const child = spawn(
-    "pw-record",
-    ["--raw", "--target", "0", "--rate", "48000", "--channels", String(sources.length), "--format", "f32",
-      "-P", `{ node.name=${node} }`, file],
-    { stdio: ["ignore", "ignore", "pipe"] },
+    "sh",
+    ["-c", ': > "$2" && mkfifo "$2.fifo" && { python3 -u -c "$1" "$3" "$2" < "$2.fifo" & shift 3; exec pw-record "$@" - > "$0"; }', `${file}.fifo`, STAMPER, file, String(sources.length),
+      "--raw", "--target", "0", "--rate", "48000", "--channels", String(sources.length), "--format", "f32",
+      "-P", `{ node.name=${node} }`],
+    { stdio: ["ignore", "pipe", "pipe"] },
   );
+  let clock = "";
+  child.stdout.on("data", (chunk) => (clock += chunk));
   const exited = new Promise((resolve) => child.on("close", resolve));
   cleanups.push(async () => child.kill("SIGINT"));
   let complaint = "";
@@ -199,6 +206,8 @@ async function record(work, name, sources) {
   const stop = async () => {
     child.kill("SIGINT");
     await bounded(exited, `recorder ${name} to stop`);
+    await rm(`${file}.fifo`, { force: true });
+    stop.clock = clockWindows(clock);
     // The recordings stay beside the report: a pass is judged from them.
     await copyFile(file, path.join(path.dirname(args.json), `${name}.f32`));
     return readFloats(await readFile(file), sources.length);
@@ -229,27 +238,6 @@ async function play(work, name, samples, sink = "rdmic_in") {
   await writeFile(file, wav(samples));
   await run("pw-play", ["--target", sink, file]);
 }
-
-/**
- * The host's two channels in one pw-record, linked by port: `--target` can name only one source.
- * It reports once samples are on disk and ends with the connection that runs it.
- */
-const LINUX_HOST_RECORD = [
-  'pw-record --raw --target 0 --rate 48000 --channels 2 --format f32 -P "{ node.name=rdmic_hostrec }" "$1" &',
-  "recorder=$!",
-  'trap "kill $recorder 2>/dev/null" EXIT INT TERM HUP',
-  'link() { out=$(pw-link -o | grep -m1 "$1") && in=$(pw-link -i | grep "^rdmic_hostrec:" | sed -n "$2p") && [ -n "$in" ] && pw-link "$out" "$in"; }',
-  'bounded() { end=$(($(date +%s) + 20)); until "$@" 2>/dev/null; do [ "$(date +%s)" -lt "$end" ] && kill -0 $recorder || exit 3; done; }',
-  // The host loopback has to be playing before anything said can be timed through it.
-  'looping() { pw-link -l | grep -q pw-loopback; }',
-  "bounded looping",
-  'bounded link "^ferryx_mic:" 1',
-  'bounded link "^$(pactl get-default-sink):monitor_" 2',
-  'grown() { [ "$(stat -c %s "$1")" -gt 16384 ]; }',
-  'bounded grown "$1"',
-  "echo RD_HOST_RECORDING",
-  "wait $recorder",
-].join("\n");
 
 /** Commands on the host, through the paired connection. */
 function hostShell() {
@@ -300,7 +288,8 @@ function hostShell() {
      */
     const recordOnHost = async (name) => {
       const file = `rdmic-${name}-${process.pid}.${os === "linux" ? "raw" : "wav"}`;
-      const argv = os === "linux" ? ["sh", "-c", LINUX_HOST_RECORD, "sh", file] : [...commands.record(file), "-progress", "pipe:1"];
+      let said = "";
+      const argv = os === "linux" ? ["sh", "-c", LINUX_HOST_RECORD, "sh", file, STAMPER] : [...commands.record(file), "-progress", "pipe:1"];
       const child = spawn(args.cli, ["exec", "--host", args.host, "-n", "--", ...argv], { stdio: ["ignore", "pipe", "inherit"] });
       const exited = new Promise((resolve) => child.on("close", resolve));
       const halt = async () => {
@@ -310,12 +299,11 @@ function hostShell() {
       cleanups.push(halt);
       await bounded(
         new Promise((resolve, reject) => {
-          let said = "";
           child.stdout.on("data", (chunk) => {
             said += chunk;
             if (/RD_HOST_RECORDING|out_time/.test(said)) resolve();
           });
-          exited.then((code) => reject(new Error(`the host recorder ${name} exited ${code}`)));
+          exited.then((code) => reject(new Error(`the host recorder ${name} exited ${code}: ${/RD_HOST_ERROR (.*)/.exec(said)?.[1] ?? "no reason given"}`)));
         }),
         `the host recorder ${name}'s first samples`,
       );
@@ -325,10 +313,27 @@ function hostShell() {
         await writeFile(path.join(path.dirname(args.json), `host-${name}${path.extname(file)}`), bytes);
         if (os !== "linux") return { microphone: readWav(bytes)[0], looped: null };
         const [microphone, looped] = readFloats(bytes, 2);
-        return { microphone, looped };
+        return { microphone, looped, clock: clockWindows(said) };
       };
     };
-    return { os, commands, start, fetch, exec, recordOnHost };
+    /** Many timestamp exchanges with the host; null where it cannot answer them. */
+    const clock = async () => {
+      if (os !== "linux") return null;
+      const child = spawn(args.cli, ["exec", "--host", args.host, "--", "python3", "-u", "-c", CLOCK_ECHO], { stdio: ["pipe", "pipe", "inherit"] });
+      cleanups.push(async () => child.kill());
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      const exchanges = [];
+      for (let i = 0; i < 300; i += 1) {
+        const sent = Number(process.hrtime.bigint());
+        child.stdin.write("\n");
+        const { value, done } = await bounded(lines.next(), "the host's clock to answer");
+        if (done) return null;
+        exchanges.push({ sent, theirs: Number(value), received: Number(process.hrtime.bigint()) });
+      }
+      child.stdin.end();
+      return clockOffset(exchanges);
+    };
+    return { os, commands, start, fetch, exec, recordOnHost, clock };
   };
 }
 
@@ -423,7 +428,9 @@ async function main() {
 
   // Latency pass: chirps go in, come back through the host, and are timed on one clock.
   const chirpPass = async (name, count) => {
-    const stopHost = args["same-graph"] ? null : await host.recordOnHost(name);
+    // On the testbed both methods run in the latency pass, so that one checks the other.
+    const stopHost = args["same-graph"] && name !== "latency" ? null : await host.recordOnHost(name);
+    const before = stopHost ? await host.clock() : null;
     const stop = await record(work, name, sources);
     if (name === "latency") {
       log(`links:\n${await run("pw-link", ["-l"])}`);
@@ -435,10 +442,19 @@ async function main() {
     const channels = await stop();
     log(`${name} levels dB: ${channels.map((samples) => db(rms(samples)).toFixed(1)).join(" ")}`);
     const [sent, returned, direct, bypass, looped] = channels;
-    const onHost = stopHost ? await stopHost() : { microphone: direct, looped };
-    return { name, count, from, until, sent, returned, direct, bypass, onHost };
+    const after = before ? await host.clock() : null;
+    const hostSide = stopHost ? await stopHost() : null;
+    const onHost = hostSide && !args["same-graph"] ? hostSide : { microphone: direct, looped };
+    const clocks = hostSide?.clock && before && after
+      ? oneWay({ said: chirpStarts(sent, count), heard: chirpStarts(hostSide.microphone, count), viewer: stop.clock, host: hostSide.clock, before, after })
+      : null;
+    return { name, count, from, until, sent, returned, direct, bypass, onHost, clocks };
   };
-  const stopLoopback = host.start(host.commands.loopback);
+  const startLoopback = async () => {
+    if (host.os === "linux") await host.exec(["sh", "-c", LINUX_WAIT_MIC]);
+    return host.start(host.commands.loopback);
+  };
+  const stopLoopback = await startLoopback();
   if (args["same-graph"]) {
     await graphReaches("the host loopback", async () => (await run("pw-link", ["-l"])).includes("ferryx_mic:"));
   }
@@ -496,7 +512,7 @@ async function main() {
     const onHost = stopHost ? await stopHost() : { microphone: channels[2] };
     return { stimulus, sent: channels[0], received: onHost.microphone, marks };
   };
-  const hostLoopback = args["netem-dev"] ? host.start(host.commands.loopback) : null;
+  const hostLoopback = args["netem-dev"] ? await startLoopback() : null;
   const lossy = !args["netem-dev"] ? null : await pass("impaired", async () => {
     const link = netem(args["netem-dev"]);
     cleanups.push(link.clear);
@@ -519,7 +535,7 @@ async function main() {
 
   const report = await viewer.finish();
   /** What one chirp pass measured, next to what the host reported meanwhile. */
-  const measure = ({ name, count, from, until, sent, returned, direct, bypass, onHost }) => {
+  const measure = ({ name, count, from, until, sent, returned, direct, bypass, onHost, clocks }) => {
     const during = (samples) => samples.filter(([at]) => at >= from && at <= until);
     const median = (values) => percentile(values, 0.5);
     const stats = during(report.mic.latency);
@@ -531,15 +547,18 @@ async function main() {
     // The harness's own loopback on the host: not part of anything a user hears.
     const loopbackMs = onHost.looped ? median(delaysMs(onHost.microphone, onHost.looped, count)) : null;
     const derived = roundTripUplinkMs(roundTrip, downstreamMs, loopbackMs);
-    const uplink = args["same-graph"] ? delaysMs(sent, direct, count) : derived;
+    // Without a shared clock the two-clock figure stands only if its uncertainty is small enough.
+    const verified = !args["same-graph"] && clocks?.verified === true;
+    const uplink = args["same-graph"] ? delaysMs(sent, direct, count) : verified ? clocks.values : derived;
+    const uncertaintyMs = verified ? round(clocks.uncertainty_ms) : 0;
     const p50 = median(uplink);
     const agreement = statsMs === null || p50 === null ? null : statsMs - p50;
     // On the host's own recording the chirps are located from the sent ones only on a shared clock.
     const holes = args["same-graph"] ? chirpHoles(sent, direct, count) : null;
     // The round trip less the reported downlink is only an upper bound: that report leaves out
     // 15 to 18 ms of the way back, so it cannot confirm the overlay to 10 ms.
-    const agrees = !args["same-graph"] ? null : agreement !== null && Math.abs(agreement) <= 10;
-    checks.push({ name, count, arrived: uplink.length, fault: sentFault(sent, count), holes, agrees });
+    const agrees = !args["same-graph"] && !verified ? null : agreement !== null && Math.abs(agreement) + uncertaintyMs <= 10;
+    checks.push({ name, count, arrived: uplink.length, fault: sentFault(sent, count), holes, agrees, uncertaintyMs });
     const edge = Math.min(10, Math.floor(uplink.length / 2));
     return {
       chirps_sent: count,
@@ -550,6 +569,14 @@ async function main() {
       stats_latency_ms: round(statsMs),
       stats_latency_delta_ms: round(agreement),
       stats_latency_agree: agrees,
+      latency_verified: agrees !== null,
+      latency_uncertainty_ms: uncertaintyMs,
+      two_clock: clocks && {
+        p50: round(clocks.p50), p95: round(clocks.p95), uncertainty_ms: round(clocks.uncertainty_ms), clock_ms: round(clocks.clock_ms),
+        viewer_recorder_ms: round(clocks.viewer_recorder_ms), host_recorder_ms: round(clocks.host_recorder_ms), drift_ppm: round(clocks.drift_ppm),
+        // Where the recording on one clock is the truth: how far the two methods are apart.
+        minus_direct_ms: args["same-graph"] ? round(clocks.p50 - p50) : null,
+      },
       // Medians: device to callback; framing, voice processing, codec and network; the host's
       // jitter buffer; and what only the recording sees (the sink's and recorder's own delay).
       stages_ms: {
@@ -594,8 +621,7 @@ async function main() {
     .map(([at, us, buffered]) => [at - clean.from, round(us / 1000), buffered]);
   return {
     host_os: host.os,
-    method: args["same-graph"] ? "direct-recording"
-      : "round-trip-upper-bound",
+    method: args["same-graph"] ? "direct-recording" : measured.latency_verified ? "two-clock" : "round-trip-upper-bound",
     // Signalling and the TCP stream stay on `signalling_route`; microphone datagrams leave it
     // once the media has moved to a direct UDP path.
     signalling_route: report.route,

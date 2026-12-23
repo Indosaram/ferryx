@@ -300,9 +300,18 @@ export function gapMs(sent, received) {
 export function impairedAudio(loss, spike) {
   let lead = 0;
   while (lead + RATE / 200 <= spike.sent.length && rms(spike.sent, lead, lead + RATE / 200) < 1e-3) lead += RATE / 200;
+  const marks = { spikeStart: spike.spikeStart - lead, spikeEnd: spike.spikeEnd - lead, bufferedMs: spike.bufferedMs };
   return {
     gap_ms_max: gapMs(loss.stimulus, loss.received),
-    ...recovery(spike.stimulus, spike.received, { spikeStart: spike.spikeStart - lead, spikeEnd: spike.spikeEnd - lead, bufferedMs: spike.bufferedMs }),
+    ...recovery(spike.stimulus, spike.received, marks),
+    // Everything a later recomputation from the saved recordings needs.
+    spike: {
+      recording_start_sample: spike.spikeStart,
+      recording_end_sample: spike.spikeEnd,
+      stimulus_start_sample: marks.spikeStart,
+      stimulus_end_sample: marks.spikeEnd,
+      buffered_ms: spike.bufferedMs ?? null,
+    },
   };
 }
 
@@ -364,9 +373,9 @@ export function verdict({ passes, speech, directPath, p50, p95, impaired }) {
       else if (impaired[name] > limit) failures.push(`impaired: ${name} ${impaired[name]} is over ${limit}`);
     }
   }
-  for (const { name, count, arrived, fault, holes, agrees } of passes) {
+  for (const { name, count, arrived, fault, holes, agrees, uncertaintyMs = 0 } of passes) {
     // false: the report is off. null: no shared clock, so it could not be checked at all.
-    if (name === "latency" && agrees === false) failures.push(`${name}: stats latency is more than 10 ms from the recording`);
+    if (name === "latency" && agrees === false) failures.push(`${name}: stats latency is more than 10 ms from the measurement, its uncertainty of ${uncertaintyMs} ms counted`);
     if (name === "latency" && agrees === null) failures.push(`${name}: stats latency was not checked, the two ends share no clock`);
     if (fault) failures.push(`${name}: testbed fault, ${fault}`);
     const percent = MIN_ARRIVED_PERCENT[name === "impaired" ? "impaired" : "clean"];
@@ -379,8 +388,10 @@ export function verdict({ passes, speech, directPath, p50, p95, impaired }) {
     failures.push(`speech arrived ${Math.round((speech.sentDb - speech.receivedDb) * 10) / 10} dB low`);
   }
   // A figure that was never measured meets nothing.
-  const met = p50 != null && p95 != null && p50 <= TARGET_MS.p50 && p95 <= TARGET_MS.p95;
+  // A measurement's uncertainty counts against the targets.
+  const unsure = passes.find(({ name }) => name === "latency")?.uncertaintyMs ?? 0;
+  const met = p50 != null && p95 != null && p50 + unsure <= TARGET_MS.p50 && p95 + unsure <= TARGET_MS.p95;
   const target = directPath ? { ...TARGET_MS, met } : null;
-  if (target && !target.met) failures.push(`latency target missed: p50 ${p50} ms, p95 ${p95} ms`);
+  if (target && !target.met) failures.push(`latency target missed: p50 ${p50} ms, p95 ${p95} ms${unsure ? `, uncertainty ${unsure} ms` : ""}`);
   return { failures, target };
 }
