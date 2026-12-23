@@ -158,11 +158,12 @@ export function readSelectedBot(): string | null {
 
 let memorySelection: string | null | undefined;
 
-const REMEMBERED_KEY = `${SUPERVISOR_BOT_STORAGE_KEY}.last`;
+// Read when used: the key is imported, and modules that mock storage keys load this one.
+const rememberedKey = () => `${SUPERVISOR_BOT_STORAGE_KEY}.last`;
 
 function rememberedBot(id: string): SupervisorBot | null {
   try {
-    const bot = JSON.parse(globalThis.localStorage?.getItem(REMEMBERED_KEY) ?? "null") as SupervisorBot | null;
+    const bot = JSON.parse(globalThis.localStorage?.getItem(rememberedKey()) ?? "null") as SupervisorBot | null;
     return bot?.id === id ? bot : null;
   } catch {
     return null;
@@ -171,7 +172,7 @@ function rememberedBot(id: string): SupervisorBot | null {
 
 function rememberBot(bot: SupervisorBot): void {
   try {
-    globalThis.localStorage?.setItem(REMEMBERED_KEY, JSON.stringify(bot));
+    globalThis.localStorage?.setItem(rememberedKey(), JSON.stringify(bot));
   } catch {
     // Storage the browser forbids: only the id of the choice is kept.
   }
