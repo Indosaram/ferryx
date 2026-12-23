@@ -66,6 +66,10 @@ describe("markdown file links", () => {
     expect(parseFileLinkHref("README.md:42")).toEqual({ path: "README.md", line: 42 });
     expect(parseFileLinkHref("Dockerfile:10")).toEqual({ path: "Dockerfile", line: 10 });
     expect(parseFileLinkHref(".zshrc:5")).toEqual({ path: ".zshrc", line: 5 });
+    expect(parseFileLinkHref(".env:12")).toEqual({ path: ".env", line: 12 });
+    expect(parseFileLinkHref(".gitignore:5")).toEqual({ path: ".gitignore", line: 5 });
+    expect(parseFileLinkHref(".dockerignore:3")).toEqual({ path: ".dockerignore", line: 3 });
+    expect(parseFileLinkHref(".editorconfig:8")).toEqual({ path: ".editorconfig", line: 8 });
     expect(parseFileLinkHref("C:\\repo\\src\\app.ts:42:3")).toEqual({ path: "C:\\repo\\src\\app.ts", line: 42 });
     expect(parseFileLinkHref("file:///Users/me/repo/src/app.ts#L42")).toEqual({ path: "/Users/me/repo/src/app.ts", line: 42 });
     expect(parseFileLinkHref("file://localhost/Users/me/repo/a.ts")).toEqual({ path: "/Users/me/repo/a.ts", line: undefined });
@@ -77,10 +81,17 @@ describe("markdown file links", () => {
 
     for (const rejected of [
       "file://evil.example/share/a.ts",
+      "file:////evil.example/share/a.ts",
+      "file:///\\\\evil.example\\share\\a.ts",
+      "\\\\evil.example\\share\\a.ts",
       "file:42",
       "file:README.md",
       "localhost:3000",
+      "localhost:3000/api",
       "127.0.0.1:8080",
+      "127.0.0.1:8080/health",
+      "example.com:8080",
+      "db.internal:5432",
       "callto:12345",
       "sip:100",
       "C:42",

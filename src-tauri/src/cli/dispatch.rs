@@ -1,0 +1,229 @@
+//! Command dispatch shared by the two executables, `ferryx` (`main.rs`) and `ferryx-cli`
+//! (`bin/cli.rs`). A command both offer is handled here only; each entry point keeps what it
+//! alone offers. `mcp` stays in the entry points because the name means a different server in
+//! each.
+//!
+//! Every function returns the exit code for the caller to exit with, or `None` when the
+//! arguments are not its own.
+
+use super::{
+    host_ref, parse_browser_adapter_cli, parse_browser_cli, parse_browser_controllers_cli,
+    parse_browser_driver_cli, parse_direct_trust_cli, parse_handover_from, parse_launch_mode,
+    parse_open_cli, parse_pair_cli, parse_remote_cli, print_browser_cli_error,
+    run_browser_adapter_cli, run_browser_cli, run_browser_cli_on_daemon, run_browser_cli_on_host,
+    run_browser_controllers_cli, run_browser_driver_on_host, run_daemon_crash_supervisor,
+    run_daemon_headless, run_daemon_supervisor, run_direct_trust_cli, run_open_cli, run_pair_cli,
+    run_rd_bridge_cli, run_remote_cli, LaunchMode, PairCliOutcome,
+};
+
+/// Which executable is running. Used only where a message names the program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Program {
+    App,
+    Cli,
+}
+
+/// Process setup and the modes other programs invoke. Call it before anything else in `main`.
+pub fn run_internal_mode(program: Program) -> Option<i32> {
+    // Before any TLS: rustls cannot infer a provider from this build's feature set, and the
+    // panic it raises on the first handshake killed the relay control socket on every retry.
+    crate::install_crypto_provider();
+    #[cfg(unix)]
+    if let Some(code) = crate::ssh::transport_unix::run_supervisor_mode() {
+        return Some(code);
+    }
+    // Compared as OS strings: a hook argument that is not UTF-8 must not panic here.
+    let mode = std::env::args_os().nth(1);
+    let is_mode = |name: &str| mode.as_deref().is_some_and(|arg| arg == name);
+    // Agent lifecycle hooks run this once per event, so it stays ahead of every other setup step
+    // and never fails: the reporter always exits 0.
+    if is_mode(super::agent_hook::AGENT_HOOK_SUBCOMMAND) {
+        return Some(super::agent_hook::run(std::env::args_os().skip(2)));
+    }
+    // Internal, like `agent-hook`: the managed git hooks ask it for the commit owner on every
+    // commit, so it runs before any other setup.
+    if is_mode(super::why::COMMIT_OWNER_SUBCOMMAND) {
+        let args: Vec<String> = std::env::args().collect();
+        return Some(super::why::run_commit_owner_cli(&args));
+    }
+    // Before anything opens many files: launchd gives a process a soft descriptor limit of 256,
+    // and a terminal daemon spends roughly three descriptors per live session, so the inherited
+    // default is exhausted after a few dozen sessions and the next spawn fails with EMFILE.
+    // Raising it here also propagates to the daemon the GUI spawns.
+    crate::raise_file_descriptor_limit();
+    if let Some(code) = crate::ssh::password::run_askpass() {
+        return Some(code);
+    }
+    // The remote desktop host used to be its own binary, which meant its own code signature and
+    // so its own Screen Recording grant on macOS. It runs here instead, so exactly one signed
+    // image ever asks for capture.
+    if is_mode("rd-host") {
+        return Some(run_rd_host(program));
+    }
+    if is_mode("rd-bridge") {
+        return Some(run_rd_bridge_cli());
+    }
+    None
+}
+
+#[cfg(feature = "remote-desktop")]
+fn run_rd_host(program: Program) -> i32 {
+    let name = match program {
+        Program::App => "ferryx",
+        Program::Cli => "ferryx-cli",
+    };
+    match crate::rd_host::run(std::env::args_os().skip(2)) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{name} rd-host: {error:#}");
+            1
+        }
+    }
+}
+
+#[cfg(not(feature = "remote-desktop"))]
+fn run_rd_host(_program: Program) -> i32 {
+    eprintln!("RD_HOST_FEATURE_NOT_COMPILED: rd-host requires the remote-desktop feature");
+    2
+}
+
+/// The commands both executables offer, with the same parsers, output and exit codes.
+pub fn run_shared_command(args: &[String]) -> Option<i32> {
+    let code = match args.get(1)?.as_str() {
+        "ask" => super::ask::run_ask_cli(args),
+        super::why::WHY_SUBCOMMAND => super::why::run_why_cli(args),
+        super::run_window::RUN_SUBCOMMAND => super::run_window::run_window_cli(args),
+        "hub" => crate::hub_runtime::run_hub_cli(args),
+        "open" => run_open(args),
+        "browser" => run_browser(args),
+        "pair" => run_pair(args),
+        "direct-trust" => {
+            exit_code_or_one(parse_direct_trust_cli(args).and_then(run_direct_trust_cli))
+        }
+        "remote" => exit_code_or_one(parse_remote_cli(args).and_then(run_remote_cli)),
+        // Collects crash evidence only: it never starts, stops or signals a daemon, so it cannot
+        // disturb live PTY sessions.
+        "daemon" if args.get(2).is_some_and(|arg| arg == "crash-report") => {
+            super::crash_report::run_daemon_cli(args)
+        }
+        _ => return None,
+    };
+    Some(code)
+}
+
+fn exit_code_or_one<E: std::fmt::Display>(outcome: Result<(), E>) -> i32 {
+    match outcome {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
+fn run_open(args: &[String]) -> i32 {
+    let outcome = std::env::current_dir()
+        .map_err(|e| format!("failed to determine current directory: {e}"))
+        .and_then(|cwd| parse_open_cli(args, &cwd))
+        .and_then(run_open_cli);
+    match outcome {
+        Ok(()) => 0,
+        Err(error) => {
+            print_browser_cli_error("OPEN_CLI_FAILED", error);
+            2
+        }
+    }
+}
+
+fn run_pair(args: &[String]) -> i32 {
+    match parse_pair_cli(args).and_then(run_pair_cli) {
+        Ok(PairCliOutcome::Done) => 0,
+        Ok(PairCliOutcome::AccountLoginRequired) => {
+            eprintln!(
+                "ACCOUNT_LOGIN_REQUIRED: PIN issuance was retired. Sign in to the Ferryx account on the \
+                 desktop, issue an enrollment code, and run `ferryx-cli account enroll --code <code>` \
+                 on the machine that should join. The enrollment code expires 10 minutes after issue."
+            );
+            2
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
+fn run_browser(args: &[String]) -> i32 {
+    // `ferryx-cli <host> browser ...` arrives here with `--host <id>` right after `browser`.
+    // A browser command on a host goes through the daemon, not the local browser socket.
+    let mut browser_args = args.to_vec();
+    if let Some(host) = host_ref::take_host_flag(&mut browser_args) {
+        let invalid = |message| host_ref::HostRefusal {
+            code: "BROWSER_CLI_INVALID",
+            message,
+        };
+        return refusal_exit(match parse_browser_driver_cli(&browser_args) {
+            Some(parsed) => parsed
+                .map_err(invalid)
+                .and_then(|driver| run_browser_driver_on_host(&host, driver)),
+            None => parse_browser_cli(&browser_args)
+                .map_err(invalid)
+                .and_then(|command| run_browser_cli_on_host(&host, command)),
+        });
+    }
+    let outcome = if let Some(parsed) = parse_browser_controllers_cli(args) {
+        parsed.and_then(run_browser_controllers_cli)
+    } else if let Some(parsed) = parse_browser_adapter_cli(args) {
+        parsed.and_then(run_browser_adapter_cli)
+    } else {
+        match parse_browser_cli(args) {
+            // A daemon-owned headless tab is served by the daemon, not the desktop app's
+            // browser socket, so it answers while no desktop app runs.
+            Ok(command) if super::is_headless_browser_command(&command) => {
+                return refusal_exit(run_browser_cli_on_daemon(command));
+            }
+            parsed => parsed.and_then(run_browser_cli),
+        }
+    };
+    match outcome {
+        Ok(()) => 0,
+        Err(error) => {
+            print_browser_cli_error("BROWSER_CLI_INVALID_OR_UNAVAILABLE", error);
+            2
+        }
+    }
+}
+
+fn refusal_exit(outcome: Result<(), host_ref::HostRefusal>) -> i32 {
+    match outcome {
+        Ok(()) => 0,
+        Err(refusal) => {
+            print_browser_cli_error(refusal.code, refusal.message);
+            host_ref::EXIT_REFUSED
+        }
+    }
+}
+
+/// The daemon and its supervisors. `None` means [`LaunchMode::Gui`]: the app opens its window
+/// and the CLI prints its usage.
+pub fn run_launch_mode(args: &[String]) -> Option<i32> {
+    match parse_launch_mode(args) {
+        LaunchMode::Gui => None,
+        LaunchMode::Daemon => {
+            if let Some(code) = crate::daemon::pid1_init::run_if_pid1() {
+                return Some(code);
+            }
+            let outcome = parse_handover_from(args)
+                .and_then(|from| run_daemon_headless(from).map_err(|e| e.to_string()));
+            Some(match outcome {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("Ferryx daemon error: {error}");
+                    1
+                }
+            })
+        }
+        LaunchMode::DaemonSupervisor => Some(run_daemon_supervisor(args)),
+        LaunchMode::DaemonCrashSupervisor => Some(run_daemon_crash_supervisor(args)),
+    }
+}

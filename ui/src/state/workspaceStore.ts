@@ -35,7 +35,7 @@ import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { listedProjects } from "../lib/effectiveProjects";
-import { startSshRecovery } from "../lib/sshRecovery";
+import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "../lib/sshRecovery";
 import { spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
@@ -105,10 +105,10 @@ import { formatRecoveryKey, RecoveryScheduler, type AuthorityCorrectionReceipt, 
 const LAST_TAB_EXIT_TIMEOUT_MS = 5_000;
 /** The block reasons `retry_owned` can report from a paired owner, verbatim from the daemon. */
 const PAIRED_BLOCK_REASONS = [
-  "SESSION_EXPIRED", "CONTROL_CONFLICT", "STALE_GENERATION", "PAIRED_HOST_STALE_GENERATION",
-  "PAIRED_HOST_UNAUTHORIZED", "UNAUTHORIZED", "PERMISSION_DENIED", "PAIRED_HOST_WRONG_MACHINE",
-  "PAIRED_HOST_INVALID_RESPONSE", "PAIRED_HOST_MIGRATION_PENDING", "UNSUPPORTED_PROTOCOL",
-  "PAIRED_PROXY_BLOCKED",
+  "SESSION_EXPIRED", "SESSION_NOT_FOUND", "STALE_EPOCH", "CONTROL_CONFLICT", "STALE_GENERATION",
+  "PAIRED_HOST_STALE_GENERATION", "PAIRED_HOST_UNAUTHORIZED", "UNAUTHORIZED", "PERMISSION_DENIED",
+  "PAIRED_HOST_WRONG_MACHINE", "PAIRED_HOST_INVALID_RESPONSE", "PAIRED_HOST_MIGRATION_PENDING",
+  "UNSUPPORTED_PROTOCOL", "PAIRED_PROXY_BLOCKED",
 ] as const;
 /** A block reason this build can name itself. */
 export type KnownLocalRecoveryBlockReason = "identity_conflict" | (typeof PAIRED_BLOCK_REASONS)[number];
@@ -1077,6 +1077,7 @@ export type WorkspaceAction =
   | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
   /** The owning daemon confirmed this exact remote backend gone (paired affirmative exit/expiry). */
   | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string }
+  | { type: "REMOTE_SESSION_EXITED"; sessionId: string; backendSessionId: string }
   | {
       type: "SET_RECONNECT_LIFECYCLE";
       sessionId: string;
@@ -2264,6 +2265,7 @@ function useWorkspaceStoreCore({
       dispatch,
       onError: error => console.error("SSH session reconciliation failed:", error),
       rearms: sshRearmsRef.current,
+      slowProbeIntervalMs: SSH_PAUSED_PROBE_INTERVAL_MS,
     });
     sshRecoveryRef.current = recovery;
     void recovery.ready.catch(error => console.error("SSH status subscription failed:", error));
@@ -5635,10 +5637,17 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         const epochChanged = daemonEpoch != null && daemonEpoch !== session.daemonEpoch;
         const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
         const clearsPause = action.status.state === "connected" && session.remoteAutoRetryPaused === true;
+        const clearsRecovery = action.status.state === "connected" && (
+          session.recoveryState != null
+          || session.backendUnavailableReason != null
+          || (session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle")
+          || session.reconnectError != null
+        );
         // A repeated status must keep the state identity, or every repeat invalidates the
         // sidebar summaries of every mounted and parked workspace.
         if (!epochChanged
           && !clearsPause
+          && !clearsRecovery
           && session.remoteConnectionState === action.status.state
           && session.remoteGeneration === action.status.generation
           && sameData(session.remoteFailure ?? null, action.status.failure ?? null)
@@ -5653,6 +5662,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
           lifecycle,
+          ...(action.status.state === "connected" && session.recoveryState != null ? { recoveryState: null } : {}),
+          ...(action.status.state === "connected" && session.backendUnavailableReason != null ? { backendUnavailableReason: null } : {}),
+          ...(action.status.state === "connected" && session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle" ? { reconnectLifecycle: "idle" as const } : {}),
+          ...(action.status.state === "connected" && session.reconnectError != null ? { reconnectError: null } : {}),
           ...(daemonEpoch != null ? { daemonEpoch } : {}),
           ...(epochChanged ? { lastOutputSequence: null } : {}),
         };
@@ -5678,6 +5691,30 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return settleActivityForDeadSessions({ ...state, sessions: {
         ...state.sessions, [session.id]: remoteSessionGone(session, session.remoteFailure ?? null),
       } }, [session.id]);
+    }
+    case "REMOTE_SESSION_EXITED": {
+      const session = state.sessions[action.sessionId];
+      if (!session || session.backendSessionId !== action.backendSessionId ||
+          (!isPairedWorkspaceId(session.workspaceId) && !isRemoteWorkspaceId(session.workspaceId))) return state;
+      return settleActivityForDeadSessions({
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [session.id]: {
+            ...session,
+            lifecycle: "exited",
+            backendSessionId: null,
+            ...retainedLastBackendSessionId(session),
+            backendUnavailableReason: null,
+            remoteConnectionState: "expired",
+            remoteFailure: null,
+            remoteReplayGap: null,
+            recoveryState: null,
+            reconnectLifecycle: "idle",
+            reconnectError: null,
+          },
+        },
+      }, [session.id]);
     }
     case "LOCAL_SESSIONS_RECONCILED": {
       let changed = false;
@@ -6019,6 +6056,17 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "SET_RECONNECT_LIFECYCLE": {
       const session = state.sessions[action.sessionId];
       if (!session) return state;
+      // Never let a trailing background auto-resume attempt overwrite an already-live session
+      // with "validating" or "failed" (e.g. AGENT_RESUME_INVALID from a race with another layer).
+      if (
+        action.lifecycle !== "idle" &&
+        session.backendSessionId &&
+        !isStandbyBackendSessionId(session.backendSessionId) &&
+        session.lifecycle === "running" &&
+        session.recoveryState == null
+      ) {
+        return state;
+      }
       return {
         ...state,
         sessions: {

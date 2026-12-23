@@ -47,4 +47,18 @@ describe("commandPalette MRU store", () => {
     expect(loadPaletteMru()).toEqual([]);
     unsub();
   });
+
+  it("returns a referentially stable empty snapshot when storage is absent or throws", () => {
+    const a = loadPaletteMru(null);
+    const b = loadPaletteMru(null);
+    expect(Object.is(a, b)).toBe(true);
+
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error("SecurityError");
+      },
+    } as unknown as Storage;
+    const c = loadPaletteMru(throwingStorage);
+    expect(Object.is(a, c)).toBe(true);
+  });
 });

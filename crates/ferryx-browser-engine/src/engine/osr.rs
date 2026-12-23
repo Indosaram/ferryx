@@ -1088,8 +1088,12 @@ wrap_render_handler! {
 
 thread_local! {
     static NEXT_CONTEXT_MENU_ID: Cell<u64> = const { Cell::new(1) };
-    static PENDING_CONTEXT_MENUS: RefCell<HashMap<u64, (String, RunContextMenuCallback)>> =
-        RefCell::new(HashMap::new());
+    static PENDING_CONTEXT_MENUS: RefCell<
+        HashMap<u64, (String, RunContextMenuCallback, std::collections::HashSet<i32>)>,
+    > = RefCell::new(HashMap::new());
+    /// Count of superseded menus per tab whose async `on_context_menu_dismissed` from CEF
+    /// has not yet arrived, so cancelling menu #1 for menu #2 never evicts menu #2.
+    static SUPERSEDED_DISMISSALS: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
 }
 
 /// Strips Chromium mnemonic ampersands (`&Copy` -> `Copy`) while preserving escaped `&&` -> `&`.
@@ -1123,6 +1127,7 @@ fn serialize_menu_model(
     model: &MenuModel,
     depth: usize,
     total_items: &mut usize,
+    allowed_command_ids: &mut std::collections::HashSet<i32>,
 ) -> Vec<serde_json::Value> {
     let count = model.count();
     let mut out = Vec::with_capacity(count.min(MAX_CONTEXT_MENU_ITEMS));
@@ -1146,8 +1151,10 @@ fn serialize_menu_model(
                 continue;
             }
             if let Some(sub) = model.sub_menu_at(idx) {
-                let children = serialize_menu_model(&sub, depth + 1, total_items);
+                let mut sub_allowed = std::collections::HashSet::new();
+                let children = serialize_menu_model(&sub, depth + 1, total_items, &mut sub_allowed);
                 if has_clickable_item(&children) {
+                    allowed_command_ids.extend(sub_allowed);
                     out.push(serde_json::json!({
                         "kind": "submenu",
                         "label": label,
@@ -1164,6 +1171,9 @@ fn serialize_menu_model(
             *total_items += 1;
             let command_id = model.command_id_at(idx);
             let enabled = model.is_enabled_at(idx) != 0;
+            if enabled {
+                allowed_command_ids.insert(command_id);
+            }
             let mut item = serde_json::json!({
                 "kind": "item",
                 "id": command_id.to_string(),
@@ -1180,31 +1190,38 @@ fn serialize_menu_model(
 }
 
 fn has_clickable_item(entries: &[serde_json::Value]) -> bool {
-    entries.iter().any(|entry| match entry.get("kind").and_then(|v| v.as_str()) {
-        Some("item") => true,
-        Some("submenu") => entry
-            .get("items")
-            .and_then(|v| v.as_array())
-            .is_some_and(|children| has_clickable_item(children)),
-        _ => false,
-    })
+    entries
+        .iter()
+        .any(|entry| match entry.get("kind").and_then(|v| v.as_str()) {
+            Some("item") => true,
+            Some("submenu") => entry
+                .get("items")
+                .and_then(|v| v.as_array())
+                .is_some_and(|children| has_clickable_item(children)),
+            _ => false,
+        })
 }
 
-fn cancel_pending_context_menus(tab: &str) {
+fn cancel_pending_context_menus(tab: &str, expect_superseding_dismissal: bool) {
     let cancelled = PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
         let stale: Vec<u64> = pending
             .iter()
-            .filter(|(_, (owner, _))| owner == tab)
+            .filter(|(_, (owner, _, _))| owner == tab)
             .map(|(id, _)| *id)
             .collect();
         let mut out = Vec::with_capacity(stale.len());
         for id in stale {
-            if let Some((_, cb)) = pending.remove(&id) {
+            if let Some((_, cb, _)) = pending.remove(&id) {
                 out.push(cb);
             }
         }
         out
     });
+    if expect_superseding_dismissal && !cancelled.is_empty() {
+        SUPERSEDED_DISMISSALS.with_borrow_mut(|map| {
+            *map.entry(tab.to_string()).or_insert(0) += cancelled.len();
+        });
+    }
     for cb in cancelled {
         cb.cancel();
     }
@@ -1212,41 +1229,66 @@ fn cancel_pending_context_menus(tab: &str) {
 
 /// Drops pending callbacks for a tab without calling `cancel()` (used when CEF already dismissed).
 fn drop_pending_context_menus(tab: &str) {
+    let ignored = SUPERSEDED_DISMISSALS.with_borrow_mut(|map| {
+        if let Some(count) = map.get_mut(tab)
+            && *count > 0
+        {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(tab);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if ignored {
+        return;
+    }
     PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
-        pending.retain(|_, (owner, _)| owner != tab);
+        pending.retain(|_, (owner, _, _)| owner != tab);
     });
 }
 
 /// Cancels any pending OSR context menu held for `tab` when Ferryx closes the tab.
 pub fn forget_tab(tab: &str) {
-    cancel_pending_context_menus(tab);
+    SUPERSEDED_DISMISSALS.with_borrow_mut(|map| {
+        map.remove(tab);
+    });
+    cancel_pending_context_menus(tab, false);
 }
 
 /// Cancels every pending OSR context menu before engine shutdown so no CEF callbacks leak.
 pub fn cancel_all_context_menus() {
+    SUPERSEDED_DISMISSALS.with_borrow_mut(|map| map.clear());
     let cancelled: Vec<RunContextMenuCallback> = PENDING_CONTEXT_MENUS
-        .with_borrow_mut(|pending| pending.drain().map(|(_, (_, cb))| cb).collect());
+        .with_borrow_mut(|pending| pending.drain().map(|(_, (_, cb, _))| cb).collect());
     for cb in cancelled {
         cb.cancel();
     }
 }
 
-/// Completes or cancels a pending off-screen context menu callback.
+/// Completes or cancels a pending off-screen context menu callback, validating `command_id`
+/// against the enabled items serialized for that menu.
 pub fn select_context_menu(tab: &str, request_id: u64, command_id: Option<i32>) {
-    let callback = PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
+    let entry = PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
         let matches = pending
             .get(&request_id)
-            .is_some_and(|(owner, _)| owner == tab);
+            .is_some_and(|(owner, _, _)| owner == tab);
         if matches {
-            pending.remove(&request_id).map(|(_, cb)| cb)
+            pending
+                .remove(&request_id)
+                .map(|(_, cb, allowed)| (cb, allowed))
         } else {
             None
         }
     });
-    let Some(callback) = callback else { return };
+    let Some((callback, allowed_ids)) = entry else {
+        return;
+    };
     match command_id {
-        Some(id) => callback.cont(id, EventFlags::default()),
-        None => callback.cancel(),
+        Some(id) if allowed_ids.contains(&id) => callback.cont(id, EventFlags::default()),
+        _ => callback.cancel(),
     }
 }
 
@@ -1271,7 +1313,8 @@ wrap_context_menu_handler! {
                 return 0;
             };
             let mut total_items = 0;
-            let items = serialize_menu_model(model, 0, &mut total_items);
+            let mut allowed_command_ids = std::collections::HashSet::new();
+            let items = serialize_menu_model(model, 0, &mut total_items, &mut allowed_command_ids);
             if !has_clickable_item(&items) {
                 callback.cancel();
                 return 1;
@@ -1289,9 +1332,9 @@ wrap_context_menu_handler! {
                 cell.set(id.wrapping_add(1).max(1));
                 id
             });
-            cancel_pending_context_menus(&tab);
+            cancel_pending_context_menus(&tab, true);
             PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
-                pending.insert(request_id, (tab.clone(), callback.clone()));
+                pending.insert(request_id, (tab.clone(), callback.clone(), allowed_command_ids));
             });
             emit(Event::OsrContextMenu {
                 tab,
@@ -1405,7 +1448,10 @@ mod tests {
     fn mnemonic_ampersands_are_stripped_while_escaped_ampersands_stay() {
         assert_eq!(strip_mnemonic_ampersands("&Copy"), "Copy");
         assert_eq!(strip_mnemonic_ampersands("Save &As..."), "Save As...");
-        assert_eq!(strip_mnemonic_ampersands("Find && Replace"), "Find & Replace");
+        assert_eq!(
+            strip_mnemonic_ampersands("Find && Replace"),
+            "Find & Replace"
+        );
         assert_eq!(strip_mnemonic_ampersands("Cut"), "Cut");
     }
 }

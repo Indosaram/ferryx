@@ -7,6 +7,7 @@ import { publishMailPaletteBridge } from "../lib/commandPalette/mailBridge";
 import { clearPaletteMru, loadPaletteMru, recordPaletteMru } from "../lib/commandPalette/mru";
 import type { RegisteredProject } from "../lib/tauri";
 import type { Worktree } from "../lib/types";
+import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { browserStore } from "../state/browserStore";
 import { remoteHostStore } from "../state/remoteHostStore";
 import type { WorkspaceActivitySource, WorkspaceState } from "../state/workspaceStore";
@@ -257,14 +258,114 @@ describe("DesktopCommandPalette", () => {
     expect(onOpenMail).toHaveBeenCalledOnce();
     expect(mailCompose).toHaveBeenCalledOnce();
 
-    // 7. Tab sub-actions -> inline Rename prompt
+    // 7. Tab sub-actions -> inline Rename prompt (cross-platform Mod+.)
+    const isMac = isMacShortcutPlatform();
     fireEvent.change(input, { target: { value: "claude-agent" } });
-    fireEvent.keyDown(input, { key: ".", metaKey: true });
+    fireEvent.keyDown(input, { key: ".", metaKey: isMac, ctrlKey: !isMac });
     const renameBtn = within(dialog).getByRole("button", { name: /Rename tab/i });
     fireEvent.click(renameBtn);
     const renameInput = within(dialog).getByRole("textbox", { name: "Rename tab" });
     fireEvent.change(renameInput, { target: { value: "Review PR" } });
     fireEvent.keyDown(renameInput, { key: "Enter" });
     expect(onRenameTab).toHaveBeenCalledWith("tab-2", "Review PR");
+  });
+
+  it("does not focus a hidden Maho browser webview when dismissed outside Browser mode", async () => {
+    const browserTauri = await import("../lib/browserTauri");
+    const focusBrowserSpy = vi.mocked(browserTauri.focusBrowser);
+    focusBrowserSpy.mockClear();
+    browserStore.upsertTab({
+      browserId: "b-hidden",
+      url: "https://example.com",
+      title: "Hidden Browser Tab",
+      spaceId: "space-default",
+    });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+
+    const state = makeWorkspaceState();
+    const { rerender } = render(
+      <DesktopCommandPalette
+        open={true}
+        activityMode="worktrees"
+        projects={[activeProject]}
+        activeProject={activeProject}
+        state={state}
+        inactiveProjectWorktrees={{}}
+        activity={stubActivity}
+        inboxItems={[]}
+        onSelectProject={vi.fn()}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSelectActivityMode={vi.fn()}
+        onFocusInboxItem={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    rerender(
+      <DesktopCommandPalette
+        open={false}
+        activityMode="worktrees"
+        projects={[activeProject]}
+        activeProject={activeProject}
+        state={state}
+        inactiveProjectWorktrees={{}}
+        activity={stubActivity}
+        inboxItems={[]}
+        onSelectProject={vi.fn()}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSelectActivityMode={vi.fn()}
+        onFocusInboxItem={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(focusBrowserSpy).not.toHaveBeenCalled();
+    hasFocusSpy.mockRestore();
+  });
+
+  it("passes explicit target worktree and tabId on New terminal tab and Restart pane sub-actions", () => {
+    const isMac = isMacShortcutPlatform();
+    const state = makeWorkspaceState();
+    const onAddTerminalTab = vi.fn();
+    const onRestartPane = vi.fn();
+
+    render(
+      <DesktopCommandPalette
+        open={true}
+        activityMode="mail"
+        projects={[activeProject]}
+        activeProject={activeProject}
+        state={state}
+        inactiveProjectWorktrees={{}}
+        activity={stubActivity}
+        inboxItems={[]}
+        onSelectProject={vi.fn()}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSelectActivityMode={vi.fn()}
+        onFocusInboxItem={vi.fn()}
+        onAddTerminalTab={onAddTerminalTab}
+        onRestartPane={onRestartPane}
+        onOpenSettings={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Command palette" });
+    const input = within(dialog).getByRole("combobox");
+    fireEvent.change(input, { target: { value: "fix-palette" } });
+    fireEvent.keyDown(input, { key: ".", metaKey: isMac, ctrlKey: !isMac });
+    fireEvent.click(within(dialog).getByRole("button", { name: /New terminal tab/i }));
+    expect(onAddTerminalTab).toHaveBeenCalledWith(undefined, wtFeature);
+
+    // Pop back out of Actions mode since the test keeps `open={true}` after `onClose`.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Back to commands" }));
+    fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "claude-agent" } });
+    fireEvent.keyDown(within(dialog).getByRole("combobox"), { key: ".", metaKey: isMac, ctrlKey: !isMac });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Restart pane/i }));
+    expect(onRestartPane).toHaveBeenCalledWith("tab-2");
   });
 });

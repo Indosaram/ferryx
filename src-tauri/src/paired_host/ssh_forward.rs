@@ -20,9 +20,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-#[cfg(test)]
-use std::sync::Arc;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 #[cfg(test)]
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -31,6 +29,10 @@ use tokio::process::Command;
 
 pub const SSH_FORWARD_PROBE_BUDGET: Duration = Duration::from_secs(4);
 const MAX_SSH_CANDIDATES: usize = 2;
+/// Maximum concurrent `ssh -W` forward streams per host+port so a burst of attach retries
+/// cannot saturate SSH masters or spawn unbounded `ssh` subprocesses.
+const MAX_CONCURRENT_SSH_FORWARDS_PER_HOST: usize = 16;
+const SSH_FORWARD_PERMIT_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ForwardKey {
@@ -180,14 +182,25 @@ pub fn forward_gateway_port(machine_id: &str, published_origins: &[PublishedOrig
 }
 
 pub fn record_verified_origin(origin: &str, machine_id: &str) {
-    let ssh_host_id = STATE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .origin_to_ssh
-        .get(origin)
-        .cloned();
+    let (ssh_host_id, cached_host) = {
+        let state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+        let ssh_host_id = state.origin_to_ssh.get(origin).cloned();
+        let cached_host = ssh_host_id.as_ref().and_then(|id| {
+            state
+                .cached_hosts
+                .as_ref()
+                .and_then(|cache| cache.hosts.iter().find(|h| &h.id == id).cloned())
+        });
+        (ssh_host_id, cached_host)
+    };
     if let Some(ssh_host_id) = ssh_host_id {
         record_verified_link(&ssh_host_id, machine_id);
+        #[cfg(not(test))]
+        if let Some(host) = cached_host {
+            crate::ssh::daemon_route::trigger_helper_drain(&host);
+        }
+        #[cfg(test)]
+        let _ = cached_host;
     }
 }
 
@@ -496,7 +509,30 @@ async fn load_hosts_snapshot() -> Vec<SshHost> {
     .unwrap_or_default()
 }
 
-async fn pump_stdio_forward(mut tcp: tokio::net::TcpStream, host: SshHost, remote_port: u16) {
+async fn acquire_forward_permit(
+    permits: &Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(wait, Arc::clone(permits).acquire_owned())
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
+
+async fn pump_stdio_forward(
+    mut tcp: tokio::net::TcpStream,
+    host: SshHost,
+    remote_port: u16,
+    permits: Arc<tokio::sync::Semaphore>,
+) {
+    let Some(_permit) = acquire_forward_permit(&permits, SSH_FORWARD_PERMIT_WAIT).await else {
+        tracing::warn!(
+            host_id = %host.id,
+            remote_port,
+            "dropping ssh -W forward: per-host concurrent stream cap reached"
+        );
+        return;
+    };
     let program = crate::ssh::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_owned());
     // Held for the whole stream: the lease is what keeps this master counted as active, so the
     // idle reaper cannot close the socket while bytes are still flowing through it.
@@ -520,6 +556,7 @@ async fn pump_stdio_forward(mut tcp: tokio::net::TcpStream, host: SshHost, remot
     let (Some(mut child_in), Some(mut child_out)) = (child.stdin.take(), child.stdout.take())
     else {
         let _ = child.kill().await;
+        let _ = child.wait().await;
         return;
     };
     let (mut tcp_rx, mut tcp_tx) = tcp.split();
@@ -530,6 +567,7 @@ async fn pump_stdio_forward(mut tcp: tokio::net::TcpStream, host: SshHost, remot
         r = from_ssh => r,
     };
     let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 pub async fn ensure_forward_origin(host: &SshHost, remote_port: u16) -> Option<String> {
@@ -584,12 +622,20 @@ async fn serve_forward(
 ) {
     let bound = &listener;
     let served = &host;
+    let permits = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_SSH_FORWARDS_PER_HOST,
+    ));
     super::socket_forward::accept_until_closed(
         "ssh",
         move || async move { bound.accept().await.map(|(tcp, _)| tcp) },
         move |tcp: tokio::net::TcpStream| {
             let _ = tcp.set_nodelay(true);
-            tokio::spawn(pump_stdio_forward(tcp, served.clone(), remote_port));
+            tokio::spawn(pump_stdio_forward(
+                tcp,
+                served.clone(),
+                remote_port,
+                Arc::clone(&permits),
+            ));
         },
     )
     .await;

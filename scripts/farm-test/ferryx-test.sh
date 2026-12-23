@@ -55,7 +55,6 @@ case "$BF_CMD" in *voice-processing* | *src-tauri*) ensure_voice_build_tools ;; 
 if [ "$(os)" = windows ] && [ -x /c/Strawberry/perl/bin/perl.exe ]; then
   export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
 fi
-ensure_sccache
 [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
 if [ "$(os)" = linux ] || [ "$(os)" = windows ]; then
   # Multi-GB staticlib/cdylib outputs overflow the runner disk; tests need only the rlib.

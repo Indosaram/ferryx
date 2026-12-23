@@ -1312,10 +1312,24 @@ impl RawLog {
     }
 
     fn header_at(&self, offset: u64) -> Result<(RawHeader, usize), RawLogError> {
-        let phys = (offset % self.ring_capacity() as u64) as usize;
-        // SAFETY: the caller holds the writer role, so nobody overwrites these bytes.
+        let ring_cap = self.ring_capacity();
+        if ring_cap == 0 || ring_cap > self.capacity() {
+            return Err(RawLogError::Corrupt("ring capacity exceeds mapped region"));
+        }
+        let phys = (offset % ring_cap as u64) as usize;
+        if phys
+            .checked_add(RECORD_HEADER_LEN)
+            .is_none_or(|end| end > ring_cap)
+        {
+            return Err(RawLogError::Corrupt("record header crosses ring boundary"));
+        }
+        // SAFETY: the caller holds the writer role and `[phys..phys + RECORD_HEADER_LEN]` is
+        // checked to lie within `ring_cap <= self.capacity()` (the mapped data length).
         let header = RawHeader::parse(unsafe { self.shared.region.slice(phys, RECORD_HEADER_LEN) });
         let size = header.size(self.capacity())?;
+        if phys.checked_add(size).is_none_or(|end| end > ring_cap) {
+            return Err(RawLogError::Corrupt("record crosses ring boundary"));
+        }
         Ok((header, size))
     }
 
@@ -1324,8 +1338,31 @@ impl RawLog {
     /// offset it last saw), and a tail resting just past the padding would report a gap to that
     /// reader although no record it needed was lost.
     fn evict_to(&self, target: u64) -> Result<(usize, usize), RawLogError> {
+        self.evict_to_observing(target, |_| {})
+    }
+
+    fn evict_to_observing(
+        &self,
+        target: u64,
+        mut on_evict: impl FnMut(&[u8]),
+    ) -> Result<(usize, usize), RawLogError> {
+        let old_tail = self.h().tail_offset.load(Ordering::Relaxed);
         let (tail, records, bytes) = self.eviction(target)?;
-        if tail != self.h().tail_offset.load(Ordering::Relaxed) {
+        if tail != old_tail {
+            let ring_cap = self.ring_capacity() as u64;
+            let mut cursor = old_tail;
+            while cursor < tail {
+                let (header, size) = self.header_at(cursor)?;
+                if header.flags & RECORD_PADDING == 0 {
+                    let phys = (cursor % ring_cap) as usize;
+                    let payload_start = phys + RECORD_HEADER_LEN + meta_len(header.flags);
+                    // SAFETY: the caller holds the writer role; non-padding records never wrap
+                    // across the ring boundary, so `[payload_start..+len]` lies in the mapped ring.
+                    let payload = unsafe { self.shared.region.slice(payload_start, header.len) };
+                    on_evict(payload);
+                }
+                cursor += size as u64;
+            }
             self.set_tail(tail);
         }
         Ok((records, bytes))
@@ -1399,13 +1436,30 @@ impl RawLog {
     /// Drops the oldest record (and any padding before it). Used by a ring with a byte budget
     /// smaller than its capacity, such as the daemon hub's recovery window.
     pub fn pop_oldest(&mut self) -> Result<Option<Evicted>, RawLogError> {
+        self.pop_oldest_observing(|_| {})
+    }
+
+    /// Like [`Self::pop_oldest`], invoking `on_evict` with the dropped record's payload bytes
+    /// before moving the tail.
+    pub fn pop_oldest_observing(
+        &mut self,
+        mut on_evict: impl FnMut(&[u8]),
+    ) -> Result<Option<Evicted>, RawLogError> {
+        let _lock = self.lock_writer();
         self.check()?;
         let write_offset = self.h().write_offset.load(Ordering::Relaxed);
         let mut tail = self.h().tail_offset.load(Ordering::Relaxed);
+        let ring_cap = self.ring_capacity() as u64;
         while tail < write_offset {
             let (header, size) = self.header_at(tail)?;
+            let record_offset = tail;
             tail += size as u64;
             if header.flags & RECORD_PADDING == 0 {
+                let phys = (record_offset % ring_cap) as usize;
+                let payload_start = phys + RECORD_HEADER_LEN + meta_len(header.flags);
+                // SAFETY: `&mut self` owns the writer role and non-padding records never wrap.
+                let payload = unsafe { self.shared.region.slice(payload_start, header.len) };
+                on_evict(payload);
                 self.set_tail(tail);
                 return Ok(Some(Evicted {
                     seq: header.seq,
@@ -1421,7 +1475,18 @@ impl RawLog {
 
     /// Appends one record.
     pub fn append(&mut self, meta: &RecordMeta, payload: &[u8]) -> Result<Appended, RawLogError> {
-        let mut slot = self.begin_record(meta, payload.len())?;
+        self.append_observing(meta, payload, |_| {})
+    }
+
+    /// Like [`Self::append`], invoking `on_evict` in stream order for every record dropped to make
+    /// room in the ring.
+    pub fn append_observing(
+        &mut self,
+        meta: &RecordMeta,
+        payload: &[u8],
+        on_evict: impl FnMut(&[u8]),
+    ) -> Result<Appended, RawLogError> {
+        let mut slot = self.begin_record_observing(meta, payload.len(), on_evict)?;
         slot.payload_mut().copy_from_slice(payload);
         slot.commit(payload.len())
     }
@@ -1434,6 +1499,15 @@ impl RawLog {
         &mut self,
         meta: &RecordMeta,
         max_len: usize,
+    ) -> Result<RecordSlot<'_>, RawLogError> {
+        self.begin_record_observing(meta, max_len, |_| {})
+    }
+
+    fn begin_record_observing(
+        &mut self,
+        meta: &RecordMeta,
+        max_len: usize,
+        mut on_evict: impl FnMut(&[u8]),
     ) -> Result<RecordSlot<'_>, RawLogError> {
         let _lock = self.lock_writer();
         self.check()?;
@@ -1484,13 +1558,17 @@ impl RawLog {
         let phys = (write_offset % capacity as u64) as usize;
         let to_end = capacity - phys;
         let (evicted_records, evicted_payload_bytes, start) = if size <= to_end {
-            let (records, bytes) =
-                self.evict_to((write_offset + size as u64).saturating_sub(capacity as u64))?;
+            let (records, bytes) = self.evict_to_observing(
+                (write_offset + size as u64).saturating_sub(capacity as u64),
+                &mut on_evict,
+            )?;
             (records, bytes, write_offset)
         } else if to_end + size <= capacity {
             let start = write_offset + to_end as u64;
-            let (records, bytes) =
-                self.evict_to((start + size as u64).saturating_sub(capacity as u64))?;
+            let (records, bytes) = self.evict_to_observing(
+                (start + size as u64).saturating_sub(capacity as u64),
+                &mut on_evict,
+            )?;
             let padding = RawHeader {
                 seq: 0,
                 len: to_end - RECORD_HEADER_LEN,
@@ -1508,7 +1586,7 @@ impl RawLog {
             // every record, since the skipped tail cannot be parsed any more. A shm ring grows
             // instead until it reaches its 4 MiB capacity, where <= 64 KiB PTY reads never jump.
             let start = write_offset + to_end as u64;
-            let (records, bytes) = self.evict_to(write_offset)?;
+            let (records, bytes) = self.evict_to_observing(write_offset, &mut on_evict)?;
             self.set_tail(start);
             self.h().write_offset.store(start, Ordering::Release);
             (records, bytes, start)
@@ -2890,5 +2968,60 @@ mod tests {
             0,
             "an unrepresentable pid is recorded as unknown"
         );
+    }
+
+    #[test]
+    fn rawlog_append_observing_reports_evictions_across_wrap_padding_and_jump() {
+        let mut log = RawLog::heap(MIN_CAPACITY);
+        let mut evicted: Vec<Vec<u8>> = Vec::new();
+        let mut pushed: Vec<Vec<u8>> = Vec::new();
+
+        // Phase 1: push enough ~300 B records to wrap the 4 KiB physical ring multiple times
+        // (covering both in-place wrap evictions and end-of-ring padding evictions).
+        for i in 0..30usize {
+            let payload = format!("rec-{i:02}-{}", "x".repeat(290)).into_bytes();
+            pushed.push(payload.clone());
+            log.append_observing(&plain(), &payload, |bytes| evicted.push(bytes.to_vec()))
+                .unwrap();
+        }
+        assert!(
+            !evicted.is_empty(),
+            "wrapping a 4 KiB ring with 30 x ~300 B records must evict"
+        );
+
+        // Phase 2: force the jump-to-start branch (`to_end + size > capacity`) by appending a
+        // record larger than half the ring once `write_offset` is past the midpoint.
+        while (log.write_offset() as usize % log.ring_capacity()) < log.ring_capacity() / 2 {
+            let payload = vec![b'p'; 128];
+            pushed.push(payload.clone());
+            log.append_observing(&plain(), &payload, |bytes| evicted.push(bytes.to_vec()))
+                .unwrap();
+        }
+        let jump_payload = vec![b'J'; MIN_CAPACITY - 1024];
+        pushed.push(jump_payload.clone());
+        log.append_observing(&plain(), &jump_payload, |bytes| {
+            evicted.push(bytes.to_vec())
+        })
+        .unwrap();
+
+        // Phase 3: an oversized append that returns `RecordTooLarge` must neither evict nor
+        // invoke `on_evict`, leaving the surviving record intact for Phase 4.
+        let oversized = vec![b'O'; MIN_CAPACITY + 64];
+        let mut oversized_evictions = 0usize;
+        assert!(matches!(
+            log.append_observing(&plain(), &oversized, |_| oversized_evictions += 1),
+            Err(RawLogError::RecordTooLarge { .. })
+        ));
+        assert_eq!(oversized_evictions, 0);
+
+        // Phase 4: drain the remaining surviving record(s) via `pop_oldest_observing`.
+        while log
+            .pop_oldest_observing(|bytes| evicted.push(bytes.to_vec()))
+            .unwrap()
+            .is_some()
+        {}
+
+        // Every single record pushed must have been observed in exact stream order, once each.
+        assert_eq!(evicted, pushed);
     }
 }

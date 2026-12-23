@@ -1245,4 +1245,59 @@ describe("TerminalPane native routing contract", () => {
       remoteHostStore.reset();
     }
   });
+
+  it("auto-respawns a plain SSH shell pane when the remote session is confirmed gone", () => {
+    const session = createExitedSession({
+      id: "ssh-shell-gone",
+      workspaceId: "ssh:host:project",
+      backendSessionId: "standby:ssh-shell-gone",
+      agentType: null,
+      providerSession: null,
+      agentSessionId: null,
+      backendUnavailableReason: "remote_session_gone",
+    });
+    const onOpenNewShell = vi.fn(async () => undefined);
+    render(<TerminalPane session={session} active={true} onOpenNewShell={onOpenNewShell} />);
+    expect(onOpenNewShell).toHaveBeenCalledExactlyOnceWith("ssh-shell-gone");
+  });
+
+  it("retries auto-resume on a remote-gone pane after transient outage errors and wakes on online", async () => {
+    vi.useFakeTimers();
+    try {
+      seedPairedProject();
+      const session = createExitedSession({
+        id: "paired-agent-reboot",
+        workspaceId: PAIRED_WORKSPACE,
+        backendSessionId: "standby:paired-agent-reboot",
+        backendUnavailableReason: "remote_session_gone",
+      });
+      let calls = 0;
+      const onReconnect = vi.fn(async () => {
+        calls += 1;
+        if (calls < 3) {
+          throw { code: "HOST_UNAVAILABLE", message: "Host is still rebooting" };
+        }
+      });
+
+      render(<TerminalPane session={session} active={true} onReconnect={onReconnect} />);
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+
+      // First failure schedules 2s backoff retry.
+      await act(async () => {
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(onReconnect).toHaveBeenCalledTimes(2);
+
+      // Second failure schedules 5s backoff, but window "online" wakes immediately.
+      await act(async () => {
+        await Promise.resolve();
+        window.dispatchEvent(new Event("online"));
+        await Promise.resolve();
+      });
+      expect(onReconnect).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

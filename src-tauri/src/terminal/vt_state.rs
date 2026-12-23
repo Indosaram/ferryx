@@ -20,7 +20,13 @@ enum Scan {
 }
 
 /// DEC private modes whose loss visibly corrupts a reconstructed pane.
-const TRACKED_PRIVATE_MODES: [u16; 11] = [1, 7, 25, 1000, 1002, 1003, 1004, 1005, 1006, 1049, 2004];
+const TRACKED_PRIVATE_MODES: [u16; 13] = [
+    1, 7, 25, 47, 1000, 1002, 1003, 1004, 1005, 1006, 1047, 1049, 2004,
+];
+
+fn is_alt_screen_mode(mode: u16) -> bool {
+    matches!(mode, 47 | 1047 | 1049)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TerminalStatePrelude {
@@ -42,10 +48,22 @@ impl TerminalStatePrelude {
         if self.utf8_charset {
             out.extend_from_slice(b"\x1b%G");
         }
-        for (mode, enabled) in &self.private_modes {
+        // Switch screen buffer (47/1047/1049) first so screen-scoped modes such as DECAWM (?7l)
+        // apply to the active screen rather than being set before the alternate screen switch.
+        for &(mode, enabled) in &self.private_modes {
+            if is_alt_screen_mode(mode) {
+                out.extend_from_slice(b"\x1b[?");
+                out.extend_from_slice(mode.to_string().as_bytes());
+                out.push(if enabled { b'h' } else { b'l' });
+            }
+        }
+        for &(mode, enabled) in &self.private_modes {
+            if is_alt_screen_mode(mode) {
+                continue;
+            }
             out.extend_from_slice(b"\x1b[?");
             out.extend_from_slice(mode.to_string().as_bytes());
-            out.push(if *enabled { b'h' } else { b'l' });
+            out.push(if enabled { b'h' } else { b'l' });
         }
         if !self.sgr.is_empty() {
             out.extend_from_slice(b"\x1b[0m");
@@ -62,7 +80,7 @@ impl TerminalStatePrelude {
 pub struct TerminalStateRecorder {
     scan: Scan,
     params: Vec<u8>,
-    params_overflowed: bool,
+    csi_ignored: bool,
     private: bool,
     sgr: Vec<Vec<u8>>,
     private_modes: Vec<(u16, bool)>,
@@ -80,7 +98,7 @@ impl TerminalStateRecorder {
         Self {
             scan: Scan::Ground,
             params: Vec::new(),
-            params_overflowed: false,
+            csi_ignored: false,
             private: false,
             sgr: Vec::new(),
             private_modes: Vec::new(),
@@ -106,7 +124,7 @@ impl TerminalStateRecorder {
     pub fn restore(&mut self, prelude: TerminalStatePrelude) {
         self.scan = Scan::Ground;
         self.params.clear();
-        self.params_overflowed = false;
+        self.csi_ignored = false;
         self.private = false;
         self.sgr = prelude.sgr;
         self.private_modes = prelude.private_modes;
@@ -114,56 +132,78 @@ impl TerminalStateRecorder {
     }
 
     pub fn observe(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
+        let mut i = 0;
+        while i < bytes.len() {
             match self.scan {
                 Scan::Ground => {
-                    if byte == ESC {
+                    if let Some(rel) = bytes[i..].iter().position(|&b| b == ESC) {
+                        i += rel + 1;
                         self.scan = Scan::Escape;
+                    } else {
+                        break;
                     }
                 }
-                Scan::Escape => match byte {
-                    b'[' => {
-                        self.params.clear();
-                        self.params_overflowed = false;
-                        self.private = false;
-                        self.scan = Scan::Csi;
+                Scan::Escape => {
+                    let byte = bytes[i];
+                    i += 1;
+                    match byte {
+                        b'[' => {
+                            self.params.clear();
+                            self.csi_ignored = false;
+                            self.private = false;
+                            self.scan = Scan::Csi;
+                        }
+                        b'_' | b'P' | b']' | b'^' | b'X' => self.scan = Scan::String,
+                        b'%' => self.scan = Scan::Charset,
+                        b'c' => {
+                            let restart = Self::new();
+                            self.sgr = restart.sgr;
+                            self.private_modes = restart.private_modes;
+                            self.utf8_charset = restart.utf8_charset;
+                            self.scan = Scan::Ground;
+                        }
+                        ESC => {}
+                        _ => self.scan = Scan::Ground,
                     }
-                    b'_' | b'P' | b']' | b'^' | b'X' => self.scan = Scan::String,
-                    b'%' => self.scan = Scan::Charset,
-                    b'c' => {
-                        let restart = Self::new();
-                        self.sgr = restart.sgr;
-                        self.private_modes = restart.private_modes;
-                        self.utf8_charset = restart.utf8_charset;
-                        self.scan = Scan::Ground;
-                    }
-                    ESC => {}
-                    _ => self.scan = Scan::Ground,
-                },
+                }
                 Scan::Csi => {
-                    if byte == b'?' && self.params.is_empty() {
+                    let byte = bytes[i];
+                    i += 1;
+                    if byte == b'?' && self.params.is_empty() && !self.private && !self.csi_ignored
+                    {
                         self.private = true;
                     } else if byte.is_ascii_digit() || byte == b';' || byte == b':' {
                         if self.params.len() < MAX_CSI_PARAMETER_BYTES {
                             self.params.push(byte);
                         } else {
-                            self.params_overflowed = true;
+                            self.csi_ignored = true;
                         }
                     } else if (0x40..=0x7e).contains(&byte) {
-                        if !self.params_overflowed {
+                        if !self.csi_ignored {
                             self.dispatch_csi(byte);
                         }
                         self.scan = Scan::Ground;
                     } else if byte == ESC {
                         self.scan = Scan::Escape;
+                    } else if (0x20..=0x3f).contains(&byte) {
+                        // Private parameter prefixes (<, =, >, duplicate ?) and CSI intermediates
+                        // (e.g. `\x1b[>4;2m` XTMODKEYS or `\x1b[?7$p`) are distinct sequences and
+                        // must not dispatch to standard SGR or DECSET.
+                        self.csi_ignored = true;
                     }
                 }
-                Scan::String => match byte {
-                    ESC => self.scan = Scan::StringEscape,
-                    BEL => self.scan = Scan::Ground,
-                    _ => {}
-                },
+                Scan::String => {
+                    let byte = bytes[i];
+                    i += 1;
+                    match byte {
+                        ESC => self.scan = Scan::StringEscape,
+                        BEL => self.scan = Scan::Ground,
+                        _ => {}
+                    }
+                }
                 Scan::StringEscape => {
+                    let byte = bytes[i];
+                    i += 1;
                     self.scan = if byte == b'\\' {
                         Scan::Ground
                     } else {
@@ -171,6 +211,8 @@ impl TerminalStateRecorder {
                     };
                 }
                 Scan::Charset => {
+                    let byte = bytes[i];
+                    i += 1;
                     if byte == b'G' {
                         self.utf8_charset = true;
                     }
@@ -258,9 +300,14 @@ impl TerminalStateRecorder {
             if !TRACKED_PRIVATE_MODES.contains(&mode) {
                 continue;
             }
-            match self.private_modes.iter_mut().find(|(m, _)| *m == mode) {
-                Some(entry) => entry.1 = enabled,
-                None => self.private_modes.push((mode, enabled)),
+            if is_alt_screen_mode(mode) {
+                self.private_modes.retain(|(m, _)| !is_alt_screen_mode(*m));
+                self.private_modes.push((mode, enabled));
+            } else {
+                match self.private_modes.iter_mut().find(|(m, _)| *m == mode) {
+                    Some(entry) => entry.1 = enabled,
+                    None => self.private_modes.push((mode, enabled)),
+                }
             }
         }
     }
@@ -384,5 +431,35 @@ mod tests {
         let mode = prelude.windows(3).position(|w| w == b"\x1b[?").unwrap();
         let sgr = prelude.windows(4).position(|w| w == b"\x1b[0m").unwrap();
         assert!(charset < mode && mode < sgr);
+    }
+
+    #[test]
+    fn alt_screen_mode_is_emitted_before_other_private_modes() {
+        let prelude = prelude_of(b"\x1b[?7h\x1b[?1049h\x1b[?7l");
+        assert_eq!(prelude, b"\x1b[?1049h\x1b[?7l");
+    }
+
+    #[test]
+    fn alt_screen_modes_47_1047_1049_replace_each_other_and_emit_first() {
+        assert_eq!(
+            prelude_of(b"\x1b[?7h\x1b[?1047h\x1b[?7l"),
+            b"\x1b[?1047h\x1b[?7l"
+        );
+        assert_eq!(
+            prelude_of(b"\x1b[?7h\x1b[?47h\x1b[?7l"),
+            b"\x1b[?47h\x1b[?7l"
+        );
+        assert_eq!(prelude_of(b"\x1b[?1049h\x1b[?47l"), b"\x1b[?47l");
+        assert_eq!(prelude_of(b"\x1b[?47h\x1b[?1047l"), b"\x1b[?1047l");
+        assert_eq!(prelude_of(b"\x1b[?1047h\x1b[?1049l"), b"\x1b[?1049l");
+    }
+
+    #[test]
+    fn csi_with_prefix_or_intermediate_bytes_is_not_misparsed_as_sgr_or_decset() {
+        assert!(prelude_of(b"\x1b[>4;2m\x1b[>4m\x1b[<1m\x1b[=1m\x1b[1$m\x1b[?7$l").is_empty());
+        assert_eq!(
+            prelude_of(b"\x1b[32m\x1b[>4;2m\x1b[?7l"),
+            b"\x1b[?7l\x1b[0m\x1b[32m"
+        );
     }
 }

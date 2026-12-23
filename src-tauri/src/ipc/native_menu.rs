@@ -123,13 +123,17 @@ fn normalize_muda_accelerator(shortcut: &str) -> Option<String> {
     if trimmed.contains(['⌘', '⇧', '⌥', '⌃']) {
         let mut parts: Vec<&str> = Vec::new();
         let mut rest = String::new();
-        for ch in trimmed.chars() {
+        let chars: Vec<char> = trimmed.chars().collect();
+        for (idx, &ch) in chars.iter().enumerate() {
             match ch {
                 '⌃' => parts.push("Ctrl"),
                 '⌥' => parts.push("Alt"),
                 '⇧' => parts.push("Shift"),
                 '⌘' => parts.push("Cmd"),
-                '+' | ' ' => {}
+                ' ' => {}
+                // Preserve a trailing literal `+` (e.g. `⌘+` / `⌘⇧+`) instead of dropping it as a separator.
+                '+' if idx + 1 < chars.len() => {}
+                '+' => rest.push('+'),
                 other => rest.push(other),
             }
         }
@@ -143,6 +147,7 @@ fn normalize_muda_accelerator(shortcut: &str) -> Option<String> {
             "⌦" => "Delete".to_string(),
             "⇥" => "Tab".to_string(),
             "⎋" => "Escape".to_string(),
+            "+" => "Plus".to_string(),
             "" => return None,
             other => other.to_string(),
         };
@@ -265,15 +270,33 @@ fn resolve_ui_menu_icon(icon: &str) -> Option<&'static [u8]> {
     }
 }
 
+fn custom_icon_cache() -> &'static parking_lot::Mutex<HashMap<usize, (Vec<u8>, u32, u32)>> {
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<usize, (Vec<u8>, u32, u32)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
 fn resolve_custom_icon(icon: &str) -> tauri::Result<Option<tauri::image::Image<'static>>> {
     let bytes = if let Some(agent) = icon.strip_prefix("agent:") {
         resolve_agent_icon(agent)
     } else {
         resolve_ui_menu_icon(icon).or_else(|| resolve_agent_icon(icon))
     };
-    bytes
-        .map(|bytes| tauri::image::Image::from_bytes(bytes).map(|image| image.to_owned()))
-        .transpose()
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let cache_key = bytes.as_ptr() as usize;
+    if let Some((rgba, width, height)) = custom_icon_cache().lock().get(&cache_key).cloned() {
+        return Ok(Some(tauri::image::Image::new_owned(rgba, width, height)));
+    }
+    let decoded = tauri::image::Image::from_bytes(bytes)?;
+    let rgba = decoded.rgba().to_vec();
+    let width = decoded.width();
+    let height = decoded.height();
+    custom_icon_cache()
+        .lock()
+        .insert(cache_key, (rgba.clone(), width, height));
+    Ok(Some(tauri::image::Image::new_owned(rgba, width, height)))
 }
 
 fn build_item_kind<R: Runtime, M: Manager<R>>(
@@ -304,15 +327,20 @@ fn build_item_kind<R: Runtime, M: Manager<R>>(
             item = item.accelerator(shortcut.as_str());
         }
         Ok(MenuItemKind::Icon(item.build(manager)?))
-    } else if let Some(icon) = resolve_custom_icon(icon_name)? {
-        let mut item = IconMenuItemBuilder::with_id(spec.id.clone(), label)
-            .enabled(enabled)
-            .icon(icon);
-        if let Some(shortcut) = &accel {
-            item = item.accelerator(shortcut.as_str());
-        }
-        Ok(MenuItemKind::Icon(item.build(manager)?))
     } else {
+        // Upstream muda 0.19.3 allocates a Win32 CreateDIBSection HBITMAP per IconMenuItem
+        // without calling DeleteObject on Menu::drop, leaking 15-30+ GDI handles per popup open
+        // on Windows. Skip custom bitmap icons on Windows until upstream frees hbmpItem.
+        #[cfg(not(windows))]
+        if let Some(icon) = resolve_custom_icon(icon_name)? {
+            let mut item = IconMenuItemBuilder::with_id(spec.id.clone(), label)
+                .enabled(enabled)
+                .icon(icon);
+            if let Some(shortcut) = &accel {
+                item = item.accelerator(shortcut.as_str());
+            }
+            return Ok(MenuItemKind::Icon(item.build(manager)?));
+        }
         let mut item = MenuItemBuilder::with_id(spec.id.clone(), label).enabled(enabled);
         if let Some(shortcut) = &accel {
             item = item.accelerator(shortcut.as_str());
@@ -379,7 +407,11 @@ async fn popup_native_menu<R: Runtime>(
             "Popup menu position coordinates must be finite",
         ));
     }
-    let _modal_guard = popup_modal_lock().lock().await;
+    // Fail fast if another native OS popup is already modal instead of queueing behind it:
+    // queued calls aborted on the frontend would otherwise pop a dead zombie menu afterward.
+    let Ok(_modal_guard) = popup_modal_lock().try_lock() else {
+        return Ok(());
+    };
     // Route directly to the invoking window so right-clicking an unfocused window or a mail popout
     // window pops up at the right place and routes its action back to that exact window.
     let (generation, registered_ids) = register_popup_owners(&request.items, window.label())?;
@@ -558,6 +590,9 @@ mod tests {
             assert_eq!(decoded.width(), 36);
             assert_eq!(decoded.height(), 36);
         }
+        // `agent:` namespace must not resolve UI menu icons.
+        assert!(resolve_custom_icon("agent:terminal").expect("ok").is_none());
+        assert!(resolve_custom_icon("agent:browser").expect("ok").is_none());
     }
 
     #[test]
@@ -636,6 +671,14 @@ mod tests {
         assert_eq!(
             normalize_muda_accelerator("Ctrl+Shift+C").as_deref(),
             Some("Ctrl+Shift+C")
+        );
+        assert_eq!(
+            normalize_muda_accelerator("⌘+").as_deref(),
+            Some("Cmd+Plus")
+        );
+        assert_eq!(
+            normalize_muda_accelerator("⌘⇧+").as_deref(),
+            Some("Cmd+Shift+Plus")
         );
         assert_eq!(normalize_muda_accelerator("   "), None);
     }

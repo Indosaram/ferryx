@@ -124,6 +124,43 @@ describe("effectiveQuotaSnapshot & formatAccountMenuLabel", () => {
     expect(
       formatAccountMenuLabel("Claude", profile({ enabled: false, lastQuota: null }), nowMs),
     ).toBe("Claude — Work (Off)");
+
+    expect(
+      formatAccountMenuLabel(
+        "Claude",
+        profile({
+          quotaBlockedUntilMs: nowMs + 60_000,
+          lastQuota: {
+            provider: "claude",
+            fiveHourRemainingPct: 20,
+            weeklyRemainingPct: 80,
+            resetsAtMs: null,
+            sampledAtMs: nowMs - 10_000,
+            status: { state: "fresh" },
+          },
+        }),
+        nowMs,
+      ),
+    ).toBe("Claude — Work (Paused)");
+
+    expect(
+      formatAccountMenuLabel(
+        "Codex",
+        profile({
+          provider: "codex",
+          label: "Low",
+          lastQuota: {
+            provider: "codex",
+            fiveHourRemainingPct: 0.2,
+            weeklyRemainingPct: 40,
+            resetsAtMs: null,
+            sampledAtMs: nowMs - 10_000,
+            status: { state: "fresh" },
+          },
+        }),
+        nowMs,
+      ),
+    ).toBe("Codex — Low (<1%)");
   });
 });
 
@@ -164,9 +201,10 @@ describe("useAgentAccountProfiles", () => {
     });
     expect(result.current).toEqual([newerProfile]);
 
-    // Focus refresh picks up background/remote updates; transient errors retain last known profiles.
+    // Focus + immediate visibilitychange coalesce so focus restoration never double-reads disk.
     act(() => {
       window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
     });
     expect(loadProfiles).toHaveBeenCalledTimes(3);
     await act(async () => {

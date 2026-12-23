@@ -111,6 +111,63 @@ fn test_private_daemon_command_safety() {
     assert_private_command(&command, root.path());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_cli_daemon_raises_an_inherited_descriptor_limit() {
+    let root = tempfile::Builder::new()
+        .prefix("fx-v01-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    for directory in ["home", "run", "data", "sessions"] {
+        std::fs::create_dir(root.path().join(directory)).unwrap();
+    }
+    let private = private_daemon_command(root.path());
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "ulimit -Sn 256 && exec \"$0\" --daemon"])
+        .arg(env!("CARGO_BIN_EXE_ferryx-cli"))
+        .env_clear()
+        .envs(
+            private
+                .get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .current_dir(root.path().join("home"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready = timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("daemon readiness timed out")
+        .unwrap();
+    assert_eq!(ready.as_deref(), Some("FERRYX_DAEMON_READY"));
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", child.id().unwrap())).unwrap();
+    child.kill().await.unwrap();
+
+    let row = limits
+        .lines()
+        .find(|line| line.starts_with("Max open files"))
+        .unwrap();
+    let mut values = row.split_whitespace().skip(3).map(|value| {
+        if value == "unlimited" {
+            u64::MAX
+        } else {
+            value.parse().unwrap()
+        }
+    });
+    let (soft, hard): (u64, u64) = (values.next().unwrap(), values.next().unwrap());
+    assert!(
+        hard > 256,
+        "this host's hard limit leaves nothing to raise: {row}"
+    );
+    assert!(
+        soft > 256,
+        "the daemon kept the inherited soft limit: {row}"
+    );
+}
+
 impl DaemonProcessHarness {
     async fn start() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let private_dir = tempfile::Builder::new()

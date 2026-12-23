@@ -304,6 +304,7 @@ vi.mock("./lib/tauri", () => ({
   onSelectActivityModeMenu: native.onSelectActivityModeMenu,
   onTerminalLifecycle: native.onTerminalLifecycle,
   onTerminalOutput: native.onTerminalOutput,
+  onTerminalRemoteStatus: vi.fn(async () => () => undefined),
   publishFocusedTerminal: native.publishFocusedTerminal,
   setBadgeCount: native.setBadgeCount,
   onRemoteSelectionRequested: native.onRemoteSelectionRequested,

@@ -80,9 +80,14 @@ export function fileLinkAtCell(runs: readonly GridRun[], col: number): TerminalF
   return parseFileLinkToken(chars.slice(start, end).join(""));
 }
 
+function isUncOrRemotePath(value: string): boolean {
+  return value.startsWith("//") || value.startsWith("\\\\") || /^\/\\/.test(value);
+}
+
 /** One whitespace-free token read as a file reference (`src/a.ts:12:4` -> path + line), or null. */
 export function parseFileLinkToken(token: string): TerminalFileLink | null {
   let raw = token;
+  if (isUncOrRemotePath(raw)) return null;
   let line: number | undefined;
   const fileUrl = FILE_URL.exec(raw);
   const isFileUrl = fileUrl !== null;
@@ -90,6 +95,7 @@ export function parseFileLinkToken(token: string): TerminalFileLink | null {
     const host = fileUrl[1] ?? "";
     if (host !== "" && host.toLowerCase() !== "localhost") return null;
     raw = (fileUrl[2] ?? "").replace(TRAILING_PUNCTUATION, "");
+    if (isUncOrRemotePath(raw)) return null;
     const hashIdx = raw.indexOf("#");
     if (hashIdx >= 0) {
       const fragment = raw.slice(hashIdx);
@@ -97,11 +103,11 @@ export function parseFileLinkToken(token: string): TerminalFileLink | null {
       const hashMatch = HASH_LINE_SUFFIX.exec(fragment);
       if (hashMatch) line = parsePositiveU32(hashMatch[2]);
     }
-    if (raw.includes("?")) return null;
   } else if (URL_SCHEME.test(raw) || /^[^\\/]*@[^\\/]*[.:]/u.test(raw)) {
     // `user@host:path`, e-mail addresses and non-file URLs name another machine or resource.
     return null;
   }
+  if (raw.includes("?")) return null;
   let text = raw.replace(TRAILING_PUNCTUATION, "");
   if (!isFileUrl) {
     const hashSuffix = HASH_LINE_SUFFIX.exec(text);
@@ -123,7 +129,7 @@ export function parseFileLinkToken(token: string): TerminalFileLink | null {
     if (/^\/[A-Za-z]:[\\/]/u.test(text)) text = text.slice(1);
   }
   text = text.replace(TRAILING_PUNCTUATION, "");
-  if (text === "" || CONTROL_CHARS.test(text) || text.startsWith("~")) return null;
+  if (text === "" || CONTROL_CHARS.test(text) || text.startsWith("~") || isUncOrRemotePath(text)) return null;
   const colonCheck = /^[A-Za-z]:[\\/]/u.test(text) ? text.slice(2) : text;
   if (colonCheck.includes(":")) return null;
   const name = text.split(/[\\/]/u).pop() ?? "";

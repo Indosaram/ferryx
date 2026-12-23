@@ -6,7 +6,8 @@
 //! (`goal set`, `cron model`) are named with a single space between the words.
 use serde_json::{json, Value};
 
-/// Every user-facing top-level group `bin/cli.rs` dispatches on `args[1]`.
+/// Every user-facing top-level group `ferryx-cli` dispatches on `args[1]`: the ones `ferryx` also
+/// offers in `cli/dispatch.rs`, the rest in `bin/cli.rs`.
 ///
 /// Deliberately excluded (not command groups): `--version`/`-V`/`version` (prints the
 /// version line), `--daemon` (headless daemon), the Windows `--daemon-supervisor` watchdog,

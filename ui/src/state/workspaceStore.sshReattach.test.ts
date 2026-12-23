@@ -207,4 +207,55 @@ describe("SSH same-process reattachment", () => {
     expect(result.sessions.pane.lifecycle).toBe("working");
     expect(result.sessions.pane.remoteConnectionState).toBe("connected");
   });
+
+  it("clears recovering recoveryState when SESSION_REMOTE_STATUS reports connected and stays idempotent on repeat", () => {
+    const state: WorkspaceState = {
+      workspaceId: "ssh:host-one:project",
+      worktrees: [],
+      activeWorktreePath: "/srv/project",
+      sessions: {
+        pane: {
+          id: "pane",
+          workspaceId: "ssh:host-one:project",
+          cwd: "/srv/project",
+          worktreePath: "/srv/project",
+          worktree: null,
+          backendSessionId: "active-backend",
+          lifecycle: "working",
+          remoteGeneration: 4,
+          remoteConnectionState: "disconnected",
+          recoveryState: { phase: "recovering", reason: "Owner daemon unavailable" },
+          backendUnavailableReason: "Owner daemon unavailable",
+          reconnectLifecycle: "failed",
+          reconnectError: { code: "DAEMON_UNAVAILABLE", message: "Owner daemon unavailable" },
+        },
+      },
+      layout: createLayoutState(),
+      unreadTabIds: {},
+      unreadWorktreePaths: {},
+    };
+
+    const action = {
+      type: "SESSION_REMOTE_STATUS" as const,
+      status: {
+        sessionId: "active-backend",
+        state: "connected" as const,
+        generation: 5,
+        failure: null,
+        replayGap: null,
+      },
+    };
+
+    const connected = workspaceReducer(state, action);
+    expect(connected.sessions.pane).toMatchObject({
+      remoteConnectionState: "connected",
+      remoteGeneration: 5,
+      lifecycle: "running",
+      recoveryState: null,
+      backendUnavailableReason: null,
+      reconnectLifecycle: "idle",
+      reconnectError: null,
+    });
+    expect(workspaceReducer(connected, action)).toBe(connected);
+  });
 });

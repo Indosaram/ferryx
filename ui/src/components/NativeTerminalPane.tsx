@@ -2703,11 +2703,21 @@ export function NativeTerminalPane({
         }
         return;
       }
-      if (isContextMenuKeyEvent(event) && canClaimInput && !event.defaultPrevented) {
-        event.preventDefault();
-        event.stopPropagation();
-        markContextMenuKeyHandled();
-        openTerminalContextMenuAtCursorRef.current();
+      if (isContextMenuKeyEvent(event)) {
+        // Only intercept Shift+F10 / ContextMenu when focus belongs to this terminal pane (or
+        // nothing specific). Otherwise leave the event untouched so focused buttons, tabs,
+        // sidebar rows, and cards open their own context menus without leaking keys to the PTY.
+        const focusBelongsToTerminal =
+          !activeEl ||
+          activeEl === document.body ||
+          activeEl === inputRef.current ||
+          Boolean(containerRef.current?.contains(activeEl));
+        if (canClaimInput && focusBelongsToTerminal && !event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          markContextMenuKeyHandled();
+          openTerminalContextMenuAtCursorRef.current();
+        }
         return;
       }
       // Copy mode gate (after the IME/AltGr gate): keys become motions, never PTY input. A chord
@@ -4106,6 +4116,7 @@ export function NativeTerminalPane({
         mouseTrackingEnabled: isSessionMouseTrackingEnabled(targetSessionId),
         hyperlink: null,
       };
+      let probeResolved = !isTauri();
       if (isTauri()) {
         let probeTimer: ReturnType<typeof setTimeout> | null = null;
         try {
@@ -4115,12 +4126,13 @@ export function NativeTerminalPane({
               ...(hasCellGeo ? { col, row } : {}),
             }).catch(() => null),
             new Promise<null>((resolve) => {
-              probeTimer = setTimeout(() => resolve(null), 60);
+              probeTimer = setTimeout(() => resolve(null), 150);
             }),
           ]);
           if (controller.signal.aborted) return;
           if (raceResult) {
             probe = raceResult;
+            probeResolved = true;
             setSessionMouseTracking(targetSessionId, raceResult.mouseTrackingEnabled);
           }
         } catch {
@@ -4129,7 +4141,7 @@ export function NativeTerminalPane({
         }
       }
 
-      if (probe.mouseTrackingEnabled && !shiftKey) {
+      if (probe.mouseTrackingEnabled && !shiftKey && !copyModeActiveRef.current) {
         if (!alreadyForwarded && !nonLeftButtonRef.current && nativeEvent) {
           sendMouse(nativeEvent, "Press", "Right");
           sendMouse(nativeEvent, "Release", "Right");
@@ -4143,9 +4155,17 @@ export function NativeTerminalPane({
         return;
       }
       if (!shiftKey && rightClickAction === "copy-or-paste") {
-        if (probe.hasSelection) copySelectionOrInterrupt();
-        else if (!copyModeActiveRef.current) performNativePasteFallback(false);
-        return;
+        if (probe.hasSelection) {
+          copySelectionOrInterrupt();
+          return;
+        }
+        // Only auto-paste when the selection probe actually answered `hasSelection: false`; on
+        // timeout under heavy PTY load, fall through to the menu instead of pasting over a
+        // potentially active selection.
+        if (probeResolved && !copyModeActiveRef.current) {
+          performNativePasteFallback(false);
+          return;
+        }
       }
 
       const isRemoteHost = Boolean(
@@ -4528,6 +4548,7 @@ export function NativeTerminalPane({
         } else if (
           (event.button === 1 || event.button === 2) &&
           targetSessionId &&
+          !copyModeActiveRef.current &&
           isSessionMouseTrackingEnabled(targetSessionId) &&
           !event.shiftKey
         ) {

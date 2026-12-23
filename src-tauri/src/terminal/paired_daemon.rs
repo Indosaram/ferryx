@@ -281,12 +281,12 @@ impl Proxy {
     pub(crate) fn rearm(&mut self) {
         self.blocked = None;
     }
-    pub(crate) fn retry_admission(&mut self) -> std::result::Result<(), &'static str> {
+    pub(crate) fn retry_admission(&mut self) -> std::result::Result<(), String> {
         if self.exited {
-            return Err("PAIRED_PROXY_EXITED");
+            return Err("PAIRED_PROXY_EXITED".into());
         }
-        if self.blocked.is_some() {
-            return Err("PAIRED_PROXY_BLOCKED");
+        if let Some(reason) = &self.blocked {
+            return Err(reason.clone());
         }
         if self.controller.is_none() {
             self.rearm();
@@ -330,6 +330,8 @@ impl Proxy {
             // transient framing/tunnel glitches or unrecognized control frames must recover with
             // exponential backoff instead of bricking live remote panes until daemon restart.
             "SESSION_EXPIRED"
+            | "SESSION_NOT_FOUND"
+            | "STALE_EPOCH"
             | "CONTROL_CONFLICT"
             | "STALE_GENERATION"
             | "PAIRED_HOST_STALE_GENERATION"
@@ -413,6 +415,22 @@ impl Proxy {
                 ambiguous: false,
             });
         }
+        if let Some(code) = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .filter(|value| value["type"].as_str() == Some("error"))
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .or_else(|| value.pointer("/error/code"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+        {
+            if code == "STALE_GENERATION" || code == "SESSION_OWNERSHIP_CHANGED" {
+                return Err(error("SESSION_OWNERSHIP_CHANGED"));
+            }
+            return Err(error(&code));
+        }
         let m::Attached::Attached {
             target,
             generation,
@@ -465,6 +483,9 @@ impl Proxy {
     }
     pub(crate) fn recovery_delay(&self) -> Duration {
         self.reconnect_delay
+    }
+    pub(crate) fn reset_recovery_backoff(&mut self) {
+        self.reconnect_delay = Duration::from_millis(500);
     }
     pub(crate) fn backoff_recovery(&mut self) {
         self.reconnect_delay = self

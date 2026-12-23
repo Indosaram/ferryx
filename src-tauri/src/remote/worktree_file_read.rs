@@ -275,8 +275,8 @@ pub(crate) fn without_verbatim_prefix(path: &Path) -> PathBuf {
     let owned = path.to_string_lossy();
     let mut s = owned.as_ref();
     while let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest
-            .as_bytes()
+        let bytes = rest.as_bytes();
+        if bytes
             .get(..4)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
         {
@@ -288,13 +288,91 @@ pub(crate) fn without_verbatim_prefix(path: &Path) -> PathBuf {
             }
             break;
         }
-        s = rest;
+        // Only strip `\\?\` when followed by an explicit drive root (`C:\` / `C:/`) or another
+        // nested `\\?\`. Never strip `\\?\Volume{...}\...`, `\\?\GLOBALROOT\...`, or
+        // `\\?\relative` into a relative path.
+        let is_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        if is_drive || rest.starts_with(r"\\?\") {
+            s = rest;
+        } else {
+            break;
+        }
     }
     if s.len() != owned.len() {
         PathBuf::from(s)
     } else {
         path.to_path_buf()
     }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsRootPrefix {
+    Drive(u8),
+    Unc(String, String),
+}
+
+#[cfg(any(windows, test))]
+fn split_windows_absolute(raw: &str) -> Option<(WindowsRootPrefix, String, Vec<&str>)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        let drive = bytes[0].to_ascii_uppercase();
+        let prefix_str = format!("{}:\\", drive as char);
+        let segs = raw[3..]
+            .split(['\\', '/'])
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        return Some((WindowsRootPrefix::Drive(drive), prefix_str, segs));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
+        // Never treat device (`\\.\`) or verbatim (`\\?\`) namespaces as UNC shares.
+        if rest.is_empty() || matches!(rest.as_bytes()[0], b'?' | b'.' | b'\\' | b'/') {
+            return None;
+        }
+        let mut parts = rest.split(['\\', '/']).filter(|seg| !seg.is_empty());
+        let host = parts.next()?;
+        let share = parts.next()?;
+        let prefix_str = format!(r"\\{host}\{share}\");
+        let segs = parts.collect();
+        return Some((
+            WindowsRootPrefix::Unc(host.to_ascii_lowercase(), share.to_ascii_lowercase()),
+            prefix_str,
+            segs,
+        ));
+    }
+    None
+}
+
+/// Returns the single candidate ancestor at the exact component depth of `comparable_root` when
+/// `candidate` shares its Windows drive or UNC `(host, share)` prefix. Never probes mismatched
+/// drives, UNC shares, Win32 device paths, root-relative paths, or any path deeper than the root.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_short_root_candidate(
+    candidate: &Path,
+    comparable_root: &Path,
+) -> Option<PathBuf> {
+    let cand_str = candidate.to_str()?;
+    let root_str = comparable_root.to_str()?;
+    let (cand_prefix, prefix_str, cand_segs) = split_windows_absolute(cand_str)?;
+    let (root_prefix, _, root_segs) = split_windows_absolute(root_str)?;
+    if cand_prefix != root_prefix || cand_segs.len() < root_segs.len() {
+        return None;
+    }
+    let mut out = prefix_str;
+    for (idx, seg) in cand_segs.iter().take(root_segs.len()).enumerate() {
+        if idx > 0 {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    Some(PathBuf::from(out))
 }
 
 #[cfg(windows)]
@@ -333,6 +411,18 @@ pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
     {
         path.starts_with(base)
     }
+}
+
+/// Whether `input` is a pure relative path (no root dir or Windows drive/UNC prefix) that may
+/// legitimately be anchored at a session's live working directory inside the worktree root.
+pub(crate) fn is_pure_relative(input: &str) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    let path = comparable(Path::new(input));
+    !path
+        .components()
+        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
 }
 
 /// Whether a failed relative read against the session root may legitimately succeed when
@@ -622,7 +712,7 @@ pub fn read_in_root_with_options(
             }
             None => lexical(&comparable(&canonical_root)),
         };
-        lexical(&anchor.join(requested))
+        lexical(&anchor.join(&requested))
     };
     // Refused before any filesystem access, so a path outside the root learns nothing about
     // what exists there. An absolute path may spell the root through any verified alias (e.g.
@@ -636,11 +726,13 @@ pub fn read_in_root_with_options(
             #[cfg(windows)]
             {
                 // On Windows an absolute path can spell the same root with an 8.3 short name
-                // (e.g. `RUNNER~1` vs `runneradmin`). Find the ancestor spelling that itself
-                // canonicalizes to `canonical_root`, and map any failure to `OutsideWorktree`
-                // so callers learn nothing about paths outside.
-                let short_root = if candidate.is_absolute() {
-                    candidate.ancestors().find(|ancestor| {
+                // (e.g. `RUNNER~1` vs `runneradmin`). Only probe the single ancestor at the exact
+                // component depth of `canonical_root` on the matching drive/UNC prefix, so UNC
+                // hosts, Win32 device paths, other drives, root-relative paths, and escaping
+                // symlinks below the root are never passed to `canonicalize`.
+                let comparable_root = comparable(&canonical_root);
+                let short_root = if requested.is_absolute() {
+                    windows_short_root_candidate(&candidate, &comparable_root).filter(|ancestor| {
                         std::fs::canonicalize(ancestor)
                             .ok()
                             .is_some_and(|resolved| paths_equal(&resolved, &canonical_root))
@@ -649,7 +741,7 @@ pub fn read_in_root_with_options(
                     None
                 };
                 match short_root {
-                    Some(root_alias) => root_alias.to_path_buf(),
+                    Some(root_alias) => root_alias,
                     None => return Err(WorktreeFileReadError::OutsideWorktree),
                 }
             }
@@ -659,7 +751,10 @@ pub fn read_in_root_with_options(
     };
     let canonical =
         resolve_inside_root(&candidate, &matched_root, &canonical_root, &allowed_roots)?;
-    if !std::fs::metadata(&canonical).map_err(io_error)?.is_file() {
+    if !std::fs::symlink_metadata(&canonical)
+        .map_err(io_error)?
+        .is_file()
+    {
         return Err(WorktreeFileReadError::NotFound);
     }
     let file = open_read_only(&canonical)?;

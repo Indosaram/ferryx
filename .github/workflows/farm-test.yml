@@ -56,6 +56,16 @@ on:
         required: false
         default: 'auto'
         type: string
+      shards:
+        description: 'Test fleet: how many shards the whole library suite is split into'
+        required: false
+        default: ''
+        type: string
+      shard_groups:
+        description: 'Test fleet: JSON array with the shards of each runner, e.g. ["0,1","2,3"]; cmd has to build artifact fleet-bundle'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -73,12 +83,29 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      # configure-sccache asks rustup for the pinned rustc, so it has to be installed first.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)" --profile minimal -c rustfmt -c clippy
+          rustc --version
+
+      - name: Configure sccache
+        uses: ./.github/actions/configure-sccache
+        with:
+          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
+          endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
+
+      # The action falls back to a local disk cache, which on a fresh runner is no cache at all.
+      - name: Require the shared cache
+        shell: bash
+        run: |
+          [ -n "${SCCACHE_BUCKET:-}" ] || { echo "::error::farm-test is not on the shared sccache bucket"; exit 1; }
+
       - name: Run farm-test
         shell: bash
         env:
-          SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
           BUILD_PROFILE: ${{ inputs.profile }}
           BF_CMD: ${{ inputs.cmd }}
           FERRYX_NO_PREFLIGHT: ${{ inputs.no_preflight && '1' || '0' }}
@@ -98,4 +125,59 @@ jobs:
           name: ${{ inputs.artifact_name || 'farm-test-output' }}
           path: ${{ inputs.artifact_path }}
           if-no-files-found: error
+          retention-days: 7
+
+  # The farm-test job above compiled the test binary once; these runners only execute it.
+  # Started by scripts/test-fleet/fleet.mjs, which merges their results.
+  fleet-run:
+    name: Fleet shards ${{ matrix.shards }} (${{ inputs.runner }})
+    needs: farm-test
+    if: ${{ inputs.shard_groups != '' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shards: ${{ fromJSON(inputs.shard_groups || '["none"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: fleet-bundle
+
+      - name: Run the shards
+        shell: bash
+        env:
+          SHARDS: ${{ inputs.shards }}
+          INDEX: ${{ matrix.shards }}
+          FLEET_MACHINE: gha-${{ inputs.runner }}
+        run: |
+          set -euo pipefail
+          source scripts/farm-test/lib.sh
+          ensure_bun
+          ensure_tauri_linux_deps
+          ensure_ferryx_linux_deps
+          tar -xzf fleet.tgz
+          sdk="$PWD/src-tauri/resources/ffmpeg/sdk"
+          export PATH="$sdk/bin:$PATH" DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib"
+          # Fixtures commit through git and create repositories outside the checkout.
+          git config --global user.name ferryx-ci
+          git config --global user.email ferryx-ci@users.noreply.github.com
+          git config --global init.defaultBranch main
+          mkdir -p "$RUNNER_TEMP/fleet-tmp"
+          export TMPDIR="$RUNNER_TEMP/fleet-tmp" GIT_CEILING_DIRECTORIES="$RUNNER_TEMP/fleet-tmp"
+          bun scripts/test-fleet/shard.mjs run --from fleet-out --shards "$SHARDS" --index "$INDEX" --out fleet-results
+
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fleet-results-${{ strategy.job-index }}
+          path: fleet-results
+          if-no-files-found: ignore
           retention-days: 7

@@ -13,10 +13,17 @@ import {
 import { noteRecovery } from "./recoveryPerf";
 
 /**
- * Consecutive failed automatic attempts after which SSH recovery stops dialing a session. A changed
- * remote status, the browser coming back online, or the pane's Reconnect button resumes it.
+ * Consecutive failed automatic attempts after which SSH recovery stops fast-dialing a session.
+ * A changed remote status, the browser coming back online/focused, the pane's Reconnect button,
+ * or the low-frequency background probe (`slowProbeIntervalMs`) resumes it.
  */
 export const SSH_AUTO_RETRY_LIMIT = 12;
+
+/**
+ * Low-frequency background probe cadence once fast SSH retries pause, so hosts taking 60–120 s
+ * to reboot still reconnect automatically without requiring manual intervention.
+ */
+export const SSH_PAUSED_PROBE_INTERVAL_MS = 30_000;
 
 /**
  * Consecutive attempts that must each find the session `missing` before the pane is treated as
@@ -43,6 +50,8 @@ export function startSshRecovery(options: {
   maxDelayMs?: number;
   backoffFactor?: number;
   attemptDeadlineMs?: number;
+  /** Optional low-frequency probe interval once fast retries pause (e.g. `SSH_PAUSED_PROBE_INTERVAL_MS`). */
+  slowProbeIntervalMs?: number;
   onOutcome?: (outcome: RecoveryOutcome & { readonly backendSessionId?: string }) => void;
   /** Observes completion of the actual session attempt, including cancelled continuations. */
   onAttemptSettled?: (attempt: RecoveryReceiptProof & {
@@ -161,14 +170,161 @@ export function startSshRecovery(options: {
 
   const schedulers = new Map<string, RecoveryScheduler<RemoteSessionStatusResponse>>();
   const paused = new Set<string>();
+  const slowProbing = new Set<string>();
+  const slowProbeTimers = new Map<string, unknown>();
+
+  const clearSlowProbe = (backendId: string) => {
+    const timer = slowProbeTimers.get(backendId);
+    if (timer !== undefined) {
+      slowProbeTimers.delete(backendId);
+      clock.clearTimeout(timer);
+    }
+  };
+
+  const runSlowProbe = async (backendId: string) => {
+    if (stopped || !paused.has(backendId) || !ids.has(backendId) || terminalFences.has(backendId)) {
+      return;
+    }
+    const observationBefore = latest.get(backendId);
+    try {
+      let result = await probe(backendId);
+      noteProbe(backendId, result);
+      if (stopped || !paused.has(backendId) || terminalFences.has(backendId)) return;
+      if (latest.get(backendId) !== observationBefore) {
+        scheduleSlowProbe(backendId);
+        return;
+      }
+      let probedStatus = toStatus(backendId, result);
+      if (probedStatus.state === "expired" || probedStatus.state === "legacyLost") {
+        terminalFences.add(backendId);
+        paused.delete(backendId);
+        clearSlowProbe(backendId);
+        setLatest(backendId, probedStatus);
+        apply(probedStatus);
+        await reconcile(probedStatus, undefined, probedStatus);
+        return;
+      }
+      const fKind = result.details?.failure?.kind;
+      if (fKind === "authentication" || fKind === "protocol" || fKind === "staleGeneration") {
+        paused.delete(backendId);
+        clearSlowProbe(backendId);
+        setLatest(backendId, probedStatus);
+        apply(probedStatus);
+        return;
+      }
+      if (probedStatus.state === "connected") {
+        resume(backendId);
+        setLatest(backendId, probedStatus);
+        apply(probedStatus);
+        await reconcile(probedStatus, undefined, probedStatus);
+        return;
+      }
+      if (probedStatus.state === "disconnected" || probedStatus.state === "missing") {
+        slowProbing.add(backendId);
+        let rearmRes: Awaited<ReturnType<typeof rearm>>;
+        try {
+          rearmRes = await rearm(backendId, probedStatus.generation);
+        } finally {
+          slowProbing.delete(backendId);
+        }
+        if (!rearmRes.ok && rearmRes.blockedReason) {
+          paused.delete(backendId);
+          clearSlowProbe(backendId);
+          return;
+        }
+        if (stopped || !paused.has(backendId) || terminalFences.has(backendId)) return;
+        if (latest.get(backendId) !== observationBefore) {
+          scheduleSlowProbe(backendId);
+          return;
+        }
+        result = await probe(backendId);
+        noteProbe(backendId, result);
+        if (stopped || !paused.has(backendId) || terminalFences.has(backendId)) return;
+        if (latest.get(backendId) !== observationBefore) {
+          scheduleSlowProbe(backendId);
+          return;
+        }
+        probedStatus = toStatus(backendId, result);
+        const postRearmKind = result.details?.failure?.kind;
+        if (
+          postRearmKind === "authentication" ||
+          postRearmKind === "protocol" ||
+          postRearmKind === "staleGeneration"
+        ) {
+          paused.delete(backendId);
+          clearSlowProbe(backendId);
+          setLatest(backendId, probedStatus);
+          apply(probedStatus);
+          return;
+        }
+      }
+      if (probedStatus.state === "connected") {
+        resume(backendId);
+        setLatest(backendId, probedStatus);
+        apply(probedStatus);
+        await reconcile(probedStatus, undefined, probedStatus);
+        return;
+      }
+      if (probedStatus.state === "expired" || probedStatus.state === "legacyLost") {
+        terminalFences.add(backendId);
+        paused.delete(backendId);
+        clearSlowProbe(backendId);
+        setLatest(backendId, probedStatus);
+        apply(probedStatus);
+        await reconcile(probedStatus, undefined, probedStatus);
+        return;
+      }
+      if (probedStatus.state === "missing") {
+        const streak = (missingStreaks.get(backendId) ?? 0) + 1;
+        missingStreaks.set(backendId, streak);
+        if (streak >= SSH_MISSING_CONFIRMATIONS) {
+          missingStreaks.delete(backendId);
+          const gone: SshRecoveryStatus = {
+            sessionId: backendId,
+            state: "expired",
+            generation: probedStatus.generation,
+            failure: { kind: "missing", message: "This machine no longer has the session" },
+            replayGap: null,
+          };
+          terminalFences.add(backendId);
+          paused.delete(backendId);
+          clearSlowProbe(backendId);
+          setLatest(backendId, gone);
+          apply(gone);
+          return;
+        }
+      } else {
+        missingStreaks.delete(backendId);
+      }
+    } catch {
+      // Keep waiting across host reboots or prolonged outages without surfacing noise.
+    }
+    if (!stopped && paused.has(backendId) && ids.has(backendId) && !terminalFences.has(backendId)) {
+      scheduleSlowProbe(backendId);
+    }
+  };
+
+  const scheduleSlowProbe = (backendId: string) => {
+    const interval = options.slowProbeIntervalMs;
+    if (!interval || interval <= 0) return;
+    if (stopped || !paused.has(backendId) || !ids.has(backendId) || terminalFences.has(backendId)) return;
+    if (slowProbeTimers.has(backendId)) return;
+    const timer = clock.setTimeout(() => {
+      slowProbeTimers.delete(backendId);
+      void runSlowProbe(backendId);
+    }, interval);
+    slowProbeTimers.set(backendId, timer);
+  };
 
   const pause = (backendId: string) => {
     paused.add(backendId);
     noteRecovery(backendId, "paused");
     options.dispatch({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: backendId, paused: true });
+    scheduleSlowProbe(backendId);
   };
 
   const resume = (backendId: string) => {
+    clearSlowProbe(backendId);
     paused.delete(backendId);
     options.dispatch({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: backendId, paused: false });
     noteRecovery(backendId, "resumed");
@@ -434,9 +590,11 @@ export function startSshRecovery(options: {
     // A repeat of the status already published changes nothing: re-dispatching it and re-listing
     // every session per repeat is what saturated the WebView main thread.
     const unchanged = previousStatus !== undefined && sameRemoteStatus(previousStatus, status);
-    // Paused recovery stays paused through repeats; a changed status or `connected` resumes it.
+    // Paused recovery stays paused through repeats and through the `reconnecting` echo triggered
+    // by our own slow-probe `rearm`; an external status change or `connected` resumes it.
     let resumed = false;
     if (paused.has(status.sessionId)) {
+      if (slowProbing.has(status.sessionId) && status.state === "reconnecting") return;
       if (status.state !== "connected" && (unchanged || sameParkedObservation(previousStatus, status))) return;
       resume(status.sessionId);
       resumed = true;
@@ -467,7 +625,7 @@ export function startSshRecovery(options: {
         void reconcile(status, undefined, status);
       }
 
-      if (scheduler.getPhase() === "ready") {
+      if (scheduler.getPhase() === "ready" || resumed) {
         scheduler.start(false);
       }
       return;
@@ -580,6 +738,7 @@ export function startSshRecovery(options: {
   };
   const onlineTarget = typeof window === "undefined" ? null : window;
   onlineTarget?.addEventListener("online", resumeAllPaused);
+  onlineTarget?.addEventListener("focus", resumeAllPaused);
 
   const subscriptionIdentity: LocalOrSshRecoveryIdentity = {
     kind: "ssh",
@@ -668,6 +827,7 @@ export function startSshRecovery(options: {
     ready,
     closeSession: (backendId: string) => {
       ids.delete(backendId);
+      clearSlowProbe(backendId);
       const scheduler = schedulers.get(backendId);
       if (scheduler) {
         scheduler.dispose();
@@ -682,6 +842,11 @@ export function startSshRecovery(options: {
     stop: () => {
       stopped = true;
       onlineTarget?.removeEventListener("online", resumeAllPaused);
+      onlineTarget?.removeEventListener("focus", resumeAllPaused);
+      for (const timer of slowProbeTimers.values()) {
+        clock.clearTimeout(timer);
+      }
+      slowProbeTimers.clear();
       paused.clear();
       unlisten?.();
       unlisten = undefined;

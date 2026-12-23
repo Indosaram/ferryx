@@ -185,6 +185,7 @@ import { RemoteDesktopActivitySidebar } from "./components/remoteDesktop/RemoteD
 import { remoteDesktopStore } from "./state/remoteDesktopStore";
 import { forwardCapturedRemoteDesktopShortcut } from "./lib/remoteDesktop";
 import { InsecureTransportBanner } from "./components/InsecureTransportBanner";
+import { SETTINGS_NAV_SECTIONS } from "./components/settings/sections";
 import type { SectionId } from "./components/settings/types";
 import type { MachineProjectTarget, RemoteContext } from "./lib/machineNavigation";
 import {
@@ -293,8 +294,14 @@ import { findSessionByBackendId, localBackendSessionId } from "./components/supe
 import { extractNormalizedProviderSession, getAgentReconnectAffordance, getContinuationAffordance, getInPlaceRestartStartup, isExitedContinuationSource } from "./lib/agentResumeAffordance";
 import { persistActiveProjectId, persistProjects, persistSidebarOpen } from "./lib/appShellPersistence";
 import { createAppReconnectDependencies } from "./lib/appReconnectDependencies";
-import { startSshRecovery } from "./lib/sshRecovery";
+import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./lib/sshRecovery";
 import { startParkedRemoteRecovery } from "./lib/parkedRemoteRecovery";
+import {
+  isRemoteSessionGoneCode,
+  isTransientRemoteReconnectError,
+  pairedHostMachineId,
+  startPairedRemoteWatcher,
+} from "./lib/pairedRemoteWatcher";
 import { reconnectLocalSession, replaceExitedShellSession, restartPaneSession } from "./lib/shellReplacement";
 import { initialGridFields, measureInitialGeometry } from "./lib/initialPtyGeometry";
 import { enqueueStrictPersistence } from "./lib/persistenceQueue";
@@ -715,12 +722,6 @@ async function movedProxyBinding(captured: {
   const daemonEpoch = details.targetEpoch ?? captured.daemonEpoch;
   return details.incarnation !== captured.incarnation || daemonEpoch !== captured.daemonEpoch
     ? { daemonEpoch, incarnation: details.incarnation } : null;
-}
-
-/** A paired host key is `<relay origin>/host/<machineId>`; a descriptor's target names the bare machine id. */
-function pairedHostMachineId(hostId: string): string {
-  const marker = hostId.lastIndexOf("/host/");
-  return marker < 0 ? hostId : decodeURIComponent(hostId.slice(marker + "/host/".length));
 }
 
 /**
@@ -2023,6 +2024,7 @@ function WorkspaceApp({
   const [pendingAgentAutoResume, setPendingAgentAutoResume] = useState<{
     workspaceId: string;
     state: WorkspaceState;
+    stateBeforeRestore: WorkspaceState;
   } | null>(null);
   const lastRestoredSessionsRef = useRef<Record<string, TerminalSession>>({});
   const { settings: generalSettings } = useGeneralSettings();
@@ -2878,6 +2880,7 @@ function WorkspaceApp({
 
   const restoreWorkspaceAndReconnect = useCallback(
     (restoredState: WorkspaceState) => {
+      const stateBeforeRestore = stateRef.current;
       lastRestoredSessionsRef.current = restoredState.sessions;
       restoreWorkspace(restoredState);
 
@@ -2930,6 +2933,7 @@ function WorkspaceApp({
         setPendingAgentAutoResume({
           workspaceId: activeProjectRef.current.workspaceId,
           state: restoredState,
+          stateBeforeRestore,
         });
       }
     },
@@ -3032,6 +3036,26 @@ function WorkspaceApp({
     return () => setLocalSplitPersistence(undefined);
   }, [persistSessionStrict]);
 
+  const inFlightAgentReconnectsRef = useRef(new Map<string, Promise<unknown>>());
+
+  const runCoalescedAgentReconnect = useCallback(
+    (workspaceId: string, sessionId: string, run: () => Promise<unknown>): Promise<unknown> => {
+      const key = `${workspaceId}\u0000${sessionId}`;
+      const existing = inFlightAgentReconnectsRef.current.get(key);
+      if (existing) return existing;
+      const promise = Promise.resolve()
+        .then(run)
+        .finally(() => {
+          if (inFlightAgentReconnectsRef.current.get(key) === promise) {
+            inFlightAgentReconnectsRef.current.delete(key);
+          }
+        });
+      inFlightAgentReconnectsRef.current.set(key, promise);
+      return promise;
+    },
+    [],
+  );
+
   const handleReconnectAgentSession = useCallback(
     (sessionId: string, options?: { silent?: boolean }) => {
       const ownerWorkspaceId = activeProject.workspaceId;
@@ -3041,38 +3065,50 @@ function WorkspaceApp({
         getState: () => stateRef.current,
         dispatch: dispatchWorkspaceAction,
       });
-      return reconnectAgentSession(
-        sessionId,
-        createAppReconnectDependencies({
-          getSessions: () => {
-            const current = owner.getState()?.sessions ?? {};
-            if (current[sessionId]) return current;
-            return { ...lastRestoredSessionsRef.current, ...current };
-          },
-          dispatch: owner.dispatch,
-          persist: async (result, localSession) => {
-            const current = owner.getState();
-            if (!current) throw new Error("Reconnect workspace is unavailable");
-            const nextState = workspaceReducer(current, {
-              type: "REBIND_SESSION_BACKEND",
-              sessionId: localSession.id,
-              backendSessionId: result.sessionId,
-              cwd: result.session.cwd ?? localSession.cwd,
-              daemonEpoch: result.daemonEpoch,
-              incarnation: result.session.incarnation ?? null,
-              clearAgent: false,
-            });
-            await persistSessionStrict(ownerWorkspaceId, ownerRepoRoot, nextState);
-          },
-        }),
+      const currentSession = owner.getState()?.sessions[sessionId];
+      if (
+        currentSession &&
+        currentSession.backendSessionId &&
+        !isStandbyBackendSessionId(currentSession.backendSessionId) &&
+        currentSession.lifecycle === "running"
+      ) {
+        return Promise.resolve(undefined);
+      }
+      return runCoalescedAgentReconnect(ownerWorkspaceId, sessionId, () =>
+        reconnectAgentSession(
+          sessionId,
+          createAppReconnectDependencies({
+            getSessions: () => {
+              const current = owner.getState()?.sessions ?? {};
+              if (current[sessionId]) return current;
+              return { ...lastRestoredSessionsRef.current, ...current };
+            },
+            dispatch: owner.dispatch,
+            persist: async (result, localSession) => {
+              const current = owner.getState();
+              if (!current) throw new Error("Reconnect workspace is unavailable");
+              const nextState = workspaceReducer(current, {
+                type: "REBIND_SESSION_BACKEND",
+                sessionId: localSession.id,
+                backendSessionId: result.sessionId,
+                cwd: result.session.cwd ?? localSession.cwd,
+                daemonEpoch: result.daemonEpoch,
+                incarnation: result.session.incarnation ?? null,
+                clearAgent: false,
+              });
+              await persistSessionStrict(ownerWorkspaceId, ownerRepoRoot, nextState);
+            },
+          }),
+        ),
       ).catch((error) => {
-        if (!options?.silent) {
+        const isRemote = isPairedWorkspaceId(ownerWorkspaceId) || isRemoteWorkspaceId(ownerWorkspaceId);
+        if (!options?.silent && !(isRemote && isTransientRemoteReconnectError(error))) {
           reportRuntimeError(error);
         }
         throw error;
       });
     },
-    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, reportRuntimeError],
+    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, reportRuntimeError, runCoalescedAgentReconnect],
   );
 
   const handleOpenNewShell = useCallback(
@@ -3196,9 +3232,9 @@ function WorkspaceApp({
     [runPaneRestart],
   );
 
-  const restartFocusedPane = useCallback(() => {
+  const restartFocusedPane = useCallback((targetTabId?: string) => {
     const current = stateRef.current;
-    const tabId = current.layout.activeTabId;
+    const tabId = targetTabId ?? current.layout.activeTabId;
     const candidate = tabId ? current.layout.tabs.find((tab) => tab.id === tabId) : undefined;
     const terminalTab = candidate && isTerminalTab(candidate) ? candidate : null;
     if (!terminalTab) return;
@@ -3476,10 +3512,26 @@ function WorkspaceApp({
         let admissionIdentity: import("./lib/types").PairedSessionActorIdentity | null = null;
 
         const handleStatus = (status: import("./lib/types").TerminalRemoteStatus) => {
-          if (!live || settled || !checkCurrent()) return;
+          if (!live || settled) return;
           if (status.sessionId !== captured.backendSessionId) return;
+          if (!checkCurrent()) {
+            const latest = sessionsOf()[sessionId];
+            if (
+              latest &&
+              ((isStandbyBackendSessionId(latest.backendSessionId) &&
+                latest.backendUnavailableReason === REMOTE_SESSION_GONE_REASON) ||
+                (latest.lifecycle === "exited" && latest.backendSessionId === null))
+            ) {
+              settle({ kind: "exited" });
+            }
+            return;
+          }
+          const failureMessage = status.failure?.message ?? null;
+          const isGoneStatus = isRemoteSessionGoneCode(failureMessage);
+          const isCleanExitStatus = status.state === "expired" && !failureMessage;
+          const controllerlessTerminal = status.generation === 0 && (isGoneStatus || isCleanExitStatus);
           if (!Number.isSafeInteger(status.generation) || status.generation < 0 ||
-              status.generation < (captured.remoteGeneration ?? 0)) return;
+              (!controllerlessTerminal && status.generation < (captured.remoteGeneration ?? 0))) return;
           const descriptor = status.descriptor;
           const pairedDescriptor = descriptor && "hostId" in descriptor ? descriptor : null;
           const target = pairedDescriptor?.target;
@@ -3494,19 +3546,33 @@ function WorkspaceApp({
               pairedDescriptor.hostId !== expectedTarget.hostId || target.machineId !== pairedHostMachineId(expectedTarget.hostId) ||
               target.daemonEpoch !== captured.daemonEpoch || !target.sessionId) return;
 
+          if (isGoneStatus) {
+            // The owning host says this exact target (descriptor tuple checked above) is gone
+            // (expired, not found, or daemon restarted with a new epoch): recover the pane on the
+            // same host instead of blocking or retrying the vanished backend forever.
+            if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
+                admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
+            dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
+            settle({ kind: "exited" });
+            return;
+          }
+
+          if (isCleanExitStatus) {
+            if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
+                admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
+            dispatchToWorkspace(captured.workspaceId, {
+              type: "REMOTE_SESSION_EXITED",
+              sessionId,
+              backendSessionId: captured.backendSessionId,
+            });
+            settle({ kind: "exited" });
+            return;
+          }
+
           if (status.state === "disconnected" && status.failure?.kind === "disconnected") {
             // Exact codes from paired_daemon::Proxy::recovery_failed, not transport error prose.
             const reason = status.failure.message;
             switch (reason) {
-              case "SESSION_EXPIRED": {
-                // The owning host says this exact target (descriptor tuple checked above) expired:
-                // the backend is gone, so the pane recovers like a local one instead of blocking.
-                if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
-                    admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
-                dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
-                settle({ kind: "exited" });
-                return;
-              }
               case "CONTROL_CONFLICT": case "STALE_GENERATION":
               case "PAIRED_HOST_STALE_GENERATION": case "PAIRED_HOST_UNAUTHORIZED":
               case "UNAUTHORIZED": case "PERMISSION_DENIED": case "PAIRED_HOST_WRONG_MACHINE":
@@ -3549,17 +3615,32 @@ function WorkspaceApp({
 
           const currentGeneration = status.generation;
           if (currentGeneration <= 0 || currentGeneration < (admissionIdentity.generation ?? 0)) return;
-          const current = sessionsOf()[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
+          const currentState = workspaceStateFor(captured.workspaceId);
+          const current = currentState?.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
           if (!current) return;
+          const readySession = {
+            ...current,
+            daemonEpoch: captured.daemonEpoch,
+            incarnation: captured.incarnation,
+            remoteGeneration: currentGeneration,
+            remoteConnectionState: "connected" as const,
+            remoteFailure: null,
+            remoteReplayGap: null,
+            recoveryState: null,
+            backendUnavailableReason: null,
+            lifecycle: "running" as const,
+            reconnectLifecycle: "idle" as const,
+            reconnectError: null,
+          };
+          if (currentState?.sessions[sessionId]) {
+            dispatchToWorkspace(captured.workspaceId, {
+              type: "RESTORE_WORKSPACE",
+              state: { ...currentState, sessions: { ...currentState.sessions, [sessionId]: readySession } },
+            });
+          }
           settle({
             kind: "ready",
-            session: {
-              ...current,
-              daemonEpoch: captured.daemonEpoch,
-              incarnation: captured.incarnation,
-              remoteGeneration: currentGeneration,
-              remoteConnectionState: "connected",
-            },
+            session: readySession,
           });
         };
 
@@ -3608,9 +3689,14 @@ function WorkspaceApp({
           }
           if (outcome.blocked) {
             // A block carries the owner's own reason (a revoked pairing, a control conflict, a
-            // protocol rejection). Naming the real cause is the difference between an actionable
-            // message and "identity conflict" for every distinct failure.
+            // protocol rejection). A reboot/expiry block means the remote PTY is gone, so convert
+            // it to REMOTE_SESSION_GONE so the pane resumes/respawns instead of staying blocked.
             const reason = localRecoveryBlockReason(outcome.blockedCode);
+            if (isRemoteSessionGoneCode(reason)) {
+              dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
+              settle({ kind: "exited" });
+              return;
+            }
             settle({ kind: "blocked", reason });
           } else if (outcome.affirmativeExit) {
             // retry_owned matched the exact (backend, epoch, incarnation) tuple before reporting
@@ -3686,7 +3772,21 @@ function WorkspaceApp({
             onResult({ kind: "rebound" });
             return;
           }
-          onResult({ kind: "ready", session: { ...current, remoteConnectionState: "connected", remoteGeneration: status.generation } });
+          dispatchToWorkspace(session.workspaceId, { type: "SESSION_REMOTE_STATUS", status });
+          onResult({
+            kind: "ready",
+            session: {
+              ...current,
+              remoteConnectionState: "connected",
+              remoteGeneration: status.generation,
+              remoteFailure: status.failure,
+              recoveryState: null,
+              backendUnavailableReason: null,
+              lifecycle: "running",
+              reconnectLifecycle: "idle",
+              reconnectError: null,
+            },
+          });
         }).catch(() => { if (live) onResult({ kind: "cancelled" }); });
         return () => { live = false; stopListening(); };
       }
@@ -3782,6 +3882,12 @@ function WorkspaceApp({
     activeAutoResumeCancelRef.current = scheduleAgentAutoResume({
       workspaceId: activeProject.workspaceId,
       state: pending.state,
+      getState: () => {
+        if ((stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId) !== activeProject.workspaceId) {
+          return null;
+        }
+        return stateRef.current === pending.stateBeforeRestore ? pending.state : stateRef.current;
+      },
       recoveredFromHmr,
       // An agent conversation is always resumed: the restore policy only decides when plain
       // shells start, since a pane left on "Session disconnected" has to be reopened by hand.
@@ -3792,9 +3898,17 @@ function WorkspaceApp({
         dispatchWorkspaceAction({ type: "SUPPRESS_NEXT_ATTENTION", sessionId });
         try {
           await handleReconnectAgentSession(sessionId, { silent: true });
-        } catch {
-          // If auto-resume fails in background, fallback to fresh shell in that worktree
-          // so user never lands on a dead "Session disconnected / Reconnect" screen.
+        } catch (error) {
+          // On a remote workspace (paired or SSH), a transient error during reboot/network outage
+          // must NOT overwrite the agent conversation with a plain shell: rethrow so the scheduler
+          // retries resuming the actual agent once the remote host returns.
+          const isRemoteWorkspace =
+            isPairedWorkspaceId(activeProject.workspaceId) || isRemoteWorkspaceId(activeProject.workspaceId);
+          if (isRemoteWorkspace && isTransientRemoteReconnectError(error)) {
+            throw error;
+          }
+          // If auto-resume fails permanently in background, fallback to fresh shell in that
+          // worktree so user never lands on a dead "Session disconnected / Reconnect" screen.
           await ensureSessionBackends?.([sessionId], { fallbackToShell: true })?.catch((fallbackError) => {
             reportRuntimeError(fallbackError);
           });
@@ -3820,8 +3934,14 @@ function WorkspaceApp({
     const stateOf = workspaceStateFor;
     const dispatchTo = dispatchToWorkspace;
 
+    const hostOnlineListeners = new Set<() => void>();
+    const notifyHostOnline = () => {
+      for (const listener of hostOnlineListeners) listener();
+    };
+
     const stopParkedRemoteRecovery = startParkedRemoteRecovery({
       projects: projectsRef.current,
+      listProjects: () => projectsRef.current,
       isMounted,
       getState: stateOf,
       dispatch: dispatchTo,
@@ -3831,14 +3951,29 @@ function WorkspaceApp({
           sessions,
           dispatch: (action) => dispatchTo(workspaceId, action),
           onError: (error) => console.error("Parked SSH session reconciliation failed:", error),
+          slowProbeIntervalMs: SSH_PAUSED_PROBE_INTERVAL_MS,
         });
         void recovery.ready.catch((error) => console.error("Parked SSH status subscription failed:", error));
         return recovery.stop;
       },
-      refreshPaired: (workspaceId, sessionId, onReady) =>
+      // Parked paired retries are consolidated in `startPairedRemoteWatcher` (which subscribes to
+      // live status, reachability, focus/online, and the 30s safety tick), avoiding duplicate polls.
+      pairedRetryIntervalMs: 0,
+      refreshPaired: (workspaceId, sessionId, onReady, onCancelled) =>
         handleRefreshSessionIdentity(sessionId, (result) => {
           if (result.kind === "ready") onReady(result.session);
+          else if (result.kind === "cancelled") onCancelled?.();
         }, workspaceId),
+    });
+
+    const stopPairedRemoteWatcher = startPairedRemoteWatcher({
+      listProjects: () => projectsRef.current,
+      getState: stateOf,
+      dispatch: dispatchTo,
+      subscribeSnapshots: subscribeWorkspaceSnapshots,
+      refreshPaired: (workspaceId, sessionId, onResult) =>
+        handleRefreshSessionIdentity(sessionId, onResult, workspaceId),
+      onHostOnline: notifyHostOnline,
     });
 
     const stopWatcher = startAgentAutoResumeWatcher({
@@ -3846,36 +3981,53 @@ function WorkspaceApp({
       getState: stateOf,
       mountedWorkspaceId: () => stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId,
       subscribe: subscribeWorkspaceSnapshots,
+      subscribeHostOnline: (listener) => {
+        hostOnlineListeners.add(listener);
+        return () => hostOnlineListeners.delete(listener);
+      },
       reconnect: (workspaceId, sessionId) => {
         const project = projectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
         if (!project) return Promise.resolve();
-        dispatchTo(workspaceId, { type: "SUPPRESS_NEXT_ATTENTION", sessionId });
-        return reconnectAgentSession(
-          sessionId,
-          createAppReconnectDependencies({
-            getSessions: () => stateOf(workspaceId)?.sessions ?? {},
-            dispatch: (action) => dispatchTo(workspaceId, action),
-            persist: async (result, localSession) => {
-              const current = stateOf(workspaceId);
-              if (!current) return;
-              const nextState = workspaceReducer(current, {
-                type: "REBIND_SESSION_BACKEND",
-                sessionId: localSession.id,
-                backendSessionId: result.sessionId,
-                cwd: result.session.cwd ?? localSession.cwd,
-                daemonEpoch: result.daemonEpoch,
-                incarnation: result.session.incarnation ?? null,
-                clearAgent: false,
-              });
-              await persistSessionStrict(workspaceId, project.repoRoot, nextState);
-            },
-          }),
-        ).then(() => setSessionSleeping(sessionId, false));
+        const currentSession = stateOf(workspaceId)?.sessions[sessionId];
+        if (
+          currentSession &&
+          currentSession.backendSessionId &&
+          !isStandbyBackendSessionId(currentSession.backendSessionId) &&
+          currentSession.lifecycle === "running"
+        ) {
+          return Promise.resolve();
+        }
+        return runCoalescedAgentReconnect(workspaceId, sessionId, () => {
+          dispatchTo(workspaceId, { type: "SUPPRESS_NEXT_ATTENTION", sessionId });
+          return reconnectAgentSession(
+            sessionId,
+            createAppReconnectDependencies({
+              getSessions: () => stateOf(workspaceId)?.sessions ?? {},
+              dispatch: (action) => dispatchTo(workspaceId, action),
+              persist: async (result, localSession) => {
+                const current = stateOf(workspaceId);
+                if (!current) return;
+                const nextState = workspaceReducer(current, {
+                  type: "REBIND_SESSION_BACKEND",
+                  sessionId: localSession.id,
+                  backendSessionId: result.sessionId,
+                  cwd: result.session.cwd ?? localSession.cwd,
+                  daemonEpoch: result.daemonEpoch,
+                  incarnation: result.session.incarnation ?? null,
+                  clearAgent: false,
+                });
+                await persistSessionStrict(workspaceId, project.repoRoot, nextState);
+              },
+            }),
+          ).then(() => setSessionSleeping(sessionId, false));
+        });
       },
     });
     agentAutoResumeStopRef.current = () => {
+      stopPairedRemoteWatcher();
       stopWatcher();
       stopParkedRemoteRecovery();
+      hostOnlineListeners.clear();
     };
     // Started once per app launch, the first moment the mounted project has restored.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4834,9 +4986,10 @@ function WorkspaceApp({
     toast.warning(message);
   }, []);
 
-  const handleAddTerminalTab = useCallback((shell?: string) => {
-    // Mail mode hides the worktree layout, so a terminal-tab shortcut must not mutate it invisibly.
-    if (activityModeRef.current === "mail") return;
+  const handleAddTerminalTab = useCallback((shell?: string, targetWorktree?: Worktree) => {
+    // Mail mode hides the worktree layout, so a terminal-tab shortcut must not mutate it invisibly
+    // unless a caller explicitly targeted a worktree (e.g. Command Palette switching to Worktrees).
+    if (!targetWorktree && activityModeRef.current === "mail") return;
     // Every refusal below used to return silently, so a click on "New Terminal" could do nothing
     // with no trace. Say why, and record it so a release log shows which guard fired.
     if (activeRemoteHostRef.current) {
@@ -4854,7 +5007,7 @@ function WorkspaceApp({
       refuseTerminalOpen("project-not-registered", "Terminal was not opened: this project is still connecting.");
       return;
     }
-    const activeWt = activeWorktreeRef.current ?? stateRef.current.worktrees[0];
+    const activeWt = targetWorktree ?? activeWorktreeRef.current ?? stateRef.current.worktrees[0];
     if (!activeWt) {
       refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
       return;
@@ -5653,7 +5806,7 @@ function WorkspaceApp({
     setIsCreateOpen(false);
     setCreateTargetProject(null);
   }, []);
-  const lastPaletteToggleAtRef = useRef(0);
+  const lastPaletteToggleAtRef = useRef(-Infinity);
   const handleOpenCommandPalette = useCallback(() => {
     if (activeRemoteHostRef.current) return;
     const now = performance.now();
@@ -5915,24 +6068,25 @@ function WorkspaceApp({
     preloadSettingsDialog();
     const validSection =
       typeof section === "string" &&
-      [
-        "general",
-        "appearance",
-        "terminal",
-        "shortcuts",
-        "agents",
-        "browser",
-        "notifications",
-        "remote",
-        "ssh",
-        "permissions",
-      ].includes(section)
+      (section === "ssh" || SETTINGS_NAV_SECTIONS.some((entry) => entry.id === section))
         ? (section as SectionId)
         : undefined;
     setSettingsInitialSection(validSection);
     setSettingsRemoteContext(validSection === "remote" ? remoteContext : undefined);
     setIsSettingsOpen(true);
   }, []);
+  const handleOpenResources = useCallback(() => setIsResourcesOpen(true), []);
+  const handleOpenOnboarding = useCallback(() => {
+    window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
+  }, []);
+  const paletteAppearanceProp = useMemo(
+    () => ({
+      settings: paletteAppearance.settings,
+      updateSettings: paletteAppearance.updateSettings,
+      onOpen: () => handleOpenSettings("appearance"),
+    }),
+    [handleOpenSettings, paletteAppearance.settings, paletteAppearance.updateSettings],
+  );
   handleOpenSettingsRef.current = handleOpenSettings;
   const handleOpenSshSettings = useCallback(() => handleOpenSettings("ssh"), [handleOpenSettings]);
   const handleCloseSettings = useCallback(() => {
@@ -8275,8 +8429,9 @@ function WorkspaceApp({
                 activity={activity}
                 inboxItems={unifiedInboxItems}
                 agents={launchableAgents}
+                defaultAgentId={agentSettings.defaultAgentId}
                 chatLaunchAvailable={chatLaunchAvailable}
-                appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
+                appearance={paletteAppearanceProp}
                 shortcutHandlers={shortcutHandlers}
                 shortcutContext={shortcutContext}
                 onSelectProject={handleSelectProject}
@@ -8318,8 +8473,8 @@ function WorkspaceApp({
                 onSplitWithMail={handlePaletteSplitWithMail}
                 onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
                 onOpenSettings={handleOpenSettings}
-                onOpenResources={() => setIsResourcesOpen(true)}
-                onOpenOnboarding={() => window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT))}
+                onOpenResources={handleOpenResources}
+                onOpenOnboarding={handleOpenOnboarding}
                 onClose={handleCloseCommandPalette}
               />
             );
