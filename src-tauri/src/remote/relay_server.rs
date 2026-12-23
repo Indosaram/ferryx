@@ -27,9 +27,17 @@
 //! machine); paired sessions do not count. Pairing expires after 30 seconds; sends
 //! time out after 30 seconds and sessions after their kind's lifetime.
 
-use crate::account::store::SupervisorLeaseRecord;
-use crate::account::supervisor_bots::{self as bots, BotError};
-use crate::account::supervisor_lease::{self as lease, LeaseError};
+use crate::remote::account_gateway::{
+    bot_ack, bot_reason, lease_ack, lease_reason, AccountGateway, AccountGatewayError,
+    AccountRefusal, AccountRole, AuthorizeCallerRequest, BackfillDeviceKeyRequest,
+    CallerAuthorization, ControlAdmissionRequest, LocalAccountGateway, MachineEntitlementRequest,
+    SupervisorBotCall, SupervisorLeaseCall, SuspensionTargetsRequest, TouchMachineRequest,
+    LEASE_UNSUPPORTED, MACHINE_TOUCH_INTERVAL,
+};
+pub use crate::remote::account_gateway::{
+    bump_supervisor_lease_epoch, lease_quarantine_end, LEASE_CONTACT_WINDOW_SECS,
+    LEASE_RESERVED_FOR_FOREIGN_MACHINE,
+};
 use crate::remote::auth::{verify_control_challenge, write_private_json};
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
@@ -39,8 +47,7 @@ use crate::remote::protocol::{
     SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
     SupervisorTokenClaim, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
-    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY,
-    SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
+    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
 };
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
@@ -64,6 +71,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
+
+fn relay_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    AccountRefusal::new(status, code, message).into_response()
+}
 
 /// How long a session may sit waiting for its data or client half before
 /// the relay gives up and evicts it from the registry.
@@ -748,7 +759,7 @@ struct RelayInner {
     /// deliveries never share a queue, and so tests that build a `ControlChannel`
     /// directly keep working with notices alone.
     grant_channels: Mutex<HashMap<String, mpsc::Sender<GrantDeliveryRequest>>>,
-    account_state: Mutex<Option<Arc<crate::account::service::AccountState>>>,
+    account_gateway: Mutex<Option<Arc<dyn AccountGateway>>>,
     machine_public_keys: Mutex<HashMap<String, String>>,
     key_store_path: Option<std::path::PathBuf>,
     admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
@@ -775,8 +786,6 @@ struct RelayInner {
     /// `GRACE_SECS`. Another relay (a standby, or the primary before a promotion) may have
     /// answered renewals this relay never saw; their holder stands down before this passes.
     lease_quarantine_until: AtomicU64,
-    /// Last supervisor lease request per account machine, in memory only (see [`LeaseContacts`]).
-    lease_contacts: LeaseContacts,
     #[cfg(test)]
     spliced_taps: Mutex<HashMap<String, Arc<Mutex<Vec<u8>>>>>,
     /// Browser bridges served on the duplex path, so tests can tell it from the splice.
@@ -914,7 +923,7 @@ impl RelayState {
                 machine_tokens: state.inner.machine_tokens.clone(),
                 control_channels: Mutex::new(HashMap::new()),
                 grant_channels: Mutex::new(HashMap::new()),
-                account_state: Mutex::new(None),
+                account_gateway: Mutex::new(None),
                 machine_public_keys: Mutex::new(keys),
                 key_store_path: state.inner.key_store_path.clone(),
                 admission: Mutex::new(HashMap::new()),
@@ -931,7 +940,6 @@ impl RelayState {
                 lease_quarantine_until: AtomicU64::new(
                     state.inner.lease_quarantine_until.load(Ordering::Relaxed),
                 ),
-                lease_contacts: LeaseContacts::default(),
                 #[cfg(test)]
                 spliced_taps: Mutex::new(HashMap::new()),
                 #[cfg(test)]
@@ -985,7 +993,7 @@ impl RelayState {
                 next_generation: AtomicU64::new(1),
                 control_channels: Mutex::new(HashMap::new()),
                 grant_channels: Mutex::new(HashMap::new()),
-                account_state: Mutex::new(None),
+                account_gateway: Mutex::new(None),
                 machine_public_keys: Mutex::new(keys),
                 key_store_path,
                 admission: Mutex::new(HashMap::new()),
@@ -999,7 +1007,6 @@ impl RelayState {
                 data_pool: Mutex::new(HashMap::new()),
                 require_e2e: require_e2e_from_env(),
                 lease_quarantine_until: AtomicU64::new(lease_quarantine_end(current_time_secs())),
-                lease_contacts: LeaseContacts::default(),
                 #[cfg(test)]
                 spliced_taps: Mutex::new(HashMap::new()),
                 #[cfg(test)]
@@ -1019,688 +1026,45 @@ impl RelayState {
     }
 }
 
-/// End of the startup lease quarantine for a relay started at `started_at`: the longest a
-/// holder can keep running on a renew another relay answered before this one started.
-fn lease_quarantine_end(started_at: u64) -> u64 {
-    started_at + lease::TTL_SECS + lease::GRACE_SECS
-}
-
-/// How long a machine's last lease request keeps it in `leaseCapableMachines`. Long enough
-/// that a standby whose owner stopped its hub (it sends nothing) or a laptop asleep for a few
-/// days still counts; a relay restart forgets every contact until each machine speaks again.
-pub const LEASE_CONTACT_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
-
-/// Machines that spoke the lease protocol to this relay, keyed by account, supervisor bot and
-/// relay machine id, with the relay-clock time of their last enrolled lease request for that
-/// bot. In memory only.
-#[derive(Default)]
-struct LeaseContacts(Mutex<HashMap<(String, String, String), u64>>);
-
-impl LeaseContacts {
-    /// Records `machine_id`'s lease request for bot `supervisor_id` at `now` and returns the
-    /// machines seen for that bot of the account within [`LEASE_CONTACT_WINDOW_SECS`], sorted;
-    /// contacts past the window are dropped.
-    fn note(&self, user_id: &str, supervisor_id: &str, machine_id: &str, now: u64) -> Vec<String> {
-        let mut contacts = self.0.lock();
-        contacts.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
-        let seen = contacts
-            .entry((
-                user_id.to_owned(),
-                supervisor_id.to_owned(),
-                machine_id.to_owned(),
-            ))
-            .or_insert(now);
-        *seen = (*seen).max(now);
-        let mut machines: Vec<String> = contacts
-            .keys()
-            .filter(|(user, bot, _)| user == user_id && bot == supervisor_id)
-            .map(|(_, _, machine)| machine.clone())
-            .collect();
-        machines.sort();
-        machines
-    }
-}
-
-/// Refusal code when `reservedFor` names a machine outside the releasing machine's account.
-pub const LEASE_RESERVED_FOR_FOREIGN_MACHINE: &str = "LEASE_RESERVED_FOR_FOREIGN_MACHINE";
-
-/// Reason a read-only standby gives for acquire and release.
-const LEASE_READ_ONLY: &str = crate::account::store::store_sqlite::READ_ONLY_ERROR_CODE;
-
-fn lease_ack(request_id: String, outcome: SupervisorLeaseOutcome) -> SupervisorLeaseAck {
-    SupervisorLeaseAck {
-        request_id,
-        outcome,
-        fence: None,
-        holder_machine_id: None,
-        holder_label: None,
-        expires_in_secs: None,
-        previous_expires_in_secs: None,
-        checkpoint_id: None,
-        account_machine_count: None,
-        reason_code: None,
-        lease_capable_machines: None,
-        released: None,
-        no_holder: None,
-    }
-}
-
-fn lease_reason(ack: SupervisorLeaseAck, code: &str) -> SupervisorLeaseAck {
-    SupervisorLeaseAck {
-        reason_code: Some(code.to_string()),
-        ..ack
-    }
-}
-
-fn lease_error_ack(request_id: String, error: &LeaseError) -> SupervisorLeaseAck {
-    let (outcome, code) = match error {
-        LeaseError::Unsupported => (
-            SupervisorLeaseOutcome::Unavailable,
-            lease::LEASE_UNSUPPORTED,
-        ),
-        // The standby marker appeared between the read-only check and the write.
-        LeaseError::Store(message) if message.starts_with(LEASE_READ_ONLY) => {
-            (SupervisorLeaseOutcome::Unavailable, LEASE_READ_ONLY)
-        }
-        LeaseError::Store(_) => {
-            tracing::warn!(%error, "supervisor lease store error");
-            (SupervisorLeaseOutcome::Unavailable, error.code())
-        }
-        _ => (SupervisorLeaseOutcome::Refused, error.code()),
-    };
-    lease_reason(lease_ack(request_id, outcome), code)
-}
-
-/// One `machines` row, read inside the lease connection instead of loading the whole store.
-struct LeaseMachine {
-    user_id: String,
-    public_key: String,
-    display_name: String,
-}
-
-fn lease_machine(
-    conn: &rusqlite::Connection,
-    machine_id: &str,
-) -> Result<Option<LeaseMachine>, LeaseError> {
-    use rusqlite::OptionalExtension as _;
-    conn.query_row(
-        "SELECT user_id, public_key, display_name FROM machines WHERE machine_id = ?1",
-        rusqlite::params![machine_id],
-        |row| {
-            Ok(LeaseMachine {
-                user_id: row.get(0)?,
-                public_key: row.get(1)?,
-                display_name: row.get(2)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(|error| LeaseError::Store(format!("Failed to read lease machine: {error}")))
-}
-
-/// The account of the socket's machine: its enrolled record must carry the very key the
-/// control socket proved, so an operator-token enrollment of a foreign key under an account
-/// machine's id never speaks for that account.
-fn lease_owner(
-    conn: &rusqlite::Connection,
-    machine_id: &str,
-    public_key: &str,
-) -> Result<String, LeaseError> {
-    match lease_machine(conn, machine_id)? {
-        Some(machine) if machine.public_key == public_key => Ok(machine.user_id),
-        _ => Err(LeaseError::NotEnrolled),
-    }
-}
-
-fn account_machine_count(conn: &rusqlite::Connection, user_id: &str) -> Result<u32, LeaseError> {
-    let count: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM machines WHERE user_id = ?1",
-            rusqlite::params![user_id],
-            |row| row.get(0),
-        )
-        .map_err(|error| LeaseError::Store(format!("Failed to count account machines: {error}")))?;
-    Ok(u32::try_from(count).unwrap_or(u32::MAX))
-}
-
-/// Fills the holder fields of `ack` from `row`, and for a released row how it was released (a
-/// move's reservation target, by id and label, and the time left of it); `expires_at` overrides
-/// the row's expiry (the startup quarantine's expiry).
-fn describe_lease(
-    conn: &rusqlite::Connection,
-    user_id: &str,
-    ack: SupervisorLeaseAck,
-    row: Option<&SupervisorLeaseRecord>,
-    expires_at: Option<u64>,
-    now: u64,
-) -> Result<SupervisorLeaseAck, LeaseError> {
-    let Some(row) = row else {
-        return Ok(ack);
-    };
-    let holder_label = lease_machine(conn, &row.holder_machine_id)?
-        .filter(|machine| machine.user_id == user_id)
-        .map(|machine| machine.display_name);
-    let mut released = if row.released {
-        lease::release_report(row, lease::relay_epoch(conn)?, now)
-    } else {
-        None
-    };
-    if let Some(released) = released.as_mut() {
-        if let Some(target) = released.reserved_for.as_deref() {
-            released.reserved_for_label = lease_machine(conn, target)?
-                .filter(|machine| machine.user_id == user_id)
-                .map(|machine| machine.display_name);
-        }
-    }
-    Ok(SupervisorLeaseAck {
-        released,
-        fence: Some(row.fence),
-        holder_machine_id: Some(row.holder_machine_id.clone()),
-        holder_label,
-        expires_in_secs: Some(expires_at.unwrap_or(row.expires_at).saturating_sub(now)),
-        checkpoint_id: row.checkpoint_id.clone(),
-        ..ack
-    })
-}
-
-/// While the startup quarantine runs, the expiry a writable relay reports to `machine_id` for an
-/// un-released row held by another machine (in any epoch): late enough that
-/// `expires_at + GRACE_SECS` is not before the quarantine end. `None` for the row's own holder,
-/// a released row, no row, or once the quarantine passed.
-fn quarantined_expiry(
-    row: Option<&SupervisorLeaseRecord>,
-    machine_id: &str,
-    quarantine_until: u64,
-    now: u64,
-) -> Option<u64> {
-    row.filter(|row| !row.released && row.holder_machine_id != machine_id && now < quarantine_until)
-        .map(|row| {
-            row.expires_at
-                .max(quarantine_until.saturating_sub(lease::GRACE_SECS))
-        })
-}
-
-/// A query answers `granted` when the asking machine holds a live lease, `refused` with
-/// `LEASE_HELD` when another machine does, and `released` when the lease is free.
-fn query_outcome(
-    machine_id: &str,
-    row: Option<&SupervisorLeaseRecord>,
-    expires_at: Option<u64>,
-    epoch: u64,
-    now: u64,
-) -> (SupervisorLeaseOutcome, Option<&'static str>) {
-    match row {
-        Some(row)
-            if !row.released
-                && lease::fence_epoch(row.fence) == epoch
-                && now
-                    < expires_at
-                        .unwrap_or(row.expires_at)
-                        .saturating_add(lease::GRACE_SECS) =>
-        {
-            if row.holder_machine_id == machine_id {
-                (SupervisorLeaseOutcome::Granted, None)
-            } else {
-                (SupervisorLeaseOutcome::Refused, Some("LEASE_HELD"))
-            }
-        }
-        _ => (SupervisorLeaseOutcome::Released, None),
-    }
-}
-
-/// Answers one lease request on the writable primary, inside one lease transaction.
-/// `quarantine_until` is this relay's startup quarantine end (`lease_quarantine_until`).
-fn primary_lease_step(
-    conn: &rusqlite::Connection,
-    contacts: &LeaseContacts,
-    machine_id: &str,
-    public_key: &str,
-    request: &SupervisorLeaseRequest,
-    now: u64,
-    quarantine_until: u64,
-) -> Result<SupervisorLeaseAck, LeaseError> {
-    let epoch = lease::relay_epoch(conn)?;
-    let user_id = lease_owner(conn, machine_id, public_key)?;
-    let supervisor = request.supervisor_id();
-    // An unknown or deleted bot is refused before anything is recorded for it.
-    if !bots::is_live(conn, &user_id, supervisor)? {
-        return Err(LeaseError::UnknownSupervisor);
-    }
-    let previous = lease::current(conn, &user_id, supervisor)?;
-    let base = SupervisorLeaseAck {
-        account_machine_count: Some(account_machine_count(conn, &user_id)?),
-        lease_capable_machines: Some(contacts.note(&user_id, supervisor, machine_id, now)),
-        ..lease_ack(
-            request.request_id().to_string(),
-            SupervisorLeaseOutcome::Refused,
-        )
-    };
-    let refuse = |code: &str| {
-        describe_lease(
-            conn,
-            &user_id,
-            lease_reason(base.clone(), code),
-            previous.as_ref(),
-            None,
-            now,
-        )
-    };
-    match request {
-        SupervisorLeaseRequest::SupervisorLeaseAcquire(acquire) => {
-            // Right after start no other machine may take the row, not even with `force`: a
-            // standby may have renewed its holder in a way the recorded expiry does not show.
-            if let Some(expires_at) =
-                quarantined_expiry(previous.as_ref(), machine_id, quarantine_until, now)
-            {
-                let ack = lease_reason(base.clone(), "LEASE_HELD");
-                return describe_lease(
-                    conn,
-                    &user_id,
-                    ack,
-                    previous.as_ref(),
-                    Some(expires_at),
-                    now,
-                );
-            }
-            match lease::acquire(
-                conn,
-                &user_id,
-                supervisor,
-                machine_id,
-                now,
-                acquire.checkpoint_id.as_deref(),
-                acquire.force,
-            ) {
-                Ok(granted) => {
-                    // A new fence displaced the previous row. Its holder may still believe it
-                    // holds until its own expiry plus grace; a released row stood down already.
-                    // Until the startup quarantine ends, a holder this relay never saw (renewed
-                    // through a standby, or newer than a restored replica) may still run. That
-                    // holds for the row's own holder re-acquiring too: a replica that missed an
-                    // A->B takeover restores A's row, and B may still run for up to a TTL.
-                    let previous_expires_in_secs = previous
-                        .as_ref()
-                        .filter(|row| row.fence != granted.fence)
-                        .map(|row| {
-                            let row_based = if row.released {
-                                0
-                            } else {
-                                row.expires_at
-                                    .saturating_add(lease::GRACE_SECS)
-                                    .saturating_sub(now)
-                            };
-                            row_based.max(quarantine_until.saturating_sub(now))
-                        });
-                    let ack = SupervisorLeaseAck {
-                        outcome: SupervisorLeaseOutcome::Granted,
-                        previous_expires_in_secs,
-                        ..base.clone()
-                    };
-                    describe_lease(conn, &user_id, ack, Some(&granted), None, now)
-                }
-                Err(
-                    error @ (LeaseError::Held { .. }
-                    | LeaseError::Reserved { .. }
-                    | LeaseError::CheckpointMismatch { .. }
-                    | LeaseError::FenceExhausted),
-                ) => refuse(error.code()),
-                Err(error) => Err(error),
-            }
-        }
-        SupervisorLeaseRequest::SupervisorLeaseRenew(renew) => {
-            match lease::renew(
-                conn,
-                &user_id,
-                supervisor,
-                machine_id,
-                renew.fence,
-                now,
-                renew.checkpoint_id.as_deref(),
-            ) {
-                Ok(renewed) => {
-                    let ack = SupervisorLeaseAck {
-                        outcome: SupervisorLeaseOutcome::Renewed,
-                        ..base.clone()
-                    };
-                    describe_lease(conn, &user_id, ack, Some(&renewed), None, now)
-                }
-                Err(error @ LeaseError::NotHolder) => refuse(error.code()),
-                Err(error) => Err(error),
-            }
-        }
-        SupervisorLeaseRequest::SupervisorLeaseRelease(release) => {
-            if let Some(target) = release.reserved_for.as_deref() {
-                // The reservation may only name a machine enrolled to the same account.
-                let same_account =
-                    lease_machine(conn, target)?.is_some_and(|machine| machine.user_id == user_id);
-                if !same_account {
-                    return refuse(LEASE_RESERVED_FOR_FOREIGN_MACHINE);
-                }
-            }
-            let checkpoint = release.checkpoint_id.as_deref();
-            let released = match release.reserved_for.as_deref() {
-                Some(target) => lease::release_to(
-                    conn,
-                    &user_id,
-                    supervisor,
-                    machine_id,
-                    release.fence,
-                    now,
-                    checkpoint,
-                    target,
-                )?,
-                None => lease::release(
-                    conn,
-                    &user_id,
-                    supervisor,
-                    machine_id,
-                    release.fence,
-                    now,
-                    checkpoint,
-                )?,
-            };
-            if !released {
-                return refuse(LeaseError::NotHolder.code());
-            }
-            let row = lease::current(conn, &user_id, supervisor)?;
-            let ack = SupervisorLeaseAck {
-                outcome: SupervisorLeaseOutcome::Released,
-                ..base.clone()
-            };
-            describe_lease(conn, &user_id, ack, row.as_ref(), None, now)
-        }
-        SupervisorLeaseRequest::SupervisorLeaseQuery(query) => {
-            let quarantined =
-                quarantined_expiry(previous.as_ref(), machine_id, quarantine_until, now);
-            let (outcome, code) = match quarantined {
-                // Held for everyone but the row's holder until the quarantine ends, in any epoch.
-                Some(_) => (SupervisorLeaseOutcome::Refused, Some("LEASE_HELD")),
-                None => query_outcome(machine_id, previous.as_ref(), None, epoch, now),
-            };
-            // A free lease: how long, and who told the owner (the asker, if it just did and
-            // nobody did before it).
-            let no_holder = (outcome == SupervisorLeaseOutcome::Released)
-                .then(|| {
-                    lease::no_holder_span(
-                        conn,
-                        &user_id,
-                        supervisor,
-                        previous.as_ref(),
-                        now,
-                        query.no_holder_reported.then_some(machine_id),
-                    )
+/// Drives a gateway call from a synchronous test, inside or outside a runtime.
+#[cfg(test)]
+fn block_on_gateway<F>(fut: F) -> F::Output
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("build test tokio runtime")
+                        .block_on(fut)
                 })
-                .transpose()?;
-            let ack = SupervisorLeaseAck {
-                outcome,
-                reason_code: code.map(str::to_string),
-                no_holder,
-                ..base.clone()
-            };
-            describe_lease(conn, &user_id, ack, previous.as_ref(), quarantined, now)
-        }
+                .join()
+                .expect("test gateway thread panicked")
+        })
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime")
+            .block_on(fut)
     }
 }
 
-/// The lease capabilities an account-enabled relay advertises for the store in `dir`:
-/// `supervisorLeaseV1` always, and `supervisorLeaseV2` only when the store has the bot
-/// registry. A read-only replica that predates schema v9 knows bot `default` only, and a client
-/// that believed it served bots would read every other bot as deleted.
-fn supervisor_lease_capabilities(dir: &std::path::Path) -> Vec<String> {
-    let mut capabilities = vec![SUPERVISOR_LEASE_CAPABILITY.to_string()];
-    match lease::lease_read(dir, |conn| bots::registry_exists(conn)) {
-        Ok(true) => capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string()),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::warn!(%error, "supervisor bot registry check failed; not advertising v2")
-        }
-    }
-    capabilities
-}
-
-/// Advances the supervisor lease epoch of the account store in `dir` and returns the new epoch.
-///
-/// A standby promotion runs this (`ferryx-relay bump-lease-epoch`) after the relay is stopped
-/// and the read-only marker is gone, before the relay starts writable, so every fence the old
-/// primary issued is below every fence the promoted relay grants. Refused while the marker is
-/// still present.
-pub fn bump_supervisor_lease_epoch(dir: &std::path::Path) -> Result<u64, String> {
-    lease::lease_transaction(dir, |tx| lease::bump_relay_epoch(tx))
-        .map_err(|error: LeaseError| error.to_string())
-}
-
-impl RelayState {
-    /// Answers one supervisor lease request from the control socket of `machine_id`.
-    ///
-    /// `machine_id` is the identity the control socket proved; only an Ed25519-bound socket
-    /// (one with a key in the machine registry) can act on a lease. `now` is the relay's clock.
-    fn answer_supervisor_lease(
-        &self,
-        machine_id: &str,
-        request: &SupervisorLeaseRequest,
-        now: u64,
-    ) -> SupervisorLeaseAck {
-        let request_id = request.request_id().to_string();
-        let Some(account) = self.account_state() else {
-            return lease_reason(
-                lease_ack(request_id, SupervisorLeaseOutcome::Unavailable),
-                lease::LEASE_UNSUPPORTED,
-            );
-        };
-        if !bots::is_valid_supervisor_id(request.supervisor_id()) {
-            return lease_reason(
-                lease_ack(request_id, SupervisorLeaseOutcome::Refused),
-                BotError::InvalidId.code(),
-            );
-        }
-        let public_key = self
-            .inner
-            .machine_public_keys
-            .lock()
-            .get(machine_id)
-            .cloned();
-        let Some(public_key) = public_key else {
-            return lease_error_ack(request_id, &LeaseError::NotEnrolled);
-        };
-        let result = if account.is_read_only() {
-            answer_standby_lease(
-                &account.data_dir,
-                &self.inner.lease_contacts,
-                machine_id,
-                &public_key,
-                request,
-                now,
-            )
-        } else {
-            let quarantine_until = self.inner.lease_quarantine_until.load(Ordering::Relaxed);
-            lease::lease_transaction(&account.data_dir, |tx| {
-                primary_lease_step(
-                    tx,
-                    &self.inner.lease_contacts,
-                    machine_id,
-                    &public_key,
-                    request,
-                    now,
-                    quarantine_until,
-                )
-            })
-        };
-        result.unwrap_or_else(|error| lease_error_ack(request_id, &error))
-    }
-
-    /// Answers one supervisor bot registry request from the control socket of `machine_id`,
-    /// authenticated like a lease request. A list or holder lookup is a read and works on a
-    /// read-only standby; every change needs the writable primary.
-    fn answer_supervisor_bot(
-        &self,
-        machine_id: &str,
-        request: &SupervisorBotRequest,
-        now: u64,
-    ) -> SupervisorBotAck {
-        let request_id = request.request_id().to_string();
-        let Some(account) = self.account_state() else {
-            return bot_reason(
-                bot_ack(request_id, SupervisorBotOutcome::Unavailable),
-                lease::LEASE_UNSUPPORTED,
-            );
-        };
-        let public_key = self
-            .inner
-            .machine_public_keys
-            .lock()
-            .get(machine_id)
-            .cloned();
-        let Some(public_key) = public_key else {
-            return bot_reason(
-                bot_ack(request_id, SupervisorBotOutcome::Refused),
-                LeaseError::NotEnrolled.code(),
-            );
-        };
-        // A read-only relay still lists; the machine reports what it hosts again next session.
-        let read = match request {
-            SupervisorBotRequest::SupervisorBotList(list) => {
-                list.hosting.is_none() || account.is_read_only()
-            }
-            SupervisorBotRequest::SupervisorHolderLookup(_) => true,
-            _ => false,
-        };
-        let result = if read {
-            lease::lease_read(&account.data_dir, |conn| {
-                supervisor_bot_step(conn, machine_id, &public_key, request, true, now)
-            })
-        } else if account.is_read_only() {
-            return bot_reason(
-                bot_ack(request_id, SupervisorBotOutcome::Unavailable),
-                LEASE_READ_ONLY,
-            );
-        } else {
-            lease::lease_transaction(&account.data_dir, |tx| {
-                supervisor_bot_step(tx, machine_id, &public_key, request, false, now)
-            })
-        };
-        result.unwrap_or_else(|error| bot_error_ack(request_id, &error))
-    }
-}
-
-/// A read-only standby refuses acquire and release, and never extends a lease: the primary
-/// never learns of a standby renew, so a lease kept alive past the replicated `expires_at` could
-/// overlap a takeover after failback.
-///
-/// A renew re-reads the replicated row. If the row is released, names another machine or
-/// fence, or the fence is not in the current epoch, it is refused with `LEASE_NOT_HOLDER`.
-/// Otherwise, on this relay's clock:
-/// - `now + TTL_SECS <= expires_at`: `renewed`. A daemon treats `renewed` as valid for
-///   `TTL_SECS` (less its margin) from when it sent the renew, so its deadline stays at or
-///   before the replicated expiry.
-/// - `now < expires_at`: `unavailable` with `ACCOUNT_STORE_READ_ONLY`. The holder keeps the
-///   deadline of its last grant (always before `expires_at`) and stands down when it passes.
-/// - after `expires_at`: refused with `LEASE_NOT_HOLDER`, so the holder stands down at once.
-///
-/// Every ack reports the replicated `expires_at`, never a later one; a query reports the
-/// replicated row as is. Renews and queries record the machine in `contacts`; acquire and
-/// release are refused before the machine is resolved, so they record no contact.
-fn answer_standby_lease(
-    dir: &std::path::Path,
-    contacts: &LeaseContacts,
-    machine_id: &str,
-    public_key: &str,
-    request: &SupervisorLeaseRequest,
-    now: u64,
-) -> Result<SupervisorLeaseAck, LeaseError> {
-    let request_id = request.request_id().to_string();
-    if matches!(
-        request,
-        SupervisorLeaseRequest::SupervisorLeaseAcquire(_)
-            | SupervisorLeaseRequest::SupervisorLeaseRelease(_)
-    ) {
-        return Ok(lease_reason(
-            lease_ack(request_id, SupervisorLeaseOutcome::Unavailable),
-            LEASE_READ_ONLY,
-        ));
-    }
-    lease::lease_read(dir, |conn| {
-        let epoch = lease::relay_epoch(conn)?;
-        let user_id = lease_owner(conn, machine_id, public_key)?;
-        let supervisor = request.supervisor_id();
-        if !bots::is_live(conn, &user_id, supervisor)? {
-            return Err(LeaseError::UnknownSupervisor);
-        }
-        let row = lease::current(conn, &user_id, supervisor)?;
-        let base = SupervisorLeaseAck {
-            account_machine_count: Some(account_machine_count(conn, &user_id)?),
-            lease_capable_machines: Some(contacts.note(&user_id, supervisor, machine_id, now)),
-            ..lease_ack(request_id, SupervisorLeaseOutcome::Refused)
-        };
-        match request {
-            SupervisorLeaseRequest::SupervisorLeaseRenew(renew) => {
-                let held = row.as_ref().filter(|row| {
-                    !row.released
-                        && row.holder_machine_id == machine_id
-                        && row.fence == renew.fence
-                        && lease::fence_epoch(renew.fence) == epoch
-                });
-                let ack = match held {
-                    Some(row) if now.saturating_add(lease::TTL_SECS) <= row.expires_at => {
-                        SupervisorLeaseAck {
-                            outcome: SupervisorLeaseOutcome::Renewed,
-                            ..base
-                        }
-                    }
-                    Some(row) if now < row.expires_at => lease_reason(
-                        SupervisorLeaseAck {
-                            outcome: SupervisorLeaseOutcome::Unavailable,
-                            ..base
-                        },
-                        LEASE_READ_ONLY,
-                    ),
-                    _ => lease_reason(base, LeaseError::NotHolder.code()),
-                };
-                describe_lease(conn, &user_id, ack, row.as_ref(), None, now)
-            }
-            _ => {
-                let (outcome, code) = query_outcome(machine_id, row.as_ref(), None, epoch, now);
-                // A read-only replica reports the span as replicated and records no reporter.
-                let no_holder = (outcome == SupervisorLeaseOutcome::Released)
-                    .then(|| {
-                        lease::no_holder_span(conn, &user_id, supervisor, row.as_ref(), now, None)
-                    })
-                    .transpose()?;
-                let ack = SupervisorLeaseAck {
-                    outcome,
-                    reason_code: code.map(str::to_string),
-                    no_holder,
-                    ..base
-                };
-                describe_lease(conn, &user_id, ack, row.as_ref(), None, now)
-            }
-        }
-    })
-}
-
-/// Answers a lease request off the async runtime and sends the ack; `false` ends the socket.
+/// Answers a lease request and sends the ack; `false` ends the socket.
 async fn send_supervisor_lease_ack(
     socket: &mut WebSocket,
     state: &RelayState,
     machine_id: &str,
     request: SupervisorLeaseRequest,
 ) -> bool {
-    let request_id = request.request_id().to_string();
-    let lease_state = state.clone();
-    let machine = machine_id.to_string();
-    let ack = match crate::ipc::run_blocking(move || {
-        Ok(lease_state.answer_supervisor_lease(&machine, &request, current_time_secs()))
-    })
-    .await
-    {
-        Ok(ack) => ack,
-        Err(error) => {
-            tracing::warn!(%error, "supervisor lease request failed");
-            lease_reason(
-                lease_ack(request_id, SupervisorLeaseOutcome::Unavailable),
-                LeaseError::Store(String::new()).code(),
-            )
-        }
-    };
+    let ack = state
+        .answer_supervisor_lease_async(machine_id, &request, current_time_secs())
+        .await;
     let Ok(payload) = serde_json::to_string(&ack) else {
         return true;
     };
@@ -1710,170 +1074,16 @@ async fn send_supervisor_lease_ack(
     )
 }
 
-fn bot_ack(request_id: String, outcome: SupervisorBotOutcome) -> SupervisorBotAck {
-    SupervisorBotAck {
-        request_id,
-        outcome,
-        bots: None,
-        bot: None,
-        reason_code: None,
-        conflict: None,
-        claim_revision: None,
-    }
-}
-
-fn bot_reason(ack: SupervisorBotAck, code: &str) -> SupervisorBotAck {
-    SupervisorBotAck {
-        reason_code: Some(code.to_string()),
-        ..ack
-    }
-}
-
-fn bot_error_ack(request_id: String, error: &BotError) -> SupervisorBotAck {
-    let (outcome, code) = match error {
-        BotError::Unsupported => (SupervisorBotOutcome::Unavailable, error.code()),
-        // The standby marker appeared between the read-only check and the write.
-        BotError::Store(message) if message.starts_with(LEASE_READ_ONLY) => {
-            (SupervisorBotOutcome::Unavailable, LEASE_READ_ONLY)
-        }
-        BotError::Store(_) => {
-            tracing::warn!(%error, "supervisor bot store error");
-            (SupervisorBotOutcome::Unavailable, error.code())
-        }
-        _ => (SupervisorBotOutcome::Refused, error.code()),
-    };
-    let conflict = match error {
-        BotError::TokenInUse(conflict) => Some(conflict.clone()),
-        _ => None,
-    };
-    SupervisorBotAck {
-        conflict,
-        ..bot_reason(bot_ack(request_id, outcome), code)
-    }
-}
-
-/// Answers one bot registry request for the account of the socket's machine on `conn` (the
-/// lease transaction for a change, a plain read connection for a list or holder lookup). Never
-/// records a lease contact: a holder lookup is not a lease request.
-fn supervisor_bot_step(
-    conn: &rusqlite::Connection,
-    machine_id: &str,
-    public_key: &str,
-    request: &SupervisorBotRequest,
-    read: bool,
-    now: u64,
-) -> Result<SupervisorBotAck, BotError> {
-    let ok = bot_ack(request.request_id().to_string(), SupervisorBotOutcome::Ok);
-    let user_id = match lease_owner(conn, machine_id, public_key) {
-        Ok(user_id) => user_id,
-        Err(error @ LeaseError::NotEnrolled) => {
-            return Ok(bot_reason(
-                SupervisorBotAck {
-                    outcome: SupervisorBotOutcome::Refused,
-                    ..ok
-                },
-                error.code(),
-            ))
-        }
-        Err(error) => return Err(error.into()),
-    };
-    Ok(match request {
-        SupervisorBotRequest::SupervisorBotList(list) => {
-            if let Some(hosting) = list.hosting.as_deref().filter(|_| !read) {
-                let bot = Some(hosting).filter(|bot| !bot.is_empty());
-                bots::record_hosting(conn, &user_id, machine_id, bot)?;
-            }
-            SupervisorBotAck {
-                bots: Some(bots::list(conn, &user_id, now)?),
-                ..ok
-            }
-        }
-        SupervisorBotRequest::SupervisorBotCreate(create) => {
-            let created = bots::create(conn, &user_id, &create.name, now)?;
-            SupervisorBotAck {
-                bot: Some(bots::holder_lookup(
-                    conn,
-                    &user_id,
-                    &created.supervisor_id,
-                    now,
-                )?),
-                ..ok
-            }
-        }
-        SupervisorBotRequest::SupervisorBotRename(rename) => {
-            bots::rename(conn, &user_id, &rename.supervisor_id, &rename.name, now)?;
-            SupervisorBotAck {
-                bot: Some(bots::holder_lookup(
-                    conn,
-                    &user_id,
-                    &rename.supervisor_id,
-                    now,
-                )?),
-                ..ok
-            }
-        }
-        SupervisorBotRequest::SupervisorBotDelete(delete) => {
-            bots::delete(conn, &user_id, &delete.supervisor_id, now)?;
-            ok
-        }
-        SupervisorBotRequest::SupervisorHolderLookup(lookup) => SupervisorBotAck {
-            bot: Some(bots::holder_lookup(
-                conn,
-                &user_id,
-                &lookup.supervisor_id,
-                now,
-            )?),
-            ..ok
-        },
-        SupervisorBotRequest::SupervisorTokenClaim(claim) => {
-            let revision = bots::claim_tokens(
-                conn,
-                &user_id,
-                &claim.supervisor_id,
-                &claim.fingerprints,
-                now,
-            )?;
-            if claim.replace {
-                bots::release_other_tokens(
-                    conn,
-                    &user_id,
-                    &claim.supervisor_id,
-                    &claim.fingerprints,
-                    machine_id,
-                    claim.release_before_revision,
-                    now,
-                )?;
-            }
-            SupervisorBotAck {
-                claim_revision: Some(revision),
-                ..ok
-            }
-        }
-    })
-}
-
-/// Answers a bot registry request off the async runtime and sends the ack; `false` ends the
-/// socket.
+/// Answers a bot registry request and sends the ack; `false` ends the socket.
 async fn send_supervisor_bot_ack(
     socket: &mut WebSocket,
     state: &RelayState,
     machine_id: &str,
     request: SupervisorBotRequest,
 ) -> bool {
-    let request_id = request.request_id().to_string();
-    let bot_state = state.clone();
-    let machine = machine_id.to_string();
-    let ack = match crate::ipc::run_blocking(move || {
-        Ok(bot_state.answer_supervisor_bot(&machine, &request, current_time_secs()))
-    })
-    .await
-    {
-        Ok(ack) => ack,
-        Err(error) => {
-            tracing::warn!(%error, "supervisor bot request failed");
-            bot_error_ack(request_id, &BotError::Store(String::new()))
-        }
-    };
+    let ack = state
+        .answer_supervisor_bot_async(machine_id, &request, current_time_secs())
+        .await;
     let Ok(payload) = serde_json::to_string(&ack) else {
         return true;
     };
@@ -1890,21 +1100,126 @@ impl RelayState {
         self.inner.require_e2e.store(on, Ordering::Relaxed);
     }
 
-    /// Cache a token just issued or revalidated by this machine's gateway.
-    pub fn set_account_state(&self, account: Arc<crate::account::service::AccountState>) {
+    /// Answers one supervisor lease request from the control socket of `machine_id`, the
+    /// identity that socket proved. `now` is the relay's clock.
+    async fn answer_supervisor_lease_async(
+        &self,
+        machine_id: &str,
+        request: &SupervisorLeaseRequest,
+        now: u64,
+    ) -> SupervisorLeaseAck {
+        let request_id = request.request_id().to_string();
+        let Some(gateway) = self.account_gateway() else {
+            return lease_reason(
+                lease_ack(request_id, SupervisorLeaseOutcome::Unavailable),
+                LEASE_UNSUPPORTED,
+            );
+        };
+        let public_key = self
+            .inner
+            .machine_public_keys
+            .lock()
+            .get(machine_id)
+            .cloned();
+        let quarantine_until = self.inner.lease_quarantine_until.load(Ordering::Relaxed);
+        match gateway
+            .supervisor_lease(SupervisorLeaseCall {
+                machine_id: machine_id.to_string(),
+                public_key,
+                request: request.clone(),
+                now,
+                quarantine_until,
+            })
+            .await
+        {
+            Ok(ack) => ack,
+            Err(error) => {
+                tracing::warn!(%error, "supervisor lease gateway request failed");
+                lease_reason(
+                    lease_ack(request_id, SupervisorLeaseOutcome::Unavailable),
+                    error.code(),
+                )
+            }
+        }
+    }
+
+    /// Answers one supervisor bot registry request from the control socket of `machine_id`,
+    /// authenticated like a lease request.
+    async fn answer_supervisor_bot_async(
+        &self,
+        machine_id: &str,
+        request: &SupervisorBotRequest,
+        now: u64,
+    ) -> SupervisorBotAck {
+        let request_id = request.request_id().to_string();
+        let Some(gateway) = self.account_gateway() else {
+            return bot_reason(
+                bot_ack(request_id, SupervisorBotOutcome::Unavailable),
+                LEASE_UNSUPPORTED,
+            );
+        };
+        let public_key = self
+            .inner
+            .machine_public_keys
+            .lock()
+            .get(machine_id)
+            .cloned();
+        match gateway
+            .supervisor_bot(SupervisorBotCall {
+                machine_id: machine_id.to_string(),
+                public_key,
+                request: request.clone(),
+                now,
+            })
+            .await
+        {
+            Ok(ack) => ack,
+            Err(error) => {
+                tracing::warn!(%error, "supervisor bot gateway request failed");
+                bot_reason(
+                    bot_ack(request_id, SupervisorBotOutcome::Unavailable),
+                    error.code(),
+                )
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn answer_supervisor_lease(
+        &self,
+        machine_id: &str,
+        request: &SupervisorLeaseRequest,
+        now: u64,
+    ) -> SupervisorLeaseAck {
+        block_on_gateway(self.answer_supervisor_lease_async(machine_id, request, now))
+    }
+
+    #[cfg(test)]
+    fn answer_supervisor_bot(
+        &self,
+        machine_id: &str,
+        request: &SupervisorBotRequest,
+        now: u64,
+    ) -> SupervisorBotAck {
+        block_on_gateway(self.answer_supervisor_bot_async(machine_id, request, now))
+    }
+
+    pub fn set_account_gateway(&self, gateway: Arc<dyn AccountGateway>) {
         let previous = {
-            let mut guard = self.inner.account_state.lock();
+            let mut guard = self.inner.account_gateway.lock();
             let prev = guard.take();
-            *guard = Some(account.clone());
+            *guard = Some(gateway.clone());
             prev
         };
         if let Some(prev) = previous {
-            if !Arc::ptr_eq(&prev, &account) {
+            let same_target = prev.liveness_target_id().is_some()
+                && prev.liveness_target_id() == gateway.liveness_target_id();
+            if !same_target {
                 prev.set_liveness_probe(None);
             }
         }
         let weak_inner = Arc::downgrade(&self.inner);
-        account.set_liveness_probe(Some(Arc::new(move |machine_id: &str| {
+        gateway.set_liveness_probe(Some(Arc::new(move |machine_id: &str| {
             let Some(inner) = weak_inner.upgrade() else {
                 return false;
             };
@@ -1917,11 +1232,21 @@ impl RelayState {
         })));
     }
 
-    pub fn clear_account_state(&self) {
-        let previous = self.inner.account_state.lock().take();
+    pub fn clear_account_gateway(&self) {
+        let previous = self.inner.account_gateway.lock().take();
         if let Some(prev) = previous {
             prev.set_liveness_probe(None);
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_account_state(&self, account: Arc<crate::account::service::AccountState>) {
+        self.set_account_gateway(Arc::new(LocalAccountGateway::new(account)));
+    }
+
+    #[cfg(test)]
+    pub fn clear_account_state(&self) {
+        self.clear_account_gateway();
     }
 
     #[cfg(test)]
@@ -1934,8 +1259,8 @@ impl RelayState {
         log
     }
 
-    pub fn account_state(&self) -> Option<Arc<crate::account::service::AccountState>> {
-        self.inner.account_state.lock().clone()
+    pub fn account_gateway(&self) -> Option<Arc<dyn AccountGateway>> {
+        self.inner.account_gateway.lock().clone()
     }
 
     /// The suspension signal for one session, or a signal that never fires when the session
@@ -2062,74 +1387,62 @@ impl RelayState {
         }
     }
 
-    fn bind_machine_key(&self, auth: &ControlAuth) -> Result<(), String> {
-        let account_record = if let Some(account) = self.account_state() {
-            if account.deployment_mode.is_billing_enabled() {
-                crate::account::service::try_enrolled_machine_by_id(&account, &auth.machine_id)
-                    .map_err(|error| {
-                        format!(
-                            "ACCOUNT_ENTITLEMENT_UNAVAILABLE: {}: {}",
-                            error.code, error.message
-                        )
-                    })?
-            } else {
-                crate::account::service::enrolled_machine_by_id(&account, &auth.machine_id)
-            }
+    async fn bind_machine_key_async(&self, auth: &ControlAuth) -> Result<(), String> {
+        let admission = if let Some(gateway) = self.account_gateway() {
+            Some(
+                gateway
+                    .authorize_control_admission(ControlAdmissionRequest {
+                        machine_id: auth.machine_id.clone(),
+                        public_key: auth.public_key.clone(),
+                    })
+                    .await
+                    .map_err(|error| match error {
+                        AccountGatewayError::Refused(refusal) => refusal.code,
+                        AccountGatewayError::Unavailable { code, message } => {
+                            format!("{code}: {message}")
+                        }
+                    })?,
+            )
         } else {
             None
         };
-        let account_enrolled = account_record
+        let account_enrolled = admission
             .as_ref()
-            .is_some_and(|record| record.public_key == auth.public_key);
+            .is_some_and(|outcome| outcome.account_enrolled);
 
-        if account_enrolled {
-            if let Some(account) = self.account_state() {
-                if account.deployment_mode.is_billing_enabled() {
-                    let record = account_record.as_ref().unwrap();
-                    let now = crate::account::billing::routes::billing_now();
-                    match crate::account::billing::routes::entitlement_for_user(
-                        &account,
-                        &record.owner_user_id,
-                        now,
-                    ) {
-                        Ok(entitlement) => {
-                            if entitlement.status
-                                == crate::account::billing::entitlement::EntitlementStatus::Stopped
-                            {
-                                return Err("REMOTE_SUSPENDED".into());
-                            }
-                        }
-                        Err(error) => {
-                            return Err(format!(
-                                "ACCOUNT_ENTITLEMENT_UNAVAILABLE: {}: {}",
-                                error.code, error.message
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        let record_state = self.clone();
+        let record_auth = auth.clone();
+        crate::ipc::run_blocking(move || {
+            Ok(record_state.record_machine_key(&record_auth, account_enrolled))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
 
-        self.record_machine_key(auth, account_enrolled)?;
         // Admission is a sighting, including a reconnect of an already-bound key. It runs after
         // `machine_public_keys` is released: it is a disk write.
         if account_enrolled {
-            self.touch_account_machine(&auth.machine_id);
-            if let (Some(record), Some(device_key)) = (
-                account_record
+            self.touch_account_machine_async(&auth.machine_id).await;
+            if let (Some(owner_user_id), Some(device_key)) = (
+                admission
                     .as_ref()
-                    .filter(|record| record.device_key.is_none()),
+                    .and_then(|outcome| outcome.backfill_owner_user_id.as_ref()),
                 auth.device_key.as_deref(),
             ) {
-                self.backfill_account_machine_device_key(
+                self.backfill_account_machine_device_key_async(
                     &auth.machine_id,
-                    &record.owner_user_id,
+                    owner_user_id,
                     &auth.public_key,
                     device_key,
-                );
+                )
+                .await;
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn bind_machine_key(&self, auth: &ControlAuth) -> Result<(), String> {
+        block_on_gateway(self.bind_machine_key_async(auth))
     }
 
     /// Pins `auth.machine_id` to its public key, in memory and in the relay's key store.
@@ -2225,57 +1538,46 @@ impl RelayState {
         Ok(())
     }
 
-    /// Records that an account-enrolled machine is connected now (`last_seen_at`). Blocking.
+    /// Records that an account-enrolled machine is connected now (`last_seen_at`).
     /// Never called on close: a fresh `last_seen_at` reads as online for
     /// `MACHINE_ONLINE_FRESHNESS_WINDOW_SECS`, so a close-time touch would show a gone machine
     /// as online.
-    fn touch_account_machine(&self, machine_id: &str) {
-        let Some(account) = self.account_state() else {
+    async fn touch_account_machine_async(&self, machine_id: &str) {
+        let Some(gateway) = self.account_gateway() else {
             return;
         };
-        let now = crate::account::store::now_secs();
-        match crate::account::service::touch_enrolled_machine(&account, machine_id, now) {
-            Ok(_) => {}
-            Err(error)
-                if error.starts_with(crate::account::store::store_sqlite::READ_ONLY_ERROR_CODE) =>
-            {
-                tracing::debug!(%error, "relay left last_seen_at to the primary on a standby");
-            }
-            Err(error) => tracing::warn!(%error, "relay could not record machine last_seen_at"),
+        if let Err(error) = gateway
+            .touch_machine_last_seen(TouchMachineRequest {
+                machine_id: machine_id.to_string(),
+            })
+            .await
+        {
+            tracing::warn!(%error, "relay could not record machine last_seen_at");
         }
     }
 
     /// Backfills `device_key` for an account-enrolled machine whose record predates device keys
-    /// (`device_key IS NULL`). Blocking. Never fails control admission if the write fails.
-    fn backfill_account_machine_device_key(
+    /// (`device_key IS NULL`). Never fails control admission if the write fails.
+    async fn backfill_account_machine_device_key_async(
         &self,
         machine_id: &str,
         owner_user_id: &str,
         public_key: &str,
         device_key: &str,
     ) {
-        let Some(account) = self.account_state() else {
+        let Some(gateway) = self.account_gateway() else {
             return;
         };
-        match crate::account::service::backfill_enrolled_machine_device_key(
-            &account,
-            machine_id,
-            owner_user_id,
-            public_key,
-            device_key,
-        ) {
-            Ok(_) => {}
-            Err(error)
-                if error.starts_with(crate::account::store::store_sqlite::READ_ONLY_ERROR_CODE) =>
-            {
-                tracing::debug!(
-                    %error,
-                    "relay left device_key backfill to the primary on a standby"
-                );
-            }
-            Err(error) => {
-                tracing::warn!(%error, "relay could not backfill machine device_key");
-            }
+        if let Err(error) = gateway
+            .backfill_machine_device_key(BackfillDeviceKeyRequest {
+                machine_id: machine_id.to_string(),
+                owner_user_id: owner_user_id.to_string(),
+                public_key: public_key.to_string(),
+                device_key: device_key.to_string(),
+            })
+            .await
+        {
+            tracing::warn!(%error, "relay could not backfill machine device_key");
         }
     }
 
@@ -2286,7 +1588,7 @@ impl RelayState {
                 return interval;
             }
         }
-        crate::account::service::MACHINE_TOUCH_INTERVAL
+        MACHINE_TOUCH_INTERVAL
     }
 
     fn admit(&self, ip: IpAddr, now: Instant) -> bool {
@@ -3192,11 +2494,13 @@ async fn socket_ticket_handler(
         Err(status) => return Ok(device_token_unconfirmed(status)),
     }
     // A stopped owner gets no new terminal or events socket, as on the HTTP route.
-    if let Some(account) = state
-        .account_state()
-        .filter(|account| account.deployment_mode.is_billing_enabled())
-    {
-        if let Err(error) = enrolled_owner_entitlement_gate(account, machine.clone()).await {
+    if let Some(gateway) = state.account_gateway() {
+        if let Err(error) = gateway
+            .check_machine_entitlement(MachineEntitlementRequest {
+                machine_id: machine.clone(),
+            })
+            .await
+        {
             return Ok(error.into_response());
         }
     }
@@ -3209,12 +2513,11 @@ async fn socket_ticket_handler(
         .count();
     // One machine's device holders may not take every ticket slot on the relay.
     if tickets.len() >= MAX_PENDING_SESSIONS || owned >= MAX_SOCKET_TICKETS_PER_MACHINE {
-        return Ok(crate::account::service::ApiError::new(
+        return Ok(relay_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "RELAY_BUSY",
             "the relay has too many sockets waiting for this machine; retry shortly",
-        )
-        .into_response());
+        ));
     }
     let ticket = uuid::Uuid::new_v4().to_string();
     let expires_at = now + SOCKET_TICKET_TTL;
@@ -3825,68 +3128,6 @@ fn attach_e2e_query(query: Option<&str>) -> Option<bool> {
     Some(e2e)
 }
 
-/// The billing gate both attach authorizations share: an owner whose remote access is
-/// suspended gets 402 `REMOTE_SUSPENDED` with the entitlement details clients branch on.
-fn remote_entitlement_gate(
-    account: &crate::account::service::AccountState,
-    owner_user_id: &str,
-) -> Result<(), crate::account::service::ApiError> {
-    let now = crate::account::billing::routes::billing_now();
-    let entitlement =
-        crate::account::billing::routes::entitlement_for_user(account, owner_user_id, now)?;
-    if entitlement.remote_allowed {
-        return Ok(());
-    }
-    Err(crate::account::service::ApiError::new(
-        StatusCode::PAYMENT_REQUIRED,
-        "REMOTE_SUSPENDED",
-        "remote access is suspended for this account",
-    )
-    .with_details(serde_json::json!({
-        "plan": match entitlement.effective_plan {
-            crate::account::billing::entitlement::PlanKey::Free => "free",
-            crate::account::billing::entitlement::PlanKey::ProMonthly => "pro_monthly",
-            crate::account::billing::entitlement::PlanKey::ProAnnual => "pro_annual",
-            crate::account::billing::entitlement::PlanKey::TeamMonthly => "team_monthly",
-            crate::account::billing::entitlement::PlanKey::TeamAnnual => "team_annual",
-        },
-        "status": match entitlement.status {
-            crate::account::billing::entitlement::EntitlementStatus::Ok => "ok",
-            crate::account::billing::entitlement::EntitlementStatus::OverLimit => "over_limit",
-            crate::account::billing::entitlement::EntitlementStatus::PastDue => "past_due",
-            crate::account::billing::entitlement::EntitlementStatus::Stopped => "stopped",
-        },
-        "graceEndsAt": entitlement.grace_ends_at,
-        "stoppedAt": crate::account::service::owner_stopped_at(account, owner_user_id),
-    })))
-}
-
-/// [`remote_entitlement_gate`] for a caller that is not an account session (a device token or
-/// a pairing code): the gate applies to the machine's enrolled owner, and a machine that never
-/// enrolled with this account is outside billing. A store read error refuses with 503 instead
-/// of passing as "not enrolled". Runs the blocking store reads off the async runtime.
-async fn enrolled_owner_entitlement_gate(
-    account: Arc<crate::account::service::AccountState>,
-    machine_id: String,
-) -> Result<(), crate::account::service::ApiError> {
-    crate::ipc::run_blocking(move || {
-        Ok(
-            match crate::account::service::try_enrolled_machine_by_id(&account, &machine_id) {
-                Ok(Some(record)) => remote_entitlement_gate(&account, &record.owner_user_id),
-                Ok(None) => Ok(()),
-                Err(error) => Err(crate::account::service::ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "ACCOUNT_ENTITLEMENT_UNAVAILABLE",
-                    format!("{}: {}", error.code, error.message),
-                )),
-            },
-        )
-    })
-    .await
-    .map_err(|error| crate::account::service::ApiError::internal(error.to_string()))
-    .and_then(|gate| gate)
-}
-
 async fn attach_session_handler(
     State(state): State<RelayState>,
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
@@ -3923,12 +3164,11 @@ async fn attach_session(
             .admission_retry_after(ip, Instant::now())
             .as_secs()
             .max(1);
-        let mut response = crate::account::service::ApiError::new(
+        let mut response = relay_error(
             StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMITED",
             "admission limit exceeded",
-        )
-        .into_response();
+        );
         response.headers_mut().insert(
             header::RETRY_AFTER,
             HeaderValue::from_str(&retry_after.to_string())
@@ -3938,77 +3178,46 @@ async fn attach_session(
     }
 
     let Some(e2e) = attach_e2e_query(query.as_deref()) else {
-        return crate::account::service::ApiError::new(
+        return relay_error(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
             "the only admissible query is e2e=1",
-        )
-        .into_response();
+        );
     };
 
-    let account_state = state.account_state();
-    if account_state.is_none() && !e2e {
-        return crate::account::service::ApiError::new(
+    let account_gateway = state.account_gateway();
+    if account_gateway.is_none() && !e2e {
+        return relay_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
             "relay is not an account origin",
-        )
-        .into_response();
+        );
     }
 
     let request: AttachSessionRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(error) => {
-            return crate::account::service::ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "BAD_REQUEST",
-                error.to_string(),
-            )
-            .into_response();
+            return relay_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", error.to_string());
         }
     };
 
     // An account session bearer is resolved first, exactly as before. Only an `?e2e=1`
-    // caller whose bearer is not an account session falls through to the device-token check.
-    let authorized_by_account = match account_state.clone() {
+    // caller whose bearer is not an account session falls through to the device-token check;
+    // `Unavailable` fails closed with 503 and never falls through.
+    let authorized_by_account = match account_gateway.as_ref() {
         None => false,
-        Some(account_state_clone) => {
-            let auth_headers = headers.clone();
-            let auth_machine_id = request.machine_id.clone();
-            let auth_res: Result<bool, crate::account::service::ApiError> =
-                crate::ipc::run_blocking(move || {
-                    Ok((|| -> Result<bool, crate::account::service::ApiError> {
-                        let user = match crate::account::service::authenticate_user(
-                            &account_state_clone,
-                            &auth_headers,
-                        ) {
-                            Ok(user) => user,
-                            Err(_) if e2e => return Ok(false),
-                            Err(error) => return Err(error),
-                        };
-                        let machine = crate::account::service::machine_for_owner(
-                            &account_state_clone,
-                            &user.user_id,
-                            &auth_machine_id,
-                        );
-                        if machine.is_none() {
-                            return Err(crate::account::service::ApiError::new(
-                                StatusCode::NOT_FOUND,
-                                "MACHINE_NOT_FOUND",
-                                "no such machine on this account",
-                            ));
-                        }
-                        if account_state_clone.deployment_mode.is_billing_enabled() {
-                            remote_entitlement_gate(&account_state_clone, &user.user_id)?;
-                        }
-                        Ok(true)
-                    })())
+        Some(gateway) => {
+            let bearer = device_bearer(&headers).map(str::to_owned);
+            match gateway
+                .authorize_caller_for_machine(AuthorizeCallerRequest {
+                    bearer,
+                    machine_id: request.machine_id.clone(),
                 })
                 .await
-                .map_err(|error| crate::account::service::ApiError::internal(error.to_string()))
-                .and_then(|res| res);
-            match auth_res {
-                Ok(authorized) => authorized,
+            {
+                Ok(CallerAuthorization::Session(_)) => true,
+                Ok(CallerAuthorization::NotASession(_)) if e2e => false,
+                Ok(CallerAuthorization::NotASession(refusal)) => return refusal.into_response(),
                 Err(error) => return error.into_response(),
             }
         }
@@ -4017,12 +3226,11 @@ async fn attach_session(
     if !authorized_by_account {
         // Reached only with `?e2e=1`: the bearer must be a device token this machine accepts.
         let unauthorized = || {
-            crate::account::service::ApiError::new(
+            relay_error(
                 StatusCode::UNAUTHORIZED,
                 "UNAUTHORIZED",
                 "bearer is neither an account session nor a device token for this machine",
             )
-            .into_response()
         };
         let Some(token) = device_bearer(&headers).map(str::to_owned) else {
             return unauthorized();
@@ -4035,13 +3243,13 @@ async fn attach_session(
             Ok(false) => return unauthorized(),
             Err(status) => return device_token_unconfirmed(status),
         }
-        if let Some(account) = account_state
-            .clone()
-            .filter(|account| account.deployment_mode.is_billing_enabled())
-        {
+        if let Some(gateway) = account_gateway.as_ref() {
             // The same owner entitlement gate host_http_handler applies to device tokens.
-            if let Err(error) =
-                enrolled_owner_entitlement_gate(account, request.machine_id.clone()).await
+            if let Err(error) = gateway
+                .check_machine_entitlement(MachineEntitlementRequest {
+                    machine_id: request.machine_id.clone(),
+                })
+                .await
             {
                 return error.into_response();
             }
@@ -4053,20 +3261,18 @@ async fn attach_session(
         channels.get(&request.machine_id).cloned()
     };
     let Some(channel) = channel else {
-        return crate::account::service::ApiError::new(
+        return relay_error(
             StatusCode::CONFLICT,
             "MACHINE_OFFLINE",
             "machine is offline",
-        )
-        .into_response();
+        );
     };
     if channel.tx.is_closed() {
-        return crate::account::service::ApiError::new(
+        return relay_error(
             StatusCode::CONFLICT,
             "MACHINE_OFFLINE",
             "machine is offline",
-        )
-        .into_response();
+        );
     }
 
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -4079,20 +3285,18 @@ async fn attach_session(
     ) {
         Ok(()) => {}
         Err(IssueRejection::Busy) => {
-            return crate::account::service::ApiError::new(
+            return relay_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "RELAY_BUSY",
                 "the relay has too many sessions waiting for this machine; retry shortly",
-            )
-            .into_response();
+            );
         }
         Err(IssueRejection::Offline | IssueRejection::StaleGeneration) => {
-            return crate::account::service::ApiError::new(
+            return relay_error(
                 StatusCode::CONFLICT,
                 "MACHINE_OFFLINE",
                 "machine is offline",
-            )
-            .into_response();
+            );
         }
     }
 
@@ -4110,14 +3314,13 @@ async fn attach_session(
 fn device_token_unconfirmed(status: StatusCode) -> Response {
     // The token could not be checked because no control channel reaches the machine.
     if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
-        return crate::account::service::ApiError::new(
+        return relay_error(
             StatusCode::CONFLICT,
             "MACHINE_OFFLINE",
             "machine is offline",
-        )
-        .into_response();
+        );
     }
-    crate::account::service::ApiError::new(
+    relay_error(
         StatusCode::BAD_GATEWAY,
         "HOST_UNAVAILABLE",
         "the machine could not confirm this device token",
@@ -4188,63 +3391,26 @@ async fn host_http_handler(
         return Ok(refusal);
     }
     let (parts, body) = request.into_parts();
-    if let Some(account_state) = state.account_state() {
-        // An account session bearer is resolved against the account store first and is never
+    if let Some(account_gateway) = state.account_gateway() {
+        // An account session bearer is resolved against the account gateway first and is never
         // used to probe the target host: probing with it would hand one account's session to
         // another account's machine. Only a bearer that is not an account session is treated
-        // as a candidate device token and validated against the host.
-        let auth_headers = parts.headers.clone();
-        let auth_machine = machine.clone();
-        let auth_state = account_state.clone();
-        let session_gate: Result<
-            Result<Option<String>, crate::account::service::ApiError>,
-            StatusCode,
-        > = crate::ipc::run_blocking(move || {
-            Ok(
-                (|| -> Result<Option<String>, crate::account::service::ApiError> {
-                    let Ok(user) =
-                        crate::account::service::authenticate_user(&auth_state, &auth_headers)
-                    else {
-                        return Ok(None);
-                    };
-                    if crate::account::service::machine_for_owner(
-                        &auth_state,
-                        &user.user_id,
-                        &auth_machine,
-                    )
-                    .is_none()
-                    {
-                        return Err(crate::account::service::ApiError::new(
-                            StatusCode::NOT_FOUND,
-                            "MACHINE_NOT_FOUND",
-                            "no such machine on this account",
-                        ));
-                    }
-                    Ok(Some(user.user_id))
-                })(),
-            )
-        })
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-        let session_owner = match session_gate {
-            Ok(Ok(owner)) => owner,
-            Ok(Err(error)) => return Ok(error.into_response()),
-            Err(status) => return Err(status),
+        // as a candidate device token and validated against the host; `Unavailable` fails
+        // closed with 503 and never falls through.
+        let bearer = device_bearer(&parts.headers).map(str::to_owned);
+        let account_refusal = match account_gateway
+            .authorize_caller_for_machine(AuthorizeCallerRequest {
+                bearer,
+                machine_id: machine.clone(),
+            })
+            .await
+        {
+            Ok(CallerAuthorization::Session(_)) => None,
+            Ok(CallerAuthorization::NotASession(refusal)) => Some(refusal),
+            Err(error) => return Ok(error.into_response()),
         };
 
-        if let Some(owner_user_id) = session_owner {
-            if account_state.deployment_mode.is_billing_enabled() {
-                let billing_state = account_state.clone();
-                let gate = crate::ipc::run_blocking(move || {
-                    Ok(remote_entitlement_gate(&billing_state, &owner_user_id))
-                })
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                if let Err(error) = gate {
-                    return Ok(error.into_response());
-                }
-            }
-        } else {
+        if let Some(refusal) = account_refusal {
             let bearer_token = device_bearer(&parts.headers);
             let ip = peer_ip(peer);
             if bearer_token.is_some() && state.device_token_locked_out(ip) {
@@ -4263,38 +3429,15 @@ async fn host_http_handler(
                 None => false,
             };
             if !device_authorized {
-                // Neither an account session nor a device token the host accepts: answer with
-                // the account service's own typed refusal for the bearer.
-                let refusal_headers = parts.headers.clone();
-                let refusal_state = account_state.clone();
-                let refusal: Result<crate::account::service::ApiError, StatusCode> =
-                    crate::ipc::run_blocking(move || {
-                        Ok(crate::account::service::authenticate_user(
-                            &refusal_state,
-                            &refusal_headers,
-                        )
-                        .err()
-                        .unwrap_or_else(|| {
-                            crate::account::service::ApiError::new(
-                                StatusCode::UNAUTHORIZED,
-                                "UNAUTHORIZED",
-                                "unknown or expired session",
-                            )
-                        }))
-                    })
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-                return match refusal {
-                    Ok(error) => Ok(error.into_response()),
-                    Err(status) => Err(status),
-                };
+                return Ok(refusal.into_response());
             }
-            if account_state.deployment_mode.is_billing_enabled() {
-                if let Err(error) =
-                    enrolled_owner_entitlement_gate(account_state.clone(), machine.clone()).await
-                {
-                    return Ok(error.into_response());
-                }
+            if let Err(error) = account_gateway
+                .check_machine_entitlement(MachineEntitlementRequest {
+                    machine_id: machine.clone(),
+                })
+                .await
+            {
+                return Ok(error.into_response());
             }
         }
     }
@@ -4866,12 +4009,11 @@ async fn exchange_http(
         // code was wrong.
         Err(StatusCode::TOO_MANY_REQUESTS) => {
             let retry_after = state.pairing_retry_after(ip).as_secs().max(1);
-            let mut response = crate::account::service::ApiError::new(
+            let mut response = relay_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "pairing_rate_limited",
                 "too many pairing attempts; wait before trying again",
-            )
-            .into_response();
+            );
             response.headers_mut().insert(
                 header::RETRY_AFTER,
                 HeaderValue::from_str(&retry_after.to_string())
@@ -4899,11 +4041,12 @@ async fn exchange_http(
     );
     // The owner's entitlement is checked before the host mints anything: a suspended owner
     // must never end up with a paired device on the machine.
-    if let Some(account) = state
-        .account_state()
-        .filter(|account| account.deployment_mode.is_billing_enabled())
-    {
-        if let Err(error) = enrolled_owner_entitlement_gate(account, claim.machine_id.clone()).await
+    if let Some(gateway) = state.account_gateway() {
+        if let Err(error) = gateway
+            .check_machine_entitlement(MachineEntitlementRequest {
+                machine_id: claim.machine_id.clone(),
+            })
+            .await
         {
             claim.rollback();
             return Ok(error.into_response());
@@ -5989,10 +5132,23 @@ pub fn relay_router_with_account(
     account_public_key: Option<String>,
     account_state: Option<Arc<crate::account::service::AccountState>>,
 ) -> Router {
-    if let Some(ref account) = account_state {
-        state.set_account_state(account.clone());
+    let gateway: Option<Arc<dyn AccountGateway>> = account_state.as_ref().map(|account| {
+        Arc::new(LocalAccountGateway::new(account.clone())) as Arc<dyn AccountGateway>
+    });
+    let account_router = account_state.map(crate::account::service::router);
+    relay_router_with_gateway(state, account_public_key, gateway, account_router)
+}
+
+fn relay_router_with_gateway(
+    state: RelayState,
+    account_public_key: Option<String>,
+    gateway: Option<Arc<dyn AccountGateway>>,
+    account_router: Option<Router>,
+) -> Router {
+    if let Some(gateway) = gateway {
+        state.set_account_gateway(gateway);
     } else {
-        state.clear_account_state();
+        state.clear_account_gateway();
     }
     let grant_gate = crate::remote::account_grants::GrantGate {
         account_public_key,
@@ -6058,8 +5214,8 @@ pub fn relay_router_with_account(
         .with_state(state)
         .merge(crate::remote::account_grants::grant_gate_router(grant_gate));
 
-    if let Some(account) = account_state {
-        router = router.merge(crate::account::service::router(account));
+    if let Some(account_router) = account_router {
+        router = router.merge(account_router);
     }
 
     // Applied last on purpose: `Router::layer` only wraps the routes that exist at
@@ -6084,18 +5240,15 @@ pub fn relay_router_with_grant_key(
 /// `primary` serves a writable account store, `standby` a read-only replica, and `relay` has
 /// no embedded account service.
 async fn healthz_handler(State(state): State<RelayState>) -> Response {
-    // `is_read_only` touches the filesystem: run it off the async worker and without holding
-    // the account-state lock every `/host/...` request also takes.
-    let role = match state.account_state() {
-        Some(account) => match crate::ipc::run_blocking(move || Ok(account.is_read_only())).await {
-            Ok(true) => "standby",
-            Ok(false) => "primary",
+    let role = match state.account_gateway() {
+        Some(gateway) => match gateway.role().await {
+            Ok(role) => role.as_str(),
             Err(error) => {
                 tracing::warn!(%error, "healthz could not read the account store role");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         },
-        None => "relay",
+        None => AccountRole::Relay.as_str(),
     };
     let mut response = Json(serde_json::json!({ "ok": true, "role": role })).into_response();
     response
@@ -6132,8 +5285,7 @@ fn spawn_suspension_sweeper_with_interval(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
-            let now = crate::account::billing::routes::billing_now();
-            match state.sweep_suspended_owners(now).await {
+            match state.sweep_suspended_owners_at(None).await {
                 Ok(sweep) if sweep.stopped_owners > 0 => tracing::warn!(
                     owners = sweep.stopped_owners,
                     sessions = sweep.closed_sessions,
@@ -6142,8 +5294,8 @@ fn spawn_suspension_sweeper_with_interval(
                 ),
                 Ok(_) => {}
                 Err(error) => tracing::error!(
-                    code = error.code,
-                    message = %error.message,
+                    code = error.code(),
+                    message = %error.message(),
                     "suspension sweep failed; the next tick retries"
                 ),
             }
@@ -6162,92 +5314,6 @@ pub struct SuspensionSweep {
     pub closed_controls: usize,
 }
 
-/// The account machines whose relay streams must end, with the owners behind them.
-#[derive(Debug, Default, Clone)]
-struct SuspensionTargets {
-    owners: HashSet<String>,
-    machines: HashSet<String>,
-}
-
-/// Blocking half of [`RelayState::sweep_suspended_owners`]: resolves every candidate machine
-/// to its account record, evaluates each distinct owner once at `now`, and returns the
-/// machines owned by an owner whose grace period has ended.
-///
-/// A store read error is never defaulted to healthy, but it also does not abort the pass: the
-/// failing machine or owner is logged and retried on the next tick while every other owner is
-/// still enforced.
-fn suspension_targets(
-    account: &crate::account::service::AccountState,
-    candidates: &[String],
-    now: u64,
-) -> Result<SuspensionTargets, crate::account::service::ApiError> {
-    Ok(suspension_targets_with(
-        candidates,
-        |machine_id| {
-            crate::account::service::try_enrolled_machine_by_id(account, machine_id)
-                .map(|record| record.map(|record| (record.machine_id, record.owner_user_id)))
-        },
-        |owner_user_id| {
-            crate::account::billing::routes::entitlement_for_user(account, owner_user_id, now).map(
-                |entitlement| {
-                    entitlement.status
-                        == crate::account::billing::entitlement::EntitlementStatus::Stopped
-                },
-            )
-        },
-    ))
-}
-
-/// [`suspension_targets`] over injected reads: `machine` resolves a candidate to its
-/// `(machine_id, owner_user_id)`, `stopped` evaluates one owner.
-fn suspension_targets_with(
-    candidates: &[String],
-    machine: impl Fn(&str) -> Result<Option<(String, String)>, crate::account::service::ApiError>,
-    stopped: impl Fn(&str) -> Result<bool, crate::account::service::ApiError>,
-) -> SuspensionTargets {
-    let mut owned: Vec<(String, String)> = Vec::new();
-    for machine_id in candidates {
-        match machine(machine_id) {
-            Ok(Some(record)) => owned.push(record),
-            // A machine that never enrolled with this account is outside billing, so the
-            // operator-token path stays exactly as it was.
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::error!(
-                    %machine_id,
-                    code = error.code,
-                    message = %error.message,
-                    "suspension sweep could not read a machine; the next tick retries it"
-                );
-                continue;
-            }
-        }
-    }
-
-    let mut evaluated: HashSet<String> = HashSet::new();
-    let mut targets = SuspensionTargets::default();
-    for (machine_id, owner_user_id) in owned {
-        if evaluated.insert(owner_user_id.clone()) {
-            match stopped(&owner_user_id) {
-                Ok(true) => {
-                    targets.owners.insert(owner_user_id.clone());
-                }
-                Ok(false) => {}
-                Err(error) => tracing::error!(
-                    %owner_user_id,
-                    code = error.code,
-                    message = %error.message,
-                    "suspension sweep could not evaluate an owner; the next tick retries it"
-                ),
-            }
-        }
-        if targets.owners.contains(&owner_user_id) {
-            targets.machines.insert(machine_id);
-        }
-    }
-    targets
-}
-
 impl RelayState {
     /// Every machine that currently holds a live control tunnel or relay session.
     fn suspension_candidates(&self) -> Vec<String> {
@@ -6263,39 +5329,39 @@ impl RelayState {
         candidates.into_iter().collect()
     }
 
+    #[cfg(test)]
+    async fn sweep_suspended_owners(
+        &self,
+        now: u64,
+    ) -> Result<SuspensionSweep, AccountGatewayError> {
+        self.sweep_suspended_owners_at(Some(now)).await
+    }
+
     /// One suspension pass over every account machine that currently holds a live control
     /// tunnel or relay session: owners evaluated at `now` are `Stopped`, so their sessions
     /// and control tunnels end with [`SUSPENSION_REASON`] and the stop is persisted through
     /// the billing store.
     ///
-    /// `now` is the billing clock ([`crate::account::billing::routes::billing_now`] in
-    /// production): the grace deadline is decided by it, so it is a parameter rather than an
-    /// ambient read. Account I/O is synchronous, so it runs on a blocking thread; no relay
-    /// lock is held across it, and no socket is written to while a map is locked.
-    async fn sweep_suspended_owners(
+    /// The grace deadline is decided by `now`; `None` is the account service's billing clock.
+    /// No relay lock is held across the gateway call, and no socket is written to while a map
+    /// is locked.
+    async fn sweep_suspended_owners_at(
         &self,
-        now: u64,
-    ) -> Result<SuspensionSweep, crate::account::service::ApiError> {
-        let Some(account) = self.account_state() else {
+        now: Option<u64>,
+    ) -> Result<SuspensionSweep, AccountGatewayError> {
+        let Some(gateway) = self.account_gateway() else {
             return Ok(SuspensionSweep::default());
         };
-        if !account.deployment_mode.is_billing_enabled() {
-            return Ok(SuspensionSweep::default());
-        }
         let candidates = self.suspension_candidates();
         if candidates.is_empty() {
             return Ok(SuspensionSweep::default());
         }
-        let account_for_evaluation = Arc::clone(&account);
-        let targets = crate::ipc::run_blocking(move || {
-            Ok(suspension_targets(
-                &account_for_evaluation,
-                &candidates,
+        let targets = gateway
+            .suspension_targets(SuspensionTargetsRequest {
+                machine_ids: candidates,
                 now,
-            ))
-        })
-        .await
-        .map_err(|error| crate::account::service::ApiError::internal(error.to_string()))??;
+            })
+            .await?;
         if targets.machines.is_empty() {
             return Ok(SuspensionSweep {
                 stopped_owners: targets.owners.len(),
@@ -6833,12 +5899,11 @@ async fn authenticate_control_socket(
         audience: Some(state.inner.control_audience.clone()),
         // Only an account-enabled relay can answer lease requests; without account state a
         // daemon keeps today's single-machine behavior.
-        capabilities: match state.account_state() {
-            Some(account) => crate::ipc::run_blocking(move || {
-                Ok(supervisor_lease_capabilities(&account.data_dir))
-            })
-            .await
-            .unwrap_or_else(|_| vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]),
+        capabilities: match state.account_gateway() {
+            Some(gateway) => gateway
+                .supervisor_lease_capabilities()
+                .await
+                .unwrap_or_else(|_| vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]),
             None => Vec::new(),
         },
     };
@@ -6889,10 +5954,13 @@ async fn authenticate_control_socket(
         credential_failure = false;
         let auth_for_bind = auth.clone();
         let state_for_bind = state.clone();
+        // A task of its own, so a bind the timeout abandons still finishes its writes.
         let bound =
-            crate::ipc::run_blocking(move || Ok(state_for_bind.bind_machine_key(&auth_for_bind)))
-                .await
-                .map_err(|error| error.to_string())?;
+            tokio::spawn(
+                async move { state_for_bind.bind_machine_key_async(&auth_for_bind).await },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
         if let Err(error) = bound {
             // Only a key or enrollment-token mismatch is the daemon's own credential problem;
             // billing, suspension and persistence refusals are not.
@@ -7023,16 +6091,7 @@ async fn handle_control_socket(
     loop {
         tokio::select! {
             _ = touch_ticks.tick(), if key_authenticated => {
-                let touch_state = state.clone();
-                let machine_id = machine_token.clone();
-                if let Err(error) = crate::ipc::run_blocking(move || {
-                    touch_state.touch_account_machine(&machine_id);
-                    Ok(())
-                })
-                .await
-                {
-                    tracing::warn!(%error, "relay machine touch task failed");
-                }
+                state.touch_account_machine_async(&machine_token).await;
                 #[cfg(test)]
                 state.inner.machine_touches.send_modify(|count| *count += 1);
             }
@@ -7648,6 +6707,12 @@ async fn pump_relay_direction(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::account::store::SupervisorLeaseRecord;
+    use crate::account::supervisor_lease as lease;
+    use crate::remote::account_gateway::{
+        supervisor_lease_capabilities, suspension_targets_with, ControlAdmissionOutcome,
+        SuspensionTargets, ACCOUNT_UNAVAILABLE_CODE, LEASE_READ_ONLY,
+    };
     // `FERRYX_DOWNLOADS_DIR` is process-global and the harness runs tests in parallel
     // threads, so every test that sets it must hold this guard for the whole body.
     static DOWNLOAD_DIR_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -10126,7 +9191,9 @@ pub(crate) mod tests {
         assert_eq!(body["error"]["code"], "E2E_REQUIRED");
     }
     use super::*;
-    use crate::remote::protocol::{DAEMON_WS_BRIDGE_CAPABILITIES, DAEMON_WS_BRIDGE_CAPABILITY};
+    use crate::remote::protocol::{
+        DAEMON_WS_BRIDGE_CAPABILITIES, DAEMON_WS_BRIDGE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
+    };
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
@@ -18936,7 +18003,8 @@ pub(crate) mod tests {
             }
             let ack = self
                 .state
-                .answer_supervisor_lease(self.machine, &request, self.now());
+                .answer_supervisor_lease_async(self.machine, &request, self.now())
+                .await;
             if let SupervisorLeaseRequest::SupervisorLeaseRelease(release) = request {
                 self.released.lock().push(release);
             }
@@ -18955,7 +18023,8 @@ pub(crate) mod tests {
             }
             let ack = self
                 .state
-                .answer_supervisor_bot(self.machine, &request, self.now());
+                .answer_supervisor_bot_async(self.machine, &request, self.now())
+                .await;
             if let SupervisorBotRequest::SupervisorBotList(list) = request {
                 if let Some(hosting) = list.hosting {
                     let lost = self
@@ -20762,6 +19831,262 @@ pub(crate) mod tests {
             "control connect without a device key must leave device_key NULL in the server DB"
         );
         close_control(&state, control).await;
+        relay.abort();
+    }
+
+    /// An account service that never answers.
+    struct StubUnavailableGateway;
+
+    fn account_down() -> AccountGatewayError {
+        AccountGatewayError::unavailable("account service unavailable")
+    }
+
+    #[async_trait::async_trait]
+    impl AccountGateway for StubUnavailableGateway {
+        async fn role(&self) -> Result<AccountRole, AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn authorize_caller_for_machine(
+            &self,
+            _: AuthorizeCallerRequest,
+        ) -> Result<CallerAuthorization, AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn check_machine_entitlement(
+            &self,
+            _: MachineEntitlementRequest,
+        ) -> Result<(), AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn authorize_control_admission(
+            &self,
+            _: ControlAdmissionRequest,
+        ) -> Result<ControlAdmissionOutcome, AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn touch_machine_last_seen(
+            &self,
+            _: TouchMachineRequest,
+        ) -> Result<(), AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn backfill_machine_device_key(
+            &self,
+            _: BackfillDeviceKeyRequest,
+        ) -> Result<(), AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn suspension_targets(
+            &self,
+            _: SuspensionTargetsRequest,
+        ) -> Result<SuspensionTargets, AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn supervisor_lease_capabilities(&self) -> Result<Vec<String>, AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn supervisor_lease(
+            &self,
+            _: SupervisorLeaseCall,
+        ) -> Result<SupervisorLeaseAck, AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn supervisor_bot(
+            &self,
+            _: SupervisorBotCall,
+        ) -> Result<SupervisorBotAck, AccountGatewayError> {
+            Err(account_down())
+        }
+    }
+
+    async fn spawn_test_relay_with_gateway(
+        state: RelayState,
+        gateway: Arc<dyn AccountGateway>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let router = relay_router_with_gateway(state, None, Some(gateway), None);
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .expect("relay server exited unexpectedly");
+        });
+        (format!("ws://{addr}"), handle)
+    }
+
+    /// Plan todo 3 QA failure: a gateway stub returning `ACCOUNT_UNAVAILABLE` yields a typed 503
+    /// and never falls through to device-token authorization or allow.
+    #[tokio::test]
+    async fn stub_unavailable_gateway_fails_closed_with_typed_503_and_never_allows() {
+        let state = test_state(vec![]);
+        let machine_id = "stub-unavailable-machine";
+        let device_token = "valid-device-token-must-not-bypass-unavailable";
+        let (generation, mut notices, _grants) = state.register_control_channel(machine_id.into());
+        state.register_device_token(machine_id, device_token);
+
+        let (base, relay) =
+            spawn_test_relay_with_gateway(state.clone(), Arc::new(StubUnavailableGateway)).await;
+        let http = base.replacen("ws://", "http://", 1);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        // 1. `/healthz` reports 503 when account role cannot be read.
+        let healthz = client.get(format!("{http}/healthz")).send().await.unwrap();
+        assert_eq!(healthz.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 2. `/api/v1/attach/session?e2e=1` with a valid device token must fail closed with typed
+        // 503 `ACCOUNT_UNAVAILABLE` and never fall through to `device_token`.
+        let attach_e2e = client
+            .post(format!("{http}/api/v1/attach/session?e2e=1"))
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({ "machineId": machine_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(attach_e2e.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let attach_e2e_body: serde_json::Value = attach_e2e.json().await.unwrap();
+        assert_eq!(attach_e2e_body["code"], ACCOUNT_UNAVAILABLE_CODE);
+
+        // 3. `/api/v1/attach/session` (account-only) returns typed 503 `ACCOUNT_UNAVAILABLE`.
+        let attach_account = client
+            .post(format!("{http}/api/v1/attach/session"))
+            .bearer_auth("some-session")
+            .json(&serde_json::json!({ "machineId": machine_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(attach_account.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let attach_account_body: serde_json::Value = attach_account.json().await.unwrap();
+        assert_eq!(attach_account_body["code"], ACCOUNT_UNAVAILABLE_CODE);
+
+        // 4. `/host/{machine}/api/v1/health` with a valid device token must fail closed with typed
+        // 503 `ACCOUNT_UNAVAILABLE` and never forward a session to the machine.
+        let proxy = client
+            .get(format!("{http}/host/{machine_id}/api/v1/health"))
+            .bearer_auth(device_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let proxy_body: serde_json::Value = proxy.json().await.unwrap();
+        assert_eq!(proxy_body["code"], ACCOUNT_UNAVAILABLE_CODE);
+
+        // 5. The entitlement gate behind a valid device token (a socket ticket) and behind a
+        // pairing code refuses the same way.
+        let ticket = client
+            .post(format!("{http}/host/{machine_id}/api/v1/socket-ticket"))
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({ "target": "/api/v1/events" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ticket.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ticket_body: serde_json::Value = ticket.json().await.unwrap();
+        assert_eq!(ticket_body["code"], ACCOUNT_UNAVAILABLE_CODE);
+        assert!(state.inner.pending_socket_tickets.lock().is_empty());
+
+        state
+            .register_pairing(machine_id, generation, security_registration(machine_id))
+            .unwrap();
+        assert_eq!(
+            security_claim(&state, "123456").await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            state.inner.pairings.lock()["123456"].state,
+            PairingState::Ready
+        );
+        assert!(
+            notices.try_recv().is_err(),
+            "unavailable gateway must never open or forward a machine session"
+        );
+
+        // 6. Control-socket lease/bot/bind/sweep calls fail closed as unavailable, never granted.
+        let lease_ack = state
+            .answer_supervisor_lease_async(
+                machine_id,
+                &SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
+                    request_id: "req-unavail-lease".into(),
+                    supervisor_id: None,
+                    no_holder_reported: false,
+                }),
+                1000,
+            )
+            .await;
+        assert_eq!(
+            lease_ack.outcome,
+            crate::remote::protocol::SupervisorLeaseOutcome::Unavailable
+        );
+        assert_eq!(
+            lease_ack.reason_code.as_deref(),
+            Some(ACCOUNT_UNAVAILABLE_CODE)
+        );
+
+        let bot_ack = state
+            .answer_supervisor_bot_async(
+                machine_id,
+                &crate::remote::protocol::SupervisorBotRequest::SupervisorBotList(
+                    crate::remote::protocol::SupervisorBotList {
+                        request_id: "req-unavail-bot".into(),
+                        hosting: None,
+                    },
+                ),
+                1000,
+            )
+            .await;
+        assert_eq!(
+            bot_ack.outcome,
+            crate::remote::protocol::SupervisorBotOutcome::Unavailable
+        );
+        assert_eq!(
+            bot_ack.reason_code.as_deref(),
+            Some(ACCOUNT_UNAVAILABLE_CODE)
+        );
+
+        let bind = state
+            .bind_machine_key_async(&crate::remote::protocol::ControlAuth {
+                enrollment_token: None,
+                machine_id: machine_id.into(),
+                display_name: "Stub Machine".into(),
+                public_key: "pk-1".into(),
+                signature: "sig".into(),
+                timestamp: 1000,
+                device_key: None,
+            })
+            .await;
+        let bind_err = bind.expect_err("unavailable gateway must fail control bind");
+        assert!(
+            bind_err.contains(ACCOUNT_UNAVAILABLE_CODE),
+            "unexpected bind error: {bind_err}"
+        );
+
+        let sweep = state
+            .sweep_suspended_owners(1000)
+            .await
+            .expect_err("unavailable gateway must fail suspension sweep");
+        assert!(matches!(
+            sweep,
+            AccountGatewayError::Unavailable { ref code, .. }
+                if code == ACCOUNT_UNAVAILABLE_CODE
+        ));
+
         relay.abort();
     }
 }

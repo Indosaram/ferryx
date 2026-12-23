@@ -1,3 +1,4 @@
+pub mod account_gateway;
 pub mod account_grants;
 pub mod account_protocol;
 pub mod activity_lease;
