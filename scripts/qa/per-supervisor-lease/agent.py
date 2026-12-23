@@ -101,8 +101,9 @@ class Procs:
 def spawn(procs, name, argv, env, log, cwd=None):
     if procs.alive(name):
         raise Refused("%s already runs" % name)
-    # Windows: CREATE_NEW_PROCESS_GROUP and DETACHED_PROCESS, what start_new_session is elsewhere.
-    flags = 0x00000200 | 0x00000008 if WINDOWS else 0
+    # Windows: CREATE_NEW_PROCESS_GROUP and DETACHED_PROCESS, what start_new_session is elsewhere, and
+    # CREATE_BREAKAWAY_FROM_JOB, or it ends with the ssh session.
+    flags = 0x00000200 | 0x00000008 | 0x01000000 if WINDOWS else 0
     with open(log, "ab") as out:
         child = subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True, creationflags=flags, start_new_session=not WINDOWS)
     return procs.add(name, child.pid, argv)
