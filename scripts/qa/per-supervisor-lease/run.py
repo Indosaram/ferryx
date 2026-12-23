@@ -224,6 +224,10 @@ def steps(rig):
             rig.measured("binaries on %s" % host.name, {name: "%s %s" % (sums[path][:16], path) for name, path in files.items()})
             rig.measured("ferryx on %s" % host.name, host("exec", argv=[host.bin["cli"], "--version"])["out"].strip())
             host("clean", wait=300)
+            room = host("room")
+            rig.measured("memory of %s" % host.name, room)
+            if room["short"]:
+                raise NotRun("%s is short of memory, and more load could end the owner's processes: %s" % (host.name, room["short"]))
             host("fresh")
             taken = host("free-ports", ports=[rig.relay_port, rig.chat_port])["taken"]
             need(not taken, "ports %s of %s are in use" % (taken, host.name))
@@ -536,7 +540,7 @@ def steps(rig):
             elif back["d"]:
                 harnesses(d)[name].forget(d, "racing")
             for machine in (a, c, d):
-                leaves(rig, machine, harnesses(machine)[name], text, "%s: the note deleted again" % name)
+                leaves(rig, machine, harnesses(machine)[name], text, "%s: the note, after deleting it %s" % (name, "again" if back["a"] or back["d"] else "once"))
             settled_everywhere(rig, name, (a, c, d))
             for machine in (a, c, d):
                 need(not machine.wait(harnesses(machine)[name].folder + "/*.md", text, 0)["ok"], "%s: it came back on %s after the second deletion" % (name, machine.name))
@@ -547,12 +551,15 @@ def steps(rig):
         text = "PSLHOME the same text on both"
         for name, harness in harnesses(a).items():
             harness.forget(a, "shared")
-            leaves(rig, c, harnesses(c)[name], text, "%s: the shared text" % name)
             if name == "codex":
-                # Every Codex note belongs to the machine that wrote it; d keeps its own.
-                kept = d.wait(harnesses(d)[name].folder + "/*.md", text, 0)
-                rig.measured("codex: the own note of d", kept["path"])
-                continue
+                # Every Codex note belongs to the machine that wrote it: d keeps its own, and c shows
+                # one of the two until both are deleted.
+                settled_everywhere(rig, name, (a, c, d))
+                kept = {machine.name: machine.wait(harnesses(machine)[name].folder + "/*.md", text, 0)["path"] for machine in (a, c, d)}
+                rig.measured("codex: after a deleted its note", kept)
+                need(kept["d"], "codex: the own note of d is gone")
+                harnesses(d)[name].forget(d, "shared")
+            leaves(rig, c, harnesses(c)[name], text, "%s: the shared text" % name)
             leaves(rig, d, harnesses(d)[name], text, "%s: the shared text" % name)
             settled_everywhere(rig, name, (a, c, d))
             need(not a.wait(harness.folder + "/*.md", text, 0)["ok"], "%s: it came back on a" % name)

@@ -438,6 +438,24 @@ def production(root):
     return daemons
 
 
+def room():
+    """Whether a Linux host has memory to spare. Its systemd-oomd ends the largest group when swap
+    runs out, and that is the owner's daemon with all of his sessions, not a test."""
+    if not LINUX:
+        return {"short": None}
+    with open("/proc/meminfo") as file:
+        mb = {line.split(":")[0]: int(line.split()[1]) // 1024 for line in file}
+    with open("/proc/pressure/memory") as file:
+        stalled = float(re.search(r"full .*avg60=([0-9.]+)", file.read()).group(1))
+    seen = {"available_mb": mb["MemAvailable"], "swap_free_mb": mb["SwapFree"], "swap_mb": mb["SwapTotal"], "stalled_percent": stalled}
+    short = [what for what, is_short in (
+        ("less than 6 GB available", mb["MemAvailable"] < 6144),
+        ("more than half of the swap in use", mb["SwapFree"] * 2 < mb["SwapTotal"]),
+        ("all tasks stall on memory", stalled > 10),
+    ) if is_short]
+    return {**seen, "short": ", ".join(short) or None}
+
+
 def owner_memory():
     """What must survive the run: the owner's memory stores (their history only grows), and the
     files that say which bot his machine hosts."""
@@ -593,6 +611,8 @@ def handle(request):
         return {"pid": pid}
     if op == "halt":
         return stop(procs, request["name"], kill=request.get("kill", False))
+    if op == "room":
+        return room()
     if op == "free-ports":
         taken = []
         for port in request["ports"]:

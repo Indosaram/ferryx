@@ -21,7 +21,11 @@
         "--user",
         "--scope",
         "--quiet",
-        "--collect"
+        "--collect",
+        "-p",
+        "MemoryMax=3G",
+        "-p",
+        "MemorySwapMax=0"
       ]
     }
   },
