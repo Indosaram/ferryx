@@ -600,12 +600,8 @@ impl Leased {
         match missed {
             Missed::Offline | Missed::OfflineUntilLapsed => self.relay.connect(false),
             Missed::LinkDropped => self.relay.down.store(true, Ordering::SeqCst),
-            Missed::AnswerLost => {
-                *self.relay.release_fault.lock() = Some(ReleaseFault::AnswerLost)
-            }
-            Missed::Unanswered => {
-                *self.relay.release_fault.lock() = Some(ReleaseFault::Unanswered)
-            }
+            Missed::AnswerLost => *self.relay.release_fault.lock() = Some(ReleaseFault::AnswerLost),
+            Missed::Unanswered => *self.relay.release_fault.lock() = Some(ReleaseFault::Unanswered),
         }
         let left = self.ask(json!({"action": "unhost"})).await.unwrap();
         assert_eq!(left["changed"], true, "{missed:?} {left}");

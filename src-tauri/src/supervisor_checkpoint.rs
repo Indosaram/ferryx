@@ -433,7 +433,7 @@ struct Inner {
 }
 
 /// What is wrong with the hub this machine holds the lease for, as status and `host` say it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Trouble {
     pub code: String,
     pub message: String,
@@ -460,8 +460,7 @@ impl Drop for MoveUnderWay {
 }
 
 #[cfg(not(test))]
-static SHARED: std::sync::LazyLock<Arc<CheckpointState>> =
-    std::sync::LazyLock::new(Arc::default);
+static SHARED: std::sync::LazyLock<Arc<CheckpointState>> = std::sync::LazyLock::new(Arc::default);
 #[cfg(test)]
 thread_local! {
     /// One daemon per test thread, so no test takes another's pending import.
@@ -537,7 +536,10 @@ impl CheckpointState {
     /// last holder reported. The latter is kept until the next takeover.
     pub fn takeover_problem(&self) -> Option<Trouble> {
         let inner = self.inner.lock();
-        inner.start_failed.clone().or_else(|| inner.older_copy.clone())
+        inner
+            .start_failed
+            .clone()
+            .or_else(|| inner.older_copy.clone())
     }
 
     /// The hub did not open for the lease this machine holds, or (`None`) it did.
@@ -1096,9 +1098,10 @@ pub async fn move_here(
                         .await
                         .map_err(|error| {
                             let holder = ack.holder_label.as_deref().unwrap_or(&holder);
-                            let known = ack.released.as_ref().is_none_or(|released| {
-                                released.records_final_state().is_some()
-                            });
+                            let known = ack
+                                .released
+                                .as_ref()
+                                .is_none_or(|released| released.records_final_state().is_some());
                             lapsed_restore_refused(error, holder, known)
                         })?;
                 }
