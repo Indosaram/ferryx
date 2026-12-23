@@ -93,6 +93,12 @@ export type PhoneSupervisorHomeProps = {
   readonly machineId?: string | null;
   /** A session snooze ended: ask the host for a resync. Defaults to `onRefresh`. */
   readonly onSnoozeWake?: () => void;
+  /** The bot switcher, drawn beside the title. */
+  readonly switcher?: ReactNode;
+  /** The shown bot and its computer: the screen is remounted when it changes. */
+  readonly botScope?: string;
+  /** No call for the shown bot: its computer is not the one a call would reach. */
+  readonly noCall?: boolean;
   /** Supervisor chat on the account's machines; omitted, no chat panel. */
   readonly chat?: PhoneChatSource | null;
   /** A chat deep link's thread, opened in the chat panel. */
@@ -658,11 +664,14 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const headerBlock = (
     <header className="flex flex-col gap-0.5" data-testid="supervisor-status-line">
                   <div className="flex min-h-11 items-center justify-between gap-2">
-                    <h1 className="min-w-0 truncate pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
-                      {SUPERVISOR_COPY.title}
-                    </h1>
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <h1 className="min-w-0 shrink truncate pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
+                        {SUPERVISOR_COPY.title}
+                      </h1>
+                      {props.switcher}
+                    </div>
                     <div className="-mr-1 flex shrink-0 items-center gap-0.5">
-                      {ready ? (
+                      {ready && !props.noCall ? (
                         <SupervisorCallButton
                           variant="mobile"
                           view={props.voice?.view ?? null}

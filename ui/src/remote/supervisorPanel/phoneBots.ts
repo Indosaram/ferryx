@@ -1,0 +1,261 @@
+// The phone's side of the bot switcher: the list and actions over `/api/v1/supervisor/bots`, and
+// which computer serves the chosen bot. The phone talks to that computer over the connection it
+// already has and names the bot on every supervisor call, so a computer that stopped hosting it
+// refuses instead of answering with another bot's data.
+import { useCallback, useEffect, useMemo, useRef } from "react";
+
+import {
+  botOutcomeOf,
+  botPlace,
+  botTrouble,
+  DEFAULT_BOT_ID,
+  holderLabel,
+  parseBotsView,
+  shownBot,
+  useSelectedBot,
+  useSupervisorBots,
+  type BotAction,
+  type BotDirectory,
+  type BotMachine,
+  type BotsView,
+  type SupervisorBot,
+} from "../../lib/supervisorBots";
+import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
+import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
+import type { SupervisorMachineView } from "../home/phoneHomeModel";
+import {
+  isResyncBoundaryFrame,
+  isSupervisorChangedFrame,
+  type SupervisorFetch,
+  type SupervisorHttpResponse,
+} from "../remoteSupervisor";
+import type { PanelState } from "./usePhonePanel";
+
+const BOTS = "/api/v1/supervisor/bots";
+const scoped = new WeakMap<SupervisorFetch, Map<string, SupervisorFetch>>();
+
+/** `fetchLike` naming `botId` on every supervisor route; the same function for the same pair. */
+export function botScopedFetch(fetchLike: SupervisorFetch, botId: string): SupervisorFetch {
+  let byBot = scoped.get(fetchLike);
+  if (!byBot) scoped.set(fetchLike, (byBot = new Map()));
+  let named = byBot.get(botId);
+  if (!named) {
+    named = (path, init) => {
+      const supervisor = path === "/api/v1/supervisor" || path.startsWith("/api/v1/supervisor/") || path.startsWith("/api/v1/supervisor?");
+      const target =
+        supervisor && !path.startsWith(BOTS) ? `${path}${path.includes("?") ? "&" : "?"}supervisorId=${encodeURIComponent(botId)}` : path;
+      return init ? fetchLike(target, init) : fetchLike(target);
+    };
+    byBot.set(botId, named);
+  }
+  return named;
+}
+
+function decode(res: SupervisorHttpResponse): unknown {
+  try {
+    return JSON.parse(typeof res.body === "string" ? res.body : new TextDecoder().decode(res.body));
+  } catch {
+    return null;
+  }
+}
+
+function actionRequest(action: BotAction): { path: string; body?: unknown } {
+  switch (action.action) {
+    case "create":
+      return { path: BOTS, body: { name: action.name } };
+    case "unhost":
+      return { path: `${BOTS}/unhost` };
+    case "host":
+      return { path: `${BOTS}/${encodeURIComponent(action.supervisorId)}/host` };
+    case "move":
+      return { path: `${BOTS}/${encodeURIComponent(action.supervisorId)}/move`, body: { to: action.to } };
+  }
+}
+
+export function phoneBotDirectory(input: {
+  readonly fetch: SupervisorFetch;
+  readonly machines: () => readonly BotMachine[];
+}): BotDirectory {
+  const { fetch, machines } = input;
+  return {
+    async list() {
+      const res = await fetch(BOTS);
+      if (res.status === 404) return null;
+      if (res.status < 200 || res.status >= 300) throw new Error(`supervisor bot list failed (${res.status})`);
+      return parseBotsView(decode(res));
+    },
+    async run(action) {
+      const request = actionRequest(action);
+      let res: SupervisorHttpResponse;
+      try {
+        res = await fetch(
+          request.path,
+          request.body === undefined
+            ? { method: "POST" }
+            : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request.body) },
+        );
+      } catch {
+        return { ok: false, error: { code: "OPERATION_OUTCOME_UNKNOWN", message: "The computer did not answer. Check the list before trying again." } };
+      }
+      const data = decode(res);
+      if (res.status >= 200 && res.status < 300) return botOutcomeOf(data);
+      const refusal = botTrouble((data as { error?: unknown } | null)?.error ?? data);
+      return { ok: false, error: refusal ?? { code: `HTTP_${res.status}`, message: "That didn't go through." } };
+    },
+    async machines() {
+      return machines();
+    },
+    // `usePhoneBots` listens to every computer's frames, which change with the machine list.
+    subscribe() {
+      return () => undefined;
+    },
+  };
+}
+
+/** The computer that serves `bot`: its holder, else the listing computer or another that hosts it. */
+export function servingMachine(bot: SupervisorBot, listedBy: string, connected: (machineId: string) => boolean): string | null {
+  if (bot.deleted) return null;
+  if (bot.holder) return connected(bot.holder.machineId) ? bot.holder.machineId : null;
+  if (bot.hostedHere) return listedBy;
+  return bot.hostedBy.find(connected) ?? null;
+}
+
+export type PhoneBots = {
+  /** Null while there is no list: an older computer, or none connected. */
+  readonly view: BotsView | null;
+  readonly bot: SupervisorBot | null;
+  readonly directory: BotDirectory | null;
+  readonly reload: () => void;
+  /** The listing computer's name, as the switcher's "here". */
+  readonly here: string;
+  /**
+   * Whether the chosen bot decides which computer is read. False for an account with only the
+   * default bot, where the panel stays on the computer holding the supervisor.
+   */
+  readonly routed: boolean;
+  /** The computer serving the chosen bot; null when this phone cannot read it. */
+  readonly servingId: string | null;
+  /** Changes with the bot or its computer: everything drawn for one is keyed by it. */
+  readonly scope: string;
+  /** Request functions that name the chosen bot; the plain ones when not routed. */
+  readonly fetchFor: (machineId: string) => SupervisorFetch | null;
+  /** Why the chosen bot cannot be read. */
+  readonly unreadable: string | null;
+  /** What the panel shows instead of a computer's answer: still listing, or the bot unreadable. */
+  readonly panelOverride: PanelState | null;
+  /** Where the chat sends: the bot's lease holder, which may be out of reach (sends then queue). */
+  readonly chatHolderId: string | null;
+  /** Computers the chat may queue on: only those hosting the same bot. */
+  readonly chatMachines: readonly SupervisorMachineView[];
+};
+
+export function usePhoneBots(input: {
+  readonly enabled: boolean;
+  readonly machines: readonly SupervisorMachineView[];
+  readonly holderId: string | null;
+  readonly fetchFor: (machineId: string) => SupervisorFetch | null;
+  readonly bus: SupervisorFrameBus;
+}): PhoneBots {
+  const { enabled, machines, holderId, fetchFor, bus } = input;
+  // One listing computer for as long as it stays connected: "here" must not wander.
+  const listedRef = useRef<string | null>(null);
+  const listedBy = !enabled
+    ? null
+    : listedRef.current && fetchFor(listedRef.current)
+      ? listedRef.current
+      : holderId && fetchFor(holderId)
+        ? holderId
+        : (machines.find((machine) => machine.state === "ok" && fetchFor(machine.machineId))?.machineId ?? null);
+  listedRef.current = listedBy;
+  const machinesRef = useRef(machines);
+  machinesRef.current = machines;
+  const fetchForRef = useRef(fetchFor);
+  fetchForRef.current = fetchFor;
+  const directory = useMemo(
+    () =>
+      listedBy
+        ? phoneBotDirectory({
+            // Read through the ref: a replaced tunnel keeps the same list source.
+            fetch: (path, init) => {
+              const fetchLike = fetchForRef.current(listedBy);
+              if (!fetchLike) return Promise.reject(new Error("not connected"));
+              return init ? fetchLike(path, init) : fetchLike(path);
+            },
+            machines: () => machinesRef.current.map((machine) => ({ id: machine.machineId, label: machine.label })),
+          })
+        : null,
+    [listedBy],
+  );
+  const { view, loading, reload } = useSupervisorBots(directory);
+  const selected = useSelectedBot();
+
+  // Any computer may host or move a bot: the list is read again on each one's change frames.
+  const machineIds = machines.map((machine) => machine.machineId).join("\n");
+  useEffect(() => {
+    if (!directory) return;
+    const stops = machineIds.split("\n").filter(Boolean).map((machineId) =>
+      bus.subscribe(machineId, (frame) => {
+        if (isSupervisorChangedFrame(frame) || isResyncBoundaryFrame(frame)) reload();
+      }),
+    );
+    return () => stops.forEach((stop) => stop());
+  }, [directory, bus, machineIds, reload]);
+
+  const bot = view ? shownBot(view, selected) : null;
+  // A remembered choice, or an account already seen with bots, waits for the list: the hosted
+  // bot is never shown in place of the chosen one.
+  const wasRouted = useRef(false);
+  const pending = !view && loading && (wasRouted.current || (selected !== null && selected !== DEFAULT_BOT_ID));
+  const routed = pending || (view !== null && (view.bots.length > 1 || view.bots[0].id !== DEFAULT_BOT_ID));
+  if (view) wasRouted.current = routed;
+  const here = machines.find((machine) => machine.machineId === listedBy)?.label ?? "that computer";
+  const servingId = routed && bot && listedBy ? servingMachine(bot, listedBy, (id) => fetchFor(id) !== null) : null;
+  const botId = routed ? (bot?.id ?? selected) : null;
+
+  const scopedFetchFor = useCallback(
+    (machineId: string) => {
+      const fetchLike = fetchFor(machineId);
+      return fetchLike && botId ? botScopedFetch(fetchLike, botId) : fetchLike;
+    },
+    [fetchFor, botId],
+  );
+
+  const unreadable =
+    routed && view && bot && !servingId
+      ? bot.holder
+        ? `${bot.name} runs on ${holderLabel(bot)}. This phone can't reach ${holderLabel(bot)} right now, so ${bot.name} can't be read or answered here.`
+        : `${bot.name}: ${botPlace(view, bot, here, machines.map((machine) => ({ id: machine.machineId, label: machine.label })))}. Open the bot list to host it.`
+      : null;
+  // A queued send or a memory write only ever goes to a computer that hosts the same bot. With
+  // the registry unread, hosts are unknown: a named request is then refused by any other bot.
+  const chatMachines = useMemo(
+    () =>
+      bot && view && !view.registryError
+        ? machines.filter((machine) => machine.machineId === servingId || machine.machineId === bot.holder?.machineId || bot.hostedBy.includes(machine.machineId))
+        : machines,
+    [bot, view, machines, servingId],
+  );
+  // A held bot out of reach keeps its chat, so a send can queue; a bot nobody holds has none.
+  const panelOverride = useMemo<PanelState | null>(() => {
+    if (!routed) return null;
+    if (!view) return { kind: "loading" };
+    if (!unreadable) return null;
+    return bot?.holder ? { kind: "ready", snapshot: { ...emptyPanelSnapshot(), setupRequired: false } } : { kind: "error", message: unreadable };
+  }, [routed, view, unreadable, bot]);
+
+  return {
+    view,
+    bot,
+    directory,
+    reload,
+    here,
+    routed,
+    servingId,
+    scope: routed ? `${botId}@${servingId ?? ""}` : "hosted",
+    fetchFor: routed ? scopedFetchFor : fetchFor,
+    unreadable,
+    panelOverride,
+    chatHolderId: routed ? (bot?.holder?.machineId ?? servingId) : holderId,
+    chatMachines,
+  };
+}

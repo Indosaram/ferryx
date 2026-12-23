@@ -224,7 +224,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                               consequence: `${here} will host no bot. ${bot.name} does not run here until it is hosted again.`,
                             });
                           })
-                        : actionButton("Host here", `Host ${bot.name} on ${here}`, () => {
+                        : actionButton(touch ? `Host on ${here}` : "Host here", `Host ${bot.name} on ${here}`, () => {
                             setMoving(null);
                             setPending({ botId: bot.id, action: { action: "host", supervisorId: bot.id }, consequence: hostConsequence(view, bot, here) });
                           })}
