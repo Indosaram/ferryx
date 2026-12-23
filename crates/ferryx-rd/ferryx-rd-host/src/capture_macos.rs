@@ -964,7 +964,25 @@ mod macos {
             stop: &AtomicBool,
             deadline: Instant,
         ) -> Result<(Self, CaptureOutputs), CaptureError> {
-            Self::start_inner_with_cursor(config, true, shows_cursor, stop, deadline)
+            Self::start_inner_with_cursor(config, true, shows_cursor, true, stop, deadline)
+        }
+
+        /// Host audio alone, to stand in for the audio of a stream that lost it. Only a new
+        /// stream gets sound again; beside the old one it leaves the picture untouched.
+        pub fn start_audio_cancellable(
+            display_id: Option<u32>,
+            stop: &AtomicBool,
+            deadline: Instant,
+        ) -> Result<(Self, CaptureOutputs), CaptureError> {
+            // SCK composes a picture even when nobody takes it: the smallest, once a second.
+            let config = CaptureConfig {
+                display_id,
+                width: 2,
+                height: 2,
+                frames_per_second: 1,
+                capture_audio: true,
+            };
+            Self::start_inner_with_cursor(config, false, false, false, stop, deadline)
         }
 
         fn start_inner(
@@ -973,13 +991,14 @@ mod macos {
             stop: &AtomicBool,
             deadline: Instant,
         ) -> Result<(Self, CaptureOutputs), CaptureError> {
-            Self::start_inner_with_cursor(config, surface_mode, true, stop, deadline)
+            Self::start_inner_with_cursor(config, surface_mode, true, true, stop, deadline)
         }
 
         fn start_inner_with_cursor(
             config: CaptureConfig,
             surface_mode: bool,
             shows_cursor: bool,
+            video: bool,
             stop: &AtomicBool,
             deadline: Instant,
         ) -> Result<(Self, CaptureOutputs), CaptureError> {
@@ -1079,13 +1098,15 @@ mod macos {
                 );
                 let sink = FrameSink::new(senders, surface_mode);
                 let queue = dispatch2::DispatchQueue::new("ferryx-rd-host.sck-output", None);
-                stream
-                    .addStreamOutput_type_sampleHandlerQueue_error(
-                        ProtocolObject::from_ref(&*sink),
-                        SCStreamOutputType::Screen,
-                        Some(&queue),
-                    )
-                    .map_err(|error| CaptureError::ScreenCaptureKit(error.to_string()))?;
+                if video {
+                    stream
+                        .addStreamOutput_type_sampleHandlerQueue_error(
+                            ProtocolObject::from_ref(&*sink),
+                            SCStreamOutputType::Screen,
+                            Some(&queue),
+                        )
+                        .map_err(|error| CaptureError::ScreenCaptureKit(error.to_string()))?;
+                }
                 if config.capture_audio {
                     stream
                         .addStreamOutput_type_sampleHandlerQueue_error(

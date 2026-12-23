@@ -46,10 +46,14 @@ use tracing::{debug, info, warn};
 use crate::display_mode::{DisplayModeError, DisplayModeRegistry, UnsupportedBackend};
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+use crate::audio_stall::{AudioStall, StallAction};
 #[cfg(target_os = "linux")]
 use crate::capture_linux::{CaptureConfig as LinuxCaptureConfig, LinuxCapture};
 #[cfg(target_os = "macos")]
-use crate::capture_macos::{CaptureConfig, CaptureEvent, CaptureFrame, ScreenCapture};
+use crate::capture_macos::{
+    CaptureConfig, CaptureEvent, CaptureFrame, CaptureOutputs, ScreenCapture,
+};
 #[cfg(target_os = "windows")]
 use crate::capture_windows::{CaptureError, WindowsCapture};
 #[cfg(target_os = "linux")]
@@ -2261,14 +2265,43 @@ impl MediaSource for MacMediaSource {
                 .name("ferryx-rd-host-macos-audio".into())
                 .spawn(move || {
                     let slot = Arc::new(MacAudioSlot::default());
+                    let mut stall = AudioStall::default();
+                    // The stream that took over the audio once the main one lost it.
+                    let mut replacement: Option<(ScreenCapture, CaptureOutputs)> = None;
                     while !audio_state.is_cancelled()
                         && !audio_stopped.load(std::sync::atomic::Ordering::Acquire)
                     {
-                        match capture_rx.audio.recv_timeout(Duration::from_secs(1)) {
+                        match stall.poll(Instant::now()) {
+                            StallAction::Wait => {}
+                            StallAction::Restart(attempt) => {
+                                warn!(attempt, "host audio capture stopped; restarting it");
+                                replacement = None;
+                                match ScreenCapture::start_audio_cancellable(
+                                    config.display_id,
+                                    &audio_stopped,
+                                    Instant::now() + Duration::from_secs(3),
+                                ) {
+                                    Ok(started) => replacement = Some(started),
+                                    Err(error) => warn!(%error, "host audio restart failed"),
+                                }
+                                stall.attempted(Instant::now());
+                            }
+                            StallAction::GiveUp => {
+                                warn!("host audio did not come back; the session goes on silent")
+                            }
+                        }
+                        let audio = match &replacement {
+                            Some((_, outputs)) => &outputs.audio,
+                            None => &capture_rx.audio,
+                        };
+                        match audio.recv_timeout(stall.poll_interval()) {
                             Ok(CaptureEvent::Audio {
                                 pcm_f32_le,
                                 captured_at,
                             }) => {
+                                if stall.on_audio(Instant::now()) {
+                                    info!("host audio capture is back");
+                                }
                                 if !audio_ready.load(std::sync::atomic::Ordering::Acquire) {
                                     continue;
                                 }
