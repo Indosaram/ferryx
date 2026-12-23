@@ -505,7 +505,9 @@ async fn a_batch_has_a_row_limit_and_is_halved_when_it_takes_too_long() {
             .change(row(&format!("notes/{n}.md"), "x", "a", n + 1));
     }
     pair.a.sync.round().await;
-    pair.a.exchange(&pair.holder).await;
+    // Until its first round the holder says it syncs no harness, and is sent no rows.
+    pair.holder.sync.round().await;
+    assert_eq!(pair.a.exchange(&pair.holder).await, 450);
     pair.port_h.most_rows.store(100, Ordering::SeqCst);
 
     pair.holder.sync.round().await;

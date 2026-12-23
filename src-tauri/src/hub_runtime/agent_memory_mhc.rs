@@ -135,6 +135,9 @@ struct Contract {
 struct Identities {
     identities: Vec<Identity>,
     skipped: Vec<SkippedIdentity>,
+    /// Stores that hold no memory yet.
+    #[serde(default)]
+    empty: usize,
 }
 
 #[derive(Deserialize)]
@@ -256,12 +259,13 @@ fn version_of(identity: &Identity) -> String {
     version
 }
 
-/// Whether mhc keeps at least one memory store under `agents`.
-fn has_stores(agents: &Path) -> bool {
-    std::fs::read_dir(agents).is_ok_and(|entries| {
+/// How many memory stores mhc keeps under `agents`.
+fn stores_in(agents: &Path) -> usize {
+    std::fs::read_dir(agents).map_or(0, |entries| {
         entries
             .flatten()
-            .any(|entry| entry.path().join("repo").join(".git").exists())
+            .filter(|entry| entry.path().join("repo").join(".git").exists())
+            .count()
     })
 }
 
@@ -302,7 +306,7 @@ impl AgentMemoryPort for MhcPort {
                 return Err(too_old());
             }
             let listed: Identities = parse("sync-identities", &answer)?;
-            if listed.identities.is_empty() && has_stores(&agents) {
+            if listed.identities.is_empty() && stores_in(&agents) > listed.empty {
                 return Err(PortError::new(
                     "IDENTITIES_EMPTY",
                     "mhc has memory stores here but lists none to sync (sync turned off, or its data directory is under a symlink)",
