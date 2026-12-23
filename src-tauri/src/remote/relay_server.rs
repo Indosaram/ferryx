@@ -8162,10 +8162,7 @@ pub(crate) mod tests {
             SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX
         );
         assert!(SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX >= 15 * 1024 * 1024);
-        assert_eq!(
-            limit(Method::GET, "supervisor/chat/attachments"),
-            64 * 1024
-        );
+        assert_eq!(limit(Method::GET, "supervisor/chat/attachments"), 64 * 1024);
         assert_eq!(
             limit(Method::POST, "reference-chat/sess-1/submit"),
             REFERENCE_CHAT_RELAY_BODY_MAX

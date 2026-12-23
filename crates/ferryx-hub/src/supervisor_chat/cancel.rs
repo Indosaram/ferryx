@@ -57,10 +57,12 @@ fn evict_finished_locked(state: &mut RegistryState) {
         let Some(oldest) = state.finished_order.pop_front() else {
             break;
         };
-        let is_finished = state
-            .entries
-            .get(&oldest)
-            .is_some_and(|e| matches!(e.lifecycle, TurnLifecycle::Completed | TurnLifecycle::Cancelled));
+        let is_finished = state.entries.get(&oldest).is_some_and(|e| {
+            matches!(
+                e.lifecycle,
+                TurnLifecycle::Completed | TurnLifecycle::Cancelled
+            )
+        });
         if is_finished {
             state.entries.remove(&oldest);
         }

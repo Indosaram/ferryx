@@ -208,9 +208,9 @@ fn decode_payload_bytes(data: &str) -> Result<Vec<u8>, AttachmentStageError> {
             "attachment exceeds max file size of {ATTACHMENT_MAX_FILE_BYTES} bytes"
         )));
     }
-    let bytes = BASE64_STANDARD
-        .decode(trimmed)
-        .map_err(|_| AttachmentStageError::InvalidRequest("attachment data must be valid base64".to_owned()))?;
+    let bytes = BASE64_STANDARD.decode(trimmed).map_err(|_| {
+        AttachmentStageError::InvalidRequest("attachment data must be valid base64".to_owned())
+    })?;
     if bytes.is_empty() {
         return Err(AttachmentStageError::InvalidRequest(
             "attachment data must not be empty".to_owned(),
@@ -323,77 +323,81 @@ pub async fn stage_attachment_in(
     let existing_files = request.existing_files;
     let existing_turn_bytes = request.existing_turn_bytes;
 
-    let io_result = crate::ipc::run_blocking(move || -> Result<Result<AttachmentRef, AttachmentStageError>, IpcError> {
-        let bytes = match decode_payload_bytes(&data) {
-            Ok(bytes) => bytes,
-            Err(err) => return Ok(Err(err)),
-        };
-        let size_bytes = bytes.len() as u64;
-        if let Err(err) = check_turn_bounds(size_bytes, existing_files, existing_turn_bytes) {
-            return Ok(Err(err));
-        }
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
-        let attachment_id = format!("att-{}", uuid::Uuid::new_v4().simple());
+    let io_result = crate::ipc::run_blocking(
+        move || -> Result<Result<AttachmentRef, AttachmentStageError>, IpcError> {
+            let bytes = match decode_payload_bytes(&data) {
+                Ok(bytes) => bytes,
+                Err(err) => return Ok(Err(err)),
+            };
+            let size_bytes = bytes.len() as u64;
+            if let Err(err) = check_turn_bounds(size_bytes, existing_files, existing_turn_bytes) {
+                return Ok(Err(err));
+            }
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            let attachment_id = format!("att-{}", uuid::Uuid::new_v4().simple());
 
-        let ttl = Duration::from_millis(ATTACHMENT_UNREFERENCED_TTL_MS);
-        let _ = cleanup_expired_sync(&root, ttl);
+            let ttl = Duration::from_millis(ATTACHMENT_UNREFERENCED_TTL_MS);
+            let _ = cleanup_expired_sync(&root, ttl);
 
-        if let Err(err) = check_staging_quota_sync(&root, size_bytes) {
-            return Ok(Err(err));
-        }
+            if let Err(err) = check_staging_quota_sync(&root, size_bytes) {
+                return Ok(Err(err));
+            }
 
-        if let Err(err) = ensure_owner_dir(&root) {
-            return Ok(Err(err));
-        }
-        let canonical_root = std::fs::canonicalize(&root)
-            .map_err(|e| IpcError::internal(format!("failed to canonicalize staging root: {e}")))?;
-
-        let entry_dir = canonical_root.join(&attachment_id);
-        if let Err(err) = ensure_owner_dir(&entry_dir) {
-            return Ok(Err(err));
-        }
-        let canonical_entry = std::fs::canonicalize(&entry_dir)
-            .map_err(|e| IpcError::internal(format!("failed to canonicalize entry dir: {e}")))?;
-        if !path_within_root(&canonical_root, &canonical_entry) {
-            return Ok(Err(AttachmentStageError::Storage(
-                "staging path escaped root".to_owned(),
-            )));
-        }
-
-        let target_path = canonical_entry.join(&name);
-        let tmp_path = canonical_entry.join(format!(".{name}.tmp"));
-
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| IpcError::internal(format!("failed to create staged file: {e}")))?;
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp_path);
-                IpcError::internal(format!("failed to write staged file: {e}"))
+            if let Err(err) = ensure_owner_dir(&root) {
+                return Ok(Err(err));
+            }
+            let canonical_root = std::fs::canonicalize(&root).map_err(|e| {
+                IpcError::internal(format!("failed to canonicalize staging root: {e}"))
             })?;
-        drop(file);
 
-        std::fs::rename(&tmp_path, &target_path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp_path);
-            IpcError::internal(format!("failed to finalize staged file: {e}"))
-        })?;
+            let entry_dir = canonical_root.join(&attachment_id);
+            if let Err(err) = ensure_owner_dir(&entry_dir) {
+                return Ok(Err(err));
+            }
+            let canonical_entry = std::fs::canonicalize(&entry_dir).map_err(|e| {
+                IpcError::internal(format!("failed to canonicalize entry dir: {e}"))
+            })?;
+            if !path_within_root(&canonical_root, &canonical_entry) {
+                return Ok(Err(AttachmentStageError::Storage(
+                    "staging path escaped root".to_owned(),
+                )));
+            }
 
-        Ok(Ok(AttachmentRef {
-            attachment_id,
-            media_type,
-            name,
-            size_bytes,
-            sha256,
-        }))
-    })
+            let target_path = canonical_entry.join(&name);
+            let tmp_path = canonical_entry.join(format!(".{name}.tmp"));
+
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp_path)
+                .map_err(|e| IpcError::internal(format!("failed to create staged file: {e}")))?;
+            file.write_all(&bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    IpcError::internal(format!("failed to write staged file: {e}"))
+                })?;
+            drop(file);
+
+            std::fs::rename(&tmp_path, &target_path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                IpcError::internal(format!("failed to finalize staged file: {e}"))
+            })?;
+
+            Ok(Ok(AttachmentRef {
+                attachment_id,
+                media_type,
+                name,
+                size_bytes,
+                sha256,
+            }))
+        },
+    )
     .await;
 
     match io_result {
