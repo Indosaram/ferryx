@@ -11991,8 +11991,7 @@ pub(crate) mod tests {
         );
         let daemon = tokio::spawn(async move {
             let connect = move || tokio::net::TcpStream::connect(gateway_addr);
-            crate::remote::session_transport::serve_secure_gateway(accepted.await, connect)
-                .await
+            crate::remote::session_transport::serve_secure_gateway(accepted.await, connect).await
         });
         let secure = crate::paired_host::attach::attach_relay_session(
             &base,
