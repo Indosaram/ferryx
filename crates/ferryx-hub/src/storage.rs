@@ -33,7 +33,7 @@ pub const JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
 /// runs on Linux). The lock also keeps two openers from migrating at once.
 pub async fn connect(path: &Path) -> Result<SqlitePool> {
     let db_path = path.to_owned();
-    let _open_lock = tokio::task::spawn_blocking(move || lock_open(&db_path))
+    let _open_lock = crate::running_bot::spawn_blocking(move || lock_open(&db_path))
         .await
         .map_err(|error| {
             crate::error::HubError::message(format!("hub database open lock: {error}"))

@@ -105,7 +105,7 @@ impl EngineView {
     /// [`Self::read`] with the blocking reader given (tests pass one that never touches the
     /// developer's hub env file).
     pub(crate) async fn read_with(reader: impl FnOnce() -> Self + Send + 'static) -> Self {
-        match tokio::task::spawn_blocking(reader).await {
+        match crate::running_bot::spawn_blocking(reader).await {
             Ok(view) => view,
             Err(error) => {
                 tracing::warn!(%error, "the hub env file was not read; the supervisor engine counts as off");

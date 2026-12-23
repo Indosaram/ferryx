@@ -195,7 +195,7 @@ pub async fn serve_disk_watch(pool: sqlx::SqlitePool, owner_session: String) {
     loop {
         ticks.tick().await;
         let path = volume.clone();
-        let sample = match tokio::task::spawn_blocking(move || disk_sample(&path)).await {
+        let sample = match crate::running_bot::spawn_blocking(move || disk_sample(&path)).await {
             Ok(sample) => sample,
             Err(error) => {
                 tracing::warn!(%error, "hub data disk sample failed");

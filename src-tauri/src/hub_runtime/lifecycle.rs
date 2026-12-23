@@ -1083,7 +1083,7 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     // The lease follower goes first so nothing restarts the generation. The lease client stays
     // until it sent the release: without it no release leaves this machine.
     BOOT_TASKS.abort_all();
-    CRON_TASKS.abort_all();
+    end_cron().await;
     let previous_lease = slot_get(&LEASE_HANDLE);
     slot_set(&LEASE_HANDLE, None);
     // An unreachable relay does not hold the switch up: the kept release is sent later.

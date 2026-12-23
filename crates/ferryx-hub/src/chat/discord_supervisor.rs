@@ -355,7 +355,7 @@ pub async fn handle(
                 let pool = pool.clone();
                 let inbound = inbound.clone();
                 let facts = message.facts;
-                tokio::spawn(crate::running_bot::carry(async move {
+                crate::running_bot::spawn(async move {
                     converse(
                         &pool,
                         &inbound,
@@ -365,7 +365,7 @@ pub async fn handle(
                         binding,
                     )
                     .await;
-                }));
+                });
                 return Handled::Started;
             }
             converse(

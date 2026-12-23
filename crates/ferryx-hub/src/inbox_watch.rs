@@ -1000,29 +1000,29 @@ async fn run_collectors<F, Fut, I, IFut, M, MFut>(
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let serve_pool = pool.clone();
     let mut children = tokio::task::JoinSet::new();
-    children.spawn(async move {
+    children.spawn(crate::running_bot::carry(async move {
         let _ = serve(serve_pool, receiver, judge, fetch).await;
-    });
+    }));
     let timer_events = events.clone();
     let timer_shutdown = shutdown_rx.clone();
-    children.spawn(async move { run_source_timers(timer_events, timer_shutdown).await });
+    children.spawn(crate::running_bot::carry(async move { run_source_timers(timer_events, timer_shutdown).await }));
     let imsg_pool = pool.clone();
     let imsg_events = events.clone();
     let imsg_shutdown = shutdown_rx.clone();
-    children.spawn(async move {
+    children.spawn(crate::running_bot::carry(async move {
         supervise_command("imessage", &imsg_pool, imsg_shutdown, move || {
             imsg_once(imsg_events.clone())
         })
         .await;
-    });
+    }));
     let mail_pool = pool;
     let mail_events = events;
-    children.spawn(async move {
+    children.spawn(crate::running_bot::carry(async move {
         supervise_command("mail", &mail_pool, shutdown_rx, move || {
             mail_once(mail_events.clone())
         })
         .await;
-    });
+    }));
     // Held until every child ended or this future is dropped.
     let _shutdown = shutdown_tx;
     join_owned(children).await;
@@ -1190,7 +1190,7 @@ where
         }
     };
     let stderr = child.stderr.take();
-    let stderr_task = tokio::spawn(async move { tail_text(stderr).await });
+    let stderr_task = crate::running_bot::spawn(async move { tail_text(stderr).await });
     let stdout = child.stdout.take();
     let mut saw_event = false;
     if let Some(stdout) = stdout {

@@ -392,7 +392,7 @@ pub async fn merge_checkpoint(
     let (archive, db) = (archive.to_owned(), dir.join("hub.sqlite"));
     let extracted = {
         let (dir, db) = (dir.clone(), db.clone());
-        tokio::task::spawn_blocking(move || {
+        crate::running_bot::spawn_blocking(move || {
             std::fs::create_dir_all(&dir)?;
             crate::checkpoint_import::extract_database(&archive, &db)
                 .map_err(|error| std::io::Error::other(error.to_string()))
@@ -412,7 +412,7 @@ pub async fn merge_checkpoint(
         }
         Err(error) => Err(HubError::message(format!("checkpoint read: {error}"))),
     };
-    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+    let _ = crate::running_bot::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
     merged
 }
 

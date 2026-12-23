@@ -69,6 +69,27 @@ pub fn carry_blocking<R>(work: impl FnOnce() -> R) -> impl FnOnce() -> R {
     move || CARRIED.sync_scope(bot, work)
 }
 
+/// Starts `future` as the running bot, which it stays to its end ([`carry`]). Every task of the hub
+/// crate starts through here, or carries by hand where a `JoinSet` or a runtime handle owns it
+/// (`tests/bot_spawns.rs` holds that): a task may outlive its hub, and must not read the next
+/// bot's settings, tokens, workspace or [`BotSlot`]s, nor start a child with them.
+pub fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(carry(future))
+}
+
+/// [`spawn`] on the blocking pool.
+pub fn spawn_blocking<F, R>(work: F) -> tokio::task::JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    tokio::task::spawn_blocking(carry_blocking(work))
+}
+
 /// Process-wide state of the running bot. Another opening finds it empty, and what a task of an
 /// ended one still writes is dropped.
 #[derive(Debug)]

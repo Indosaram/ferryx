@@ -127,7 +127,7 @@ impl Inner {
         };
         let (sender, receiver) = oneshot::channel();
         let cause = crate::usage::current_cause();
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let mut sender = sender;
             let mut cancel = cancel;
             let mut call = crate::usage::ModelCall::start(spec.role, &message, cause);

@@ -122,7 +122,7 @@ pub async fn run(
                 .map_err(text)?;
                 return Ok(format!("Declined {id}."));
             }
-            let registry = tokio::task::spawn_blocking(open_calendar)
+            let registry = crate::running_bot::spawn_blocking(open_calendar)
                 .await
                 .map_err(|error| error.to_string())??;
             let deps = super::Deps {

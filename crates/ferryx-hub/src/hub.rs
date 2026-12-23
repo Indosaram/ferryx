@@ -266,9 +266,9 @@ impl Hub {
         let hub = Arc::clone(self);
         let session_id = observation.session_id.clone();
         let message_count = observation.message_count;
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             // The switch is read fresh from the hub env file, so it is read off the runtime.
-            let config = match tokio::task::spawn_blocking(|| SummaryConfig::from_env(None)).await {
+            let config = match crate::running_bot::spawn_blocking(|| SummaryConfig::from_env(None)).await {
                 Ok(config) => config,
                 Err(error) => {
                     tracing::warn!(%error, "session summary settings were not read");
@@ -451,7 +451,7 @@ impl Hub {
             wakes.insert(target.clone(), at);
         }
         let hub = Arc::clone(self);
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let mut at = at;
             loop {
                 let wait = (at - Utc::now()).to_std().unwrap_or_default();

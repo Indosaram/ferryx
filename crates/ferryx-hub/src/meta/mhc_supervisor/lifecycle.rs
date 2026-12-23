@@ -85,10 +85,10 @@ impl Drop for Engine {
         if let (true, Some(lock)) = (self.owned, lock) {
             let mut exited = self.exited.clone();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
+                runtime.spawn(crate::running_bot::carry(async move {
                     let _ = tokio::time::timeout(KILL_WAIT, exited.wait_for(|done| *done)).await;
                     drop(lock);
-                });
+                }));
             }
         }
     }
@@ -138,7 +138,7 @@ async fn serve_work(inner: Weak<Inner>, engine: Weak<Engine>, mut requests: mpsc
         let (Some(inner), Some(engine)) = (inner.upgrade(), engine.upgrade()) else {
             return;
         };
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             inner.answer_work(&engine, record).await;
             drop(permit);
         });
@@ -444,7 +444,7 @@ impl Inner {
             .is_some_and(|record| record.owner_pid != std::process::id())
         {
             let profile = self.profile.clone();
-            let _ = tokio::task::spawn_blocking(move || profile.reap_stale_pid()).await;
+            let _ = crate::running_bot::spawn_blocking(move || profile.reap_stale_pid()).await;
         }
         // Another supervisor process may have written the store while it owned the profile.
         self.store().reload();
@@ -470,7 +470,7 @@ impl Inner {
         let owned = exited.is_some();
         let (exit_tx, exit_rx) = watch::channel(false);
         if let Some(exited) = exited {
-            tokio::spawn(async move {
+            crate::running_bot::spawn(async move {
                 let status = exited.await;
                 tracing::info!(?status, "mhc supervisor engine process was reaped");
                 exit_tx.send_replace(true);
@@ -502,7 +502,7 @@ impl Inner {
                 // for an engine that sends `correct`.
                 let profile = self.profile.clone();
                 let advertised = info.capabilities.clone();
-                match tokio::task::spawn_blocking(move || profile.write_instructions(&advertised))
+                match crate::running_bot::spawn_blocking(move || profile.write_instructions(&advertised))
                     .await
                 {
                     Ok(Ok(())) => {}
@@ -526,7 +526,7 @@ impl Inner {
             }
         }
         let engine = Arc::new(engine);
-        tokio::spawn(serve_work(
+        crate::running_bot::spawn(serve_work(
             Arc::downgrade(self),
             Arc::downgrade(&engine),
             work,

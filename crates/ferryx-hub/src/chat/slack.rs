@@ -128,7 +128,7 @@ where
     if let Some(pair) = slack_test_api() {
         return tokio::spawn(SLACK_API_TEST.scope(pair, future));
     }
-    tokio::spawn(crate::running_bot::carry(future))
+    crate::running_bot::spawn(future)
 }
 
 /// Turns one Socket Mode text frame into an ack plus the inbound or approval it carries.

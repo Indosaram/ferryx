@@ -394,7 +394,7 @@ fn validate_manifest(manifest: &CheckpointManifest) -> Result<(), ImportError> {
 /// Refuses unless the target is fresh, archived, or holds the same supervisor.
 async fn check_identity(target_hub_dir: &Path, incoming: Option<&str>) -> Result<(), ImportError> {
     let dir = target_hub_dir.to_owned();
-    let archived = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+    let archived = crate::running_bot::spawn_blocking(move || -> io::Result<bool> {
         match fs::read_dir(&dir) {
             Ok(entries) => {
                 for entry in entries {
@@ -802,7 +802,7 @@ pub enum ImportKind {
 async fn peek(archive: &Path) -> Result<Option<CheckpointManifest>, ImportError> {
     let archive = archive.to_owned();
     Ok(
-        tokio::task::spawn_blocking(move || crate::checkpoint::peek_manifest(&archive))
+        crate::running_bot::spawn_blocking(move || crate::checkpoint::peek_manifest(&archive))
             .await
             .map_err(io::Error::other)??,
     )
@@ -888,7 +888,7 @@ pub async fn import_kind(
     )
     .await;
     let cleanup = staging.clone();
-    let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
+    let _ = crate::running_bot::spawn_blocking(move || fs::remove_dir_all(cleanup)).await;
     result
 }
 
@@ -902,7 +902,7 @@ async fn import_staged(
 ) -> Result<ImportOutcome, ImportError> {
     let unpacked = {
         let (archive, staging) = (archive.to_owned(), staging.to_owned());
-        tokio::task::spawn_blocking(move || -> Result<Unpacked, ImportError> {
+        crate::running_bot::spawn_blocking(move || -> Result<Unpacked, ImportError> {
             create_private_dir(&staging)?;
             unpack(&archive, &staging)
         })
@@ -932,7 +932,7 @@ async fn import_staged(
         Ok(mapping) => mapping,
         Err(error) => {
             let tmp = tmp.clone();
-            let _ = tokio::task::spawn_blocking(move || fs::remove_file(tmp)).await;
+            let _ = crate::running_bot::spawn_blocking(move || fs::remove_file(tmp)).await;
             return Err(error);
         }
     };
@@ -942,7 +942,7 @@ async fn import_staged(
     let env = unpacked.env.clone();
     let profile = unpacked.profile.clone();
     let target = target_hub_dir.to_owned();
-    let (memory, secrets, profile) = tokio::task::spawn_blocking(move || {
+    let (memory, secrets, profile) = crate::running_bot::spawn_blocking(move || {
         let mut undo = Undo {
             staged_tmp: Some(tmp.clone()),
             ..Undo::default()
@@ -1087,7 +1087,7 @@ async fn stage_database(
     now_ts: i64,
 ) -> Result<HostMapping, ImportError> {
     let (from, to) = (unpacked_db.to_owned(), tmp.to_owned());
-    tokio::task::spawn_blocking(move || -> io::Result<()> {
+    crate::running_bot::spawn_blocking(move || -> io::Result<()> {
         let _ = fs::remove_file(&to);
         // Owner-only like every staging copy: the database carries the hub's whole state.
         let mut file = create_private(&to)?;
@@ -1132,7 +1132,7 @@ pub async fn open_with_staged_swap(
     let mut replaced = None;
     if let Some(dir) = db_path.parent() {
         let dir = dir.to_owned();
-        replaced = tokio::task::spawn_blocking(move || apply_staged_swap(&dir, now_ts))
+        replaced = crate::running_bot::spawn_blocking(move || apply_staged_swap(&dir, now_ts))
             .await
             .map_err(|error| crate::error::HubError::message(format!("staged swap: {error}")))??;
     }

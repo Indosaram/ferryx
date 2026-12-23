@@ -745,7 +745,7 @@ pub fn learn_in_background(
     let source = request_id.to_owned();
     let project = project_id.map(str::to_owned);
     let text = owner_text.to_owned();
-    tokio::spawn(async move {
+    crate::running_bot::spawn(async move {
         queue_owner_text(
             &pool,
             &principal,

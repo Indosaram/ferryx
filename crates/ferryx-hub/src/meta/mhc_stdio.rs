@@ -289,7 +289,7 @@ impl StdioClient {
             gone,
         });
         let writer_shared = shared.clone();
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let mut writer = writer;
             let mut gone = writer_shared.gone.subscribe();
             loop {
@@ -322,7 +322,7 @@ impl StdioClient {
             let _ = writer.shutdown().await;
         });
         let reader_shared = shared.clone();
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let mut reader = BufReader::new(reader);
             loop {
                 match next_line(&mut reader, max_line_bytes).await {

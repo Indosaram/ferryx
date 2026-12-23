@@ -84,7 +84,7 @@ impl Drop for Tracked {
         let owner_pid = recorder.owner_pid;
         drop(state);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            runtime.spawn(crate::running_bot::carry(async move {
                 if let Err(error) = sqlx::query(
                     "DELETE FROM engine_children WHERE owner_pid = ? AND pid = ? AND started = ?",
                 )
@@ -96,7 +96,7 @@ impl Drop for Tracked {
                 {
                     tracing::debug!(%error, pid, "exited engine child row was not removed");
                 }
-            });
+            }));
         }
     }
 }
@@ -112,7 +112,7 @@ pub async fn track(pid: Option<u32>) -> Tracked {
     if cfg!(not(unix)) {
         return Tracked::default();
     }
-    let identity = match tokio::task::spawn_blocking(move || probe(pid)).await {
+    let identity = match crate::running_bot::spawn_blocking(move || probe(pid)).await {
         Ok(Some(identity)) => identity,
         Ok(None) => {
             tracing::warn!(pid, "engine child exited before it could be recorded");
@@ -165,7 +165,7 @@ pub async fn start(pool: &SqlitePool) {
         tracing::warn!("boot_id unreadable; skipping reap");
         return;
     }
-    let Some(owner) = tokio::task::spawn_blocking(move || probe(owner_pid))
+    let Some(owner) = crate::running_bot::spawn_blocking(move || probe(owner_pid))
         .await
         .ok()
         .flatten()
@@ -195,7 +195,7 @@ pub async fn start(pool: &SqlitePool) {
         }
     }
     let pool = pool.clone();
-    tokio::spawn(async move {
+    crate::running_bot::spawn(async move {
         match reap_previous(&pool, &generation).await {
             Ok(report) if report.signalled > 0 || report.stale > 0 => tracing::warn!(
                 signalled = report.signalled,
@@ -286,7 +286,7 @@ pub async fn reap_previous(pool: &SqlitePool, generation: &str) -> Result<ReapRe
             },
         )
         .collect();
-    let (report, handled) = tokio::task::spawn_blocking(move || reap_rows(candidates))
+    let (report, handled) = crate::running_bot::spawn_blocking(move || reap_rows(candidates))
         .await
         .map_err(|error| crate::error::HubError::message(error.to_string()))?;
     for id in handled {

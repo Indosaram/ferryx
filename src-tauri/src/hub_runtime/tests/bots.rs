@@ -272,6 +272,44 @@ async fn a_switch_releases_the_old_bots_lease_with_its_final_checkpoint() {
     assert_eq!(leased.listed("home").await["state"], "free");
 }
 
+/// A cron run still going when the machine switches ends with the old bot's hub, and that bot's
+/// database says so.
+#[tokio::test]
+async fn a_switch_ends_and_records_a_running_cron_job() {
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.create("work").await;
+    leased.host("home").await.unwrap();
+    let database = leased.machine.home.path().join(".ferryx/hubs/home/hub.sqlite");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "INSERT INTO cron_runs(id, job_id, status, started_at, output, owner_pid) VALUES('r','j','running','2026-12-24T00:00:00Z','',?1)",
+            [i64::from(std::process::id())],
+        )
+        .unwrap();
+    // Dropped with the run, which would otherwise wait for ever.
+    let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+    cron_runs().start(|ended| async move {
+        let _held = held;
+        ended.wait().await;
+    });
+
+    leased.host("work").await.unwrap();
+    within("the run ends", dropped).await.unwrap_err();
+    let row: (String, Option<String>) = rusqlite::Connection::open(&database)
+        .unwrap()
+        .query_row("SELECT status, error FROM cron_runs WHERE id = 'r'", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(row.0, "failed");
+    assert_eq!(
+        row.1.as_deref(),
+        Some(ferryx_hub::schedule::INTERRUPTED_ERROR)
+    );
+}
+
 /// A new bot whose hub does not open gives the old one back, which takes its lease again.
 #[tokio::test]
 async fn a_rolled_back_switch_takes_the_previous_bots_lease_again() {

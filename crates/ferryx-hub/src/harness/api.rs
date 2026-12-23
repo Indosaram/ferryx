@@ -24,7 +24,7 @@ pub fn router() -> Router<HttpState> {
 }
 
 async fn discover() -> Response {
-    match tokio::task::spawn_blocking(discover_local_harnesses).await {
+    match crate::running_bot::spawn_blocking(discover_local_harnesses).await {
         Ok(candidates) => Json(HarnessDiscovery {
             candidates,
             machine_id: installed_machine_id(),
