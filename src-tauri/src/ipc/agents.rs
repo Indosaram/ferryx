@@ -1813,7 +1813,10 @@ mod tests {
         std::os::unix::fs::symlink("/bin/sh", &mhc).unwrap();
         // The pane's shell, with an mhc below it that waits on stdin.
         let mut pane = std::process::Command::new("/bin/sh")
-            .args(["-c", r#""$0" -c "echo ready; read line" --session "$1"; true"#])
+            .args([
+                "-c",
+                r#""$0" -c "echo ready; read line" --session "$1"; true"#,
+            ])
             .arg(&mhc)
             .arg(id)
             .env_remove("PI_SESSION_FILE")
@@ -1836,7 +1839,11 @@ mod tests {
     #[test]
     fn session_discovery_finds_a_maho_conversation_kept_in_the_omo_store() {
         let id = "01a27518-5364-7ee1-a45e-5b828597d008";
-        for root in [".omo/sessions", ".omo/agent/sessions", ".maho/agent/sessions"] {
+        for root in [
+            ".omo/sessions",
+            ".omo/agent/sessions",
+            ".maho/agent/sessions",
+        ] {
             assert_eq!(
                 extract_session_id_from_path(
                     "maho",
