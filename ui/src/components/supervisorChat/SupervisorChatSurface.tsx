@@ -653,14 +653,21 @@ export function SupervisorChatSurface({
       ? isDeferredTurn(result.value) && result.value.status === "running"
       : result.error.code === TURN_IN_PROGRESS;
     if (!stillRunning) setRunningTurn(null);
+    // The composer lets go of what was sent, but not of anything typed meanwhile.
+    const releaseComposer = () => {
+      if (!retry) setDraft((current) => (current.trim() === send.prompt ? "" : current));
+      if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
+    };
     if (!result.ok) {
       if (!retry && REFUSED_BEFORE_THE_TURN.has(result.error.code)) {
         // It did not run: the text is the composer's again, and nothing is left to retry.
         forget(send.threadId, [send.requestId]);
         restoreDraft(send.threadId, send.prompt);
-      } else if (selectedRef.current === send.threadId) {
-        // It may have run: it stays in the thread as unconfirmed, until the thread shows it.
-        void reloadDetail(send.threadId);
+      } else {
+        // It may have run: it stays in the thread as unconfirmed, with its images, until the thread
+        // shows it. Left in the composer, Send would run it a second time under a new id.
+        releaseComposer();
+        if (selectedRef.current === send.threadId) void reloadDetail(send.threadId);
       }
       setSendError(sendErrorCopy(result.error));
       setSendErrorCode(result.error.code);
@@ -676,8 +683,7 @@ export function SupervisorChatSurface({
     }
     // A queued or running send is no longer pending: it lives in the outbox or the thread feed.
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
-    if (!retry) setDraft((current) => (current.trim() === send.prompt ? "" : current));
-    if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
+    releaseComposer();
     // The model choice was for this reply only: the next one runs on the thread's model again.
     if (send.modelOverride) setModelByThread(({ [send.threadId]: _spent, ...rest }) => rest);
     if (!settled && answer.status === "queued") {
