@@ -200,8 +200,44 @@ const PARKED_LIMIT: Duration = Duration::from_secs(5);
 /// Hardware encoding is refused while this many encoders are parked.
 const MAX_PARKED: usize = 8;
 
-/// Encoders kept alive because the driver may still use them.
-static PARKED: AtomicUsize = AtomicUsize::new(0);
+/// Encoders whose teardown gave up waiting because the driver may still use them.
+struct Parked {
+    ever: AtomicUsize,
+    released: AtomicUsize,
+}
+
+static PARKED: Parked = Parked::new();
+
+impl Parked {
+    const fn new() -> Self {
+        Self {
+            ever: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        }
+    }
+
+    /// Encoders that are still alive.
+    fn kept(&self) -> usize {
+        // `released` first: each release follows its parking, so this cannot underflow.
+        let released = self.released.load(Ordering::Acquire);
+        self.ever.load(Ordering::Acquire) - released
+    }
+}
+
+/// `host_log` reaches only the service log on Windows; the Ferryx daemon records tracing.
+fn report(message: &str) {
+    tracing::warn!("{message}");
+    crate::host_log(message);
+}
+
+/// Accounts for the encoder that a panic during the first wait leaves behind.
+struct KeptOnPanic(&'static Parked);
+impl Drop for KeptOnPanic {
+    fn drop(&mut self) {
+        self.0.ever.fetch_add(1, Ordering::AcqRel);
+        report("hardware encoder: teardown panicked; kept until this process exits");
+    }
+}
 
 /// What teardown needs from an asynchronous encoder.
 trait AsyncEncoder: Send + 'static {
@@ -251,29 +287,32 @@ fn wait_for_driver<E: AsyncEncoder>(
 /// lock its completion callback waits on if the encoder goes first, so an encoder
 /// that is still busy at `deadline` is parked instead.
 fn tear_down<E: AsyncEncoder>(
-    mut encoder: E,
+    encoder: E,
     deadline: Instant,
     parked_limit: Duration,
-    parked: &'static AtomicUsize,
+    parked: &'static Parked,
 ) -> Option<JoinHandle<()>> {
-    let settled = wait_for_driver(&mut encoder, deadline, |s| s.unreported == 0, drop);
+    // Neither a panic nor a failed spawn may release the encoder.
+    let mut encoder = ManuallyDrop::new(encoder);
+    let unwinding = KeptOnPanic(parked);
+    let settled = wait_for_driver(&mut *encoder, deadline, |s| s.unreported == 0, drop);
+    std::mem::forget(unwinding);
     if settled {
-        encoder.shut_down();
+        ManuallyDrop::into_inner(encoder).shut_down();
         return None;
     }
 
-    let unreported = encoder.scheduler().unreported;
-    let count = parked.fetch_add(1, Ordering::AcqRel) + 1;
-    crate::host_log(&format!(
-        "hardware encoder: {unreported} frame(s) still encoding at teardown; keeping the encoder alive ({count} kept)"
+    parked.ever.fetch_add(1, Ordering::AcqRel);
+    report(&format!(
+        "hardware encoder: {} frame(s) still encoding at teardown; keeping the encoder alive ({} kept)",
+        encoder.scheduler().unreported,
+        parked.kept()
     ));
-    // Neither a failed spawn nor a panic may release the encoder.
-    let mut encoder = ManuallyDrop::new(encoder);
     let spawned = std::thread::Builder::new()
         .name("maho-win-encode-parked".into())
         .spawn(move || {
             if let Err(error) = encoder.adopt() {
-                crate::host_log(&format!(
+                report(&format!(
                     "hardware encoder: kept until this process exits: {error}"
                 ));
                 return;
@@ -292,6 +331,11 @@ fn tear_down<E: AsyncEncoder>(
             if !quiet {
                 // Only a drain makes an encoder give up frames it holds back.
                 encoder.drain();
+                // A completed drain alone does not make the release safe. Media Foundation
+                // defines METransformDrainComplete as "no more output will follow", not as
+                // "no driver callback is running", and allows an encoder to skip a frame.
+                // NVIDIA's drain cancels unfinished frames while their callbacks can still be
+                // waiting for the encoder's lock, so an unreported frame keeps the encoder.
                 quiet = wait_for_driver(
                     &mut *encoder,
                     Instant::now() + parked_limit,
@@ -301,20 +345,23 @@ fn tear_down<E: AsyncEncoder>(
             }
             if quiet {
                 ManuallyDrop::into_inner(encoder).shut_down();
-                let count = parked.fetch_sub(1, Ordering::AcqRel) - 1;
-                crate::host_log(&format!(
-                    "hardware encoder: released after its last frame ({count} kept)"
+                parked.released.fetch_add(1, Ordering::AcqRel);
+                report(&format!(
+                    "hardware encoder: released after its last frame ({} kept)",
+                    parked.kept()
                 ));
             } else {
-                crate::host_log(
-                    "hardware encoder: frames never finished; kept until this process exits",
-                );
+                let scheduler = encoder.scheduler();
+                report(&format!(
+                    "hardware encoder: {} frame(s) never reported (drain complete: {}); kept until this process exits",
+                    scheduler.unreported, scheduler.drain_complete
+                ));
             }
         });
     match spawned {
         Ok(thread) => Some(thread),
         Err(error) => {
-            crate::host_log(&format!(
+            report(&format!(
                 "hardware encoder: kept until this process exits: {error}"
             ));
             None
@@ -372,9 +419,9 @@ impl HwMftEncoder {
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, EncodeError> {
         let config = config.validate()?;
-        let parked = PARKED.load(Ordering::Acquire);
+        let parked = PARKED.kept();
         if parked >= MAX_PARKED {
-            crate::host_log(&format!(
+            report(&format!(
                 "hardware encoder: refused, {parked} earlier encoders never finished their frames"
             ));
             return Err(EncodeError::TransformUnavailable(config.preferred_codec));
@@ -567,6 +614,17 @@ impl HwMftEncoder {
     pub fn settle(&mut self, deliver: impl FnMut(crate::encode_windows::EncodedFrame)) {
         let deadline = self.settle_deadline();
         wait_for_driver(&mut *self.mft, deadline, |s| s.unreported == 0, deliver);
+    }
+
+    /// Tears the encoder down; returns the thread that finishes a parked one.
+    ///
+    /// # Safety
+    /// Must be the last use of `self`, which must not be dropped afterwards.
+    unsafe fn release(&mut self) -> Option<JoinHandle<()>> {
+        let deadline = self.settle_deadline();
+        // SAFETY: the caller never uses `mft` again.
+        let mft = unsafe { ManuallyDrop::take(&mut self.mft) };
+        tear_down(mft, deadline, PARKED_LIMIT, &PARKED)
     }
 
     fn settle_deadline(&mut self) -> Instant {
@@ -858,11 +916,9 @@ impl AsyncEncoder for HwMft {
 
 impl Drop for HwMftEncoder {
     fn drop(&mut self) {
-        let deadline = self.settle_deadline();
-        // SAFETY: `mft` is taken once, here, and never used again.
-        let mft = unsafe { ManuallyDrop::take(&mut self.mft) };
         // A parked encoder finishes on its own thread; nothing waits for it.
-        let _ = tear_down(mft, deadline, PARKED_LIMIT, &PARKED);
+        // SAFETY: `self` is going away.
+        let _ = unsafe { self.release() };
     }
 }
 
@@ -1183,6 +1239,7 @@ mod tests {
         scheduler: MftScheduler,
         events: mpsc::Receiver<windows::core::Result<u32>>,
         drain_events: Option<(EventSender, Vec<u32>)>,
+        panic_on_output: bool,
         log: LogOnDrop,
     }
 
@@ -1200,6 +1257,7 @@ mod tests {
         fn take_output(
             &mut self,
         ) -> Result<Option<crate::encode_windows::EncodedFrame>, EncodeError> {
+            assert!(!self.panic_on_output, "output failed");
             self.scheduler.has_output -= 1;
             Ok(None)
         }
@@ -1233,6 +1291,7 @@ mod tests {
             scheduler,
             events,
             drain_events: None,
+            panic_on_output: false,
             log: LogOnDrop(log_tx),
         };
         (encoder, event_tx, log)
@@ -1243,7 +1302,7 @@ mod tests {
 
     #[test]
     fn teardown_releases_the_encoder_only_after_its_last_frame() {
-        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        static PARKED: Parked = Parked::new();
         let (encoder, events, log) = fake_encoder(2);
         let teardown = std::thread::spawn(move || {
             tear_down(
@@ -1261,12 +1320,12 @@ mod tests {
         }
         assert!(teardown.join().unwrap());
         assert_eq!(log.iter().collect::<Vec<_>>(), ["shut down", "released"]);
-        assert_eq!(PARKED.load(Ordering::Acquire), 0);
+        assert_eq!(PARKED.kept(), 0);
     }
 
     #[test]
     fn teardown_without_frames_in_flight_does_not_wait() {
-        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        static PARKED: Parked = Parked::new();
         let (encoder, _events, log) = fake_encoder(0);
         assert!(tear_down(encoder, Instant::now(), Duration::ZERO, &PARKED).is_none());
         assert_eq!(log.iter().collect::<Vec<_>>(), ["shut down", "released"]);
@@ -1274,7 +1333,7 @@ mod tests {
 
     #[test]
     fn teardown_keeps_waiting_after_an_encoder_failure() {
-        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        static PARKED: Parked = Parked::new();
         let (encoder, events, log) = fake_encoder(1);
         let failure = windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
         events.send(Err(failure)).unwrap();
@@ -1296,14 +1355,14 @@ mod tests {
 
     #[test]
     fn a_late_frame_releases_the_parked_encoder() {
-        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        static PARKED: Parked = Parked::new();
         let (encoder, events, log) = fake_encoder(1);
         let parked = tear_down(encoder, Instant::now(), SIGNAL_LIMIT, &PARKED)
             .expect("a busy encoder must be parked");
         for expected in ["waiting", "adopted", "waiting"] {
             assert_eq!(log.recv_timeout(SIGNAL_LIMIT), Ok(expected));
         }
-        assert_eq!(PARKED.load(Ordering::Acquire), 1);
+        assert_eq!(PARKED.kept(), 1);
 
         events.send(Ok(HAVE_OUTPUT)).unwrap();
         parked.join().unwrap();
@@ -1311,12 +1370,12 @@ mod tests {
             log.iter().collect::<Vec<_>>(),
             ["event", "shut down", "released"]
         );
-        assert_eq!(PARKED.load(Ordering::Acquire), 0);
+        assert_eq!(PARKED.kept(), 0);
     }
 
     #[test]
     fn an_encoder_that_never_finishes_is_kept_and_counted() {
-        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        static PARKED: Parked = Parked::new();
         let (encoder, _events, log) = fake_encoder(1);
         let parked = tear_down(encoder, Instant::now(), Duration::ZERO, &PARKED)
             .expect("a busy encoder must be parked");
@@ -1325,7 +1384,7 @@ mod tests {
             log.try_iter().collect::<Vec<_>>(),
             ["waiting", "adopted", "waiting", "drain", "waiting"]
         );
-        assert_eq!(PARKED.load(Ordering::Acquire), 1);
+        assert_eq!(PARKED.kept(), 1);
     }
 
     #[test]
@@ -1335,11 +1394,10 @@ mod tests {
             (vec![HAVE_OUTPUT], false),
             (vec![DRAIN_COMPLETE], false),
         ] {
-            static PARKED: AtomicUsize = AtomicUsize::new(0);
-            PARKED.store(0, Ordering::Release);
+            let parked_encoders: &'static Parked = Box::leak(Box::new(Parked::new()));
             let (mut encoder, events, log) = fake_encoder(1);
             encoder.drain_events = Some((events, reported.clone()));
-            let parked = tear_down(encoder, Instant::now(), Duration::ZERO, &PARKED)
+            let parked = tear_down(encoder, Instant::now(), Duration::ZERO, parked_encoders)
                 .expect("a busy encoder must be parked");
             parked.join().unwrap();
             let log: Vec<_> = log.try_iter().collect();
@@ -1348,8 +1406,52 @@ mod tests {
                 released,
                 "{log:?}"
             );
-            assert_eq!(PARKED.load(Ordering::Acquire), usize::from(!released));
+            assert_eq!(parked_encoders.kept(), usize::from(!released));
         }
+    }
+
+    #[test]
+    fn a_panic_during_the_wait_keeps_the_encoder_and_counts_it() {
+        static PARKED: Parked = Parked::new();
+        let (mut encoder, events, log) = fake_encoder(2);
+        encoder.panic_on_output = true;
+        events.send(Ok(HAVE_OUTPUT)).unwrap();
+        let deadline = Instant::now() + SIGNAL_LIMIT;
+        let teardown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tear_down(encoder, deadline, Duration::ZERO, &PARKED).is_none()
+        }));
+        assert!(teardown.is_err());
+        assert_eq!(log.try_iter().collect::<Vec<_>>(), ["waiting", "event"]);
+        assert_eq!(PARKED.kept(), 1);
+    }
+
+    #[test]
+    fn a_parked_encoder_reaches_the_tracing_log() {
+        #[derive(Clone, Default)]
+        struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        static PARKED: Parked = Parked::new();
+        let output = Output::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let (encoder, _events, _log) = fake_encoder(1);
+        let parked = tracing::subscriber::with_default(subscriber, || {
+            tear_down(encoder, Instant::now(), Duration::ZERO, &PARKED)
+        });
+        parked.expect("a busy encoder must be parked").join().unwrap();
+        assert!(!output.0.lock().unwrap().is_empty());
     }
 
     /// NV12 textures on the first NVIDIA adapter, as the capture pool makes them.
@@ -1422,21 +1524,104 @@ mod tests {
         }
     }
 
-    /// Before the teardown waited for frames in flight, this crashed the process or
-    /// took 5 s in roughly 2% of cycles. Run from the repository root with the
-    /// FFmpeg SDK `bin` directory first on PATH:
+    /// Submits `count` frames `pace` apart, then returns once `aim` of a typical encode
+    /// time has passed since the last one, or once the encoder is idle without an `aim`.
+    fn run_until_drop(
+        encoder: &mut HwMftEncoder,
+        frames: &[GpuFrame],
+        count: usize,
+        pace: Duration,
+        aim: Option<f64>,
+        encode_time: &mut Duration,
+    ) -> Result<(), String> {
+        /// Spun rather than parked: `park_timeout` is only good to about 1 ms.
+        const SPIN: Duration = Duration::from_millis(2);
+        let deadline = Instant::now() + SIGNAL_LIMIT;
+        let mut submitted = 0;
+        let mut next_submit = Instant::now();
+        let mut drop_at = deadline;
+        loop {
+            encoder.pump_events().map_err(|error| error.to_string())?;
+            let now = Instant::now();
+            let idle = encoder.scheduler.unreported == 0 && encoder.scheduler.has_output == 0;
+            if submitted == count && (now >= drop_at || (aim.is_none() && idle)) {
+                return Ok(());
+            }
+            if now >= deadline {
+                return Err(format!("no progress after {submitted} of {count} frames"));
+            }
+            let submit_due = submitted < count && now >= next_submit;
+            match encoder.scheduler.decide(submit_due) {
+                SchedulerAction::ProcessOutput => {
+                    if let Some(frame) = encoder.take_output().map_err(|e| e.to_string())? {
+                        *encode_time = frame.encode_completed_at - frame.encode_started_at;
+                    }
+                }
+                SchedulerAction::SubmitInput => {
+                    encoder
+                        .submit_frame(&frames[submitted % frames.len()], now)
+                        .map_err(|error| error.to_string())?;
+                    submitted += 1;
+                    next_submit = now + pace;
+                    if let (true, Some(aim)) = (submitted == count, aim) {
+                        drop_at = Instant::now() + encode_time.mul_f64(aim);
+                    }
+                }
+                SchedulerAction::Wait | SchedulerAction::Drained => {
+                    let wake = if submitted == count {
+                        drop_at
+                    } else if submit_due {
+                        // Only the driver's next event helps; it ends the park early.
+                        deadline
+                    } else {
+                        next_submit
+                    };
+                    let remaining = wake.saturating_duration_since(now);
+                    if remaining > SPIN {
+                        std::thread::park_timeout(remaining - SPIN);
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drops 500 real encoders, most of them while a frame is being encoded.
+    ///
+    /// The old teardown crashed 2 of 83 pipeline starts on a user's PC, about 2%. That is
+    /// not this test's rate, which has not been measured. Run from the repository root
+    /// with the FFmpeg SDK `bin` directory first on PATH:
     /// `cargo test --manifest-path crates/ferryx-rd/Cargo.toml -p ferryx-rd-host --lib -- --ignored --exact --nocapture session::media_gpu_windows::encode_windows_hw::tests::nvidia_teardown_stress`
     #[test]
     #[ignore = "needs an NVIDIA GPU"]
     fn nvidia_teardown_stress() {
-        const CYCLES: u32 = 500;
+        use rand::{Rng, SeedableRng};
+
+        const CYCLES: usize = 500;
+        /// Every fifth encoder is dropped idle, as the baseline for the cost of the wait.
+        const IDLE_EVERY: usize = 5;
+        /// Drops fall evenly over 1.25 typical encode times, so about 4 in 5 should hit a
+        /// frame in flight. Below half the aim was off and the run proves little.
+        const MIN_BUSY: usize = (CYCLES - CYCLES / IDLE_EVERY) / 2;
+        /// Three frames at 60 fps: a wait beyond that makes a resize noticeably slower.
+        const MAX_ADDED: Duration = Duration::from_millis(50);
+        /// Far above any teardown that works, far below the driver's 5 s stall.
+        const MAX_TEARDOWN: Duration = Duration::from_secs(1);
+
+        let _timer = super::super::TimerResolution::new();
         let (width, height) = (2560, 1440);
         let (device, luid, frames) = nvidia_frames(width, height);
-        let mut slowest = Duration::ZERO;
-        let mut busy_drops = 0;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        // Frames queue up without pacing, so each pace has its own typical encode time.
+        let mut encode_times = [Duration::from_millis(5); 2];
+        let (mut busy, mut idle) = (Vec::new(), Vec::new());
+        let mut parked = Vec::new();
+        let mut refused = 0;
+        let mut failures = Vec::new();
         for cycle in 0..CYCLES {
             let owner = std::thread::current();
-            let mut encoder = HwMftEncoder::new_with_notifier(
+            let mut encoder = match HwMftEncoder::new_with_notifier(
                 &device,
                 luid,
                 EncoderConfig {
@@ -1448,58 +1633,93 @@ mod tests {
                     preferred_codec: VideoCodec::Hevc,
                 },
                 Arc::new(move || owner.unpark()),
-            )
-            .unwrap();
-            // Odd cycles submit at 60 fps, even ones as fast as the driver accepts.
-            let pace = Duration::from_micros(if cycle % 2 == 1 { 16_667 } else { 0 });
-            // Sweeps the drop over the first 50 ms in steps that never line up with a frame.
-            let drop_at = Instant::now() + Duration::from_micros(u64::from(cycle * 7_919 % 50_000));
-            let mut next_submit = Instant::now();
-            let mut submitted = 0;
-            // At least one frame, however early the drop falls.
-            while submitted == 0 || Instant::now() < drop_at {
-                encoder.pump_events().unwrap();
-                let now = Instant::now();
-                match encoder.scheduler.decide(now >= next_submit) {
-                    SchedulerAction::ProcessOutput => {
-                        encoder.take_output().unwrap();
-                    }
-                    SchedulerAction::SubmitInput => {
-                        encoder
-                            .submit_frame(&frames[submitted % frames.len()], now)
-                            .unwrap();
-                        submitted += 1;
-                        next_submit = now + pace;
-                    }
-                    SchedulerAction::Wait | SchedulerAction::Drained => {
-                        // The driver's next event ends this early.
-                        let wake = if submitted == 0 {
-                            now + SIGNAL_LIMIT
-                        } else if next_submit > now {
-                            next_submit.min(drop_at)
-                        } else {
-                            drop_at
-                        };
-                        std::thread::park_timeout(wake.saturating_duration_since(now));
-                    }
+            ) {
+                Ok(encoder) => ManuallyDrop::new(encoder),
+                Err(error) => {
+                    refused += usize::from(PARKED.kept() >= MAX_PARKED);
+                    failures.push(format!("cycle {cycle}: no encoder: {error}"));
+                    break;
                 }
-            }
-            encoder.pump_events().unwrap();
-            busy_drops += u32::from(encoder.scheduler.unreported > 0);
+            };
+            let paced = cycle % 2;
+            let pace = Duration::from_micros(if paced == 1 { 16_667 } else { 0 });
+            let count = rng.random_range(1..=20);
+            let aim = (cycle % IDLE_EVERY != 0).then(|| rng.random_range(0.0..1.25));
+            let ran = run_until_drop(
+                &mut encoder,
+                &frames,
+                count,
+                pace,
+                aim,
+                &mut encode_times[paced],
+            );
+            let unreported = encoder.scheduler.unreported;
             let started = Instant::now();
-            drop(encoder);
+            // SAFETY: `encoder` is not used again and `ManuallyDrop` never drops it.
+            let thread = unsafe { encoder.release() };
             let took = started.elapsed();
-            slowest = slowest.max(took);
-            println!("cycle {cycle}: {submitted} frames, teardown {took:?}");
+            println!(
+                "cycle {cycle}: {count} frames, {unreported} in flight, teardown {took:?}{}",
+                if thread.is_some() { ", PARKED" } else { "" }
+            );
+            parked.extend(thread);
+            if unreported > 0 {
+                busy.push(took);
+            } else {
+                idle.push(took);
+            }
+            if let Err(error) = ran {
+                failures.push(format!("cycle {cycle}: {error}"));
+                break;
+            }
         }
+        // Each parked encoder finishes or gives up within its own limits.
+        for thread in parked {
+            if thread.join().is_err() {
+                failures.push("a parked encoder's thread panicked".into());
+            }
+        }
+
+        busy.sort_unstable();
+        idle.sort_unstable();
+        let at = |times: &[Duration], percent: usize| {
+            let last = times.len().saturating_sub(1);
+            times.get(last * percent / 100).copied().unwrap_or_default()
+        };
+        for (name, times) in [("in flight", &busy), ("idle", &idle)] {
+            println!(
+                "teardown, {name}: {} drops, median {:?}, 95% {:?}, slowest {:?}",
+                times.len(),
+                at(times, 50),
+                at(times, 95),
+                at(times, 100)
+            );
+        }
+        let ever = PARKED.ever.load(Ordering::Acquire);
+        let kept = PARKED.kept();
         println!(
-            "{busy_drops} of {CYCLES} drops had frames in flight; slowest teardown {slowest:?}"
+            "parked {ever}, released late {}, still kept {kept}, refused {refused}",
+            ever - kept
         );
-        assert!(busy_drops > 0, "no drop hit a frame in flight");
-        assert_eq!(PARKED.load(Ordering::Acquire), 0, "encoders were parked");
-        assert!(
-            slowest < Duration::from_secs(1),
-            "slowest teardown {slowest:?}"
-        );
+
+        if ever > 0 {
+            failures.push(format!("{ever} encoders were parked; a working wait parks none"));
+        }
+        if busy.len() < MIN_BUSY {
+            failures.push(format!(
+                "only {} drops hit a frame in flight, need {MIN_BUSY}",
+                busy.len()
+            ));
+        }
+        let added = at(&busy, 95).saturating_sub(at(&idle, 50));
+        if added > MAX_ADDED {
+            failures.push(format!("the wait adds {added:?}, limit {MAX_ADDED:?}"));
+        }
+        let slowest = at(&busy, 100).max(at(&idle, 100));
+        if slowest > MAX_TEARDOWN {
+            failures.push(format!("slowest teardown {slowest:?}, limit {MAX_TEARDOWN:?}"));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        println!("STRESS TEST PASSED");
     }
 }
