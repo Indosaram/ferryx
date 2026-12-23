@@ -920,21 +920,15 @@ pub(super) fn lease_status_with(
     lease
 }
 
-/// The lease client's stop signal (the `wanted` watch [`follow_lease`] follows), installed by
-/// [`spawn_lease_client`].
-pub(super) static LEASE_STOP: std::sync::RwLock<Option<Arc<tokio::sync::watch::Sender<bool>>>> =
-    std::sync::RwLock::new(None);
-
 /// Installs (or clears) the stop signal [`stand_down_now`] sends on.
 pub(crate) fn install_lease_stop(stop: Option<Arc<tokio::sync::watch::Sender<bool>>>) {
-    *LEASE_STOP.write().unwrap_or_else(|e| e.into_inner()) = stop;
+    slot_set(&LEASE_STOP, stop);
 }
 
 /// Stands the hub down through the lease's own path: the same `false` the lease client's
 /// stop sends, so [`follow_lease`] aborts the generation. A no-op without a lease client.
 pub(crate) fn stand_down_now() {
-    let stop = LEASE_STOP.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(stop) = stop {
+    if let Some(stop) = slot_get(&LEASE_STOP) {
         tracing::info!("supervisor fence refused; standing the hub down");
         stop.send_replace(false);
     }
@@ -1429,7 +1423,7 @@ where
         Arc::new(handle.state().clone());
     crate::agent_control::fence::install_source(Some(source));
     // A move drives this client; a rebound client replaces the previous client's handle.
-    *LEASE_HANDLE.write().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
+    slot_set(&LEASE_HANDLE, Some(handle.clone()));
     LEASE_INSTALLED.notify_waiters();
     let roles = handle.subscribe();
     let handle_roles = handle.subscribe();
@@ -2012,20 +2006,12 @@ pub(super) fn lease_client_config(
     config
 }
 
-/// The lease client handle a move drives, installed with the lease gate.
-pub(super) static LEASE_HANDLE: std::sync::RwLock<
-    Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>,
-> = std::sync::RwLock::new(None);
-
 /// Wakes the checkpoint publisher when a lease client is installed.
 pub(super) static LEASE_INSTALLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub(crate) fn lease_handle() -> Option<crate::daemon::supervisor_lease_client::SupervisorLeaseHandle>
 {
-    let handle = LEASE_HANDLE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let handle = slot_get(&LEASE_HANDLE);
     // A request that lost its bot must not act on the new bot's lease.
     if !admitted_is_hosted() {
         return None;

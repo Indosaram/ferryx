@@ -421,9 +421,20 @@ pub(super) async fn start_parked(remote: Arc<RemoteGatewayState>) {
 }
 
 async fn restart(remote: Arc<RemoteGatewayState>, before_first_send: bool) {
-    static TASK: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>> =
-        tokio::sync::Mutex::const_new(None);
-    let mut task = TASK.lock().await;
+    type Following = tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>;
+    #[cfg(not(test))]
+    static TASK: Following = Following::const_new(None);
+    #[cfg(not(test))]
+    let following = &TASK;
+    // Per test thread: waiting for the task of another test's runtime could take that test's time.
+    #[cfg(test)]
+    let following = {
+        thread_local! {
+            static TASK: &'static Following = Box::leak(Box::default());
+        }
+        TASK.with(|task| *task)
+    };
+    let mut task = following.lock().await;
     if let Some(previous) = task.take() {
         previous.abort();
         // Waited for, so it publishes nothing after the new bot's first round.

@@ -170,7 +170,7 @@ impl Drop for Leased {
         TAKEOVER_STOP.with(|stop| *stop.borrow_mut() = None);
         BOOT_TASKS.abort_all();
         LEASE_CLIENT.abort_all();
-        *LEASE_HANDLE.write().unwrap() = None;
+        slot_set(&LEASE_HANDLE, None);
         install_lease_stop(None);
         crate::agent_control::fence::install_source(None);
         crate::supervisor_checkpoint::shared().reset_for_bot();
@@ -1403,6 +1403,10 @@ async fn a_group_change_reaches_the_running_memory_driver() {
     let machine = Machine::opening().await;
     let data = machine.home.path().join("data");
     memory_sync::use_test_paths(Some((machine.home.path().to_owned(), data.clone())));
+    // Before the starter: the daemon loads the store of the bot it starts with in a task of its
+    // own, which this may overtake. The unhost waits for a load under way, and a later one finds
+    // the group of its time running.
+    machine.ask(json!({"action": "unhost"})).await.unwrap();
     let drivers: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
     let log = Arc::clone(&drivers);
     memory_sync::use_test_driver_starter(Some(Arc::new(move |bot, mut stop| {
@@ -1416,8 +1420,6 @@ async fn a_group_change_reaches_the_running_memory_driver() {
     let group = |id: Value| machine.ask(json!({"action": "syncGroup", "supervisorId": id}));
     let ran = || std::mem::take(&mut *drivers.lock());
 
-    machine.ask(json!({"action": "unhost"})).await.unwrap();
-    assert_eq!(ran(), Vec::<String>::new());
     group(json!("ops")).await.unwrap();
     assert_eq!(ran(), ["ops runs"]);
     group(json!("home")).await.unwrap();
