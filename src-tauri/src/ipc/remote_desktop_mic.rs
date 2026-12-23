@@ -578,7 +578,12 @@ impl RdMicUplink {
         if let Some(capture) = &mut self.capture {
             while let Ok(event) = capture.events.try_recv() {
                 match event {
-                    AudioInputEvent::Disconnected(message) => lost = Some(message),
+                    AudioInputEvent::Disconnected(message) => {
+                        lost = Some((MicUnavailable::DeviceError, message));
+                    }
+                    AudioInputEvent::PermissionDenied(message) => {
+                        lost = Some((MicUnavailable::PermissionDenied, message));
+                    }
                     AudioInputEvent::Error(message) => {
                         tracing::debug!(%message, "remote desktop microphone stream error");
                     }
@@ -599,14 +604,19 @@ impl RdMicUplink {
             } else if now.saturating_duration_since(capture.polled_at) > STALL_WATCH_GAP {
                 capture.quiet_since = now;
             } else if now.saturating_duration_since(capture.quiet_since) >= CAPTURE_STALL {
-                lost.get_or_insert_with(|| "the device stopped delivering audio".to_owned());
+                lost.get_or_insert_with(|| {
+                    (
+                        MicUnavailable::DeviceError,
+                        "the device stopped delivering audio".to_owned(),
+                    )
+                });
             }
             capture.polled_at = now;
         }
-        if let Some(message) = lost {
+        if let Some((reason, message)) = lost {
             tracing::warn!(%message, "remote desktop microphone disconnected");
             self.close_capture();
-            self.fail(MicUnavailable::DeviceError, now);
+            self.fail(reason, now);
         }
         self.reconcile(now);
     }
@@ -740,11 +750,6 @@ impl RdMicUplink {
                 self.gate = None;
                 tracing::warn!(message = %failure.message, "remote desktop microphone unavailable");
                 self.fail(failure.reason, now);
-                // Only the viewer asks for a refused permission again.
-                if failure.reason == MicUnavailable::PermissionDenied {
-                    self.enabled = false;
-                    self.send_state();
-                }
             }
         }
     }
@@ -752,6 +757,11 @@ impl RdMicUplink {
     fn fail(&mut self, reason: MicUnavailable, now: Instant) {
         self.failure = Some(reason);
         self.retry_at = Some(now + DEVICE_RETRY);
+        // Only the viewer asks for a refused permission again.
+        if reason == MicUnavailable::PermissionDenied {
+            self.enabled = false;
+            self.send_state();
+        }
     }
 
     /// Stops the capture and any open in flight. Frames stop at once; the streams close on a
@@ -987,6 +997,13 @@ pub(crate) mod tests {
         /// A stream error that does not say the device went away.
         pub(crate) fn stream_error(&self) {
             self.report(AudioInputEvent::Error("POLLERR".to_owned()));
+        }
+
+        /// The operating system refuses the microphone to a running stream.
+        pub(crate) fn refuse(&self) {
+            self.report(AudioInputEvent::PermissionDenied(
+                "Access is denied. (0x80070005)".to_owned(),
+            ));
         }
 
         fn report(&self, event: AudioInputEvent) {
@@ -1427,6 +1444,39 @@ pub(crate) mod tests {
         // The encoder outlives the capture stream: no restart from 0, and a new talkspurt.
         assert!(resumed.frame_seq >= 30, "frame_seq {}", resumed.frame_seq);
         assert_eq!(resumed.flags, MIC_FLAG_TALKSPURT_START);
+    }
+
+    #[test]
+    fn remote_desktop_mic_stops_when_access_is_refused_while_running_or_reopening() {
+        // The stream itself is refused.
+        let (mut uplink, _host, mic, now) = running();
+        mic.refuse();
+        uplink.poll(now);
+        uplink.settle(now);
+        assert_eq!(
+            uplink.state().reason,
+            Some(MicUnavailable::PermissionDenied)
+        );
+        assert!(!uplink.enabled());
+        assert!(!mic.is_open());
+        uplink.poll(now + DEVICE_RETRY * 10);
+        assert_eq!(mic.opens(), 1, "a refused stream is not reopened");
+
+        // The device is lost, and the reopen is refused.
+        let (mut uplink, _host, mic, now) = running();
+        mic.unplug();
+        mic.0.deny_permission.store(true, Ordering::SeqCst);
+        uplink.poll(now);
+        assert_eq!(uplink.state().reason, Some(MicUnavailable::DeviceError));
+        uplink.poll(now + DEVICE_RETRY);
+        uplink.settle(now + DEVICE_RETRY);
+        assert_eq!(
+            uplink.state().reason,
+            Some(MicUnavailable::PermissionDenied)
+        );
+        assert!(!uplink.enabled());
+        uplink.poll(now + DEVICE_RETRY * 10);
+        assert_eq!(mic.opens(), 2, "a refused reopen is not retried");
     }
 
     /// Polls like the session loop does, from `from` until `until`, calling `each` before every

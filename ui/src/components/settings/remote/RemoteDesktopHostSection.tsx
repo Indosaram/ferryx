@@ -44,6 +44,16 @@ const TOGGLES: ReadonlyArray<{ key: ToggleKey; label: string; description: strin
   },
 ];
 
+/**
+ * A host with a driver path whose build has none: the backend sends a notice only for those, never
+ * for Linux. macOS keeps its own texts. A Store install's notice points at the standalone
+ * installer, which has no driver either while the sink is unsupported.
+ */
+const buildHasNoMic = (mic: RdHostMicState | null | undefined) =>
+  mic?.sink === "unsupported" && !mic.daemonOutdated && Boolean(mic.notice) && !isMacHost();
+/** Matches `MISSING_PACKAGE_NOTICE` in `remote_desktop_host_mic.rs`. */
+const NO_MIC_DRIVER_NOTICE = "This Ferryx build does not include the virtual microphone driver";
+
 const MIC_SINK_TEXT: Record<RdHostMicSink, string> = {
   ready: "Ferryx Microphone is installed.",
   notInstalled: "Ferryx Microphone is not installed.",
@@ -300,7 +310,9 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                 <label htmlFor={id} className="block text-[13px] font-medium text-foreground">
                   {label}
                 </label>
-                <p className="mt-0.5 text-pretty text-[12.5px] leading-snug text-muted-foreground">{description}</p>
+                {key === "allowMicrophone" && buildHasNoMic(state?.mic) ? null : (
+                  <p className="mt-0.5 text-pretty text-[12.5px] leading-snug text-muted-foreground">{description}</p>
+                )}
               </div>
               <Switch
                 id={id}
@@ -570,7 +582,7 @@ function RemoteDesktopHostMicrophone({
       )}
       {mic.notice ? (
         <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground" data-testid="rd-host-mic-notice">
-          {mic.notice}
+          {buildHasNoMic(mic) ? NO_MIC_DRIVER_NOTICE : mic.notice}
         </p>
       ) : null}
       {driverError ? (

@@ -13,6 +13,12 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
+const platform = vi.hoisted(() => ({ current: "macos" }));
+vi.mock("../lib/platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/platform")>()),
+  getHostPlatform: () => platform.current,
+}));
+
 import fixtures from "../devtools/fixtures/rd-mic-states.json";
 import { __resetRdMicForTests, RD_MIC_STATE_EVENT } from "../lib/remoteDesktop";
 import { RemoteDesktopToolbar } from "./RemoteDesktopToolbar";
@@ -51,6 +57,7 @@ const micCalls = () => invoke.mock.calls.filter(([command]) => command === "cmd_
 beforeEach(() => {
   invoke.mockReset().mockResolvedValue(undefined);
   events.clear();
+  platform.current = "macos";
   __resetRdMicForTests();
 });
 afterEach(cleanup);
@@ -157,6 +164,18 @@ describe("RemoteDesktopToolbar microphone", () => {
     emit("permission_denied");
     fireEvent.click(screen.getByRole("button", { name: "Open microphone settings" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_permissions_open_settings", { target: "microphone" }));
+  });
+
+  it.each([
+    ["windows", true],
+    ["macos", false],
+    ["linux", false],
+  ])("asks for a restart after allowing access on %s: %s", (current, restart) => {
+    platform.current = current;
+    mount();
+    emit("permission_denied");
+    expect(/restart Ferryx/.test(screen.getByTestId("rd-mic-notice").textContent ?? "")).toBe(restart);
+    expect(/restart Ferryx/.test(mic().getAttribute("title") ?? "")).toBe(restart);
   });
 
   it("ignores another session's microphone state", () => {
