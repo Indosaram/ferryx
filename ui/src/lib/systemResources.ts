@@ -3,6 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import type { HostEndpoint } from "../state/remoteHostStore";
 import type { SshHost } from "./sshHosts";
 
+export type ProcessResourceUsage = {
+  pid: number;
+  name: string;
+  cpuPercent?: number | null;
+  residentBytes?: number | null;
+};
+
 export type SessionResourceUsage = {
   sessionId: string;
   pid: number | null;
@@ -10,6 +17,10 @@ export type SessionResourceUsage = {
   cpuPercent: number | null;
   residentBytes: number | null;
   processCount: number | null;
+  /** Primary running process in this session's tree; absent on older daemons. */
+  processName?: string | null;
+  /** Individual processes in this session's tree; absent on older daemons. */
+  processes?: ProcessResourceUsage[];
 };
 
 /**
@@ -38,6 +49,12 @@ export type HostResourceSnapshot = {
   diskFreeBytes: number | null;
   processCount: number | null;
   sessions: SessionResourceUsage[];
+  /** Top named processes across the host; absent on older daemons or host-only probes. */
+  topProcesses?: ProcessResourceUsage[];
+  /** Private/Tailscale IP addresses held by this host for SSH/paired deduplication. */
+  hostAddresses?: string[];
+  /** System hostname reported by this host for machine deduplication. */
+  hostName?: string | null;
   unavailable: string[];
   /** Cores a held heavy workload window takes from placement; only remote reads carry it. */
   heldCores?: number;
@@ -164,7 +181,12 @@ export function groupSessionsByWorktree(
       cpuPercent: sumKnown(members.map((member) => member.cpuPercent)),
       residentBytes: sumKnown(members.map((member) => member.residentBytes)),
       sessions: members
-        .map((member) => ({ member, label: member.sessionId, cpuPercent: member.cpuPercent, residentBytes: member.residentBytes }))
+        .map((member) => ({
+          member,
+          label: member.processName?.trim() || member.sessionId,
+          cpuPercent: member.cpuPercent,
+          residentBytes: member.residentBytes,
+        }))
         .sort(order)
         .map(({ member }) => member),
     }))
@@ -225,6 +247,28 @@ export function worktreeLabel(session: SessionResourceUsage): string {
   if (!path) return session.sessionId;
   const parts = path.split(/[\\/]/).filter((part) => part.length > 0);
   return parts[parts.length - 1] ?? session.sessionId;
+}
+
+export function sortProcesses(
+  processes: readonly ProcessResourceUsage[],
+  sort: ResourceSort,
+): ProcessResourceUsage[] {
+  return [...processes].sort((left, right) => {
+    if (sort === "name") {
+      const byName = left.name.localeCompare(right.name);
+      return byName !== 0 ? byName : left.pid - right.pid;
+    }
+    if (sort === "cpu") {
+      const byCpu = (right.cpuPercent ?? -1) - (left.cpuPercent ?? -1);
+      if (byCpu !== 0) return byCpu;
+      const byMem = (right.residentBytes ?? -1) - (left.residentBytes ?? -1);
+      return byMem !== 0 ? byMem : left.name.localeCompare(right.name);
+    }
+    const byMem = (right.residentBytes ?? -1) - (left.residentBytes ?? -1);
+    if (byMem !== 0) return byMem;
+    const byCpu = (right.cpuPercent ?? -1) - (left.cpuPercent ?? -1);
+    return byCpu !== 0 ? byCpu : left.name.localeCompare(right.name);
+  });
 }
 
 export function sessionsByCost(sessions: readonly SessionResourceUsage[]): SessionResourceUsage[] {

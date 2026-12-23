@@ -13,12 +13,29 @@ export type MachineGroup = {
   stale: boolean;
 };
 
-export type GroupMachinesOptions = {
+export type ResolveSshHostOptions = {
+  /** Additional private/Tailscale IPs observed for each paired host (e.g. from resource snapshots). */
+  pairedAddressesByHostId?: ReadonlyMap<string, readonly string[]>;
+  /** Additional system hostnames observed for each paired host (e.g. from resource snapshots). */
+  pairedHostNamesByHostId?: ReadonlyMap<string, string>;
+};
+
+export type GroupMachinesOptions = ResolveSshHostOptions & {
   nowMs: number;
   /** Keep disabled SSH hosts, each as its own group (Settings lists them so they can be re-enabled). */
   includeDisabledSsh?: boolean;
   /** Account `lastSeenAt` (Unix seconds) by machine id; only Settings knows it. */
   lastSeenAtByMachineId?: ReadonlyMap<string, number>;
+  /** Private/Tailscale IPs belonging to the local machine; SSH-only entries pointing here are omitted. */
+  localAddresses?: readonly string[];
+  /** Hostnames belonging to the local machine; SSH-only entries matching these are omitted. */
+  localHostNames?: readonly string[];
+  /**
+   * Auto-discovered unprovisioned SSH hosts (e.g. raw Tailscale peers). They still bridge paired
+   * hosts to configured SSH aliases sharing the same address, but never form standalone SSH cards
+   * or clutter alias lists.
+   */
+  isUnprovisionedSsh?: (host: SshHost) => boolean;
 };
 
 export function normalizeMachineToken(raw: string): string {
@@ -30,6 +47,41 @@ export function normalizeMachineToken(raw: string): string {
     if (tail === "ts.net" || tail.endsWith(".ts.net")) return trimmed.slice(0, dot);
   }
   return trimmed;
+}
+
+function canonicalMachineSlug(raw: string): string {
+  return normalizeMachineToken(raw)
+    .replace(/['\u2019]/g, "")
+    .replace(/[\s_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+/**
+ * True when two machine display names or hostnames name the same host, tolerating spaces vs
+ * hyphens, apostrophes, and a possessive leading owner token (e.g. `Indo MacBook Air` vs
+ * `indos-macbook-air.taila0cef2.ts.net`).
+ */
+export function machineNamesMatch(left: string, right: string): boolean {
+  const lTok = normalizeMachineToken(left);
+  const rTok = normalizeMachineToken(right);
+  if (!lTok || !rTok) return false;
+  if (lTok === rTok) return true;
+  const lSlug = canonicalMachineSlug(left);
+  const rSlug = canonicalMachineSlug(right);
+  if (!lSlug || !rSlug) return false;
+  if (lSlug === rSlug) return true;
+  const lDash = lSlug.indexOf("-");
+  const rDash = rSlug.indexOf("-");
+  if (lDash > 0 && rDash > 0) {
+    const lHead = lSlug.slice(0, lDash);
+    const lRest = lSlug.slice(lDash + 1);
+    const rHead = rSlug.slice(0, rDash);
+    const rRest = rSlug.slice(rDash + 1);
+    if (lRest === rRest && (lHead === `${rHead}s` || rHead === `${lHead}s`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function publishedOriginHost(origin: string): string | null {
@@ -48,6 +100,7 @@ function sshAddressKey(host: SshHost): string | null {
 export function resolveSshHostToPairedHost(
   hosts: readonly SidebarHost[],
   remoteState: RemoteHostState,
+  options?: ResolveSshHostOptions,
 ): Map<string, string> {
   const map = new Map<string, string>();
   const pairedHosts: HostEndpoint[] = Object.values(remoteState.hosts ?? {});
@@ -62,18 +115,24 @@ export function resolveSshHostToPairedHost(
         .map((o) => publishedOriginHost(o.origin))
         .filter((h): h is string => Boolean(h)),
     );
-    const wantedName = normalizeMachineToken(paired.displayName ?? paired.name);
+    for (const addr of options?.pairedAddressesByHostId?.get(paired.hostId) ?? []) {
+      const normalized = addr.trim().toLowerCase();
+      if (normalized) originIps.add(normalized);
+    }
+    const wantedNames = [
+      paired.displayName ?? paired.name,
+      options?.pairedHostNamesByHostId?.get(paired.hostId),
+    ].filter((name): name is string => Boolean(name && normalizeMachineToken(name)));
     const matchedHostnames = new Set<string>(originIps);
 
     for (const ssh of hosts) {
       if (ssh.disabled) continue;
       const hostIp = (ssh.hostname ?? "").trim().toLowerCase();
       if (!hostIp) continue;
-      const labelNorm = normalizeMachineToken(ssh.label ?? "");
-      if (
-        originIps.has(hostIp)
-        || (wantedName && (labelNorm === wantedName || normalizeMachineToken(hostIp) === wantedName))
-      ) {
+      const matchesName = wantedNames.some(
+        (wanted) => machineNamesMatch(wanted, ssh.label ?? "") || machineNamesMatch(wanted, hostIp),
+      );
+      if (originIps.has(hostIp) || matchesName) {
         matchedHostnames.add(hostIp);
       }
     }
@@ -127,11 +186,26 @@ export function groupMachines(
     groups.push(group);
   }
 
+  const resolveOptions: ResolveSshHostOptions | undefined =
+    options.pairedAddressesByHostId || options.pairedHostNamesByHostId
+      ? {
+          pairedAddressesByHostId: options.pairedAddressesByHostId,
+          pairedHostNamesByHostId: options.pairedHostNamesByHostId,
+        }
+      : undefined;
+
   const enabled = ssh.filter((host) => !host.disabled);
-  const sshToPaired = resolveSshHostToPairedHost(enabled, { hosts, activeHostId: null, discovering: false });
+  const sshToPaired = resolveSshHostToPairedHost(
+    enabled,
+    { hosts, activeHostId: null, discovering: false },
+    resolveOptions,
+  );
   const matchesOnItsOwn = (host: SshHost, pairedHostId: string) =>
-    resolveSshHostToPairedHost([host], { hosts: { [pairedHostId]: hosts[pairedHostId] }, activeHostId: null, discovering: false })
-      .get(host.id) === pairedHostId;
+    resolveSshHostToPairedHost(
+      [host],
+      { hosts: { [pairedHostId]: hosts[pairedHostId] }, activeHostId: null, discovering: false },
+      resolveOptions,
+    ).get(host.id) === pairedHostId;
   const pairedByAddressKey = new Map<string, string>();
   const directIds = new Set<string>();
   for (const host of enabled) {
@@ -142,12 +216,29 @@ export function groupMachines(
     if (addressKey && !pairedByAddressKey.has(addressKey)) pairedByAddressKey.set(addressKey, pairedHostId);
   }
 
+  const localAddressSet = new Set(
+    (options.localAddresses ?? []).map((addr) => addr.trim().toLowerCase()).filter(Boolean),
+  );
+  const localNames = (options.localHostNames ?? []).filter((name) => Boolean(normalizeMachineToken(name)));
+  const isLocalMachineSsh = (host: SshHost): boolean => {
+    const hostname = (host.hostname ?? "").trim().toLowerCase();
+    const port = host.port ?? DEFAULT_SSH_PORT;
+    if (hostname && port === DEFAULT_SSH_PORT && localAddressSet.has(hostname)) return true;
+    if (port === DEFAULT_SSH_PORT && localNames.length > 0) {
+      return localNames.some((localName) => machineNamesMatch(localName, host.label) || machineNamesMatch(localName, hostname));
+    }
+    return false;
+  };
+
   const sshOnlyGroups = new Map<string, MachineGroup>();
   for (const host of ssh) {
     if (host.disabled) {
       if (options.includeDisabledSsh) {
         groups.push({ key: `ssh:${host.id}`, paired: null, sshAliases: [host], stale: false });
       }
+      continue;
+    }
+    if (options.isUnprovisionedSsh?.(host)) {
       continue;
     }
     const addressKey = sshAddressKey(host);
@@ -157,6 +248,9 @@ export function groupMachines(
     const pairedGroup = pairedHostId ? pairedGroups.get(pairedHostId) : undefined;
     if (pairedGroup) {
       pairedGroup.sshAliases.push(host);
+      continue;
+    }
+    if (isLocalMachineSsh(host)) {
       continue;
     }
     const existing = addressKey ? sshOnlyGroups.get(addressKey) : undefined;

@@ -11,6 +11,7 @@ import {
   resourceHosts,
   RESOURCE_HISTORY_LIMIT,
   sessionsByCost,
+  sortProcesses,
   unavailableLabel,
   usageRatio,
   worktreeLabel,
@@ -158,5 +159,16 @@ describe("systemResources", () => {
     expect(history).toEqual({ cpu: [0.5, null], memory: [0.25, null] });
     for (let i = 0; i < RESOURCE_HISTORY_LIMIT + 5; i += 1) history = appendHistory(history, sample);
     expect(history.cpu).toHaveLength(RESOURCE_HISTORY_LIMIT);
+  });
+
+  it("sorts processes by memory, cpu, and name", () => {
+    const procs = [
+      { pid: 10, name: "zeta", cpuPercent: 80, residentBytes: 100 },
+      { pid: 20, name: "alpha", cpuPercent: 1, residentBytes: 900 },
+      { pid: 30, name: "mid", cpuPercent: 20, residentBytes: 400 },
+    ];
+    expect(sortProcesses(procs, "memory").map((p) => p.name)).toEqual(["alpha", "mid", "zeta"]);
+    expect(sortProcesses(procs, "cpu").map((p) => p.name)).toEqual(["zeta", "mid", "alpha"]);
+    expect(sortProcesses(procs, "name").map((p) => p.name)).toEqual(["alpha", "mid", "zeta"]);
   });
 });
