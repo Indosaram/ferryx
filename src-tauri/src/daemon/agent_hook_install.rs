@@ -243,15 +243,18 @@ fn ferryx_command_event<'a>(command: &'a str, agent: &str) -> Option<&'a str> {
     // Split on both separators: the desktop recognises entries it wrote for a remote host of the
     // other platform, and `Path` only knows this one's.
     let name = exe.rsplit(['/', '\\']).next()?;
-    // `ferryx-daemon.exe` is the staged Windows daemon. `ferryx-remote-helper` is the reporter
-    // earlier releases installed on SSH hosts; it stays recognised so removing the integration
-    // (`ssh/remote_hooks.rs`) still strips those entries.
+    // `ferryx-daemon.exe` is the staged Windows daemon, and `ferryx-cli` a daemon run from an
+    // unstaged CLI. `ferryx-remote-helper` is the reporter earlier releases installed on SSH
+    // hosts; it stays recognised so removing the integration (`ssh/remote_hooks.rs`) still strips
+    // those entries.
     // Remove in the release after remove-ssh-remote-helper.
     matches!(
         name,
         "ferryx"
             | "ferryx.exe"
             | "ferryx-daemon.exe"
+            | "ferryx-cli"
+            | "ferryx-cli.exe"
             | "ferryx-remote-helper"
             | "ferryx-remote-helper.exe"
     )
@@ -1324,7 +1327,11 @@ mod tests {
 
     #[test]
     fn installed_commands_round_trip_through_recognition() {
-        for path in [exe(), PathBuf::from("/tmp/it's here/ferryx")] {
+        for path in [
+            exe(),
+            PathBuf::from("/tmp/it's here/ferryx"),
+            PathBuf::from("/usr/local/bin/ferryx-cli"),
+        ] {
             let command = hook_command(&path, "claude", "Stop");
             assert_eq!(
                 ferryx_command_event(&command, "claude"),
@@ -1342,6 +1349,10 @@ mod tests {
                 "\"C:\\x\\ferryx-daemon.exe\" agent-hook codex Stop",
                 "codex"
             ),
+            Some("Stop")
+        );
+        assert_eq!(
+            ferryx_command_event("\"C:\\x\\ferryx-cli.exe\" agent-hook codex Stop", "codex"),
             Some("Stop")
         );
         assert_eq!(
@@ -1371,6 +1382,31 @@ mod tests {
             ferryx_group_command(&groups[0], "codex"),
             Some(r#""C:\rt\new\ferryx-daemon.exe" agent-hook codex Stop"#)
         );
+    }
+
+    #[test]
+    fn a_reinstall_replaces_the_entry_of_an_older_cli_daemon() {
+        let user = serde_json::json!({"hooks": [{"type": "command", "command": "notify done"}]});
+        let mut root = serde_json::json!({
+            "hooks": {
+                "Stop": [
+                    user.clone(),
+                    {"hooks": [{"type": "command", "command": "'/old/ferryx-cli' agent-hook claude Stop"}]}
+                ]
+            }
+        });
+        let reporter = Reporter {
+            exe: "/new/ferryx-cli".to_string(),
+            windows: false,
+        };
+        merge_hooks(&mut root, "claude", &["Stop"], &reporter).unwrap();
+        let groups = root["hooks"]["Stop"].as_array().unwrap();
+        assert!(groups.contains(&user));
+        let ours: Vec<_> = groups
+            .iter()
+            .filter_map(|group| ferryx_group_command(group, "claude"))
+            .collect();
+        assert_eq!(ours, ["'/new/ferryx-cli' agent-hook claude Stop"]);
     }
 
     /// Grok's file lives in a subdirectory of the directory that gates the install, so the install
