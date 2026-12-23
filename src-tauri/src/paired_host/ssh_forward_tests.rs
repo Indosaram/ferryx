@@ -799,3 +799,31 @@ async fn an_ended_forward_is_forgotten_only_while_it_is_still_recorded() {
     );
     assert!(state.origin_to_ssh.is_empty());
 }
+
+#[tokio::test]
+async fn forward_permit_cap_rejects_excess_streams_and_recovers_on_drop() {
+    let permits = Arc::new(tokio::sync::Semaphore::new(
+        MAX_CONCURRENT_SSH_FORWARDS_PER_HOST,
+    ));
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONCURRENT_SSH_FORWARDS_PER_HOST {
+        held.push(
+            acquire_forward_permit(&permits, Duration::from_millis(50))
+                .await
+                .expect("permits up to cap succeed immediately"),
+        );
+    }
+    assert!(
+        acquire_forward_permit(&permits, Duration::from_millis(40))
+            .await
+            .is_none(),
+        "stream past per-host cap must time out instead of spawning unbounded ssh -W"
+    );
+    held.pop();
+    assert!(
+        acquire_forward_permit(&permits, Duration::from_millis(50))
+            .await
+            .is_some(),
+        "dropping one active forward frees a permit immediately"
+    );
+}

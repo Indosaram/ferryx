@@ -40,6 +40,7 @@ fn root(tag: &str, digest: &str, pid: Option<u32>, listing: Listing) -> RootFact
 fn helper(pid: u32, tag: &str, digest: &str) -> HelperProcess {
     HelperProcess {
         pid,
+        ppid: None,
         args: format!(
             "/home/u/.ferryx/versions/{tag}/bin/ferryx-remote-helper daemon --root /home/u/.ferryx/r/{tag}/{digest} --host-id h"
         ),
@@ -193,6 +194,7 @@ fn hygiene_drain_never_retires_a_bridge_client_named_as_the_published_pid() {
         roots: vec![root(TAG, D_EMPTY, Some(40), Listing::Sessions(0))],
         processes: vec![HelperProcess {
             pid: 40,
+            ppid: None,
             args: format!(
                 "/home/u/.ferryx/versions/{TAG}/bin/ferryx-remote-helper bridge --mux --root /home/u/.ferryx/r/{TAG}/{D_EMPTY}"
             ),
@@ -201,9 +203,81 @@ fn hygiene_drain_never_retires_a_bridge_client_named_as_the_published_pid() {
     };
     let plan = plan(&survey, Platform::Posix);
     assert!(plan.retire.is_empty());
+    assert!(plan.reap_bridges.is_empty());
     assert!(plan.remove.is_empty());
     assert_eq!(plan.kept, vec![(id(TAG, D_EMPTY), UNPUBLISHED)]);
     assert!(plan.versions.is_empty());
+}
+
+#[test]
+fn hygiene_drain_reaps_orphaned_and_dangling_bridges_but_keeps_occupied_ones() {
+    let survey = Survey {
+        roots: vec![
+            root(TAG, D_EMPTY, Some(10), Listing::Sessions(0)),
+            root(TAG, D_BUSY, Some(11), Listing::Sessions(1)),
+            root(OLD, D_DEAD, Some(99), Listing::NotQueried),
+        ],
+        processes: vec![
+            helper(10, TAG, D_EMPTY),
+            helper(11, TAG, D_BUSY),
+            // Dangling bridge pointing to an empty root whose daemon is being retired.
+            HelperProcess {
+                pid: 41,
+                ppid: Some(900),
+                args: format!(
+                    "/home/u/.ferryx/versions/{TAG}/bin/ferryx-remote-helper bridge --mux --root /home/u/.ferryx/r/{TAG}/{D_EMPTY}"
+                ),
+            },
+            // Bridge pointing to an occupied root: must NEVER be reaped even if ppid == 1.
+            HelperProcess {
+                pid: 42,
+                ppid: Some(1),
+                args: format!(
+                    "/home/u/.ferryx/versions/{TAG}/bin/ferryx-remote-helper bridge --mux --root /home/u/.ferryx/r/{TAG}/{D_BUSY}"
+                ),
+            },
+            // Orphaned POSIX bridge (ppid == 1) pointing to a dead root.
+            HelperProcess {
+                pid: 43,
+                ppid: Some(1),
+                args: format!(
+                    "/home/u/.ferryx/versions/{OLD}/bin/ferryx-remote-helper bridge --mux --root /home/u/.ferryx/r/{OLD}/{D_DEAD}"
+                ),
+            },
+            // Orphaned POSIX bridge (ppid == 1) whose root directory is already gone.
+            HelperProcess {
+                pid: 44,
+                ppid: Some(1),
+                args: format!(
+                    "/home/u/.ferryx/versions/{OLD}/bin/ferryx-remote-helper bridge --mux --root /home/u/.ferryx/r/{OLD}/deadbeef"
+                ),
+            },
+        ],
+        versions: vec![TAG.into(), OLD.into()],
+    };
+    let drain = plan(&survey, Platform::Posix);
+    assert_eq!(drain.retire, vec![(10, vec![id(TAG, D_EMPTY)])]);
+    assert_eq!(drain.remove, vec![id(OLD, D_DEAD)]);
+    assert_eq!(drain.reap_bridges, vec![41, 43, 44]);
+    assert_eq!(drain.kept, vec![(id(TAG, D_BUSY), OCCUPIED)]);
+    // OLD has no kept roots and all its orphaned bridges are planned to be reaped.
+    assert_eq!(drain.versions, vec![OLD.to_string()]);
+}
+
+#[test]
+fn hygiene_drain_parse_survey_reads_both_legacy_and_ppid_proc_lines() {
+    let report = format!(
+        "FERRYX_DRAIN_PROC\t10\t/x/ferryx-remote-helper daemon --root /h/.ferryx/r/{TAG}/{D_EMPTY}\n\
+         FERRYX_DRAIN_PROC\t11\t1\t/x/ferryx-remote-helper bridge --mux --root /h/.ferryx/r/{OLD}/{D_DEAD}\n\
+         FERRYX_DRAIN_END\n"
+    );
+    let survey = parse_survey(report.as_bytes()).unwrap();
+    assert_eq!(survey.processes.len(), 2);
+    assert_eq!(survey.processes[0].pid, 10);
+    assert_eq!(survey.processes[0].ppid, None);
+    assert_eq!(survey.processes[1].pid, 11);
+    assert_eq!(survey.processes[1].ppid, Some(1));
+    assert!(survey.processes[1].args.contains("bridge --mux"));
 }
 
 #[test]
@@ -212,6 +286,7 @@ fn hygiene_drain_windows_markers_match_case_insensitively() {
         roots: vec![root(TAG, D_EMPTY, None, Listing::NotQueried)],
         processes: vec![HelperProcess {
             pid: 30,
+            ppid: None,
             args: format!(
                 r"C:\Users\U\.FERRYX\versions\{TAG}\bin\ferryx-remote-helper.exe daemon --root C:\Users\U\.Ferryx\R\{TAG}\{D_EMPTY}"
             ),
@@ -231,6 +306,7 @@ fn hygiene_drain_windows_retires_a_helper_whose_arguments_are_quoted() {
         roots: vec![root(TAG, D_EMPTY, Some(30), Listing::Sessions(0))],
         processes: vec![HelperProcess {
             pid: 30,
+            ppid: None,
             args: format!(
                 r#""C:\Users\u\.ferryx\versions\{TAG}\bin\ferryx-remote-helper.exe" "daemon" "--root" "\\?\C:\Users\u\.ferryx\r\{TAG}\{D_EMPTY}" "--host-id" "h""#
             ),
@@ -303,6 +379,7 @@ fn hygiene_drain_parse_outcome_reads_every_marker() {
 fn hygiene_drain_action_scripts_name_only_planned_targets() {
     let plan = DrainPlan {
         retire: vec![(10, vec![id(TAG, D_EMPTY)])],
+        reap_bridges: vec![55],
         remove: vec![id(OLD, D_DEAD)],
         versions: vec![OLD.into()],
         kept: vec![(id(TAG, D_BUSY), OCCUPIED)],
@@ -311,6 +388,7 @@ fn hygiene_drain_action_scripts_name_only_planned_targets() {
     assert!(posix.contains(&format!(
         "fx_retire 10 \"$fx/r/{TAG}/{D_EMPTY}\" '/\\.ferryx/r/2026\\.1\\.1/{D_EMPTY}([^A-Za-z0-9._-]|$)'"
     )));
+    assert!(posix.contains("fx_reap_bridge 55"));
     assert!(posix.contains(&format!("fx_remove_root \"$fx/r/{OLD}/{D_DEAD}\"")));
     assert!(posix.contains("fx_remove_version 2026.0.9 '/\\.ferryx/versions/2026\\.0\\.9/'"));
     assert!(!posix.contains(D_BUSY));
@@ -318,6 +396,7 @@ fn hygiene_drain_action_scripts_name_only_planned_targets() {
     assert!(windows.contains(&format!(
         "FxRetire 10 @((Join-Path $fx 'r\\{TAG}\\{D_EMPTY}'), '\\\\\\.ferryx\\\\r\\\\2026\\.1\\.1\\\\{D_EMPTY}(?![A-Za-z0-9._-])')"
     )));
+    assert!(windows.contains("FxReapBridge 55"));
     assert!(windows.contains(&format!(
         "FxRemoveRoot (Join-Path $fx 'r\\{OLD}\\{D_DEAD}') '"
     )));
@@ -330,6 +409,7 @@ fn hygiene_drain_scripts_refuse_links_and_stop_through_retire() {
     assert!(!RETIRE_CLIENT.contains('\''));
     let plan = DrainPlan {
         retire: vec![(10, vec![id(TAG, D_EMPTY)])],
+        reap_bridges: Vec::new(),
         remove: vec![id(OLD, D_DEAD)],
         versions: vec![OLD.into()],
         kept: Vec::new(),
@@ -575,6 +655,11 @@ while (accept(my $c, $l)) {
     let legacy_pid = daemon(&legacy);
     let race_pid = daemon(&race);
     let hang_pid = daemon(&hang);
+    // Dangling bridge on an empty retiring root (must be reaped once its daemon exits) and a
+    // bridge on the racing root (must survive because its daemon still serves a live session).
+    let dangling_bridge_pid =
+        spawn_helper(&mut helpers, &link, &script, &["bridge", "--mux"], &empty);
+    let race_bridge_pid = spawn_helper(&mut helpers, &link, &script, &["bridge", "--mux"], &race);
     // A mux bridge client whose pid the root's endpoint names: never a helper to stop.
     let client_pid = spawn_helper(&mut helpers, &link, &script, &["bridge", "--mux"], &client);
     with(
@@ -620,6 +705,11 @@ while (accept(my $c, $l)) {
     ];
     expected.sort_by_key(|(pid, _)| *pid);
     assert_eq!(retire, expected);
+    let mut reap_bridges = drain.reap_bridges.clone();
+    reap_bridges.sort();
+    let mut expected_bridges = vec![dangling_bridge_pid, race_bridge_pid];
+    expected_bridges.sort();
+    assert_eq!(reap_bridges, expected_bridges);
     assert_eq!(drain.remove, vec![id(OLD, D_DEAD)]);
     assert!(drain.kept.contains(&(id(TAG, D_BUSY), OCCUPIED)));
     assert!(drain.kept.contains(&(id(TAG, D_FAIL), LIST_FAILED)));
@@ -669,6 +759,7 @@ while (accept(my $c, $l)) {
     let mut expected = vec![
         (empty_pid, StopPath::Retire),
         (legacy_pid, StopPath::Sigterm),
+        (dangling_bridge_pid, StopPath::Sigterm),
     ];
     expected.sort();
     assert_eq!(stopped, expected, "{outcome:?}");
@@ -691,12 +782,20 @@ while (accept(my $c, $l)) {
 
     assert!(!running(empty_pid));
     assert!(!running(legacy_pid));
+    assert!(!running(dangling_bridge_pid));
     assert!(!empty.exists());
     assert!(!legacy.exists());
     assert!(!dead.exists());
     assert!(!fx.join("versions").join(OLD).exists());
     assert!(!fx.join("r").join(OLD).exists());
-    for pid in [race_pid, busy_pid, failing_pid, hang_pid, client_pid] {
+    for pid in [
+        race_pid,
+        race_bridge_pid,
+        busy_pid,
+        failing_pid,
+        hang_pid,
+        client_pid,
+    ] {
         assert!(running(pid), "{pid} must still run");
     }
     for root in [&race, &busy, &failing, &hang, &client] {

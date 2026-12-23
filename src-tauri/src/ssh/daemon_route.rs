@@ -274,6 +274,14 @@ fn settle_drain(
     }
 }
 
+/// Triggers an asynchronous idle-helper drain pass for `host` if a Tokio runtime is active
+/// and [`claim_drain`] allows it (throttled per host so repeated reconnects stay cheap).
+pub(crate) fn trigger_helper_drain(host: &SshHost) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        drain_helpers_once(host);
+    }
+}
+
 /// Once the host is reached through its daemon, retires its old remote helpers that own no
 /// session (todo 8), off the session's path. Every route (a new SSH pane, a DAG watch) may start
 /// a pass, as [`claim_drain`] allows: helpers a pass kept are looked at again on a route at least

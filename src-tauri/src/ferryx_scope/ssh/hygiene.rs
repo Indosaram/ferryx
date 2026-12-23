@@ -114,6 +114,7 @@ print "$1\n";
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct HelperProcess {
         pub pid: u32,
+        pub ppid: Option<u32>,
         pub args: String,
     }
 
@@ -128,6 +129,9 @@ print "$1\n";
     pub struct DrainPlan {
         /// Helpers to stop, each with every surveyed root it serves.
         pub retire: Vec<(u32, Vec<RootId>)>,
+        /// Orphaned or dangling `bridge` processes whose daemon is dead/retiring or whose
+        /// parent exited (`ppid == 1` on POSIX) and that do not reference any kept root.
+        pub reap_bridges: Vec<u32>,
         /// Roots no live helper serves.
         pub remove: Vec<RootId>,
         pub versions: Vec<String>,
@@ -136,7 +140,10 @@ print "$1\n";
 
     impl DrainPlan {
         pub fn has_work(&self) -> bool {
-            !(self.retire.is_empty() && self.remove.is_empty() && self.versions.is_empty())
+            !(self.retire.is_empty()
+                && self.reap_bridges.is_empty()
+                && self.remove.is_empty()
+                && self.versions.is_empty())
         }
     }
 
@@ -298,15 +305,27 @@ print "$1\n";
                     });
                 }
                 Some("FERRYX_DRAIN_PROC") => {
-                    let (Some(pid), args) = (fields.next(), fields.collect::<Vec<_>>().join("\t"))
-                    else {
-                        return Err(format!("malformed survey line: {line}"));
+                    let rest: Vec<&str> = fields.collect();
+                    let (pid_str, ppid, args) = match rest.as_slice() {
+                        [pid, ppid, tail @ ..]
+                            if !tail.is_empty()
+                                && !ppid.trim().is_empty()
+                                && ppid.trim().chars().all(|c| c.is_ascii_digit()) =>
+                        {
+                            let parsed_ppid = ppid
+                                .trim()
+                                .parse::<u32>()
+                                .map_err(|_| format!("malformed survey ppid: {line}"))?;
+                            (*pid, Some(parsed_ppid), tail.join("\t"))
+                        }
+                        [pid, tail @ ..] => (*pid, None, tail.join("\t")),
+                        _ => return Err(format!("malformed survey line: {line}")),
                     };
-                    let pid = pid
+                    let pid = pid_str
                         .trim()
                         .parse()
                         .map_err(|_| format!("malformed survey pid: {line}"))?;
-                    survey.processes.push(HelperProcess { pid, args });
+                    survey.processes.push(HelperProcess { pid, ppid, args });
                 }
                 Some("FERRYX_DRAIN_VERSION") => {
                     if let Some(tag) = fields.next().filter(|tag| valid_component(tag)) {
@@ -331,8 +350,30 @@ print "$1\n";
             .any(|word| word.trim_matches('"') == "daemon")
     }
 
+    /// A `bridge` client process (`bridge --mux` / `bridge --stdio`), never a daemon.
+    fn is_bridge(args: &str) -> bool {
+        !is_daemon(args)
+            && args
+                .split_whitespace()
+                .any(|word| word.trim_matches('"') == "bridge")
+    }
+
+    /// True when a POSIX `bridge` process has been reparented to init (`ppid == 1`, meaning its
+    /// parent `sshd` exited) and is not published as `root`'s endpoint pid.
+    fn is_orphaned_posix_bridge(
+        platform: Platform,
+        process: &HelperProcess,
+        endpoint_pid: Option<u32>,
+    ) -> bool {
+        platform == Platform::Posix
+            && process.ppid == Some(1)
+            && is_bridge(&process.args)
+            && endpoint_pid != Some(process.pid)
+    }
+
     /// The live helper serving `root`: its published pid when that process is a live helper,
-    /// else any live helper whose command line names the root.
+    /// else any live helper whose command line names the root (ignoring orphaned POSIX bridge
+    /// processes whose parent `sshd` is dead unless they are named as the published pid).
     fn live_pid(survey: &Survey, platform: Platform, root: &RootFacts) -> Option<u32> {
         if let Some(pid) = root.endpoint_pid {
             if survey
@@ -347,7 +388,10 @@ print "$1\n";
         survey
             .processes
             .iter()
-            .find(|process| mentions(platform, &process.args, &marker, true))
+            .find(|process| {
+                !is_orphaned_posix_bridge(platform, process, root.endpoint_pid)
+                    && mentions(platform, &process.args, &marker, true)
+            })
             .map(|process| process.pid)
     }
 
@@ -414,7 +458,52 @@ print "$1\n";
             }
         }
 
-        let stopping: HashSet<u32> = drain.retire.iter().map(|(pid, _)| *pid).collect();
+        // Identify orphaned or dangling `bridge` processes whose target daemon is dead or being
+        // retired, or whose POSIX parent `sshd` died (`ppid == 1`). Never touch any process named
+        // as a root's published endpoint pid or referencing any kept (occupied/failed/unpublished)
+        // root.
+        let published_pids: HashSet<u32> = survey
+            .roots
+            .iter()
+            .filter_map(|root| root.endpoint_pid)
+            .collect();
+        let kept_markers: Vec<String> = drain
+            .kept
+            .iter()
+            .map(|(root_id, _)| root_marker(platform, root_id))
+            .collect();
+        let retiring_or_removed_markers: Vec<String> = drain
+            .retire
+            .iter()
+            .flat_map(|(_, roots)| roots.iter())
+            .chain(drain.remove.iter())
+            .map(|root_id| root_marker(platform, root_id))
+            .collect();
+        for process in &survey.processes {
+            if !is_bridge(&process.args) || published_pids.contains(&process.pid) {
+                continue;
+            }
+            if kept_markers
+                .iter()
+                .any(|marker| mentions(platform, &process.args, marker, true))
+            {
+                continue;
+            }
+            let targets_dying_root = retiring_or_removed_markers
+                .iter()
+                .any(|marker| mentions(platform, &process.args, marker, true));
+            let orphaned_parent = platform == Platform::Posix && process.ppid == Some(1);
+            if targets_dying_root || orphaned_parent {
+                drain.reap_bridges.push(process.pid);
+            }
+        }
+
+        let stopping: HashSet<u32> = drain
+            .retire
+            .iter()
+            .map(|(pid, _)| *pid)
+            .chain(drain.reap_bridges.iter().copied())
+            .collect();
         drain.versions = survey
             .versions
             .iter()
@@ -481,9 +570,10 @@ print "$1\n";
 fx_out=$(mktemp "${{TMPDIR:-/tmp}}/ferryx-drain.XXXXXX") || exit 1
 trap 'rm -f "$fx_out" "$fx_out.late"' EXIT
 fx_alive() {{ kill -0 "$1" 2>/dev/null || return 1; s=$(ps -p "$1" -o stat= -o comm= 2>/dev/null | sed 's/^ *//') || return 1; case "$s" in Z*|'') return 1;; esac; printf '%s\n' "$s" | grep -Eq '[ /]ferryx-remote-h(elper)? *$' || return 1; ps -p "$1" -o args= 2>/dev/null | grep -Eq '(^| )daemon( |$)'; }}
+fx_bridge_alive() {{ kill -0 "$1" 2>/dev/null || return 1; s=$(ps -p "$1" -o stat= -o comm= 2>/dev/null | sed 's/^ *//') || return 1; case "$s" in Z*|'') return 1;; esac; printf '%s\n' "$s" | grep -Eq '[ /]ferryx-remote-h(elper)? *$' || return 1; a=$(ps -p "$1" -o args= 2>/dev/null) || return 1; printf '%s\n' "$a" | grep -Eq '(^| )bridge( |$)' || return 1; if printf '%s\n' "$a" | grep -Eq '(^| )daemon( |$)'; then return 1; fi; return 0; }}
 fx_ep_pid() {{ [ -f "$1/endpoint.json" ] && tr -d ' \t\r\n' < "$1/endpoint.json" 2>/dev/null | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p'; }}
-fx_procs() {{ ps -A -o pid= -o stat= -o comm= 2>/dev/null | while read -r p st c; do case "$st" in Z*) continue;; esac; case "$c" in *ferryx-remote-h|*ferryx-remote-helper) printf '%s\t%s\n' "$p" "$(ps -p "$p" -o args= 2>/dev/null)";; esac; done; }}
-fx_mentioned() {{ fx_procs | cut -f2- | grep -Eq -- "$1"; }}
+fx_procs() {{ ps -A -o pid= -o ppid= -o stat= -o comm= 2>/dev/null | while read -r p pp st c; do case "$st" in Z*) continue;; esac; case "$c" in *ferryx-remote-h|*ferryx-remote-helper) printf '%s\t%s\t%s\n' "$p" "$pp" "$(ps -p "$p" -o args= 2>/dev/null)";; esac; done; }}
+fx_mentioned() {{ fx_procs | cut -f3- | grep -Eq -- "$1"; }}
 fx_list() {{
   fx_err=; tag=$(basename "$(dirname "$1")"); bin=
   for b in "$fx/versions/$tag/bin/ferryx-remote-helper" "$fx/bin/ferryx-remote-helper"; do if [ -x "$b" ]; then bin=$b; break; fi; done
@@ -514,8 +604,9 @@ fx_empty() {{ h=$(od -An -v -tx1 "$fx_out" | tr -d ' \n'); [ "$h" = "{empty_a}" 
         format!(
             r#"$fx = Join-Path {home} '.ferryx'
 function FxOut([string]$line) {{ [Console]::Out.WriteLine($line) }}
-function FxProcs {{ @(Get-CimInstance Win32_Process -Filter "Name='ferryx-remote-helper.exe'" -ErrorAction SilentlyContinue | ForEach-Object {{ [pscustomobject]@{{ Id = [int]$_.ProcessId; Args = [string]$_.CommandLine }} }}) }}
+function FxProcs {{ @(Get-CimInstance Win32_Process -Filter "Name='ferryx-remote-helper.exe'" -ErrorAction SilentlyContinue | ForEach-Object {{ [pscustomobject]@{{ Id = [int]$_.ProcessId; Ppid = [int]$_.ParentProcessId; Args = [string]$_.CommandLine }} }}) }}
 function FxAlive([int]$id) {{ $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue; [bool]($p -and $p.Name -eq 'ferryx-remote-helper.exe' -and ([string]$p.CommandLine) -match '(^|\s)"?daemon"?(\s|$)') }}
+function FxBridgeAlive([int]$id) {{ $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue; [bool]($p -and $p.Name -eq 'ferryx-remote-helper.exe' -and ([string]$p.CommandLine) -match '(^|\s)"?bridge"?(\s|$)' -and -not (([string]$p.CommandLine) -match '(^|\s)"?daemon"?(\s|$)')) }}
 function FxEp([string]$root) {{ $f = Join-Path $root 'endpoint.json'; if (-not [IO.File]::Exists($f)) {{ return $null }}; try {{ [IO.File]::ReadAllText($f) | ConvertFrom-Json }} catch {{ $null }} }}
 function FxLinked([string]$p) {{ (([IO.File]::GetAttributes($p)) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }}
 function FxMentioned([string]$re) {{ [bool](FxProcs | Where-Object {{ $_.Args -match $re }}) }}
@@ -566,7 +657,7 @@ printf 'FERRYX_DRAIN_END\n'
                 limit = LIST_REPLY_LIMIT,
             ),
             Platform::Windows => format!(
-                r#"{prelude}foreach ($p in FxProcs) {{ FxOut ("FERRYX_DRAIN_PROC`t" + $p.Id + "`t" + ($p.Args -replace '[\t\r\n]', ' ')) }}
+                r#"{prelude}foreach ($p in FxProcs) {{ FxOut ("FERRYX_DRAIN_PROC`t" + $p.Id + "`t" + $p.Ppid + "`t" + ($p.Args -replace '[\t\r\n]', ' ')) }}
 $vd = Join-Path $fx 'versions'
 if ([IO.Directory]::Exists($vd)) {{ foreach ($v in [IO.Directory]::GetDirectories($vd)) {{ if (FxLinked $v) {{ continue }}; FxOut ("FERRYX_DRAIN_VERSION`t" + [IO.Path]::GetFileName($v)) }} }}
 $rd = Join-Path $fx 'r'
@@ -602,8 +693,15 @@ FxOut 'FERRYX_DRAIN_END'
 
     fn posix_action_script(plan: &DrainPlan, home: &str) -> String {
         let mut script = posix_prelude(home);
+        let planned_bridges = plan
+            .reap_bridges
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
         script.push_str(&format!(
-            r#"fx_keep() {{ printf 'FERRYX_DRAIN_KEPT\t%s\t%s\n' "$1" "$2"; }}
+            r#"fx_planned_bridges="{planned_bridges}"
+fx_keep() {{ printf 'FERRYX_DRAIN_KEPT\t%s\t%s\n' "$1" "$2"; }}
 fx_keep_pairs() {{ why=$1; shift; while [ $# -ge 2 ]; do fx_keep "$1" "$why"; shift 2; done; }}
 fx_jailed() {{
   # $1 is r or versions, then each component below it: none may be a symlink, and the canonical
@@ -618,6 +716,27 @@ fx_retire_op() {{
   out=$(perl -e '{retire_client}' "$c" 2>/dev/null) || return 1
   case "$out" in ''|*[!0-9]*) return 1;; esac
   printf '%s\n' "$out"
+}}
+fx_reap_bridge() {{
+  bp=$1
+  if ! fx_bridge_alive "$bp"; then return 0; fi
+  # Re-check on host that any root named by this bridge no longer has a live daemon.
+  rdir=$(ps -p "$bp" -o args= 2>/dev/null | sed -n 's/.*--root[= ]\([^ ]*\).*/\1/p')
+  if [ -n "$rdir" ]; then
+    ep=$(fx_ep_pid "$rdir")
+    if [ -n "$ep" ] && fx_alive "$ep"; then return 0; fi
+  fi
+  kill -TERM "$bp" 2>/dev/null
+  n=0; while fx_bridge_alive "$bp" && [ "$n" -lt 2 ]; do sleep 1; n=$((n+1)); done
+  if fx_bridge_alive "$bp"; then kill -KILL "$bp" 2>/dev/null; sleep 1; fi
+  if ! fx_bridge_alive "$bp"; then printf 'FERRYX_DRAIN_STOPPED\t%s\tsigterm\n' "$bp"; fi
+}}
+fx_reap_bridges_for() {{
+  for bp in $fx_planned_bridges; do
+    if fx_bridge_alive "$bp" && ps -p "$bp" -o args= 2>/dev/null | grep -Eq -- "$1"; then
+      fx_reap_bridge "$bp"
+    fi
+  done
 }}
 fx_remove_root() {{
   if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 0; fi
@@ -647,7 +766,7 @@ fx_retire() {{
     if fx_alive "$pid"; then fx_keep_pairs "its helper did not exit after $via" "$@"; return 0; fi
     printf 'FERRYX_DRAIN_STOPPED\t%s\t%s\n' "$pid" "$via"
   fi
-  while [ $# -ge 2 ]; do fx_remove_root "$1" "$2"; shift 2; done
+  while [ $# -ge 2 ]; do fx_reap_bridges_for "$2"; fx_remove_root "$1" "$2"; shift 2; done
 }}
 fx_remove_version() {{
   if [ ! -e "$fx/versions/$1" ] && [ ! -L "$fx/versions/$1" ]; then return 0; fi
@@ -658,6 +777,7 @@ fx_remove_version() {{
   rmdir -- "$fx/r/$1" 2>/dev/null; return 0
 }}
 "#,
+            planned_bridges = planned_bridges,
             unpublished = UNPUBLISHED,
             occupied = OCCUPIED,
             not_jailed = NOT_JAILED,
@@ -679,6 +799,9 @@ fx_remove_version() {{
             roots.iter().for_each(|id| script.push_str(&pair(id)));
             script.push('\n');
         }
+        for pid in &plan.reap_bridges {
+            script.push_str(&format!("fx_reap_bridge {pid}\n"));
+        }
         for id in &plan.remove {
             script.push_str(&format!("fx_remove_root{}\n", pair(id)));
         }
@@ -699,8 +822,15 @@ fx_remove_version() {{
     fn windows_action_script(plan: &DrainPlan, home: &str) -> String {
         let wait_ms = STOP_WAIT_SECS * 1000;
         let mut script = windows_prelude(home);
+        let planned_bridges = plan
+            .reap_bridges
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         script.push_str(&format!(
-            r#"function FxKeep([string]$what, [string]$why) {{ FxOut ("FERRYX_DRAIN_KEPT`t" + $what + "`t" + $why) }}
+            r#"$fxPlannedBridges = @({planned_bridges})
+function FxKeep([string]$what, [string]$why) {{ FxOut ("FERRYX_DRAIN_KEPT`t" + $what + "`t" + $why) }}
 function FxKeepPairs([string[]]$pairs, [string]$why) {{ for ($i = 0; $i -lt $pairs.Length; $i += 2) {{ FxKeep $pairs[$i] $why }} }}
 function FxJailed([string]$base, [string[]]$parts) {{
   $b = [IO.Path]::GetFullPath((Join-Path $fx $base)); $p = $b
@@ -720,6 +850,24 @@ function FxDeleteTree([string]$dir) {{
     }}
   }}
   [IO.Directory]::Delete($dir)
+}}
+function FxReapBridge([int]$id) {{
+  if (-not (FxBridgeAlive $id)) {{ return }}
+  $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue
+  if ($proc -and ([string]$proc.CommandLine) -match '--root"?\s+"?([^"\s]+)"?') {{
+    $rdir = $Matches[1]
+    $ep = FxEp $rdir
+    if ($ep -and $ep.pid -and (FxAlive ([int]$ep.pid))) {{ return }}
+  }}
+  try {{ Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }} catch {{}}
+  $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) {{ [void]$p.WaitForExit(2000) }}
+  if (-not (FxBridgeAlive $id)) {{ FxOut ("FERRYX_DRAIN_STOPPED`t" + $id + "`tsigterm") }}
+}}
+function FxReapBridgesFor([string]$re) {{
+  foreach ($bp in $fxPlannedBridges) {{
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$bp" -ErrorAction SilentlyContinue
+    if ($proc -and (FxBridgeAlive $bp) -and ([string]$proc.CommandLine) -match $re) {{ FxReapBridge $bp }}
+  }}
 }}
 function FxRemoveRoot([string]$root, [string]$re) {{
   if (-not [IO.Directory]::Exists($root) -and -not [IO.File]::Exists($root)) {{ return }}
@@ -742,7 +890,7 @@ function FxRetire([int]$id, [string[]]$pairs) {{
     if (FxAlive $id) {{ FxKeepPairs $pairs 'its helper did not exit after retire'; return }}
     FxOut ("FERRYX_DRAIN_STOPPED`t" + $id + "`tretire")
   }}
-  for ($i = 0; $i -lt $pairs.Length; $i += 2) {{ FxRemoveRoot $pairs[$i] $pairs[$i + 1] }}
+  for ($i = 0; $i -lt $pairs.Length; $i += 2) {{ FxReapBridgesFor $pairs[$i + 1]; FxRemoveRoot $pairs[$i] $pairs[$i + 1] }}
 }}
 function FxRemoveVersion([string]$tag, [string]$re) {{
   $rt = Join-Path (Join-Path $fx 'r') $tag; $vt = Join-Path (Join-Path $fx 'versions') $tag
@@ -754,6 +902,7 @@ function FxRemoveVersion([string]$tag, [string]$re) {{
   if ([IO.Directory]::Exists($rt) -and -not (FxLinked $rt)) {{ try {{ [IO.Directory]::Delete($rt) }} catch {{}} }}
 }}
 "#,
+            planned_bridges = planned_bridges,
             unpublished = UNPUBLISHED,
             occupied = OCCUPIED,
             not_jailed = NOT_JAILED,
@@ -769,6 +918,9 @@ function FxRemoveVersion([string]$tag, [string]$re) {{
         for (pid, roots) in &plan.retire {
             let pairs: Vec<String> = roots.iter().map(pair).collect();
             script.push_str(&format!("FxRetire {pid} @({})\n", pairs.join(", ")));
+        }
+        for pid in &plan.reap_bridges {
+            script.push_str(&format!("FxReapBridge {pid}\n"));
         }
         for id in &plan.remove {
             script.push_str(&format!(
