@@ -864,4 +864,73 @@ describe("SystemResourcesDialog placement metrics", () => {
     const customCard = screen.getAllByTestId("resource-machine").find((el) => el.getAttribute("aria-label") === "Custom Name")!;
     expect(within(customCard).getByTestId("resource-machine-aliases")).toHaveTextContent("work-box");
   });
+
+  it("keeps surviving SSH samples intact without redialing when unrelated paired/local identities update", async () => {
+    let resolveLocal!: (value: HostResourceSnapshot) => void;
+    fetchSystemResources.mockReturnValue(
+      new Promise<HostResourceSnapshot>((resolve) => {
+        resolveLocal = resolve;
+      }),
+    );
+    withHosts([pairedHost("h-box", "bb0cbcf0d1d3")]);
+    listSshHosts.mockResolvedValue([
+      { id: "ssh-omarchy", label: "omarchy", hostname: "100.91.254.71", source: "config", authMethod: "agent" },
+      { id: "ssh-box", label: "instabox", hostname: "100.95.52.109", source: "config", authMethod: "agent" },
+    ]);
+    let resolvePaired!: (value: PairedResourceResult) => void;
+    fetchPairedResources.mockReturnValue(
+      new Promise<PairedResourceResult>((resolve) => {
+        resolvePaired = resolve;
+      }),
+    );
+    fetchSshResources.mockImplementation(async (host: { id: string }) => {
+      if (host.id === "ssh-omarchy") {
+        return {
+          status: "sampled",
+          snapshot: {
+            ...snapshot,
+            platform: "posix",
+            sessions: [],
+            topProcesses: [{ pid: 88, name: "cargo", cpuPercent: 45.0, residentBytes: 512 * 1024 ** 2 }],
+          },
+        };
+      }
+      return { status: "unreachable" };
+    });
+
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} />);
+
+    // Wait for omarchy SSH sample to arrive before local/paired snapshots settle.
+    await waitFor(() => {
+      const omarchyCard = screen
+        .getAllByTestId("resource-machine")
+        .find((el) => el.getAttribute("aria-label") === "omarchy");
+      expect(omarchyCard).toBeDefined();
+      expect(within(omarchyCard!).getByTestId("resource-top-processes")).toHaveTextContent("cargo");
+    });
+    const omarchyCallsBefore = fetchSshResources.mock.calls.filter(([h]) => h.id === "ssh-omarchy").length;
+    expect(omarchyCallsBefore).toBe(1);
+
+    // Local and paired snapshots now settle, merging ssh-box into h-box.
+    act(() => {
+      resolveLocal({ ...snapshot, hostAddresses: ["100.78.73.127"], hostName: "my-mac" });
+      resolvePaired({
+        status: "sampled",
+        snapshot: { ...snapshot, sessions: [], hostAddresses: ["100.95.52.109"] },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        screen.getAllByTestId("resource-machine").map((el) => el.getAttribute("aria-label")),
+      ).toEqual(["This machine", "bb0cbcf0d1d3", "omarchy"]),
+    );
+
+    // Surviving omarchy card must keep its sampled top processes and must NOT be redialed.
+    const omarchyCard = screen
+      .getAllByTestId("resource-machine")
+      .find((el) => el.getAttribute("aria-label") === "omarchy")!;
+    expect(within(omarchyCard).getByTestId("resource-top-processes")).toHaveTextContent("cargo");
+    expect(fetchSshResources.mock.calls.filter(([h]) => h.id === "ssh-omarchy")).toHaveLength(1);
+  });
 });

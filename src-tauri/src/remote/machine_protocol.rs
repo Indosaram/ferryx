@@ -16,6 +16,10 @@ pub const SUPERVISOR_READ_JSON_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const FILE_READ_CHUNK_MAX_BYTES: u32 = 256 * 1024;
 /// Response cap for one file-read chunk: base64 of [FILE_READ_CHUNK_MAX_BYTES] plus envelope.
 pub const FILE_READ_JSON_MAX_BYTES: usize = 512 * 1024;
+/// Response cap for one host resource sample (`GET /api/v1/resources`). Each active terminal
+/// session can carry up to 12 process rows alongside the host-wide top processes, so busy paired
+/// hosts with dozens of sessions easily outgrow [MACHINE_JSON_MAX_BYTES].
+pub const RESOURCES_JSON_MAX_BYTES: usize = 512 * 1024;
 /// Raw bytes one paired file-write chunk may carry. Base64 plus the JSON envelope of a longest
 /// legal path stays under the relay's 64 KiB forwarded-body cap.
 pub const FILE_WRITE_CHUNK_MAX_BYTES: u32 = 32 * 1024;

@@ -30,6 +30,8 @@ import {
   resolveBinding,
   routeNativeBrowserModeShortcut,
   NATIVE_BROWSER_MODE_SWALLOW,
+  formatBindingAccelerator,
+  shortcutAccelerator,
   shortcutAliasesLabels,
   shortcutLabel,
   useShortcuts,
@@ -1110,6 +1112,17 @@ describe("macOS platform detection", () => {
     expect(
       withPlatformSignals(MAC_PLATFORM, MAC_USER_AGENT, undefined, () => shortcutLabel("tab.newTerminal")),
     ).toBe("⌘T");
+  });
+
+  it("formats native menu accelerators in Tauri syntax and omits unbound shortcuts", () => {
+    expect(shortcutAccelerator("tab.newTerminal", true)).toBe("CmdOrCtrl+T");
+    expect(shortcutAccelerator("tab.newChat", true)).toBe("CmdOrCtrl+Alt+T");
+    expect(shortcutAccelerator("tab.newBrowser", true)).toBe("CmdOrCtrl+Shift+B");
+    expect(shortcutAccelerator("tab.newTerminal", false)).toBe("CmdOrCtrl+T");
+    expect(shortcutAccelerator("tab.newTerminal", true, { "tab.newTerminal": null })).toBeUndefined();
+    expect(formatBindingAccelerator({ key: ",", mod: true }, true)).toBe("CmdOrCtrl+Comma");
+    expect(formatBindingAccelerator({ key: " ", mod: true, shift: true }, true)).toBe("CmdOrCtrl+Shift+Space");
+    expect(formatBindingAccelerator({ key: "" }, true)).toBeUndefined();
   });
 });
 

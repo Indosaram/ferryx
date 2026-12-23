@@ -255,18 +255,59 @@ impl CatalogStore {
     }
 }
 
+struct PathProcessGuard {
+    key: PathBuf,
+}
+
+impl PathProcessGuard {
+    fn locks() -> &'static (
+        std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+        std::sync::Condvar,
+    ) {
+        static LOCKS: std::sync::OnceLock<(
+            std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+            std::sync::Condvar,
+        )> = std::sync::OnceLock::new();
+        LOCKS.get_or_init(|| {
+            (
+                std::sync::Mutex::new(std::collections::HashSet::new()),
+                std::sync::Condvar::new(),
+            )
+        })
+    }
+
+    fn acquire(key: PathBuf) -> Self {
+        let (mutex, cvar) = Self::locks();
+        let mut active = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !active.insert(key.clone()) {
+            active = cvar
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        Self { key }
+    }
+}
+
+impl Drop for PathProcessGuard {
+    fn drop(&mut self) {
+        let (mutex, cvar) = Self::locks();
+        let mut active = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(&self.key);
+        cvar.notify_all();
+    }
+}
+
 struct CatalogLock {
-    _process: std::sync::MutexGuard<'static, ()>,
-    #[cfg(unix)]
     file: std::fs::File,
+    _process: PathProcessGuard,
 }
 
 impl CatalogLock {
-    fn acquire(catalog_path: &Path) -> Result<Self, IpcError> {
-        static IN_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let process = IN_PROCESS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn lock_path_for(catalog_path: &Path) -> Result<(PathBuf, PathBuf), IpcError> {
         let parent = catalog_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -283,57 +324,58 @@ impl CatalogLock {
             )
         })?;
         let _ = restrict(parent, 0o700);
+        let lock_name = catalog_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| format!(".{name}.lock"))
+            .unwrap_or_else(|| ".cloud-hosts.json.lock".to_string());
+        let lock_path = parent.join(&lock_name);
+        let canonical_key = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(lock_name);
+        Ok((lock_path, canonical_key))
+    }
+
+    fn acquire(catalog_path: &Path) -> Result<Self, IpcError> {
+        let (lock_path, canonical_key) = Self::lock_path_for(catalog_path)?;
+        let process = PathProcessGuard::acquire(canonical_key);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt as _;
-            use std::os::unix::io::AsRawFd as _;
-            let lock_name = catalog_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| format!(".{name}.lock"))
-                .unwrap_or_else(|| ".cloud-hosts.json.lock".to_string());
-            let lock_path = parent.join(lock_name);
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .mode(0o600)
-                .open(&lock_path)
-                .map_err(|error| {
-                    IpcError::new(
-                        IpcErrorCode::IoError,
-                        format!("cannot open catalog lock {}: {error}", lock_path.display()),
-                    )
-                })?;
-            loop {
-                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                    break;
-                }
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
+            options.mode(0o600);
+        }
+        let file = options.open(&lock_path).map_err(|error| {
+            IpcError::new(
+                IpcErrorCode::IoError,
+                format!("cannot open catalog lock {}: {error}", lock_path.display()),
+            )
+        })?;
+        let _ = restrict(&lock_path, 0o600);
+        loop {
+            match file.lock() {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
                     return Err(IpcError::new(
                         IpcErrorCode::IoError,
                         format!("cannot lock catalog {}: {error}", lock_path.display()),
                     ));
                 }
             }
-            Ok(Self {
-                _process: process,
-                file,
-            })
         }
-        #[cfg(not(unix))]
-        {
-            Ok(Self { _process: process })
-        }
+        Ok(Self {
+            file,
+            _process: process,
+        })
     }
 }
 
-#[cfg(unix)]
 impl Drop for CatalogLock {
     fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd as _;
-        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        let _ = self.file.unlock();
     }
 }
 
@@ -715,6 +757,38 @@ mod tests {
             16,
             "concurrent catalog updates must never drop each other's rows"
         );
+    }
+
+    #[test]
+    fn catalog_lock_holds_os_file_lock_and_allows_distinct_paths_in_parallel() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let path_a = dir_a.path().join("cloud-hosts.json");
+        let path_b = dir_b.path().join("cloud-hosts.json");
+
+        let lock_a = CatalogLock::acquire(&path_a).expect("acquire lock a");
+        let lock_b = CatalogLock::acquire(&path_b).expect("distinct catalog path must not block");
+
+        let probe_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir_a.path().join(".cloud-hosts.json.lock"))
+            .expect("open lock file a");
+        assert!(
+            matches!(
+                probe_file.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ),
+            "second independent handle must observe OS exclusive lock while CatalogLock is held"
+        );
+
+        drop(lock_a);
+        drop(lock_b);
+
+        probe_file
+            .try_lock()
+            .expect("lock must be released after CatalogLock drops");
+        let _ = probe_file.unlock();
     }
 
     fn mode_of(path: &Path) -> u32 {

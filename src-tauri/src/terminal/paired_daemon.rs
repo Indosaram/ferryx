@@ -17,7 +17,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
-#[cfg(feature = "local-split-qa")]
 use {crate::paired_host::secure_http::PairedStream, tokio_tungstenite::MaybeTlsStream};
 type Result<T> = std::result::Result<T, ClientError>;
 /// Bound on one relay->direct upgrade. Input queued in the owner mailbox while
@@ -81,6 +80,15 @@ pub struct Transport {
     pub(crate) direct_epoch: Option<u64>,
     /// Host-scoped pid the host reported for the attached session.
     pub(crate) remote_pid: Option<crate::ssh::bridge::RemotePid>,
+}
+
+impl Transport {
+    pub(crate) fn is_mux(&self) -> bool {
+        matches!(
+            self.socket.get_ref(),
+            MaybeTlsStream::Plain(PairedStream::Mux(_))
+        )
+    }
 }
 /// Live identity of a paired proxy as its owner actor last observed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +192,7 @@ pub struct PairedRouteReceipt {
     pub after_sequence: Option<Epoch>,
 }
 impl Proxy {
-    pub fn new(descriptor: Descriptor, hub: Arc<TerminalOutputHub>) -> Result<Self> {
+    pub fn new(mut descriptor: Descriptor, hub: Arc<TerminalOutputHub>) -> Result<Self> {
         let id = m::proxy_backend_id(&descriptor.host_id, &descriptor.target)
             .map_err(|_| error("INVALID_REQUEST"))?;
         // R4-N3: live-transport ownership is fenced separately from the retained
@@ -198,6 +206,9 @@ impl Proxy {
         // the old broadcast sender.
         if !hub.has_session(&id) {
             hub.register_session(&id);
+            // The stored cursor is only meaningful next to the output it continues. A new hub (a
+            // replaced daemon) holds none, so the host must send its history from the start.
+            descriptor.after_sequence = None;
         }
         Ok(Self {
             id,
@@ -363,7 +374,9 @@ impl Proxy {
         .map_err(|_| error("TIMEOUT"))
         .and_then(|attached| attached);
         if let (Err(failure), Some(epoch)) = (&result, direct) {
-            if crate::paired_host::direct_client::is_transport_failure(failure) {
+            if crate::paired_host::direct_client::is_transport_failure(failure)
+                && !crate::paired_host::relay_mux::is_direct_live(&self.descriptor.host_id)
+            {
                 routes.mark_disconnected(
                     &self.descriptor.host_id,
                     epoch,
@@ -386,7 +399,11 @@ impl Proxy {
         self.recovery = Some(service.clone());
         let mut transport = client.attach_terminal(service, &self.descriptor).await?;
         let Message::Text(text) = transport.receive().await? else {
-            return Err(invalid_response(&self.id, "attach_non_text_frame", "<non-text>"));
+            return Err(invalid_response(
+                &self.id,
+                "attach_non_text_frame",
+                "<non-text>",
+            ));
         };
         if let Ok(m::Control::Error { error: rejection }) = serde_json::from_str(&text) {
             return Err(ClientError {
@@ -506,7 +523,9 @@ impl Proxy {
         .map_err(|_| error("TIMEOUT"))
         .and_then(|attached| attached);
         if let Err(failure) = &result {
-            if crate::paired_host::direct_client::is_transport_failure(failure) {
+            if crate::paired_host::direct_client::is_transport_failure(failure)
+                && !crate::paired_host::relay_mux::is_direct_live(&self.descriptor.host_id)
+            {
                 routes.mark_disconnected(
                     &self.descriptor.host_id,
                     epoch,
@@ -523,17 +542,25 @@ impl Proxy {
     #[cfg(feature = "local-split-qa")]
     pub(crate) fn qa_route_receipt(&self) -> std::result::Result<PairedRouteReceipt, &'static str> {
         let transport = self.transport.as_ref().ok_or("OWNER_UNAVAILABLE")?;
-        let peer = match transport.socket.get_ref() {
-            MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket.peer_addr(),
+        let loopback = match transport.socket.get_ref() {
+            MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket
+                .peer_addr()
+                .map_err(|_| "OWNER_UNAVAILABLE")?
+                .ip()
+                .is_loopback(),
+            MaybeTlsStream::Plain(PairedStream::Mux(_)) if transport.direct_epoch.is_some() => true,
             MaybeTlsStream::Rustls(socket) => match &socket.get_ref().0 {
-                PairedStream::Net(socket) => socket.peer_addr(),
+                PairedStream::Net(socket) => socket
+                    .peer_addr()
+                    .map_err(|_| "OWNER_UNAVAILABLE")?
+                    .ip()
+                    .is_loopback(),
                 PairedStream::Tunnel(_) | PairedStream::Mux(_) => {
                     return Err("QA_LOOPBACK_REQUIRED")
                 }
             },
             _ => return Err("QA_LOOPBACK_REQUIRED"),
-        }
-        .map_err(|_| "OWNER_UNAVAILABLE")?;
+        };
         Ok(PairedRouteReceipt {
             selected: if transport.direct_epoch.is_some() {
                 "direct"
@@ -545,7 +572,7 @@ impl Proxy {
             target: self.descriptor.target.clone(),
             generation: self.controller,
             direct_epoch: transport.direct_epoch,
-            loopback: peer.ip().is_loopback(),
+            loopback,
             after_sequence: self.descriptor.after_sequence,
         })
     }
@@ -596,11 +623,12 @@ impl Proxy {
             .await;
         if let Err(failure) = &result {
             let direct = self.transport.as_ref().and_then(|t| t.direct_epoch);
+            let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
             self.transport = None;
             self.controller = None;
             // The failed message is never resent; recovery only restores the
             // stream so the owner loop keeps receiving under a new generation.
-            self.retire_direct_loss(direct, failure);
+            self.retire_direct_loss(direct, is_mux, failure);
         }
         result
     }
@@ -608,11 +636,16 @@ impl Proxy {
     /// reattach from the retained cursor (the path manager now picks the relay or
     /// a newer direct route). Never CreateSession, never replays input, never
     /// resets the hub. Relay loss, remote exit and host answers keep old semantics.
-    fn retire_direct_loss(&mut self, direct: Option<u64>, failure: &ClientError) {
+    /// When the terminal rides FXMUX1, a single logical channel closing does not
+    /// imply the shared QUIC direct link is dead while the direct mux stays live.
+    fn retire_direct_loss(&mut self, direct: Option<u64>, is_mux: bool, failure: &ClientError) {
         let Some(epoch) = direct else {
             return;
         };
         if self.exited || !crate::paired_host::direct_client::is_transport_failure(failure) {
+            return;
+        }
+        if is_mux && crate::paired_host::relay_mux::is_direct_live(&self.descriptor.host_id) {
             return;
         }
         crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
@@ -759,11 +792,12 @@ impl Proxy {
     /// Lifecycle JSON is returned to the owner and never rendered as PTY bytes.
     pub async fn receive(&mut self) -> Result<Option<serde_json::Value>> {
         let direct = self.transport.as_ref().and_then(|t| t.direct_epoch);
+        let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
         let result = self.receive_inner().await;
         if let Err(failure) = &result {
             self.transport = None;
             self.controller = None;
-            self.retire_direct_loss(direct, failure);
+            self.retire_direct_loss(direct, is_mux, failure);
         }
         result
     }
@@ -780,7 +814,11 @@ impl Proxy {
                     .map_err(|_| invalid_response(&self.id, "binary_frame_decode", "<binary>"))?;
                 if let Metadata::History { last, .. } = frame.metadata {
                     let Some(backfill) = self.backfill.as_mut() else {
-                        return Err(invalid_response(&self.id, "unexpected_history_frame", "<history>"));
+                        return Err(invalid_response(
+                            &self.id,
+                            "unexpected_history_frame",
+                            "<history>",
+                        ));
                     };
                     backfill.append(false, frame.terminal_bytes);
                     if last {
@@ -843,7 +881,9 @@ impl Proxy {
                         if sid != Some(self.descriptor.target.session_id.as_str()) {
                             return Err(error("PAIRED_HOST_WRONG_MACHINE"));
                         }
-                        if let Some(mid) = target.get("machineId").and_then(serde_json::Value::as_str) {
+                        if let Some(mid) =
+                            target.get("machineId").and_then(serde_json::Value::as_str)
+                        {
                             if mid != self.descriptor.target.machine_id {
                                 return Err(error("PAIRED_HOST_WRONG_MACHINE"));
                             }
@@ -854,8 +894,12 @@ impl Proxy {
                         if backend_sid == Some(self.descriptor.target.session_id.as_str()) {
                             let expected_epoch = self.descriptor.target.daemon_epoch.0;
                             let epoch_ok = match target.get("daemonEpoch") {
-                                Some(serde_json::Value::String(s)) => s == &expected_epoch.to_string(),
-                                Some(serde_json::Value::Number(n)) => n.as_u64() == Some(expected_epoch),
+                                Some(serde_json::Value::String(s)) => {
+                                    s == &expected_epoch.to_string()
+                                }
+                                Some(serde_json::Value::Number(n)) => {
+                                    n.as_u64() == Some(expected_epoch)
+                                }
                                 _ => false,
                             };
                             if !epoch_ok {
@@ -881,6 +925,9 @@ impl Proxy {
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));
                     }
+                }
+                if value["type"].as_str() == Some("pong") {
+                    return Ok(None);
                 }
                 if matches!(value["type"].as_str(), Some("exit")) {
                     let m::Control::Exit { target, exit } =
@@ -931,10 +978,15 @@ impl Proxy {
                         return Err(error("HOST_UNAVAILABLE"));
                     }
                     let m::Control::Status { target, status } =
-                        serde_json::from_value(value.clone())
-                            .map_err(|_| invalid_response(&self.id, "status_decode_failed", &text))?
+                        serde_json::from_value(value.clone()).map_err(|_| {
+                            invalid_response(&self.id, "status_decode_failed", &text)
+                        })?
                     else {
-                        return Err(invalid_response(&self.id, "status_unexpected_variant", &text));
+                        return Err(invalid_response(
+                            &self.id,
+                            "status_unexpected_variant",
+                            &text,
+                        ));
                     };
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));

@@ -215,4 +215,22 @@ describe("groupMachines", () => {
       { key: "ssh:ssh-omarchy", paired: null, aliases: ["ssh-omarchy"], stale: false },
     ]);
   });
+
+  it("does not merge a custom-port SSH target into a paired host by IP alone", () => {
+    const groups = groupMachines(
+      [paired("host-box", "bb0cbcf0d1d3")],
+      [
+        ssh("ssh-host", "instabox", "100.95.52.109"),
+        ssh("ssh-container", "dev-container", "100.95.52.109", { port: 2222 }),
+      ],
+      {
+        nowMs: NOW_MS,
+        pairedAddressesByHostId: new Map([["host-box", ["100.95.52.109"]]]),
+      },
+    );
+    expect(shape(groups)).toEqual([
+      { key: "host-box", paired: "host-box", aliases: ["ssh-host"], stale: false },
+      { key: "ssh:ssh-container", paired: null, aliases: ["ssh-container"], stale: false },
+    ]);
+  });
 });

@@ -35,6 +35,7 @@ fn probe_script(platform: RemotePlatform, marker: &str) -> String {
     match platform {
         RemotePlatform::Posix => format!(
             concat!(
+                "LC_ALL=C; export LC_ALL; ",
                 "cpu=$( {{ getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null; }} | head -n1 ); \
                  load=$( awk '{{print $1}}' /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null | awk '{{print $2}}' 2>/dev/null ); ",
                 "mem_total=$( {{ awk '/^MemTotal:/ {{print $2*1024; exit}}' /proc/meminfo 2>/dev/null || \
@@ -48,7 +49,29 @@ fn probe_script(platform: RemotePlatform, marker: &str) -> String {
                      awk '{{if ($1 != \"\") printf \"%.0f\", $1*1048576}}'; }} | head -n1 ); ",
                 "procs=$( ps -A 2>/dev/null | wc -l | tr -d ' ' ); ",
                 "disk=$( df -kP . 2>/dev/null | awk 'NR==2 {{print $2*1024\" \"$4*1024}}' ); ",
-                "top_procs=$( ps -axo pid=,pcpu=,rss=,comm= 2>/dev/null | sort -k3,3nr | head -n 12 ); ",
+                "top_procs=$( ps -axo pid=,pcpu=,rss=,comm= 2>/dev/null | awk '\
+                 NF >= 4 {{ n++; line[n]=$0; pid[n]=$1; cpu[n]=$2+0; rss[n]=$3+0 }} \
+                 END {{ \
+                   out=0; \
+                   for (k=1; k<=6; k++) {{ \
+                     best=0; \
+                     for (i=1; i<=n; i++) {{ \
+                       if (used[pid[i]] || cpu[i] < 0.5) continue; \
+                       if (!best || cpu[i] > cpu[best] || (cpu[i] == cpu[best] && rss[i] > rss[best])) best=i; \
+                     }} \
+                     if (!best) break; \
+                     used[pid[best]]=1; print line[best]; out++; \
+                   }} \
+                   while (out < 12) {{ \
+                     best=0; \
+                     for (i=1; i<=n; i++) {{ \
+                       if (used[pid[i]]) continue; \
+                       if (!best || rss[i] > rss[best] || (rss[i] == rss[best] && cpu[i] > cpu[best])) best=i; \
+                     }} \
+                     if (!best) break; \
+                     used[pid[best]]=1; print line[best]; out++; \
+                   }} \
+                 }}' ); ",
                 "printf '{}\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' \
                  \"$cpu\" \"$load\" \"$mem_total\" \"$mem_avail\" \"$swap_total\" \"$swap_used\" \"$procs\" \"$disk\" \"posix\" \"$top_procs\""
             ),
@@ -64,14 +87,15 @@ fn probe_script(platform: RemotePlatform, marker: &str) -> String {
                      $page=(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop | Measure-Object -Property AllocatedBaseSize -Sum).Sum;
                      if ($null -ne $page) {{ $st=[string]([double]$page*1048576) }}
                  }} catch {{}}; ",
-                "try {{ $pc=[string](@(Get-Process).Count) }} catch {{}}; ",
+                "try {{
+                     $procs=@(Get-Process -ErrorAction Stop);
+                     $pc=[string]$procs.Count;
+                     $tp=(($procs | Sort-Object WorkingSet64 -Descending | Select-Object -First 12 | ForEach-Object {{ \"$($_.Id) $($_.WorkingSet64) $($_.ProcessName)\" }}) -join \"`n\")
+                 }} catch {{}}; ",
                 "try {{
                      $d=Get-CimInstance Win32_LogicalDisk -Filter \"DriveType=3\" -ErrorAction Stop |
                         Sort-Object -Property FreeSpace -Descending | Select-Object -First 1;
                      if ($d) {{ $disk=('' + [math]::Round($d.Size) + ' ' + [math]::Round($d.FreeSpace)) }}
-                 }} catch {{}}; ",
-                "try {{
-                     $tp=((Get-Process -ErrorAction Stop | Sort-Object WorkingSet64 -Descending | Select-Object -First 12 | ForEach-Object {{ \"$($_.Id) $($_.WorkingSet64) $($_.ProcessName)\" }}) -join \"`n\")
                  }} catch {{}}; ",
                 "[Console]::Write(('{}',$cpu,$load,$mt,$ma,$st,$su,$pc,$disk,'windows',$tp,'' -join [char]0))"
             ),
@@ -441,6 +465,7 @@ mod tests {
     #[test]
     fn the_posix_script_emits_the_marker_and_every_field() {
         let script = probe_script(RemotePlatform::Posix, "MARKER_X");
+        assert!(script.contains("LC_ALL=C; export LC_ALL;"));
         assert!(script.contains("MARKER_X"));
         assert!(script.contains(
             "\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000"
@@ -448,6 +473,28 @@ mod tests {
         assert!(script.contains("getconf _NPROCESSORS_ONLN"));
         assert!(script.contains("/proc/meminfo"));
         assert!(script.contains("hw.memsize"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_probe_script_executes_and_keeps_busy_cpu_workers() {
+        let script = probe_script(RemotePlatform::Posix, "MARKER_LIVE");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("sh executes probe script");
+        assert!(
+            output.status.success(),
+            "probe exited with {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let fields =
+            parse_fields(&output.stdout, "MARKER_LIVE", FIELD_COUNT).expect("probe output parses");
+        let snap = snapshot_from_fields(RemotePlatform::Posix, &fields);
+        assert!(snap.cpu_count >= 1);
+        assert!(!snap.top_processes.is_empty());
+        assert!(snap.top_processes.len() <= MAX_SSH_TOP_PROCESSES);
     }
 
     #[test]

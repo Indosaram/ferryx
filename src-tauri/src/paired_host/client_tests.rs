@@ -1406,6 +1406,28 @@ fn file_read_routes_to_its_own_capability_without_journal() {
 }
 
 #[test]
+fn resources_routes_allow_multi_session_process_snapshots_past_default_json_cap() {
+    let direct = Operation::Resources.route().expect("resources route");
+    assert_eq!(direct.response_limit, m::RESOURCES_JSON_MAX_BYTES);
+    assert!(direct.response_limit > m::MACHINE_JSON_MAX_BYTES);
+
+    let via_agent_control = Operation::AgentControl {
+        op: crate::agent_control::AgentControlOp::HostResources(
+            crate::agent_control::HostResourcesPayload {
+                request_id: "req-resources".into(),
+            },
+        ),
+        fence: None,
+    }
+    .route()
+    .expect("host resources agent-control route");
+    assert_eq!(
+        via_agent_control.response_limit,
+        m::RESOURCES_JSON_MAX_BYTES
+    );
+}
+
+#[test]
 fn file_write_routes_to_its_own_capability_without_journal() {
     let operation = Operation::FileWrite {
         request: m::FileWriteRequest {

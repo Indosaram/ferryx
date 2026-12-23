@@ -233,7 +233,7 @@ fn resolve_agent_icon(agent: &str) -> Option<&'static [u8]> {
         "opencode" => Some(include_bytes!(
             "../../resources/agent-menu-icons/opencode.png"
         )),
-        "omo" => Some(include_bytes!("../../resources/agent-menu-icons/omo.png")),
+        "omo" | "maho" => Some(include_bytes!("../../resources/agent-menu-icons/omo.png")),
         "cursor" | "cursor-agent" => Some(include_bytes!(
             "../../resources/agent-menu-icons/cursor.png"
         )),
@@ -252,9 +252,26 @@ fn resolve_agent_icon(agent: &str) -> Option<&'static [u8]> {
     }
 }
 
+fn resolve_ui_menu_icon(icon: &str) -> Option<&'static [u8]> {
+    match icon.trim().to_ascii_lowercase().as_str() {
+        "terminal" => Some(include_bytes!("../../resources/menu-icons/terminal.png")),
+        "chat" => Some(include_bytes!("../../resources/menu-icons/chat.png")),
+        "browser" => Some(include_bytes!("../../resources/menu-icons/browser.png")),
+        "browser-private" => Some(include_bytes!(
+            "../../resources/menu-icons/browser-private.png"
+        )),
+        "menu-settings" => Some(include_bytes!("../../resources/menu-icons/settings.png")),
+        _ => None,
+    }
+}
+
 fn resolve_custom_icon(icon: &str) -> tauri::Result<Option<tauri::image::Image<'static>>> {
-    let agent = icon.strip_prefix("agent:").unwrap_or(icon);
-    resolve_agent_icon(agent)
+    let bytes = if let Some(agent) = icon.strip_prefix("agent:") {
+        resolve_agent_icon(agent)
+    } else {
+        resolve_ui_menu_icon(icon).or_else(|| resolve_agent_icon(icon))
+    };
+    bytes
         .map(|bytes| tauri::image::Image::from_bytes(bytes).map(|image| image.to_owned()))
         .transpose()
 }
@@ -495,6 +512,7 @@ mod tests {
             "antigravity-cli",
             "opencode",
             "omo",
+            "maho",
             "cursor",
             "cursor-agent",
             "aider",
@@ -520,6 +538,26 @@ mod tests {
             .expect("Claude icon resolves");
         assert_eq!(image.width(), 36);
         assert_eq!(image.height(), 36);
+
+        let maho = resolve_custom_icon("agent:maho")
+            .expect("maho icon decodes")
+            .expect("Maho icon resolves");
+        assert_eq!(maho.width(), 36);
+        assert_eq!(maho.height(), 36);
+
+        for ui_icon in [
+            "terminal",
+            "chat",
+            "browser",
+            "browser-private",
+            "menu-settings",
+        ] {
+            let decoded = resolve_custom_icon(ui_icon)
+                .expect("ui menu icon decodes")
+                .unwrap_or_else(|| panic!("missing ui menu icon for {ui_icon}"));
+            assert_eq!(decoded.width(), 36);
+            assert_eq!(decoded.height(), 36);
+        }
     }
 
     #[test]

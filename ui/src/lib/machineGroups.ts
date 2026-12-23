@@ -98,7 +98,7 @@ function sshAddressKey(host: SshHost): string | null {
 }
 
 export function resolveSshHostToPairedHost(
-  hosts: readonly SidebarHost[],
+  hosts: readonly (SidebarHost & { readonly port?: number | null })[],
   remoteState: RemoteHostState,
   options?: ResolveSshHostOptions,
 ): Map<string, string> {
@@ -123,24 +123,31 @@ export function resolveSshHostToPairedHost(
       paired.displayName ?? paired.name,
       options?.pairedHostNamesByHostId?.get(paired.hostId),
     ].filter((name): name is string => Boolean(name && normalizeMachineToken(name)));
-    const matchedHostnames = new Set<string>(originIps);
+    // IP-only matching applies only to default-port (22) SSH entries so a container/VM tunnel
+    // listening on a custom port of a paired host is never merged into the host by IP alone.
+    const matchedAddresses = new Set<string>(
+      [...originIps].map((ip) => `${ip}:${DEFAULT_SSH_PORT}`),
+    );
 
     for (const ssh of hosts) {
       if (ssh.disabled) continue;
       const hostIp = (ssh.hostname ?? "").trim().toLowerCase();
       if (!hostIp) continue;
+      const port = ssh.port ?? DEFAULT_SSH_PORT;
       const matchesName = wantedNames.some(
         (wanted) => machineNamesMatch(wanted, ssh.label ?? "") || machineNamesMatch(wanted, hostIp),
       );
-      if (originIps.has(hostIp) || matchesName) {
-        matchedHostnames.add(hostIp);
+      if ((port === DEFAULT_SSH_PORT && originIps.has(hostIp)) || matchesName) {
+        matchedAddresses.add(`${hostIp}:${port}`);
       }
     }
 
     for (const ssh of hosts) {
       if (ssh.disabled) continue;
       const hostIp = (ssh.hostname ?? "").trim().toLowerCase();
-      if (hostIp && matchedHostnames.has(hostIp) && !map.has(ssh.id)) {
+      if (!hostIp) continue;
+      const port = ssh.port ?? DEFAULT_SSH_PORT;
+      if (matchedAddresses.has(`${hostIp}:${port}`) && !map.has(ssh.id)) {
         map.set(ssh.id, paired.hostId);
       }
     }

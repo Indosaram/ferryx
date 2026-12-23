@@ -1214,6 +1214,9 @@ export function SystemResourcesDialog({
     }
     return map;
   }, [activeGroups]);
+  // Value-based key of SSH-only alias ids so unrelated paired/local identity updates never reset
+  // or redial surviving SSH machines.
+  const sshSampleKey = [...sshSampleGroupByAliasId.keys()].sort().join("\n");
   // Only non-stale paired machines are dialed; a stale machine's address would just be retried
   // into a void. Keyed by value for the same reason as hostKey.
   const pairedSampleKey = activeGroups
@@ -1360,60 +1363,108 @@ export function SystemResourcesDialog({
     };
   }, []);
 
+  const sshPollersRef = useRef<
+    Map<string, { cancel: () => void; pause: () => void; resume: () => void }>
+  >(new Map());
+
   useEffect(() => {
-    if (sshSampleGroupByAliasId.size === 0) return;
-    let cancelled = false;
-    const timers = new Map<string, number>();
-    const inFlight = new Set<string>();
+    const desiredIds = new Set(sshSampleKey ? sshSampleKey.split("\n") : []);
+    const pollers = sshPollersRef.current;
     const isHidden = () => typeof document !== "undefined" && document.hidden;
-    const clearAll = () => {
-      timers.forEach((timer) => window.clearTimeout(timer));
-      timers.clear();
-    };
-    // Every SSH-only group samples once, through its first alias's connection.
-    const sample = async (host: Pick<SshHost, "id">) => {
-      if (cancelled || inFlight.has(host.id) || isHidden()) return;
-      inFlight.add(host.id);
-      try {
-        const result = await fetchSshResources(host);
-        if (cancelled) return;
-        setSshResults((prev) => ({ ...prev, [host.id]: result }));
-        if (result.status === "sampled") {
-          setHistory((prev) => ({ ...prev, [`${SSH_KEY_PREFIX}${host.id}`]: appendHistory(prev[`${SSH_KEY_PREFIX}${host.id}`], result.snapshot) }));
+
+    // Cancel pollers for SSH aliases that disappeared (e.g. merged into a paired/local machine).
+    for (const [aliasId, poller] of pollers) {
+      if (!desiredIds.has(aliasId)) {
+        poller.cancel();
+        pollers.delete(aliasId);
+      }
+    }
+
+    // Prune stale SSH results without wiping surviving SSH machines.
+    setSshResults((prev) => {
+      let changed = false;
+      const next: Record<string, PairedResourceResult> = {};
+      for (const [aliasId, result] of Object.entries(prev)) {
+        if (desiredIds.has(aliasId)) next[aliasId] = result;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+
+    // Start independent pollers only for newly added SSH-only groups.
+    for (const aliasId of desiredIds) {
+      if (pollers.has(aliasId)) continue;
+      let cancelled = false;
+      let inFlight = false;
+      let timer: number | undefined;
+      const clearTimer = () => {
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          timer = undefined;
         }
-      } finally {
-        inFlight.delete(host.id);
-      }
-      if (cancelled || isHidden()) return;
-      const existing = timers.get(host.id);
-      if (existing !== undefined) window.clearTimeout(existing);
-      timers.set(
-        host.id,
-        window.setTimeout(() => {
-          timers.delete(host.id);
-          void sample(host);
-        }, SSH_RESOURCE_SAMPLE_INTERVAL_MS),
-      );
-    };
-    const onVisibilityChange = () => {
-      if (cancelled) return;
-      if (isHidden()) {
-        clearAll();
-        return;
-      }
-      sshSampleGroupByAliasId.forEach((_group, aliasId) => {
-        if (!timers.has(aliasId) && !inFlight.has(aliasId)) void sample({ id: aliasId });
+      };
+      const sample = async () => {
+        if (cancelled || inFlight || isHidden()) return;
+        inFlight = true;
+        try {
+          const result = await fetchSshResources({ id: aliasId });
+          if (cancelled) return;
+          setSshResults((prev) => ({ ...prev, [aliasId]: result }));
+          if (result.status === "sampled") {
+            setHistory((prev) => ({
+              ...prev,
+              [`${SSH_KEY_PREFIX}${aliasId}`]: appendHistory(
+                prev[`${SSH_KEY_PREFIX}${aliasId}`],
+                result.snapshot,
+              ),
+            }));
+          }
+        } finally {
+          inFlight = false;
+        }
+        if (cancelled || isHidden()) return;
+        clearTimer();
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          void sample();
+        }, SSH_RESOURCE_SAMPLE_INTERVAL_MS);
+      };
+      pollers.set(aliasId, {
+        cancel: () => {
+          cancelled = true;
+          clearTimer();
+        },
+        pause: clearTimer,
+        resume: () => {
+          if (!cancelled && timer === undefined && !inFlight) void sample();
+        },
       });
+      if (!isHidden()) void sample();
+    }
+  }, [sshSampleKey]);
+
+  useEffect(() => {
+    const pollers = sshPollersRef.current;
+    const isHidden = () => typeof document !== "undefined" && document.hidden;
+    const onVisibilityChange = () => {
+      if (isHidden()) {
+        pollers.forEach((poller) => poller.pause());
+      } else {
+        pollers.forEach((poller) => poller.resume());
+      }
     };
-    if (!isHidden()) sshSampleGroupByAliasId.forEach((_group, aliasId) => void sample({ id: aliasId }));
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
-      cancelled = true;
-      clearAll();
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      pollers.forEach((poller) => poller.cancel());
+      pollers.clear();
       setSshResults({});
     };
-  }, [sshSampleGroupByAliasId]);
+  }, []);
 
   const refreshAll = useCallback(() => {
     void refresh();
