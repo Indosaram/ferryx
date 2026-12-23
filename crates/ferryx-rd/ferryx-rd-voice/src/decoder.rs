@@ -327,6 +327,7 @@ impl VoiceDecoder {
             self.phase = Phase::Playing;
         }
         self.dry_run = 0;
+        self.collapse_pause();
         let target = self.jitter.target_frames();
         self.excess_run = if self.slots.len() > target {
             self.excess_run.saturating_add(1)
@@ -359,6 +360,26 @@ impl VoiceDecoder {
             self.talking = rms(out) >= SILENT_RMS;
         }
         played
+    }
+
+    /// On a clean link a talkspurt needs no margin beyond the target, so the
+    /// unsent ticks of the pause before it are skipped down to the depth a
+    /// prefetch leaves. Elsewhere the pause keeps one tick more, which is what
+    /// covers a late or lost packet. Runs before catch-up is judged: those
+    /// ticks are not backlog.
+    fn collapse_pause(&mut self) {
+        if !self.jitter.is_clean() || self.loss.permille() > 0 {
+            return;
+        }
+        if !first_packet(&self.slots).is_some_and(|(_, next)| next.starts_talkspurt()) {
+            return;
+        }
+        let target = self.jitter.target_frames();
+        while self.slots.len() >= target && matches!(self.slots.front(), Some(None)) {
+            self.pop_slot();
+            // Audio was skipped: ramp into what follows.
+            self.continuous = false;
+        }
     }
 
     /// The buffer is empty: the link stalled or is losing frames, or the
@@ -404,19 +425,11 @@ impl VoiceDecoder {
             return self.conceal_lost(out, seq);
         };
         if next.starts_talkspurt() {
-            // A DTX pause: skip its ticks down to the depth a prefetch leaves,
-            // one frame under the target until the next arrival. If that much
-            // is still buffered, the talkspurt is due now; waiting a tick would
-            // leave one frame standing for the whole talkspurt.
             let target = self.jitter.target_frames();
-            while self.slots.len() >= target && matches!(self.slots.front(), Some(None)) {
+            while self.slots.len() > target && matches!(self.slots.front(), Some(None)) {
                 self.pop_slot();
             }
-            return if self.slots.len() >= target {
-                self.play_slot(out)
-            } else {
-                Played::SILENCE
-            };
+            return Played::SILENCE;
         }
         if distance == 0 && decode(&mut self.decoder, &next.opus, out, true) {
             bump(&mut self.stats.fec_frames);
