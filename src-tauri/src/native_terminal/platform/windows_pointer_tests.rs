@@ -34,11 +34,11 @@ struct Msg {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
     fn WindowFromPoint(point: Point) -> Hwnd;
     fn ClientToScreen(hwnd: Hwnd, point: *mut Point) -> i32;
     fn IsWindowVisible(hwnd: Hwnd) -> i32;
     fn IsWindowEnabled(hwnd: Hwnd) -> i32;
-    fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
     fn GetClassNameW(hwnd: Hwnd, class_name: *mut u16, max_count: i32) -> i32;
     fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
     fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
@@ -125,7 +125,6 @@ fn pointer_window_diagnostic(label: &str, hwnd: Hwnd) -> String {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetCurrentThreadId() -> u32;
     fn GetCurrentProcessId() -> u32;
     fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
     fn CreateEventW(

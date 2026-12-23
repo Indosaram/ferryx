@@ -883,8 +883,27 @@ export function rdClipboardSend(rdSessionId: string, text: string): Promise<void
   return rdInvoke<void>("cmd_rd_clipboard_send", { rdSessionId, text });
 }
 
+/** The last attach or detach of each session that has not finished yet. */
+const pendingSurfaceCalls = new Map<string, Promise<unknown>>();
+
+/**
+ * Runs a session's attach and detach calls one after another. The backend creates the video window
+ * before it stores it, so a detach that overtakes its attach would find nothing to remove.
+ */
+function surfaceCallInOrder<T>(rdSessionId: string, call: () => Promise<T>): Promise<T> {
+  const previous = pendingSurfaceCalls.get(rdSessionId);
+  const next = previous ? previous.then(call, call) : call();
+  pendingSurfaceCalls.set(rdSessionId, next);
+  const forget = () => {
+    if (pendingSurfaceCalls.get(rdSessionId) === next) pendingSurfaceCalls.delete(rdSessionId);
+  };
+  void next.then(forget, forget);
+  return next;
+}
+
 export function rdSurfaceAttach(rdSessionId: string, bounds: RdLogicalBounds): Promise<RdSurfaceAttachResponse> {
-  return rdInvoke<RdSurfaceAttachResponse>("cmd_rd_surface_attach", { rdSessionId, bounds });
+  return surfaceCallInOrder(rdSessionId, () =>
+    rdInvoke<RdSurfaceAttachResponse>("cmd_rd_surface_attach", { rdSessionId, bounds }));
 }
 
 export function rdSurfaceUpdateBounds(rdSessionId: string, bounds: RdLogicalBounds, visible: boolean): Promise<void> {
@@ -892,7 +911,7 @@ export function rdSurfaceUpdateBounds(rdSessionId: string, bounds: RdLogicalBoun
 }
 
 export function rdSurfaceDetach(rdSessionId: string): Promise<void> {
-  return rdInvoke<void>("cmd_rd_surface_detach", { rdSessionId });
+  return surfaceCallInOrder(rdSessionId, () => rdInvoke<void>("cmd_rd_surface_detach", { rdSessionId }));
 }
 
 export function rdInput(rdSessionId: string, events: RdInputEvent[]): Promise<void> {

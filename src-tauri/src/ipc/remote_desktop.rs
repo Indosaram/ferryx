@@ -2078,6 +2078,10 @@ pub mod viewer {
         pub retry_renderer: Arc<AtomicBool>,
         /// Last decoded frame size, which outruns the control channel's stream state.
         pub last_frame_size: Arc<Mutex<(u32, u32)>>,
+        /// Frame id and picture last given to the native surface. The video window hides while
+        /// the page covers it, and a host with a still screen may send no further frame.
+        #[cfg(windows)]
+        pub last_picture: Arc<Mutex<Option<(u32, DecodedVideoFrame)>>>,
     }
 
     impl ViewerShared {
@@ -2110,6 +2114,34 @@ pub mod viewer {
                 stretch_presentation: Arc::new(AtomicBool::new(false)),
                 retry_renderer: Arc::new(AtomicBool::new(false)),
                 last_frame_size: Arc::new(Mutex::new((0, 0))),
+                #[cfg(windows)]
+                last_picture: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        /// Sends the last natively shown picture to the canvas. The lock is held through the
+        /// send, so a newer frame on its way to the canvas cannot be overtaken by it.
+        #[cfg(windows)]
+        pub fn send_last_picture(&self, frames: &Channel<Response>) {
+            let mut last = self.last_picture.lock();
+            let Some((frame_id, picture)) = last.take() else {
+                return;
+            };
+            match ferryx_rd_app::nv12_frame_to_jpeg(
+                &picture.frame,
+                self.jpeg_quality.load(Ordering::Relaxed).clamp(30, 95) as u8,
+            ) {
+                Ok(jpeg) => {
+                    let _ = frames.send(Response::new(wire::encode_video_message(
+                        picture.frame.width,
+                        picture.frame.height,
+                        u64::from(frame_id),
+                        &jpeg,
+                    )));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "remote desktop jpeg encode failed");
+                }
             }
         }
 
@@ -3322,6 +3354,11 @@ pub mod viewer {
                     }
                 }
             }
+            #[cfg(windows)]
+            if presented.is_none() {
+                // This frame goes to the canvas, so the older picture must not follow it.
+                shared.last_picture.lock().take();
+            }
             let presented = presented.unwrap_or_else(|| {
                 // JPEG pacing follows the window's live refresh rate.
                 let jpeg_interval = Duration::from_secs(1) / shared.present_fps();
@@ -3368,6 +3405,14 @@ pub mod viewer {
                 Presented::ChannelClosed => {
                     signals.viewer_closed.store(true, Ordering::SeqCst);
                     break;
+                }
+            }
+            #[cfg(windows)]
+            if native_backend {
+                *shared.last_picture.lock() = Some((frame.header.frame_id, picture));
+                // The canvas took over during this frame and found only the one before.
+                if shared.canvas_presentation.load(Ordering::SeqCst) {
+                    shared.send_last_picture(&frames);
                 }
             }
         }
@@ -3511,6 +3556,42 @@ pub mod viewer {
             assert!(slot.presented.observe(1280, 720));
             assert_eq!(slot.presented.last(), Some((1280, 720)));
             assert!(slot.surface.is_none());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn the_last_native_picture_reaches_the_canvas_once() {
+            let (sent, received) = mpsc::channel();
+            let frames = Channel::<Response>::new(move |body| {
+                if let tauri::ipc::InvokeResponseBody::Raw(bytes) = body {
+                    sent.send(bytes).unwrap();
+                }
+                Ok(())
+            });
+            let shared = ViewerShared::new("s", 60, PlayoutMode::Immediate);
+            *shared.last_picture.lock() = Some((
+                7,
+                DecodedVideoFrame {
+                    frame: ferryx_rd_decode::Nv12Frame {
+                        width: 16,
+                        height: 16,
+                        y_stride: 16,
+                        uv_stride: 16,
+                        y_plane: vec![128; 256],
+                        uv_plane: vec![128; 128],
+                        timestamp_ms: 0,
+                    },
+                    color: Default::default(),
+                },
+            ));
+            shared.send_last_picture(&frames);
+            let message = received
+                .try_recv()
+                .expect("the canvas gets the shown picture");
+            let header = wire::encode_video_message(16, 16, 7, &[]);
+            assert!(message.starts_with(&header) && message.len() > header.len());
+            shared.send_last_picture(&frames);
+            assert!(received.try_recv().is_err(), "a picture is sent only once");
         }
 
         #[test]
@@ -4923,6 +5004,17 @@ pub mod commands {
         }
         if let Some(canvas) = options.canvas_presentation {
             shared.canvas_presentation.store(canvas, Ordering::SeqCst);
+            #[cfg(windows)]
+            if canvas {
+                let entry = Arc::clone(&entry);
+                crate::ipc::run_blocking(move || {
+                    entry
+                        .shared
+                        .send_last_picture(entry.runtime.frames_channel());
+                    Ok(())
+                })
+                .await?;
+            }
         }
         if let Some(stretch) = options.stretch_presentation {
             shared
@@ -5449,7 +5541,7 @@ pub mod commands {
         bounds: RdLogicalBounds,
     ) -> Result<RdSurfaceAttachResponse, IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
-        // Surface creation dispatches synchronously to the UI thread on macOS.
+        // Surface creation dispatches synchronously to the UI thread on macOS and Windows.
         let target = window;
         let created = crate::ipc::run_blocking(move || {
             Ok(RdNativeSurface::new(&target).map(|mut surface| {

@@ -1,11 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as PlatformModule from "../lib/platform";
 import type * as ShortcutsModule from "../lib/shortcuts";
 
 const { invoke, channels, platform, windowFullscreen } = vi.hoisted(() => ({
   invoke: vi.fn(),
   channels: [] as Array<{ onmessage: (payload: unknown) => void }>,
-  platform: { mac: false },
+  platform: { mac: false, windows: false },
   windowFullscreen: {
     active: false,
     isFullscreen: vi.fn(async () => false),
@@ -15,6 +16,10 @@ const { invoke, channels, platform, windowFullscreen } = vi.hoisted(() => ({
 vi.mock("../lib/shortcuts", async (importOriginal) => {
   const actual = (await importOriginal()) as typeof ShortcutsModule;
   return { ...actual, isMacShortcutPlatform: () => platform.mac };
+});
+vi.mock("../lib/platform", async (importOriginal) => {
+  const actual = (await importOriginal()) as typeof PlatformModule;
+  return { ...actual, isWindowsHost: () => platform.windows };
 });
 vi.mock("@tauri-apps/api/core", () => ({
   invoke,
@@ -257,6 +262,7 @@ function rdStatsFixture() {
 
 beforeEach(() => {
   platform.mac = false;
+  platform.windows = false;
   windowFullscreen.active = false;
   windowFullscreen.isFullscreen.mockReset().mockImplementation(async () => windowFullscreen.active);
   windowFullscreen.setFullscreen.mockReset().mockImplementation(async (next: boolean) => {
@@ -1260,6 +1266,35 @@ describe("RemoteDesktopPane modal yielding", () => {
     expect(pane).toHaveAttribute("data-rd-surface-visible", "true");
     // The surface is up, so the terminal behind it must hand over document keystrokes.
     expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
+  });
+
+  it("shows current canvas frames while a modal hides the Windows video window", async () => {
+    platform.windows = true;
+    const clearRect = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ clearRect } as unknown as CanvasRenderingContext2D);
+    const { pane } = await connectedNativePane();
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-surface-visible", "true"));
+    const canvasRequests = () => invoke.mock.calls
+      .filter(([command]) => command === "cmd_rd_set_options")
+      .map(([, args]) => (args as { options: { canvasPresentation?: boolean } }).options.canvasPresentation)
+      .filter((value) => value !== undefined);
+    // Later requests are the ones made while the video window is on screen.
+    clearRect.mockClear();
+    invoke.mockClear();
+    act(() => channels[0].onmessage(nativePresentedFrame(1280, 720)));
+    expect(canvasRequests()).toEqual([]);
+
+    const dialog = await act(async () => openModal());
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-surface-visible", "false"));
+    // The picture from before the video window took over must not show through.
+    expect(clearRect).toHaveBeenCalled();
+    expect(canvasRequests()).toEqual([true]);
+
+    await act(async () => {
+      dialog.remove();
+    });
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-surface-visible", "true"));
+    expect(canvasRequests()).toEqual([true, false]);
   });
 
   it("keeps the macOS surface beneath a modal while still suspending input", async () => {
