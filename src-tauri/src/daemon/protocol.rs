@@ -7699,6 +7699,7 @@ mod tests {
 #[cfg(test)]
 mod owner_pane_bot_scope_tests {
     use super::*;
+    use crate::agent_control::AgentControlOp;
 
     #[test]
     fn an_owner_pane_operation_belongs_to_its_bot_and_a_forward_keeps_the_fence_out() {
