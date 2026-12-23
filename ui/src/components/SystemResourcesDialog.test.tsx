@@ -21,6 +21,7 @@ vi.mock("../lib/sshHosts", async (importOriginal) => {
   return { ...actual, listSshHosts };
 });
 
+import { resetTailscaleDiscoveryForTests } from "../lib/tailscaleDiscovery";
 import { SystemResourcesDialog } from "./SystemResourcesDialog";
 
 const snapshot: HostResourceSnapshot = {
@@ -65,11 +66,13 @@ beforeEach(() => {
   listSshHosts.mockReset();
   listSshHosts.mockResolvedValue([]);
   remoteHostStore.reset();
+  resetTailscaleDiscoveryForTests();
 });
 
 afterEach(() => {
   cleanup();
   remoteHostStore.reset();
+  resetTailscaleDiscoveryForTests();
 });
 
 function pairedHost(hostId: string, name: string, overrides: Partial<HostEndpoint> = {}): HostEndpoint {
@@ -722,5 +725,212 @@ describe("SystemResourcesDialog placement metrics", () => {
     expect(pool).toHaveTextContent("1 active lease · read-only");
     expect(screen.getByTestId("cloud-pool-lease").textContent).toBe("vultr-1 · t-9");
     expect(pool.querySelector("button")).toBeNull();
+  });
+
+  it("shows session process names, expands child process breakdown, and renders sortable host top processes", async () => {
+    fetchSystemResources.mockResolvedValue({
+      ...snapshot,
+      sessions: [
+        {
+          sessionId: "backend-1",
+          pid: 4242,
+          worktreePath: "/repo/.ferryx-worktrees/ferryx/pane-liveness",
+          cpuPercent: 92.4,
+          residentBytes: 1024 ** 3,
+          processCount: 3,
+          processName: "rustc",
+          processes: [
+            { pid: 4244, name: "rustc", cpuPercent: 90.0, residentBytes: 800 * 1024 ** 2 },
+            { pid: 4243, name: "cargo", cpuPercent: 2.4, residentBytes: 200 * 1024 ** 2 },
+            { pid: 4242, name: "zsh", cpuPercent: 0.0, residentBytes: 4 * 1024 ** 2 },
+          ],
+        },
+      ],
+      topProcesses: [
+        { pid: 4244, name: "rustc", cpuPercent: 90.0, residentBytes: 800 * 1024 ** 2 },
+        { pid: 500, name: "ferryx", cpuPercent: 4.5, residentBytes: 1200 * 1024 ** 2 },
+      ],
+    });
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} />);
+
+    const procName = await screen.findByTestId("resource-session-process-name");
+    expect(procName).toHaveTextContent("rustc");
+    expect(procName).toHaveTextContent("+ cargo, zsh");
+    expect(screen.queryByTestId("resource-session-processes")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show processes for rustc" }));
+    const childRows = screen.getAllByTestId("resource-session-process");
+    expect(childRows).toHaveLength(3);
+    expect(childRows[0]).toHaveTextContent("rustc");
+    expect(childRows[0]).toHaveTextContent("pid 4244");
+    expect(childRows[1]).toHaveTextContent("cargo");
+
+    // Host top processes start sorted by memory (ferryx > rustc), then re-sort by CPU (rustc > ferryx).
+    const topRows = () => screen.getAllByTestId("resource-top-process-row");
+    expect(topRows().map((el) => el.textContent)).toEqual([
+      expect.stringContaining("ferryx"),
+      expect.stringContaining("rustc"),
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "CPU" }));
+    expect(topRows().map((el) => el.textContent)).toEqual([
+      expect.stringContaining("rustc"),
+      expect.stringContaining("ferryx"),
+    ]);
+  });
+
+  it("shows top processes on an SSH host without terminal sessions", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    listSshHosts.mockResolvedValue([
+      { id: "ssh-omarchy", label: "omarchy", hostname: "100.91.254.71", source: "config", authMethod: "agent" },
+    ]);
+    fetchSshResources.mockResolvedValue({
+      status: "sampled",
+      snapshot: {
+        ...snapshot,
+        platform: "posix",
+        sessions: [],
+        topProcesses: [
+          { pid: 88, name: "cargo", cpuPercent: 55.0, residentBytes: 900 * 1024 ** 2 },
+        ],
+      },
+    });
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} />);
+
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(2));
+    const sshCard = screen.getAllByTestId("resource-machine")[1]!;
+    expect(within(sshCard).getByTestId("resource-top-processes")).toHaveTextContent("cargo");
+    expect(sshCard).not.toHaveTextContent("No terminal sessions are running on this machine.");
+  });
+
+  it("excludes unprovisioned Tailscale peers and deduplicates SSH rows via live paired/local addresses and dynamic host link updates", async () => {
+    fetchSystemResources.mockResolvedValue({
+      ...snapshot,
+      hostAddresses: ["100.78.73.127"],
+      hostName: "Indoui-MacBookPro-3.local",
+    });
+    withHosts([
+      pairedHost("h-air", "Indo MacBook Air"),
+      pairedHost("h-box", "bb0cbcf0d1d3"),
+      pairedHost("h-custom", "Custom Name"),
+    ]);
+    listSshHosts.mockResolvedValue([
+      // Unprovisioned Tailscale peer duplicating paired MacBook Air (and unrelated discovered peer)
+      { id: "tailscale:air", label: "indos-macbook-air.taila0cef2.ts.net", hostname: "100.90.254.115", source: "tailscale", authMethod: "agent" },
+      { id: "tailscale:dots", label: "dots", hostname: "100.74.232.69", source: "tailscale", authMethod: "agent" },
+      // Manual SSH alias pointing at paired container by IP (different name)
+      { id: "ssh-box", label: "instabox", hostname: "100.95.52.109", source: "config", authMethod: "agent" },
+      // Manual SSH alias pointing at this machine itself
+      { id: "ssh-self", label: "my-mac", hostname: "100.78.73.127", source: "config", authMethod: "agent" },
+      // Manual SSH alias that will later be linked via sshHostId without changing generation/online
+      { id: "ssh-custom", label: "work-box", hostname: "10.0.0.50", source: "config", authMethod: "agent" },
+    ]);
+    fetchPairedResources.mockImplementation(async (host: { hostId: string }) => {
+      if (host.hostId === "h-box") {
+        return {
+          status: "sampled",
+          snapshot: { ...snapshot, sessions: [], hostAddresses: ["100.95.52.109"] },
+        };
+      }
+      return { status: "sampled", snapshot: { ...snapshot, sessions: [] } };
+    });
+    fetchSshResources.mockResolvedValue({ status: "unreachable" });
+
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} />);
+
+    // After snapshots arrive: local (ssh-self dropped), h-air (tailscale:air dropped), h-box (ssh-box merged by hostAddresses),
+    // h-custom, and ssh-custom (not yet linked). Unprovisioned tailscale:dots is excluded.
+    await waitFor(() =>
+      expect(
+        screen.getAllByTestId("resource-machine").map((el) => el.getAttribute("aria-label")),
+      ).toEqual(["This machine", "bb0cbcf0d1d3", "Custom Name", "Indo MacBook Air", "work-box"]),
+    );
+    const boxCard = screen.getAllByTestId("resource-machine").find((el) => el.getAttribute("aria-label") === "bb0cbcf0d1d3")!;
+    expect(within(boxCard).getByTestId("resource-machine-aliases")).toHaveTextContent("instabox");
+
+    // Dynamic sshHostId update with same hostId/generation/online must recompute groups and merge work-box under Custom Name.
+    act(() => {
+      withHosts([
+        pairedHost("h-air", "Indo MacBook Air"),
+        pairedHost("h-box", "bb0cbcf0d1d3"),
+        pairedHost("h-custom", "Custom Name", { sshHostId: "ssh-custom" }),
+      ]);
+    });
+
+    await waitFor(() =>
+      expect(
+        screen.getAllByTestId("resource-machine").map((el) => el.getAttribute("aria-label")),
+      ).toEqual(["This machine", "bb0cbcf0d1d3", "Custom Name", "Indo MacBook Air"]),
+    );
+    const customCard = screen.getAllByTestId("resource-machine").find((el) => el.getAttribute("aria-label") === "Custom Name")!;
+    expect(within(customCard).getByTestId("resource-machine-aliases")).toHaveTextContent("work-box");
+  });
+
+  it("keeps surviving SSH samples intact without redialing when unrelated paired/local identities update", async () => {
+    let resolveLocal!: (value: HostResourceSnapshot) => void;
+    fetchSystemResources.mockReturnValue(
+      new Promise<HostResourceSnapshot>((resolve) => {
+        resolveLocal = resolve;
+      }),
+    );
+    withHosts([pairedHost("h-box", "bb0cbcf0d1d3")]);
+    listSshHosts.mockResolvedValue([
+      { id: "ssh-omarchy", label: "omarchy", hostname: "100.91.254.71", source: "config", authMethod: "agent" },
+      { id: "ssh-box", label: "instabox", hostname: "100.95.52.109", source: "config", authMethod: "agent" },
+    ]);
+    let resolvePaired!: (value: PairedResourceResult) => void;
+    fetchPairedResources.mockReturnValue(
+      new Promise<PairedResourceResult>((resolve) => {
+        resolvePaired = resolve;
+      }),
+    );
+    fetchSshResources.mockImplementation(async (host: { id: string }) => {
+      if (host.id === "ssh-omarchy") {
+        return {
+          status: "sampled",
+          snapshot: {
+            ...snapshot,
+            platform: "posix",
+            sessions: [],
+            topProcesses: [{ pid: 88, name: "cargo", cpuPercent: 45.0, residentBytes: 512 * 1024 ** 2 }],
+          },
+        };
+      }
+      return { status: "unreachable" };
+    });
+
+    render(<SystemResourcesDialog onClose={() => undefined} now={() => NOW} />);
+
+    // Wait for omarchy SSH sample to arrive before local/paired snapshots settle.
+    await waitFor(() => {
+      const omarchyCard = screen
+        .getAllByTestId("resource-machine")
+        .find((el) => el.getAttribute("aria-label") === "omarchy");
+      expect(omarchyCard).toBeDefined();
+      expect(within(omarchyCard!).getByTestId("resource-top-processes")).toHaveTextContent("cargo");
+    });
+    const omarchyCallsBefore = fetchSshResources.mock.calls.filter(([h]) => h.id === "ssh-omarchy").length;
+    expect(omarchyCallsBefore).toBe(1);
+
+    // Local and paired snapshots now settle, merging ssh-box into h-box.
+    act(() => {
+      resolveLocal({ ...snapshot, hostAddresses: ["100.78.73.127"], hostName: "my-mac" });
+      resolvePaired({
+        status: "sampled",
+        snapshot: { ...snapshot, sessions: [], hostAddresses: ["100.95.52.109"] },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        screen.getAllByTestId("resource-machine").map((el) => el.getAttribute("aria-label")),
+      ).toEqual(["This machine", "bb0cbcf0d1d3", "omarchy"]),
+    );
+
+    // Surviving omarchy card must keep its sampled top processes and must NOT be redialed.
+    const omarchyCard = screen
+      .getAllByTestId("resource-machine")
+      .find((el) => el.getAttribute("aria-label") === "omarchy")!;
+    expect(within(omarchyCard).getByTestId("resource-top-processes")).toHaveTextContent("cargo");
+    expect(fetchSshResources.mock.calls.filter(([h]) => h.id === "ssh-omarchy")).toHaveLength(1);
   });
 });

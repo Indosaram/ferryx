@@ -28,6 +28,8 @@ vi.mock("./TerminalPane", () => ({
 }));
 
 import { TerminalSplitView } from "./TerminalSplitView";
+import { ContextMenuHost } from "./ui/ContextMenuHost";
+import { dismissActiveDomContextMenu } from "../lib/contextMenu";
 
 const BROWSER_ID = "browser-split-detach";
 
@@ -36,6 +38,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  dismissActiveDomContextMenu();
   cleanup();
 });
 
@@ -93,6 +96,7 @@ function renderSplit(overrides: Partial<Parameters<typeof TerminalSplitView>[0]>
         {...overrides}
       />
       <NativeSurfaceProbe />
+      <ContextMenuHost />
     </>,
   );
   return { onDetachBrowserPane, onClosePane };
@@ -149,11 +153,11 @@ describe("browser split detach-by-default", () => {
     const menu = await screen.findByTestId("pane-browser-menu");
     expect(menu).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("menuitem", { name: "Open in Browser fullscreen" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in Browser Fullscreen" }));
     expect(onOpenBrowserFullscreen).toHaveBeenCalledWith(BROWSER_ID);
 
     fireEvent.contextMenu(screen.getByTestId("pane-browser-detach"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Close browser session" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Close Browser Session" }));
     expect(onCloseBrowserSession).toHaveBeenCalledWith(BROWSER_ID);
     // The destructive path never routes through the detach callback by accident.
     expect(browserMocks.closeBrowser).not.toHaveBeenCalled();

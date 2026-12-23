@@ -7593,68 +7593,92 @@ async fn worktree_file_read_boundary(
     .map_err(|_| machine_error(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"))?;
     let req: wfr::WorktreeFileReadRequest =
         serde_json::from_slice(&body).map_err(|_| E::InvalidRequest)?;
-    let root = match req.root()? {
-        ReadRoot::Session(id) => {
-            // A machine-only session is answered exactly like an unknown one for a Mirror
-            // device, before anything else is looked up, so the route is no existence oracle.
-            reference_chat_ensure_visible(&state, &device, &id)
-                .await
-                .map_err(|_| E::SessionNotFound)?;
-            if crate::terminal::paired_runtime::Runtime::owns(&id) {
-                return Err(E::UnsupportedRemote.into());
-            }
-            let details = state
-                .session_backend
-                .describe_session(&id)
-                .await
-                .map_err(|_| E::SessionNotFound)?;
-            if details
-                .workspace_id
-                .as_deref()
-                .is_some_and(workspace_runs_off_host)
-            {
-                return Err(E::UnsupportedRemote.into());
-            }
-            let cwd = details.worktree_path.ok_or(E::WorktreeNotFound)?;
-            let roots = SessionRoots::of(&state);
-            let workspace_id = details.workspace_id;
-            crate::ipc::run_blocking(move || {
-                Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
-            })
-            .await
-            .map_err(|_| E::Unavailable)?
-            .ok_or(E::WorktreeNotFound)?
-        }
-        ReadRoot::Worktree { workspace_id, slug } => {
-            if workspace_runs_off_host(&workspace_id) {
-                return Err(E::UnsupportedRemote.into());
-            }
-            let registry = state.workspace_registry.clone();
-            let resolved = crate::ipc::run_blocking(move || {
-                Ok(crate::ipc::worktree::remote_worktree_path(
-                    &registry,
-                    &workspace_id,
-                    &slug,
-                ))
-            })
-            .await
-            .map_err(|_| E::Unavailable)?;
-            if device.access_scope == DeviceAccessScope::Mirror
-                && device.permission != DevicePermission::Control
-            {
-                // A missing worktree and one this device cannot see get the same answer, so the
-                // route is no existence oracle for worktrees either.
-                let root = resolved.map_err(|_| E::SessionNotFound)?;
-                if !worktree_has_visible_session(&state, &device, &root).await {
-                    return Err(E::SessionNotFound.into());
+    let root_req = req.root()?;
+    let root_lookup = async {
+        match root_req {
+            ReadRoot::Session(id) => {
+                // A machine-only session is answered exactly like an unknown one for a Mirror
+                // device, before anything else is looked up, so the route is no existence oracle.
+                reference_chat_ensure_visible(&state, &device, &id)
+                    .await
+                    .map_err(|_| Refusal::from(E::SessionNotFound))?;
+                if crate::terminal::paired_runtime::Runtime::owns(&id) {
+                    return Err(E::UnsupportedRemote.into());
                 }
-                root
-            } else {
-                resolved.map_err(|_| E::WorktreeNotFound)?
+                let details = state
+                    .session_backend
+                    .describe_session(&id)
+                    .await
+                    .map_err(|_| Refusal::from(E::SessionNotFound))?;
+                if details
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(workspace_runs_off_host)
+                {
+                    return Err(E::UnsupportedRemote.into());
+                }
+                let cwd = details
+                    .worktree_path
+                    .ok_or_else(|| Refusal::from(E::WorktreeNotFound))?;
+                let raw_cwd = cwd.clone();
+                let roots = SessionRoots::of(&state);
+                let workspace_id = details.workspace_id;
+                let root = crate::ipc::run_blocking(move || {
+                    Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
+                })
+                .await
+                .map_err(|_| Refusal::from(E::Unavailable))?
+                .ok_or_else(|| Refusal::from(E::WorktreeNotFound))?;
+                Ok::<_, Refusal>((root, vec![raw_cwd], Some(id)))
+            }
+            ReadRoot::Worktree { workspace_id, slug } => {
+                if workspace_runs_off_host(&workspace_id) {
+                    return Err(E::UnsupportedRemote.into());
+                }
+                let roots = SessionRoots::of(&state);
+                let mirror_only = device.access_scope == DeviceAccessScope::Mirror;
+                let resolved = crate::ipc::run_blocking(move || {
+                    Ok(roots.registered_worktree_root(&workspace_id, &slug, mirror_only))
+                })
+                .await
+                .map_err(|_| Refusal::from(E::Unavailable))?;
+                let root = if device.access_scope == DeviceAccessScope::Mirror
+                    && device.permission != DevicePermission::Control
+                {
+                    // A missing worktree and one this device cannot see get the same answer, so the
+                    // route is no existence oracle for worktrees either.
+                    let root = resolved.ok_or_else(|| Refusal::from(E::SessionNotFound))?;
+                    if !worktree_has_visible_session(&state, &device, &root).await {
+                        return Err(E::SessionNotFound.into());
+                    }
+                    root
+                } else {
+                    resolved.ok_or_else(|| Refusal::from(E::WorktreeNotFound))?
+                };
+                Ok::<_, Refusal>((root, Vec::new(), None))
             }
         }
     };
-    let read = crate::ipc::run_blocking(move || Ok(wfr::read_in_root(&root, &req.path, req.line)));
+    let (root, aliases, session_id) = tokio::select! {
+        biased;
+        _ = revoked.wait_for(|revoked| *revoked) => {
+            return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+        }
+        resolved = tokio::time::timeout_at(deadline, root_lookup) => {
+            resolved.map_err(|_| gateway_timeout())??
+        }
+    };
+    let read_root = root.clone();
+    let read_aliases = aliases.clone();
+    let read_path = req.path.clone();
+    let read_line = req.line;
+    let read = crate::ipc::run_blocking(move || {
+        Ok(if read_aliases.is_empty() {
+            wfr::read_in_root(&read_root, &read_path, read_line)
+        } else {
+            wfr::read_in_root_with_options(&read_root, &read_aliases, None, &read_path, read_line)
+        })
+    });
     let outcome = tokio::select! {
         biased;
         _ = revoked.wait_for(|revoked| *revoked) => {
@@ -7662,9 +7686,71 @@ async fn worktree_file_read_boundary(
         }
         outcome = tokio::time::timeout_at(deadline, read) => outcome,
     };
-    let file = outcome
+    let initial = outcome
         .map_err(|_| gateway_timeout())?
-        .map_err(|_| E::Unavailable)??;
+        .map_err(|_| E::Unavailable)?;
+    let file = match initial {
+        Ok(file) => file,
+        Err(initial_err) if wfr::can_retry_from_live_cwd(&req.path, initial_err) => {
+            let live_cwd = match session_id.as_deref() {
+                Some(id) => {
+                    let cwd_fut = state.session_backend.live_cwd(id);
+                    tokio::select! {
+                        biased;
+                        _ = revoked.wait_for(|revoked| *revoked) => {
+                            return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+                        }
+                        cwd = tokio::time::timeout_at(deadline, cwd_fut) => {
+                            cwd.map_err(|_| gateway_timeout())?
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Some(live_cwd) = live_cwd {
+                let retry_root = root.clone();
+                let retry_aliases = aliases.clone();
+                let retry_path = req.path.clone();
+                let retry_line = req.line;
+                let retry = crate::ipc::run_blocking(move || {
+                    let Ok(canonical_root) = std::fs::canonicalize(&retry_root) else {
+                        return Ok(Err(initial_err));
+                    };
+                    let Ok(canonical_live) = std::fs::canonicalize(live_cwd) else {
+                        return Ok(Err(initial_err));
+                    };
+                    if canonical_live == canonical_root
+                        || !wfr::path_starts_with(&canonical_live, &canonical_root)
+                    {
+                        return Ok(Err(initial_err));
+                    }
+                    Ok(wfr::read_in_root_with_options(
+                        &retry_root,
+                        &retry_aliases,
+                        Some(&canonical_live),
+                        &retry_path,
+                        retry_line,
+                    ))
+                });
+                let retry_outcome = tokio::select! {
+                    biased;
+                    _ = revoked.wait_for(|revoked| *revoked) => {
+                        return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+                    }
+                    outcome = tokio::time::timeout_at(deadline, retry) => outcome,
+                };
+                retry_outcome
+                    .map_err(|_| gateway_timeout())?
+                    .map_err(|_| E::Unavailable)??
+            } else {
+                return Err(initial_err.into());
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if *revoked.borrow() {
+        return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
 }
 
@@ -7711,6 +7797,31 @@ impl SessionRoots {
         manager.resolve_registered_worktree_ancestor(cwd)?;
         std::fs::canonicalize(cwd).ok()
     }
+
+    fn registered_worktree_root(
+        &self,
+        workspace_id: &str,
+        slug: &str,
+        mirror_only: bool,
+    ) -> Option<PathBuf> {
+        if let Ok(path) =
+            crate::ipc::worktree::remote_worktree_path(&self.registry, workspace_id, slug)
+        {
+            return Some(path);
+        }
+        let manager = self
+            .machine
+            .as_ref()?
+            .worktree_manager(workspace_id, mirror_only)
+            .ok()?;
+        let worktree = manager.find_worktree_by_slug(workspace_id, slug).ok()??;
+        let canonical = manager.canonical_allowed_path(&worktree.path).ok()?;
+        crate::worktree::WorktreeManager::format_branch_name(workspace_id, slug).ok()?;
+        if !manager.is_identity_branch(worktree.branch_short_name(), workspace_id, slug) {
+            return None;
+        }
+        Some(canonical)
+    }
 }
 
 /// Whether some session `device` can see runs in the worktree at `root` on this host, the
@@ -7754,7 +7865,9 @@ async fn worktree_has_visible_session(
             .filter(|(_, workspace_id, cwd)| {
                 roots
                     .registered_session_root(workspace_id.as_deref(), cwd)
-                    .is_some_and(|session_root| session_root.starts_with(&root))
+                    .is_some_and(|session_root| {
+                        super::worktree_file_read::path_starts_with(&session_root, &root)
+                    })
             })
             .map(|(id, _, _)| id)
             .collect::<Vec<_>>())

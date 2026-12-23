@@ -9,7 +9,7 @@ import { deriveContinuitySelection } from "./lib/continuitySelection";
 import { BootSplash } from "./components/BootSplash";
 import { DemoModeBanner } from "./components/DemoModeBanner";
 import { createDemoWorkspaceFixture, isDemoModeSearch } from "./lib/demoMode";
-import { CommandPalette } from "./components/CommandPalette";
+import { DesktopCommandPalette } from "./components/DesktopCommandPalette";
 import { ACTIVITY_BAR_MODES, DesktopActivityBar, MAC_TRAFFIC_LIGHT_OVERHANG } from "./components/activity/DesktopActivityBar";
 import { BrowserAgentApprovalCard } from "./components/BrowserAgentApprovalCard";
 import { VaultApprovalCard } from "./components/VaultApprovalCard";
@@ -3510,7 +3510,7 @@ function WorkspaceApp({
               case "CONTROL_CONFLICT": case "STALE_GENERATION":
               case "PAIRED_HOST_STALE_GENERATION": case "PAIRED_HOST_UNAUTHORIZED":
               case "UNAUTHORIZED": case "PERMISSION_DENIED": case "PAIRED_HOST_WRONG_MACHINE":
-              case "PAIRED_HOST_INVALID_RESPONSE": case "PAIRED_HOST_MIGRATION_PENDING": case "UNSUPPORTED_PROTOCOL": {
+              case "PAIRED_HOST_MIGRATION_PENDING": case "UNSUPPORTED_PROTOCOL": {
                 if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
                     admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation ||
                     (admissionIdentity.generation != null && (!Number.isSafeInteger(admissionIdentity.generation) ||
@@ -5653,9 +5653,13 @@ function WorkspaceApp({
     setIsCreateOpen(false);
     setCreateTargetProject(null);
   }, []);
+  const lastPaletteToggleAtRef = useRef(0);
   const handleOpenCommandPalette = useCallback(() => {
     if (activeRemoteHostRef.current) return;
-    setIsCommandPaletteOpen(true);
+    const now = performance.now();
+    if (now - lastPaletteToggleAtRef.current < 80) return;
+    lastPaletteToggleAtRef.current = now;
+    setIsCommandPaletteOpen((current) => !current);
   }, []);
   const handleCloseCommandPalette = useCallback(() => setIsCommandPaletteOpen(false), []);
   // Flush the in-memory layout before cloning it: the normal save is debounced, so opening a
@@ -7096,7 +7100,7 @@ function WorkspaceApp({
 
     void onCommandPaletteMenu(() => {
       if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
-      setIsCommandPaletteOpen(true);
+      handleOpenCommandPalette();
     }).then((dispose) => {
       if (cancelled) dispose();
       else unlistenCmdPalette = dispose;
@@ -7145,7 +7149,7 @@ function WorkspaceApp({
     handleSelectTerminalTabByIndex,
     handleCycleTab,
     handleSplitActive,
-    setIsCommandPaletteOpen,
+    handleOpenCommandPalette,
     toggleSidebar,
     setIsSettingsOpen,
     selectActivityMode,
@@ -7266,7 +7270,7 @@ function WorkspaceApp({
         return;
       }
       if (action === "command-palette") {
-        setIsCommandPaletteOpen(true);
+        handleOpenCommandPalette();
         return;
       }
       if (action === "sidebar-toggle") {
@@ -8164,6 +8168,7 @@ function WorkspaceApp({
             onOpenCommandPalette={handleOpenCommandPalette}
             agents={launchableAgents}
             onLaunchAgent={handleLaunchAgent}
+            accountLaunchAvailable={!isRemoteProject(activeProject)}
             onNewChat={chatLaunchAvailable ? handleNewChat : undefined}
             onSplitChat={chatLaunchAvailable ? handleSplitChat : undefined}
             onSetPaneView={handleSetPaneView}
@@ -8249,24 +8254,77 @@ function WorkspaceApp({
       ) : null}
 
       {isCommandPaletteOpen && !activeRemoteHost ? (
-        <CommandPalette
-          open={true}
-          worktrees={state.worktrees}
-          tabs={state.layout.tabs}
-          onSelectWorktree={handleSelectWorktree}
-          onSelectTab={handleSelectTerminalTab}
-          onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
-          onSplitWithBrowser={handlePaletteSplitWithBrowser}
-          onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}
-          onSplitWithMail={handlePaletteSplitWithMail}
-          onOpenMail={handleOpenMail}
-          appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
-          shortcutHandlers={shortcutHandlers}
-          shortcutContext={shortcutContext}
-          onOpenTabInSplit={handlePaletteOpenInSplit}
-          canOpenTabInSplit={canPaletteOpenInSplit}
-          onClose={handleCloseCommandPalette}
-        />
+        <UnifiedAttentionView attention={unifiedAttention} projects={projects} activeWorkspaceId={activeProject.workspaceId}>
+          {(_unifiedCounts, unifiedInboxItems) => {
+            const focusedTab =
+              state.layout.tabs.find((candidate) => candidate.id === state.layout.activeTabId) ?? state.layout.tabs[0];
+            const focusedLayout = focusedTab ? state.layout.layoutsByTabId?.[focusedTab.id] : undefined;
+            const focusedLeafId =
+              focusedLayout?.activeLeafId ?? (focusedLayout?.root ? collectLeafIds(focusedLayout.root)[0] : undefined);
+            const canActivePaneChat = Boolean(
+              focusedTab && focusedLeafId && paneChatAvailable(focusedTab.id, focusedLeafId),
+            );
+            return (
+              <DesktopCommandPalette
+                open={true}
+                activityMode={activityMode}
+                projects={projects}
+                activeProject={activeProject}
+                state={state}
+                inactiveProjectWorktrees={inactiveProjectWorktrees}
+                activity={activity}
+                inboxItems={unifiedInboxItems}
+                agents={launchableAgents}
+                chatLaunchAvailable={chatLaunchAvailable}
+                appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
+                shortcutHandlers={shortcutHandlers}
+                shortcutContext={shortcutContext}
+                onSelectProject={handleSelectProject}
+                onSelectWorktree={handleSelectWorktree}
+                onSelectTab={handleSelectTerminalTab}
+                onSelectActivityMode={selectActivityMode}
+                onFocusInboxItem={handleFocusInboxItem}
+                onAcknowledgeInboxItem={handleAcknowledgeInboxItem}
+                onAcknowledgeAllInbox={handleAcknowledgeAllInbox}
+                onCreateWorktree={handleOpenCreateWorktree}
+                onDeleteWorktree={handleDeleteWorktree}
+                onResetWorktreeAgentState={handleResetWorktreeAgentState}
+                onManageDisk={setDiskManageProject}
+                onOpenHistory={setHistoryProject}
+                onRemoveProject={setPendingProjectRemove}
+                onAddTerminalTab={handleAddTerminalTab}
+                onLaunchAgent={handleLaunchAgent}
+                onNewChat={chatLaunchAvailable ? handleNewChat : undefined}
+                onToggleTabPin={setTabPinned}
+                onRenameTab={renameTab}
+                onCloseTab={handleCloseTab}
+                onCloseOtherTabs={handleCloseOtherTabs}
+                onCloseTabsToRight={handleCloseTabsToRight}
+                onResetTabAgentState={handleResetTabAgentState}
+                onRestartPane={restartFocusedPane}
+                onDetachPaneToTab={detachPaneToTab}
+                onSetPaneView={handleSetPaneView}
+                canActivePaneChat={canActivePaneChat}
+                onOpenTabInSplit={handlePaletteOpenInSplit}
+                canOpenTabInSplit={canPaletteOpenInSplit}
+                onOpenBrowserFullscreen={handleOpenBrowserFullscreen}
+                onOpenBrowserBeside={handleOpenBrowserBeside}
+                onCloseBrowserSession={handleCloseBrowserSession}
+                onOpenRemoteDesktop={handleOpenRemoteDesktop}
+                onOpenRemoteDesktopBeside={handleOpenRemoteDesktopBeside}
+                onOpenMail={handleOpenMail}
+                onSplitWithBrowser={handlePaletteSplitWithBrowser}
+                onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}
+                onSplitWithMail={handlePaletteSplitWithMail}
+                onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
+                onOpenSettings={handleOpenSettings}
+                onOpenResources={() => setIsResourcesOpen(true)}
+                onOpenOnboarding={() => window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT))}
+                onClose={handleCloseCommandPalette}
+              />
+            );
+          }}
+        </UnifiedAttentionView>
       ) : null}
       {isSettingsOpen ? (
         // The fallback has no data-testid: a placeholder sharing the dialog's test id is matched by

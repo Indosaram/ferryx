@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronRight, Loader2 } from "lucide-react";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
+import { hasSelectionAtPoint } from "../../lib/contextMenuGuard";
 import { formatWorkedDuration } from "../agentConversation";
 import { cn } from "../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
@@ -201,6 +204,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   const hasDuration = durationStartedAt !== undefined || Boolean(settledDurationLabel);
   // A native turn's start is an ISO instant; it prints as a local time like every other turn.
   const formattedTime = formatReferenceTimestamp(timestamp);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const [workExpanded, setWorkExpanded] = useState(false);
   // A rich turn's prose lives in its `text` parts; the legacy path keeps it in `content`.
   const richParts = referenceParts ?? [];
@@ -256,6 +261,49 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     ? filteredParts.some((part) => part.kind === "tool" || part.kind === "thinking")
     : legacyToolCalls.length > 0;
   const workFolded = hasDuration && hasWork && !workExpanded;
+
+  const openMessageMenu = (position: NativeMenuPoint) => {
+    if (!hasProse) return;
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const items: NativeMenuEntry[] = [
+      { kind: "item", id: "copy", label: "Copy Message" },
+    ];
+    void openContextMenu(
+      "cmd_native_popup_menu",
+      items,
+      position,
+      (actionId) => {
+        if (actionId === "copy") void copyTextToClipboard(copyText);
+      },
+      { signal: controller.signal, ariaLabel: "Message actions" },
+    ).catch(() => undefined);
+  };
+
+  const handleMessageContextMenu = (event: React.MouseEvent<HTMLElement>) => {
+    if (event.defaultPrevented || !hasProse) return;
+    const targetEl =
+      event.target instanceof Element
+        ? event.target
+        : event.target instanceof Node
+          ? event.target.parentElement
+          : null;
+    if (targetEl?.closest("img, a, button, input, textarea, [data-testid='image-action-menu']")) {
+      return;
+    }
+    if (hasSelectionAtPoint(targetEl, event.clientX, event.clientY, event.currentTarget)) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    openMessageMenu({ x: event.clientX, y: event.clientY });
+  };
+
+  const handleMessageKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (!hasProse) return;
+    handleContextMenuKeyDown(event, openMessageMenu);
+  };
 
   const metaRow = <MessageActionsBar copyText={copyText} formattedTime={formattedTime} />;
 
@@ -393,6 +441,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
             data-role={turnTestId ? role : undefined}
             data-status={turnStatus}
             data-message-role="user"
+            onContextMenu={handleMessageContextMenu}
+            onKeyDown={handleMessageKeyDown}
             className={cn(
               "group/message mb-5 flex min-w-0 flex-col items-end gap-1 ml-auto",
               dc.userRow,
@@ -471,6 +521,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
           data-status={turnStatus}
           data-message-role="assistant"
           aria-label={turnLabel}
+          onContextMenu={handleMessageContextMenu}
+          onKeyDown={handleMessageKeyDown}
           className={cn("group/message flex flex-col items-start gap-1.5 mt-1 mb-4 w-full", className)}
         >
           {headerSlot}

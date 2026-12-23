@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Folder, Globe } from "lucide-react";
 
 import { BOOKMARK_BAR_ROOT, bookmarkChildren, type BookmarkTree } from "../lib/browserLibrary";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuPoint } from "../lib/contextMenu";
 import { isMacHost } from "../lib/platform";
 
 interface BrowserBookmarkBarProps {
@@ -12,7 +14,29 @@ interface BrowserBookmarkBarProps {
 /** Bookmarks bar under the toolbar: bar-root bookmarks as buttons, folders as drop-down menus. */
 export function BrowserBookmarkBar({ tree, onOpen }: BrowserBookmarkBarProps) {
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const items = bookmarkChildren(tree, BOOKMARK_BAR_ROOT);
+
+  const openBookmarkMenu = (url: string, position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      [
+        { kind: "item", id: "open", label: "Open" },
+        { kind: "item", id: "copy-url", label: "Copy URL" },
+      ],
+      position,
+      (id) => {
+        if (id === "open") onOpen(url);
+        else if (id === "copy-url") void copyTextToClipboard(url);
+      },
+      { signal: controller.signal, ariaLabel: "Bookmark actions" },
+    ).catch(() => undefined);
+  };
+
   return (
     <div
       role="toolbar"
@@ -31,6 +55,14 @@ export function BrowserBookmarkBar({ tree, onOpen }: BrowserBookmarkBarProps) {
             type="button"
             title={entry.item.url}
             onClick={() => onOpen(entry.item.url)}
+            onKeyDown={(event) => {
+              handleContextMenuKeyDown(event, (position) => openBookmarkMenu(entry.item.url, position));
+            }}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openBookmarkMenu(entry.item.url, { x: event.clientX, y: event.clientY });
+            }}
             className="flex max-w-40 shrink-0 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted"
           >
             <Globe className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -62,6 +94,7 @@ export function BrowserBookmarkBar({ tree, onOpen }: BrowserBookmarkBarProps) {
             setOpenFolderId(null);
             onOpen(url);
           }}
+          onBookmarkContextMenu={openBookmarkMenu}
           onClose={() => setOpenFolderId(null)}
         />
       ) : null}
@@ -73,11 +106,13 @@ function BookmarkFolderMenu({
   tree,
   folderId,
   onOpen,
+  onBookmarkContextMenu,
   onClose,
 }: {
   tree: BookmarkTree;
   folderId: string;
   onOpen: (url: string) => void;
+  onBookmarkContextMenu: (url: string, position: NativeMenuPoint) => void;
   onClose: () => void;
 }) {
   const [path, setPath] = useState<string[]>([folderId]);
@@ -92,7 +127,22 @@ function BookmarkFolderMenu({
       {items.length === 0 ? <span className="px-1 text-muted-foreground">Empty folder</span> : null}
       {items.map((entry) =>
         entry.kind === "bookmark" ? (
-          <button key={entry.item.id} type="button" role="menuitem" title={entry.item.url} onClick={() => onOpen(entry.item.url)} className="flex max-w-48 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted">
+          <button
+            key={entry.item.id}
+            type="button"
+            role="menuitem"
+            title={entry.item.url}
+            onClick={() => onOpen(entry.item.url)}
+            onKeyDown={(event) => {
+              handleContextMenuKeyDown(event, (position) => onBookmarkContextMenu(entry.item.url, position));
+            }}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onBookmarkContextMenu(entry.item.url, { x: event.clientX, y: event.clientY });
+            }}
+            className="flex max-w-48 items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted"
+          >
             <Globe className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
             <span className="truncate">{entry.item.title}</span>
           </button>

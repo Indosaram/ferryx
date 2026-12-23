@@ -1,6 +1,9 @@
+import { useEffect, useRef } from "react";
 import { Clock, Pause, Play, Trash2, Zap } from "lucide-react";
 
+import { copyTextToClipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import type { CronJob } from "./cronClient";
@@ -50,12 +53,53 @@ export function CronJobRow({
       : job.id;
   const prompt = typeof job.payload?.prompt === "string" ? job.payload.prompt : null;
   const isBusy = busyAction !== null;
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
+
+  const openJobMenu = (position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const items: NativeMenuEntry[] = [
+      { kind: "item", id: "trigger", label: "Run Now", enabled: !isBusy && job.enabled },
+      job.enabled
+        ? { kind: "item", id: "pause", label: "Pause Job", enabled: !isBusy }
+        : { kind: "item", id: "resume", label: "Resume Job", enabled: !isBusy },
+      { kind: "separator" },
+      { kind: "item", id: "copy-schedule", label: "Copy Schedule" },
+      { kind: "item", id: "copy-id", label: "Copy Job ID" },
+      { kind: "separator" },
+      { kind: "item", id: "delete", label: "Delete Job", enabled: !isBusy, destructive: true },
+    ];
+    void openContextMenu(
+      "cmd_native_popup_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "trigger") onTrigger(job.id);
+        else if (id === "pause") onPause(job.id);
+        else if (id === "resume") onResume(job.id);
+        else if (id === "copy-schedule") void copyTextToClipboard(job.expression);
+        else if (id === "copy-id") void copyTextToClipboard(job.id);
+        else if (id === "delete") onDelete(job.id);
+      },
+      { signal: controller.signal, ariaLabel: `Job actions for ${title}` },
+    ).catch(() => undefined);
+  };
 
   return (
     <article
       data-testid="cron-job-row"
       data-job-id={job.id}
       data-enabled={job.enabled ? "true" : "false"}
+      onKeyDown={(event) => {
+        handleContextMenuKeyDown(event, openJobMenu);
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openJobMenu({ x: event.clientX, y: event.clientY });
+      }}
       className={cn(
         "flex flex-col gap-2 rounded-xl border border-border bg-card p-3.5 transition-colors",
         selected && "bg-worktree-sidebar-accent",

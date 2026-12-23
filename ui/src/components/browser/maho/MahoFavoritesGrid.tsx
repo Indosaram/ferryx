@@ -4,8 +4,10 @@ import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, rectSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { CircleAlert, EyeOff, Globe, GripVertical, PanelRight, StarOff, WandSparkles, X } from "lucide-react";
-import { useId, useState, type CSSProperties } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
+import { useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
+import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../../lib/contextMenu";
 
 import {
   browserStore,
@@ -14,8 +16,9 @@ import {
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
-import { activateMahoTab, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
+import { activateMahoTab, closeMahoTabFromRow, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
 import { toast } from "sonner";
+import { openMahoTabContextMenu } from "./mahoTabContextMenu";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
 export type MahoFavoritesGridProps = {
@@ -24,6 +27,7 @@ export type MahoFavoritesGridProps = {
   onActivateTab?: (browserId: string) => void;
   /** Absent on a host with no pane system (the remote web client); tiles then omit the action. */
   onOpenBesideTerminal?: (browserId: string) => void;
+  onSessionClosed?: (browserId: string) => void;
 };
 
 const FAVORITES = MAHO_LAYOUT_TOKENS.favorites;
@@ -42,24 +46,45 @@ function favoriteTileStyle(): CSSProperties {
 
 function FavoriteTile({
   tab,
+  store,
   active,
   onActivate,
   onUnpin,
   onOpenBesideTerminal,
+  onClose,
 }: {
   tab: BrowserStoreTab;
+  store: BrowserStore;
   active: boolean;
   onActivate: (browserId: string) => void;
   onUnpin: (browserId: string) => void;
   onOpenBesideTerminal?: (browserId: string) => void;
+  onClose?: (browserId: string) => void;
 }) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id: mahoDragId({ kind: "tab", tabId: tab.browserId }),
   });
+  const menuAbort = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbort.current?.abort(), []);
+  const attachment = useBrowserAgentAttachment(tab.browserId);
   const label = tab.title.trim() || displayUrl(tab.url);
   const isPrivate = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
   const errorText = tabErrorText(tab);
   const errorTextId = useId();
+  const openTileMenu = (position: NativeMenuPoint) => {
+    menuAbort.current?.abort();
+    const controller = new AbortController();
+    menuAbort.current = controller;
+    void openMahoTabContextMenu({
+      tab,
+      store,
+      position,
+      signal: controller.signal,
+      attachment,
+      onOpenBesideTerminal,
+      onClose,
+    }).catch(() => toast.error("Could not open tab menu"));
+  };
   return (
     <div
       ref={setNodeRef}
@@ -67,6 +92,14 @@ function FavoriteTile({
       data-selected={active ? "true" : undefined}
       data-error={tab.hydrationError ?? undefined}
       data-dragging={isDragging ? "true" : undefined}
+      onKeyDown={(event) => {
+        handleContextMenuKeyDown(event, openTileMenu);
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openTileMenu({ x: event.clientX, y: event.clientY });
+      }}
       style={{
         ...favoriteTileStyle(),
         transform: CSS.Transform.toString(transform),
@@ -141,7 +174,7 @@ function FavoriteTile({
   );
 }
 
-export function MahoFavoritesGrid({ store = browserStore, activeBrowserId = null, onActivateTab, onOpenBesideTerminal }: MahoFavoritesGridProps) {
+export function MahoFavoritesGrid({ store = browserStore, activeBrowserId = null, onActivateTab, onOpenBesideTerminal, onSessionClosed }: MahoFavoritesGridProps) {
   const favorites = useBrowserStore(selectFavoriteTabs, store);
   const [hintDismissed, setHintDismissed] = useState(false);
   const columns = favoriteColumns(favorites.length);
@@ -171,10 +204,12 @@ export function MahoFavoritesGrid({ store = browserStore, activeBrowserId = null
           <FavoriteTile
             key={tab.browserId}
             tab={tab}
+            store={store}
             active={tab.browserId === activeBrowserId}
             onActivate={activate}
             onUnpin={(browserId) => moveTabToToday(store, browserId)}
             onOpenBesideTerminal={onOpenBesideTerminal}
+            onClose={(browserId) => closeMahoTabFromRow(store, browserId, onSessionClosed)}
           />
         ))}
       </SortableContext>

@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createBrowserStore, type BrowserStore } from "../../../state/browserStore";
 import { useNativeTerminalVisibility } from "../../../lib/nativeTerminalVisibility";
+import { ContextMenuHost } from "../../ui/ContextMenuHost";
 import {
   MahoLibraryMode,
   archiveCountText,
@@ -236,7 +237,12 @@ describe("archive", () => {
     expect(store.getState().tabs.github).toBeUndefined();
 
     const onOpenTab = vi.fn();
-    render(<MahoLibraryMode store={store} onOpenTab={onOpenTab} />);
+    render(
+      <>
+        <MahoLibraryMode store={store} onOpenTab={onOpenTab} />
+        <ContextMenuHost />
+      </>,
+    );
 
     fireEvent.click(await screen.findByRole("button", { name: "Restore archived tab GitHub" }));
 
@@ -368,36 +374,46 @@ describe("archive controls", () => {
     }
   });
 
-  it("offers Restore and Delete on the archived row's context menu", () => {
+  it("offers Restore, Copy URL and Delete on the archived row's context menu", () => {
     const store = makeStore();
     archiveClosedTab(store, "docs", "Docs");
     const onOpenTab = vi.fn();
-    render(<MahoLibraryMode store={store} onOpenTab={onOpenTab} />);
+    render(
+      <>
+        <ContextMenuHost />
+        <MahoLibraryMode store={store} onOpenTab={onOpenTab} />
+      </>,
+    );
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Restore archived tab Docs" }).closest(".maho-library-row") as Element);
 
-    const menu = screen.getByRole("dialog", { name: "Archived tab actions" });
-    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Restore", "Delete"]);
+    const menu = screen.getByRole("menu", { name: "Archived tab actions" });
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Restore", "Copy URL", "Delete"]);
 
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Restore" }));
     expect(store.getState().tabs.docs).toBeDefined();
     expect(store.getState().archive).toHaveLength(0);
     expect(onOpenTab).toHaveBeenCalledWith("docs");
-    expect(screen.queryByRole("dialog", { name: "Archived tab actions" })).toBeNull();
+    expect(screen.queryByRole("menu", { name: "Archived tab actions" })).toBeNull();
   });
 
   it("deletes from the context menu and closes it on Escape", () => {
     const store = makeStore();
     archiveClosedTab(store, "docs", "Docs");
-    render(<MahoLibraryMode store={store} />);
+    render(
+      <>
+        <ContextMenuHost />
+        <MahoLibraryMode store={store} />
+      </>,
+    );
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Restore archived tab Docs" }).closest(".maho-library-row") as Element);
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(screen.queryByRole("dialog", { name: "Archived tab actions" })).toBeNull();
+    expect(screen.queryByRole("menu", { name: "Archived tab actions" })).toBeNull();
     expect(store.getState().archive).toHaveLength(1);
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Restore archived tab Docs" }).closest(".maho-library-row") as Element);
-    fireEvent.click(within(screen.getByRole("dialog", { name: "Archived tab actions" })).getByRole("menuitem", { name: "Delete" }));
+    fireEvent.click(within(screen.getByRole("menu", { name: "Archived tab actions" })).getByRole("menuitem", { name: "Delete" }));
     expect(store.getState().archive).toHaveLength(0);
     expect(store.getState().tabs.docs).toBeUndefined();
   });
@@ -623,7 +639,12 @@ describe("media, archive errors, async bookmark forms, and readable error text",
       .mockReturnValueOnce({ ok: false, error: "unknown-space" });
     const onOpenTab = vi.fn();
 
-    render(<MahoLibraryMode store={store} onOpenTab={onOpenTab} />);
+    render(
+      <>
+        <MahoLibraryMode store={store} onOpenTab={onOpenTab} />
+        <ContextMenuHost />
+      </>,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Restore archived tab Docs" }));
 
     expect(restoreSpy).toHaveBeenCalledWith("arch-1");

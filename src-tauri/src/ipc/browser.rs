@@ -2330,6 +2330,57 @@ fn cef_event_sink<R: tauri::Runtime>(
                 );
                 return;
             }
+            Event::OsrContextMenu {
+                tab,
+                request_id,
+                x,
+                y,
+                payload_json,
+            } => {
+                let parsed = serde_json::from_str::<serde_json::Value>(&payload_json)
+                    .ok()
+                    .and_then(|value| match value {
+                        serde_json::Value::Array(items)
+                            if !items.is_empty() && items.len() <= 256 =>
+                        {
+                            Some(serde_json::Value::Array(items))
+                        }
+                        _ => None,
+                    });
+                let Some(items) = parsed else {
+                    tracing::warn!(%tab, request_id, "dropping malformed or empty OSR context menu payload");
+                    let _ = cef_engine::offscreen_input(
+                        ferryx_browser_engine_protocol::Command::OsrContextMenuSelect {
+                            tab,
+                            request_id,
+                            command_id: None,
+                        },
+                    );
+                    return;
+                };
+                if app
+                    .emit(
+                        crate::ipc::browser_osr::BROWSER_OSR_CONTEXT_MENU_EVENT,
+                        serde_json::json!({
+                            "browserId": tab,
+                            "requestId": request_id,
+                            "x": x,
+                            "y": y,
+                            "items": items,
+                        }),
+                    )
+                    .is_err()
+                {
+                    let _ = cef_engine::offscreen_input(
+                        ferryx_browser_engine_protocol::Command::OsrContextMenuSelect {
+                            tab,
+                            request_id,
+                            command_id: None,
+                        },
+                    );
+                }
+                return;
+            }
             Event::FormSubmitted { tab, payload } => {
                 crate::ipc::browser_vault::handle_form_submitted(&app, &manager, &tab, &payload);
                 return;

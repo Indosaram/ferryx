@@ -33,7 +33,10 @@ function popup() {
     registered.resolve();
     return registration.promise;
   });
-  bridge.invoke.mockImplementationOnce((_command: string, args: { items: NativeMenuEntry[]; position: { x: number; y: number } }) => {
+  bridge.invoke.mockImplementation((command: string, args: { items: NativeMenuEntry[]; position: { x: number; y: number } }) => {
+    if (command === "cmd_clipboard_write_text") {
+      return Promise.reject(new Error("native clipboard unavailable in jsdom"));
+    }
     invoked.resolve(args);
     return completion.promise;
   });

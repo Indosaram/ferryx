@@ -47,7 +47,6 @@ export function useCalendarClient({
   // UX states
   const [quickAddText, setQuickAddText] = useState("");
   const [selectedEventIds, setSelectedEventIds] = useState<string[]>([]);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; event: CalendarEvent } | null>(null);
 
   const [workingHoursStart, setWorkingHoursStart] = useState("09:00");
   const [workingHoursEnd, setWorkingHoursEnd] = useState("18:00");
@@ -613,8 +612,6 @@ export function useCalendarClient({
     setQuickAddText,
     selectedEventIds,
     setSelectedEventIds,
-    contextMenu,
-    setContextMenu,
     fetchEvents,
     reloadEvents,
     loadPreferences,

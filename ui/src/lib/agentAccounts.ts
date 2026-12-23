@@ -1,5 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useRef, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AGENT_ACCOUNT_LAST_USED_STORAGE_KEY, getMigratedItem } from "./storageKeys";
 
@@ -11,6 +11,37 @@ export type AccountProvider = "claude" | "codex";
 export const ACCOUNT_PROVIDERS: readonly AccountProvider[] = ["claude", "codex"];
 
 export const PROVIDER_LABEL: Record<AccountProvider, string> = { claude: "Claude", codex: "Codex" };
+
+/** Mirrors Rust `probe_claude::CLAUDE_PROBE_CADENCE_MS` / `probe_codex::CODEX_PROBE_CADENCE_MS`. */
+export const PROVIDER_PROBE_CADENCE_MS: Readonly<Record<AccountProvider, number>> = {
+  claude: 900_000,
+  codex: 300_000,
+};
+
+/** The account provider an agent launches with, or null when accounts do not apply to it. */
+export function accountProviderOf(agentName: string): AccountProvider | null {
+  const name = agentName.trim().toLowerCase();
+  return name === "claude" || name === "codex" ? name : null;
+}
+
+export const AGENT_ACCOUNTS_CHANGED_EVENT = "ferryx:agent-accounts-changed";
+const AGENT_ACCOUNTS_BROADCAST_CHANNEL = "ferryx:agent-accounts";
+const WINDOW_BROADCAST_SENDER = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+
+export function notifyAgentAccountsChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(AGENT_ACCOUNTS_CHANGED_EVENT));
+  }
+  if (typeof BroadcastChannel !== "undefined") {
+    try {
+      const channel = new BroadcastChannel(AGENT_ACCOUNTS_BROADCAST_CHANNEL);
+      channel.postMessage({ type: "changed", sender: WINDOW_BROADCAST_SENDER });
+      channel.close();
+    } catch {
+      // BroadcastChannel unavailable or closed in this runtime; same-window event already fired.
+    }
+  }
+}
 
 /** `QuotaStatus`: only `fresh` numbers are current; every other state is explicitly not `0%`. */
 export type QuotaStatus =
@@ -80,12 +111,156 @@ function upsertBody(request: UpsertAccountRequest): UpsertAccountRequest {
 
 export const agentAccountsApi: AgentAccountsApi = {
   list: () => invoke<AgentAccountsView>("cmd_agent_accounts_list"),
-  upsert: (request) => invoke<AgentAccountProfile>("cmd_agent_accounts_upsert", { request: upsertBody(request) }),
-  remove: (accountId) => invoke<boolean>("cmd_agent_accounts_delete", { accountId }),
-  setChain: (provider, accountIds) => invoke<string[]>("cmd_agent_accounts_set_chain", { provider, accountIds: [...accountIds] }),
-  probeNow: (accountId) => invoke<QuotaSnapshot>("cmd_agent_accounts_probe_now", { accountId }),
-  toggle: (accountId, enabled) => invoke<AgentAccountProfile>("cmd_agent_accounts_toggle", { accountId, enabled }),
+  upsert: async (request) => {
+    const profile = await invoke<AgentAccountProfile>("cmd_agent_accounts_upsert", { request: upsertBody(request) });
+    notifyAgentAccountsChanged();
+    return profile;
+  },
+  remove: async (accountId) => {
+    const removed = await invoke<boolean>("cmd_agent_accounts_delete", { accountId });
+    notifyAgentAccountsChanged();
+    return removed;
+  },
+  setChain: async (provider, accountIds) => {
+    const chain = await invoke<string[]>("cmd_agent_accounts_set_chain", { provider, accountIds: [...accountIds] });
+    notifyAgentAccountsChanged();
+    return chain;
+  },
+  probeNow: async (accountId) => {
+    const quota = await invoke<QuotaSnapshot>("cmd_agent_accounts_probe_now", { accountId });
+    notifyAgentAccountsChanged();
+    return quota;
+  },
+  toggle: async (accountId, enabled) => {
+    const profile = await invoke<AgentAccountProfile>("cmd_agent_accounts_toggle", { accountId, enabled });
+    notifyAgentAccountsChanged();
+    return profile;
+  },
 };
+
+/**
+ * Evaluates a cached quota reading at `nowMs`, mirroring Rust `QuotaSnapshot::effective`: a
+ * `fresh` snapshot older than three provider cadences downgrades to `stale` so long-lived windows
+ * never display stale remaining percentages or exhaustion flags as current.
+ */
+export function effectiveQuotaSnapshot(
+  provider: AccountProvider,
+  quota: QuotaSnapshot | null | undefined,
+  nowMs = Date.now(),
+): QuotaSnapshot | null | undefined {
+  if (!quota || quota.status.state !== "fresh") return quota;
+  const staleAfterMs = PROVIDER_PROBE_CADENCE_MS[provider] * 3;
+  if (nowMs - quota.sampledAtMs > staleAfterMs) {
+    return { ...quota, status: { state: "stale" } };
+  }
+  return quota;
+}
+
+/** Native menu label for a named account profile, with current-age quota and enabled cues. */
+export function formatAccountMenuLabel(
+  agentLabel: string,
+  profile: AgentAccountProfile,
+  nowMs = Date.now(),
+): string {
+  const base = `${agentLabel} — ${profile.label}`;
+  const effectiveQuota = effectiveQuotaSnapshot(profile.provider, profile.lastQuota, nowMs);
+  const hints: string[] = [];
+  if (isQuotaExhausted(effectiveQuota)) {
+    hints.push("Exhausted");
+  } else if (effectiveQuota?.status.state === "fresh") {
+    const values = [effectiveQuota.fiveHourRemainingPct, effectiveQuota.weeklyRemainingPct].filter(
+      (pct): pct is number => pct !== null && pct !== undefined && Number.isFinite(pct),
+    );
+    if (values.length > 0) {
+      const text = remainingPercentText(effectiveQuota, Math.min(...values));
+      if (text !== "—") hints.push(text);
+    }
+  }
+  if (!profile.enabled) hints.push("Off");
+  return hints.length > 0 ? `${base} (${hints.join(" · ")})` : base;
+}
+
+const EMPTY_PROFILES: readonly AgentAccountProfile[] = [];
+
+function defaultLoadAccountProfiles(): Promise<readonly AgentAccountProfile[]> {
+  if (!isTauri()) return Promise.resolve(EMPTY_PROFILES);
+  return agentAccountsApi.list().then((view) => view.profiles);
+}
+
+/**
+ * Keeps a lightweight cache of saved local account profiles in sync with Settings edits, other
+ * desktop windows, background quota probes, and remote toggles (via focus/visibility refreshes)
+ * so native menus build account entries synchronously with zero async delay on click.
+ */
+export function useAgentAccountProfiles(
+  enabled: boolean,
+  loadProfiles: () => Promise<readonly AgentAccountProfile[]> = defaultLoadAccountProfiles,
+): readonly AgentAccountProfile[] {
+  const [profiles, setProfiles] = useState<readonly AgentAccountProfile[]>(EMPTY_PROFILES);
+  const loadRef = useRef(loadProfiles);
+  loadRef.current = loadProfiles;
+
+  useEffect(() => {
+    if (!enabled) {
+      setProfiles(EMPTY_PROFILES);
+      return;
+    }
+    let live = true;
+    let requestSeq = 0;
+    const refresh = () => {
+      const seq = ++requestSeq;
+      let pending: Promise<readonly AgentAccountProfile[]>;
+      try {
+        pending = Promise.resolve(loadRef.current());
+      } catch {
+        return;
+      }
+      void pending
+        .then((next) => {
+          if (live && seq === requestSeq) {
+            setProfiles(Array.isArray(next) ? next : EMPTY_PROFILES);
+          }
+        })
+        .catch(() => {
+          // Retain the last known profile list on transient background refresh errors.
+        });
+    };
+    const onVisibilityChange = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") refresh();
+    };
+    refresh();
+    window.addEventListener(AGENT_ACCOUNTS_CHANGED_EVENT, refresh);
+    window.addEventListener("focus", refresh);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        channel = new BroadcastChannel(AGENT_ACCOUNTS_BROADCAST_CHANNEL);
+        channel.onmessage = (event: MessageEvent<{ sender?: string }>) => {
+          // Same-window notifications already ran via AGENT_ACCOUNTS_CHANGED_EVENT.
+          if (event.data?.sender === WINDOW_BROADCAST_SENDER) return;
+          refresh();
+        };
+      } catch {
+        channel = null;
+      }
+    }
+    return () => {
+      live = false;
+      requestSeq += 1;
+      window.removeEventListener(AGENT_ACCOUNTS_CHANGED_EVENT, refresh);
+      window.removeEventListener("focus", refresh);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      channel?.close();
+    };
+  }, [enabled]);
+
+  return profiles;
+}
 
 const RESERVED_NAMES = new Set([
   "con", "prn", "aux", "nul",

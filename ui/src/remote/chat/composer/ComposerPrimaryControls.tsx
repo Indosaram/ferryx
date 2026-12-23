@@ -156,6 +156,9 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
   emptyPrimaryAction,
 }) => {
   const [sendMenuOpen, setSendMenuOpen] = useState(false);
+  const sendMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const sendMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const sendMenuPopupRef = useRef<HTMLDivElement | null>(null);
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const longPressFiredRef = useRef(false);
   const cancelLongPress = useCallback(() => {
@@ -163,7 +166,8 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
     longPressTimerRef.current = null;
   }, []);
   useEffect(() => cancelLongPress, [cancelLongPress]);
-  const beginLongPress = useCallback(() => {
+  const beginLongPress = useCallback((event: React.PointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType === "mouse") return;
     longPressFiredRef.current = false;
     cancelLongPress();
     longPressTimerRef.current = setTimeout(() => {
@@ -172,6 +176,28 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
       setSendMenuOpen(true);
     }, SEND_LONG_PRESS_MS);
   }, [cancelLongPress]);
+  useEffect(() => {
+    if (!sendMenuOpen) return;
+    sendMenuPopupRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
+    const onPointerDown = (event: PointerEvent) => {
+      if (sendMenuContainerRef.current && !sendMenuContainerRef.current.contains(event.target as Node)) {
+        setSendMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSendMenuOpen(false);
+        sendMenuTriggerRef.current?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [sendMenuOpen]);
   const handleScheduledSend = (choice: DesktopChatSendChoice) => {
     setSendMenuOpen(false);
     onScheduledChoice(choice);
@@ -221,7 +247,18 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
             onPointerUp: cancelLongPress,
             onPointerLeave: cancelLongPress,
             onPointerCancel: cancelLongPress,
-            onContextMenu: (event: React.MouseEvent) => event.preventDefault(),
+            onContextMenu: (event: React.MouseEvent) => {
+              event.preventDefault();
+              event.stopPropagation();
+              cancelLongPress();
+              const pointerType = (event.nativeEvent as { pointerType?: string }).pointerType;
+              if (pointerType === "touch") {
+                longPressFiredRef.current = true;
+                if (canSubmit) setSendMenuOpen(true);
+                return;
+              }
+              if (canSubmit) setSendMenuOpen((open) => !open);
+            },
           }
         : {})}
       className={cn(
@@ -314,8 +351,9 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
               {stopInPrimarySlot ? stopButton : null}
               {showsSend && !scheduledSend ? sendButton : null}
               {showsSend && scheduledSend ? (
-                <div className="relative flex shrink-0 items-center gap-0.5">
+                <div ref={sendMenuContainerRef} className="relative flex shrink-0 items-center gap-0.5">
                   <button
+                    ref={sendMenuTriggerRef}
                     type="button"
                     data-testid="send-mode-menu"
                     aria-label="Send options"
@@ -330,11 +368,32 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   </button>
                   {sendMenuOpen && canSubmit ? (
                     <div
+                      ref={sendMenuPopupRef}
                       role="menu"
                       aria-label="Send options"
                       data-testid="send-mode-options"
                       onKeyDown={(event) => {
-                        if (event.key === "Escape") setSendMenuOpen(false);
+                        if (event.key === "Escape") {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          setSendMenuOpen(false);
+                          sendMenuTriggerRef.current?.focus();
+                          return;
+                        }
+                        const items = Array.from(
+                          event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+                        );
+                        if (items.length === 0) return;
+                        const current = items.indexOf(document.activeElement as HTMLButtonElement);
+                        let next = -1;
+                        if (event.key === "ArrowDown") next = current < 0 ? 0 : (current + 1) % items.length;
+                        else if (event.key === "ArrowUp") next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+                        else if (event.key === "Home") next = 0;
+                        else if (event.key === "End") next = items.length - 1;
+                        if (next >= 0) {
+                          event.preventDefault();
+                          items[next]?.focus();
+                        }
                       }}
                       className="absolute bottom-full right-0 z-20 mb-2 flex min-w-44 flex-col rounded-xl border border-chat-border bg-chat-surface-raised p-1 shadow-lg"
                     >

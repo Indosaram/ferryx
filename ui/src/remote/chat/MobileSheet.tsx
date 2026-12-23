@@ -1,5 +1,5 @@
 import { X, type LucideIcon } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import { useOverlayHistory } from "../home/usePhoneNavigation";
@@ -45,6 +45,10 @@ export type MobileSheetProps = {
   testId?: string;
   /** Fill the screen below the status bar instead of sizing to the content. */
   fullHeight?: boolean;
+  /** Wrap body children in default sheet padding (`px-2 py-1`); disable for full-bleed sticky headers. */
+  bodyPadding?: boolean;
+  /** Optional callback ref for the sheet panel itself (e.g. a left-edge back swipe). */
+  panelCallbackRef?: (element: HTMLElement | null) => void;
 };
 
 /**
@@ -96,10 +100,19 @@ export function MobileSheet({
   footer,
   testId,
   fullHeight = false,
+  bodyPadding = true,
+  panelCallbackRef,
 }: MobileSheetProps) {
   // Every sheet closes on the platform back gesture; a caller cannot forget to ask for it.
   useOverlayHistory(open, () => onOpenChange(false));
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const setPanelRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      panelRef.current = node;
+      panelCallbackRef?.(node);
+    },
+    [panelCallbackRef],
+  );
   const layerRef = useRef<HTMLDivElement | null>(null);
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
@@ -284,7 +297,7 @@ export function MobileSheet({
         )}
       />
       <div
-        ref={panelRef}
+        ref={setPanelRef}
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel}
@@ -332,9 +345,9 @@ export function MobileSheet({
             "min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-sleek",
             !footer && "pb-safe-sheet",
           )}
-          style={{ touchAction: "pan-y" }}
+          style={{ touchAction: "pan-x pan-y" }}
         >
-          <div className="px-2 py-1">{children}</div>
+          {bodyPadding ? <div className="px-2 py-1">{children}</div> : children}
         </div>
         {footer ? (
           <div className="shrink-0 border-t border-chat-border bg-chat-surface px-4 pt-3 pb-safe-sheet">

@@ -623,6 +623,7 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
         className={`relative flex-1 w-full h-full flex items-center justify-center overflow-hidden ${coarsePointer ? "touch-none" : "touch-manipulation"} [@media(pointer:fine)]:cursor-crosshair`}
         onClick={handleViewportClick}
         onWheel={handleWheel}
+        onContextMenu={(event) => event.preventDefault()}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}

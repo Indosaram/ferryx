@@ -540,12 +540,12 @@ pub fn provider_statuses_cached_or_reveal(
     provider_statuses_from_vault(broker, presence)
 }
 
-/// Provider statuses computed from the vault, revealing values once.
+/// Provider statuses computed from all configured sources after revealing vault values once.
 ///
 /// This is the daemon-side entry the owner dispatch calls for `cloud.provider_status` and after
-/// `cloud.migrate_secrets`. It reads with [`cached_or_reveal`], which publishes the map to the
-/// cache, so a later synchronous [`ferryx_foundation::cloud_secrets::load_var`] in this process answers
-/// from the vault instead of the file.
+/// `cloud.migrate_secrets`. It reads with [`cached_or_reveal`], which publishes the revealed vault
+/// map to the process cache, and then evaluates [`provider_statuses_from_sources`] so the first
+/// call matches the cached path when keys are split between the vault and the legacy env file.
 ///
 /// # Errors
 /// Returns every [`reveal_as_internal_principal`] failure, so a denied prompt surfaces as a refusal

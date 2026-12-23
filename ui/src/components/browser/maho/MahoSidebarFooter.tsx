@@ -4,7 +4,8 @@
 // primary-text and neutral-glyph palette roles, not each Space's swatch.
 
 import { Archive, Plus } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../../lib/contextMenu";
 
 import {
   browserStore,
@@ -30,8 +31,31 @@ export function MahoSidebarFooter({ store = browserStore, libraryOpen = false, o
   const spaces = useBrowserStore(selectSpaceList, store);
   const activeSpaceId = useBrowserStore((state) => state.activeSpaceId, store);
   const [creatingLocal, setCreatingLocal] = useState(false);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const creating = creatingProp ?? creatingLocal;
   const toggleCreating = () => { if (onCreateSpace) onCreateSpace(); else setCreatingLocal((current) => !current); };
+
+  const openSpaceMenu = (spaceId: string, spaceName: string, position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const canDelete = spaces.length > 1;
+    const items: NativeMenuEntry[] = [
+      { kind: "item", id: "switch", label: "Switch to Space", enabled: spaceId !== activeSpaceId },
+      ...(canDelete ? [{ kind: "separator" as const }, { kind: "item" as const, id: "delete", label: "Delete Space", destructive: true }] : []),
+    ];
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "switch") store.setActiveSpace(spaceId);
+        else if (id === "delete" && canDelete) store.deleteSpace(spaceId);
+      },
+      { signal: controller.signal, ariaLabel: `Space actions for ${spaceName}` },
+    ).catch(() => undefined);
+  };
 
   return (
     <div className="maho-footer">
@@ -57,6 +81,14 @@ export function MahoSidebarFooter({ store = browserStore, libraryOpen = false, o
             aria-pressed={space.id === activeSpaceId}
             title={space.name}
             onClick={() => store.setActiveSpace(space.id)}
+            onKeyDown={(event) => {
+              handleContextMenuKeyDown(event, (position) => openSpaceMenu(space.id, space.name, position));
+            }}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openSpaceMenu(space.id, space.name, { x: event.clientX, y: event.clientY });
+            }}
           >
             <span className="maho-space-dot__indicator" aria-hidden="true" />
             <MahoSpaceIdentity icon={space.icon} />

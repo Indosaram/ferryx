@@ -1268,7 +1268,11 @@ impl Runtime {
                 _ = async {
             // 15s cadence keeps 3 full outbound pings inside the host's 60s read watchdog
             // (remote/server.rs) while avoiding control-channel pressure during bursts.
-            let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+            #[cfg(not(test))]
+            const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+            #[cfg(test)]
+            const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+            let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
             keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             keepalive.tick().await;
             #[cfg(test)]
@@ -1645,8 +1649,10 @@ impl Runtime {
                 result = proxy.receive(), if proxy.controller().is_some() => {
                         match result {
                             Ok(_) => {
-                                // Do not reset outbound keepalive on receive: host->client output
-                                // does not satisfy the host's 60s client->host read watchdog.
+                                // Do not reset the outbound keepalive timer on inbound frames:
+                                // host->client output does not satisfy the host's 60s
+                                // client->host read watchdog, so resetting on output starves
+                                // keepalive pings on active panes and triggers 60s disconnects.
                             }
                             Err(failure) => {
                                 proxy.recovery_failed(&failure);
@@ -3140,9 +3146,9 @@ mod tests {
             ))
             .await
             .unwrap();
-        let status = published_status(&mut events, &id, "blocked").await;
+        let status = published_status(&mut events, &id, "owner_unavailable").await;
         assert_eq!(status.1, None);
-        assert_eq!(status.3.as_deref(), Some("PAIRED_HOST_INVALID_RESPONSE"));
+        assert_eq!(status.3, None);
         runtime.detach(&id).await.unwrap();
         shutdown.send(()).unwrap();
         server.await.unwrap();
@@ -3796,8 +3802,8 @@ mod tests {
         let _ = server.await;
     }
 
-    /// The identity the attach fence proves for a paired session: minted by the runtime per
-    /// actor, constant for that actor's life, and never reused by a replacement actor.
+    /// The identity the attach fence proves for a paired session: derived from the proxy id,
+    /// constant for the session's life, and shared by a replacement actor for the same session.
     #[tokio::test]
     async fn paired_session_incarnation_survives_actor_replacement_and_names_one_session() {
         let runtime = Runtime::default();
@@ -4178,5 +4184,185 @@ mod tests {
                 .and_then(|d| d.after_sequence),
             Some(Epoch(20))
         );
+    }
+
+    #[tokio::test]
+    async fn paired_terminal_outcome_ownership_changed_recovers_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service, None)
+            .unwrap();
+        let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
+        let first = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first.commands.send(FixtureCommand::Attach).await.unwrap();
+        first
+            .commands
+            .send(FixtureCommand::Output(11))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first
+            .commands
+            .send(FixtureCommand::Frame(serde_json::json!({
+                "type": "terminalOutcome",
+                "target": {
+                    "sessionId": "s",
+                    "backendSessionId": "s",
+                    "daemonEpoch": "1"
+                },
+                "incarnation": "a:1",
+                "generation": "7",
+                "state": "blocked",
+                "blockedReason": "SESSION_OWNERSHIP_CHANGED",
+                "exitCode": null
+            })))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("proxy must reconnect instead of blocking on terminalOutcome")
+            .unwrap();
+        second.commands.send(FixtureCommand::Attach).await.unwrap();
+        second
+            .commands
+            .send(FixtureCommand::Output(12))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let status = actor_barrier(&runtime, &id).await;
+        assert_eq!(status.0, "proxy_attached");
+        assert_eq!(status.3, None);
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paired_status_disconnected_recovers_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service, None)
+            .unwrap();
+        let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
+        let first = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first.commands.send(FixtureCommand::Attach).await.unwrap();
+        first
+            .commands
+            .send(FixtureCommand::Output(11))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first
+            .commands
+            .send(FixtureCommand::Frame(serde_json::json!({
+                "type": "status",
+                "status": "disconnected",
+                "target": {"machineId": "a", "daemonEpoch": "1", "sessionId": "s"}
+            })))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("proxy must reconnect on status:disconnected")
+            .unwrap();
+        second.commands.send(FixtureCommand::Attach).await.unwrap();
+        second
+            .commands
+            .send(FixtureCommand::Output(12))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let status = actor_barrier(&runtime, &id).await;
+        assert_eq!(status.0, "proxy_attached");
+        assert_eq!(status.3, None);
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paired_keepalive_still_sends_ping_under_continuous_output() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service, None)
+            .unwrap();
+        let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
+        let mut socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        socket.commands.send(FixtureCommand::Attach).await.unwrap();
+        socket
+            .commands
+            .send(FixtureCommand::Output(11))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let cmds = socket.commands.clone();
+        let feeder = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(800));
+            for seq in 12u64..25u64 {
+                tick.tick().await;
+                if cmds.send(FixtureCommand::Output(seq)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let saw_ping = tokio::time::timeout(Duration::from_secs(7), async {
+            while let Some(msg) = socket.received.recv().await {
+                if let axum::extract::ws::Message::Text(text) = msg {
+                    if text.contains(r#""ping""#) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        feeder.abort();
+        assert!(
+            saw_ping,
+            "outbound keepalive ping must not be starved by inbound output"
+        );
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
     }
 }

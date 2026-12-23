@@ -613,6 +613,30 @@ describe("mobile terminal input lifecycle", () => {
       expect(onOpenFile).not.toHaveBeenCalled();
       expect(document.activeElement).toBe(sink());
     });
+
+    it("ignores non-primary, Ctrl+Click, and dragged mouse interactions on file paths, opening on a clean primary click", () => {
+      const onOpenFile = vi.fn();
+      render(<RemoteTerminal sessionId="a" token="token-a" onOpenFile={onOpenFile} />);
+      establishReady();
+      showLine("error at src/main.rs:42");
+
+      // Right-click, middle-click, and macOS Ctrl+Click must never open the file viewer.
+      fireEvent.pointerDown(grid(), { pointerId: 1, pointerType: "mouse", button: 2, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 1, pointerType: "mouse", button: 2, clientX: 125, clientY: 10 });
+      fireEvent.pointerDown(grid(), { pointerId: 2, pointerType: "mouse", button: 1, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 2, pointerType: "mouse", button: 1, clientX: 125, clientY: 10 });
+      fireEvent.pointerDown(grid(), { pointerId: 3, pointerType: "mouse", button: 0, ctrlKey: true, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 3, pointerType: "mouse", button: 0, ctrlKey: true, clientX: 125, clientY: 10 });
+      // Dragging across the path (> 8px) must not trigger a click open.
+      fireEvent.pointerDown(grid(), { pointerId: 4, pointerType: "mouse", button: 0, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 4, pointerType: "mouse", button: 0, clientX: 180, clientY: 10 });
+      expect(onOpenFile).not.toHaveBeenCalled();
+
+      // A clean primary click opens the file link.
+      fireEvent.pointerDown(grid(), { pointerId: 5, pointerType: "mouse", button: 0, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 5, pointerType: "mouse", button: 0, clientX: 125, clientY: 10 });
+      expect(onOpenFile).toHaveBeenCalledWith("src/main.rs", 42);
+    });
   });
 
   describe("keep screen on", () => {

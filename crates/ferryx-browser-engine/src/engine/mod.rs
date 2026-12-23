@@ -564,6 +564,7 @@ fn close(tab: &str) {
     // Ferryx closed the tab: requests it held are denied (dropped) and their prompts go.
     permissions::forget_tab(tab);
     challenges::forget_tab(tab);
+    osr::forget_tab(tab);
     PENDING_FOCUS.with_borrow_mut(|pending| pending.remove(tab));
     FOCUS_ON_SHOW.with_borrow_mut(|pending| pending.remove(tab));
     if let Some(pane) = TABS.with_borrow_mut(|tabs| tabs.remove(tab))
@@ -904,6 +905,11 @@ fn execute(command: Command) {
         Command::Accelerators { chords } => {
             ACCELERATORS.set(chords.into_iter().collect());
         }
+        Command::OsrContextMenuSelect {
+            tab,
+            request_id,
+            command_id,
+        } => osr::select_context_menu(&tab, request_id, command_id),
     }
 }
 
@@ -1197,6 +1203,7 @@ mod tests {
 /// Ferryx closed stdin (it quit or dropped this engine): close every browser, then quit.
 fn quit() {
     QUITTING.set(true);
+    osr::cancel_all_context_menus();
     let browsers: Vec<Browser> = TABS
         .with_borrow_mut(|tabs| {
             tabs.drain()
@@ -1569,6 +1576,13 @@ wrap_client! {
         fn render_handler(&self) -> Option<RenderHandler> {
             if osr::enabled() {
                 return Some(osr::OsrRenderHandler::new());
+            }
+            None
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            if osr::enabled() {
+                return Some(osr::OsrContextMenuHandler::new());
             }
             None
         }
