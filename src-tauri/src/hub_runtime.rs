@@ -15,7 +15,11 @@ pub(crate) mod holder_refs;
 // Supervisor chat (plan `goat-supervisor-lease-chat-ui` rev 4). `chat_seams` is the frozen
 // contract; each other module is owned by the lane its doc comment names.
 mod agent_memory;
+mod agent_memory_claude;
+mod agent_memory_codex;
+mod agent_memory_files;
 mod agent_memory_mhc;
+mod agent_memory_project;
 pub(crate) mod chat_dispatch;
 pub(crate) mod chat_events;
 pub(crate) mod chat_outbox;

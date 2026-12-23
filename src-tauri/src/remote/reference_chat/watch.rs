@@ -117,7 +117,8 @@ impl FileStamp {
     }
 }
 
-fn file_identity(meta: &std::fs::Metadata, path: &Path) -> Option<(u64, u64)> {
+/// `(device, inode)` of a file or directory.
+pub(crate) fn file_identity(meta: &std::fs::Metadata, path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -128,10 +129,15 @@ fn file_identity(meta: &std::fs::Metadata, path: &Path) -> Option<(u64, u64)> {
     {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
         };
         let _ = meta;
-        let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+        // Without that flag no directory opens.
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .ok()?;
         let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
         // SAFETY: the live file owns the handle and info points to a correctly sized output buffer.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
