@@ -774,3 +774,46 @@ describe("SupervisorChatSurface", () => {
     expect(await screen.findByTestId("memory-row")).toHaveTextContent("Keep memory usable");
   });
 });
+
+describe("a sent message and the stored draft", () => {
+  const stored = () => Object.keys(window.localStorage).map((key) => window.localStorage.getItem(key)).join("\n");
+
+  /** A surface whose sends stay open until answered, as while a reply runs. */
+  async function sendAndLeave(threadId: string | undefined) {
+    const fake = createFakeChatTransport();
+    if (threadId) await seedThread(fake, threadId, "Deploy");
+    let answer: (refuse: boolean) => void = () => undefined;
+    const run = ((op: ChatOp) => {
+      if (op.op !== "sendTurn") return fake.run(op);
+      return new Promise((resolve) => {
+        answer = (refuse) => resolve(refuse ? { ok: false, error: { code: "THREAD_BUSY", message: "busy" } } : fake.run(op));
+      });
+    }) as FakeChatTransport["run"];
+    const client = createSupervisorChatClient({ ...fake, run });
+    const view = render(<SupervisorChatSurface client={client} variant="desktop" {...(threadId ? { threadId } : {})} />);
+    await waitFor(() => expect(screen.getByTestId("chat-composer-input")).toBeEnabled());
+    typeAndSend("deploy it");
+    view.unmount();
+    return { client, answer: (refuse: boolean) => answer(refuse), sending: () => fake };
+  }
+
+  it("is not offered again after the owner switched away while the reply ran", async () => {
+    const { client } = await sendAndLeave("thr-a");
+    render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("");
+  });
+
+  it("does not stay as the new-chat draft", async () => {
+    const { answer } = await sendAndLeave(undefined);
+    await waitFor(() => expect(stored()).not.toContain("deploy it"));
+    await act(async () => answer(false));
+    expect(stored()).not.toContain("deploy it");
+  });
+
+  it("returns to its own thread when the send is refused after the surface is gone", async () => {
+    const { client, answer } = await sendAndLeave("thr-a");
+    await act(async () => answer(true));
+    render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("deploy it");
+  });
+});

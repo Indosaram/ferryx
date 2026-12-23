@@ -481,6 +481,20 @@ export function SupervisorChatSurface({
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
+
+  // A sent message leaves the stored draft at the moment it is sent: the surface may be gone (another
+  // bot chosen) before the answer arrives, and a stored copy would offer the same message again.
+  const clearStoredDraft = (threadId: string) => {
+    if (typeof window !== "undefined") saveDraft(window.localStorage, { hostId, supervisorId: supervisorKey, threadId }, { text: "", attachments: [] });
+  };
+  /** Puts a refused message back under the bot and thread it was sent from. */
+  const restoreDraft = (threadId: string, text: string) => {
+    if (revoked || typeof window === "undefined") return;
+    const target = { hostId, supervisorId: supervisorKey, threadId };
+    if (!loadDraft(window.localStorage, target).text) saveDraft(window.localStorage, target, { text, attachments: [] });
+    const shown = draftTargetRef.current;
+    if (shown.supervisorId === supervisorKey && shown.threadId === threadId) setDraft((current) => current || text);
+  };
   const handleDraftChange = useCallback(
     (next: string) => {
       setDraft(next);
@@ -568,6 +582,7 @@ export function SupervisorChatSurface({
   const runSend = async (send: PendingSend) => {
     if (sendingRef.current || readOnly) return;
     sendingRef.current = true;
+    clearStoredDraft(send.threadId);
     setPending(send);
     setSending(true);
     setRunningTurn({ threadId: send.threadId, requestId: send.requestId });
@@ -590,6 +605,8 @@ export function SupervisorChatSurface({
     if (!stillRunning) setRunningTurn(null);
     if (!result.ok) {
       // The send stays pending: a retry reuses its requestId so the holder runs it at most once.
+      // A running turn, or a send that may have landed, is not offered again.
+      if (result.error.code !== TURN_IN_PROGRESS && result.error.code !== "OPERATION_OUTCOME_UNKNOWN") restoreDraft(send.threadId, send.prompt);
       setSendError(sendErrorCopy(result.error));
       setSendErrorCode(result.error.code);
       return;
@@ -603,13 +620,7 @@ export function SupervisorChatSurface({
     // A queued or running send is no longer pending: it lives in the outbox or the thread feed.
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
     setPending(null);
-    setDraft((current) => {
-      const next = current.trim() === send.prompt ? "" : current;
-      if (typeof window !== "undefined" && !revoked) {
-        saveDraft(window.localStorage, draftTargetRef.current, { text: next, attachments: [] });
-      }
-      return next;
-    });
+    setDraft((current) => (current.trim() === send.prompt ? "" : current));
     if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
     // The model choice was for this reply only: the next one runs on the thread's model again.
     if (send.modelOverride) setModelByThread(({ [send.threadId]: _spent, ...rest }) => rest);
@@ -650,18 +661,24 @@ export function SupervisorChatSurface({
       void runSend(pending);
       return;
     }
+    const sentFrom = threadKey;
+    clearStoredDraft(sentFrom);
     let attachments: readonly TurnAttachment[];
     try {
       attachments = await Promise.all(staged.map((image) => encodeTurnAttachment(image.file)));
     } catch {
       setSendError("Couldn't read an attached image. Remove it and try again.");
+      restoreDraft(sentFrom, prompt);
       return;
     }
     if (!selectedId) {
       // Sending with no thread open starts one named after the message.
       const modelOverride = nextModelOverride(NEW_THREAD_KEY);
       const created = await createThread(threadTitleFrom(prompt));
-      if (!created) return;
+      if (!created) {
+        restoreDraft(sentFrom, prompt);
+        return;
+      }
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
       setModelByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
