@@ -2,17 +2,18 @@
 // launch is for, then the agent starts through the normal launch path.
 import { useEffect, useRef, useState } from "react";
 
-import { agentAccountsApi, PROVIDER_LABEL, type AccountProvider, type AgentAccountProfile } from "../lib/agentAccounts";
+import {
+  accountProviderOf,
+  agentAccountsApi,
+  PROVIDER_LABEL,
+  type AccountProvider,
+  type AgentAccountProfile,
+} from "../lib/agentAccounts";
 import { AgentAccountPicker } from "./AgentAccountPicker";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 
+export { accountProviderOf };
 export type LaunchableAgent = { name: string; command: string; args: string };
-
-/** The account provider an agent launches with, or null when accounts do not apply to it. */
-export function accountProviderOf(agentName: string): AccountProvider | null {
-  const name = agentName.trim().toLowerCase();
-  return name === "claude" || name === "codex" ? name : null;
-}
 
 export function AgentAccountLaunchDialog({
   agent,

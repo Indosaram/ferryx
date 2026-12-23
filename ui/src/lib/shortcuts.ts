@@ -789,19 +789,52 @@ export type NativeMenuItemSpec = {
 };
 export type NativeMenuSectionSpec = { readonly label: MenuSection; readonly items: readonly NativeMenuItemSpec[] };
 
+const ACCELERATOR_KEY_NAMES: Readonly<Record<string, string>> = {
+  " ": "Space",
+  ",": "Comma",
+  "/": "Slash",
+  "=": "Equal",
+  "+": "Equal",
+  "-": "Minus",
+  "[": "BracketLeft",
+  "]": "BracketRight",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+};
+
+/** Formats a binding in Tauri/muda native menu accelerator syntax (e.g. `CmdOrCtrl+Shift+B`). */
+export function formatBindingAccelerator(
+  rawBinding: ShortcutBinding,
+  isMac = detectMacPlatform(),
+): string | undefined {
+  const binding = resolveBinding(rawBinding, isMac);
+  if (!binding.key) return undefined;
+  return [
+    binding.mod ? "CmdOrCtrl" : null,
+    binding.control && !(binding.mod && !isMac) ? "Ctrl" : null,
+    binding.alt ? "Alt" : null,
+    binding.shift ? "Shift" : null,
+    ACCELERATOR_KEY_NAMES[binding.key] ??
+      (binding.key.length === 1 ? binding.key.toUpperCase() : binding.key),
+  ]
+    .filter(Boolean)
+    .join("+");
+}
+
 export function buildNativeMenuTable(resolved: readonly ShortcutDefinition[], context: ShortcutCommandContext): NativeMenuSectionSpec[] {
   const sections: MenuSection[] = ["File", "Edit", "View", "Session", "Worktree", "Window", "Help"];
+  const isMac = context.isMac ?? detectMacPlatform();
   return sections.map((label) => ({ label, items: resolved.filter((s) => s.menu?.section === label)
     .sort((a, b) => (a.menu?.order ?? 0) - (b.menu?.order ?? 0))
-    .map((shortcut) => {
-      const binding = resolveBinding(shortcut.binding, context.isMac ?? detectMacPlatform());
-      const isMac = context.isMac ?? detectMacPlatform();
-      const keyNames: Readonly<Record<string, string>> = { ",": "Comma", "/": "Slash", "=": "Equal", "+": "Equal", "-": "Minus", "[": "BracketLeft", "]": "BracketRight", ArrowLeft: "Left", ArrowRight: "Right", ArrowUp: "Up", ArrowDown: "Down" };
-      return { id: shortcut.id, label: shortcut.menu?.label ?? shortcut.title,
-        enabled: isShortcutEnabled(shortcut, context), role: shortcut.menu?.role,
-        shortcut: binding.key ? [binding.mod ? "CmdOrCtrl" : null, binding.control && !(binding.mod && !isMac) ? "Ctrl" : null,
-          binding.alt ? "Alt" : null, binding.shift ? "Shift" : null, keyNames[binding.key] ?? (binding.key.length === 1 ? binding.key.toUpperCase() : binding.key)].filter(Boolean).join("+") : undefined };
-    }) }));
+    .map((shortcut) => ({
+      id: shortcut.id,
+      label: shortcut.menu?.label ?? shortcut.title,
+      enabled: isShortcutEnabled(shortcut, context),
+      role: shortcut.menu?.role,
+      shortcut: formatBindingAccelerator(shortcut.binding, isMac),
+    })) }));
 }
 
 export function buildPaletteCommandsFromRegistry(resolved: readonly ShortcutDefinition[], context: ShortcutCommandContext, handlers: ShortcutHandlers) {
@@ -974,6 +1007,17 @@ export function shortcutLabel(
   const shortcut = resolvedShortcut(id, overrides, preset, isMac);
   if (!shortcut) return "";
   return formatBindingLabel(shortcut.binding, isMac);
+}
+
+export function shortcutAccelerator(
+  id: ShortcutActionId,
+  isMac = detectMacPlatform(),
+  overrides: ShortcutOverrideMap = NO_OVERRIDES,
+  preset: ShortcutPreset = "default",
+): string | undefined {
+  const shortcut = resolvedShortcut(id, overrides, preset, isMac);
+  if (!shortcut) return undefined;
+  return formatBindingAccelerator(shortcut.binding, isMac);
 }
 
 export function shortcutAliasesLabels(

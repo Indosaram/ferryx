@@ -43,6 +43,7 @@ import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalize
 import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { accountProviderOf, useAgentAccountProfiles, type AgentAccountProfile } from "../lib/agentAccounts";
 import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
@@ -263,12 +264,11 @@ type TerminalSplitViewProps = {
   /** Opens the picker of browser tabs on paired machines. Omit to hide its menu entry. */
   onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab?: (tabId: string, profileId?: string) => void;
-  onAddMarkdown?: () => void;
-  onAddMobileEmulator?: () => void;
   onOpenSettings?: () => void;
   onOpenCommandPalette?: () => void;
   agents?: Array<{ name: string; command: string; args: string }>;
   onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
+  accountLaunchAvailable?: boolean;
   onNewChat?: (agent: ChatAgent) => void;
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
@@ -350,15 +350,14 @@ export function TerminalSplitView({
   onAddTab = NOOP,
   onMoveTabToWindow,
   listOtherWindows,
-  onAddBrowserTab = NOOP,
+  onAddBrowserTab,
   onAddRemoteBrowserTab,
   onDuplicateBrowserTab = NOOP,
-  onAddMarkdown,
-  onAddMobileEmulator,
   onOpenSettings,
   onOpenCommandPalette,
   agents,
   onLaunchAgent,
+  accountLaunchAvailable,
   onNewChat,
   onSplitChat,
   chatViewAvailable = false,
@@ -641,6 +640,18 @@ export function TerminalSplitView({
     [onOpenCommandPalette, paletteChord],
   );
 
+  const resolvedAccountLaunchAvailable =
+    accountLaunchAvailable ??
+    !(chatRemoteProject || isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId));
+  const hasAccountBackedAgent = useMemo(
+    () => (agents ?? []).some((agent) => accountProviderOf(agent.name) !== null),
+    [agents],
+  );
+  // Load saved local account profiles once for the whole split view rather than once per TabBar.
+  const agentAccountProfiles = useAgentAccountProfiles(
+    resolvedAccountLaunchAvailable && Boolean(onLaunchAgent) && hasAccountBackedAgent,
+  );
+
   const sharedGroupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer" | "tabStripLeading" | "tabStripActions"> = {
     layout: normalizedLayout,
     groups,
@@ -661,11 +672,11 @@ export function TerminalSplitView({
     onAddBrowserTab,
     onAddRemoteBrowserTab,
     onDuplicateBrowserTab,
-    onAddMarkdown,
-    onAddMobileEmulator,
     onOpenSettings,
     agents,
     onLaunchAgent,
+    accountLaunchAvailable: resolvedAccountLaunchAvailable,
+    agentAccountProfiles,
     onNewChat,
     onSplitChat,
     chatViewAvailable,
@@ -757,11 +768,11 @@ export function TerminalSplitView({
             onAddBrowser={onAddBrowserTab}
             onAddRemoteBrowser={onAddRemoteBrowserTab}
             onDuplicateBrowser={onDuplicateBrowserTab}
-            onAddMarkdown={onAddMarkdown}
-            onAddMobileEmulator={onAddMobileEmulator}
             onOpenSettings={onOpenSettings}
             agents={agents}
             onLaunchAgent={onLaunchAgent}
+            accountLaunchAvailable={resolvedAccountLaunchAvailable}
+            agentAccountProfiles={agentAccountProfiles}
             onNewChat={onNewChat}
             defaultAgentId={defaultAgentId}
             leadingSpacer={leadingSpacer}
@@ -905,14 +916,14 @@ type TabGroupViewProps = {
   onAddTab: (shell?: string) => void;
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
-  onAddBrowserTab: (url?: string, profileId?: string) => void;
+  onAddBrowserTab?: (url?: string, profileId?: string) => void;
   onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab: (tabId: string, profileId?: string) => void;
-  onAddMarkdown?: () => void;
-  onAddMobileEmulator?: () => void;
   onOpenSettings?: () => void;
   agents?: Array<{ name: string; command: string; args: string }>;
   onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
+  accountLaunchAvailable?: boolean;
+  agentAccountProfiles?: readonly AgentAccountProfile[];
   onNewChat?: (agent: ChatAgent) => void;
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
@@ -994,12 +1005,12 @@ function TabGroupView({
   listOtherWindows,
   onAddBrowserTab,
   onAddRemoteBrowserTab,
-  onAddMarkdown,
   onDuplicateBrowserTab,
-  onAddMobileEmulator,
   onOpenSettings,
   agents,
   onLaunchAgent,
+  accountLaunchAvailable,
+  agentAccountProfiles,
   onNewChat,
   onSplitChat,
   chatViewAvailable,
@@ -1181,10 +1192,14 @@ function TabGroupView({
             onAddTab();
           }
         }}
-        onAddBrowser={(url, profileId) => {
-          focusGroup();
-          onAddBrowserTab(url, profileId);
-        }}
+        onAddBrowser={
+          onAddBrowserTab
+            ? (url, profileId) => {
+                focusGroup();
+                onAddBrowserTab(url, profileId);
+              }
+            : undefined
+        }
         onAddRemoteBrowser={
           onAddRemoteBrowserTab
             ? () => {
@@ -1194,22 +1209,6 @@ function TabGroupView({
             : undefined
         }
         onDuplicateBrowser={onDuplicateBrowserTab}
-        onAddMarkdown={
-          onAddMarkdown
-            ? () => {
-                focusGroup();
-                onAddMarkdown();
-              }
-            : undefined
-        }
-        onAddMobileEmulator={
-          onAddMobileEmulator
-            ? () => {
-                focusGroup();
-                onAddMobileEmulator();
-              }
-            : undefined
-        }
         onOpenSettings={onOpenSettings}
         agents={agents}
         defaultAgentId={defaultAgentId}
@@ -1221,6 +1220,8 @@ function TabGroupView({
               }
             : undefined
         }
+        accountLaunchAvailable={accountLaunchAvailable}
+        agentAccountProfiles={agentAccountProfiles}
         onNewChat={
           onNewChat
             ? (agent) => {

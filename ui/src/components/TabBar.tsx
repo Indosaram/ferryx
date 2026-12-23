@@ -7,6 +7,14 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { ActivitySummary } from "../lib/activity";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import {
+  accountProviderOf,
+  formatAccountMenuLabel,
+  useAgentAccountProfiles,
+  writeLastUsedAccount,
+  type AgentAccountProfile,
+} from "../lib/agentAccounts";
+import { resolveAgentLogo } from "../lib/agentIcon";
+import {
   newBrowserTabUrl,
   resolveSupportedBrowserProfileId,
   supportedBrowserProfiles,
@@ -20,7 +28,7 @@ import {
   requestSessionLifecycleAction,
   useSleepingSessionIds,
 } from "../lib/sessionLifecycle";
-import { formatBindingLabel, isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
+import { isMacShortcutPlatform, shortcutAccelerator, shortcutLabel } from "../lib/shortcuts";
 import { useShortcutOverrides } from "../lib/shortcutOverrides";
 import { getSystemPermissionsStatus } from "../lib/tauri";
 import { isTerminalTab, type FileTab, type WorkspaceTab } from "../lib/types";
@@ -28,7 +36,6 @@ import type { TerminalTabDisplay } from "../state/tabDisplay";
 import { SortableTab, type TabConnectionState } from "./tab-dnd/SortableTab";
 import type { TabDropEdge } from "./tab-dnd/tabDragTypes";
 import { IconButton } from "./ui/IconButton";
-import { AgentAccountLaunchDialog, accountProviderOf, type LaunchableAgent } from "./AgentAccountLaunchDialog";
 import { fileManagerActionLabel } from "./WorktreeList";
 
 type TabBarProps = {
@@ -76,12 +83,14 @@ type TabBarProps = {
   /** Opens the picker of browser tabs on paired machines. */
   onAddRemoteBrowser?: () => void;
   onDuplicateBrowser?: (tabId: string, profileId?: string) => void;
-  onAddMarkdown?: () => void;
-  onAddMobileEmulator?: () => void;
   onOpenSettings?: () => void;
   agents?: Array<{ name: string; command: string; args: string; enabled?: boolean; available?: boolean }>;
   /** `accountId` is set only by the "choose account" launch: null is the default account. */
   onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
+  /** False on remote (SSH/paired) projects where local account profiles cannot be applied. */
+  accountLaunchAvailable?: boolean;
+  /** Optional preloaded/injected saved account profiles; omits IPC loading when provided. */
+  agentAccountProfiles?: readonly AgentAccountProfile[];
   /** Local-only: opens a new tab running `agent` with its pane in chat view. Omit to hide New Chat. */
   onNewChat?: (agent: { name: string; command: string; args: string }) => void;
   /** Local-only: splits the tab's focused pane with `agent` in chat view. Omit to hide Split Chat. */
@@ -182,11 +191,11 @@ export function TabBar({
   onAddBrowser,
   onAddRemoteBrowser,
   onDuplicateBrowser,
-  onAddMarkdown,
-  onAddMobileEmulator,
   onOpenSettings,
   agents,
   onLaunchAgent,
+  accountLaunchAvailable = true,
+  agentAccountProfiles,
   onNewChat,
   onSplitChat,
   defaultAgentId,
@@ -202,7 +211,6 @@ export function TabBar({
   targetHostPlatform,
 }: TabBarProps) {
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
-  const [accountLaunch, setAccountLaunch] = useState<LaunchableAgent | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const renameCancelledRef = useRef(false);
   const fileTabLabelById = useMemo(() => computeFileTabLabels(tabs), [tabs]);
@@ -224,6 +232,17 @@ export function TabBar({
   // Hidden entry point only: the tab.newBrowser shortcut stays bound in App.
   const offerBrowser = Boolean(onAddBrowser) && advancedFeatures;
   const sleepingSessionIds = useSleepingSessionIds();
+  const hasAccountBackedAgent = useMemo(
+    () =>
+      (agents ?? []).some(
+        (agent) => agent.enabled !== false && agent.available !== false && accountProviderOf(agent.name) !== null,
+      ),
+    [agents],
+  );
+  const loadedAccountProfiles = useAgentAccountProfiles(
+    agentAccountProfiles === undefined && accountLaunchAvailable && Boolean(onLaunchAgent) && hasAccountBackedAgent,
+  );
+  const effectiveAccountProfiles = agentAccountProfiles ?? loadedAccountProfiles;
 
   useEffect(() => {
     if (renamingTabId && !tabs.some((tab) => tab.id === renamingTabId)) setRenamingTabId(null);
@@ -309,28 +328,20 @@ export function TabBar({
 
   const openNewTabMenuAt = useCallback((position: NativeMenuPoint, onError?: () => void) => {
     contextMenuSeqRef.current += 1;
+    const newTerminalShortcut = shortcutAccelerator("tab.newTerminal", isMac, shortcutOverrides);
     const items: NativeMenuEntry[] = [
       {
         kind: "item",
         id: "new-terminal",
         label: "New Terminal",
-        shortcut: shortcutLabel("tab.newTerminal", isMac, shortcutOverrides),
+        icon: "terminal",
+        ...(newTerminalShortcut ? { shortcut: newTerminalShortcut } : {}),
       },
     ];
-    const newChatAgents = onNewChat ? chatAgents() : [];
-    if (newChatAgents.length > 0) {
-      items.push({
-        kind: "submenu",
-        label: "New Chat",
-        items: newChatAgents.map((agent, index) => ({
-          kind: "item" as const,
-          id: `new-chat:${agent.name}`,
-          label: agent.name.charAt(0).toUpperCase() + agent.name.slice(1),
-          icon: `agent:${agent.name}`,
-          ...(index === 0 ? { shortcut: shortcutLabel("tab.newChat", isMac, shortcutOverrides) } : {}),
-        })),
-      });
-    }
+    const actions: Record<string, () => void> = {
+      "new-terminal": () => onAdd(),
+      "agent-settings": () => onOpenSettings?.(),
+    };
     if (isWindows) {
       items.push({
         kind: "submenu",
@@ -339,35 +350,101 @@ export function TabBar({
           kind: "item",
           id: option.id,
           label: option.label,
+          icon: "terminal",
         })),
       });
+      for (const option of WINDOWS_SHELL_OPTIONS) {
+        actions[option.id] = () => onAdd(option.shell);
+      }
     }
-    if (advancedFeatures) {
+    const newChatAgents = onNewChat ? chatAgents() : [];
+    const newChatShortcut = shortcutAccelerator("tab.newChat", isMac, shortcutOverrides);
+    if (newChatAgents.length === 1) {
+      const onlyAgent = newChatAgents[0]!;
+      const label = onlyAgent.name.charAt(0).toUpperCase() + onlyAgent.name.slice(1);
+      const id = `new-chat:${onlyAgent.name}`;
+      items.push({
+        kind: "item",
+        id,
+        label: `New Chat (${label})`,
+        icon: resolveAgentLogo(onlyAgent.name) ? `agent:${onlyAgent.name}` : "chat",
+        ...(newChatShortcut ? { shortcut: newChatShortcut } : {}),
+      });
+      actions[id] = () => onNewChat?.(onlyAgent);
+    } else if (newChatAgents.length > 1) {
+      items.push({
+        kind: "submenu",
+        label: "New Chat",
+        items: newChatAgents.map((agent, index) => ({
+          kind: "item" as const,
+          id: `new-chat:${agent.name}`,
+          label: agent.name.charAt(0).toUpperCase() + agent.name.slice(1),
+          icon: resolveAgentLogo(agent.name) ? `agent:${agent.name}` : "chat",
+          ...(index === 0 && newChatShortcut ? { shortcut: newChatShortcut } : {}),
+        })),
+      });
+      for (const agent of newChatAgents) {
+        actions[`new-chat:${agent.name}`] = () => onNewChat?.(agent);
+      }
+    }
+    if (offerBrowser && onAddBrowser) {
+      const profiles = supportedBrowserProfiles(browserSettings);
+      const defaultProfileId = resolveSupportedBrowserProfileId(
+        browserSettings.defaultProfileId,
+        browserSettings,
+      );
+      const newBrowserShortcut = shortcutAccelerator("tab.newBrowser", isMac, shortcutOverrides);
       items.push({
         kind: "item",
         id: "new-browser",
         label: "New Browser Tab",
-        shortcut: shortcutLabel("tab.newBrowser", isMac, shortcutOverrides),
+        icon: defaultProfileId === "private" ? "browser-private" : "browser",
+        ...(newBrowserShortcut ? { shortcut: newBrowserShortcut } : {}),
       });
-      if (onAddRemoteBrowser) {
-        items.push({ kind: "item", id: "remote-browser", label: "Browser Tab on Another Machine…" });
+      actions["new-browser"] = () => onAddBrowser(newBrowserTabUrl(browserSettings));
+
+      if (profiles.length === 2) {
+        const secondary = profiles.find((profile) => profile.id !== defaultProfileId) ?? profiles[1];
+        if (secondary) {
+          const id = `new-browser-profile:${secondary.id}`;
+          items.push({
+            kind: "item",
+            id,
+            label: `New ${secondary.name} Browser Tab`,
+            icon: secondary.id === "private" ? "browser-private" : "browser",
+          });
+          actions[id] = () => onAddBrowser(newBrowserTabUrl(browserSettings), secondary.id);
+        }
+      } else if (profiles.length >= 3) {
+        items.push({
+          kind: "submenu",
+          label: "New Browser Profile",
+          items: profiles.map((profile) => ({
+            kind: "item" as const,
+            id: `new-browser-profile:${profile.id}`,
+            label:
+              profile.id === defaultProfileId && profile.name.trim().toLowerCase() !== "default"
+                ? `${profile.name} (Default)`
+                : profile.name,
+            icon: profile.id === "private" ? "browser-private" : "browser",
+          })),
+        });
+        for (const profile of profiles) {
+          // Always pass the explicit profile ID so an active Browser Space's profile does not
+          // override the user's explicit selection when picking the default profile.
+          actions[`new-browser-profile:${profile.id}`] = () =>
+            onAddBrowser(newBrowserTabUrl(browserSettings), profile.id);
+        }
       }
     }
-    if (onAddMarkdown) {
+    if (advancedFeatures && onAddRemoteBrowser) {
       items.push({
         kind: "item",
-        id: "new-markdown",
-        label: "New Markdown",
-        shortcut: formatBindingLabel({ key: "m", mod: true, shift: true }, isMac),
+        id: "remote-browser",
+        label: "Browser Tab on Another Machine…",
+        icon: "browser",
       });
-    }
-    if (onAddMobileEmulator) {
-      items.push({
-        kind: "item",
-        id: "new-mobile-emulator",
-        label: "New Mobile Emulator",
-        shortcut: formatBindingLabel({ key: "e", mod: true, alt: true, shift: true }, isMac),
-      });
+      actions["remote-browser"] = () => onAddRemoteBrowser();
     }
     const launchable = (agents ?? []).filter(
       (agent) => agent.enabled !== false && agent.available !== false,
@@ -381,6 +458,12 @@ export function TabBar({
     }
     if (launchable.length > 0 && onLaunchAgent) {
       items.push({ kind: "separator" });
+      items.push({
+        kind: "item",
+        id: "section:agents",
+        label: "Agents",
+        enabled: false,
+      });
       for (const agent of launchable) {
         const base = agent.name.charAt(0).toUpperCase() + agent.name.slice(1);
         const isDefault = Boolean(
@@ -390,43 +473,53 @@ export function TabBar({
           kind: "item",
           id: `agent:${agent.name}`,
           label: isDefault ? `${base} (Default)` : base,
-          icon: `agent:${agent.name}`,
+          icon: resolveAgentLogo(agent.name) ? `agent:${agent.name}` : "terminal",
         });
+        actions[`agent:${agent.name}`] = () => onLaunchAgent(agent);
       }
-      for (const agent of launchable) {
-        if (!accountProviderOf(agent.name)) continue;
-        const base = agent.name.charAt(0).toUpperCase() + agent.name.slice(1);
-        items.push({ kind: "item", id: `agent-account:${agent.name}`, label: `${base} With Account…` });
+      if (accountLaunchAvailable && effectiveAccountProfiles.length > 0) {
+        const nowMs = Date.now();
+        const accountItems: NativeMenuEntry[] = [];
+        for (const agent of launchable) {
+          const provider = accountProviderOf(agent.name);
+          if (!provider) continue;
+          const matching = effectiveAccountProfiles.filter((profile) => profile.provider === provider);
+          if (matching.length === 0) continue;
+          const base = agent.name.charAt(0).toUpperCase() + agent.name.slice(1);
+          for (const profile of matching) {
+            const id = `agent-account:${agent.name}:${profile.id}`;
+            accountItems.push({
+              kind: "item",
+              id,
+              label: formatAccountMenuLabel(base, profile, nowMs),
+              icon: `agent:${agent.name}`,
+            });
+            actions[id] = () => {
+              writeLastUsedAccount(provider, profile.id);
+              onLaunchAgent(agent, profile.id);
+            };
+          }
+        }
+        if (accountItems.length > 0) {
+          items.push({
+            kind: "submenu",
+            label: "Launch with Account",
+            items: accountItems,
+          });
+        }
       }
     }
     if (onOpenSettings) {
       items.push({ kind: "separator" });
-      items.push({ kind: "item", id: "agent-settings", label: "Agent Settings" });
-    }
-    const actions: Record<string, () => void> = {
-      "new-terminal": () => onAdd(),
-      "new-browser": () => onAddBrowser?.(newBrowserTabUrl(browserSettings)),
-      "remote-browser": () => onAddRemoteBrowser?.(),
-      "agent-settings": () => onOpenSettings?.(),
-    };
-    if (isWindows) {
-      for (const option of WINDOWS_SHELL_OPTIONS) {
-        actions[option.id] = () => onAdd(option.shell);
-      }
-    }
-    if (onAddMarkdown) actions["new-markdown"] = () => onAddMarkdown();
-    if (onAddMobileEmulator) actions["new-mobile-emulator"] = () => onAddMobileEmulator();
-    for (const agent of newChatAgents) {
-      actions[`new-chat:${agent.name}`] = () => onNewChat?.(agent);
-    }
-    if (onLaunchAgent) {
-      for (const agent of launchable) {
-        actions[`agent:${agent.name}`] = () => onLaunchAgent(agent);
-        if (accountProviderOf(agent.name)) actions[`agent-account:${agent.name}`] = () => setAccountLaunch(agent);
-      }
+      items.push({
+        kind: "item",
+        id: "agent-settings",
+        label: "Agent Settings…",
+        icon: "menu-settings",
+      });
     }
     openMenu("cmd_native_new_tab_menu", items, position, actions, onError, "New tab actions");
-  }, [advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, isMac, isWindows, onAdd, onAddBrowser, onAddMarkdown, onAddMobileEmulator, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides]);
+  }, [accountLaunchAvailable, advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, effectiveAccountProfiles, isMac, isWindows, offerBrowser, onAdd, onAddBrowser, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides]);
 
   const handleNewTabClick = () => {
     const rect = addButtonRef.current?.getBoundingClientRect();
@@ -816,14 +909,6 @@ export function TabBar({
 
       <div className="flex-1" />
       {actions ? <div className="no-drag ml-0.5 flex shrink-0 items-center gap-0.5">{actions}</div> : null}
-      {accountLaunch && onLaunchAgent ? (
-        <AgentAccountLaunchDialog
-          agent={accountLaunch}
-          provider={accountProviderOf(accountLaunch.name) ?? "claude"}
-          onClose={() => setAccountLaunch(null)}
-          onLaunch={(agent, accountId) => onLaunchAgent(agent, accountId)}
-        />
-      ) : null}
     </div>
   );
 }

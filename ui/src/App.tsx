@@ -8154,6 +8154,7 @@ function WorkspaceApp({
             onOpenCommandPalette={handleOpenCommandPalette}
             agents={launchableAgents}
             onLaunchAgent={handleLaunchAgent}
+            accountLaunchAvailable={!isRemoteProject(activeProject)}
             onNewChat={chatLaunchAvailable ? handleNewChat : undefined}
             onSplitChat={chatLaunchAvailable ? handleSplitChat : undefined}
             onSetPaneView={handleSetPaneView}
