@@ -124,12 +124,14 @@ mod tests {
         let mut stall = AudioStall::default();
         let hour = Duration::from_secs(3600);
         assert_eq!(next_action(&mut stall, Instant::now(), hour), None);
+        assert_eq!(stall.poll_interval(), Duration::from_secs(1));
     }
 
     #[test]
     fn a_stall_restarts_fast_and_again_when_the_service_was_not_ready() {
         let mut stall = AudioStall::default();
         let stopped = play(&mut stall, Instant::now(), Duration::from_secs(1));
+        assert!(stall.poll_interval() < STALL);
         let (first, action) = next_action(&mut stall, stopped, Duration::from_secs(2)).unwrap();
         assert_eq!(action, StallAction::Restart(1));
         stall.attempted(first);
@@ -157,6 +159,7 @@ mod tests {
         let (at, action) = next_action(&mut stall, now, Duration::from_secs(120)).unwrap();
         assert_eq!(action, StallAction::GiveUp);
         assert_eq!(next_action(&mut stall, at, Duration::from_secs(3600)), None);
+        assert_eq!(stall.poll_interval(), Duration::from_secs(1));
     }
 
     #[test]
