@@ -1027,6 +1027,25 @@ async fn keep_owed_release(bot: &ferryx_hub::supervisor_home::SupervisorId) {
     }
 }
 
+/// Why `bot` is given up without naming its state: the record of its last takeover cannot be
+/// read, so no checkpoint of this hub was published and the next machine may run an older one.
+async fn unreadable_takeover(
+    bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
+) -> Option<String> {
+    let record = match crate::supervisor_checkpoint::shared().takeover() {
+        Some(record) => record,
+        // The hub never opened, so the record was not loaded.
+        None => {
+            let path = crate::supervisor_takeover::path_for(&bot?)?;
+            crate::supervisor_takeover::load(&path).await?
+        }
+    };
+    (record.step == crate::supervisor_takeover::Step::Unreadable)
+        .then_some(record.older_copy)
+        .flatten()
+        .map(|trouble| trouble.message)
+}
+
 /// The bot a switch stopped hosting here.
 pub(super) struct LeftBot {
     pub(super) hosted: HostedBot,
@@ -1094,6 +1113,10 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
             }
             None
         }
+    };
+    let lost = match lost {
+        Some(lost) => Some(lost),
+        None => unreadable_takeover(hosted_bot()).await,
     };
     LEASE_CLIENT.abort_all();
     lease_followed().send_replace(false);

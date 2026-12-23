@@ -978,6 +978,13 @@ pub enum SupervisorBotsAction {
         supervisor_id: String,
         operation: Box<crate::paired_host::client::Operation>,
     },
+    /// One desktop supervisor request for a bot another machine holds (D18), answered the way a
+    /// standby answers its own bot's: the result is the `DaemonResponse`, or `null` when the
+    /// holder does not answer such a request for another machine.
+    Forward {
+        supervisor_id: String,
+        request: Box<DaemonRequest>,
+    },
 }
 
 impl SupervisorBotsAction {
@@ -988,6 +995,12 @@ impl SupervisorBotsAction {
             Self::Call { operation, .. } => {
                 crate::hub_runtime::holder_link::holder_writes(operation)
             }
+            Self::Forward { request, .. } => match request.as_ref() {
+                DaemonRequest::SupervisorSnapshot { .. }
+                | DaemonRequest::SupervisorReadV1 { .. } => false,
+                DaemonRequest::SupervisorChatV1 { op, .. } => op.mutates(),
+                _ => true,
+            },
             _ => true,
         }
     }

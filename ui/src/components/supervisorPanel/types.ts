@@ -141,4 +141,6 @@ export interface SetupCardProps extends TouchProps {
   onTurnOn: () => void;
   pending?: boolean;
   error?: string | null;
+  /** Why it cannot be turned on from here; said instead of the button. */
+  blocked?: string;
 }

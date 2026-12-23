@@ -505,6 +505,9 @@ pub struct LiveLease {
     /// Filled by the archived-goal adoption code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adoptable: Option<Vec<AdoptableGoal>>,
+    /// The chat tokens this machine's bot may not use now, each with why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chat_problems: Vec<PromotionBlock>,
     pub observe_dropped: u64,
     pub unmapped_hosts: Vec<String>,
     pub unreachable_hosts: Vec<UnreachableHost>,
@@ -640,11 +643,10 @@ pub async fn status_report_with(
     {
         problems.push(format!("lease unavailable: {}", reason.message));
     }
-    let gate = crate::chat_gate::gate();
     problems.extend(
-        gate.all()
+        crate::chat_gate::gate()
+            .current(crate::config::configured_secret)
             .into_iter()
-            .filter(|reason| gate.is_current(reason, crate::config::configured_secret))
             .map(|reason| reason.message),
     );
     if live.running && !live.http_bound {

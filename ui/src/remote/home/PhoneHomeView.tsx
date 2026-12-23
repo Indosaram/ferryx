@@ -66,7 +66,8 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
         ) : showMail ? null : showFleet ? (
           fleet
         ) : (
-          <PhoneSupervisorHome {...panel} />
+          // Keyed by the shown bot: nothing typed or read for another one survives a switch.
+          <PhoneSupervisorHome key={panel.botScope} {...panel} />
         )}
       </div>
       <nav

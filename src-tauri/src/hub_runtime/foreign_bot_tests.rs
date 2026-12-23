@@ -1,5 +1,7 @@
 use super::*;
 use crate::hub_runtime::holder_link::tests::{FakeAccount, FakeHosts};
+use crate::paired_host::inventory::HostView;
+use crate::paired_host::service::RedeemGrantRequest;
 use crate::remote::protocol::{
     SupervisorBotAck, SupervisorBotEntry, SupervisorBotHolder, SupervisorBotOutcome,
     SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest,
@@ -134,4 +136,137 @@ async fn a_call_to_one_holder_is_not_answered_by_the_next() {
     let sent = hosts.sent.lock();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, "host-mach-old");
+}
+
+/// [`FakeHosts`], keeping each operation so its bot can be read.
+#[derive(Default)]
+struct Recorded {
+    hosts: FakeHosts,
+    operations: Mutex<Vec<Operation>>,
+}
+
+#[async_trait::async_trait]
+impl PairedHosts for Recorded {
+    async fn list(&self) -> Result<Vec<HostView>, String> {
+        self.hosts.list().await
+    }
+
+    async fn redeem(&self, request: RedeemGrantRequest) -> Result<HostView, String> {
+        self.hosts.redeem(request).await
+    }
+
+    async fn send(
+        &self,
+        host: &HostView,
+        operation: Operation,
+    ) -> Result<serde_json::Value, crate::paired_host::client::ClientError> {
+        self.operations.lock().unwrap().push(operation.clone());
+        self.hosts.send(host, operation).await
+    }
+}
+
+/// The desktop's request for a bot held elsewhere is sent to its holder naming that bot, and the
+/// view of one bot never falls back to what was read of another.
+#[tokio::test]
+async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
+    use ferryx_hub::supervisor_chat::ops::ChatOp;
+    let relay = Relay {
+        holders: Mutex::new(vec!["mach-b"; 4]),
+        capability: watch::channel(Some(true)).0,
+    };
+    let lookup = HolderLookup::new();
+    let hosts = Recorded::default();
+    let account = FakeAccount {
+        session: true,
+        grants: Default::default(),
+    };
+    let state = Arc::new(RemoteGatewayState::new(
+        Arc::new(crate::terminal::TerminalService::default()),
+        crate::WorkspaceRegistry::new(),
+    ));
+    let work = SupervisorId::parse("work").unwrap();
+    let ops = SupervisorId::parse("ops").unwrap();
+    let (work_link, ops_link) = (HolderLink::new(), HolderLink::new());
+    let ask = |link, bot, request| {
+        let (lookup, relay, hosts, account, state) = (&lookup, &relay, &hosts, &account, &state);
+        async move { forward_over(lookup, link, relay, hosts, account, state, bot, &request).await }
+    };
+    let snapshot = || DaemonRequest::SupervisorSnapshot {
+        supervisor_id: Some("work".into()),
+    };
+    hosts.hosts.replies.lock().push_back(Ok(json!({
+        "lanes": [{"laneId": "lane-of-work"}],
+        "hub": {"takeoverProblem": {"code": "OLDER_COPY", "message": "an older copy"}},
+    })));
+
+    let answer = ask(&work_link, &work, snapshot()).await.unwrap();
+
+    let Some(DaemonResponse::SupervisorSnapshotOk { snapshot: view }) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(view["lanes"][0]["laneId"], "lane-of-work");
+    assert_eq!(view["hub"]["role"], "standby");
+    assert_eq!(view["hub"]["holderMachineId"], "mach-b");
+    assert_eq!(view["hub"]["takeoverProblem"]["code"], "OLDER_COPY");
+    assert_eq!(view["hub"]["holderView"]["error"], serde_json::Value::Null);
+
+    let outbox = ask(
+        &work_link,
+        &work,
+        DaemonRequest::SupervisorChatV1 {
+            op: ChatOp::OutboxList {},
+            supervisor_id: Some("work".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let Some(DaemonResponse::SupervisorChatOk { value }) = outbox else {
+        panic!("{outbox:?}");
+    };
+    assert_eq!(value["entries"], json!([]));
+
+    ask(
+        &work_link,
+        &work,
+        DaemonRequest::SupervisorChatV1 {
+            op: ChatOp::ListHarnesses {},
+            supervisor_id: Some("work".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let named: Vec<Option<String>> = hosts
+        .operations
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|operation| match operation {
+            Operation::SupervisorRead { supervisor_id, .. }
+            | Operation::SupervisorPeerChat { supervisor_id, .. } => supervisor_id.clone(),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(named, vec![Some("work".to_string()); 2]);
+
+    // Another bot whose holder cannot be read shows nothing of the first.
+    hosts.hosts.replies.lock().push_back(Err(
+        crate::hub_runtime::holder_link::tests::service_forbidden(Default::default()),
+    ));
+    let answer = ask(
+        &ops_link,
+        &ops,
+        DaemonRequest::SupervisorSnapshot {
+            supervisor_id: Some("ops".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let Some(DaemonResponse::SupervisorSnapshotOk { snapshot: view }) = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(view["lanes"], json!([]));
+    assert!(
+        view["hub"]["holderView"]["error"]["code"].is_string(),
+        "{view}"
+    );
 }

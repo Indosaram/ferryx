@@ -164,7 +164,7 @@ pub(crate) async fn ask_machine_to_take(
     let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
     ask_to_take_over(
         // Not the standby's link: that one keeps following the hosted bot's holder.
-        &crate::hub_runtime::foreign_bot::FOREIGN_LINK,
+        &crate::hub_runtime::foreign_bot::foreign_link(bot),
         &paired_hosts,
         &holder_link::AccountService,
         hosts,

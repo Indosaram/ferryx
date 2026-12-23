@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { parseConverseReply, type PanelActionResult, type PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
+import { botTrouble } from "../../lib/supervisorBots";
 import { parseTranscriptPage, type TranscriptPageLoader } from "../../lib/supervisorPanel/transcript";
 import { useTranscript, type TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
@@ -20,7 +21,7 @@ export type PanelState =
   | { readonly kind: "ready"; readonly snapshot: PanelSnapshot }
   /** The host has no panel route (404): the caller keeps the previous home until it does. */
   | { readonly kind: "unsupported" }
-  | { readonly kind: "error"; readonly message: string };
+  | { readonly kind: "error"; readonly message: string; /** The computer no longer serves this bot: nothing older stays. */ readonly gone?: boolean };
 
 function decode(body: Uint8Array | string): unknown {
   try {
@@ -63,6 +64,10 @@ export async function fetchPanel(fetchLike: SupervisorFetch): Promise<PanelState
     return { kind: "error", message: "This computer is not reachable right now." };
   }
   if (res.status === 404) return { kind: "unsupported" };
+  if (res.status === 409) {
+    const refusal = botTrouble((decode(res.body) as { error?: unknown } | null)?.error);
+    if (refusal?.code === "SUPERVISOR_NOT_HOSTED") return { kind: "error", message: refusal.message, gone: true };
+  }
   if (res.status < 200 || res.status >= 300) return { kind: "error", message: "Couldn't read the supervisor panel." };
   const data = decode(res.body);
   if (!isSnapshot(data)) return { kind: "error", message: "Couldn't read the supervisor panel." };
@@ -121,15 +126,32 @@ export type PhonePanel = {
   readonly transcript: TranscriptSource;
 };
 
+type Held = { readonly scope: string; readonly state: PanelState; readonly prLane: PrLane | null };
+
+function emptyHeld(scope: string): Held {
+  return { scope, state: { kind: "loading" }, prLane: null };
+}
+
 export function usePhonePanel(input: {
   readonly hostId: string | null;
   readonly fetchFor: (machineId: string) => SupervisorFetch | null;
   readonly bus: SupervisorFrameBus;
   readonly enabled: boolean;
+  /** The bot and computer being shown; an answer read for another one is dropped. */
+  readonly scope?: string;
 }): PhonePanel {
-  const { hostId, fetchFor, bus, enabled } = input;
-  const [state, setState] = useState<PanelState>({ kind: "loading" });
-  const [prLane, setPrLane] = useState<PrLane | null>(null);
+  const { hostId, fetchFor, bus, enabled, scope = "" } = input;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const [held, setHeld] = useState<Held>(() => emptyHeld(scope));
+  const write = useCallback((forScope: string, change: (previous: Held) => Partial<Held>) => {
+    setHeld((previous) => {
+      if (forScope !== scopeRef.current) return previous;
+      const base = previous.scope === forScope ? previous : emptyHeld(forScope);
+      return { ...base, ...change(base) };
+    });
+  }, []);
+  const { state, prLane } = held.scope === scope ? held : emptyHeld(scope);
   const fetchLike = enabled && hostId ? fetchFor(hostId) : null;
   const fetchRef = useRef(fetchLike);
   fetchRef.current = fetchLike;
@@ -140,20 +162,22 @@ export function usePhonePanel(input: {
 
   const refresh = useCallback(async () => {
     const current = fetchRef.current;
+    const forScope = scopeRef.current;
     if (!current) return;
     const seq = (seqRef.current += 1);
     const next = await fetchPanel(current);
     // A newer fetch or an event applied since: only the latest read wins; a failed refetch
-    // keeps the last good snapshot on screen.
+    // keeps the last good snapshot on screen, unless the computer stopped serving it.
     if (seqRef.current !== seq) return;
-    setState((previous) => (next.kind === "error" && previous.kind === "ready" ? previous : next));
+    write(forScope, (previous) => (next.kind === "error" && !next.gone && previous.state.kind === "ready" ? {} : { state: next }));
     // The lane rides with the panel: a pull-to-refresh reads both.
-    setPrLane(await fetchPrLane(current));
-  }, []);
+    const lane = await fetchPrLane(current);
+    write(forScope, () => ({ prLane: lane }));
+  }, [write]);
 
   useEffect(() => {
     if (!enabled || !hostId || !fetchLike) {
-      setState({ kind: "loading" });
+      write(scope, () => ({ state: { kind: "loading" } }));
       return;
     }
     const unsubscribe = bus.subscribe(hostId, (frame) => {
@@ -166,22 +190,24 @@ export function usePhonePanel(input: {
       if (!event) return;
       // The lane is not part of the snapshot: its own frame replaces it whole.
       if (event.type === "panel.prs") {
-        setPrLane(event.lane);
+        write(scope, () => ({ prLane: event.lane }));
         return;
       }
       // Sidebar lifecycle rows are applied by useRemoteSidebarModel, not this fleet snapshot.
       // In particular, they must not invalidate the phone's in-flight initial panel read.
       if (event.type === "panel.lanes") return;
       seqRef.current += 1;
-      setState((previous) => (previous.kind === "ready" ? { kind: "ready", snapshot: applyPanelEvent(previous.snapshot, event) } : previous));
+      write(scope, (previous) => (previous.state.kind === "ready" ? { state: { kind: "ready", snapshot: applyPanelEvent(previous.state.snapshot, event) } } : {}));
     });
     void refresh();
     return unsubscribe;
     // The fetch identity changes with the tunnel; a replaced tunnel resubscribes and refetches.
-  }, [enabled, hostId, fetchLike, bus, refresh, refreshTranscript]);
+  }, [enabled, hostId, fetchLike, bus, refresh, refreshTranscript, scope, write]);
 
   const act = useCallback(
     async (path: string, body?: unknown): Promise<PanelActionResult> => {
+      // Drawn for another bot: nothing is sent.
+      if (scopeRef.current !== scope) return { ok: false, stale: false, message: "You switched bots, so nothing was sent." };
       const current = fetchRef.current;
       if (!current) return { ok: false, stale: false, message: "This computer is not connected right now." };
       const result = await post(current, path, body);
@@ -189,7 +215,7 @@ export function usePhonePanel(input: {
       if (result.ok || result.stale) await refresh();
       return result;
     },
-    [refresh],
+    [refresh, scope],
   );
 
   const actions: PhonePanel["actions"] = {

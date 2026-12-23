@@ -280,12 +280,14 @@ async fn a_renewed_lease_drops_the_release_an_earlier_stop_kept() {
     })
     .await
     .unwrap();
+    let forgotten = final_release::FORGOTTEN.with(Arc::clone);
     // A new relay session renews at once.
     leased.relay.connect(false);
     leased.relay.connect(true);
+    // An earlier drop may have left its signal behind, so the file decides.
     let dropped = async {
         while final_release::kept(&bot("work")).await != Ok(None) {
-            handle.query().await;
+            forgotten.notified().await;
         }
     };
     tokio::time::timeout(LIMIT, dropped)
@@ -390,4 +392,62 @@ async fn an_unhost_that_could_not_keep_its_release_says_so() {
         .await;
     leased.host("work").await.unwrap();
     assert_eq!(ran_on(b.path()).as_deref(), Some("machine A"));
+}
+
+/// The record beside A's hub of the last takeover of `work`.
+fn record_of_work(leased: &Leased) -> std::path::PathBuf {
+    let path = crate::supervisor_takeover::path_for(&bot("work")).expect("a data directory");
+    assert!(path.starts_with(leased.a_home()), "{path:?}");
+    path
+}
+
+/// A cannot tell whether its copy is the newest one, so it names no state when it gives the bot
+/// up, and the answer says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn giving_up_a_bot_with_a_damaged_takeover_record_says_nothing_was_handed_over() {
+    let leased = Leased::start().await;
+    leased.run_work_on_a().await;
+    std::fs::write(record_of_work(&leased), "{").unwrap();
+    die_for_test().await;
+    leased.start_again(&leased.a_home()).await;
+
+    let left = leased.ask(json!({"action": "unhost"})).await.unwrap();
+
+    assert_eq!(left["handover"]["code"], "HANDOVER_FAILED", "{left}");
+    let released = leased.relay.released.lock();
+    assert_eq!(released.last().unwrap().checkpoint_id, None);
+}
+
+/// Once the takeover is known to be finished, a record that can no longer be written or read back
+/// does not keep the state from being handed on.
+#[tokio::test]
+async fn a_takeover_record_that_cannot_be_written_later_does_not_stop_the_handover() {
+    let leased = Leased::start().await;
+    leased.run_work_on_a().await;
+    let record = record_of_work(&leased);
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+
+    let left = leased.ask(json!({"action": "unhost"})).await.unwrap();
+
+    assert_eq!(left["handover"], Value::Null, "{left}");
+    let released = leased.relay.released.lock();
+    assert!(released.last().unwrap().checkpoint_id.is_some());
+}
+
+/// A machine upgraded while it held the bot has no record, and hands its state on.
+#[tokio::test]
+async fn giving_up_a_bot_without_a_takeover_record_hands_its_state_on() {
+    let leased = Leased::start().await;
+    leased.run_work_on_a().await;
+    std::fs::remove_file(record_of_work(&leased)).unwrap();
+    die_for_test().await;
+    leased.start_again(&leased.a_home()).await;
+
+    let left = leased.ask(json!({"action": "unhost"})).await.unwrap();
+
+    assert_eq!(left["handover"], Value::Null, "{left}");
+    let released = leased.relay.released.lock();
+    assert!(released.last().unwrap().checkpoint_id.is_some());
 }

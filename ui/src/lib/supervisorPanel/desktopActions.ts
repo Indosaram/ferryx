@@ -52,8 +52,14 @@ export function desktopPanelActions(input: {
   readonly openSession: (sessionRef: string) => void;
   /** Called after a write the backend accepted, so the panel reads the truth again. */
   readonly onChanged: () => void;
+  /** The bot the writes are for; absent, the daemon uses the one it hosts. */
+  readonly supervisorId?: string;
+  /** Why the hub cannot be turned on from here; `turnOn` then only says it. */
+  readonly turnOnBlocked?: string;
+  readonly setLanePaused?: (laneKey: string, paused: boolean) => Promise<void>;
 }): PanelActions {
-  const { openSession, onChanged } = input;
+  const { openSession, onChanged, supervisorId, turnOnBlocked } = input;
+  const setLanePaused = input.setLanePaused ?? setSupervisorLanePaused;
   const changed = (result: PanelActionResult): PanelActionResult => {
     if (result.ok || result.stale) onChanged();
     return result;
@@ -69,23 +75,22 @@ export function desktopPanelActions(input: {
       return changed(
         await run(
           () =>
-            supervisorAnswer({
-              sessionRef: decision.sessionRef,
-              promptId: decision.promptId,
-              screenRevision,
-              optionIndex,
-            }),
+            supervisorAnswer(
+              { sessionRef: decision.sessionRef, promptId: decision.promptId, screenRevision, optionIndex },
+              supervisorId,
+            ),
           "That answer didn't go through.",
         ),
       );
     },
-    setPaused: async (paused) => changed(await run(() => setSupervisorPanelPaused(paused), "Couldn't change the pause.")),
+    setPaused: async (paused) =>
+      changed(await run(() => setSupervisorPanelPaused(paused, supervisorId), "Couldn't change the pause.")),
     setLanePaused: async (laneKey, paused) =>
-      changed(await run(() => setSupervisorLanePaused(laneKey, paused), "Couldn't change the pause.")),
+      changed(await run(() => setLanePaused(laneKey, paused), "Couldn't change the pause.")),
     converse: async (text, mentions) =>
       changed(
         await run(
-          () => converseSupervisor({ text, mentions: [...mentions], requestId: globalThis.crypto.randomUUID() }),
+          () => converseSupervisor({ text, mentions: [...mentions], requestId: globalThis.crypto.randomUUID() }, supervisorId),
           "The supervisor didn't get that.",
         ),
       ),
@@ -105,15 +110,18 @@ export function desktopPanelActions(input: {
           "That pull request didn't reach an agent.",
         ),
       ),
-    undo: async (actionId) => changed(await run(() => undoSupervisorAction(actionId), "Couldn't undo that.")),
+    undo: async (actionId) => changed(await run(() => undoSupervisorAction(actionId, supervisorId), "Couldn't undo that.")),
     // Agent control and the hub start share the daemon's owner gate: a connection it cannot
     // tell from a terminal pane is refused FORBIDDEN with the reason, and nothing is started.
+    ...(turnOnBlocked ? { turnOnBlocked } : {}),
     turnOn: async () =>
-      changed(
-        await run(async () => {
-          await enableAgentControlOwner();
-          await startSupervisor();
-        }, "Couldn't turn the supervisor on."),
-      ),
+      turnOnBlocked
+        ? { ok: false, stale: false, message: turnOnBlocked }
+        : changed(
+            await run(async () => {
+              await enableAgentControlOwner();
+              await startSupervisor(supervisorId);
+            }, "Couldn't turn the supervisor on."),
+          ),
   };
 }

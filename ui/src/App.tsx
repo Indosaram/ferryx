@@ -17,7 +17,7 @@ import { AddProjectDialog, AddWorktreeDialog, RemoveProjectDialog, type Worktree
 import { ExternalWorktreeImportDialog } from "./components/ExternalWorktreeImportDialog";
 import { useExternalWorktreePrompt } from "./state/useExternalWorktreePrompt";
 import { Sidebar } from "./components/Sidebar";
-import { SupervisorPanelHost } from "./components/supervisorPanel/SupervisorPanelHost";
+import { SupervisorBotHost } from "./components/supervisorBots/SupervisorBotHost";
 import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
@@ -7670,7 +7670,7 @@ function WorkspaceApp({
         )}
       </UnifiedAttentionView>
       {activityMode === "supervisor" ? (
-        <SupervisorPanelHost
+        <SupervisorBotHost
           layout="workspace"
           visible={true}
           onFocusSession={handleFocusSupervisorSession}

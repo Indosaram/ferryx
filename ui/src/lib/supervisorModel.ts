@@ -1,6 +1,7 @@
 // The hub supervisor's pure model: snapshot shape, per-pane derivation, and expiry timing.
 // No Tauri or transport imports, so the desktop feed and the remote phone client share it.
 import type { CanonicalDeliveryState } from "./scopedContracts";
+import { botTrouble } from "./supervisorBots";
 import { isOpaqueMachineId } from "./machineLabel";
 import { deliveryStateOfRefusal } from "./supervisorPanel/model";
 import { normalizeUnified, type UnifiedSupervisorView } from "./unifiedSupervisor";
@@ -189,6 +190,8 @@ export type SupervisorHubState = {
   promotionBlockCode?: string;
   /** Why this holder runs no hub, or runs without its previous machine's last state. */
   takeoverProblem?: string;
+  /** The backend's words for each chat token the bot may not use now. */
+  chatProblems?: { code: string; message: string }[];
   /** Machines the holder could not push its fence to; their sessions wait. */
   unreachableHosts?: string[];
   /** Account machines whose daemon does not speak the supervisor lease (each would run its own supervisor). */
@@ -232,6 +235,7 @@ export type LeaseNotice = {
     | "unreachable-hosts"
     | "promotion-blocked"
     | "takeover-problem"
+    | "chat-token"
     | "machines-without-lease"
     | "telegram-no-owner"
     | "telegram-conflict"
@@ -292,6 +296,9 @@ export function leaseNotices(hub: SupervisorHubState, here: string, nameHost: Ho
   }
   if (hub.takeoverProblem) {
     notices.push({ kind: "takeover-problem", text: `The supervisor on ${here} did not continue from its last state: ${hub.takeoverProblem}` });
+  }
+  for (const problem of hub.chatProblems ?? []) {
+    notices.push({ kind: "chat-token", text: problem.message });
   }
   // Generic "N unpaired machine(s)" comes from subtracting online lease contacts from every
   // historically enrolled account machine; offline/retired VMs should not warn on every open.
@@ -394,6 +401,10 @@ function leaseStatus(raw: Record<string, unknown>): Partial<SupervisorHubState> 
   if (promotionBlockCode) status.promotionBlockCode = promotionBlockCode;
   const takeoverProblem = blockReason(raw.takeoverProblem);
   if (takeoverProblem) status.takeoverProblem = takeoverProblem;
+  const chatProblems = Array.isArray(raw.chatProblems)
+    ? raw.chatProblems.map(botTrouble).filter((trouble) => trouble !== null)
+    : [];
+  if (chatProblems.length > 0) status.chatProblems = chatProblems;
   const unreachableHosts = hostList(raw.unreachableHosts);
   if (unreachableHosts) status.unreachableHosts = unreachableHosts;
   const machinesWithoutLease = Array.isArray(raw.machinesWithoutLease)

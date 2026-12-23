@@ -1,0 +1,116 @@
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+
+import { resetSelectedBotForTest, selectBot } from "../../lib/supervisorBots";
+import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import { createSupervisorFrameBus } from "../home/machineSupervisorSources";
+import type { SupervisorMachineView } from "../home/phoneHomeModel";
+import type { SupervisorFetch, SupervisorHttpResponse } from "../remoteSupervisor";
+import { botScopedFetch, usePhoneBots } from "./phoneBots";
+import { usePhonePanel } from "./usePhonePanel";
+
+afterEach(() => {
+  cleanup();
+  resetSelectedBotForTest();
+  localStorage.clear();
+});
+
+const ok = (body: unknown): SupervisorHttpResponse => ({ status: 200, body: JSON.stringify(body) });
+const machine = (machineId: string): SupervisorMachineView => ({ machineId, label: machineId, state: "ok", snapshot: null, error: null });
+const panelRoutes: SupervisorFetch = async (path) => {
+  if (path.startsWith("/api/v1/supervisor/prs")) return ok({ prs: [], outage: null, refreshedAtMs: 1 });
+  if (path.startsWith("/api/v1/supervisor/transcript")) return ok({ messages: [], nextCursor: 0, hasMore: false });
+  return ok(panelSnapshotFixture);
+};
+
+const bot = (supervisorId: string, holder: string | null, hostedBy: string[]) => ({
+  supervisorId,
+  name: supervisorId,
+  holder: holder ? { machineId: holder, label: holder } : null,
+  hostedBy,
+  hostedHere: hostedBy.includes("mac"),
+});
+
+function listing(bots: unknown[]): SupervisorFetch {
+  return vi.fn(async () => ok({ machineId: "mac", hostedBot: "default", bots }));
+}
+
+it("names the bot on supervisor routes only, with one function per bot", async () => {
+  const fetchLike = vi.fn<SupervisorFetch>(async () => ok({}));
+  const named = botScopedFetch(fetchLike, "work");
+  await named("/api/v1/supervisor/panel");
+  await named("/api/v1/supervisor/transcript?cursor=0");
+  await named("/api/v1/supervisor/bots");
+  await named("/api/v1/capabilities");
+  expect(fetchLike.mock.calls.map(([path]) => path)).toEqual([
+    "/api/v1/supervisor/panel?supervisorId=work",
+    "/api/v1/supervisor/transcript?cursor=0&supervisorId=work",
+    "/api/v1/supervisor/bots",
+    "/api/v1/capabilities",
+  ]);
+  expect(botScopedFetch(fetchLike, "work")).toBe(named);
+});
+
+// A queued send or memory write on a computer that hosts another bot would file it under that bot.
+it("serves a bot from its holder and lets chat queue only on computers that host it", async () => {
+  const fetchLike = listing([bot("default", "mac", ["mac"]), bot("work", "box", ["box", "spare"])]);
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac"), machine("box"), machine("spare")];
+  const fetchFor = () => fetchLike;
+  selectBot("work");
+  const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor, bus }));
+  await waitFor(() => expect(result.current.servingId).toBe("box"));
+  expect(result.current.chatMachines.map((item) => item.machineId)).toEqual(["box", "spare"]);
+  expect(result.current.chatHolderId).toBe("box");
+});
+
+it("keeps an out-of-reach bot's chat on its holder and says why it cannot be read", async () => {
+  const fetchLike = listing([bot("default", "mac", ["mac"]), bot("work", "box", ["box"])]);
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac")];
+  const fetchFor = (id: string) => (id === "mac" ? fetchLike : null);
+  selectBot("work");
+  const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor, bus }));
+  await waitFor(() => expect(result.current.unreadable).toContain("box"));
+  expect(result.current.servingId).toBeNull();
+  expect(result.current.panelOverride?.kind).toBe("ready");
+  expect(result.current.chatHolderId).toBe("box");
+});
+
+it("changes nothing for an owner with only the default bot", async () => {
+  const fetchLike = listing([bot("default", "mac", ["mac"])]);
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac")];
+  const fetchFor = () => fetchLike;
+  const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor, bus }));
+  await waitFor(() => expect(result.current.view).not.toBeNull());
+  expect(result.current.routed).toBe(false);
+  expect(result.current.fetchFor).toBe(fetchFor);
+  expect(result.current.panelOverride).toBeNull();
+});
+
+// The switch leaves no newer read behind it (the new bot's computer is out of reach), so only
+// the scope tells the late answer apart.
+it("drops a panel answer read for the previous bot and sends none of its actions", async () => {
+  let answer!: (response: SupervisorHttpResponse) => void;
+  const slow = new Promise<SupervisorHttpResponse>((resolve) => {
+    answer = resolve;
+  });
+  const fetchLike = vi.fn<SupervisorFetch>((path, init) => (path === "/api/v1/supervisor/panel" ? slow : panelRoutes(path, init)));
+  const fetchFor = () => fetchLike;
+  const bus = createSupervisorFrameBus();
+  const { result, rerender } = renderHook(
+    (input: { scope: string; hostId: string | null }) => usePhonePanel({ ...input, fetchFor, bus, enabled: true }),
+    { initialProps: { scope: "default@mac", hostId: "mac" as string | null } },
+  );
+  const oldActions = result.current.actions;
+  rerender({ scope: "work@", hostId: null });
+  await act(async () => {
+    answer(ok(panelSnapshotFixture));
+    await slow;
+  });
+  expect(result.current.state.kind).toBe("loading");
+  const sent = await oldActions.converse("for the default bot", []);
+  expect(sent.ok).toBe(false);
+  expect(fetchLike.mock.calls.some(([path]) => path === "/api/v1/supervisor/converse")).toBe(false);
+});
