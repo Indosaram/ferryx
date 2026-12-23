@@ -3800,12 +3800,38 @@ pub struct RdCaptureTarget {
     pub remap_cmd_to_ctrl: bool,
 }
 
+/// One page of an app window. A reload or a crash replaces the page while the window and its label
+/// stay, so a session belongs to the page that opened it, not to the label.
+#[cfg(feature = "remote-desktop")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdPage {
+    pub window_label: String,
+    pub generation: u64,
+}
+
+#[cfg(feature = "remote-desktop")]
+impl RdPage {
+    fn is_replaced_by(&self, page: &Self) -> bool {
+        self.window_label == page.window_label && self.generation < page.generation
+    }
+}
+
 /// Tauri-managed state coordinating native OS shortcut capture and clipboard flushing
 /// with active remote desktop sessions.
 #[cfg(feature = "remote-desktop")]
 #[derive(Clone, Default)]
 pub struct RemoteDesktopState {
     active_capture: std::sync::Arc<parking_lot::RwLock<Option<RdCaptureTarget>>>,
+    /// The generation of each window's page. Labels stay after their window closes, so a window
+    /// that reuses one never repeats a generation.
+    pages: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, u64>>>,
+}
+
+/// Stops the microphones, then ends the sessions, of the pages that `page` replaced.
+#[cfg(feature = "remote-desktop")]
+fn end_pages_before(page: &RdPage) {
+    mic::SWITCHBOARD.close_pages_before(page);
+    commands::end_sessions_before(page);
 }
 
 #[cfg(feature = "remote-desktop")]
@@ -3848,10 +3874,26 @@ impl RemoteDesktopState {
         }
     }
 
-    pub fn clear_window(&self, window_label: &str) {
+    /// The page a window shows now.
+    pub fn page(&self, window_label: &str) -> RdPage {
+        RdPage {
+            window_label: window_label.to_owned(),
+            generation: self.pages.lock().get(window_label).copied().unwrap_or(0),
+        }
+    }
+
+    /// The window's page is gone: it was replaced, its process died, or the window closed. Its
+    /// microphones stop and its sessions end; those of the window's next page are never touched,
+    /// however late that happens.
+    pub fn end_page(&self, window_label: &str) {
+        *self
+            .pages
+            .lock()
+            .entry(window_label.to_owned())
+            .or_default() += 1;
+        let next = self.page(window_label);
         // Closing can wait for a capture frame in progress, so it leaves the window event thread.
-        let label = window_label.to_owned();
-        std::thread::spawn(move || mic::SWITCHBOARD.close_owner(&label));
+        std::thread::spawn(move || end_pages_before(&next));
         let mut guard = self.active_capture.write();
         if guard
             .as_ref()
@@ -4059,6 +4101,8 @@ pub mod commands {
 
     struct RdSession {
         session_id: String,
+        /// The page that opened this session and the only one that can show it.
+        page: super::RdPage,
         session: ClientSession,
         target: RdTransferTarget,
         mapper: Mutex<InputMapper>,
@@ -4164,6 +4208,45 @@ pub mod commands {
             .lock()
             .as_mut()
             .and_then(|sessions| sessions.remove(id))
+    }
+
+    /// Makes a new session reachable. Refused when its page went away while it was connecting:
+    /// that page's cleanup may have run already.
+    fn register_session(
+        state: &super::RemoteDesktopState,
+        entry: &Arc<RdSession>,
+    ) -> Result<(), IpcError> {
+        SESSIONS
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(entry.session_id.clone(), Arc::clone(entry));
+        let page = state.page(&entry.page.window_label);
+        if entry.page.is_replaced_by(&page) {
+            super::end_pages_before(&page);
+            return Err(rd_error(
+                RD_CONNECT_FAILED,
+                "The page that opened this remote desktop session is gone",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Ends the sessions of the pages that `page` replaced, each on a thread of its own because
+    /// winding one down can wait for its link.
+    pub(super) fn end_sessions_before(page: &super::RdPage) {
+        let mut ended = Vec::new();
+        if let Some(sessions) = SESSIONS.lock().as_mut() {
+            sessions.retain(|_, entry| {
+                let replaced = entry.page.is_replaced_by(page);
+                if replaced {
+                    ended.push(Arc::clone(entry));
+                }
+                !replaced
+            });
+        }
+        for entry in ended {
+            std::thread::spawn(move || entry.shutdown());
+        }
     }
 
     fn find_session(id: &str) -> Option<Arc<RdSession>> {
@@ -4328,9 +4411,15 @@ pub mod commands {
         frames: Channel<Response>,
     ) -> Result<RdConnectResponse, IpcError> {
         let options = options.unwrap_or_default();
+        let rd_state = window.state::<super::RemoteDesktopState>().inner().clone();
+        let page = rd_state.page(window.label());
+        let own_page = page.clone();
         // The AppKit/GTK query may wait on the main thread; keep it off the reactor.
         let refresh_window = window.clone();
         let refresh = crate::ipc::run_blocking(move || {
+            // The page before this one may still be winding down; its microphone must be off
+            // before this one opens a session.
+            super::mic::SWITCHBOARD.close_pages_before(&own_page);
             Ok(display_refresh::query_window_refresh_rate(&refresh_window))
         })
         .await?;
@@ -4499,7 +4588,7 @@ pub mod commands {
             bridge_stop.subscribe(),
         );
         let runtime = Arc::new(ViewerRuntime::new(initial_route, frames, shared.clone()));
-        shared.mic.set_owner(window.label());
+        shared.mic.set_owner(page.clone());
         let mic_window = window.clone();
         let mic_session_id = rd_session_id.clone();
         runtime.on_mic_state(move |state| {
@@ -4546,6 +4635,7 @@ pub mod commands {
             })?;
         let entry = Arc::new(RdSession {
             session_id: rd_session_id.clone(),
+            page,
             session: session.clone(),
             target: transfer_target,
             mapper: Mutex::new(InputMapper::default()),
@@ -4558,10 +4648,7 @@ pub mod commands {
             input_thread: Mutex::new(Some(input_thread)),
             capture_state: Mutex::new(None),
         });
-        SESSIONS
-            .lock()
-            .get_or_insert_with(HashMap::new)
-            .insert(rd_session_id.clone(), Arc::clone(&entry));
+        register_session(&rd_state, &entry)?;
 
         let route_runtime = Arc::clone(&runtime);
         let route_session = session.clone();
@@ -4759,7 +4846,7 @@ pub mod commands {
                     remap_cmd_to_ctrl,
                 );
             } else {
-                state.clear_window(&label);
+                state.clear_session(sid);
             }
         } else {
             state.set_capture(label, None, false, remap_cmd_to_ctrl);
@@ -5721,6 +5808,146 @@ pub mod commands {
         }
 
         const MISSING: &str = "missing-rd-session";
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+        /// A session of `page` with a microphone its host allows, and the signal its shutdown
+        /// sends. No link is opened.
+        fn session_of(
+            page: &super::super::RdPage,
+        ) -> (
+            Arc<RdSession>,
+            tokio::sync::watch::Receiver<bool>,
+            crate::ipc::remote_desktop_mic::tests::FakeMic,
+        ) {
+            use crate::ipc::remote_desktop_mic::tests::{granted, uplink};
+
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let mut config = SessionConfig::direct("127.0.0.1", "test");
+            config.pairing_store_path = Some(PathBuf::from("unused-pairings.json"));
+            let shared = viewer::ViewerShared::new(&session_id, 60, PlayoutMode::Immediate);
+            let (mut mic, _host, device) = uplink(true);
+            mic.on_status(granted(ferryx_rd_proto::MicSinkState::Ready));
+            shared.mic.set_owner(page.clone());
+            shared.mic.install(mic);
+            let (bridge_stop, stopped) = tokio::sync::watch::channel(false);
+            let entry = Arc::new(RdSession {
+                session_id,
+                page: page.clone(),
+                session: ClientSession::new(config).unwrap(),
+                target: RdTransferTarget::Paired {
+                    host_id: "host".into(),
+                    generation: Epoch(1),
+                },
+                mapper: Mutex::new(InputMapper::default()),
+                runtime: Arc::new(ViewerRuntime::new(
+                    "direct",
+                    Channel::new(|_| Ok(())),
+                    shared.clone(),
+                )),
+                stop: Arc::new(AtomicBool::new(false)),
+                bridge_stop,
+                shared,
+                recv_thread: Mutex::new(None),
+                input_tx: Mutex::new(None),
+                input_thread: Mutex::new(None),
+                capture_state: Mutex::new(None),
+            });
+            (entry, stopped, device)
+        }
+
+        fn is_microphone_there(entry: &RdSession) -> bool {
+            super::super::mic::SWITCHBOARD
+                .state(&entry.shared.mic)
+                .is_some()
+        }
+
+        #[tokio::test]
+        async fn a_new_page_ends_the_old_pages_sessions_and_a_late_cleanup_spares_its_own() {
+            use super::super::mic::SWITCHBOARD;
+
+            let state = super::super::RemoteDesktopState::default();
+            let (old, mut old_stopped, device) = session_of(&state.page("ws-reloaded"));
+            let (elsewhere, ..) = session_of(&state.page("ws-elsewhere"));
+            register_session(&state, &old).unwrap();
+            register_session(&state, &elsewhere).unwrap();
+            SWITCHBOARD.set_enabled(&old.shared.mic, true).unwrap();
+            old.shared
+                .mic
+                .with(|mic| mic.settle(std::time::Instant::now()));
+            assert!(device.is_open());
+            let device_closed = device.watch_close();
+
+            state.end_page("ws-reloaded");
+
+            device_closed
+                .recv_timeout(BOUND)
+                .expect("the old page's microphone closes");
+            tokio::time::timeout(BOUND, old_stopped.wait_for(|stopped| *stopped))
+                .await
+                .expect("the old page's session ends")
+                .unwrap();
+            assert!(!has_live_session(&old.session_id));
+
+            // The new page connects, and only then does a cleanup of the old one run.
+            let new_page = state.page("ws-reloaded");
+            let (new, new_stopped, _) = session_of(&new_page);
+            register_session(&state, &new).unwrap();
+            super::super::end_pages_before(&new_page);
+
+            for kept in [&new, &elsewhere] {
+                assert!(has_live_session(&kept.session_id));
+                assert!(is_microphone_there(kept));
+                remove_session(&kept.session_id);
+            }
+            assert!(!*new_stopped.borrow());
+        }
+
+        #[tokio::test]
+        async fn a_session_whose_page_went_away_while_it_connected_is_refused_and_ended() {
+            let state = super::super::RemoteDesktopState::default();
+            let (late, mut stopped, _) = session_of(&state.page("ws-late"));
+            state.end_page("ws-late");
+
+            assert!(register_session(&state, &late).is_err());
+
+            assert!(!has_live_session(&late.session_id));
+            assert!(!is_microphone_there(&late));
+            tokio::time::timeout(BOUND, stopped.wait_for(|stopped| *stopped))
+                .await
+                .expect("the session ends")
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_capture_call_for_an_ended_session_leaves_the_windows_other_panes_alone() {
+            let app = tauri::test::mock_app();
+            app.manage(super::super::RemoteDesktopState::default());
+            let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            let state = app.state::<super::super::RemoteDesktopState>();
+            let page = state.page("main");
+            let (other, ..) = session_of(&page);
+            register_session(&state, &other).unwrap();
+            let capture = |session_id: &str| {
+                cmd_rd_set_input_capture(
+                    window.as_ref().window(),
+                    app.state(),
+                    Some(session_id.to_owned()),
+                    true,
+                    true,
+                )
+            };
+            capture(&other.session_id).await.unwrap();
+
+            capture(MISSING).await.unwrap();
+
+            assert!(state.is_window_capturing("main"));
+            // Only a page change retires microphones.
+            assert_eq!(state.page("main"), page);
+            assert!(is_microphone_there(&other));
+            remove_session(&other.session_id);
+        }
 
         #[test]
         fn client_clipboard_toggle_is_optional_and_codec_is_validated() {

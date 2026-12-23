@@ -23,6 +23,7 @@ import { remoteDesktopStore, useRemoteDesktopSession, type RemoteDesktopStatus }
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../../state/remoteHostStore";
 import { Button } from "../ui/button";
 import { IconButton } from "../ui/IconButton";
+import { RdMicIndicator } from "./RdMicControls";
 
 const RANGE = SIDEBAR_RANGE_BY_MODE.remoteDesktop;
 const KEYBOARD_STEP = 16;
@@ -523,6 +524,11 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
           </button>
 
           <div className="flex shrink-0 items-center gap-1">
+            <RdMicIndicator
+              rdSessionId={session?.rdSessionId ?? null}
+              connected={status === "connected"}
+              testId={`rd-host-mic-${id}`}
+            />
             {onOpenBesideTerminal ? (
               <IconButton
                 size="sm"

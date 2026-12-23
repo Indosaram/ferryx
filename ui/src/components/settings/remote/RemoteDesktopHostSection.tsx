@@ -76,8 +76,8 @@ const MIC_UNINSTALL: MicDriverStep = {
 /** Which installer buttons the microphone state offers: one primary step and an optional removal. */
 export function micDriverSteps(mic: RdHostMicState): { primary: MicDriverStep | null; uninstall: boolean } {
   if (!mic.installable) return { primary: null, uninstall: false };
-  // The status line shows `sink`, the host's last probe, while `installedVersion` is read at request
-  // time, so the buttons follow `sink` too. Only a failed sink leaves open whether a driver is there.
+  // The buttons follow `sink`, as the status line does. Only a failed sink leaves open whether a
+  // driver is there.
   const installed =
     mic.sink === "ready" || mic.sink === "needsUpdate" || (mic.sink === "failed" && mic.installedVersion !== null);
   if (!installed) return { primary: MIC_INSTALL, uninstall: false };
