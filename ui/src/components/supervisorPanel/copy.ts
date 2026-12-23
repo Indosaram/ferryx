@@ -48,7 +48,7 @@ export const MEMORY_SYNC_COPY = {
   indexOverCap: 'MEMORY.md is too long: a session reads only its first 200 lines or 25 KB',
   otherCheckout: 'Another checkout of this project keeps its own memory, which does not sync',
   checkoutAway: 'Waiting: the checkout of this project cannot be reached. Its disk is not connected, or it was moved or deleted',
-  deletionsStay: 'Memories deleted on this computer come back: its disk does not tell a deletion from a cleared folder',
+  deletionsStay: 'Memories deleted on this computer come back, and removing a conflict copy does not settle it: its disk does not tell a deletion from a cleared folder',
   harnessTooOld: (harness: string) => `Update ${harness} to sync its memory.`,
   harnessMissing: (harness: string) => `${harness} is not installed on this computer.`,
   harnessWithoutMemory: (harness: string) => `${harness} keeps no memory on this computer.`,

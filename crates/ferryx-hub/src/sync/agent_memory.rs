@@ -592,7 +592,10 @@ async fn merge_version(
             || ancestors
                 .iter()
                 .all(|ancestor| ancestor.names(&me) || covers(&same.supersedes, ancestor, &[]));
-        if replaced.is_empty() && known {
+        // Two machines had this content before they met. Each names its own time when it deletes or
+        // settles it, so all of them must come to know the latest.
+        let later = matches!(source, Source::Peer(_)) && me.hlc > same.id.hlc;
+        if replaced.is_empty() && known && !later {
             if exported {
                 save_exported(tx, scope, row, same.id.clone()).await?;
                 set_state(tx, same.revision, OFFERED).await?;

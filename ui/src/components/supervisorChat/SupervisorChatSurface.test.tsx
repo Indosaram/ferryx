@@ -450,7 +450,7 @@ describe("SupervisorChatSurface", () => {
     expect(lines).toEqual([
       "away · Claude CodeWaiting: the checkout of this project cannot be reached. Its disk is not connected, or it was moved or deleted · 2 waiting",
       "long · Claude CodeMEMORY.md is too long: a session reads only its first 200 lines or 25 KB · Another checkout of this project keeps its own memory, which does not sync",
-      "stays · Claude CodeMemories deleted on this computer come back: its disk does not tell a deletion from a cleared folder",
+      "stays · Claude CodeMemories deleted on this computer come back, and removing a conflict copy does not settle it: its disk does not tell a deletion from a cleared folder",
       "odd · Claude CodeNot synced: its memory folder on this computer is not known",
     ]);
   });

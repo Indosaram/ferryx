@@ -1238,6 +1238,10 @@ async fn an_index_line_ends_with_its_topic_and_a_machine_that_joins_late_refuses
         }
         std::fs::remove_file(a.claude.join("t.md")).unwrap();
         settle_all(&machines).await;
+        for machine in &machines {
+            let what = format!("{in_conflict} {}", machine.machine.id);
+            assert_eq!(machine.topics(), set(&["u\n"]), "before c joins: {what}");
+        }
 
         machines.insert(0, RealMachine::new("c", "c", false).await);
         settle_all(&machines).await;
@@ -1249,6 +1253,52 @@ async fn an_index_line_ends_with_its_topic_and_a_machine_that_joins_late_refuses
             assert_eq!(machine.refused().await, 0, "{what}");
         }
         assert!(!machines[2].index().contains("t.md"));
+    }
+}
+
+/// The machines a, b and h with the topic `t.md` as `texts` say and one more.
+async fn machines_with(texts: [&str; 3]) -> [RealMachine; 3] {
+    let machines = [
+        RealMachine::new("a", "a", false).await,
+        RealMachine::new("b", "b", false).await,
+        RealMachine::new("h", "h", false).await,
+    ];
+    for (machine, text) in machines.iter().zip(texts) {
+        machine.topic("t.md", text);
+        machine.topic("u.md", "u\n");
+    }
+    settle_all(&machines).await;
+    machines
+}
+
+#[tokio::test]
+async fn a_text_every_machine_had_before_the_first_sync_is_deleted_by_any_of_them() {
+    for deleter in 0..3 {
+        let machines = machines_with(["t\n"; 3]).await;
+        std::fs::remove_file(machines[deleter].claude.join("t.md")).unwrap();
+        settle_all(&machines).await;
+        for machine in &machines {
+            let what = format!("{deleter} {}", machine.machine.id);
+            assert_eq!(machine.topics(), set(&["u\n"]), "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_with_a_text_two_machines_had_is_settled_by_any_of_them() {
+    let texts = ["two\n", "two\n", "one\n"];
+    for (settler, text) in texts.into_iter().enumerate() {
+        let machines = machines_with(texts).await;
+        for machine in &machines {
+            assert_eq!(machine.copies().len(), 1);
+        }
+        machines[settler].remove_copies();
+        settle_all(&machines).await;
+        for machine in &machines {
+            let what = format!("{settler} {}", machine.machine.id);
+            assert_eq!(machine.topics(), set(&[text, "u\n"]), "{what}");
+            assert_eq!(machine.conflicts().await, 0, "{what}");
+        }
     }
 }
 
