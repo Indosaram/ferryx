@@ -226,13 +226,16 @@ export function longestGapMs(samples) {
 
 const TARGET_MS = { p50: 40, p95: 70 };
 const SPEECH_MAX_DROP_DB = 10;
+// The share of sent chirps that must arrive: on a clean link, and through netem loss.
+const MIN_ARRIVED_PERCENT = { clean: 95, impaired: 90 };
 
 /** Why a run fails, from what its passes measured. The latency target binds the direct path only. */
 export function verdict({ passes, speech, directPath, p50, p95 }) {
   const failures = [];
   for (const { name, count, arrived, fault, holes } of passes) {
     if (fault) failures.push(`${name}: testbed fault, ${fault}`);
-    if (arrived < count / 2) failures.push(`${name}: only ${arrived} of ${count} chirps arrived`);
+    const percent = MIN_ARRIVED_PERCENT[name === "impaired" ? "impaired" : "clean"];
+    if (arrived * 100 < count * percent) failures.push(`${name}: only ${arrived} of ${count} chirps arrived`);
     // Only the latency pass runs on a clean link; the impaired pass reports its holes.
     if (name === "latency" && holes?.holes > 0) failures.push(`${name}: ${holes.holes} silent holes in ${holes.chirps} chirps`);
   }

@@ -68,9 +68,13 @@ test("a testbed fault fails the run", () => {
   expect(judge({ passes: [{ ...clean, fault: "an echo" }] })).toHaveLength(1);
 });
 
-test("fewer than half of the chirps arriving fails the run", () => {
-  expect(judge({ passes: [{ ...clean, arrived: 29 }] })).toHaveLength(1);
-  expect(judge({ passes: [{ ...clean, arrived: 30 }] })).toEqual([]);
+test.each([
+  ["latency", 60, 57],
+  ["impaired", 30, 27],
+])("too few chirps fail the %s pass", (name, count, least) => {
+  const pass = { ...clean, name, count };
+  expect(judge({ passes: [{ ...pass, arrived: least }] })).toEqual([]);
+  expect(judge({ passes: [{ ...pass, arrived: least - 1 }] })).toEqual([`${name}: only ${least - 1} of ${count} chirps arrived`]);
 });
 
 test("a silent hole fails a clean pass but not the netem pass", () => {
