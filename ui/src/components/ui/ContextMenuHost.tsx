@@ -8,8 +8,51 @@ import {
   type ActiveDomContextMenu,
   type NativeMenuEntry,
 } from "../../lib/contextMenu";
+import { isMacShortcutPlatform } from "../../lib/shortcuts";
 
 const VIEWPORT_MARGIN = 8;
+
+/** Formats Tauri/muda accelerator tokens (e.g. `CmdOrCtrl+Shift+B`) for DOM fallback display. */
+function formatMenuShortcut(shortcut: string | undefined): string | null {
+  if (!shortcut) return null;
+  const trimmed = shortcut.trim();
+  if (!trimmed) return null;
+  if (!/\b(?:CmdOrCtrl|CommandOrControl|Cmd|Super|Ctrl|Control|Alt|Option|Shift)\+/i.test(trimmed)) {
+    return trimmed;
+  }
+  const isMac = isMacShortcutPlatform();
+  const parts = trimmed.split("+").filter(Boolean);
+  if (parts.length === 0) return trimmed;
+  const keyPart = parts.pop()!;
+  const formattedKey =
+    keyPart === "Space" ? "Space" :
+    keyPart === "Enter" ? (isMac ? "↵" : "Enter") :
+    keyPart === "Backspace" ? (isMac ? "⌫" : "Backspace") :
+    keyPart === "Escape" ? (isMac ? "⎋" : "Esc") :
+    keyPart.length === 1 ? keyPart.toUpperCase() : keyPart;
+  const mods = parts.map((part) => {
+    switch (part.toLowerCase()) {
+      case "cmdorctrl":
+      case "commandorcontrol":
+        return isMac ? "⌘" : "Ctrl";
+      case "cmd":
+      case "command":
+      case "super":
+        return isMac ? "⌘" : "Super";
+      case "ctrl":
+      case "control":
+        return isMac ? "⌃" : "Ctrl";
+      case "alt":
+      case "option":
+        return isMac ? "⌥" : "Alt";
+      case "shift":
+        return isMac ? "⇧" : "Shift";
+      default:
+        return part;
+    }
+  });
+  return isMac ? `${mods.join("")}${formattedKey}` : [...mods, formattedKey].join("+");
+}
 
 function clampToViewport(
   x: number,
@@ -58,6 +101,7 @@ function SubmenuPopup({
 }) {
   const popupRef = useRef<HTMLDivElement | null>(null);
   const [offsetTop, setOffsetTop] = useState(0);
+  const [offsetLeft, setOffsetLeft] = useState(0);
 
   useEffect(() => {
     if (!autoFocusFirst) return;
@@ -71,13 +115,20 @@ function SubmenuPopup({
     const el = popupRef.current;
     if (!el || typeof window === "undefined") return;
     const rect = el.getBoundingClientRect();
-    const overflow = rect.bottom + VIEWPORT_MARGIN - window.innerHeight;
-    if (overflow > 0) {
-      const clampedShift = Math.max(-rect.top + VIEWPORT_MARGIN, -overflow);
-      setOffsetTop(clampedShift);
+    const overflowY = rect.bottom + VIEWPORT_MARGIN - window.innerHeight;
+    if (overflowY > 0) {
+      setOffsetTop(Math.max(-rect.top + VIEWPORT_MARGIN, -overflowY));
     } else {
       setOffsetTop(0);
     }
+    let shiftX = 0;
+    if (rect.right + VIEWPORT_MARGIN > window.innerWidth) {
+      shiftX = window.innerWidth - VIEWPORT_MARGIN - rect.right;
+    }
+    if (rect.left + shiftX < VIEWPORT_MARGIN) {
+      shiftX = VIEWPORT_MARGIN - rect.left;
+    }
+    setOffsetLeft(shiftX);
   }, [items, side]);
 
   return (
@@ -86,14 +137,21 @@ function SubmenuPopup({
         "absolute top-0 z-[125]",
         side === "right" ? "left-full pl-1" : "right-full pr-1",
       )}
-      style={offsetTop !== 0 ? { top: offsetTop } : undefined}
+      style={
+        offsetTop !== 0 || offsetLeft !== 0
+          ? {
+              ...(offsetTop !== 0 ? { top: offsetTop } : {}),
+              ...(offsetLeft !== 0 ? { transform: `translateX(${offsetLeft}px)` } : {}),
+            }
+          : undefined
+      }
     >
       <div
         ref={popupRef}
         role="menu"
         aria-label={label}
         data-slot="menu-popup"
-        className="min-w-[180px] rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-elevation-3"
+        className="max-h-[calc(100vh-16px)] min-w-[180px] overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-elevation-3"
       >
         {items.map((child, childIndex) => {
           if (child.kind === "separator") {
@@ -123,8 +181,10 @@ function SubmenuPopup({
                 </span>
               ) : null}
               <span className="min-w-0 flex-1 truncate">{child.label}</span>
-              {child.shortcut ? (
-                <span className="ml-2 shrink-0 text-[11px] text-muted-foreground">{child.shortcut}</span>
+              {formatMenuShortcut(child.shortcut) ? (
+                <span className="ml-2 shrink-0 text-[11px] text-muted-foreground">
+                  {formatMenuShortcut(child.shortcut)}
+                </span>
               ) : null}
             </button>
           );
@@ -274,7 +334,7 @@ function MenuContent({
       aria-label={menu.ariaLabel}
       data-testid={menu.testId ?? "dom-context-menu"}
       data-slot="menu-popup"
-      className="fixed z-[120] flex min-w-[196px] max-w-[300px] flex-col rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-elevation-3 outline-none"
+      className="fixed z-[120] flex max-h-[calc(100vh-16px)] min-w-[196px] max-w-[300px] flex-col overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-elevation-3 outline-none"
       style={{ left: coords.left, top: coords.top }}
       onPointerDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -371,8 +431,10 @@ function MenuContent({
               </span>
             ) : null}
             <span className="min-w-0 flex-1 truncate">{entry.label}</span>
-            {entry.shortcut ? (
-              <span className="ml-2 shrink-0 text-[11px] text-muted-foreground">{entry.shortcut}</span>
+            {formatMenuShortcut(entry.shortcut) ? (
+              <span className="ml-2 shrink-0 text-[11px] text-muted-foreground">
+                {formatMenuShortcut(entry.shortcut)}
+              </span>
             ) : null}
           </button>
         );

@@ -297,4 +297,28 @@ describe("NativeTerminalPane context menu", () => {
     });
     expect(mocks.openContextMenu).not.toHaveBeenCalled();
   });
+
+  it("does not hijack Shift+F10 or ContextMenu when focus is on another interactive UI control", async () => {
+    const externalKeyDown = vi.fn();
+    render(
+      <div>
+        <button type="button" data-testid="sidebar-row-btn" onKeyDown={externalKeyDown}>
+          Worktree row
+        </button>
+        <NativeTerminalPane sessionId="sess-ctx" session={makeSession()} active />
+      </div>,
+    );
+    const btn = document.querySelector('[data-testid="sidebar-row-btn"]') as HTMLButtonElement;
+    btn.focus();
+
+    await act(async () => {
+      fireEvent.keyDown(btn, { key: "F10", shiftKey: true });
+      fireEvent.keyDown(btn, { key: "ContextMenu" });
+    });
+
+    expect(mocks.openContextMenu).not.toHaveBeenCalled();
+    expect(externalKeyDown).toHaveBeenCalledTimes(2);
+    const keyInputs = mocks.invoke.mock.calls.filter(([cmd]) => cmd === "cmd_native_terminal_input");
+    expect(keyInputs).toHaveLength(0);
+  });
 });
