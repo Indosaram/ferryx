@@ -233,11 +233,7 @@ describe("RemoteDesktopHostSection microphone", () => {
       running: true,
       mic: { ...readyMic, sink: "notInstalled", installedVersion: null },
     };
-    invoke.mockImplementation(async (command) => {
-      if (command === "cmd_rd_host_state") return state;
-      if (command === "cmd_remote_list_devices") return [];
-      return undefined;
-    });
+    serveHost(state, { cmd_rd_host_state: () => state });
     render(<RemoteDesktopHostSection />);
     expect(await screen.findByRole("button", { name: "Install" })).toBeEnabled();
     await waitFor(() => expect(listeners.has("rd-host-mic")).toBe(true));
