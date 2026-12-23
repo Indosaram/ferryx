@@ -1364,7 +1364,9 @@ async fn a_supervisor_mutation_from_inside_a_worker_pane_is_forbidden() {
             supervisor_id: None,
         },
         DaemonRequest::SupervisorBots {
-            request: crate::daemon::protocol::SupervisorBotsAction::Unhost,
+            request: crate::daemon::protocol::SupervisorBotsAction::Unhost {
+                supervisor_id: None,
+            },
         },
     ] {
         match unix_exchange(&server, request.clone()).await {
@@ -1526,7 +1528,9 @@ async fn a_supervisor_mutation_from_an_unidentified_peer_is_forbidden() {
             supervisor_id: None,
         },
         DaemonRequest::SupervisorBots {
-            request: crate::daemon::protocol::SupervisorBotsAction::Unhost,
+            request: crate::daemon::protocol::SupervisorBotsAction::Unhost {
+                supervisor_id: None,
+            },
         },
     ] {
         match data_exchange(&server, request.clone()).await {

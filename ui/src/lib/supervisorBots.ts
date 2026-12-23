@@ -40,7 +40,7 @@ export type BotsView = {
 export type BotAction =
   | { readonly action: "create"; readonly name: string }
   | { readonly action: "host"; readonly supervisorId: string }
-  | { readonly action: "unhost" }
+  | { readonly action: "unhost"; readonly supervisorId: string }
   | { readonly action: "move"; readonly supervisorId: string; readonly to: string };
 
 /** What an action answered. `notes` are what the backend says was not done or was lost. */

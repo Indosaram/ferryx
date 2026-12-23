@@ -926,7 +926,12 @@ pub enum SupervisorBotsAction {
         supervisor_id: String,
     },
     /// This machine hosts no bot.
-    Unhost,
+    #[serde(rename_all = "camelCase")]
+    Unhost {
+        /// The bot the owner confirmed: refused when another one is hosted by now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
+    },
     /// `to` (a machine id, a paired host id or its label) hosts the bot and takes its lease.
     Move {
         supervisor_id: String,

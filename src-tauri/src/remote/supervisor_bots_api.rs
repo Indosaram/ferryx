@@ -90,14 +90,31 @@ pub(crate) async fn http_create(
     .await
 }
 
-/// `POST /api/v1/supervisor/bots/unhost`. No body.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnhostBody {
+    supervisor_id: String,
+}
+
+/// `POST /api/v1/supervisor/bots/unhost`. The body, `{supervisorId}`, names the bot the owner
+/// confirmed; an older client sends none.
 pub(crate) async fn http_unhost(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     query: BotQuery,
+    body: axum::body::Bytes,
 ) -> Response {
     run(state, headers, query, true, |_| {
-        Ok(SupervisorBotsAction::Unhost)
+        if body.is_empty() {
+            return Ok(SupervisorBotsAction::Unhost {
+                supervisor_id: None,
+            });
+        }
+        serde_json::from_slice::<UnhostBody>(&body)
+            .map(|body| SupervisorBotsAction::Unhost {
+                supervisor_id: Some(body.supervisor_id),
+            })
+            .map_err(|_| invalid("the body must be {supervisorId}"))
     })
     .await
 }

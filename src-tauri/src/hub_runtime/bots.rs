@@ -157,7 +157,8 @@ async fn run_action(
             answer["changed"] = json!(changed);
             Ok(answer)
         }
-        SupervisorBotsAction::Unhost => {
+        SupervisorBotsAction::Unhost { supervisor_id } => {
+            confirmed_unhost(supervisor_id.as_deref(), super::hosted_state().bot())?;
             let server = switching_daemon()?;
             let reporting = Arc::clone(state);
             let (changed, handover) = detached(async move {
@@ -1129,5 +1130,34 @@ impl LeaseTransport for TestRegistry {
             conflict: None,
             claim_revision: None,
         })
+    }
+}
+
+/// An unhost confirmed for `expected` never stops a bot hosted since.
+fn confirmed_unhost(
+    expected: Option<&str>,
+    hosted: Option<&SupervisorId>,
+) -> Result<(), RequestFailure> {
+    match expected {
+        Some(expected) if hosted.map(SupervisorId::as_str) != Some(expected) => {
+            Err(RequestFailure::new(
+                super::SUPERVISOR_NOT_HOSTED,
+                format!("this machine no longer hosts supervisor bot '{expected}'; nothing was stopped"),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod confirmed_unhost_tests {
+    use super::*;
+
+    #[test]
+    fn an_unhost_confirmed_for_another_bot_is_refused() {
+        let work = SupervisorId::parse("work").unwrap();
+        assert!(confirmed_unhost(Some("default"), Some(&work)).is_err());
+        assert!(confirmed_unhost(Some("work"), Some(&work)).is_ok());
+        assert!(confirmed_unhost(None, Some(&work)).is_ok());
     }
 }

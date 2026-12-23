@@ -65,7 +65,7 @@ function actionRequest(action: BotAction): { path: string; body?: unknown } {
     case "create":
       return { path: BOTS, body: { name: action.name } };
     case "unhost":
-      return { path: `${BOTS}/unhost` };
+      return { path: `${BOTS}/unhost`, body: { supervisorId: action.supervisorId } };
     case "host":
       return { path: `${BOTS}/${encodeURIComponent(action.supervisorId)}/host` };
     case "move":

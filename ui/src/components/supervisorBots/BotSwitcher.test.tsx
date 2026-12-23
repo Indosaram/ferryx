@@ -99,3 +99,29 @@ it("shows each bot's own counts, and none for a bot that could not be read or ru
   }
   expect(asked).not.toContain("idle");
 });
+
+// A create answering late must not take the view away from the bot chosen since.
+it("keeps the bot chosen while a create was still running", async () => {
+  let finish: (value: { ok: true; notes: []; botId: string }) => void = () => undefined;
+  const view = twoBots();
+  const fake = fakeDirectory(view);
+  const directory = { ...fake.directory, run: () => new Promise<{ ok: true; notes: []; botId: string }>((resolve) => (finish = resolve)) };
+  render(<BotSwitcher view={view} shownId="default" directory={directory} onChanged={() => undefined} here="This computer" />);
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("supervisor-bot-switcher"));
+  });
+  fireEvent.change(screen.getByPlaceholderText("New bot name"), { target: { value: "Ops" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create" }));
+  fireEvent.click(within(screen.getAllByTestId("bot-row").find((item) => item.getAttribute("data-bot") === "work")!).getByText("Work"));
+  await act(async () => finish({ ok: true, notes: [], botId: "ops" }));
+  expect(readSelectedBot()).toBe("work");
+});
+
+it("names the bot it confirmed when it stops hosting", async () => {
+  const { runs, row } = await open();
+  fireEvent.click(within(row("default")).getByRole("button", { name: "Stop hosting Default" }));
+  await act(async () => {
+    fireEvent.click(within(row("default")).getByRole("button", { name: "Continue" }));
+  });
+  expect(runs).toEqual([{ action: "unhost", supervisorId: "default" }]);
+});

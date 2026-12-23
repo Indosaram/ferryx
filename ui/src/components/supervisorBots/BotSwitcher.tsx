@@ -8,6 +8,7 @@ import {
   botPlace,
   heldElsewhere,
   holderLabel,
+  readSelectedBot,
   selectBot,
   setBotDialog,
   useBotDialog,
@@ -105,6 +106,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
 
   const run = async (action: BotAction) => {
     setBotDialog({ busy: true, report: null });
+    const chosen = readSelectedBot();
     const outcome = await directory.run(action);
     // The list is read again whatever the answer: an unknown outcome is settled by looking.
     onChanged();
@@ -117,7 +119,8 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
     }
     if (action.action === "create") {
       setName("");
-      if (outcome.botId) selectBot(outcome.botId);
+      // A bot chosen while this one was being created stays chosen.
+      if (outcome.botId && readSelectedBot() === chosen) selectBot(outcome.botId);
     }
     setBotDialog({ report: { failed: false, notes: outcome.notes } });
   };
@@ -249,7 +252,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                             setMoving(null);
                             setPending({
                               botId: bot.id,
-                              action: { action: "unhost" },
+                              action: { action: "unhost", supervisorId: bot.id },
                               consequence: `No bot will be hosted on ${here}. ${bot.name} does not run there until it is hosted again.`,
                             });
                           })
