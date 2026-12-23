@@ -142,3 +142,35 @@ it("stays on the chosen bot's holder when the list could not be read in full", a
   await waitFor(() => expect(result.current.servingId).toBe("box"));
   expect(result.current.bot?.id).toBe("work");
 });
+
+// The listing computer could not read the registry: its own bot is not the whole account.
+it("names the shown bot when a partial list holds only the default one", async () => {
+  const fetchLike: SupervisorFetch = async () =>
+    ok({ machineId: "mac", hostedBot: "default", bots: [bot("default", "mac", ["mac"])], registryError: { code: "RELAY", message: "no answer" } });
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("box"), machine("mac")];
+  const fetchFor = () => fetchLike;
+  const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor, bus }));
+  await waitFor(() => expect(result.current.routed).toBe(true));
+  expect(result.current.bot?.id).toBe("default");
+  expect(result.current.chatHolderId).toBe("mac");
+});
+
+it("keeps the shown bot when the listing computer disconnects, with nothing chosen", async () => {
+  const bots = [bot("default", "mac", ["mac"]), bot("work", "box", ["box"])];
+  const lists: Record<string, SupervisorFetch> = {
+    mac: listing(bots),
+    box: async () => ok({ machineId: "box", hostedBot: "work", bots }),
+  };
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac"), machine("box")];
+  const { result, rerender } = renderHook(
+    ({ online }: { online: readonly string[] }) =>
+      usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor: (id) => (online.includes(id) ? lists[id] : null), bus }),
+    { initialProps: { online: ["mac", "box"] as readonly string[] } },
+  );
+  await waitFor(() => expect(result.current.bot?.id).toBe("default"));
+  rerender({ online: ["box"] });
+  await waitFor(() => expect(result.current.view?.machineId).toBe("box"));
+  expect(result.current.bot?.id).toBe("default");
+});

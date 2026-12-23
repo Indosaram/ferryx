@@ -13,7 +13,7 @@ import {
   holderLabel,
   parseBotsView,
   shownBot,
-  useSelectedBot,
+  selectBot, useSelectedBot,
   useSupervisorBots,
   type BotAction,
   type BotDirectory,
@@ -214,11 +214,18 @@ export function usePhoneBots(input: {
   }, [directory, bus, machineIds, reload]);
 
   const bot = view ? shownBot(view, selected) : null;
+  // The shown bot is saved from the first list read in full on, so it does not follow whichever
+  // computer happens to answer the list next.
+  useEffect(() => {
+    if (!view || loading || view.registryError || view.settingsError) return;
+    if (!view.bots.some((item) => item.id === selected)) selectBot(shownBot(view, null).id, view.deletedBot);
+  }, [view, loading, selected]);
   // A remembered choice, or an account already seen with bots, waits for the list: the hosted
   // bot is never shown in place of the chosen one.
   const wasRouted = useRef(false);
   const pending = !view && loading && (wasRouted.current || (selected !== null && selected !== DEFAULT_BOT_ID));
-  const routed = pending || (view !== null && (view.bots.length > 1 || view.bots[0].id !== DEFAULT_BOT_ID));
+  // A list not read in full never counts as a one-bot account: its requests name the bot.
+  const routed = pending || (view !== null && (Boolean(view.registryError || view.settingsError) || view.bots.length > 1 || view.bots[0].id !== DEFAULT_BOT_ID));
   if (view) wasRouted.current = routed;
   const here = machines.find((machine) => machine.machineId === listedBy)?.label ?? "that computer";
   const servingId = routed && bot && listedBy ? servingMachine(bot, listedBy, (id) => fetchFor(id) !== null) : null;

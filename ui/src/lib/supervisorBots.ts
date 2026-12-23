@@ -206,6 +206,7 @@ export function settledView(view: BotsView | null, readFailed: string | null, se
   const last = rememberedBot(selected);
   if (!trouble) {
     if (listed) rememberBot(listed);
+    if (view && listed && replacedBot?.id === selected) return { ...view, deletedBot: replacedBot.name };
     return view && !listed ? { ...view, deletedBot: last?.name ?? selected } : view;
   }
   if (listed && (listed.hostedHere || listed.holder || !last?.holder)) return view;
@@ -217,7 +218,11 @@ export function settledView(view: BotsView | null, readFailed: string | null, se
   return { ...base, bots: [...base.bots.filter((bot) => bot.id !== selected), kept] };
 }
 
-export function selectBot(id: string): void {
+/** The deleted bot that `selectBot` replaced, told while its replacement is the chosen one. */
+let replacedBot: { readonly id: string; readonly name: string } | null = null;
+
+export function selectBot(id: string, replaced?: string): void {
+  replacedBot = replaced ? { id, name: replaced } : null;
   memorySelection = id;
   try {
     globalThis.localStorage?.setItem(SUPERVISOR_BOT_STORAGE_KEY, id);
@@ -255,6 +260,7 @@ export function useBotDialog(): BotDialog {
 
 export function resetSelectedBotForTest(): void {
   memorySelection = undefined;
+  replacedBot = null;
   dialog = CLOSED_DIALOG;
 }
 
