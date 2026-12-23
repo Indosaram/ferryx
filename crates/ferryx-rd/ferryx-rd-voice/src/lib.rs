@@ -15,7 +15,7 @@ mod encoder;
 mod jitter;
 
 pub use decoder::{FrameKind, PushOutcome, VoiceDecoder, VoiceStats};
-pub use encoder::{EncodedTick, VoiceEncoder};
+pub use encoder::{EncodedTick, VoiceEncoder, ENCODER_LOOKAHEAD};
 pub use opus::Error;
 
 /// Sample rate of every PCM frame in and out of this crate.

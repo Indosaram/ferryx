@@ -5,7 +5,8 @@
     "reason": null,
     "enabled": false,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "on": {
     "rdSessionId": "rd-qa-1",
@@ -13,7 +14,8 @@
     "reason": null,
     "enabled": true,
     "levelDb": -18.0,
-    "latencyMs": 35.0
+    "latencyMs": 35.0,
+    "stats": null
   },
   "peer_unsupported": {
     "rdSessionId": "rd-qa-1",
@@ -21,7 +23,8 @@
     "reason": "peer_unsupported",
     "enabled": false,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "not_granted": {
     "rdSessionId": "rd-qa-1",
@@ -29,7 +32,8 @@
     "reason": "not_granted",
     "enabled": false,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "not_installed": {
     "rdSessionId": "rd-qa-1",
@@ -37,7 +41,8 @@
     "reason": "not_installed",
     "enabled": false,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "needs_update": {
     "rdSessionId": "rd-qa-1",
@@ -45,7 +50,8 @@
     "reason": "needs_update",
     "enabled": false,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "host_unsupported": {
     "rdSessionId": "rd-qa-1",
@@ -53,7 +59,8 @@
     "reason": "host_unsupported",
     "enabled": false,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "permission_denied": {
     "rdSessionId": "rd-qa-1",
@@ -61,7 +68,8 @@
     "reason": "permission_denied",
     "enabled": false,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "device_error": {
     "rdSessionId": "rd-qa-1",
@@ -69,7 +77,8 @@
     "reason": "device_error",
     "enabled": true,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "other_pane_active": {
     "rdSessionId": "rd-qa-1",
@@ -77,7 +86,8 @@
     "reason": "other_pane_active",
     "enabled": false,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   },
   "opening": {
     "rdSessionId": "rd-qa-1",
@@ -85,6 +95,7 @@
     "reason": null,
     "enabled": true,
     "levelDb": null,
-    "latencyMs": null
+    "latencyMs": null,
+    "stats": null
   }
 }

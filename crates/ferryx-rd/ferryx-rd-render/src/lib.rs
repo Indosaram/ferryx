@@ -12,7 +12,7 @@ mod voice;
 
 pub use audio::*;
 #[cfg(feature = "voice-processing")]
-pub use voice::{VoiceProcessor, VoiceStats};
+pub use voice::{VoiceProcessor, VoiceStats, VOICE_PROCESSING_DELAY};
 
 /// Cursor overlay state consumed by the platform renderer.
 #[derive(Debug, Clone, Copy, PartialEq)]

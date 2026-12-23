@@ -119,6 +119,10 @@ export type RdSessionMeta = {
   rttMs: number | null;
   packetLossRatio: number | null;
   clipboardAllowed: boolean;
+  /** False while the host refuses this viewer's keyboard or mouse. */
+  inputAllowed?: boolean;
+  /** The host cannot inject input at all, so allowing it there would change nothing. */
+  inputUnavailable?: boolean;
   audioAvailable: boolean;
   audioMuted: boolean;
   displayModes: RdDisplayModes[];
@@ -565,6 +569,8 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
             ? r.packetLossRatio
             : null,
         clipboardAllowed: r.clipboardAllowed === true,
+        inputAllowed: r.inputAllowed !== false,
+        inputUnavailable: r.inputUnavailable === true,
         audioAvailable: r.audioAvailable === true,
         audioMuted: r.audioMuted === true,
         displayModes: parseDisplayModes(r.displayModes),
@@ -1048,6 +1054,15 @@ export type RdMicState = {
   /** Input level in dBFS while capturing. */
   levelDb: number | null;
   latencyMs: number | null;
+  /** The host's receive-side readings while capturing. */
+  stats: RdMicStats | null;
+};
+
+export type RdMicStats = {
+  lossPermille: number;
+  fecFrames: number;
+  plcFrames: number;
+  bufferedMs: number;
 };
 
 export const RD_MIC_STATE_EVENT = "rd-mic-state";
@@ -1129,6 +1144,7 @@ const RD_ERROR_MESSAGES: Record<string, string> = {
   RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
   RD_NOT_FOUND: "The remote desktop session no longer exists.",
   RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
+  RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
 };
 
 /** User-facing text for a structured RD error, matched by code only. */

@@ -123,6 +123,10 @@ pub mod wire {
         pub rtt_ms: Option<f64>,
         pub packet_loss_ratio: Option<f64>,
         pub clipboard_allowed: bool,
+        /// False while the host refuses this viewer's keyboard or mouse.
+        pub input_allowed: bool,
+        /// The host cannot inject input at all, so allowing it there would change nothing.
+        pub input_unavailable: bool,
         pub audio_available: bool,
         pub audio_muted: bool,
         pub display_modes: Vec<RdDisplayModes>,
@@ -1196,6 +1200,8 @@ pub mod wire {
                 rtt_ms: Some(4.5),
                 packet_loss_ratio: Some(0.0),
                 clipboard_allowed: true,
+                input_allowed: true,
+                input_unavailable: false,
                 audio_available: true,
                 audio_muted: false,
                 display_modes: vec![RdDisplayModes {
@@ -1770,6 +1776,10 @@ pub mod viewer {
                 rtt_ms,
                 packet_loss_ratio,
                 clipboard_allowed: session.clipboard_allowed().unwrap_or(false),
+                input_allowed: !session.input_refused().unwrap_or(false),
+                input_unavailable: session
+                    .session_info()
+                    .is_ok_and(|info| info.input_unavailable),
                 audio_available: self.shared.audio_available.load(Ordering::Relaxed),
                 audio_muted,
                 display_modes,
@@ -2950,7 +2960,8 @@ pub mod viewer {
                     Ok(SessionEvent::StreamConfig(
                         ControlMessage::HostDisplayList(_)
                         | ControlMessage::GuestPermissions(_)
-                        | ControlMessage::HostPolicy(_),
+                        | ControlMessage::HostPolicy(_)
+                        | ControlMessage::InputUnavailable,
                     )) => {
                         // Host size is known now, so a Fit scale can be computed.
                         send_stream_options(session, shared, false);
@@ -2964,8 +2975,8 @@ pub mod viewer {
                     Ok(SessionEvent::MicStatus(status)) => {
                         shared.mic.with(|mic| mic.on_status(status));
                     }
-                    Ok(SessionEvent::MicStats { latency_us, .. }) => {
-                        shared.mic.with(|mic| mic.on_stats(latency_us));
+                    Ok(SessionEvent::MicStats { stats, latency_us }) => {
+                        shared.mic.with(|mic| mic.on_stats(&stats, latency_us));
                     }
                     Ok(SessionEvent::Clipboard(text)) => {
                         remote_clipboard_writer.push(RemoteClipboardWrite::Text(text.clone()));
@@ -5901,6 +5912,7 @@ mod transport {
     pub const RD_PERMISSION_REQUIRED: &str = "RD_PERMISSION_REQUIRED";
     pub const RD_NOT_FOUND: &str = "RD_NOT_FOUND";
     pub const RD_CONNECT_FAILED: &str = "RD_CONNECT_FAILED";
+    pub const RD_HOST_START_FAILED: &str = "RD_HOST_START_FAILED";
 
     pub fn rd_error(code: &str, message: impl Into<String>) -> IpcError {
         IpcError::new(IpcErrorCode::Custom(code.to_owned()), message)
@@ -5918,6 +5930,10 @@ mod transport {
             | ("TIMEOUT", _)
             | ("MACHINE_SERVICE_UNAVAILABLE", _)
             | ("RATE_LIMITED", _) => (RD_HOST_OFFLINE, "The paired host is not reachable"),
+            ("RD_HOST_UNAVAILABLE", _) => (
+                RD_HOST_START_FAILED,
+                "That machine's remote desktop host could not start",
+            ),
             (_, Some(409)) => (
                 RD_HOST_DISABLED,
                 "Remote desktop hosting is off on that machine",
@@ -7263,6 +7279,13 @@ mod transport {
             let other = map_client_error(&ClientError::local("PAYLOAD_TOO_LARGE"));
             assert_eq!(code_of(&other), RD_CONNECT_FAILED);
             assert_eq!(other.details.unwrap()["cause"], "PAYLOAD_TOO_LARGE");
+            // Its own code: the UI words errors by code alone.
+            assert_eq!(
+                code_of(&map_client_error(&ClientError::local(
+                    "RD_HOST_UNAVAILABLE"
+                ))),
+                RD_HOST_START_FAILED
+            );
         }
 
         #[test]

@@ -44,6 +44,10 @@ pub struct VoiceStats {
     pub echo_delay_ms: Option<u32>,
 }
 
+/// How far [`VoiceProcessor::process`] shifts the audio later: the filter banks of echo
+/// cancellation and noise suppression. No timestamp on a frame shows it.
+pub const VOICE_PROCESSING_DELAY: Duration = Duration::from_micros(10_958);
+
 /// Cleans 48 kHz mono microphone frames. Runs on a capture worker thread,
 /// never inside a device callback.
 pub struct VoiceProcessor {
@@ -241,6 +245,42 @@ mod tests {
 
     fn at(seconds: f32) -> usize {
         (seconds * RATE as f32) as usize
+    }
+
+    #[test]
+    fn processing_shifts_the_microphone_by_the_published_delay() {
+        let mut processor = VoiceProcessor::new(&AudioQueue::default()).unwrap();
+        let mut seed = 1u64;
+        let input: Vec<f32> = (0..RATE * 6)
+            .map(|i| {
+                seed = seed * 48_271 % 2_147_483_647;
+                let envelope = 0.5 + 0.5 * (2.0 * PI * 4.0 * i as f32 / RATE as f32).sin();
+                0.2 * envelope * (seed as f32 / 1_073_741_823.5 - 1.0)
+            })
+            .collect();
+        let mut output = Vec::with_capacity(input.len());
+        for chunk in input.chunks_exact(MIC_FRAME_SAMPLES) {
+            let mut frame = [0.0; MIC_FRAME_SAMPLES];
+            frame.copy_from_slice(chunk);
+            processor.process(&mut frame).unwrap();
+            output.extend_from_slice(&frame);
+        }
+        let score = |lag: usize| -> f32 {
+            let (mut dot, mut energy) = (0.0, 1e-9);
+            for i in at(3.0)..at(5.0) {
+                dot += input[i] * output[i + lag];
+                energy += output[i + lag] * output[i + lag];
+            }
+            dot / energy.sqrt()
+        };
+        let lag = (0..2_000)
+            .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+            .unwrap();
+        let measured = Duration::from_micros(lag as u64 * 1_000_000 / RATE as u64);
+        assert!(
+            measured.abs_diff(VOICE_PROCESSING_DELAY) < Duration::from_millis(1),
+            "{measured:?}"
+        );
     }
 
     struct Rng(u64);

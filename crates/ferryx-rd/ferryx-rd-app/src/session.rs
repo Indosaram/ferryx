@@ -101,7 +101,8 @@ impl SessionConfig {
             | Capabilities::DISPLAY_MODE
             | Capabilities::CLIPBOARD_TEXT_CHUNK
             | Capabilities::UNICODE_TEXT
-            | Capabilities::WHEEL_UNIT;
+            | Capabilities::WHEEL_UNIT
+            | Capabilities::INPUT_STATUS;
         if mic_uplink_advertised() {
             capabilities | Capabilities::MIC_UPLINK
         } else {
@@ -756,6 +757,18 @@ impl ClientSession {
     ) -> Result<Option<ferryx_rd_proto::GuestPermissions>, SessionError> {
         let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
         Ok(self.permissions_locked(&state))
+    }
+
+    /// Whether the host is known to refuse this viewer's keyboard or mouse. Unlike
+    /// the effective permissions, a grant that has not arrived yet is not a refusal.
+    pub fn input_refused(&self) -> Result<bool, SessionError> {
+        let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        let announced =
+            state.parity.info.permissions.is_some() || state.stream_state.policy.is_some();
+        Ok(announced
+            && self
+                .permissions_locked(&state)
+                .is_some_and(|p| !(p.keyboard && p.mouse)))
     }
 
     /// Single clipboard gate for every client push path. Negotiated
@@ -2249,6 +2262,7 @@ impl ClientSession {
             state.parity.probe = None;
             state.parity.info.permissions = None;
             state.parity.info.host_status = None;
+            state.parity.info.input_unavailable = false;
             state.parity.sas_pending = None;
             state.parity.images = parity::ImageAssembly::default();
             state.clipboard_text_chunks = ClipboardTextAssembly::default();
@@ -2764,7 +2778,14 @@ impl ClientSession {
                                 "truncated audio source time",
                             )
                         })?;
-                        state.receiver.record_audio_source(capture_us);
+                        let now = std::time::Instant::now();
+                        let client_us = now.duration_since(state.parity.epoch).as_micros() as u64;
+                        state.receiver.record_audio_source(
+                            capture_us,
+                            now,
+                            client_us,
+                            &*self.clock.lock().map_err(|_| SessionError::Poisoned)?,
+                        );
                         Ok(state
                             .audio_playback
                             .decode_frame(frame_id, data.to_vec(), opus)?
@@ -2860,6 +2881,10 @@ impl ClientSession {
                         Ok(SessionEvent::StreamConfig(
                             ControlMessage::GuestPermissions(permissions),
                         ))
+                    }
+                    ControlMessage::InputUnavailable => {
+                        state.parity.info.input_unavailable = true;
+                        Ok(SessionEvent::StreamConfig(ControlMessage::InputUnavailable))
                     }
                     ControlMessage::SessionEnded(ended) => {
                         state.parity.info.ended = Some(ended.reason);
@@ -4009,6 +4034,34 @@ mod cancellation_tests {
             )
             .unwrap();
         assert!(negotiated.clipboard_allowed().unwrap());
+    }
+
+    #[test]
+    fn an_unannounced_grant_is_not_a_refusal_and_input_unavailable_is_recorded() {
+        let session = parity_session();
+        assert!(!session.input_refused().unwrap());
+        assert!(!session.session_info().unwrap().input_unavailable);
+        let messages = [
+            ControlMessage::GuestPermissions(ferryx_rd_proto::GuestPermissions {
+                keyboard: false,
+                mouse: false,
+                gamepad: false,
+                clipboard: true,
+                audio: false,
+            }),
+            ControlMessage::InputUnavailable,
+        ];
+        for (sequence, message) in (1..).zip(messages) {
+            session
+                .handle_packet(
+                    PacketHeader::new(PacketType::Control, sequence, 0, 0),
+                    message.encode().unwrap(),
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(session.input_refused().unwrap());
+        assert!(session.session_info().unwrap().input_unavailable);
     }
 
     #[test]

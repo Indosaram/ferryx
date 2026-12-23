@@ -7,6 +7,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::{atomic::AtomicBool, Arc};
 
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::number::CFNumber;
@@ -16,15 +17,16 @@ use objc2_core_audio_types::{AudioBuffer, AudioBufferList};
 use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::warn;
 
-use crate::virtual_mic::{VirtualMicSink, MIC_BLOCK_SAMPLES};
+use crate::virtual_mic::{
+    samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
+    RING_SAMPLES,
+};
 
 pub const MIC_UID: &str = "dev.ferryx.mic";
 pub const WRITER_UID: &str = "dev.ferryx.mic.writer";
 /// The plug-in contract version this host was built against
 /// (`FerryxMicConfig.hpp` `DriverVersion`); an older plug-in needs an update.
 pub const DRIVER_VERSION: u32 = 1;
-/// 50 ms of queued audio; anything the mixer writes beyond that is dropped.
-const RING_SAMPLES: usize = MIC_BLOCK_SAMPLES * 5;
 /// The plug-in's IO buffer (`FerryxMicConfig.hpp` `IOBufferFrames`); the HAL
 /// leaves the buffer size to the client, so the writer asks for it.
 const IO_BUFFER_FRAMES: u32 = 240;
@@ -183,7 +185,7 @@ struct Running {
     device: AudioObjectId,
     proc_id: IoProc,
     /// Owned here, used only by the IOProc between start and stop.
-    consumer: *mut Consumer<f32>,
+    consumer: *mut (Consumer<f32>, SinkFeed),
 }
 
 // SAFETY: `consumer` is touched only by the HAL's IO thread while the IOProc
@@ -206,6 +208,8 @@ pub struct HalMicSink {
     producer: Option<Producer<f32>>,
     running: Option<Running>,
     state: MicSinkState,
+    underruns: UnderrunLog,
+    overflowed: Arc<AtomicBool>,
 }
 
 impl HalMicSink {
@@ -235,7 +239,10 @@ impl HalMicSink {
             warn!(status, "FerryxMic writer kept its default IO buffer size");
         }
         let (producer, consumer) = RingBuffer::new(RING_SAMPLES);
-        let consumer = Box::into_raw(Box::new(consumer));
+        let feed = SinkFeed::default();
+        let underruns = feed.underruns();
+        let overflowed = feed.overflowed();
+        let consumer = Box::into_raw(Box::new((consumer, feed)));
         let mut proc_id = None;
         // SAFETY: `consumer` stays valid until `Running` (or the failure path
         // below) frees it, after the IOProc is gone.
@@ -263,6 +270,8 @@ impl HalMicSink {
             producer: Some(producer),
             running: Some(running),
             state: MicSinkState::Ready,
+            underruns: UnderrunLog::new(underruns),
+            overflowed,
         }
     }
 
@@ -271,7 +280,15 @@ impl HalMicSink {
             producer: None,
             running: None,
             state,
+            underruns: UnderrunLog::default(),
+            overflowed: Arc::default(),
         }
+    }
+}
+
+impl Drop for HalMicSink {
+    fn drop(&mut self) {
+        self.underruns.report();
     }
 }
 
@@ -280,13 +297,8 @@ impl VirtualMicSink for HalMicSink {
         let Some(producer) = self.producer.as_mut() else {
             return;
         };
-        // The only producer, so the free space can only grow while we push.
-        if producer.slots() < MIC_BLOCK_SAMPLES {
-            return;
-        }
-        for &sample in pcm {
-            let _ = producer.push(sample);
-        }
+        write_block(producer, pcm, &self.overflowed);
+        self.underruns.tick();
     }
 
     fn state(&self) -> MicSinkState {
@@ -296,9 +308,17 @@ impl VirtualMicSink for HalMicSink {
             _ => self.state,
         }
     }
+
+    fn queued(&self) -> std::time::Duration {
+        self.producer
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |producer| {
+                samples_duration(RING_SAMPLES - producer.slots())
+            })
+    }
 }
 
-/// The writer's IOProc: fills the (mono) output from the ring, silence on
+/// The writer's IOProc: fills the (mono) output from the ring, a faded gap on
 /// underrun. Runs on the HAL's real-time thread: no locks, no allocation.
 unsafe extern "C" fn play_into_writer(
     _device: AudioObjectId,
@@ -314,7 +334,7 @@ unsafe extern "C" fn play_into_writer(
     }
     // SAFETY: `client` is the consumer `HalMicSink::open` registered, alive
     // until the IOProc is destroyed, and only this thread uses it.
-    let consumer = unsafe { &mut *client.cast::<Consumer<f32>>() };
+    let (consumer, feed) = unsafe { &mut *client.cast::<(Consumer<f32>, SinkFeed)>() };
     // SAFETY: the HAL passes a valid buffer list for this cycle; `mBuffers`
     // is a trailing array of `mNumberBuffers` entries.
     unsafe {
@@ -329,12 +349,16 @@ unsafe extern "C" fn play_into_writer(
                 buffer.mData.cast::<f32>(),
                 buffer.mDataByteSize as usize / size_of::<f32>(),
             );
-            for sample in samples {
-                *sample = if index == 0 {
-                    consumer.pop().unwrap_or(0.0)
-                } else {
-                    0.0
-                };
+            if index == 0 {
+                let frames = samples.len();
+                let mut out = samples.iter_mut();
+                feed.fill(consumer, frames, |value| {
+                    if let Some(sample) = out.next() {
+                        *sample = value;
+                    }
+                });
+            } else {
+                samples.fill(0.0);
             }
         }
     }

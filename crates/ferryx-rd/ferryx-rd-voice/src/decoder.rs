@@ -10,6 +10,10 @@ use crate::{FRAME_SAMPLES, MAX_OPUS_BYTES, MIC_FLAG_TALKSPURT_START, SAMPLE_RATE
 const MAX_BUFFER_FRAMES: usize = 12;
 /// Catch-up starts once the buffer holds more than target + 20 ms.
 const CATCH_UP_MARGIN_FRAMES: usize = 2;
+/// Pulls (2 s) the buffer must stay above its target, never once dipping to it,
+/// before that standing excess is treated as latency to shed. A link that needs
+/// the depth drains it within that time.
+const STANDING_EXCESS_PULLS: u16 = 200;
 /// Frames the decoder may extrapolate while the buffer is empty before the
 /// output goes silent and the buffer refills to its target.
 const MAX_EXPAND_FRAMES: u16 = 6;
@@ -145,7 +149,8 @@ impl Played {
 /// - when the buffer runs dry, up to 60 ms is extrapolated without consuming a
 ///   frame (the stall becomes buffering), then the output goes silent and the
 ///   buffer refills to its target;
-/// - above target + 20 ms, one silent or PLC frame per pull is dropped.
+/// - above target + 20 ms, or above the target for 2 s without a dip, one silent
+///   or PLC frame per pull is dropped.
 pub struct VoiceDecoder {
     decoder: Decoder,
     phase: Phase,
@@ -158,6 +163,8 @@ pub struct VoiceDecoder {
     jitter: JitterEstimator,
     /// Consecutive pulls that found the buffer empty.
     dry_run: u16,
+    /// Consecutive playing pulls that found more than the target buffered.
+    excess_run: u16,
     /// The last frame decoded from a packet carried sound, not silence.
     talking: bool,
     far_behind_run: u8,
@@ -179,6 +186,7 @@ impl VoiceDecoder {
             slots: VecDeque::with_capacity(MAX_BUFFER_FRAMES + 1),
             jitter: JitterEstimator::new(),
             dry_run: 0,
+            excess_run: 0,
             talking: false,
             far_behind_run: 0,
             continuous: false,
@@ -309,7 +317,14 @@ impl VoiceDecoder {
             self.phase = Phase::Playing;
         }
         self.dry_run = 0;
-        let catch_up = self.slots.len() > self.jitter.target_frames() + CATCH_UP_MARGIN_FRAMES;
+        let target = self.jitter.target_frames();
+        self.excess_run = if self.slots.len() > target {
+            self.excess_run.saturating_add(1)
+        } else {
+            0
+        };
+        let catch_up = self.slots.len() > target + CATCH_UP_MARGIN_FRAMES
+            || self.excess_run >= STANDING_EXCESS_PULLS;
         let mut played = self.play_slot(out);
         let droppable = match played.kind {
             FrameKind::Plc => true,
@@ -622,6 +637,50 @@ mod tests {
         assert_eq!(decoder.stats().loss_permille, 333);
         decoder.push(2, 0, 0, silence[2].clone(), 600_000);
         assert_eq!(decoder.stats().loss_permille, 0);
+    }
+
+    /// Plays `pulls` ticks of silence with one frame arriving per tick, `ahead`
+    /// frames past the playout position; returns the decoder's statistics.
+    fn steady_silence(ahead: u32, pulls: u32, dip_every: Option<u32>) -> VoiceStats {
+        let silence = packets((pulls + ahead) as usize + 2, 0.0);
+        let mut decoder = playing(&silence);
+        let mut next = 2;
+        let mut send = |decoder: &mut VoiceDecoder| {
+            let at = u64::from(next) * FRAME_US;
+            decoder.push(next, 0, 0, silence[next as usize].clone(), at);
+            next += 1;
+        };
+        for _ in 0..ahead {
+            send(&mut decoder);
+        }
+        for tick in 0..pulls {
+            // A tick with no arrival lets the buffer drain to its target.
+            let dips = dip_every.is_some_and(|every| tick % every >= every - ahead);
+            if !dips {
+                send(&mut decoder);
+            }
+            decoder.pull_10ms();
+            if dip_every.is_some_and(|every| tick % every == every - 1) {
+                for _ in 0..ahead {
+                    send(&mut decoder);
+                }
+            }
+        }
+        decoder.stats()
+    }
+
+    #[test]
+    fn excess_that_stands_above_the_target_is_shed_on_silence() {
+        // One frame per tick on time keeps the target at one frame; two more
+        // stay queued, inside the catch-up margin.
+        assert_eq!(steady_silence(2, 100, None).dropped_frames, 0);
+        let settled = steady_silence(2, 400, None);
+        assert_eq!((settled.dropped_frames, settled.buffered_ms), (2, 0));
+    }
+
+    #[test]
+    fn excess_the_link_drains_is_kept() {
+        assert_eq!(steady_silence(2, 600, Some(150)).dropped_frames, 0);
     }
 
     #[test]
