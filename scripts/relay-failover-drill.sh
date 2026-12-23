@@ -15,7 +15,8 @@
 # the drill starts the services they trigger.
 #
 # Usage: scripts/relay-failover-drill.sh --relay-bin <path> [--evidence-dir <dir>]
-# Needs Linux, bun, curl, rsync and sqlite3. Takes about four minutes, mostly the 120 s backup age limit.
+# Needs Linux, bun, curl, rsync and sqlite3. Takes about six minutes, mostly waiting out the 120 s
+# backup limit twice: once idle, where nothing may fail, and once with replication stopped.
 set -euo pipefail
 
 SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
@@ -612,10 +613,24 @@ client has "$(db_of standby)" after-promotion@example.test || die "a refused dep
 client swap-roles "$CONFIG"
 deploy > "$DRILL/redeploy.out" 2>&1 || { cat "$DRILL/redeploy.out" >&2; die "deploy-standby with swapped roles"; }
 
-say "stop Litestream and wait for the 120 s limit"
-client sign-up standby before-alarm@example.test
-until_ok 20 "a fresh replica" failover backup-status
+say "leave the relay idle past the 120 s limit"
+client sign-up standby before-idle@example.test
+until_ok 20 "a fresh replica" replica_has standby before-idle@example.test
+idle_past_limit() {
+  failover backup-status > "$DRILL/backup-status-idle.out" 2>&1 || { cat "$DRILL/backup-status-idle.out" >&2; die "backup-status failed on an idle relay"; }
+  IDLE_AGE="$(sed -n 's/.* age_seconds=\([0-9]*\) .*/\1/p' "$DRILL/backup-status-idle.out")"
+  ((IDLE_AGE > 125))
+}
+IDLE_AGE=0
+DEADLINE=$((SECONDS + 300))
+until idle_past_limit; do
+  ((SECONDS < DEADLINE)) || die "the relay never stayed idle for 125 s"
+  sleep 5
+done
+
+say "stop Litestream while writes go on and wait for the alarm"
 ssh drill-standby "systemctl stop litestream.service"
+client sign-up standby before-alarm@example.test
 STOPPED_AT=$SECONDS
 stale() { ! failover backup-status; }
 until_ok 200 "backup-status to fail" stale
@@ -656,7 +671,8 @@ client has "$(db_of primary)" last-write@example.test || die "a planned failback
   echo "{"
   echo "  \"host\": \"$(uname -sr) $(uname -m)\","
   echo "  \"litestream\": \"$LITESTREAM_VERSION\","
-  echo "  \"backupAlarmSecondsAfterStop\": $ALARM_AFTER,"
+  echo "  \"idleReplicaAgeSecondsWithoutAlarm\": $IDLE_AGE,"
+  echo "  \"backupAlarmSecondsAfterUnreplicatedWrite\": $ALARM_AFTER,"
   echo "  \"machineRegisteredDuringDrillAdmittedAfterPromotion\": true,"
   echo "  \"oldPrimaryKeptOutOfLiveReplica\": true,"
   echo "  \"plannedFailbackKeptLastWrite\": true,"

@@ -202,12 +202,18 @@ the primary, so grants and control-channel keys verify on either host. On the pr
   canonical TLS certificate cache at `/var/lib/ferryx-relay-tls-staged`, so renewed certificates
   are staged before a promotion without exposing private keys to the standby relay.
 
-Both hosts run `ferryx-backup-status.timer` (every 60 s). Its service fails when the newest
-Litestream replica time is missing or older than 120 s. `relay-failover.mjs backup-status` runs the
-same check on the primary over SSH; it is read-only, so it runs without `--apply`, and it exits
-non-zero when the check fails. The replica time advances only when the database changes. Supervisor
-lease renewals write every 20 s, so a stale result on a relay in use means replication stopped; a
-relay that nobody uses also reports `BACKUP_STALE`.
+Both hosts run `ferryx-backup-status.timer` (every 60 s). On the primary its service fails when the
+replica is missing or unreadable, or when a write has been missing from it for more than 120 s. An
+idle relay does not fail: the check compares the newest replica time with the last change of the
+database files, and before it reports `BACKUP_STALE` it restores the replica and compares the contents.
+A write that has not arrived yet is watched until it does or passes the limit, so one check can take
+two minutes. A standby cannot be behind its own replica; there the check fails only when the replica
+is missing or unreadable. `relay-failover.mjs backup-status` runs the same check on the primary over
+SSH; it is read-only, so it runs without `--apply`, and it exits non-zero when the check fails.
+
+**The timer notifies nobody.** A failing check only leaves `ferryx-backup-status.service` in the failed
+state on that host (`systemctl --failed`, `journalctl -u ferryx-backup-status`). Until alerting is
+connected to it, someone has to look.
 
 ## First-time setup
 

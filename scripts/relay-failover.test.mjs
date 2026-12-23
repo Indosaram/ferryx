@@ -548,34 +548,79 @@ describe("relay-failover plans and fixtures", () => {
     }
   });
 
-  test("backup-status reports the newest replica time and fails when it is old, missing or unreadable", () => {
-    const dir = mkdtempSync(join(tmpdir(), "fx-backup-status-"));
+  test("backup-status fails only when the replica is behind the database, missing or unreadable", () => {
+    const host = fakeHost("fx-backup-status-");
     try {
-      const litestream = join(dir, "litestream");
-      const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
-      const check = (rows, exit = 0) => {
-        writeFileSync(litestream, `#!/bin/sh\ncat <<'EOF'\nname generation lag start end\n${rows.join("\n")}\nEOF\nexit ${exit}\n`);
-        chmodSync(litestream, 0o755);
-        return spawnSync("bash", [join(SCRIPTS, "relay", "ferryx-backup-status.sh"), "/db"], { env, encoding: "utf8" });
-      };
+      const db = host.path("account-store.sqlite3");
+      const replica = host.path("replica.sqlite3");
+      const store = new Database(db, { create: true });
+      store.exec("CREATE TABLE _litestream_seq (id INTEGER PRIMARY KEY, seq INTEGER); INSERT INTO _litestream_seq VALUES (1, 1)");
+      store.exec("CREATE TABLE users (email TEXT); INSERT INTO users VALUES ('first@example.test')");
+      store.close();
+      copyFileSync(db, replica);
+      const wroteSecondsAgo = (seconds) => utimesSync(db, new Date(), new Date(Date.now() - seconds * 1000));
       const at = (secondsAgo) => `${new Date(Date.now() - secondsAgo * 1000).toISOString().slice(0, 19)}Z`;
       const row = (generation, secondsAgo) => `s3 ${generation} 0s ${at(90_000)} ${at(secondsAgo)}`;
+      const check = (rows, { exit = 0, restore = 0, limit = "120" } = {}) => {
+        host.stub(
+          "litestream",
+          `case "$1" in restore) [ ${restore} -eq 0 ] || exit ${restore}; while [ "$1" != -o ]; do shift; done; exec cp '${replica}' "$2" ;; esac
+cat <<'EOF'
+name generation lag start end
+${rows.join("\n")}
+EOF
+exit ${exit}`,
+        );
+        return spawnSync("bash", [join(SCRIPTS, "relay", "ferryx-backup-status.sh"), db, limit], { env: host.env, encoding: "utf8" });
+      };
 
+      wroteSecondsAgo(61);
       const fresh = check([row("00000000000000aa", 60), row("00000000000000bb", 86_400)]);
       expect(fresh.stderr).toBe("");
       expect(fresh.status).toBe(0);
       expect(Number(fresh.stdout.match(/age_seconds=(\d+)/)[1])).toBeWithin(60, 70);
 
-      const stale = check([row("00000000000000aa", 130)]);
+      // Idle: the last write is replicated, however long ago that was.
+      wroteSecondsAgo(86_400);
+      expect(check([row("00000000000000aa", 86_390)]).status).toBe(0);
+      // A checkpoint moved the file time, but the contents are the same apart from Litestream's own.
+      const bookkeeping = new Database(db);
+      bookkeeping.exec("UPDATE _litestream_seq SET seq = 2");
+      bookkeeping.close();
+      wroteSecondsAgo(1000);
+      const checkpointed = check([row("00000000000000aa", 5000)]);
+      expect(checkpointed.stdout).toContain("unreplicated_seconds=0");
+      expect(checkpointed.status).toBe(0);
+      expect(check([row("00000000000000aa", 5000)], { restore: 1 }).stderr).toContain("REPLICA_CHECK_FAILED");
+
+      // Behind: a write older than the limit is not in the replica.
+      const behind = new Database(db);
+      behind.exec("INSERT INTO users VALUES ('second@example.test')");
+      behind.close();
+      wroteSecondsAgo(130);
+      const stale = check([row("00000000000000aa", 5000)]);
       expect(stale.status).toBe(1);
       expect(stale.stderr).toContain("BACKUP_STALE");
+      // A recent write is watched until it passes the limit, then it is stale too.
+      wroteSecondsAgo(0);
+      const recent = check([row("00000000000000aa", 5000)], { limit: "1" });
+      expect(recent.status).toBe(1);
+      expect(recent.stderr).toContain("BACKUP_STALE");
+      // A copy cannot be ahead of its own replica, so a standby reports the age and nothing else.
+      writeFileSync(host.path("standby.readonly"), "");
+      const standby = check([row("00000000000000aa", 5000)]);
+      expect(standby.status).toBe(0);
+      expect(standby.stdout).toMatch(/ age_seconds=50\d\d$/m);
+      expect(check([]).status).toBe(1);
+      rmSync(host.path("standby.readonly"));
+
       expect(check([]).stderr).toContain("BACKUP_MISSING");
       expect(check([]).status).toBe(1);
-      const failed = check([row("00000000000000aa", 1)], 1);
+      const failed = check([row("00000000000000aa", 1)], { exit: 1 });
       expect(failed.status).toBe(1);
       expect(failed.stderr).toContain("BACKUP_CHECK_FAILED");
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      host.remove();
     }
 
     const step = backupStatusPlan(validateConfig(baseConfig())).steps[0];

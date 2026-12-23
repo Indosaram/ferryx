@@ -1003,7 +1003,7 @@ export function backupStatusPlan(config) {
       run(
         hostTarget(config, "primary"),
         "backup-status",
-        "report the newest Litestream replica time; fails when it is missing or older than 120 s",
+        "report the newest Litestream replica time; fails when it is missing or more than 120 s behind the database",
         backupStatus(config.primary),
       ),
     ],
