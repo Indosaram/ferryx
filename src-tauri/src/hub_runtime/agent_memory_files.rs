@@ -233,6 +233,33 @@ pub(super) fn sweep(dir: &Path) -> Result<(), PortError> {
     Ok(())
 }
 
+/// What an adapter remembers in `path`; nothing when that is missing or damaged.
+pub(super) fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(kind = %error.kind(), "the memory sync state cannot be read; everything is exported again");
+            }
+            return T::default();
+        }
+    };
+    serde_json::from_str(&text).unwrap_or_else(|_| {
+        tracing::warn!("the memory sync state is damaged; everything is exported again");
+        T::default()
+    })
+}
+
+pub(super) fn save<T: Serialize>(path: &Path, state: &T) -> Result<(), PortError> {
+    let failed = || PortError::new("STORAGE", "the memory sync state could not be written");
+    let text = serde_json::to_string(state).map_err(|_| failed())?;
+    let dir = path.parent().ok_or_else(failed)?;
+    std::fs::create_dir_all(dir).map_err(|_| failed())?;
+    let temp = temp_beside(path, &text).map_err(|_| failed())?;
+    temp.persist(path).map_err(|_| failed())?;
+    Ok(())
+}
+
 /// A version this machine last had in common with the group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Known {
@@ -294,34 +321,7 @@ pub(super) struct ExportOf<'a> {
     pub cursor: Option<&'a str>,
 }
 
-impl<X: Serialize + DeserializeOwned + Default> SyncState<X> {
-    /// The state in `path`; a new one when it is missing or damaged.
-    pub(super) fn load(path: &Path) -> Self {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) => {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(kind = %error.kind(), "the memory sync state cannot be read; everything is exported again");
-                }
-                return Self::default();
-            }
-        };
-        serde_json::from_str(&text).unwrap_or_else(|_| {
-            tracing::warn!("the memory sync state is damaged; everything is exported again");
-            Self::default()
-        })
-    }
-
-    pub(super) fn save(&self, path: &Path) -> Result<(), PortError> {
-        let failed = || PortError::new("STORAGE", "the memory sync state could not be written");
-        let text = serde_json::to_string(self).map_err(|_| failed())?;
-        let dir = path.parent().ok_or_else(failed)?;
-        std::fs::create_dir_all(dir).map_err(|_| failed())?;
-        let temp = temp_beside(path, &text).map_err(|_| failed())?;
-        temp.persist(path).map_err(|_| failed())?;
-        Ok(())
-    }
-
+impl<X: Default> SyncState<X> {
     /// Forgets what was synced: the memory is in another folder now.
     pub(super) fn restart(&mut self) {
         self.known.clear();

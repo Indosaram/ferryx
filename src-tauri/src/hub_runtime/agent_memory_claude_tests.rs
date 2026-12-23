@@ -535,3 +535,38 @@ fn index_lines_are_found_by_what_they_link() {
         "[A](a.md) and [B](b.md)\n- [New](a.md)\n- [A](a.md) again\nend"
     );
 }
+
+#[test]
+fn a_project_is_known_after_its_sessions_were_cleaned_up() {
+    let b = Fixture::new();
+    b.write(TOPIC, "text\n");
+    assert_eq!(b.list().identities.len(), 1);
+    std::fs::remove_file(b.memory.with_file_name("s.jsonl")).unwrap();
+
+    let config = b.dir.path().join("claude");
+    let later = ClaudePort::at(config, false, &b.dir.path().join("states"), "b").0;
+
+    assert_eq!(later.identities().unwrap().identities.len(), 1);
+}
+
+/// Only where the temporary folder has a path whose rule is known.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_two_projects_share_by_its_name_is_not_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("claude");
+    let memory = clone_with_session(&config, dir.path(), "a.b");
+    write(&memory.join(TOPIC), "whose?\n");
+    let files = ClaudePort::at(config, false, &dir.path().join("states"), "b").0;
+    assert_eq!(files.identities().unwrap().identities.len(), 1);
+
+    // The same folder name, and no project that has an identity.
+    let other = dir.path().canonicalize().unwrap().join("a-b");
+    std::fs::create_dir_all(&other).unwrap();
+    let line = serde_json::json!({ "cwd": other }).to_string();
+    write(&memory.with_file_name("t.jsonl"), &line);
+
+    let listed = files.identities().unwrap();
+    assert!(listed.identities.is_empty());
+    assert!(listed.unreadable[PROJECT].starts_with("UNSUPPORTED_PATH:"));
+}

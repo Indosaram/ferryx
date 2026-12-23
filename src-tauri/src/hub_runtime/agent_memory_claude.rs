@@ -14,6 +14,8 @@
 //! - A topic changed on both sides keeps the own text; the peer's is put beside it as
 //!   `<topic>.sync-conflict-<date>-<machine>.md`, which is not linked. Removing that file settles it.
 //! - `metadata.modified` alone makes no new version: Claude Code stamps it on every write.
+//! - Claude Code deletes old sessions and keeps the memory, so where the sessions of a folder were
+//!   started is remembered.
 //! - Of a session file only `cwd` is read. Settings, credentials, transcripts and instruction files
 //!   are never read for sync or written.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -30,8 +32,8 @@ use serde::{Deserialize, Serialize};
 
 use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
 use super::agent_memory_files::{
-    blocking, config_dir, create_dirs, listing_version, names_in, portable, portable_name,
-    read_text, real_dir, shareable, slot, swap, sweep, Beside, ExportOf, FileError, Item, Known,
+    blocking, config_dir, create_dirs, listing_version, load, names_in, portable, portable_name,
+    read_text, real_dir, save, shareable, slot, swap, sweep, Beside, ExportOf, FileError, Item, Known,
     SyncState, CONFLICT_MARK,
 };
 use super::agent_memory_project::repository;
@@ -79,6 +81,8 @@ struct Files {
     machine: String,
     /// Where each session file of an earlier look was started.
     sessions: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Held while the remembered folders are read and written.
+    remembered: Mutex<()>,
     /// The memory folder of each identity, from the last listing.
     folders: Mutex<BTreeMap<String, PathBuf>>,
 }
@@ -308,6 +312,7 @@ impl ClaudePort {
             states: states.to_owned(),
             machine: machine.to_owned(),
             sessions: Mutex::default(),
+            remembered: Mutex::default(),
             folders: Mutex::default(),
         }))
     }
@@ -396,6 +401,11 @@ impl Files {
         let base = self.config.join("projects");
         real_dir(&base)?;
         let mut projects: BTreeMap<String, Project> = BTreeMap::new();
+        // Where sessions were started, by project folder.
+        let _held = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
+        let started_path = self.state_path("");
+        let before: BTreeMap<String, BTreeSet<PathBuf>> = load(&started_path);
+        let mut started = BTreeMap::new();
         // Two paths may give one folder name; whose memory is in it then is unknown.
         let mut owners: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for name in names_in(&base)? {
@@ -403,13 +413,17 @@ impl Files {
             if !std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
                 continue;
             }
-            for cwd in self.started_in(&folder)? {
+            let mut from = before.get(&name).cloned().unwrap_or_default();
+            from.extend(self.started_in(&folder)?);
+            for cwd in from.clone() {
                 // A session may move on to other folders; its file stays with the first.
                 let elsewhere = folder_name(&cwd).is_some_and(|expected| expected != name);
                 if elsewhere || !cwd.is_dir() {
                     continue;
                 }
                 let Some(repository) = repository(&cwd) else {
+                    let nobody = owners.entry(folder.join("memory")).or_default();
+                    nobody.insert(String::new());
                     continue;
                 };
                 let project = projects.entry(repository.key.clone()).or_default();
@@ -440,6 +454,10 @@ impl Files {
                         .insert(repository.key.clone());
                 }
             }
+            started.insert(name, from);
+        }
+        if started != before {
+            save(&started_path, &started)?;
         }
         for project in projects.values_mut() {
             let shared = |memory: &PathBuf| owners.get(memory).is_some_and(|keys| keys.len() > 1);
@@ -460,7 +478,7 @@ impl Files {
         let mut listed = PortIdentities::default();
         let mut folders = BTreeMap::new();
         for (key, project) in self.projects()? {
-            let state = State::load(&self.state_path(&key));
+            let state = load::<State>(&self.state_path(&key));
             let count = |memory: &PathBuf| {
                 let names = names_in(memory).unwrap_or_default();
                 names.iter().filter(|name| is_topic(name)).count()
@@ -539,7 +557,7 @@ impl Files {
             .cloned()
             .ok_or_else(|| PortError::new("UNKNOWN_IDENTITY", "this project is not here"))?;
         let path = self.state_path(identity);
-        let mut state = State::load(&path);
+        let mut state = load::<State>(&path);
         // A folder that is another one or was removed as a whole says nothing about its memories.
         if state.own.folder != folder || !real_dir(&folder)? {
             if !state.known.is_empty() {
@@ -607,7 +625,7 @@ impl Files {
             cursor,
         };
         let export = state.export(&of, items, &settled, |_, key| gone(key));
-        state.save(&path)?;
+        save(&path, &state)?;
         Ok(PortExport { export, left_out })
     }
 
@@ -620,7 +638,7 @@ impl Files {
                 state.own.unlinked.insert(row.id.key.clone());
             }
         }
-        state.save(&path)?;
+        save(&path, &state)?;
         let mut outcomes = Vec::with_capacity(rows.len());
         for row in rows {
             state.observe(&row.hlc);
@@ -642,7 +660,7 @@ impl Files {
             outcomes.push(outcome);
         }
         self.link(&dir, &mut state);
-        state.save(&path)?;
+        save(&path, &state)?;
         Ok(outcomes)
     }
 

@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
 use super::agent_memory_files::{
-    blocking, config_dir, create_dirs, listing_version, names_in, portable, portable_name,
-    read_text, real_dir, shareable, slot, swap, sweep, ExportOf, FileError, Item, SyncState,
+    blocking, config_dir, create_dirs, listing_version, load, names_in, portable, portable_name,
+    read_text, real_dir, save, shareable, slot, swap, sweep, ExportOf, FileError, Item, SyncState,
 };
 
 /// The one identity; which group's it is, the store says.
@@ -290,7 +290,7 @@ impl Files {
 
     fn export(&self, cursor: Option<&str>) -> Result<PortExport, PortError> {
         let path = self.state_path();
-        let mut state = State::load(&path);
+        let mut state = load::<State>(&path);
         let notes = self.notes();
         sweep(&notes)?;
         let has_notes = real_dir(&notes)?;
@@ -311,14 +311,14 @@ impl Files {
             cursor,
         };
         let export = state.export(&of, items, &BTreeSet::new(), gone);
-        state.save(&path)?;
+        save(&path, &state)?;
         Ok(PortExport { export, left_out })
     }
 
     fn apply(&self, rows: &[AgentMemoryRow]) -> Result<Vec<RowOutcome>, PortError> {
         self.check()?;
         let path = self.state_path();
-        let mut state = State::load(&path);
+        let mut state = load::<State>(&path);
         let notes = self.notes();
         create_dirs(&self.root(), &notes)?;
         let own: BTreeMap<String, String> = self
@@ -330,7 +330,7 @@ impl Files {
         // In the ledger before they are written: an apply that is killed must not leave a note
         // that would then pass for the owner's.
         state.own.names.extend(rows.iter().filter_map(note_name));
-        state.save(&path)?;
+        save(&path, &state)?;
         let mut outcomes = Vec::with_capacity(rows.len());
         for row in rows {
             state.observe(&row.hlc);
@@ -339,7 +339,7 @@ impl Files {
                     .unwrap_or(RETRY),
             );
         }
-        state.save(&path)?;
+        save(&path, &state)?;
         Ok(outcomes)
     }
 
