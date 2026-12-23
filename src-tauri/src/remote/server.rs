@@ -7668,11 +7668,55 @@ async fn worktree_file_read_boundary(
             resolved.map_err(|_| gateway_timeout())??
         }
     };
+    let live_cwd = match session_id
+        .as_deref()
+        .filter(|_| wfr::is_pure_relative(&req.path))
+    {
+        Some(id) => {
+            let cwd_fut = state.session_backend.live_cwd(id);
+            tokio::select! {
+                biased;
+                _ = revoked.wait_for(|revoked| *revoked) => {
+                    return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+                }
+                cwd = tokio::time::timeout_at(deadline, cwd_fut) => {
+                    cwd.map_err(|_| gateway_timeout())?
+                }
+            }
+        }
+        None => None,
+    };
     let read_root = root.clone();
     let read_aliases = aliases.clone();
     let read_path = req.path.clone();
     let read_line = req.line;
     let read = crate::ipc::run_blocking(move || {
+        // When a session's shell has cd'd into a subdirectory inside the registered root, prefer
+        // resolving relative paths from that jailed live cwd first (so e.g. `package.json` under
+        // `cd ui` opens `ui/package.json` instead of being shadowed by the repo root), and fall
+        // back to the registered root only on `NotFound` (preserving 403 escaping-symlink refusals
+        // at either anchor).
+        if let Some(live_cwd) = live_cwd {
+            if let (Ok(canonical_root), Ok(canonical_live)) = (
+                std::fs::canonicalize(&read_root),
+                std::fs::canonicalize(live_cwd),
+            ) {
+                if canonical_live != canonical_root
+                    && wfr::path_starts_with(&canonical_live, &canonical_root)
+                {
+                    let from_cwd = wfr::read_in_root_with_options(
+                        &read_root,
+                        &read_aliases,
+                        Some(&canonical_live),
+                        &read_path,
+                        read_line,
+                    );
+                    if !matches!(from_cwd, Err(E::NotFound)) {
+                        return Ok(from_cwd);
+                    }
+                }
+            }
+        }
         Ok(if read_aliases.is_empty() {
             wfr::read_in_root(&read_root, &read_path, read_line)
         } else {
@@ -7686,68 +7730,9 @@ async fn worktree_file_read_boundary(
         }
         outcome = tokio::time::timeout_at(deadline, read) => outcome,
     };
-    let initial = outcome
+    let file = outcome
         .map_err(|_| gateway_timeout())?
-        .map_err(|_| E::Unavailable)?;
-    let file = match initial {
-        Ok(file) => file,
-        Err(initial_err) if wfr::can_retry_from_live_cwd(&req.path, initial_err) => {
-            let live_cwd = match session_id.as_deref() {
-                Some(id) => {
-                    let cwd_fut = state.session_backend.live_cwd(id);
-                    tokio::select! {
-                        biased;
-                        _ = revoked.wait_for(|revoked| *revoked) => {
-                            return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
-                        }
-                        cwd = tokio::time::timeout_at(deadline, cwd_fut) => {
-                            cwd.map_err(|_| gateway_timeout())?
-                        }
-                    }
-                }
-                None => None,
-            };
-            if let Some(live_cwd) = live_cwd {
-                let retry_root = root.clone();
-                let retry_aliases = aliases.clone();
-                let retry_path = req.path.clone();
-                let retry_line = req.line;
-                let retry = crate::ipc::run_blocking(move || {
-                    let Ok(canonical_root) = std::fs::canonicalize(&retry_root) else {
-                        return Ok(Err(initial_err));
-                    };
-                    let Ok(canonical_live) = std::fs::canonicalize(live_cwd) else {
-                        return Ok(Err(initial_err));
-                    };
-                    if canonical_live == canonical_root
-                        || !wfr::path_starts_with(&canonical_live, &canonical_root)
-                    {
-                        return Ok(Err(initial_err));
-                    }
-                    Ok(wfr::read_in_root_with_options(
-                        &retry_root,
-                        &retry_aliases,
-                        Some(&canonical_live),
-                        &retry_path,
-                        retry_line,
-                    ))
-                });
-                let retry_outcome = tokio::select! {
-                    biased;
-                    _ = revoked.wait_for(|revoked| *revoked) => {
-                        return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
-                    }
-                    outcome = tokio::time::timeout_at(deadline, retry) => outcome,
-                };
-                retry_outcome
-                    .map_err(|_| gateway_timeout())?
-                    .map_err(|_| E::Unavailable)??
-            } else {
-                return Err(initial_err.into());
-            }
-        }
-        Err(err) => return Err(err.into()),
-    };
+        .map_err(|_| E::Unavailable)??;
     if *revoked.borrow() {
         return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
     }

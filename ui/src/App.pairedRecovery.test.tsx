@@ -428,6 +428,14 @@ describe("App paired recovery boundary", () => {
       });
     });
     expect(outcomes.at(-1)).toMatchObject({ kind: "ready", session: { backendSessionId: "paired-proxy-123", incarnation: "inc-paired", remoteGeneration: 2, remoteConnectionState: "connected" } });
+    expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+      backendSessionId: "paired-proxy-123",
+      incarnation: "inc-paired",
+      remoteGeneration: 2,
+      remoteConnectionState: "connected",
+      recoveryState: null,
+      backendUnavailableReason: null,
+    });
     expect(native.terminalRemoteStatusHandler).toBeNull();
     outcomes.length = 0;
     native.retryPairedSession.mockClear();

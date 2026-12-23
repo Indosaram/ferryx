@@ -120,6 +120,10 @@ pub struct SupervisorTurn {
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
     pub created_at: String,
+    /// The id of the send that made this turn, told by thread detail: a client with a send whose
+    /// answer was lost finds it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Compact summary of a delegated child thread folded under its parent thread.
@@ -351,6 +355,7 @@ fn row_to_turn(row: TurnRow, stamp: Option<RuntimeStamp>) -> SupervisorTurn {
         duration_ms: row.7.map(|v| v.max(0) as u64),
         error: row.8,
         created_at: row.9,
+        request_id: None,
     }
 }
 
@@ -617,6 +622,22 @@ pub async fn get_thread_detail(pool: &SqlitePool, thread_id: &str) -> Result<Opt
         })
         .collect();
 
+    let sent: Vec<(String, String)> = sqlx::query_as(
+        "SELECT turn_id, request_id FROM supervisor_chat_turns
+          WHERE thread_id = ? AND request_id IS NOT NULL",
+    )
+    .bind(thread_id)
+    .fetch_all(pool)
+    .await?;
+    let mut sent: std::collections::HashMap<String, String> = sent.into_iter().collect();
+    let turns = turns
+        .into_iter()
+        .map(|turn| SupervisorTurn {
+            request_id: sent.remove(&turn.turn_id),
+            ..turn
+        })
+        .collect();
+
     Ok(Some(ThreadDetail {
         thread,
         turns,
@@ -680,7 +701,7 @@ pub async fn send_turn(
     input.effort_override = checked_effort(input.effort_override.as_deref())?;
     let attachments = std::mem::take(&mut input.attachments);
     // Decoding up to 80 MB of base64 is CPU work: off the async workers.
-    let decode = tokio::task::spawn_blocking(move || decode_attachments(&attachments));
+    let decode = crate::running_bot::spawn_blocking(move || decode_attachments(&attachments));
     let images = match decode.await {
         Ok(images) => images?,
         Err(join) => return Err(RequestFailure::new("INTERNAL", join.to_string())),
@@ -729,8 +750,8 @@ pub async fn send_turn(
         }
         outcome
     });
-    let run = tokio::spawn(crate::holder::carry_scope(turn));
-    tokio::spawn(settle_turn_task(settle_pool, settle_turn_id, run))
+    let run = crate::running_bot::spawn(crate::holder::carry_scope(turn));
+    crate::running_bot::spawn(settle_turn_task(settle_pool, settle_turn_id, run))
         .await
         .unwrap_or_else(|join| {
             Err(RequestFailure::new(
@@ -867,6 +888,7 @@ async fn claim_request(
         duration_ms: None,
         error: None,
         created_at,
+        request_id: None,
     })))
 }
 
@@ -1163,6 +1185,7 @@ async fn run_claimed_turn(
         duration_ms: Some(output.duration_ms),
         error: None,
         created_at: assistant_created_at,
+        request_id: None,
     };
 
     Ok(SendTurnResult {
@@ -1384,6 +1407,12 @@ mod tests {
         assert!(reply.ends_with("PIXELS"), "{reply}");
         // The thread keeps the prompt, not the image.
         assert_eq!(res.user_turn.content, "what is this");
+        let detail = get_thread_detail(&pool, thread_id).await.unwrap().unwrap();
+        assert_eq!(detail.turns.len(), 2);
+        assert!(detail
+            .turns
+            .iter()
+            .all(|turn| turn.request_id.as_deref() == Some(res.request_id.as_str())));
     }
 
     #[cfg(unix)]

@@ -360,7 +360,7 @@ impl Drop for Lead<'_> {
         let pool = self.pool.clone();
         let request_id = self.request_id.clone();
         let at = (self.now)();
-        let task = runtime.spawn(async move {
+        let task = runtime.spawn(crate::running_bot::carry(async move {
             // One statement, so a retry that answers meanwhile never gets a marker after its
             // reply: only a request that stored its owner text and has no reply is marked.
             let _ = sqlx::query(
@@ -377,7 +377,7 @@ impl Drop for Lead<'_> {
             .bind(reply_request_id(&request_id))
             .execute(&pool)
             .await;
-        });
+        }));
         #[cfg(test)]
         self.flights
             .markers
@@ -616,7 +616,7 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
     {
         Ok(id) => {
             let pool = ctx.pool.clone();
-            tokio::spawn(async move {
+            crate::running_bot::spawn(async move {
                 let notifier =
                     std::sync::Arc::new(super::obligations::AppTranscriptNotifier(pool.clone()));
                 if let Err(error) =

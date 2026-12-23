@@ -11911,11 +11911,21 @@ pub(crate) mod tests {
         raw.len() >= split + 4 + length
     }
 
-    /// A supervisor chat turn of the largest size crosses the relay inside the end-to-end session,
-    /// over the shared multiplexed stream and over the legacy tunnel that stands in for it, and is
-    /// answered by the holder's real route.
     #[tokio::test]
-    async fn a_chat_turn_of_the_largest_size_crosses_the_relay_end_to_end() {
+    async fn a_chat_turn_of_the_largest_size_crosses_the_relay_multiplexed() {
+        send_largest_chat_turn(true).await;
+    }
+
+    /// The tunnel of one request, which stands in for the shared stream when that is unavailable.
+    #[tokio::test]
+    async fn a_chat_turn_of_the_largest_size_crosses_the_relay_in_a_legacy_tunnel() {
+        send_largest_chat_turn(false).await;
+    }
+
+    /// Sends a supervisor chat turn of the largest size through a real relay inside the end-to-end
+    /// session, with the code a paired client sends it with, and has the holder's real route
+    /// answer it.
+    async fn send_largest_chat_turn(multiplexed: bool) {
         use crate::remote::auth::{DeviceAccessScope, DevicePermission};
         const MACHINE: &str = "e2e-machine";
         const RELAY_TOKEN: &str = "e2e-device-token";
@@ -11970,63 +11980,60 @@ pub(crate) mod tests {
             ("Content-Type", "application/json".to_owned()),
         ];
 
-        for multiplexed in [true, false] {
-            let allocated = allocate_e2e(&http, RELAY_TOKEN, MACHINE).await;
-            notices.recv().await.expect("control notice");
-            let accepted = accept_e2e_session(
-                base.clone(),
-                allocated.session_id.clone(),
-                MACHINE,
-                machine.clone(),
-                device_public.clone(),
-            );
-            let daemon = tokio::spawn(async move {
-                let connect = move || tokio::net::TcpStream::connect(gateway_addr);
-                crate::remote::session_transport::serve_secure_gateway(accepted.await, connect)
+        let allocated = allocate_e2e(&http, RELAY_TOKEN, MACHINE).await;
+        notices.recv().await.expect("control notice");
+        let accepted = accept_e2e_session(
+            base.clone(),
+            allocated.session_id.clone(),
+            MACHINE,
+            machine.clone(),
+            device_public.clone(),
+        );
+        let daemon = tokio::spawn(async move {
+            let connect = move || tokio::net::TcpStream::connect(gateway_addr);
+            crate::remote::session_transport::serve_secure_gateway(accepted.await, connect).await
+        });
+        let secure = crate::paired_host::attach::attach_relay_session(
+            &base,
+            &allocated.session_id,
+            MACHINE,
+            &machine.public_key,
+            "7",
+            client_dir.path(),
+        )
+        .await
+        .expect("client attach handshake");
+        let (method, path) = ("POST", "/api/v1/supervisor/peer/chat");
+        let sent = Some(body.as_bytes());
+        let answered = timeout(Duration::from_secs(300), async {
+            if multiplexed {
+                let mux = crate::paired_host::relay_mux::handshake_stream(secure)
                     .await
-            });
-            let secure = crate::paired_host::attach::attach_relay_session(
-                &base,
-                &allocated.session_id,
-                MACHINE,
-                &machine.public_key,
-                "7",
-                client_dir.path(),
-            )
-            .await
-            .expect("client attach handshake");
-            let (method, path) = ("POST", "/api/v1/supervisor/peer/chat");
-            let sent = Some(body.as_bytes());
-            let answered = timeout(Duration::from_secs(300), async {
-                if multiplexed {
-                    let mux = crate::paired_host::relay_mux::handshake_stream(secure)
-                        .await
-                        .unwrap_or_else(|error| panic!("{error:?}"));
-                    let mut stream = mux.open_stream().unwrap();
-                    crate::paired_host::secure_http::mux_http_request(
-                        &mut stream,
-                        method,
-                        path,
-                        &headers,
-                        sent,
-                        64 * 1024,
-                    )
+                    .unwrap_or_else(|error| panic!("{error:?}"));
+                let mut stream = mux.open_stream().unwrap();
+                crate::paired_host::secure_http::mux_http_request(
+                    &mut stream,
+                    method,
+                    path,
+                    &headers,
+                    sent,
+                    64 * 1024,
+                )
+                .await
+            } else {
+                crate::paired_host::secure_http::SecureHttpSession::over(secure)
+                    .request(method, path, &headers, sent, 64 * 1024)
                     .await
-                } else {
-                    crate::paired_host::secure_http::SecureHttpSession::over(secure)
-                        .request(method, path, &headers, sent, 64 * 1024)
-                        .await
-                        .map(|(response, _)| response)
-                }
-            })
-            .await
-            .expect("the turn is answered in time")
-            .unwrap_or_else(|(error, _)| panic!("multiplexed {multiplexed}: {}", error.code));
-            daemon.abort();
-            let answer = String::from_utf8_lossy(&answered.body);
-            assert_eq!(answered.status, 200, "multiplexed {multiplexed}: {answer}");
-            assert_eq!(answer, r#"{"threads":[]}"#, "multiplexed {multiplexed}");
-        }
+                    .map(|(response, _)| response)
+            }
+        })
+        .await
+        .expect("the turn is answered in time")
+        .unwrap_or_else(|(error, _)| panic!("multiplexed {multiplexed}: {}", error.code));
+        daemon.abort();
+        let answer = String::from_utf8_lossy(&answered.body);
+        assert_eq!(answered.status, 200, "multiplexed {multiplexed}: {answer}");
+        assert_eq!(answer, r#"{"threads":[]}"#, "multiplexed {multiplexed}");
         crate::hub_runtime::chat_dispatch::use_test_stores(None);
         gateway.abort();
         server.abort();

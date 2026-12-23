@@ -888,7 +888,7 @@ async fn spawn_engine(
     let stored_id = request.thread_id.clone();
     let configured = config.binary.clone();
     let (binary, child_path, guard, session_path) =
-        tokio::task::spawn_blocking(move || -> Result<_> {
+        crate::running_bot::spawn_blocking(move || -> Result<_> {
             // Resolved per turn: an mhc hub setup installed after this config was built is used.
             let binary = PathBuf::from(super::supervisor::current_mhc_bin(&configured));
             let path = crate::child_env::child_path().to_owned();
@@ -1039,8 +1039,8 @@ pub async fn run_turn(
             followups.clone(),
         ));
         let _holder = match APPROVER.try_with(std::sync::Arc::clone) {
-            Ok(approver) => tokio::spawn(APPROVER.scope(approver, holder)),
-            Err(_) => tokio::spawn(holder),
+            Ok(approver) => crate::running_bot::spawn(APPROVER.scope(approver, holder)),
+            Err(_) => crate::running_bot::spawn(holder),
         };
         return result;
     }
@@ -1990,7 +1990,7 @@ async fn ack_timeout_error(cwd: Option<&str>, home: Option<PathBuf>) -> HubError
     let (Some(cwd), Some(home)) = (cwd.map(PathBuf::from), home) else {
         return HubError::message(TURN_START_ACK_TIMEOUT);
     };
-    let lock = tokio::task::spawn_blocking(move || held_reflection_lock(&cwd, &home))
+    let lock = crate::running_bot::spawn_blocking(move || held_reflection_lock(&cwd, &home))
         .await
         .ok()
         .flatten();

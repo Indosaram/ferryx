@@ -88,6 +88,17 @@ describe("usePhoneChatTransport", () => {
     expect(standby.requests).toEqual([MEMORIES, "POST /api/v1/supervisor/memories"]);
   });
 
+  // The memory view names the computer whose problems it shows: a standby's are not the holder's.
+  it("says which computer answered a memory read", async () => {
+    const answers = { [MEMORIES]: () => json(200, { memories: [] }) };
+    const holder = fakeMachine("mach-holder", "Studio", null);
+    const standby = fakeMachine("mach-standby", "Laptop", answers);
+    const fromStandby = await createRoutedChatTransport(chatInputs([holder, standby], "mach-holder")).run({ op: "queryMemories", query: {} });
+    expect(fromStandby.ok && fromStandby.value.answeredOn).toBe("Laptop");
+    const fromHolder = await createRoutedChatTransport(chatInputs([fakeMachine("mach-holder", "Studio", answers), standby], "mach-holder")).run({ op: "queryMemories", query: {} });
+    expect(fromHolder.ok && fromHolder.value.answeredOn).toBe("Studio");
+  });
+
   it("keeps thread reads on the holder: a standby is never asked for them", async () => {
     const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
     const standby = fakeMachine("mach-standby", "Laptop", { [DETAIL]: () => json(200, { thread: THREAD, turns: [], children: [] }) });

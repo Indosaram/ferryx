@@ -739,7 +739,7 @@ async fn call_standard_tool(
                 .map_err(|error| error.to_string())?;
             // Sampling reads /proc and statvfs, so it stays off the async workers. A sample that
             // cannot be taken admits, the same rule as an unreadable metric inside the guard.
-            let load = match tokio::task::spawn_blocking(move || {
+            let load = match crate::running_bot::spawn_blocking(move || {
                 crate::lanes::guard::HostLoad::sample(active_lanes)
             })
             .await

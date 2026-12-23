@@ -272,6 +272,71 @@ async fn a_switch_releases_the_old_bots_lease_with_its_final_checkpoint() {
     assert_eq!(leased.listed("home").await["state"], "free");
 }
 
+/// A cron run of the hub of `home`, recorded as running; it ends only when its hub ends it.
+fn running_cron_job(database: &std::path::Path) -> tokio::sync::oneshot::Receiver<()> {
+    rusqlite::Connection::open(database)
+        .unwrap()
+        .execute(
+            "INSERT INTO cron_runs(id, job_id, status, started_at, output, owner_pid) VALUES('r','j','running','2026-12-24T00:00:00Z','',?1)",
+            [i64::from(std::process::id())],
+        )
+        .unwrap();
+    // Dropped with the run, which would otherwise wait for ever.
+    let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+    cron_runs().start(|ended| async move {
+        let _held = held;
+        ended.wait().await;
+    });
+    dropped
+}
+
+async fn ended_and_recorded(
+    dropped: tokio::sync::oneshot::Receiver<()>,
+    database: &std::path::Path,
+) {
+    within("the run ends", dropped).await.unwrap_err();
+    let row: (String, Option<String>) = rusqlite::Connection::open(database)
+        .unwrap()
+        .query_row(
+            "SELECT status, error FROM cron_runs WHERE id = 'r'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let interrupted = ferryx_hub::schedule::INTERRUPTED_ERROR.to_owned();
+    assert_eq!(row, ("failed".to_owned(), Some(interrupted)));
+}
+
+/// A cron run still going when the machine switches ends with the old bot's hub, and that bot's
+/// database says so.
+#[tokio::test]
+async fn a_switch_ends_and_records_a_running_cron_job() {
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.create("work").await;
+    leased.host("home").await.unwrap();
+    let home = leased.machine.home.path();
+    let database = home.join(".ferryx/hubs/home/hub.sqlite");
+    let dropped = running_cron_job(&database);
+    leased.host("work").await.unwrap();
+    ended_and_recorded(dropped, &database).await;
+}
+
+/// `hub stop` closes the hub's database, so a running cron job ends and is recorded before that.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_that_parks_the_hub_ends_and_records_a_running_cron_job() {
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.host("home").await.unwrap();
+    let home = leased.machine.home.path();
+    let database = home.join(".ferryx/hubs/home/hub.sqlite");
+    let dropped = running_cron_job(&database);
+    assert!(stop_hub().await.contains("\"ok\""));
+    assert!(hub_parked());
+    ended_and_recorded(dropped, &database).await;
+}
+
 /// A new bot whose hub does not open gives the old one back, which takes its lease again.
 #[tokio::test]
 async fn a_rolled_back_switch_takes_the_previous_bots_lease_again() {

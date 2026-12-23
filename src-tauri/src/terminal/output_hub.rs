@@ -389,6 +389,11 @@ pub struct BoundedBuffer {
     current_size: usize,
     last_sequence: u64,
     bracketed_paste_enabled: bool,
+    /// VT state folded from every byte evicted out of `log` (the 512 KiB recovery ring).
+    /// `retained` can hold megabytes more than `log`, so its own `evicted_state` stays empty
+    /// while modes like `?1049h`/`?7l` have already aged out of `log`. Handover exports only
+    /// `log`'s chunks, so this recorder carries the exact VT prelude preceding `chunks[0]`.
+    ring_evicted_state: vt_state::TerminalStateRecorder,
     retained: retained_history::RetainedHistory,
     gap_floor: u64,
 }
@@ -437,6 +442,7 @@ impl BoundedBuffer {
             current_size: 0,
             last_sequence: 0,
             bracketed_paste_enabled: false,
+            ring_evicted_state: vt_state::TerminalStateRecorder::new(),
             retained: retained_history::RetainedHistory::new(budget),
             gap_floor: 0,
         }
@@ -459,7 +465,11 @@ impl BoundedBuffer {
 
     /// Stores one chunk record and evicts the oldest ones past the payload budget.
     fn append(&mut self, meta: RecordMeta, bytes: &[u8]) -> u64 {
-        match self.log.append(&meta, bytes) {
+        let ring_evicted_state = &mut self.ring_evicted_state;
+        match self
+            .log
+            .append_observing(&meta, bytes, |evicted| ring_evicted_state.observe(evicted))
+        {
             Ok(appended) => {
                 self.current_size =
                     self.current_size - appended.evicted_payload_bytes + bytes.len();
@@ -467,9 +477,11 @@ impl BoundedBuffer {
             }
             Err(RawLogError::RecordTooLarge { .. }) => {
                 // Larger than the whole ring, so far past the budget: like the budget would, keep
-                // nothing, but still consume the chunk's sequence.
+                // nothing, but still consume the chunk's sequence and fold the dropped bytes into
+                // the ring eviction state.
                 let sequence = meta.seq.unwrap_or_else(|| self.log.next_seq());
                 self.evict_oldest_while(|_| true);
+                self.ring_evicted_state.observe(bytes);
                 self.log
                     .set_next_seq(sequence + 1)
                     .expect("an empty hub ring accepts any next sequence");
@@ -485,7 +497,12 @@ impl BoundedBuffer {
 
     fn evict_oldest_while(&mut self, over: impl Fn(usize) -> bool) {
         while over(self.current_size) {
-            match self.log.pop_oldest().expect("the hub owns its ring") {
+            let ring_evicted_state = &mut self.ring_evicted_state;
+            match self
+                .log
+                .pop_oldest_observing(|evicted| ring_evicted_state.observe(evicted))
+                .expect("the hub owns its ring")
+            {
                 Some(evicted) => self.current_size -= evicted.payload_len,
                 None => break,
             }
@@ -568,6 +585,10 @@ impl BoundedBuffer {
         self.capacity
     }
 
+    pub(crate) fn ring_evicted_state(&self) -> vt_state::TerminalStatePrelude {
+        self.ring_evicted_state.prelude()
+    }
+
     /// The retained chunks, copied out of the ring (handover and checkpoint export).
     pub fn chunks(&self) -> Vec<OutputChunk> {
         self.records()
@@ -590,11 +611,63 @@ impl BoundedBuffer {
         bracketed_paste_enabled: bool,
         retained_state: Option<vt_state::TerminalStatePrelude>,
     ) -> Self {
-        let mut buffer = Self::new(capacity);
+        Self::from_snapshot_with_retention_and_boundaries(
+            capacity,
+            retained_history::RetentionBudget::from_text_capacity(capacity),
+            chunks,
+            next_sequence,
+            bracketed_paste_enabled,
+            retained_state,
+            &[],
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_snapshot_with_retention_and_boundaries(
+        capacity: usize,
+        retention: retained_history::RetentionBudget,
+        chunks: Vec<OutputChunk>,
+        next_sequence: u64,
+        bracketed_paste_enabled: bool,
+        retained_state: Option<vt_state::TerminalStatePrelude>,
+        resize_ledger: &[ResizePoint],
+        gap_floor: u64,
+    ) -> Self {
+        let mut buffer = Self::with_retention(capacity, retention);
         buffer.bracketed_paste_enabled = bracketed_paste_enabled;
+        buffer.gap_floor = gap_floor;
+        // Restore first: the exported prelude covers everything evicted before `chunks[0]`, so
+        // any further eviction while replaying `chunks` layers cleanly on top of it instead of
+        // being overwritten afterwards.
+        if let Some(state) = retained_state {
+            buffer.retained.restore_state(state.clone());
+            buffer.ring_evicted_state.restore(state);
+        }
         // Rebuild retained VT units from the restored ring exactly as the live push path does,
-        // so a full-snapshot reconstruction (which replays retained, not the ring) sees history.
+        // sealing at every resize and gap boundary so post-resize chunks never coalesce into a
+        // pre-resize record and lose their segment geometry.
+        let mut resize_cursor = 0usize;
+        let mut prev_sequence: Option<u64> = None;
         for chunk in &chunks {
+            let mut should_seal = false;
+            while resize_cursor < resize_ledger.len()
+                && resize_ledger[resize_cursor].sequence <= chunk.sequence
+            {
+                if prev_sequence.is_some_and(|prev| resize_ledger[resize_cursor].sequence > prev) {
+                    should_seal = true;
+                }
+                resize_cursor += 1;
+            }
+            if gap_floor > 0
+                && prev_sequence.is_some_and(|prev| prev < gap_floor)
+                && chunk.sequence >= gap_floor
+            {
+                should_seal = true;
+            }
+            if should_seal {
+                buffer.retained.seal();
+            }
             buffer.retained.push(chunk.sequence, &chunk.bytes);
             buffer.append(
                 RecordMeta {
@@ -607,16 +680,20 @@ impl BoundedBuffer {
                 },
                 &chunk.bytes,
             );
+            prev_sequence = Some(chunk.sequence);
+        }
+        // Seal if a resize or gap boundary occurred after the final chunk so subsequent live
+        // writes on the successor start their own retained record instead of coalescing across
+        // the trailing geometry or gap boundary.
+        if let Some(last_seq) = prev_sequence {
+            if resize_cursor < resize_ledger.len() || gap_floor > last_seq {
+                buffer.retained.seal();
+            }
         }
         buffer
             .log
             .set_next_seq(next_sequence)
             .expect("a validated snapshot's next sequence follows its chunks");
-        // Restore last: the exported prelude is authoritative for the predecessor's evicted
-        // state, which the surviving ring alone cannot reproduce.
-        if let Some(state) = retained_state {
-            buffer.retained.restore_state(state);
-        }
         buffer
     }
 
@@ -1009,7 +1086,7 @@ impl SessionHub {
             replay_gap: self.replay_gap.clone(),
             gap_floor: self.buffer.gap_floor,
             transport_owner: false,
-            retained_state: Some(self.buffer.retained.state()),
+            retained_state: Some(self.buffer.ring_evicted_state()),
             screen_seed: self
                 .screen_seed()
                 .filter(|seed| seed.bytes.len() <= super::screen_mirror::MAX_HANDOVER_SEED_BYTES),
@@ -2581,15 +2658,31 @@ impl TerminalOutputHub {
             self.capacity
         };
 
+        // Track before reading the ceiling so the imported session's share already accounts for it,
+        // matching `register_session`. On a budgeted daemon `self.retention` is the daemon-wide
+        // total (e.g. 1.5 GiB), whereas `retention_and_mirror_limit(ceiling)` returns the
+        // per-session share capped at `MAX_SESSION_HISTORY_BYTES`.
+        let has_ledger = self
+            .with_ledger(|budget| budget.track(session_id))
+            .is_some();
+        let ceiling = self.session_ceiling_bytes();
+        let (mut retention, mirror_limit) = self.retention_and_mirror_limit(ceiling);
+        if !has_ledger && capacity > retention.text_bytes {
+            retention = retained_history::RetentionBudget::from_text_capacity(capacity);
+        }
+
         let replay_gap = snapshot.replay_gap.clone();
-        let mut buffer = BoundedBuffer::from_snapshot(
+        let buffer = BoundedBuffer::from_snapshot_with_retention_and_boundaries(
             capacity,
+            retention,
             snapshot.chunks,
             snapshot.next_sequence,
             snapshot.bracketed_paste_enabled,
             snapshot.retained_state,
+            &snapshot.resize_ledger,
+            snapshot.gap_floor,
         );
-        buffer.gap_floor = snapshot.gap_floor;
+        let imported_retained_bytes = buffer.retained.retained_bytes();
 
         let is_transport_owner = snapshot.transport_owner;
         // A predecessor that predates `initial_size` sends no value; its oldest ledger point is
@@ -2600,20 +2693,56 @@ impl TerminalOutputHub {
                 .first()
                 .map(|point| (point.cols, point.rows))
         });
-        // The predecessor's mirrored screen is the authoritative starting point; without one the
-        // mirror is rebuilt from the retained bytes, as good as a raw replay and no worse.
+        // The predecessor's mirrored screen is the authoritative starting point; without one
+        // (e.g. alternate-screen sessions where `screen_seed()` returns `None`), rebuild the
+        // mirror segment-by-segment across `resize_ledger` so each slice replays at the geometry
+        // it was drawn at, starting from the restored VT state prelude.
         let screen = match snapshot.screen_seed.as_ref() {
-            Some(seed) => super::screen_mirror::ScreenMirror::from_seed(seed),
+            Some(seed) => super::screen_mirror::ScreenMirror::from_seed(seed).map(|mut mirror| {
+                mirror.set_scrollback_limit_bytes(mirror_limit);
+                mirror
+            }),
             None => {
-                let (cols, rows) = snapshot
-                    .resize_ledger
-                    .last()
-                    .map(|point| (point.cols, point.rows))
+                let (mut history, ranges, first_sequence, _, _) =
+                    buffer.snapshot_after_ranges_retained(None, &snapshot.resize_ledger);
+                let ranges =
+                    super::remote::clean_replay_history(&mut history, first_sequence, ranges, None);
+                let first_size = ranges
+                    .first()
+                    .and_then(|r| r.cols.zip(r.rows))
+                    .or(initial_size)
+                    .or_else(|| ranges.iter().find_map(|r| r.cols.zip(r.rows)))
+                    .or_else(|| {
+                        snapshot
+                            .resize_ledger
+                            .last()
+                            .map(|point| (point.cols, point.rows))
+                    })
                     .unwrap_or((80, 24));
-                super::screen_mirror::ScreenMirror::new(cols, rows).map(|mut mirror| {
-                    mirror.feed_replay(&buffer.retained.replay());
-                    mirror
-                })
+                super::screen_mirror::ScreenMirror::new(first_size.0, first_size.1).map(
+                    |mut mirror| {
+                        mirror.set_scrollback_limit_bytes(mirror_limit);
+                        let mut current_size = first_size;
+                        if ranges.is_empty() {
+                            if !history.is_empty() {
+                                mirror.feed_replay(&history);
+                            }
+                        } else {
+                            for range in ranges {
+                                if let (Some(cols), Some(rows)) = (range.cols, range.rows) {
+                                    if (cols, rows) != current_size {
+                                        mirror.resize(cols, rows);
+                                        current_size = (cols, rows);
+                                    }
+                                }
+                                if range.start < range.end {
+                                    mirror.feed_replay(&history[range.start..range.end]);
+                                }
+                            }
+                        }
+                        mirror
+                    },
+                )
             }
         };
         let hub = SessionHub {
@@ -2647,10 +2776,15 @@ impl TerminalOutputHub {
             self.transport_owners.write().remove(session_id);
         }
 
-        // The imported history is the predecessor's and had no ceiling here yet: the session is
-        // live in this daemon now, so it takes a share of the budget like any other. Without this
-        // a restored session's retained bytes would sit outside every bound.
-        self.track_budget_session(session_id);
+        // The imported history is the predecessor's and had no ceiling here yet: account for its
+        // retained bytes now that the session is live, sync mirror ceilings across sessions, and
+        // enforce the daemon-wide budget if adding this session lowered survivors' shares.
+        if has_ledger {
+            let _ = self
+                .with_ledger(|budget| budget.note_retained(session_id, imported_retained_bytes));
+            self.reapply_ceilings();
+            self.enforce_budget();
+        }
 
         Ok(())
     }
@@ -5392,6 +5526,343 @@ mod tests {
             })
         );
         assert_eq!(hub.export_session_state(sid).unwrap().validate(), Ok(()));
+    }
+
+    #[test]
+    fn handover_preserves_alt_screen_and_autowrap_when_ring_evicts_before_retained() {
+        // Production daemons run a 512 KiB recovery ring alongside an 8-64 MiB RetainedHistory.
+        // Mirror that asymmetry at a smaller scale: 512 B ring, 64 KiB retained budget.
+        let ring_capacity = 512;
+        let retention = retained_history::RetentionBudget::from_text_capacity(64 * 1024);
+        let hub1 = TerminalOutputHub::new_with_retention(ring_capacity, retention);
+        let sid = "alt-screen-handover";
+        let _rx = hub1.register_session(sid);
+        hub1.record_initial_size(sid, 57, 12);
+
+        // Fullscreen TUI startup (e.g. mhc TuiAltScreen): enter alt screen, disable autowrap,
+        // enable mouse tracking, clear and home.
+        hub1.publish(
+            sid,
+            b"\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[2J\x1b[H"
+                .to_vec(),
+        )
+        .expect("publish alt-screen startup");
+
+        // Publish > 6 KiB (evicting seq 1 past both the 512 B payload budget and the 4 KiB
+        // physical RawLog wrap boundary) while staying well under the 64 KiB RetainedHistory
+        // budget so `retained.state()` is still empty.
+        for frame in 0..64 {
+            let chunk = format!(
+                "\x1b[?2026h\x1b[12;1H\x1b[2Kframe {frame:02} 1 task running · 0/1 done  🌟 M…  mem 5h ago (+174) !17\x1b[?2026l"
+            );
+            hub1.publish(sid, chunk.into_bytes())
+                .expect("publish frame");
+        }
+        {
+            let session = hub1.sessions.read().get(sid).cloned().expect("session");
+            let guard = session.read();
+            assert!(
+                guard.buffer.start_sequence().unwrap_or(0) > 1,
+                "RawLog must have evicted the startup chunk"
+            );
+            assert!(
+                guard.buffer.retained.state().is_empty(),
+                "RetainedHistory itself must not have evicted yet"
+            );
+            assert!(
+                guard
+                    .screen
+                    .as_ref()
+                    .expect("mirror")
+                    .lock()
+                    .is_alternate_screen(),
+                "predecessor mirror is on alternate screen"
+            );
+        }
+
+        // Handover #1: export drops everything before RawLog's start, and `screen_seed` is None
+        // because the session is on the alternate screen.
+        let snap1 = hub1.export_session_state(sid).expect("export #1");
+        assert!(snap1.screen_seed.is_none());
+        let prelude1 = snap1
+            .retained_state
+            .as_ref()
+            .expect("retained_state present")
+            .encode();
+        assert!(
+            prelude1.windows(8).any(|w| w == b"\x1b[?1049h"),
+            "prelude must preserve alt-screen entry: {:?}",
+            String::from_utf8_lossy(&prelude1)
+        );
+        assert!(
+            prelude1.windows(5).any(|w| w == b"\x1b[?7l"),
+            "prelude must preserve DECAWM off: {:?}",
+            String::from_utf8_lossy(&prelude1)
+        );
+
+        let hub2 = TerminalOutputHub::new_with_retention(ring_capacity, retention);
+        hub2.import_session_state(sid, snap1).expect("import #1");
+        {
+            let session = hub2.sessions.read().get(sid).cloned().expect("session");
+            let guard = session.read();
+            assert!(
+                guard
+                    .screen
+                    .as_ref()
+                    .expect("mirror")
+                    .lock()
+                    .is_alternate_screen(),
+                "successor mirror must stay on alternate screen after handover"
+            );
+        }
+
+        // Replaying the successor's attach history into a fresh terminal must keep both alt-screen
+        // and DECAWM off: feeding 57-col bottom-row spinner updates into a narrower 34-col grid
+        // must neither accumulate scrollback nor scroll row 1 off the alt-screen viewport.
+        let (att, ranges, _) = hub2
+            .subscribe_with_screen_mirror_for_owner(sid, None, false)
+            .expect("attach after handover");
+        let mut client =
+            super::super::screen_mirror::ScreenMirror::new(57, 12).expect("client mirror");
+        for r in &ranges {
+            if let (Some(c), Some(rows)) = (r.cols, r.rows) {
+                client.resize(c, rows);
+            }
+            if r.start < r.end {
+                client.feed_replay(&att.snapshot.history[r.start..r.end]);
+            }
+        }
+        assert!(client.is_alternate_screen(), "client stayed on alt-screen");
+        client.feed(b"\x1b[1;1H\x1b[2KSENTINEL_ROW1");
+        client.resize(34, 12);
+        for spinner in ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴'] {
+            let line = format!(
+                "\x1b[?2026h\x1b[12;1H\x1b[2K{spinner} 1 task running · 0/1 done  🌟 M…  mem 5h ago (+174) !17\x1b[?2026l"
+            );
+            client.feed(line.as_bytes());
+        }
+        assert_eq!(
+            client.grid_history_rows().expect("scrollback rows"),
+            0,
+            "alt-screen with DECAWM off must not scroll footer frames into scrollback"
+        );
+        let client_screen = client.visible_rows().expect("client rows").into_screen();
+        assert!(
+            client_screen
+                .text
+                .lines()
+                .next()
+                .is_some_and(|line| line.starts_with("SENTINEL_ROW1")),
+            "DECAWM off must keep bottom-row over-wide writes from scrolling row 1 off screen: {:?}",
+            client_screen.text
+        );
+
+        // Handover #2: push more output so the ring evicts again while `retained` still has room
+        // (64 KiB budget preserved on hub2) and verify VT state survives repeated handovers.
+        for frame in 64..128 {
+            let chunk = format!(
+                "\x1b[?2026h\x1b[12;1H\x1b[2Kframe {frame:02} 1 task running · 0/1 done  🌟 M…  mem 5h ago (+174) !17\x1b[?2026l"
+            );
+            hub2.publish(sid, chunk.into_bytes()).expect("publish #2");
+        }
+        let snap2 = hub2.export_session_state(sid).expect("export #2");
+        let hub3 = TerminalOutputHub::new_with_retention(ring_capacity, retention);
+        hub3.import_session_state(sid, snap2).expect("import #2");
+        let session3 = hub3.sessions.read().get(sid).cloned().expect("session3");
+        let guard3 = session3.read();
+        assert!(
+            guard3
+                .screen
+                .as_ref()
+                .expect("mirror")
+                .lock()
+                .is_alternate_screen(),
+            "mirror must stay on alternate screen across repeated handovers"
+        );
+    }
+
+    #[test]
+    fn import_without_seed_replays_screen_mirror_across_resize_segments() {
+        let hub1 = TerminalOutputHub::new(4096);
+        let sid = "segmented-mirror-import";
+        let _rx = hub1.register_session(sid);
+        hub1.record_initial_size(sid, 60, 8);
+        hub1.publish(sid, b"\x1b[?1049h\x1b[2J\x1b[1;1H".to_vec())
+            .expect("alt screen");
+        // Write a 42-column line while at 60x8 (fits on row 1 without wrapping), resize to 30x8,
+        // and write another 42-column line on row 4 (which MUST wrap onto row 5 at 30x8).
+        hub1.publish(sid, b"ALPHA_0123456789_0123456789_0123456789_END".to_vec())
+            .expect("wide row at 60x8");
+        hub1.record_resize(sid, 30, 8);
+        hub1.publish(
+            sid,
+            b"\x1b[4;1HBETA__0123456789_0123456789_0123456789_END".to_vec(),
+        )
+        .expect("wide row at 30x8");
+
+        let mut snap = hub1.export_session_state(sid).expect("export");
+        assert!(snap.screen_seed.is_none());
+        // Simulate an evicted `seq = 0` ledger entry so `ranges[0]` carries `(None, None)` and
+        // must fall back to `initial_size` (60x8) rather than `ranges[1]` (30x8).
+        snap.resize_ledger.retain(|point| point.sequence > 0);
+        assert_eq!(snap.initial_size, Some((60, 8)));
+
+        let hub2 = TerminalOutputHub::new(4096);
+        hub2.import_session_state(sid, snap).expect("import");
+        let session = hub2.sessions.read().get(sid).cloned().expect("session");
+        let guard = session.read();
+        let mirror = guard.screen.as_ref().expect("mirror").lock();
+        let visible = mirror.visible_rows().expect("visible rows").into_screen();
+        assert_eq!((visible.cols, visible.rows), (30, 8));
+        assert!(visible.alt_screen);
+        let lines: Vec<&str> = visible.text.lines().collect();
+        // Row 1 was drawn at 60x8 before resizing to 30x8, so row 2 must remain blank.
+        assert_eq!(lines.get(1).copied().unwrap_or(""), "", "lines: {lines:?}");
+        // Row 4 was drawn AFTER resizing to 30x8 (and not coalesced into the 60x8 record), so its
+        // tail must wrap onto row 5.
+        assert!(
+            lines.get(4).is_some_and(|row| row.contains("END")),
+            "post-resize row 4 must wrap onto row 5 at 30x8: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn import_session_state_on_budgeted_daemon_uses_per_session_ceiling() {
+        let daemon_budget = 256 * 1024 * 1024;
+        let min_session = 8 * 1024 * 1024;
+        let max_session = 32 * 1024 * 1024;
+        let hub1 =
+            TerminalOutputHub::for_daemon_with_bounds(daemon_budget, min_session, max_session);
+        let sid = "budgeted-handover";
+        let _rx = hub1.register_session(sid);
+        hub1.publish(sid, b"\x1b[?1049h\x1b[?7lhello\r\n".to_vec())
+            .expect("publish");
+        let snap = hub1.export_session_state(sid).expect("export");
+
+        let hub2 =
+            TerminalOutputHub::for_daemon_with_bounds(daemon_budget, min_session, max_session);
+        hub2.import_session_state(sid, snap).expect("import");
+
+        let expected_retention = retained_history::RetentionBudget::from_total(max_session);
+        let expected_mirror_limit = hub2.mirror_limit_bytes(max_session);
+        let session = hub2.sessions.read().get(sid).cloned().expect("session");
+        let guard = session.read();
+        assert_eq!(
+            guard.buffer.retained.budget(),
+            expected_retention,
+            "imported session must receive per-session ceiling, not full daemon budget"
+        );
+        assert_eq!(
+            guard
+                .screen
+                .as_ref()
+                .expect("mirror")
+                .lock()
+                .scrollback_limit_bytes(),
+            Some(expected_mirror_limit)
+        );
+        assert_eq!(hub2.eviction_count(), 0);
+    }
+
+    #[test]
+    fn import_seals_trailing_resize_and_gap_floor_before_post_handover_publish() {
+        // Use a 16 KiB buffer (`text_block_bytes = 256 > GAP_SEAM.len()`) so neither subcase
+        // splits records solely by reaching the retained text block size.
+        // Subcase A: resize happens after the final chunk before handover.
+        let hub1 = TerminalOutputHub::new(16 * 1024);
+        let sid_resize = "trailing-resize-handover";
+        let _rx = hub1.register_session(sid_resize);
+        hub1.record_initial_size(sid_resize, 60, 8);
+        hub1.publish(sid_resize, b"ALPHA_BEFORE_RESIZE".to_vec())
+            .expect("alpha");
+        hub1.record_resize(sid_resize, 30, 8);
+
+        let snap = hub1.export_session_state(sid_resize).expect("export");
+        let hub2 = TerminalOutputHub::new(16 * 1024);
+        hub2.import_session_state(sid_resize, snap).expect("import");
+        hub2.publish(sid_resize, b"BETA_AFTER_RESIZE".to_vec())
+            .expect("beta");
+
+        let att = hub2
+            .subscribe_with_sequence(sid_resize, None)
+            .expect("attach");
+        let segs = &att.snapshot.history_segments;
+        assert_eq!(
+            segs.len(),
+            2,
+            "segments must not coalesce across trailing resize: {segs:?}"
+        );
+        assert_eq!((segs[0].cols, segs[0].rows), (Some(60), Some(8)));
+        assert_eq!(segs[0].bytes, b"ALPHA_BEFORE_RESIZE");
+        assert_eq!((segs[1].cols, segs[1].rows), (Some(30), Some(8)));
+        assert_eq!(segs[1].bytes, b"BETA_AFTER_RESIZE");
+
+        // Subcase B: `publish_gap` happens as the final chunk before handover.
+        let sid_gap = "trailing-gap-handover";
+        let _rx_gap = hub1.register_session(sid_gap);
+        hub1.publish(sid_gap, b"before-gap".to_vec())
+            .expect("before");
+        let gap_chunk = hub1.publish_gap(sid_gap).expect("gap");
+        let gap_floor = gap_chunk.sequence + 1;
+
+        let gap_snap = hub1.export_session_state(sid_gap).expect("export gap");
+        assert_eq!(gap_snap.gap_floor, gap_floor);
+        hub2.import_session_state(sid_gap, gap_snap)
+            .expect("import gap");
+        let post_gap = hub2
+            .publish(sid_gap, b"after-gap".to_vec())
+            .expect("after gap");
+        assert!(post_gap.sequence >= gap_floor);
+
+        let session = hub2.sessions.read().get(sid_gap).cloned().expect("session");
+        let guard = session.read();
+        let pending = guard.buffer.retained.pending();
+        let records = guard.buffer.retained.records_with_pending(&pending);
+        assert!(
+            records
+                .iter()
+                .any(|(seq, bytes)| *seq >= gap_floor && *bytes == b"after-gap"),
+            "post-gap publish must start its own retained record at >= gap_floor: {records:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_chunk_preserves_ring_evicted_vt_state_across_handover() {
+        let hub1 = TerminalOutputHub::new(64);
+        let sid = "oversized-vt-handover";
+        let _rx = hub1.register_session(sid);
+        hub1.publish(sid, b"\x1b[?1049h\x1b[?7l".to_vec())
+            .expect("alt screen + decawm");
+
+        // Larger than RawLog::MIN_CAPACITY (4 KiB), hitting `RecordTooLarge`.
+        let mut oversized = b"\x1b[?2004h".to_vec();
+        oversized.extend(std::iter::repeat_n(b'x', 8192));
+        hub1.publish(sid, oversized).expect("oversized publish");
+
+        let snap = hub1.export_session_state(sid).expect("export");
+        assert!(snap.chunks.is_empty(), "oversized chunk clears the ring");
+        let prelude = snap
+            .retained_state
+            .as_ref()
+            .expect("retained_state")
+            .encode();
+        assert!(prelude.windows(8).any(|w| w == b"\x1b[?1049h"));
+        assert!(prelude.windows(5).any(|w| w == b"\x1b[?7l"));
+        assert!(prelude.windows(8).any(|w| w == b"\x1b[?2004h"));
+
+        let hub2 = TerminalOutputHub::new(64);
+        hub2.import_session_state(sid, snap).expect("import");
+        let session = hub2.sessions.read().get(sid).cloned().expect("session");
+        let guard = session.read();
+        assert!(
+            guard
+                .screen
+                .as_ref()
+                .expect("mirror")
+                .lock()
+                .is_alternate_screen(),
+            "mirror must stay on alternate screen after oversized-chunk handover"
+        );
     }
 
     mod proptest_output_hub {

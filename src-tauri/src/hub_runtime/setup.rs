@@ -124,7 +124,7 @@ pub(super) async fn hub_pool(
 async fn off_runtime<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, SetupError> {
-    tokio::task::spawn_blocking(work)
+    ferryx_hub::running_bot::spawn_blocking(work)
         .await
         .map_err(|error| SetupError::EnvFile(format!("blocking task failed: {error}")))
 }
@@ -364,7 +364,7 @@ async fn map_projects(
     let mut results = Vec::with_capacity(projects.len());
     for project in projects {
         let path = project.path.clone();
-        let resolved = tokio::task::spawn_blocking(move || {
+        let resolved = ferryx_hub::running_bot::spawn_blocking(move || {
             crate::cli::supervisor_goal::local_project_mapping(&path)
         })
         .await
@@ -533,7 +533,7 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
             }
         }
     }
-    let resolves = tokio::task::spawn_blocking(|| {
+    let resolves = ferryx_hub::running_bot::spawn_blocking(|| {
         ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin())
             .is_some()
     })

@@ -18,6 +18,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 import { ContextMenuHost } from "../components/ui/ContextMenuHost";
 import {
   dismissActiveDomContextMenu,
+  markContextMenuKeyHandled,
   normalizeMenuEntries,
   openContextMenu,
   type NativeMenuEntry,
@@ -179,5 +180,41 @@ describe("openContextMenu DOM fallback", () => {
       "cmd_native_terminal_context_menu",
       expect.objectContaining({ position: { x: 15, y: 25 } }),
     );
+  });
+
+  it("formats raw Tauri accelerator strings in ContextMenuHost instead of showing CmdOrCtrl literally", async () => {
+    render(<ContextMenuHost />);
+    await act(async () => {
+      await openContextMenu(
+        "cmd_native_new_tab_menu",
+        [{ kind: "item", id: "new-tab", label: "New Terminal", shortcut: "CmdOrCtrl+Shift+T" }],
+        { x: 10, y: 10 },
+        vi.fn(),
+        { testId: "accel-menu" },
+      );
+    });
+    const menu = screen.getByTestId("accel-menu");
+    expect(menu.textContent).not.toContain("CmdOrCtrl");
+    expect(menu.textContent).toMatch(/⌘⇧T|Ctrl\+Shift\+T/);
+  });
+
+  it("suppresses synthetic (0, 0) follow-up contextmenu events after Shift+F10 / ContextMenu key", () => {
+    const onSurfaceContextMenu = vi.fn();
+    render(
+      <button type="button" data-testid="ctx-target" onContextMenu={onSurfaceContextMenu}>
+        Row
+      </button>,
+    );
+    const target = screen.getByTestId("ctx-target");
+
+    markContextMenuKeyHandled();
+    const synthetic = new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 0, clientY: 0 });
+    target.dispatchEvent(synthetic);
+    expect(synthetic.defaultPrevented).toBe(true);
+    expect(onSurfaceContextMenu).not.toHaveBeenCalled();
+
+    // A genuine mouse right-click at non-zero coordinates still reaches the handler.
+    fireEvent.contextMenu(target, { clientX: 120, clientY: 80 });
+    expect(onSurfaceContextMenu).toHaveBeenCalledTimes(1);
   });
 });

@@ -404,6 +404,44 @@ async fn a_stalled_channel_is_reset_without_blocking_pong_or_other_channels() {
     let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
 }
 
+/// A request several times the hard cap (a chat turn with images) reaches a gateway that is still
+/// busy when the cap is reached: the sender is slowed down, not cut off. The clock is virtual: the
+/// gateway's second passes only once nothing else can go on, which is when the cap was reached.
+#[tokio::test(start_paused = true)]
+async fn a_request_past_the_cap_waits_for_a_busy_gateway() {
+    const FRAMES: usize = 3 * CHANNEL_INBOUND_MAX / RELAY_MUX_SEGMENT;
+    const TOTAL: usize = FRAMES * RELAY_MUX_SEGMENT;
+    let (client, server_secure) = encrypted_pair().await;
+    let server_task = tokio::spawn(serve_secure_gateway(server_secure, move || async move {
+        let (gateway, mut peer) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut read = 0;
+            while read < TOTAL {
+                match peer.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => read += n,
+                }
+            }
+            let _ = peer.write_all(b"done").await;
+        });
+        Ok::<_, io::Error>(gateway)
+    }));
+    let mux = RelayMuxClient::handshake(client, Duration::ZERO, Duration::from_secs(90))
+        .await
+        .expect("mux handshake");
+    let mut stream = mux.open_stream().unwrap();
+    stream.write_all(&vec![b'x'; TOTAL]).await.unwrap();
+    let mut answer = [0u8; 4];
+    stream
+        .read_exact(&mut answer)
+        .await
+        .expect("the channel is not reset");
+    assert_eq!(&answer, b"done");
+    server_task.abort();
+}
+
 /// A gateway that falls behind on a burst keeps its channel: everything sent reaches it once it
 /// reads again, with no reset in between.
 #[tokio::test]

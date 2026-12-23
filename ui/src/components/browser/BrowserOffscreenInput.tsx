@@ -66,17 +66,18 @@ export function BrowserOffscreenInput({ browserId }: { browserId: string }) {
         }).catch(() => undefined);
       };
       const layer = layerRef.current;
-      if (
-        !layer ||
-        !layer.isConnected ||
-        (typeof getComputedStyle === "function" &&
-          (getComputedStyle(layer).display === "none" ||
-            getComputedStyle(layer).visibility === "hidden"))
-      ) {
-        reply(null);
+      const hiddenAncestor = layer?.closest('[hidden], [aria-hidden="true"]') ?? null;
+      const rect = layer?.getBoundingClientRect() ?? null;
+      const hiddenStyle =
+        layer &&
+        typeof getComputedStyle === "function" &&
+        (getComputedStyle(layer).display === "none" ||
+          getComputedStyle(layer).visibility === "hidden");
+      // If a secondary/hidden instance ever receives the broadcast event, ignore it silently so
+      // it neither opens a duplicate popup at (0, 0) nor cancels the visible pane's active menu.
+      if (!layer || !layer.isConnected || hiddenAncestor || hiddenStyle || !rect || rect.width <= 0 || rect.height <= 0) {
         return;
       }
-      const rect = layer.getBoundingClientRect();
       const position = {
         x: rect.left + payload.x,
         y: rect.top + payload.y,

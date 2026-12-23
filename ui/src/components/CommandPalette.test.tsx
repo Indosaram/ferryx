@@ -641,4 +641,44 @@ describe("CommandPalette", () => {
       hasFocusSpy.mockRestore();
     }
   });
+
+  it("does not hijack Dvorak Mod+V (code Period) as Mod+. and ignores Escape during IME composition", () => {
+    const onClose = vi.fn();
+    const isMac = isMacShortcutPlatform();
+    const richItems: PaletteItem[] = [
+      {
+        id: "item:1",
+        kind: "tab",
+        section: "Sessions / Tabs",
+        title: "Alpha",
+        icon: TerminalSquare,
+        run: vi.fn(),
+        subActions: [{ id: "sub:1", title: "Sub Action", icon: TerminalSquare, run: vi.fn() }],
+      },
+    ];
+    render(
+      <CommandPalette
+        open
+        worktrees={[]}
+        tabs={[]}
+        items={richItems}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    const input = screen.getByRole("combobox", { name: "Search commands" });
+    // Dvorak Cmd+V / Ctrl+V produces key "v" on physical Period: must NOT open Actions mode.
+    fireEvent.keyDown(input, { key: "v", code: "Period", metaKey: isMac, ctrlKey: !isMac });
+    expect(screen.queryByRole("region", { name: "Actions for Alpha" })).toBeNull();
+
+    // IME Escape while composing must not close the palette.
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

@@ -111,7 +111,7 @@ pub fn models_from(state: &Value, settings: &Value) -> Result<MhcModels, String>
 /// Asks the mhc the hub launches which model it resolves to, and reads the fallback chain it
 /// walks for that model. Launches mhc once; no model call is made.
 pub async fn probe() -> Result<MhcModels, String> {
-    let (binary, settings) = tokio::task::spawn_blocking(|| {
+    let (binary, settings) = crate::running_bot::spawn_blocking(|| {
         let settings = crate::meta::supervisor::agent_dir()
             .and_then(|dir| std::fs::read(dir.join("settings.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())

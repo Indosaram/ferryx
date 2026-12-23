@@ -85,7 +85,10 @@ import { CreateEventDialog } from "./components/calendar/CreateEventDialog";
 import { CalendarGrid } from "./components/calendar/CalendarGrid";
 import { CommandPalette } from "./components/ui/CommandPalette";
 import type { PaletteCommand } from "./hooks/useCommandRegistry";
-import { publishMailPaletteBridge } from "../../lib/commandPalette/mailBridge";
+import {
+  registerMailPaletteBridge,
+  unregisterMailPaletteBridge,
+} from "../../lib/commandPalette/mailBridge";
 import { cn } from "./lib/utils";
 import { parseAddressList } from "./utils/addresses";
 import {
@@ -513,10 +516,33 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     [settings.sidebarCollapsed, settings.sidebarWidth]
   );
 
+  const focusMailSearchInput = (prefill?: string) => {
+    const apply = () => {
+      const search =
+        shellRef.current?.querySelector<HTMLInputElement>("[data-mail-search-input]") ??
+        document.querySelector<HTMLInputElement>("[data-mail-search-input]");
+      if (!search) return false;
+      if (prefill !== undefined) {
+        setReactInputValue(search, prefill);
+        search.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      search.focus();
+      if (prefill !== undefined) {
+        search.setSelectionRange(prefill.length, prefill.length);
+      } else {
+        search.select();
+      }
+      return document.activeElement === search;
+    };
+    if (!apply() && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        apply();
+      });
+    }
+  };
+
   const openSearch = () => {
-    const search = document.querySelector<HTMLInputElement>("[data-mail-search-input]");
-    search?.focus();
-    search?.select();
+    focusMailSearchInput();
   };
 
   const closeCompose = () => {
@@ -1566,13 +1592,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         label: t('app.commands.smartSearch'),
         category: 'ai',
         handler: () => {
-          const search = document.querySelector<HTMLInputElement>("[data-mail-search-input]");
-          if (search) {
-            setReactInputValue(search, "? ");
-            search.focus();
-            search.dispatchEvent(new Event("input", { bubbles: true }));
-            search.setSelectionRange(2, 2);
-          }
+          focusMailSearchInput("? ");
         },
       },
       {
@@ -1792,10 +1812,19 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     toast,
   ]);
 
+  const mailPaletteBridgeTokenRef = useRef(Symbol("mail-palette-bridge"));
   useEffect(() => {
-    publishMailPaletteBridge({ commands: paletteCommands, openCompose });
-    return () => publishMailPaletteBridge(null);
-  }, [openCompose, paletteCommands]);
+    registerMailPaletteBridge(
+      mailPaletteBridgeTokenRef.current,
+      { commands: paletteCommands },
+      mailHost === "desktop-mode" ? 2 : 1,
+    );
+  }, [mailHost, paletteCommands]);
+
+  useEffect(() => {
+    const token = mailPaletteBridgeTokenRef.current;
+    return () => unregisterMailPaletteBridge(token);
+  }, []);
 
   const sidebarContent = (
     <Sidebar

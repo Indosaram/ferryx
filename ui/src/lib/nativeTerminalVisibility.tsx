@@ -15,7 +15,7 @@ const NativeTerminalVisibilityContext = createContext({ visible: true, occluded:
 // card) and search overlays that own input. Non-modal notifications like toasts do NOT
 // own input and must never block terminal interactivity. An in-flow alertdialog inside a
 // pane opts out with data-native-terminal-yield="off".
-const YIELDING_SURFACE_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="search"]';
+const YIELDING_SURFACE_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="search"], [data-slot="menu-popup"][role="menu"]';
 const OPT_OUT_SELECTOR = '[data-native-terminal-yield="off"]';
 // A hidden surface (aria-hidden, [hidden]) is painted but cannot receive a keystroke,
 // so it must never take the keyboard away from a terminal behind it: a dialog left
@@ -92,6 +92,7 @@ const SCANNED_SURFACE_SELECTOR = [
 const SURFACE_CONTAINER_SELECTOR = `${SCANNED_SURFACE_SELECTOR}, [data-radix-popper-content-wrapper], [data-sonner-toast]`;
 const SURFACE_IDENTITY_ATTRIBUTES = new Set([
   "role",
+  "data-slot",
   "data-native-terminal-input-owner",
   "data-native-terminal-wheel-owner",
   "data-native-browser-occlusion",
@@ -327,7 +328,7 @@ function subscribeOverlayState(subscriber: (state: OverlayState) => void): () =>
     overlayObserver.observe(document.body, {
       childList: true, subtree: true, attributes: true,
       attributeFilter: [
-        "role", "data-native-terminal-yield", "data-native-terminal-keep-visible",
+        "role", "data-slot", "data-native-terminal-yield", "data-native-terminal-keep-visible",
         "data-native-terminal-force-yield", "data-native-terminal-input-owner",
         "data-native-terminal-wheel-owner", "data-native-terminal-occlusion",
         "data-native-browser-occlusion", "data-removed", "data-visible", "data-state",

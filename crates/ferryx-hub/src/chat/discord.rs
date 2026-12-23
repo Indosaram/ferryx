@@ -513,14 +513,14 @@ async fn answer_voice(data: &Value) -> Result<String> {
     {
         if crate::discord_surface::voice_subcommand(data) == Some("join") {
             let owned = data.clone();
-            tokio::spawn(crate::running_bot::carry(async move {
+            crate::running_bot::spawn(async move {
                 let text = crate::discord_voice::answer(&owned)
                     .await
                     .unwrap_or_else(|error| error);
                 if let Some(channel) = crate::discord_surface::interaction_channel(&owned) {
                     let _ = deliver(&channel, &text).await;
                 }
-            }));
+            });
             Ok(String::new())
         } else {
             crate::discord_voice::answer(data)
@@ -1032,7 +1032,7 @@ where
     let (mut write, mut read) = socket.split();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(8);
     let _gateway = crate::discord_voice::attach(out_tx.clone());
-    let writer = tokio::spawn(async move {
+    let writer = crate::running_bot::spawn(async move {
         while let Some(text) = out_rx.recv().await {
             if write
                 .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
@@ -1078,7 +1078,7 @@ where
             let millis = heartbeat_millis(&frame).unwrap_or(41250);
             let beat_tx = out_tx.clone();
             let beat_seq = std::sync::Arc::clone(&seq);
-            heartbeat = Some(tokio::spawn(async move {
+            heartbeat = Some(crate::running_bot::spawn(async move {
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(millis));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await;
@@ -1102,11 +1102,11 @@ where
                 .await
                 .map_err(|error| HubError::message(error.to_string()))?;
             let register_token = token.to_owned();
-            tokio::spawn(crate::running_bot::carry(async move {
+            crate::running_bot::spawn(async move {
                 if let Err(error) = register_global_commands(&register_token).await {
                     tracing::warn!(%error, "discord slash registration failed");
                 }
-            }));
+            });
             identified = true;
             continue;
         }

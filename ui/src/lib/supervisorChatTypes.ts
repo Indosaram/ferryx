@@ -73,6 +73,8 @@ export type SupervisorTurn = {
   readonly durationMs: number | null;
   readonly error: string | null;
   readonly createdAt: string;
+  /** The send that made this turn, told by thread detail of a current holder. */
+  readonly requestId?: string;
 };
 
 export type FoldedChildSummary = {

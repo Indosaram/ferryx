@@ -1607,6 +1607,7 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
     switch_hosted_bot_in(
         home.path(),
         Arc::clone(&server),
+        None,
         Some(work.clone()),
         move |_, cfg| {
             opened_work.lock().unwrap().push(cfg.database_path);
@@ -1640,10 +1641,16 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
 
     // Unhost parks without calling open and keeps hub_parked() false so ensure_open stays inert.
     let opened_unhost = Arc::clone(&opened);
-    switch_hosted_bot_in(home.path(), Arc::clone(&server), None, move |_, cfg| {
-        opened_unhost.lock().unwrap().push(cfg.database_path);
-        async { Ok(()) }
-    })
+    switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        None,
+        None,
+        move |_, cfg| {
+            opened_unhost.lock().unwrap().push(cfg.database_path);
+            async { Ok(()) }
+        },
+    )
     .await
     .expect("unhost");
 
@@ -1673,6 +1680,7 @@ async fn switch_hosted_bot_in_refuses_an_invalid_bot_config_and_keeps_the_old_bo
     switch_hosted_bot_in(
         home.path(),
         Arc::clone(&server),
+        None,
         Some(work.clone()),
         |_, _| async { Ok(()) },
     )
@@ -1686,10 +1694,16 @@ async fn switch_hosted_bot_in_refuses_an_invalid_bot_config_and_keeps_the_old_bo
     std::fs::write(ops_home.join("config.json"), "{not json").unwrap();
     let opened = Arc::new(AtomicBool::new(false));
     let opened_ops = Arc::clone(&opened);
-    let refused = switch_hosted_bot_in(home.path(), Arc::clone(&server), Some(ops), move |_, _| {
-        opened_ops.store(true, Ordering::SeqCst);
-        async { Ok(()) }
-    })
+    let refused = switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        None,
+        Some(ops),
+        move |_, _| {
+            opened_ops.store(true, Ordering::SeqCst);
+            async { Ok(()) }
+        },
+    )
     .await;
 
     assert!(refused.is_err());
@@ -2182,5 +2196,67 @@ async fn a_committed_goal_stays_a_success_when_the_switch_lands_before_the_re_re
     slot_set(&SUPERVISOR_VIEW, None);
     slot_set(&SUPERVISOR_LAUNCH, None);
     slot_set(&HUB_INPUTS, None);
+    set_hosted_state_for_test(prev);
+}
+
+// An unhost confirmed for one bot waits behind a switch to another: that one keeps running.
+#[tokio::test]
+async fn an_unhost_confirmed_for_a_bot_is_refused_after_the_switch_it_waited_behind() {
+    use ferryx_hub::supervisor_home::{load_supervisors_in, SupervisorId};
+    let _guard = HOSTED_TEST_LOCK.lock().await;
+    let prev = set_hosted_state_for_test(None);
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let server = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("config")),
+        Some(root.path().join("auth")),
+    ));
+    let confirmed = SupervisorId::parse("work").unwrap();
+    let chosen_since = SupervisorId::parse("ops").unwrap();
+    let open = |_, _| async { Ok::<(), String>(()) };
+    switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        None,
+        Some(confirmed.clone()),
+        open,
+    )
+    .await
+    .expect("host the confirmed bot");
+
+    let held = HUB_TRANSITION.lock().await;
+    let switch = switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        None,
+        Some(chosen_since.clone()),
+        open,
+    );
+    let unhost = switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        Some(confirmed),
+        None,
+        open,
+    );
+    tokio::pin!(switch, unhost);
+    // Both queue on the transition lock, the switch first.
+    tokio::select! {
+        biased;
+        _ = &mut switch => unreachable!("the transition lock is held"),
+        _ = &mut unhost => unreachable!("the transition lock is held"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(held);
+    let (switched, unhosted) = tokio::join!(switch, unhost);
+
+    assert!(switched.is_ok());
+    let refused = unhosted.err().expect("the unhost must be refused");
+    assert_eq!(refused.code, SUPERVISOR_NOT_HOSTED);
+    assert_eq!(hosted_state(), HostedBot::Bot(chosen_since.clone()));
+    assert_eq!(
+        load_supervisors_in(home.path()).unwrap().hosted_bot,
+        Some(chosen_since)
+    );
     set_hosted_state_for_test(prev);
 }

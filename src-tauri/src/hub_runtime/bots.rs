@@ -139,7 +139,7 @@ async fn run_action(
             claim_hosting(state, &bot).await?;
             let (hosted, reporting) = (bot.clone(), Arc::clone(state));
             let (changed, mut answer) = detached(async move {
-                let switched = super::switch_hosted_bot(server, Some(bot.clone())).await;
+                let switched = super::switch_hosted_bot(server, None, Some(bot.clone())).await;
                 if !matches!(switched, Ok(None))
                     && !crate::supervisor_checkpoint::shared().hub_stopped()
                 {
@@ -158,11 +158,12 @@ async fn run_action(
             Ok(answer)
         }
         SupervisorBotsAction::Unhost { supervisor_id } => {
-            confirmed_unhost(supervisor_id.as_deref(), super::hosted_state().bot())?;
+            // The bot the owner confirmed: the switch refuses when another one is hosted by then.
+            let confirmed = supervisor_id.as_deref().map(parse).transpose()?;
             let server = switching_daemon()?;
             let reporting = Arc::clone(state);
             let (changed, handover) = detached(async move {
-                let switched = super::switch_hosted_bot(server, None).await;
+                let switched = super::switch_hosted_bot(server, confirmed, None).await;
                 // Unreachable now: [`follow_hosting`] reports it once the relay is back.
                 let _ = report_or_retry(&reporting).await;
                 let left = switched?;
@@ -759,7 +760,7 @@ async fn host_and_take(
 ) -> Result<bool, RequestFailure> {
     let checkpoints = crate::supervisor_checkpoint::shared();
     let under_way = checkpoints.begin_move();
-    *left = super::switch_hosted_bot(Arc::clone(&server), Some(bot.clone())).await?;
+    *left = super::switch_hosted_bot(Arc::clone(&server), None, Some(bot.clone())).await?;
     // The bot is asked to run here (D14), so an earlier `hub stop` on this machine ends with the
     // move; it stands again when the move fails.
     let stopped = super::supervisor_launch().filter(|_| checkpoints.hub_stopped());
@@ -783,11 +784,12 @@ async fn host_and_take(
     drop(under_way);
     // Back to the bot this machine ran, unless another switch replaced this one meanwhile.
     if let (Err(failure), Some(previous)) = (&taken, left.as_ref()) {
-        if super::hosted_bot().as_ref() == Some(&bot) {
-            let back = super::switch_hosted_bot(server, previous.hosted.bot().cloned()).await;
-            if let Err(error) = back {
+        let before = previous.hosted.bot().cloned();
+        match super::switch_hosted_bot(server, Some(bot.clone()), before).await {
+            Err(error) if error.code != super::SUPERVISOR_NOT_HOSTED => {
                 tracing::warn!(code = %error.code, "the previous supervisor bot did not come back: {}", error.message);
             }
+            _ => {}
         }
         tracing::warn!(%bot, code = %failure.code, "supervisor bot move failed: {}", failure.message);
     }
@@ -1130,36 +1132,5 @@ impl LeaseTransport for TestRegistry {
             conflict: None,
             claim_revision: None,
         })
-    }
-}
-
-/// An unhost confirmed for `expected` never stops a bot hosted since.
-fn confirmed_unhost(
-    expected: Option<&str>,
-    hosted: Option<&SupervisorId>,
-) -> Result<(), RequestFailure> {
-    match expected {
-        Some(expected) if hosted.map(SupervisorId::as_str) != Some(expected) => {
-            Err(RequestFailure::new(
-                super::SUPERVISOR_NOT_HOSTED,
-                format!(
-                    "this machine no longer hosts supervisor bot '{expected}'; nothing was stopped"
-                ),
-            ))
-        }
-        _ => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod confirmed_unhost_tests {
-    use super::*;
-
-    #[test]
-    fn an_unhost_confirmed_for_another_bot_is_refused() {
-        let work = SupervisorId::parse("work").unwrap();
-        assert!(confirmed_unhost(Some("default"), Some(&work)).is_err());
-        assert!(confirmed_unhost(Some("work"), Some(&work)).is_ok());
-        assert!(confirmed_unhost(None, Some(&work)).is_ok());
     }
 }

@@ -67,7 +67,7 @@ pub(super) fn note_open(opened: Result<(), String>) -> Result<(), String> {
 }
 
 /// Parks the hub after `hub stop`: the lease client, its followers and the checkpoint
-/// publisher end and the database closes, so only the control listener stays. The hub stays
+/// publisher end, running cron jobs are ended and recorded, and the database closes, so only the control listener stays. The hub stays
 /// open under FERRYX_HUB=on, while a generation runs (a start won the race), and on a machine
 /// that may follow another holder (see [`follows_holder`]).
 #[cfg(unix)]
@@ -87,7 +87,7 @@ pub(super) async fn park() {
     }
     BOOT_TASKS.abort_all();
     LEASE_CLIENT.abort_all();
-    CRON_TASKS.abort_all();
+    end_cron().await;
     forget_cron_pool();
     slot_set(&LEASE_HANDLE, None);
     install_lease_stop(None);
@@ -813,10 +813,11 @@ pub fn retire_for_handover() {
 /// bound to the old bot, and in its own task, so a caller that hangs up does not stop it halfway.
 pub(super) async fn switch_hosted_bot(
     server: Arc<DaemonServer>,
+    expected: Option<ferryx_hub::supervisor_home::SupervisorId>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
 ) -> Result<Option<LeftBot>, RequestFailure> {
     let home = super::bots::home()?;
-    switch_hosted_bot_in(&home, server, target, super::bots::open).await
+    switch_hosted_bot_in(&home, server, expected, target, super::bots::open).await
 }
 
 /// Whether a handover gave this daemon's hub to its successor.
@@ -838,9 +839,13 @@ thread_local! {
 /// [`switch_hosted_bot`] rooted at `home` and opening the new bot via `open`. A new bot whose hub
 /// does not open is given up again: the settings, the hosted state and (when it was open) the hub
 /// of the previous bot come back, and the switch is `SUPERVISOR_SWITCH_FAILED`.
+///
+/// A switch decided for the `expected` bot changes nothing once another one is hosted: it is
+/// compared here, after every switch that was ahead of this one.
 pub(super) async fn switch_hosted_bot_in<O, F>(
     home: &std::path::Path,
     server: Arc<DaemonServer>,
+    expected: Option<ferryx_hub::supervisor_home::SupervisorId>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
     open: O,
 ) -> Result<Option<LeftBot>, RequestFailure>
@@ -853,6 +858,14 @@ where
         return Err(RequestFailure::new(
             "INVALID_STATE",
             "this daemon handed the hub over to its successor",
+        ));
+    }
+    if let Some(expected) = expected.filter(|bot| hosted_state().bot() != Some(bot)) {
+        return Err(RequestFailure::new(
+            super::SUPERVISOR_NOT_HOSTED,
+            format!(
+                "this machine no longer hosts supervisor bot '{expected}'; nothing was stopped"
+            ),
         ));
     }
     // The new bot's config is loaded before anything changes: a bad one refuses the switch and
@@ -1072,7 +1085,7 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     // The lease follower goes first so nothing restarts the generation. The lease client stays
     // until it sent the release: without it no release leaves this machine.
     BOOT_TASKS.abort_all();
-    CRON_TASKS.abort_all();
+    end_cron().await;
     let previous_lease = slot_get(&LEASE_HANDLE);
     slot_set(&LEASE_HANDLE, None);
     // An unreachable relay does not hold the switch up: the kept release is sent later.

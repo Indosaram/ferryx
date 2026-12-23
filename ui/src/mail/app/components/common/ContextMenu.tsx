@@ -60,9 +60,7 @@ export function ContextMenu({
 
   const close = useCallback(() => {
     setPosition(null);
-    const target = returnFocusRef.current;
     returnFocusRef.current = null;
-    if (target?.isConnected) target.focus();
   }, []);
 
   const handleContextMenu = useCallback((e: React.MouseEvent) => {

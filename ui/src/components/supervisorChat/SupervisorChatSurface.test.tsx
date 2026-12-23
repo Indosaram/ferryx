@@ -323,7 +323,7 @@ describe("SupervisorChatSurface", () => {
     typeAndSend("ship it");
 
     expect(await screen.findByTestId("chat-send-error")).toHaveTextContent("Couldn't reach the supervisor. Try again.");
-    expect(screen.getByTestId("chat-composer-input")).toHaveValue("ship it");
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("");
     fireEvent.click(screen.getByTestId("chat-retry"));
 
     expect(await screen.findByText("echo: ship it")).toBeInTheDocument();
@@ -815,5 +815,185 @@ describe("a sent message and the stored draft", () => {
     await act(async () => answer(true));
     render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
     expect(screen.getByTestId("chat-composer-input")).toHaveValue("deploy it");
+  });
+});
+
+// A lost answer leaves open whether the send ran: it stays whole, in the thread, not in the composer.
+describe("a send that was not confirmed", () => {
+  const MODELS = [
+    { id: "claude-opus-5-5", name: "Opus 5.5", images: true },
+    { id: "claude-sonnet-5-5", name: "Sonnet 5.5", images: true },
+  ];
+  const input = () => screen.getByTestId("chat-composer-input");
+  const unconfirmed = () => screen.queryByTestId("chat-unconfirmed-turn");
+
+  async function lose(code = "OFFLINE", prepare: (fake: FakeChatTransport) => void = () => undefined, choose: () => void = () => undefined) {
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [harnessView("claude", "Claude Code", "claude-opus-5-5", MODELS)];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Deploy", harnessId: "claude" } });
+    fake.calls.splice(0);
+    prepare(fake);
+    fake.failNext("sendTurn", { code, message: "no answer" });
+    const client = createSupervisorChatClient(fake);
+    const mount = () => render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+    const view = mount();
+    await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^Opus 5.5$/));
+    choose();
+    typeAndSend("deploy it");
+    await screen.findByTestId("chat-send-error");
+    const remount = () => {
+      view.unmount();
+      return mount();
+    };
+    return { fake, client, remount };
+  }
+
+  it("is retried after a remount with the same id and overrides, and runs once", async () => {
+    const { fake, remount } = await lose("OFFLINE", undefined, () => {
+      fireEvent.click(screen.getByTestId("chat-model-chip"));
+      fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Sonnet 5.5" }));
+      fireEvent.click(screen.getByTestId("chat-access-mode"));
+      fireEvent.click(screen.getByTestId("chat-access-option-full_access"));
+    });
+    remount();
+    expect(await screen.findByTestId("chat-unconfirmed-turn")).toHaveTextContent("deploy it");
+    expect(input()).toHaveValue("");
+    fireEvent.click(screen.getByTestId("chat-retry"));
+    await screen.findByText("echo: deploy it");
+    const [first, second] = sends(fake);
+    expect(second!.input).toEqual(first!.input);
+    expect(first!.input).toMatchObject({ modelOverride: "claude-sonnet-5-5", permissionOverride: "full_access" });
+    expect(unconfirmed()).toBeNull();
+  });
+
+  it.each(["SUPERVISOR_UNAVAILABLE", "OPERATION_OUTCOME_UNKNOWN", "TURN_IN_PROGRESS", "SOMETHING_NEW"])("is kept after %s", async (code) => {
+    await lose(code);
+    expect(unconfirmed()).toHaveTextContent("deploy it");
+    expect(input()).toHaveValue("");
+  });
+
+  it("is not what the composer sends: the same words typed again are a new message", async () => {
+    const { fake } = await lose();
+    typeAndSend("deploy it");
+    await screen.findByText("echo: deploy it");
+    expect(sends(fake)[1].input.requestId).not.toBe(sends(fake)[0].input.requestId);
+    expect(unconfirmed()).toHaveTextContent("deploy it");
+    fireEvent.click(screen.getByTestId("chat-unconfirmed-dismiss"));
+    expect(unconfirmed()).toBeNull();
+  });
+
+  it("leaves when the thread shows its turn", async () => {
+    const { fake, remount } = await lose();
+    const [sent] = sends(fake);
+    // The holder ran it after all.
+    await fake.run(sent!);
+    remount();
+    await screen.findByText("echo: deploy it");
+    await waitFor(() => expect(unconfirmed()).toBeNull());
+    expect(Object.keys(window.localStorage).filter((key) => key.endsWith(".sent"))).toEqual([]);
+  });
+
+  it("says that a retried message had already run", async () => {
+    const { fake } = await lose();
+    const [sent] = sends(fake);
+    const stored = { ...fake };
+    await stored.run(sent!);
+    fireEvent.click(screen.getByTestId("chat-retry"));
+    expect(await screen.findByText("This message had already run. It was not run again.")).toBeInTheDocument();
+  });
+
+  it.each(["INVALID_REQUEST", "NOT_FOUND", "REQUEST_CONFLICT", "SUPERVISOR_STANDBY", "SUPERVISOR_NOT_HOSTED", "FORBIDDEN", "THREAD_BUSY"])(
+    "is not called unconfirmed after %s, which the holder decides before any turn",
+    async (code) => {
+      await lose(code);
+      expect(input()).toHaveValue("deploy it");
+      expect(unconfirmed()).toBeNull();
+    },
+  );
+
+  // The first attempt may have run: a refusal of the retry says nothing about it.
+  it("stays under its id when a retry is refused", async () => {
+    const { fake } = await lose();
+    fake.failNext("sendTurn", { code: "SUPERVISOR_STANDBY", message: "moved" });
+    fireEvent.click(screen.getByTestId("chat-retry"));
+    await waitFor(() => expect(sends(fake)).toHaveLength(2));
+    await waitFor(() => expect(screen.getByTestId("chat-retry")).toBeEnabled());
+    expect(screen.getByTestId("chat-send-error")).toBeInTheDocument();
+    expect(unconfirmed()).toHaveTextContent("deploy it");
+    expect(input()).toHaveValue("");
+
+    fireEvent.click(screen.getByTestId("chat-retry"));
+    await screen.findByText("echo: deploy it");
+    expect(new Set(sends(fake).map((op) => op.input.requestId)).size).toBe(1);
+    expect(screen.getAllByText("echo: deploy it")).toHaveLength(1);
+  });
+
+  it("stays on screen when storage takes nothing", async () => {
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    try {
+      const { fake } = await lose();
+      expect(unconfirmed()).toHaveTextContent("deploy it");
+      fireEvent.click(screen.getByTestId("chat-retry"));
+      await screen.findByText("echo: deploy it");
+      expect(sends(fake)[1]!.input).toEqual(sends(fake)[0]!.input);
+      expect(unconfirmed()).toBeNull();
+    } finally {
+      full.mockRestore();
+    }
+  });
+
+  it("goes with a revoked account", async () => {
+    const { client } = await lose();
+    cleanup();
+    render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" revoked />);
+    await waitFor(() => expect(Object.keys(window.localStorage).filter((key) => key.endsWith(".sent"))).toEqual([]));
+  });
+
+  it("does not take over a send made before the thread has loaded", async () => {
+    const { fake, client } = await lose("OFFLINE", undefined, () => {
+      fireEvent.click(screen.getByTestId("chat-access-mode"));
+      fireEvent.click(screen.getByTestId("chat-access-option-full_access"));
+    });
+    cleanup();
+    render(<SupervisorChatSurface client={{ ...client, threadDetail: () => new Promise(() => undefined) }} variant="desktop" threadId="thr-a" />);
+    typeAndSend("deploy it");
+    await waitFor(() => expect(sends(fake)).toHaveLength(2));
+    expect(sends(fake)[1].input.requestId).not.toBe(sends(fake)[0].input.requestId);
+    expect(sends(fake)[1].input.permissionOverride).toBeUndefined();
+    fireEvent.click(await screen.findByTestId("chat-retry"));
+    await waitFor(() => expect(sends(fake)).toHaveLength(3));
+    expect(sends(fake)[2].input).toEqual(sends(fake)[0].input);
+  });
+
+  it("offers no retry once its images are gone", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const { remount } = await lose("OFFLINE", undefined, () => {
+      fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["PNG"], "shot.png", { type: "image/png" })] } });
+    });
+    expect(screen.getByTestId("chat-retry")).toBeInTheDocument();
+    remount();
+    expect(await screen.findByTestId("chat-unconfirmed-turn")).toHaveTextContent("Add the images again");
+    expect(screen.queryByTestId("chat-retry")).toBeNull();
+  });
+
+  it("is dropped by Stop", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Deploy");
+    let settle: (value: unknown) => void = () => undefined;
+    const run = ((op: ChatOp) => {
+      if (op.op === "cancelTurn") return Promise.resolve({ ok: true, value: { cancelled: true, status: "cancelling" } });
+      if (op.op !== "sendTurn") return fake.run(op);
+      return new Promise((resolve) => {
+        settle = resolve;
+      });
+    }) as FakeChatTransport["run"];
+    render(<SupervisorChatSurface client={createSupervisorChatClient(polledChatTransport({ ...fake, run }))} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    typeAndSend("deploy it");
+    fireEvent.click(await screen.findByTestId("chat-stop"));
+    await act(async () => settle({ ok: false, error: { code: "OFFLINE", message: "lost", status: null, holderMachineId: null, holderLabel: null } }));
+    expect(screen.queryByTestId("chat-unconfirmed-turn")).toBeNull();
   });
 });

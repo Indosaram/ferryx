@@ -42,6 +42,8 @@ describe("terminal file links", () => {
     "github.com", "github.com/Indosaram/ferryx", "www.example.org/a.md", "e.g.", "i.e.", "node.js", "next.js",
     "example.io", "me@example.com", "git@github.com:org/repo.git", "foo.bar",
     "org/repo#123", "Makefile#2", "file:///repo/a.ts?raw=1", "file:///repo/a%00.ts", "C:\\repo\\a.ts:foo",
+    "file:////evil.example/share/a.ts", "\\\\evil.example\\share\\a.ts", "//evil.example/share/a.ts",
+    "src/app.ts?raw=1", "/api/v1/users?limit=20",
   ])(
     "does not read %s as a file",
     (token) => {

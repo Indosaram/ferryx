@@ -187,7 +187,7 @@ impl Drop for CardGuard {
                     super::slack::spawn_carrying_test_api(task);
                 }
                 #[cfg(not(test))]
-                handle.spawn(task);
+                handle.spawn(crate::running_bot::carry(task));
             }
         }
     }

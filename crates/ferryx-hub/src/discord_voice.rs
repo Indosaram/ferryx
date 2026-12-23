@@ -65,6 +65,9 @@ impl Drop for GatewayAttachment {
     }
 }
 
+/// How long [`end_calls`] waits for one call's driver.
+const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Ends every live voice call: its hub is closing, and no later bot speaks in it. Boxed, so the
 /// callers' futures do not carry the voice driver's types.
 pub fn end_calls() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
@@ -73,7 +76,12 @@ pub fn end_calls() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + S
         for call in calls.into_values() {
             let _ = call.stop.send(true);
             call.generation.fetch_add(1, Ordering::AcqRel);
-            call.driver.lock().await.leave();
+            // A driver stuck in its own work ends when its last user drops it; the switch that
+            // closes this hub does not wait for that.
+            let leave = async { call.driver.lock().await.leave() };
+            if tokio::time::timeout(LEAVE_WAIT, leave).await.is_err() {
+                tracing::warn!("a voice call did not leave with its hub in time");
+            }
         }
     })
 }
@@ -210,7 +218,7 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
             );
         }
         let owned = settings.clone();
-        tokio::spawn(crate::running_bot::carry(listen(
+        crate::running_bot::spawn(listen(
             packet_rx,
             driver,
             owned,
@@ -223,7 +231,7 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
             silence,
             min_speech,
             max_speech,
-        )));
+        ));
         Ok(format!(
             "Joined <#{voice_channel}>. I will answer in this text channel and play the audio in voice."
         ))
@@ -465,7 +473,7 @@ async fn listen(
         let text_channel = text_channel.clone();
         let turn = turn.clone();
         let generation = generation.clone();
-        worker = Some(tokio::spawn(crate::running_bot::carry(speak_turn(
+        worker = Some(crate::running_bot::spawn(speak_turn(
             driver,
             text_channel,
             settings,
@@ -475,7 +483,7 @@ async fn listen(
             epoch,
             turn,
             mine,
-        ))));
+        )));
     }
     if let Some(handle) = worker.take() {
         handle.abort();
@@ -589,6 +597,27 @@ fn pcm_f32_bytes(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call whose driver never lets go of its lock does not hold up the hub that closes.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_driver_does_not_hold_up_the_end_of_the_calls() {
+        let driver = Arc::new(Mutex::new(songbird::Driver::new(
+            songbird::Config::default(),
+        )));
+        let _stuck = driver.lock().await;
+        let (stop, stopped) = watch::channel(false);
+        let call = LiveCall {
+            stop,
+            generation: Arc::default(),
+            driver: Arc::clone(&driver),
+        };
+        CALLS.with(|calls| calls.insert(1, call));
+        tokio::time::timeout(LEAVE_WAIT * 2, end_calls())
+            .await
+            .expect("the close goes on");
+        assert!(*stopped.borrow(), "the call was told to stop");
+        assert!(CALLS.with(|calls| calls.is_empty()));
+    }
 
     #[test]
     fn pcm_frames_become_interleaved_f32() {

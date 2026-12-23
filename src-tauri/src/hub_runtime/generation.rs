@@ -63,7 +63,7 @@ pub(super) const TELEGRAM_OWNER_KEY: &str = "FERRYX_HUB_TELEGRAM_OWNER";
 pub(super) async fn telegram_setup(config_owner: Option<String>) -> TelegramSetup {
     #[cfg(feature = "hub-telegram")]
     {
-        tokio::task::spawn_blocking(move || TelegramSetup {
+        ferryx_hub::running_bot::spawn_blocking(move || TelegramSetup {
             // A withheld token is still configured: the connector waits for the gate.
             token: ferryx_hub::chat::telegram::bot_token().is_some()
                 || ferryx_hub::config::configured_secret(ferryx_hub::chat::telegram::TOKEN_KEY)
@@ -619,7 +619,7 @@ pub(super) async fn spawn_generation(
         let owner = launch.config.owner_slack_id.clone();
         // mhc_bin and from_env read the hub env file, and from_env creates the Slack workspace
         // root: off the async runtime threads.
-        let armed = tokio::task::spawn_blocking(move || {
+        let armed = ferryx_hub::running_bot::spawn_blocking(move || {
             let binary = ferryx_hub::meta::supervisor::mhc_bin();
             let config =
                 ferryx_hub::chat::slack_turn::SlackTurnConfig::from_env(&binary, owner.as_deref());
@@ -687,7 +687,7 @@ pub(super) async fn spawn_generation(
         launch.config.owner_slack_id.clone(),
     )));
     // from_env reads the hub env file: off the async runtime threads.
-    let mhc_config = match tokio::task::spawn_blocking(
+    let mhc_config = match ferryx_hub::running_bot::spawn_blocking(
         ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env,
     )
     .await
@@ -1248,7 +1248,11 @@ pub(super) async fn spawn_generation(
 /// supervisor switch stamps it ([`ferryx_hub::supervisor::settings::current_owner_home`]); it
 /// reads the hub env file, so off the async runtime threads.
 async fn assistant_owner_home() -> Option<String> {
-    match tokio::task::spawn_blocking(ferryx_hub::supervisor::settings::current_owner_home).await {
+    match ferryx_hub::running_bot::spawn_blocking(
+        ferryx_hub::supervisor::settings::current_owner_home,
+    )
+    .await
+    {
         Ok(home) => home,
         Err(error) => {
             tracing::warn!(%error, "the owner home was not read; the project assistant stays off");

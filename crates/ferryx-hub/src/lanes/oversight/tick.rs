@@ -519,7 +519,7 @@ impl OversightEffects for PaneEffects {
             return remote_fingerprint(host, &lane.cwd).await;
         }
         let cwd = std::path::PathBuf::from(&lane.cwd);
-        tokio::task::spawn_blocking(move || worktree_fingerprint(&cwd))
+        crate::running_bot::spawn_blocking(move || worktree_fingerprint(&cwd))
             .await
             .ok()
             .flatten()

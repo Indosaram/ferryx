@@ -35,9 +35,12 @@ const { setLocalSplitPersistence } = await import("../lib/localSplitLifecycle");
 const nativeQaReceipts = await import("../lib/nativeQaReceipts");
 import type { TerminalSession } from "../lib/types";
 
-const tauriInvoke = vi.fn<(cmd: string, args?: any) => Promise<any>>(async () => undefined);
-const tauriIsTauri = vi.fn(() => true);
-const tauriListen = vi.fn<(event?: string, handler?: any) => Promise<any>>(async () => () => undefined);
+// Hoisted with the module mocks: modules imported above ask isTauri() while they load.
+const { tauriInvoke, tauriIsTauri, tauriListen } = vi.hoisted(() => ({
+  tauriInvoke: vi.fn<(cmd: string, args?: any) => Promise<any>>(async () => undefined),
+  tauriIsTauri: vi.fn(() => true),
+  tauriListen: vi.fn<(event?: string, handler?: any) => Promise<any>>(async () => () => undefined),
+}));
 
 const tauriCoreMocks = {
   invoke: tauriInvoke,

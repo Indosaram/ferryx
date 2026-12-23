@@ -1330,7 +1330,7 @@ export function isHardReloadSupportedPlatform() {
   return /Mac|iPhone|iPad|iPod|Linux|Android|X11|Win/.test(`${navigator.userAgent ?? ""} ${navigator.platform ?? ""}`);
 }
 
-export /**
+/**
  * True when `event.key` carries no latin character the matcher could compare against,
  * so the physical `event.code` is the only usable signal.
  *
@@ -1342,7 +1342,7 @@ export /**
  * Dvorak's `,` sits on physical QWERTY-W, so Cmd+, would match `tab.close` (key "w",
  * declared before `settings.toggle`) and close the user's tab instead of opening Settings.
  */
-function isLayoutTransparent(eventKey: string): boolean {
+export function isLayoutTransparent(eventKey: string): boolean {
   return eventKey.length !== 1 || !/^[a-zA-Z0-9,.\-=[\]<>_+{}]$/.test(eventKey);
 }
 
