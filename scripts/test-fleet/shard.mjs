@@ -107,10 +107,12 @@ async function cargo(...args) {
 }
 
 async function build(out, bundle) {
-  // cli_help_version is what makes cargo build ferryx-cli in this profile; library tests spawn
-  // both helper programs.
-  const main = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "--test", "cli_help_version", "--no-run");
-  const bins = { exe: main("ferryx_lib", true), cli: main("ferryx-cli", false) };
+  // Library tests spawn both helper programs.
+  const src = ["--manifest-path", "src-tauri/Cargo.toml"];
+  const bins = {
+    exe: (await cargo("test", ...src, "--lib", "--no-run"))("ferryx_lib", true),
+    cli: (await cargo("build", ...src, "--bin", "ferryx-cli"))("ferryx-cli", false),
+  };
   // The keeper is a Unix program.
   if (process.platform !== "win32") bins.keeper = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", false);
   mkdirSync(out, { recursive: true });
