@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 pub mod audio_linux;
 pub mod audio_opus;
+#[cfg(any(target_os = "macos", test))]
+mod audio_stall;
 #[cfg(target_os = "windows")]
 pub mod audio_windows;
 #[cfg(target_os = "linux")]
