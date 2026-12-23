@@ -57,6 +57,10 @@ export interface MobileChatMessageProps {
   toolCalls?: ChatWorkItem[];
   approvalAction?: ApprovalActionCardProps;
   activityState?: ActivityState;
+  /** Optional label for the live activity indicator (e.g. active tool name). */
+  activityLabel?: string;
+  /** True while this assistant turn is receiving live streaming deltas. */
+  isStreaming?: boolean;
   durationLabel?: string;
   /** Epoch ms the running turn started: its "Worked for" ticks once a second instead of jumping per poll. */
   durationStartedAt?: number;
@@ -168,6 +172,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   toolCalls = [],
   approvalAction,
   activityState,
+  activityLabel,
+  isStreaming = false,
   durationLabel: settledDurationLabel,
   durationStartedAt,
   pending = false,
@@ -535,9 +541,25 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                 <ChatProseMarkdown text={content} assistant={role === "assistant"} />
               )}
 
+              {isStreaming && (
+                <span
+                  data-testid="streaming-cursor"
+                  aria-hidden="true"
+                  className="ml-0.5 inline-block h-[1em] w-[2px] translate-y-[2px] bg-chat-foreground align-baseline animate-pulse motion-reduce:animate-none"
+                />
+              )}
+
               {attachments.length > 0 && (
                 <AttachmentList attachments={attachments} className="mt-2" />
               )}
+            </div>
+          ) : isStreaming ? (
+            <div data-testid="assistant-message-body" className="w-full text-chat-foreground leading-[1.6] text-base">
+              <span
+                data-testid="streaming-cursor"
+                aria-hidden="true"
+                className="inline-block h-[1em] w-[2px] translate-y-[2px] bg-chat-foreground align-baseline animate-pulse motion-reduce:animate-none"
+              />
             </div>
           ) : null}
 
@@ -549,7 +571,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
 
           {activityState && activityState !== "idle" && (
             <div className="mt-2">
-              <ActivityIndicator state={activityState} />
+              <ActivityIndicator state={activityState} label={activityLabel} />
             </div>
           )}
 
