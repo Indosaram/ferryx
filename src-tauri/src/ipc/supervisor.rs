@@ -27,19 +27,27 @@ pub(crate) async fn send(
     if !elsewhere {
         return Ok(refused);
     }
-    let forward = DaemonRequest::SupervisorBots {
+    Ok(forward(client, bot, request).await?.unwrap_or(refused))
+}
+
+/// The holder of `bot`'s answer to a desktop request; `None` when it is not one the holder
+/// answers for this machine.
+async fn forward(
+    client: &DaemonClient,
+    bot: String,
+    request: DaemonRequest,
+) -> Result<Option<DaemonResponse>, IpcError> {
+    let forwarded = DaemonRequest::SupervisorBots {
         request: SupervisorBotsAction::Forward {
             supervisor_id: bot,
             request: Box::new(request),
         },
     };
-    match client.send_request(forward).await? {
+    match client.send_request(forwarded).await? {
         DaemonResponse::SupervisorControlOk { result } => {
-            serde_json::from_value::<Option<DaemonResponse>>(result)
-                .map(|answer| answer.unwrap_or(refused))
-                .map_err(|error| IpcError::internal(error.to_string()))
+            serde_json::from_value(result).map_err(|error| IpcError::internal(error.to_string()))
         }
-        failed => Ok(failed),
+        failed => Ok(Some(failed)),
     }
 }
 
@@ -801,16 +809,30 @@ pub async fn cmd_agent_deliver(
 /// One team-machine operation on this machine's daemon (`triage`, `inboxAnswer`,
 /// `clearUnknownDraft`, ...), its camelCase body exactly what
 /// `POST /api/v1/agent-control/team/{op}` takes. The reply is the daemon's result as is.
+/// `supervisor_id` names a bot held elsewhere whose panel showed the ask: an inbox answer or
+/// cancel this machine's inbox does not hold goes to that bot's holder.
 #[tauri::command]
 pub async fn cmd_agent_control_team(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     op: String,
     body: serde_json::Value,
+    supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    control_result(
-        send(&daemon_client, team_request(&op, body, &local_host_id())?)
-            .await?,
-    )
+    let request = team_request(&op, body, &local_host_id())?;
+    let inbox = matches!(
+        &request,
+        DaemonRequest::AgentControl {
+            request: AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_),
+            host_id: None,
+            ..
+        }
+    );
+    if let Some(bot) = supervisor_id.filter(|_| inbox) {
+        if let Some(answer) = forward(&daemon_client, bot, request.clone()).await? {
+            return control_result(answer);
+        }
+    }
+    control_result(daemon_client.send_request(request).await?)
 }
 
 /// The `AgentControl` request for one named team operation. The name must be a team operation
