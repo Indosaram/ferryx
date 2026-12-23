@@ -2040,3 +2040,30 @@ async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_on_the_wire() {
     }
     crate::hub_runtime::set_hosted_state_for_test(prev);
 }
+
+/// The supervisor panel is the deepest read. Polled in one piece on top of the connection loop it
+/// overflowed the 2 MB stack of a runtime thread, which ends the daemon and every session in it.
+/// The read alone fits half of that.
+#[test]
+fn the_deepest_supervisor_read_fits_a_small_stack() {
+    use crate::daemon::protocol::SupervisorReadAction;
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let server = Arc::new(DaemonServer::new());
+            // The task is polled by the runtime on this thread, as the connection loop's is.
+            let read = crate::hub_runtime::supervisor_read_apart(
+                server.remote_state(),
+                SupervisorReadAction::Panel,
+            );
+            let panel = runtime.block_on(read).expect("the panel answers");
+            assert!(panel.is_object(), "{panel}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

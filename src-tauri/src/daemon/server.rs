@@ -12353,7 +12353,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::SupervisorReadV1 { request, .. }) => {
-                    match crate::hub_runtime::supervisor_read(self.remote_state(), request).await {
+                    match crate::hub_runtime::supervisor_read_apart(self.remote_state(), request).await {
                         Ok(value) => DaemonResponse::SupervisorReadV1Ok { value },
                         Err(failure) => DaemonResponse::Error {
                             message: failure.message.clone(),

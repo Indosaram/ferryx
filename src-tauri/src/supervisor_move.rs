@@ -408,6 +408,7 @@ fn served_checkpoint(response: HttpResponse) -> Result<(String, Vec<u8>), MoveEr
 /// Todo 7's staged import into this machine's hub directory. `replace_local` is the owner's
 /// explicit `--replace-local`: only then is a hub holding another supervisor archived and
 /// replaced; otherwise its `SUPERVISOR_IDENTITY_MISMATCH` refusal stands.
+#[derive(Clone)]
 struct HubMoveImport {
     hub_dir: std::path::PathBuf,
     machine_id: String,
@@ -732,19 +733,36 @@ pub async fn move_supervisor_here(
     Ok(moved)
 }
 
+/// One import at a time. A switch aborts the takeover, not the import under it, which would
+/// otherwise stage its archive after a later one.
+static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Auto-promotion's import: the takeover the relay granted against this machine's newest
-/// pulled checkpoint is staged before the hub reopens. A failed import is logged; the hub then
-/// reopens on its own database, as the import never touched it. Promotion never replaces a
-/// local supervisor with another identity (only an owner's `--replace-local` move does).
-/// `own_copy`: whether the hub in `hub_dir` ran the bot before.
-pub async fn import_pending(hub_dir: &std::path::Path, own_copy: bool) {
+/// pulled checkpoint is staged before the hub reopens. Promotion never replaces a local supervisor
+/// with another identity (only an owner's `--replace-local` move does). `own_copy`: whether the
+/// hub in `hub_dir` ran the bot before.
+///
+/// Only a lapsed holder's report that the bot's conversation cannot go back to lets the hub go on
+/// with this machine's own copy: waiting would not make it usable, and whether that report was the
+/// newest state was never known. Any other failure is returned and the import stays owed.
+pub async fn import_pending(hub_dir: &std::path::Path, own_copy: bool) -> Result<(), MoveError> {
     let state = cp::shared();
-    let Some((id, kind)) = state.take_pending_import() else {
-        return;
+    let Some((id, kind)) = state.pending_import() else {
+        return Ok(());
     };
+    // Staged already: by the move that brought the lease here, or before an attempt that failed.
+    if state.reflects(&id) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    crate::hub_runtime::takeover_reaches("import").await;
     let bot = crate::hub_runtime::hosted_bot();
     let Some(dir) = bot.as_ref().and_then(cp::checkpoint_dir_for) else {
-        return;
+        return Err(MoveError::new(
+            503,
+            "SUPERVISOR_UNAVAILABLE",
+            "the checkpoints of the hosted supervisor bot cannot be found",
+        ));
     };
     let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let paired = match hosts {
@@ -769,11 +787,15 @@ pub async fn import_pending(hub_dir: &std::path::Path, own_copy: bool) {
         paired,
         bot,
     );
-    if let Err(error) =
-        import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id, kind).await
-    {
-        tracing::warn!(code = %error.code, "promotion did not import the synced checkpoint: {}", error.message);
-        state.note_import_refused(error, own_copy);
+    match import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id, kind).await {
+        Err(error)
+            if error.code == ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED =>
+        {
+            tracing::warn!(code = %error.code, "promotion did not import the synced checkpoint: {}", error.message);
+            state.note_import_refused(error, own_copy);
+            Ok(())
+        }
+        imported => imported,
     }
 }
 
@@ -782,11 +804,17 @@ pub async fn import_pending(hub_dir: &std::path::Path, own_copy: bool) {
 async fn import_checkpoint(
     state: &cp::CheckpointState,
     store: &cp::CheckpointStore,
-    importer: &dyn cp::MoveImport,
+    importer: &HubMoveImport,
     id: &str,
     kind: ImportKind,
 ) -> Result<(), MoveError> {
-    cp::MoveImport::import(importer, &store.path_of(id), kind).await?;
+    let (importer, archive) = (importer.clone(), store.path_of(id));
+    tokio::spawn(async move {
+        let _one = IMPORTING.lock().await;
+        cp::MoveImport::import(&importer, &archive, kind).await
+    })
+    .await
+    .unwrap_or_else(|error| Err(MoveError::new(500, "INTERNAL_ERROR", error.to_string())))?;
     state.set_own(id);
     tracing::info!(checkpoint = %id, ?kind, "promotion imported the synced checkpoint");
     Ok(())

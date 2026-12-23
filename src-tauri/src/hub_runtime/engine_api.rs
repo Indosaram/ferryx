@@ -686,6 +686,37 @@ pub async fn supervisor_read(
     supervisor_read_local(state, SupervisorCaller::Desktop, request).await
 }
 
+/// [`supervisor_read`] for the daemon's connection loop, in a task of its own under the request's
+/// admission. The loop's poll frame is already about 1.4 MB in an unoptimized build and the panel is
+/// the deepest read, so polled on top of that frame it overflowed a 2 MB stack and took the process
+/// down. The task ends with the request.
+pub(crate) fn supervisor_read_apart(
+    state: &Arc<RemoteGatewayState>,
+    request: crate::daemon::protocol::SupervisorReadAction,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<Value, ferryx_hub::supervisor::request::RequestFailure>,
+            > + Send,
+    >,
+> {
+    use ferryx_hub::supervisor::request::RequestFailure;
+    let state = Arc::clone(state);
+    let bot = admitted_bot();
+    Box::pin(async move {
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(with_admitted(bot, async move {
+            supervisor_read(&state, request).await
+        }));
+        match task.join_next().await {
+            Some(Ok((answer, None))) => answer,
+            Some(Ok((_, Some(refusal)))) => Err(refusal),
+            Some(Err(error)) => Err(RequestFailure::new("INTERNAL", error.to_string())),
+            None => Err(RequestFailure::new("INTERNAL", "the read did not run")),
+        }
+    })
+}
+
 /// [`supervisor_read`] on this daemon only (never forwards), as `caller`: the conversation and
 /// memory views are attributed to its surface. A standby's `supervisor/peer/read` lands here.
 pub async fn supervisor_read_local(

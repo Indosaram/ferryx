@@ -13,8 +13,11 @@ use crate::remote::relay_server::tests::{RelayMachine, ReleaseFault};
 use crate::supervisor_checkpoint as cp;
 use crate::supervisor_final_release as final_release;
 use ferryx_hub::supervisor_home::{load_supervisors_in, save_supervisors_in, SupervisorId};
+use rusqlite::OptionalExtension;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+mod takeover;
 
 fn bot(id: &str) -> SupervisorId {
     SupervisorId::parse(id).unwrap()
@@ -164,6 +167,7 @@ impl Leased {
 
 impl Drop for Leased {
     fn drop(&mut self) {
+        TAKEOVER_STOP.with(|stop| *stop.borrow_mut() = None);
         BOOT_TASKS.abort_all();
         LEASE_CLIENT.abort_all();
         *LEASE_HANDLE.write().unwrap() = None;
@@ -351,7 +355,7 @@ impl cp::MovePeer for FirstMachine {
 }
 
 /// B's pull of a free lease's checkpoint, through the production pull and store.
-struct PullFrom(Arc<FirstMachine>);
+struct PullFrom(Arc<dyn cp::MovePeer>);
 
 #[async_trait]
 impl RecordedCheckpointSync for PullFrom {
@@ -368,14 +372,43 @@ impl RecordedCheckpointSync for PullFrom {
     }
 }
 
+/// The account's machines by what is on their disks: each serves its newest checkpoint of `work`.
+struct Disks(Vec<(&'static str, std::path::PathBuf)>);
+
+#[async_trait]
+impl cp::MovePeer for Disks {
+    async fn release_to(&self, _: &str, _: &str) -> Result<Option<String>, cp::MoveError> {
+        unreachable!("nothing is moved here")
+    }
+
+    async fn fetch(&self, holder: &str) -> Result<(String, Vec<u8>), cp::MoveError> {
+        let home = self.0.iter().find(|(machine, _)| *machine == holder);
+        let (_, home) = home.expect("a machine of the account");
+        let dir = home.join("data").join(cp::checkpoint_dir_name(&bot("work")));
+        let store = cp::CheckpointStore::new(dir);
+        let id = store.newest().expect("a checkpoint of work").id;
+        let bytes = std::fs::read(store.path_of(&id)).unwrap();
+        Ok((id, bytes))
+    }
+}
+
+fn work_database(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".ferryx/hubs/work/hub.sqlite")
+}
+
 /// Writes what only A's hub database has.
 fn mark_as_a(database: &std::path::Path) {
+    mark_as(database, "machine A");
+}
+
+/// Writes `who` as the machine that ran the bot last.
+fn mark_as(database: &std::path::Path, who: &str) {
     let conn = rusqlite::Connection::open(database).unwrap();
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .unwrap();
     conn.execute(
-        "INSERT INTO hub_meta(key, value) VALUES('ran_on', 'machine A')",
-        [],
+        "INSERT OR REPLACE INTO hub_meta(key, value) VALUES('ran_on', ?1)",
+        [who],
     )
     .unwrap();
 }
@@ -439,22 +472,33 @@ impl Leased {
     /// From here on this process is machine B ("second-machine"), with its own home and data, and
     /// reaches `a`. Returns B's home.
     async fn become_b(&self, a: FirstMachine) -> tempfile::TempDir {
-        self.ask(json!({"action": "unhost"})).await.unwrap();
         let home = tempfile::tempdir().unwrap();
-        let data = home.path().join("data");
+        self.become_machine(&self.other, home.path(), Arc::new(a))
+            .await;
+        home
+    }
+
+    /// From here on this process is the machine `relay` speaks for, with `home` as its disk, and
+    /// reaches the others through `peer`. What it hosted before is given up first.
+    async fn become_machine(
+        &self,
+        relay: &Arc<RelayMachine>,
+        home: &std::path::Path,
+        peer: Arc<dyn cp::MovePeer>,
+    ) {
+        self.ask(json!({"action": "unhost"})).await.unwrap();
+        let data = home.join("data");
         crate::remote::auth::TEST_REMOTE_DIR.with(|dir| *dir.borrow_mut() = Some(data));
-        let (a, relay) = (Arc::new(a), Arc::clone(&self.other));
-        let pulls = Arc::clone(&a);
+        let (session, pulls) = (Arc::clone(relay), Arc::clone(&peer));
         set_test_env(Some(TestEnv {
-            home: home.path().to_owned(),
-            relay: Some(self.other.clone()),
+            home: home.to_owned(),
+            relay: Some(session.clone()),
             open: Arc::new(move |config| {
                 let sync = Arc::new(PullFrom(Arc::clone(&pulls)));
-                open_leased(config, Arc::clone(&relay), Some(sync))
+                open_leased(config, Arc::clone(&session), Some(sync))
             }),
-            peer: Some(a),
+            peer: Some(peer),
         }));
-        home
     }
 
     async fn move_here(&self, id: &str) -> Result<Value, (String, String)> {
@@ -465,18 +509,21 @@ impl Leased {
 
 /// Whether B's hub database of `work` is A's.
 fn has_as_state(home: &tempfile::TempDir) -> bool {
-    let conn =
-        rusqlite::Connection::open(home.path().join(".ferryx/hubs/work/hub.sqlite")).unwrap();
+    ran_on(home.path()).as_deref() == Some("machine A")
+}
+
+/// The machine whose state the hub database of `work` under `home` continues ([`mark_as`]).
+fn ran_on(home: &std::path::Path) -> Option<String> {
+    let conn = rusqlite::Connection::open(work_database(home)).unwrap();
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .unwrap();
-    let rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM hub_meta WHERE key = 'ran_on' AND value = 'machine A'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    rows == 1
+    conn.query_row(
+        "SELECT value FROM hub_meta WHERE key = 'ran_on'",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .unwrap()
 }
 
 /// B runs `work` with A's state, and says so.
@@ -609,7 +656,7 @@ impl Leased {
             left["handover"]["code"], "HANDOVER_PENDING",
             "{missed:?} {left}"
         );
-        assert!(final_release::kept(&bot("work")).await.is_some());
+        assert!(final_release::kept(&bot("work")).await.unwrap().is_some());
     }
 
     /// The relay answers again, and a daemon that knows only what is on disk runs one session.
@@ -652,7 +699,7 @@ async fn a_final_release_the_relay_missed_is_sent_when_it_answers_again() {
             }
         }
         leased.relay_is_back().await;
-        assert_eq!(final_release::kept(&bot("work")).await, None, "{missed:?}");
+        assert_eq!(final_release::kept(&bot("work")).await, Ok(None), "{missed:?}");
         let a = leased.first_machine();
         let home = leased.become_b(a).await;
 
@@ -672,7 +719,7 @@ async fn a_kept_release_is_dropped_when_this_machine_runs_the_bot_again() {
 
     let hosted = leased.host("work").await.unwrap();
     assert_eq!(hosted["holder"]["machineId"], "owned-machine", "{hosted}");
-    assert_eq!(final_release::kept(&bot("work")).await, None);
+    assert_eq!(final_release::kept(&bot("work")).await, Ok(None));
     leased.relay_is_back().await;
     assert_eq!(leased.relay.released.lock().len(), before);
     let work = leased.listed("work").await;
@@ -698,7 +745,7 @@ async fn a_kept_release_ends_when_the_bot_moved_on_or_is_gone() {
     let ack = leased.other.call(taken).await.unwrap();
     assert_eq!(ack.outcome, SupervisorLeaseOutcome::Granted);
     leased.relay_is_back().await;
-    assert_eq!(final_release::kept(&bot("work")).await, None);
+    assert_eq!(final_release::kept(&bot("work")).await, Ok(None));
     let work = leased.listed("work").await;
     assert_eq!(work["holder"]["machineId"], "second-machine");
 
@@ -712,7 +759,7 @@ async fn a_kept_release_ends_when_the_bot_moved_on_or_is_gone() {
     .await
     .unwrap();
     leased.relay_is_back().await;
-    assert_eq!(final_release::kept(&bot("ops")).await, None);
+    assert_eq!(final_release::kept(&bot("ops")).await, Ok(None));
 }
 
 /// The owner stopped the hub on A. Its stop is about A: hosting or moving the bot to B runs it
@@ -810,10 +857,7 @@ async fn a_claim_whose_answer_was_lost_is_corrected_at_once() {
         .expect("the follower reports at start")
         .unwrap();
 
-    leased
-        .relay
-        .lose_report_answer
-        .store(true, Ordering::SeqCst);
+    *leased.relay.lose_report_answer.lock() = Some("work".to_owned());
     let refused = leased.host("work").await.unwrap_err();
     assert_eq!(refused.0, "SUPERVISOR_RELAY_UNREACHABLE");
     assert_eq!(leased.machine.hosted().as_deref(), Some("home"));

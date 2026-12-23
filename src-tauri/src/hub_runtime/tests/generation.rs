@@ -1274,7 +1274,7 @@ async fn a_grant_with_a_state_to_import_replaces_a_generation_started_before_it(
     let follower = tokio::spawn(follow_lease(decisions, Arc::clone(&running), move || {
         let _ = promoted_tx.send(
             crate::supervisor_checkpoint::shared()
-                .take_pending_import()
+                .pending_import()
                 .map(|(id, _)| id),
         );
         async { None }

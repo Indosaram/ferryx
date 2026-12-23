@@ -288,18 +288,66 @@ pub(super) fn hub_dir(launch: &HubLaunch) -> std::path::PathBuf {
         .unwrap_or_default()
 }
 
+const NOT_TAKEN_OVER: &str =
+    "this machine has not taken over the bot's newest state yet, so it publishes none";
+
 /// Exports the running hub as this holder's newest checkpoint and records it for the next
 /// renew (and the release). Returns its id.
 pub(super) async fn publish_checkpoint(launch: &HubLaunch) -> Result<String, String> {
     publish_checkpoint_naming(launch).await.map(|(id, _)| id)
 }
 
+/// Why the open hub may not be exported as the bot's state: this machine was given newer state it
+/// has not taken over yet, or that state is staged beside the hub and not swapped in.
+async fn takeover_unfinished(
+    launch: &HubLaunch,
+) -> Option<crate::supervisor_checkpoint::Unfinished> {
+    if let Some(unfinished) = crate::supervisor_checkpoint::shared().unfinished() {
+        return Some(unfinished);
+    }
+    let staged = hub_dir(launch).join(ferryx_hub::checkpoint_import::INCOMING_DB);
+    tokio::fs::try_exists(&staged)
+        .await
+        .unwrap_or(true)
+        .then_some(crate::supervisor_checkpoint::Unfinished { newest: None })
+}
+
+/// What the release of a hub that ended names as the bot's final state: a checkpoint of this hub,
+/// or, while its takeover is unfinished, the handed-over checkpoint it was to continue from, which
+/// is still the newest state. `None` when that is a lapsed holder's report: the relay keeps
+/// it recorded as such.
+pub(super) async fn final_checkpoint(launch: &HubLaunch) -> Result<Option<String>, String> {
+    let state = crate::supervisor_checkpoint::shared();
+    match publish_checkpoint(launch).await {
+        Ok(id) => {
+            state.release_with(Some(id.clone()));
+            Ok(Some(id))
+        }
+        Err(error) => match takeover_unfinished(launch).await {
+            Some(unfinished) => {
+                tracing::warn!(newest = ?unfinished.newest, "the supervisor is given up before its state was taken over; no checkpoint of the hub here is recorded");
+                state.release_with(unfinished.newest.clone());
+                Ok(unfinished.newest)
+            }
+            None => Err(error),
+        },
+    }
+}
+
 /// [`publish_checkpoint`], also telling whether the published checkpoint's manifest names a
 /// supervisor identity (false while the hub has no `supervisor_identity` row yet).
+///
+/// Every checkpoint this machine publishes comes from here, so here alone it is decided that the
+/// hub's database may be: only once it is the state of the hold it is published under
+/// ([`crate::supervisor_takeover`]).
 pub(super) async fn publish_checkpoint_naming(
     launch: &HubLaunch,
 ) -> Result<(String, bool), String> {
     use crate::supervisor_checkpoint as cp;
+    let base = cp::shared().takeover();
+    if takeover_unfinished(launch).await.is_some() {
+        return Err(NOT_TAKEN_OVER.to_owned());
+    }
     // Only a switch renames the hosted bot, after this generation ends: one bot for the export.
     let dir = cp::checkpoint_dir().ok_or("the Ferryx data directory cannot be resolved")?;
     let machine_id = lease_machine_id().await;
@@ -336,6 +384,7 @@ pub(super) async fn publish_checkpoint_naming(
         Ok(exported) => {
             let store = cp::CheckpointStore::new(dir);
             let id = exported.checkpoint_id.clone();
+            let archive = store.path_of(&id);
             let named = exported.manifest.supervisor_id.is_some();
             let saved = tokio::task::spawn_blocking(move || {
                 let bytes = std::fs::read(&exported.path)?;
@@ -344,10 +393,15 @@ pub(super) async fn publish_checkpoint_naming(
             .await
             .map_err(|error| error.to_string())
             .and_then(|saved| saved.map_err(|error| error.to_string()));
-            saved.map(|entry| {
-                cp::shared().publish(entry);
-                (id, named)
-            })
+            match saved {
+                Ok(entry) if cp::shared().publish_from(&base, entry) => Ok((id, named)),
+                Ok(_) => {
+                    // A grant came in meanwhile. This export must not count as the newest here.
+                    let _ = tokio::fs::remove_file(&archive).await;
+                    Err(NOT_TAKEN_OVER.to_owned())
+                }
+                Err(error) => Err(error),
+            }
         }
         Err(error) => Err(error.to_string()),
     };
@@ -410,7 +464,12 @@ pub async fn release_supervisor_to(
     let (handle, launch) = (&handle, &launch);
     let id = release_generation_to(
         &running,
-        move || publish_checkpoint(launch),
+        move || async move {
+            // The target continues from what this names, so it is never left without.
+            final_checkpoint(launch).await?.ok_or_else(|| {
+                "this machine has not taken over the bot's state, and what is recorded is only the last report of a machine that went away".to_owned()
+            })
+        },
         move || handle.release_to(target),
         move || async move {
             // Restore only while the lease still lets this machine run the hub. Only the tasks

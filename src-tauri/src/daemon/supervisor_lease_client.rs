@@ -1799,6 +1799,13 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             let ran = role.runs_hub();
             let kept = self.kept_release().await;
             let mut pulled = false;
+            // Written before the request: its answer may be lost with this process.
+            if !renew && !was_holder && self.checkpoints.note_asking() {
+                if let Err(error) = self.checkpoints.save_takeover().await {
+                    tracing::warn!(%error, "what a supervisor lease grant would owe was not recorded; the lease is not asked for yet");
+                    continue;
+                }
+            }
             match self.call(request).await {
                 Ok(ack) => {
                     self.state.note_ack(&ack);
@@ -1810,6 +1817,16 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                             reported.filter(|id| ack.checkpoint_id.as_deref() == Some(id.as_str()))
                         {
                             self.checkpoints.mark_reported(&id);
+                        }
+                        // The bot runs on here: a release kept by an earlier stop would end this
+                        // hold. One kept for the release about to be sent stays.
+                        if let Some(kept) = kept.filter(|_| {
+                            matches!(
+                                ack.outcome,
+                                SupervisorLeaseOutcome::Granted | SupervisorLeaseOutcome::Renewed
+                            ) && !self.checkpoints.releasing()
+                        }) {
+                            kept.granted().await;
                         }
                     } else if let Some(refusal) = crate::supervisor_checkpoint::refusal_of(&ack) {
                         self.checkpoints.note_refusal(Some(refusal));
@@ -1823,6 +1840,11 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                             was_holder,
                             ack.fence,
                         );
+                        if let Err(error) = self.checkpoints.save_takeover().await {
+                            // Acting on the grant would let a restart publish an older copy.
+                            tracing::error!(%error, "what this supervisor lease grant owes was not recorded; it is asked for again");
+                            continue;
+                        }
                         if let Some(kept) = kept {
                             kept.granted().await;
                         }
@@ -1834,7 +1856,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         Event::AcquireAck { sent_at, ack }
                     };
                     queue.extend(self.state.handle(event));
-                    if ran && self.checkpoints.has_pending_import() {
+                    if !renew && ran && self.checkpoints.pending_import().is_some() {
                         // The hub ran without a lease until now (offline, or no relay): the role
                         // machine starts nothing, but the hub must take the granted state over.
                         self.hub.start_hub();
@@ -5341,7 +5363,7 @@ mod tests {
             "pulled once, from the released holder"
         );
         assert_eq!(
-            a_checkpoints.take_pending_import(),
+            a_checkpoints.pending_import(),
             Some((
                 last.id.clone(),
                 crate::supervisor_checkpoint::ImportKind::Handoff

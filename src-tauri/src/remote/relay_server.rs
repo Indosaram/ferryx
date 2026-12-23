@@ -18987,7 +18987,6 @@ pub(crate) mod tests {
         (state, account)
     }
 
-    /// One machine's control session with a real relay over a real account store.
     /// How the answer to a lease release goes missing.
     #[derive(Clone, Copy, PartialEq)]
     pub(crate) enum ReleaseFault {
@@ -18997,13 +18996,15 @@ pub(crate) mod tests {
         Unanswered,
     }
 
+    /// One machine's control session with a real relay over a real account store.
     pub(crate) struct RelayMachine {
         state: RelayState,
         pub(crate) machine: &'static str,
         /// How far the relay's clock is ahead of the real one for this machine's requests.
         pub(crate) ahead: std::sync::atomic::AtomicU64,
-        /// The relay records the next hosting report, and its answer is lost.
-        pub(crate) lose_report_answer: std::sync::atomic::AtomicBool,
+        /// The relay records the next report that this machine hosts this bot, and its answer is
+        /// lost. Other reports are answered: the machine sends them whenever it likes.
+        pub(crate) lose_report_answer: Mutex<Option<String>>,
         /// While set, no request reaches the relay.
         pub(crate) down: std::sync::atomic::AtomicBool,
         pub(crate) release_fault: Mutex<Option<ReleaseFault>>,
@@ -19099,8 +19100,13 @@ pub(crate) mod tests {
                 .answer_supervisor_bot(self.machine, &request, self.now());
             if let SupervisorBotRequest::SupervisorBotList(list) = request {
                 if let Some(hosting) = list.hosting {
+                    let lost = self
+                        .lose_report_answer
+                        .lock()
+                        .take_if(|bot| *bot == hosting)
+                        .is_some();
                     self.hosting.send_modify(|sent| sent.push(hosting));
-                    if self.lose_report_answer.swap(false, Ordering::SeqCst) {
+                    if lost {
                         return Err(crate::remote::relay_client::LeaseCallError::Timeout);
                     }
                 }

@@ -2047,7 +2047,7 @@ async fn a_switch_publishes_the_final_checkpoint_before_releasing_the_lease() {
         &running,
         || async {
             order.lock().unwrap().push("publish");
-            Ok("checkpoint".to_owned())
+            Ok(Some("checkpoint".to_owned()))
         },
         || async {
             order.lock().unwrap().push("release");

@@ -1240,7 +1240,36 @@ async fn dispatch(
         let submitted_by = (actor != "owner").then(|| actor.to_string());
         return team_scheduled_send(state, payload, submitted_by).await;
     }
+    // The supervisor panel reads the list at the bottom of its own chain of futures.
+    // [`dispatch_with_runtime`] keeps every operation's locals in one poll frame, so the list does
+    // not run under it.
+    if matches!(op, AgentControlOp::List) {
+        return Ok(list_sessions(state).await);
+    }
     dispatch_with_runtime(state, op, authorize, reference_chat_runtime()).await
+}
+
+async fn list_sessions(state: &Arc<RemoteGatewayState>) -> serde_json::Value {
+    let ids = state.session_backend.list_sessions().await;
+    let entries: Vec<serde_json::Value> = stream::iter(ids)
+        .map(|id| async move {
+            match observe_with_line(state, &id).await {
+                Ok(observed) => observed.entry,
+                // A session that vanished between the list and its read is reported, not dropped.
+                Err(error) => serde_json::json!({
+                    "sessionId": id,
+                    "running": false,
+                    "tier": AgentTier::Screen,
+                    "state": AgentControlState::Unknown,
+                    "stateSource": AgentStateSource::None,
+                    "error": error.message,
+                }),
+            }
+        })
+        .buffered(LIST_CONCURRENCY)
+        .collect()
+        .await;
+    serde_json::json!({ "sessions": entries })
 }
 
 async fn dispatch_with_runtime(
@@ -1250,28 +1279,7 @@ async fn dispatch_with_runtime(
     runtime: &'static ReferenceChatRuntime,
 ) -> Result<serde_json::Value, ScopeError> {
     match op {
-        AgentControlOp::List => {
-            let ids = state.session_backend.list_sessions().await;
-            let entries: Vec<serde_json::Value> = stream::iter(ids)
-                .map(|id| async move {
-                    match observe_with_line(state, &id).await {
-                        Ok(observed) => observed.entry,
-                        // A session that vanished between the list and its read is reported, not dropped.
-                        Err(error) => serde_json::json!({
-                            "sessionId": id,
-                            "running": false,
-                            "tier": AgentTier::Screen,
-                            "state": AgentControlState::Unknown,
-                            "stateSource": AgentStateSource::None,
-                            "error": error.message,
-                        }),
-                    }
-                })
-                .buffered(LIST_CONCURRENCY)
-                .collect()
-                .await;
-            Ok(serde_json::json!({ "sessions": entries }))
-        }
+        AgentControlOp::List => Ok(list_sessions(state).await),
         AgentControlOp::Read { session_id } => {
             live(state, &session_id).await?;
             let observed = observe_with_line(state, &session_id).await?;

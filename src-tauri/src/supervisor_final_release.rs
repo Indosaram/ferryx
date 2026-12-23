@@ -54,27 +54,29 @@ pub async fn keep(release: FinalRelease) -> Result<(), String> {
     .map_err(|error| error.message)
 }
 
-/// The release of `bot` the relay has not answered yet.
-pub async fn kept(bot: &SupervisorId) -> Option<FinalRelease> {
-    read(path_in(&crate::remote::auth::canonical_remote_dir()?, bot)).await
+/// The release of `bot` the relay has not answered yet; the error says why the file that keeps it
+/// cannot be used.
+pub async fn kept(bot: &SupervisorId) -> Result<Option<FinalRelease>, String> {
+    let Some(dir) = crate::remote::auth::canonical_remote_dir() else {
+        return Ok(None);
+    };
+    read(&path_in(&dir, bot)).await
 }
 
-/// An unreadable file is logged and kept: the next final release replaces it.
-async fn read(path: PathBuf) -> Option<FinalRelease> {
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(%error, path = %path.display(), "a kept supervisor release was not read");
-            }
-            return None;
-        }
+/// An unreadable file stays: the next final release of its bot replaces it, and a hub started here
+/// drops it.
+async fn read(path: &Path) -> Result<Option<FinalRelease>, String> {
+    let read = match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
     };
-    serde_json::from_slice(&bytes)
-        .inspect_err(|error| {
-            tracing::warn!(%error, path = %path.display(), "a kept supervisor release does not parse");
-        })
-        .ok()
+    read.map_err(|error| {
+        tracing::warn!(%error, path = %path.display(), "a kept supervisor release cannot be read");
+        format!("{}: {error}", path.display())
+    })
 }
 
 /// This machine runs `bot` again: what it kept is no longer the bot's final state.
@@ -149,7 +151,8 @@ pub async fn send_kept(relay: &dyn LeaseTransport) -> bool {
     for path in kept_files(&dir).await {
         let _sending = SENDING.lock().await;
         // Read under the lock: a grant may have ended it meanwhile.
-        let Some(release) = read(path.clone()).await else {
+        // One damaged file does not hold the others back.
+        let Ok(Some(release)) = read(&path).await else {
             continue;
         };
         let bot = &release.supervisor_id;

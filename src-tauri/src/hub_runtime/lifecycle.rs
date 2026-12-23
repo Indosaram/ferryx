@@ -418,6 +418,7 @@ async fn open_generation(launch: &HubLaunch) -> Generation {
     if let Some(bot) = hosted_bot() {
         crate::supervisor_final_release::withdraw(&bot).await;
     }
+    crate::supervisor_checkpoint::shared().note_running();
     launch.effects.refresh_directives(launch).await;
     launch.effects.flush_pending(&launch.hub.pool).await;
     if let Some(cwd) = supervisor_pane_cwd(&launch.config) {
@@ -481,7 +482,7 @@ pub(super) async fn stand_down_then_release<P, PF, R, RF>(
 ) -> crate::supervisor_checkpoint::CleanStop
 where
     P: FnOnce() -> PF,
-    PF: std::future::Future<Output = Result<String, String>>,
+    PF: std::future::Future<Output = Result<Option<String>, String>>,
     R: FnOnce() -> RF,
     RF: std::future::Future<Output = bool>,
 {
@@ -522,7 +523,10 @@ pub(super) async fn follow_lease<F, Fut>(
         let run = *wanted.borrow_and_update();
         if run {
             let mut slot = running.lock().await;
-            if crate::supervisor_checkpoint::shared().has_pending_import() {
+            if crate::supervisor_checkpoint::shared()
+                .pending_import()
+                .is_some()
+            {
                 if let Some(older) = slot.take() {
                     older.end().await;
                 }
@@ -600,16 +604,54 @@ pub(super) async fn close_for_staged_swap(
 }
 
 /// The hub as the lease this machine holds wants it: imports the checkpoint a grant left to
-/// import, and reopens the hub on a staged database. `None`, with the reason kept for status and
-/// `host`, when the staged database did not open.
+/// import, reopens the hub on the staged database, and only then records the takeover as finished,
+/// which lets this machine publish. `None`, with the reason kept for status and `host`, when any of
+/// that failed: the hub does not run and the import stays owed, for the next start, the next grant
+/// or a daemon restart.
 async fn take_over_state(launch: HubLaunch) -> Option<HubLaunch> {
-    let taken = swap_staged_state(launch).await;
+    let state = crate::supervisor_checkpoint::shared();
+    let owed = state.takeover();
+    let taken = match swap_staged_state(launch).await {
+        Ok(launch) => state
+            .finish_takeover(owed)
+            .await
+            .map(|()| launch)
+            .map_err(HubError::message),
+        Err(error) => {
+            // Whatever was staged or swapped in is not trusted: the next attempt imports again.
+            state.forget_own();
+            Err(error)
+        }
+    };
     let failed = taken.as_ref().err().map(ToString::to_string);
     if let Some(error) = &failed {
         tracing::warn!(%error, "the hub did not open on the state it took over");
     }
-    crate::supervisor_checkpoint::shared().note_start_failed(failed);
+    state.note_start_failed(failed);
     taken.ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Where a takeover on this test thread stops, until the test lets it go on.
+    pub(super) static TAKEOVER_STOP: std::cell::RefCell<Option<Arc<TakeoverStop>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TakeoverStop {
+    pub(super) at: &'static str,
+    pub(super) reached: tokio::sync::Notify,
+    pub(super) go_on: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+pub(crate) async fn takeover_reaches(point: &str) {
+    let stop = TAKEOVER_STOP.with(|stop| stop.borrow().clone());
+    if let Some(stop) = stop.filter(|stop| stop.at == point) {
+        stop.reached.notify_one();
+        stop.go_on.notified().await;
+    }
 }
 
 async fn swap_staged_state(mut launch: HubLaunch) -> Result<HubLaunch, HubError> {
@@ -618,23 +660,50 @@ async fn swap_staged_state(mut launch: HubLaunch) -> Result<HubLaunch, HubError>
         .database_path
         .clone()
         .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&hosted_bot_or_default()));
-    // Unreadable counts as stopped, as everywhere.
-    let stopped_here = ferryx_hub::control::is_stopped(&launch.hub.pool)
-        .await
-        .unwrap_or(true);
+    let state = crate::supervisor_checkpoint::shared();
+    let owes = state.pending_import().is_some();
+    // An attempt that failed after the swap left the hub closed: this one opens it again.
+    let closed = launch.hub.pool.is_closed();
+    // An attempt that failed may have swapped the other machine's stop in already. Without one,
+    // unreadable counts as stopped, as everywhere.
+    let stopped_here = if owes || closed {
+        state.hub_stopped()
+    } else {
+        ferryx_hub::control::is_stopped(&launch.hub.pool)
+            .await
+            .unwrap_or(true)
+    };
     // A takeover granted against a pulled checkpoint stages it first (todo 7's import).
     if let Some(dir) = database.parent() {
         // A hub that never ran the bot has no supervisor identity. Unreadable counts as a copy.
         let own_copy = ferryx_hub::supervisor::identities(&launch.hub.pool)
             .await
             .map_or(true, |identities| !identities.is_empty());
-        crate::supervisor_move::import_pending(dir, own_copy).await;
+        crate::supervisor_move::import_pending(dir, own_copy)
+            .await
+            .map_err(|error| HubError::message(format!("{}: {}", error.code, error.message)))?;
     }
-    if !close_for_staged_swap(&launch.hub.pool, &database).await? {
+    #[cfg(test)]
+    takeover_reaches("staged").await;
+    let staged = match close_for_staged_swap(&launch.hub.pool, &database).await {
+        Ok(staged) => staged,
+        Err(error) => {
+            // Left there, every later open of this hub would swap it in. The import is repeated.
+            if let Some(incoming) = staged_database(&database).filter(|_| owes) {
+                if let Err(error) = tokio::fs::remove_file(&incoming).await {
+                    tracing::warn!(%error, "an unusable staged hub database was not removed");
+                }
+            }
+            return Err(error);
+        }
+    };
+    if !staged && !closed {
         return Ok(launch);
     }
     // Hub::open applies the staged swap before its pool exists.
     let hub = Hub::open(launch.config.clone(), launch.bridge.clone()).await?;
+    #[cfg(test)]
+    takeover_reaches("swapped").await;
     if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_schema(&hub.pool).await {
         tracing::warn!(%error, "kibitzer schema was not created");
     }
@@ -719,7 +788,7 @@ pub fn retire_for_handover() {
 pub(super) async fn switch_hosted_bot(
     server: Arc<DaemonServer>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
-) -> Result<Option<HostedBot>, RequestFailure> {
+) -> Result<Option<LeftBot>, RequestFailure> {
     let home = super::bots::home()?;
     switch_hosted_bot_in(&home, server, target, super::bots::open).await
 }
@@ -748,7 +817,7 @@ pub(super) async fn switch_hosted_bot_in<O, F>(
     server: Arc<DaemonServer>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
     open: O,
-) -> Result<Option<HostedBot>, RequestFailure>
+) -> Result<Option<LeftBot>, RequestFailure>
 where
     O: Fn(Arc<DaemonServer>, HubConfig) -> F,
     F: std::future::Future<Output = Result<(), String>>,
@@ -794,7 +863,7 @@ where
     if previous == wanted && previous_inputs.is_some() {
         return Ok(None);
     }
-    close_hosted_hub(&server).await;
+    let lost = close_hosted_hub(&server).await;
     // A handover can commit while the old bot ends. The successor reads supervisors.json, which
     // already names the new bot, and this daemon must not open a hub beside it.
     if handed_over() {
@@ -809,7 +878,10 @@ where
         return Err(handed_over_midway());
     }
     let Err(error) = entered else {
-        return Ok(Some(previous));
+        return Ok(Some(LeftBot {
+            hosted: previous,
+            lost,
+        }));
     };
 
     tracing::warn!(%error, ?previous, "the new supervisor bot did not open; going back");
@@ -901,22 +973,57 @@ pub(super) async fn publish_final(
     launch: &HubLaunch,
     bot: &ferryx_hub::supervisor_home::SupervisorId,
     fence: u64,
-) -> Result<String, String> {
-    let checkpoint = publish_checkpoint(launch).await?;
-    let release = crate::supervisor_final_release::FinalRelease {
-        supervisor_id: bot.clone(),
-        fence,
-        checkpoint_id: checkpoint.clone(),
-    };
-    if let Err(error) = crate::supervisor_final_release::keep(release).await {
-        tracing::warn!(%error, %bot, "the final supervisor release is sent once only: it was not stored");
+    unkept: &parking_lot::Mutex<Option<String>>,
+) -> Result<Option<String>, String> {
+    let checkpoint = final_checkpoint(launch).await?;
+    if let Some(checkpoint_id) = checkpoint.clone() {
+        let release = crate::supervisor_final_release::FinalRelease {
+            supervisor_id: bot.clone(),
+            fence,
+            checkpoint_id,
+        };
+        if let Err(error) = crate::supervisor_final_release::keep(release).await {
+            tracing::warn!(%error, %bot, "the final supervisor release is sent once only: it was not stored");
+            *unkept.lock() = Some(error);
+        }
     }
     Ok(checkpoint)
 }
 
+/// A hub that never opened, or lost its lease client, may still owe the import of a state that was
+/// handed to this machine. That state stays the bot's newest, so it is handed on.
+async fn keep_owed_release(bot: &ferryx_hub::supervisor_home::SupervisorId) {
+    let Some(path) = crate::supervisor_takeover::path_for(bot) else {
+        return;
+    };
+    let Some(owed) = crate::supervisor_takeover::load(&path).await else {
+        return;
+    };
+    let Some(checkpoint_id) = owed.newest() else {
+        return;
+    };
+    let release = crate::supervisor_final_release::FinalRelease {
+        supervisor_id: bot.clone(),
+        fence: owed.fence,
+        checkpoint_id,
+    };
+    if let Err(error) = crate::supervisor_final_release::keep(release).await {
+        tracing::warn!(%error, %bot, "the state handed to this machine was not handed on");
+    }
+}
+
+/// The bot a switch stopped hosting here.
+pub(super) struct LeftBot {
+    pub(super) hosted: HostedBot,
+    /// Why its final state may never reach the relay; `None` when it did, or is kept to be sent
+    /// again, or there was none.
+    pub(super) lost: Option<String>,
+}
+
 /// Ends the hosted bot's generation and closes its hub; HUB_TASKS (control.sock) and every PTY
-/// session remain untouched. No bot is served until [`enter_hosted`] sets the next one.
-async fn close_hosted_hub(server: &Arc<DaemonServer>) {
+/// session remain untouched. No bot is served until [`enter_hosted`] sets the next one. Returns why
+/// the bot's final state may never reach the relay ([`LeftBot::lost`]).
+async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     // The lease follower goes first so nothing restarts the generation. The lease client stays
     // until it sent the release: without it no release leaves this machine.
     BOOT_TASKS.abort_all();
@@ -940,15 +1047,25 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) {
         Some((state.supervisor().clone(), state.held_fence()?))
     });
     let view = slot_get(&SUPERVISOR_VIEW);
-    match (&view, slot_get(&SUPERVISOR_LAUNCH), held) {
+    let unkept = parking_lot::Mutex::new(None);
+    let lost = match (&view, slot_get(&SUPERVISOR_LAUNCH), held) {
         // As `hub stop`: the final checkpoint holds every write and precedes the release.
         (Some((_, running)), Some(launch), Some((bot, fence))) => {
-            stand_down_then_release(
+            let stopped = stand_down_then_release(
                 running,
-                || publish_final(&launch, &bot, fence),
+                || publish_final(&launch, &bot, fence, &unkept),
                 || async { release().await.is_some_and(|role| !role.runs_hub()) },
             )
             .await;
+            match (stopped, unkept.into_inner()) {
+                (crate::supervisor_checkpoint::CleanStop::NotPublished { error }, _) => {
+                    Some(format!("its last state could not be written ({error})"))
+                }
+                (_, Some(error)) => Some(format!(
+                    "the account relay was told of its last state once, and this machine could not keep that to tell it again ({error})"
+                )),
+                _ => None,
+            }
         }
         (view, _, _) => {
             if let Some((_, running)) = view {
@@ -959,8 +1076,12 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) {
             }
             // Gives up a grant that is still on its way to this standby.
             release().await;
+            if let Some(bot) = hosted_bot().filter(|_| !handed_over()) {
+                keep_owed_release(&bot).await;
+            }
+            None
         }
-    }
+    };
     LEASE_CLIENT.abort_all();
     lease_followed().send_replace(false);
     crate::supervisor_checkpoint::shared().reset_for_bot();
@@ -989,6 +1110,35 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) {
         crate::agent_control::fence::install_source(None);
         server.handover_manager.set_supervisor_lease(None);
     }
+    lost
+}
+
+/// Leaves this test thread as a killed daemon does: nothing is published or released, and only what
+/// is on disk remains.
+#[cfg(test)]
+pub(super) async fn die_for_test() {
+    BOOT_TASKS.abort_all();
+    CRON_TASKS.abort_all();
+    LEASE_CLIENT.abort_all();
+    LEASE_HANDLE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((hub, running)) = slot_get(&SUPERVISOR_VIEW) {
+        stand_down(&running).await;
+        ferryx_hub::storage::close_fully(&hub.pool).await;
+    }
+    forget_cron_pool();
+    install_lease_stop(None);
+    set_lease_gate(None);
+    install_holder_gate(None);
+    crate::agent_control::fence::install_source(None);
+    panel_autonomy::uninstall();
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
+    HUB_PUBLISHED.send_replace(false);
+    lease_followed().send_replace(false);
+    crate::supervisor_checkpoint::shared().reset_for_bot();
 }
 
 /// Serves `hosted` after [`close_hosted_hub`]: its hub is opened through `open`, or stays parked
@@ -1155,9 +1305,16 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
         Some(incoming) => tokio::fs::try_exists(&incoming).await.unwrap_or(false),
         None => false,
     };
+    // So was one swapped in by a takeover that did not get to clear that stop.
+    let owed = match crate::supervisor_takeover::path_for(&active_bot) {
+        Some(path) => crate::supervisor_takeover::load(&path)
+            .await
+            .is_some_and(|takeover| takeover.owes_running()),
+        None => false,
+    };
     boot(
         HubInputs { server, config },
-        persisted_stop && !staged,
+        persisted_stop && !staged && !owed,
         boot_lease_facts,
         open_hub,
     )
@@ -1313,6 +1470,17 @@ pub(super) async fn open_booted<C, R, B, Fut, S>(
     S: FnOnce(Arc<tokio::sync::Mutex<Option<Generation>>>, HubLaunch) + Send,
 {
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
+    let state = crate::supervisor_checkpoint::shared();
+    state
+        .load_takeover(crate::supervisor_takeover::path_for(bot))
+        .await;
+    if state.takeover().is_some_and(|takeover| takeover.owes_running()) {
+        // The open may have swapped the database of an unfinished takeover in, with its last
+        // holder's stop.
+        if let Err(error) = ferryx_hub::control::clear_stopped(&launch.hub.pool).await {
+            tracing::warn!(%error, "the previous machine's hub stop was not cleared");
+        }
+    }
     let persisted_stop = settle_stop(&launch.hub.pool, bot).await;
     // Only machines whose owner has not stopped the hub take part in auto-promotion.
     crate::supervisor_checkpoint::shared().set_hub_stopped(persisted_stop);

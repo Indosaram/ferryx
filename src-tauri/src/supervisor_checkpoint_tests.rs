@@ -848,7 +848,7 @@ async fn a_clean_stop_publishes_the_final_checkpoint_before_it_releases() {
     let outcome = publish_then_release(
         move || async move {
             steps.lock().push("publish");
-            Ok("final".to_owned())
+            Ok(Some("final".to_owned()))
         },
         move || async move {
             steps.lock().push("release");
@@ -859,18 +859,18 @@ async fn a_clean_stop_publishes_the_final_checkpoint_before_it_releases() {
     assert_eq!(
         outcome,
         CleanStop::Released {
-            checkpoint: "final".into()
+            checkpoint: Some("final".into())
         }
     );
     assert_eq!(*log.lock(), vec!["publish", "release"]);
 
     // The relay did not release: reported, not hidden.
     let outcome =
-        publish_then_release(|| async { Ok("final".to_owned()) }, || async { false }).await;
+        publish_then_release(|| async { Ok(Some("final".to_owned())) }, || async { false }).await;
     assert_eq!(
         outcome,
         CleanStop::NotReleased {
-            checkpoint: "final".into()
+            checkpoint: Some("final".into())
         }
     );
 }
@@ -1156,7 +1156,7 @@ fn only_a_release_that_recorded_its_checkpoint_is_final() {
         state.note_query(&ack, B);
         state.note_granted(Some(last.as_str()), false, Some(fence + 1));
         assert_eq!(
-            state.take_pending_import(),
+            state.pending_import(),
             Some((last.clone(), kind)),
             "{says:?}"
         );
