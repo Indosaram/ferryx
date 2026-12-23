@@ -690,7 +690,7 @@ describe("SupervisorChatSurface", () => {
   // The hub refuses any attachment that is not an image, so a long pasted text goes in the message.
   it("puts an attached text file in the message and stages only images", async () => {
     const fake = createFakeChatTransport();
-    fake.state.harnesses = [harnessView("claude", "Claude Code", "opus", [{ id: "opus", name: "Opus", images: true }])];
+    fake.state.harnesses = [harnessView("mhc", "MHC", "opus", [{ id: "opus", name: "Opus", images: true }])];
     await seedThread(fake, "thr-a", "Release plan");
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="mobile" threadId="thr-a" />);
     await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
