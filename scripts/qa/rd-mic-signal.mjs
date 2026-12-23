@@ -248,8 +248,11 @@ function offsetOf(sent, received, at, from, to) {
 export function offsetTrack(sent, received) {
   const [from, to] = [coarse(sent), coarse(received)];
   let near = null;
-  // The first windows also find how far apart the two recordings started (up to 10 s).
-  for (let at = 0; near === null && at + WINDOW <= from.length; at += HOP) near = offsetOf(from, to, at, -COARSE_RATE / 2, 10 * COARSE_RATE);
+  // The first windows also find how far apart the two recordings started (up to 10 s). Only the
+  // first two seconds are tried: searching that far for every window of a dead stream takes hours.
+  for (let at = 0; near === null && at < 2 * COARSE_RATE && at + WINDOW <= from.length; at += HOP) {
+    near = offsetOf(from, to, at, -COARSE_RATE / 2, 10 * COARSE_RATE);
+  }
   const track = [];
   for (let at = 0; at + WINDOW <= from.length; at += HOP) {
     const offset = near === null ? null : offsetOf(from, to, at, near - COARSE_RATE / 2, near + (3 * COARSE_RATE) / 2);
