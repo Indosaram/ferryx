@@ -223,7 +223,10 @@ unsafe extern "C" fn input_changed(
     // SAFETY: the HAL passes `count` addresses, valid for this call.
     let addresses = unsafe { std::slice::from_raw_parts(addresses, count as usize) };
     let current = INPUT_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, changes)) = current.as_ref().filter(|(id, _)| *id == client_data as usize) {
+    if let Some((_, changes)) = current
+        .as_ref()
+        .filter(|(id, _)| *id == client_data as usize)
+    {
         for address in addresses {
             let change = if address.selector == SERVICE_RESTARTED {
                 AudioChange::ServiceRestarted

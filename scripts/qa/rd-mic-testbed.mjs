@@ -3,6 +3,7 @@
 //
 //   bun scripts/qa/rd-mic-testbed.mjs --ferryx <bin> --cli <bin> --out <dir>
 //     --relay-bin <ferryx-relay>     paired hosts are reached through a relay; a local one is run
+//     [--separate]                   run the harness as against a host that shares no clock
 //     [--relay-only]                 keep everything on the relay (no direct route or media path)
 //     [--grant off]                  leave the owner's microphone grant off
 //     [--impair]                     run the harness's netem pass on the viewer's veth
@@ -38,6 +39,7 @@ const { values: args } = parseArgs({
     out: { type: "string" },
     "relay-bin": { type: "string" },
     grant: { type: "string", default: "on" },
+    separate: { type: "boolean", default: false },
     "relay-only": { type: "boolean", default: false },
     chirps: { type: "string", default: "60" },
     impair: { type: "boolean", default: false },
@@ -261,7 +263,7 @@ async function main() {
       "sudo",
       inNs(viewerNs, { ...viewerEnv, TMPDIR: root }, [
         process.execPath, path.join(import.meta.dir, "rd-mic-loopback.mjs"),
-        "--host", hostId, "--json", json, "--ferryx", args.ferryx, "--cli", args.cli, "--same-graph", "--chirps", args.chirps,
+        "--host", hostId, "--json", json, "--ferryx", args.ferryx, "--cli", args.cli, ...(args.separate ? [] : ["--same-graph"]), "--chirps", args.chirps,
         ...(args.impair ? ["--netem-dev", `rdmv${id}`] : []),
       ]),
       { stdio: "inherit" },

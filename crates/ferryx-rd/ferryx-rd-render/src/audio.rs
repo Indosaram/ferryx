@@ -1331,7 +1331,8 @@ pub enum AudioInputEvent {
     /// The device was removed or its stream invalidated. Capture has stopped;
     /// start a new input (same or another device) to resume.
     Disconnected(String),
-    /// A stream error that does not end capture by itself.
+    /// A stream error that does not end capture by itself. Some backends lose their device with
+    /// only this, or with no event at all, so a consumer also watches that frames keep arriving.
     Error(String),
 }
 

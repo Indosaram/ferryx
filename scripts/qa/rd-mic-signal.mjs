@@ -204,35 +204,198 @@ export function envelopeMatch(sent, received) {
   return best;
 }
 
-/** Longest stretch of 5 ms windows far below the typical level, between the first and last sound. */
-export function longestGapMs(samples) {
+/** The signal at 8 kHz: plenty for finding where one copy of it lies in another. */
+const DECIMATE = 6;
+const coarse = (samples) =>
+  Float32Array.from({ length: Math.floor(samples.length / DECIMATE) }, (_, i) => {
+    let sum = 0;
+    for (let j = 0; j < DECIMATE; j += 1) sum += samples[i * DECIMATE + j];
+    return sum / DECIMATE;
+  });
+
+const COARSE_RATE = RATE / DECIMATE;
+const WINDOW = COARSE_RATE / 5;
+const HOP = COARSE_RATE / 10;
+// Below this the window's copy was not found: it was lost, silenced or never sent.
+const MATCH = 0.5;
+
+/** The offset in [from, to] at which `window` of `sent` best matches `received`, or null. */
+function offsetOf(sent, received, at, from, to, atLeast = MATCH) {
+  let template = 0;
+  for (let i = 0; i < WINDOW; i += 1) template += sent[at + i] ** 2;
+  if (Math.sqrt(template / WINDOW) < 1e-3) return null;
+  let best = null;
+  let score = atLeast;
+  for (let offset = from; offset <= to; offset += 1) {
+    const start = at + offset;
+    if (start < 0 || start + WINDOW > received.length) continue;
+    let dot = 0;
+    for (let i = 0; i < WINDOW; i += 1) dot += sent[at + i] * received[start + i];
+    if (dot <= 0) continue;
+    let energy = 0;
+    for (let i = 0; i < WINDOW; i += 1) energy += received[start + i] ** 2;
+    const match = dot / Math.sqrt(template * energy || 1);
+    if (match > score) [best, score] = [offset, match];
+  }
+  return best;
+}
+
+/**
+ * Where each 200 ms of `sent` turns up in `received`, every 100 ms. `offset` is in samples at
+ * 48 kHz and includes whatever the two recordings started apart, so only changes of it are a
+ * latency; it is null where the audio did not arrive.
+ */
+export function offsetTrack(sent, received) {
+  const [from, to] = [coarse(sent), coarse(received)];
+  let near = null;
+  // The first windows also find how far apart the two recordings started (up to 10 s). Only the
+  // first two seconds are tried: searching that far for every window of a dead stream takes hours.
+  for (let at = 0; near === null && at < 2 * COARSE_RATE && at + WINDOW <= from.length; at += HOP) {
+    near = offsetOf(from, to, at, -COARSE_RATE / 2, 10 * COARSE_RATE);
+  }
+  const track = [];
+  let last = near;
+  for (let at = 0; at + WINDOW <= from.length; at += HOP) {
+    // Where the window before lay is nearly always right; only a change costs the whole search.
+    const offset = near === null ? null
+      : offsetOf(from, to, at, last - 2, last + 2, 0.9) ?? offsetOf(from, to, at, near - COARSE_RATE / 2, near + (3 * COARSE_RATE) / 2);
+    last = offset ?? last;
+    track.push({ at: at * DECIMATE, end: (at + WINDOW) * DECIMATE, offset: offset === null ? null : offset * DECIMATE, sounding: rms(from, at, at + WINDOW) >= 1e-3 });
+  }
+  return track;
+}
+
+/**
+ * The longest silence, in ms, the listener got while `sent` was sounding, the two aligned by the
+ * typical offset. Silence at the start, at the end and throughout counts like any other.
+ */
+export function gapMs(sent, received) {
   const step = RATE / 200;
-  const levels = [];
-  for (let at = 0; at + step <= samples.length; at += step) levels.push(rms(samples, at, at + step));
-  const typical = percentile(levels.filter((level) => level > 1e-4), 0.5);
-  if (typical === null) return null;
-  const loud = levels.map((level) => level > typical / 10);
-  // Skip the onset and tail of the recording: neither is a gap in the stream.
-  const first = loud.indexOf(true) + 40;
-  const last = loud.lastIndexOf(true) - 40;
+  const levels = (samples) => Array.from({ length: Math.floor(samples.length / step) }, (_, i) => rms(samples, i * step, (i + 1) * step));
+  const said = levels(sent).map((level) => level > 1e-3);
+  const [first, last] = [said.indexOf(true), said.lastIndexOf(true)];
+  if (first < 0) return null;
+  const offsets = offsetTrack(sent, received).flatMap(({ offset }) => (offset === null ? [] : [offset]));
+  if (offsets.length === 0) return (last - first + 1) * 5;
+  const shift = Math.round(percentile(offsets, 0.5) / step);
+  const heard = levels(received);
+  const typical = percentile(heard.filter((level) => level > 1e-4), 0.5);
+  if (typical === null) return (last - first + 1) * 5;
   let longest = 0;
   let run = 0;
-  for (let i = first; i <= last; i += 1) {
-    run = loud[i] ? 0 : run + 1;
+  // Two windows are left off each end: the alignment is only that exact.
+  for (let i = first + 2; i <= last - 2; i += 1) {
+    run = said[i] && !((heard[i + shift] ?? 0) > typical / 10) ? run + 1 : 0;
     longest = Math.max(longest, run);
   }
   return longest * 5;
 }
 
+/**
+ * The impaired pass's audio figures, measured against the stimulus that was played rather than
+ * against the viewer's recording of it: that recording can repeat the last quarter second of a
+ * playback, which the microphone path never gets and which would then count as lost. The spike's
+ * marks are positions in the viewer's recording, `spike.sent`.
+ */
+export function impairedAudio(loss, spike) {
+  let lead = 0;
+  while (lead + RATE / 200 <= spike.sent.length && rms(spike.sent, lead, lead + RATE / 200) < 1e-3) lead += RATE / 200;
+  const marks = { spikeStart: spike.spikeStart - lead, spikeEnd: spike.spikeEnd - lead, bufferedMs: spike.bufferedMs };
+  return {
+    gap_ms_max: gapMs(loss.stimulus, loss.received),
+    ...recovery(spike.stimulus, spike.received, marks),
+    // Everything a later recomputation from the saved recordings needs.
+    spike: {
+      recording_start_sample: spike.spikeStart,
+      recording_end_sample: spike.spikeEnd,
+      stimulus_start_sample: marks.spikeStart,
+      stimulus_end_sample: marks.spikeEnd,
+      buffered_ms: spike.bufferedMs ?? null,
+    },
+  };
+}
+
+const BUFFERED_LIMIT_MS = 60;
+
+/**
+ * How long after a jitter spike the latency is really back: the end of the first 200 ms window
+ * from which, to the end of the recording, the audio arrives with the jitter buffer (its depth
+ * before the spike plus the latency still added) under 60 ms. `spikeStart` and `spikeEnd` are
+ * sample positions in `sent`. Null when that never happens or cannot be told.
+ */
+export function recovery(sent, received, { spikeStart, spikeEnd, bufferedMs }) {
+  const track = offsetTrack(sent, received).filter(({ sounding }) => sounding);
+  const before = track.filter(({ end, offset }) => end <= spikeStart && offset !== null);
+  const unmeasured = { recovery_ms: null, added_latency_ms: null };
+  if (before.length < 5 || !Number.isFinite(bufferedMs)) return unmeasured;
+  const base = percentile(before.map(({ offset }) => offset), 0.5);
+  const added = ({ offset }) => (offset === null ? null : ((offset - base) * 1000) / RATE);
+  const hit = track.filter(({ end }) => end > spikeStart);
+  // Infinite where audio was cut outright.
+  const worst = Math.max(...hit.map((window) => added(window) ?? Number.POSITIVE_INFINITY));
+  const heard = hit.map(added).filter((ms) => ms !== null);
+  // A spike that neither delayed nor cut the audio did not happen, and nothing recovered from it.
+  if (!(worst >= 50)) return unmeasured;
+  const back = (window) => added(window) !== null && bufferedMs + added(window) < BUFFERED_LIMIT_MS;
+  const after = track.filter(({ end }) => end > spikeEnd);
+  let first = after.length;
+  while (first > 0 && back(after[first - 1])) first -= 1;
+  // Three windows at least: one lucky window at the very end shows nothing.
+  return {
+    recovery_ms: after.length - first >= 3 ? Math.round(((after[first].end - spikeEnd) * 1000) / RATE) : null,
+    added_latency_ms: heard.length ? Math.round(Math.max(...heard)) : null,
+  };
+}
+
+/**
+ * The uplink from a round trip, when the two ends share no clock: what the round trip took, less
+ * the downlink the product reports and the delay of the harness's own loopback on the host.
+ * Without that delay the figure is only an upper bound.
+ */
+export function roundTripUplinkMs(roundTripMs, downstreamMs, hostLoopbackMs) {
+  if (!Number.isFinite(downstreamMs)) return [];
+  return roundTripMs.map((ms) => ms - downstreamMs - (hostLoopbackMs ?? 0));
+}
+
 const TARGET_MS = { p50: 40, p95: 70 };
 const SPEECH_MAX_DROP_DB = 10;
+const IMPAIRED_LIMITS_MS = { gap_ms_max: 30, recovery_ms: 2000 };
 // The share of sent chirps that must arrive: on a clean link, and through netem loss.
 const MIN_ARRIVED_PERCENT = { clean: 95, impaired: 90 };
 
 /** Why a run fails, from what its passes measured. The latency target binds the direct path only. */
-export function verdict({ passes, speech, directPath, p50, p95 }) {
+const result = (measured, ok) => (!measured ? "not measured" : ok ? "pass" : "fail");
+
+/** Each check on its own, so that it can be read when another one failed the run. */
+function checkResults({ passes, speech, impaired }) {
+  const clean = passes.find(({ name }) => name === "latency");
+  const lossy = passes.find(({ name }) => name === "impaired");
+  const arrived = (pass, percent) => result(pass, pass && !pass.fault && pass.arrived * 100 >= pass.count * percent);
+  const within = (name) => result(Number.isFinite(impaired?.[name]), impaired?.[name] <= IMPAIRED_LIMITS_MS[name]);
+  return {
+    chirps: arrived(clean, MIN_ARRIVED_PERCENT.clean),
+    silent_holes: result(clean?.holes, clean?.holes?.holes === 0),
+    // What arrived through the link with packet loss on it.
+    loss: arrived(lossy, MIN_ARRIVED_PERCENT.impaired),
+    gaps: within("gap_ms_max"),
+    recovery: within("recovery_ms"),
+    speech_level: result(speech, speech && speech.receivedDb >= speech.sentDb - SPEECH_MAX_DROP_DB),
+  };
+}
+
+export function verdict({ passes, speech, directPath, p50, p95, impaired }) {
   const failures = [];
-  for (const { name, count, arrived, fault, holes } of passes) {
+  // Present only when the impaired pass was asked for: then both figures must exist and hold.
+  if (impaired) {
+    for (const [name, limit] of Object.entries(IMPAIRED_LIMITS_MS)) {
+      if (!Number.isFinite(impaired[name])) failures.push(`impaired: ${name} was not measured`);
+      else if (impaired[name] > limit) failures.push(`impaired: ${name} ${impaired[name]} is over ${limit}`);
+    }
+  }
+  for (const { name, count, arrived, fault, holes, agrees, uncertaintyMs = 0 } of passes) {
+    // false: the report is off. null: no shared clock, so it could not be checked at all.
+    if (name === "latency" && agrees === false) failures.push(`${name}: stats latency is more than 10 ms from the measurement, its uncertainty of ${uncertaintyMs} ms counted`);
+    if (name === "latency" && agrees === null) failures.push(`${name}: stats latency was not checked, the two ends share no clock`);
     if (fault) failures.push(`${name}: testbed fault, ${fault}`);
     const percent = MIN_ARRIVED_PERCENT[name === "impaired" ? "impaired" : "clean"];
     if (arrived * 100 < count * percent) failures.push(`${name}: only ${arrived} of ${count} chirps arrived`);
@@ -244,8 +407,14 @@ export function verdict({ passes, speech, directPath, p50, p95 }) {
     failures.push(`speech arrived ${Math.round((speech.sentDb - speech.receivedDb) * 10) / 10} dB low`);
   }
   // A figure that was never measured meets nothing.
-  const met = p50 != null && p95 != null && p50 <= TARGET_MS.p50 && p95 <= TARGET_MS.p95;
-  const target = directPath ? { ...TARGET_MS, met } : null;
-  if (target && !target.met) failures.push(`latency target missed: p50 ${p50} ms, p95 ${p95} ms`);
-  return { failures, target };
+  // A measurement's uncertainty counts against the targets.
+  const unsure = passes.find(({ name }) => name === "latency")?.uncertaintyMs ?? 0;
+  const within = p50 != null && p95 != null && p50 + unsure <= TARGET_MS.p50 && p95 + unsure <= TARGET_MS.p95;
+  // Without a verified latency the figures are upper bounds: one inside the target meets it, one
+  // above it proves nothing. The run still fails, on the unchecked stats latency above.
+  const unverified = passes.find(({ name }) => name === "latency")?.agrees === null;
+  const met = unverified && !within ? null : within;
+  const target = directPath ? { ...TARGET_MS, met, ...(met === null && { reason: "not verified" }) } : null;
+  if (target && target.met === false) failures.push(`latency target missed: p50 ${p50} ms, p95 ${p95} ms${unsure ? `, uncertainty ${unsure} ms` : ""}`);
+  return { failures, target, checks: checkResults({ passes, speech, impaired }) };
 }
