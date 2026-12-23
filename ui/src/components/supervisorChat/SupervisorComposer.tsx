@@ -280,23 +280,27 @@ export function SupervisorComposer({
         (receipt) => {
           uploadControllersRef.current.delete(id);
           if (controller.signal.aborted) return;
-          onImagesChange(
-            imagesRef.current.map((entry) =>
-              entry.id === id ? { ...entry, uploading: false, ref: receipt } : entry,
-            ),
+          const next = imagesRef.current.map((entry) =>
+            entry.id === id ? { ...entry, uploading: false, ref: receipt } : entry,
           );
+          imagesRef.current = next;
+          onImagesChange(next);
         },
         (error: unknown) => {
           uploadControllersRef.current.delete(id);
           if (controller.signal.aborted) return;
           setAttachNote(error instanceof Error ? error.message : "Upload failed.");
-          onImagesChange(imagesRef.current.filter((entry) => entry.id !== id));
+          const next = imagesRef.current.filter((entry) => entry.id !== id);
+          imagesRef.current = next;
+          onImagesChange(next);
         },
       );
     }
     if (added.length > 0) {
       setAttachNote(null);
-      onImagesChange([...imagesRef.current, ...added]);
+      const next = [...imagesRef.current, ...added];
+      imagesRef.current = next;
+      onImagesChange(next);
     }
   };
 

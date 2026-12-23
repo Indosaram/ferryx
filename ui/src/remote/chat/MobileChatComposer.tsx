@@ -440,14 +440,14 @@ export const MobileChatComposer = React.forwardRef<
   }, [attachments.length, commitQueuedEdit, disabled, effectiveAttaching, editingQueuedRef, offline, recallRef, text, textRef, textareaRef, onSend, setText]);
 
   const handleScheduledSend = useCallback((choice: DesktopChatSendChoice) => {
-    if (!onScheduledSend || disabled || attaching || isPromptTooLong(textRef.current)) return;
+    if (!onScheduledSend || disabled || effectiveAttaching || isPromptTooLong(textRef.current)) return;
     const trimmed = textRef.current.trim();
     if (!trimmed) return;
     const consumed = onScheduledSend(trimmed, desktopChatSendMode(choice, Date.now(), scheduledSendMinutes), choice);
     if (consumed === false) return;
     recallRef.current = INITIAL_RECALL;
     clearSentField();
-  }, [attaching, clearSentField, disabled, onScheduledSend, recallRef, scheduledSendMinutes, textRef]);
+  }, [clearSentField, disabled, effectiveAttaching, onScheduledSend, recallRef, scheduledSendMinutes, textRef]);
 
   const applyRecall = useCallback((next: RecallState, direction: "up" | "down") => {
     recallRef.current = next;
