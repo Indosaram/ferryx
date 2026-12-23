@@ -322,8 +322,12 @@ elif [ "$batch_mode" -eq 1 ]; then
   preflight_env="${preflight_env}export FERRYX_PREFLIGHT_BASE=$(fx_shquote "$batch_base_sha"); "
 fi
 
+# On a host with scripts/lib/cargo-host-lock.pl installed the whole command holds the build lock,
+# so no build started another way gets in between two of its cargo calls.
+host_lock='[ ! -x "$HOME/.local/bin/ferryx-build-lock" ] || "$HOME/.local/bin/ferryx-build-lock" hold "$$" || exit 75'
 if [ -n "$gate_preflight" ]; then
-  quoted="$slot_env
+  quoted="$host_lock
+$slot_env
 $prune_target
 $scc_build_env
 $preflight_env
@@ -353,7 +357,8 @@ $batch_remote_leave
 (exit \$_fx_cmd_rc)
 fx_scc_report \"\$?\""
 else
-  quoted="$slot_env
+  quoted="$host_lock
+$slot_env
 $prune_target
 $scc_build_env
 $preflight_env
@@ -380,6 +385,7 @@ if [ "${FERRYX_INSTALL_JANITOR:-1}" = "1" ] && [ -f "$HERE/ferryx-disk-janitor.s
   cat "$HERE/ferryx-disk-janitor.sh" >"$scc_stage/ferryx-disk-janitor.sh"
   cat "$HERE/lib/install-disk-janitor.sh" >"$scc_stage/install-disk-janitor.sh"
 fi
+cat "$HERE/lib/cargo-host-lock.pl" >"$scc_stage/cargo-host-lock.pl"
 [ ! -f "$HOME/.config/sccache/s3.env" ] || cat "$HOME/.config/sccache/s3.env" >"$scc_stage/s3.env"
 scc_script="fx_scc_payload='$(COPYFILE_DISABLE=1 tar --no-xattrs -czf - -C "$scc_stage" . | base64 | tr -d '\n')'
 $(cat "$HERE/sccache/ensure-host.sh")"

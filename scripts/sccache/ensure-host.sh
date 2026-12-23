@@ -62,4 +62,8 @@ if [ "$(uname -s)" = "Linux" ] && [ -f "$fx_scc_stage/ferryx-disk-janitor.sh" ] 
     echo "sccache-setup: warning: disk janitor installer failed; continuing build" >&2
   fi
 fi
+# A host that has the build lock keeps it: a rustup self-update puts its own cargo link back.
+if [ -e "$HOME/.local/bin/ferryx-build-lock" ] && [ -f "$fx_scc_stage/cargo-host-lock.pl" ]; then
+  perl "$fx_scc_stage/cargo-host-lock.pl" install >&2 || fx_scc_fail "the build lock could not be refreshed"
+fi
 echo "__FERRYX_SCCACHE_READY__"
