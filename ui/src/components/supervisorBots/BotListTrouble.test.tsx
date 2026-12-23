@@ -1,6 +1,6 @@
 import { describe, expect, it, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
-import { resetSelectedBotForTest, selectBot, settledView, setBotDialog, useBotDialog, type BotsView } from "../../lib/supervisorBots";
+import { render, renderHook, screen, waitFor } from "@testing-library/react";
+import { resetSelectedBotForTest, selectBot, settledView, setBotDialog, useBotDialog, useSupervisorBots, type BotsView } from "../../lib/supervisorBots";
 import { MemorySyncStatus } from "../supervisorChat/MemorySyncStatus";
 
 const bot = (id: string, holder: string | null, hostedHere = false) => ({
@@ -22,6 +22,12 @@ describe("a bot list that could not be read", () => {
     for (const view of [settledView(partial, null, "work"), settledView(null, "offline", "work")]) {
       expect(view?.bots.find((b) => b.id === "work")?.holder?.label).toBe("omarchy");
     }
+  });
+  it("stays on the remembered bot when the first read fails", async () => {
+    settledView(full, null, "work");
+    const directory = { list: () => Promise.reject(new Error("offline")), subscribe: () => () => undefined } as never;
+    const { result } = renderHook(() => useSupervisorBots(directory));
+    await waitFor(() => expect(result.current.view?.bots.find((b) => b.id === "work")?.holder?.label).toBe("omarchy"));
   });
   it("keeps an unknown entry when nothing was remembered", () => {
     expect(settledView(partial, null, "work")?.bots.map((b) => b.id)).toContain("work");

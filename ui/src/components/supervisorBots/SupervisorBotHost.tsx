@@ -2,7 +2,8 @@
 // showing under, or being sent to, another is here: the panel is keyed by the bot and where it is
 // served, so switching unmounts everything read for the previous one (chats, drafts, memory,
 // goals, approvals, live updates), and every command of the new panel names its own bot.
-import { useMemo } from 'react';
+import { useMemo, useContext, useRef } from 'react';
+import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
 import { desktopBotDirectory, desktopBotSources } from '../../lib/supervisorDesktopBot';
 import {
@@ -51,7 +52,7 @@ export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor 
   // Hosted here or held by another machine: there is a supervisor to show.
   if (!bot.deleted && (bot.hostedHere || heldBy !== null)) {
     return (
-      <BotPanel key={`${bot.id}:${heldBy ?? ''}`} botId={bot.id} botName={bot.name} heldBy={heldBy} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
+      <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
     );
   }
   return (
@@ -85,6 +86,9 @@ function BotPanel({
   switcher: SupervisorPanelHostProps['switcher'];
   panel: SupervisorPanelHostProps;
 }) {
-  const sources = useMemo(() => sourcesFor(botId, botName, heldBy), [sourcesFor, botId, botName, heldBy]);
+  // The sidebar keeps the panel mounted while it shows something else: polling stops then.
+  const visible = useRef(true);
+  visible.current = useContext(SidebarSupervisorVisibilityContext);
+  const sources = useMemo(() => sourcesFor(botId, botName, heldBy, () => visible.current), [sourcesFor, botId, botName, heldBy]);
   return <SupervisorPanelHost {...panel} {...sources} bot={{ name: botName, heldBy }} switcher={switcher} />;
 }

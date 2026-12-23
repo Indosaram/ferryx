@@ -77,12 +77,12 @@ export type DesktopBotSources = {
 };
 
 /** A chat whose holder sends this machine no live events: the open thread is read again on a timer. */
-export function polledChatTransport(transport: SupervisorChatTransport): SupervisorChatTransport {
+export function polledChatTransport(transport: SupervisorChatTransport, shown: () => boolean = () => true): SupervisorChatTransport {
   return {
     ...transport,
     subscribe: () => () => undefined,
     watchThread: (_threadId, onChange) => {
-      const timer = setInterval(() => void (document.hidden || onChange()), REMOTE_BOT_REFRESH_MS);
+      const timer = setInterval(() => void (document.hidden || !shown() || onChange()), REMOTE_BOT_REFRESH_MS);
       return () => clearInterval(timer);
     },
   };
@@ -92,20 +92,27 @@ export function polledChatTransport(transport: SupervisorChatTransport): Supervi
  * The sources for `botId`, every command naming it. `heldBy` is the other machine that holds it,
  * or null for the bot this machine serves itself.
  */
-export function desktopBotSources(botId: string, botName: string, heldBy: string | null): DesktopBotSources {
+export function desktopBotSources(botId: string, botName: string, heldBy: string | null, shown: () => boolean = () => true): DesktopBotSources {
   const supervisorId = botId;
   const store = createSupervisorStore(supervisorId);
   const chat = desktopChatTransport({
     invoke: (command, args) => invoke(command, { ...args, supervisorId }),
   });
   const remote = heldBy !== null;
+  let reading: ReturnType<typeof getSupervisorPanel> | null = null;
   return {
     store,
-    load: () => getSupervisorPanel(supervisorId),
+    // A remote bot's read may outlast the poll: later polls share it, so its answer still lands.
+    load: remote
+      ? () =>
+          (reading ??= getSupervisorPanel(supervisorId).finally(() => {
+            reading = null;
+          }))
+      : () => getSupervisorPanel(supervisorId),
     subscribe: remote
       ? async (handler) => {
           const timer = setInterval(() => {
-            if (!document.hidden) handler({ type: "panel.resync", reason: "poll" });
+            if (!document.hidden && shown()) handler({ type: "panel.resync", reason: "poll" });
           }, REMOTE_BOT_REFRESH_MS);
           return () => clearInterval(timer);
         }
@@ -125,6 +132,6 @@ export function desktopBotSources(botId: string, botName: string, heldBy: string
     loadTranscript: (cursor) => loadDesktopTranscriptPage(cursor, supervisorId),
     loadPrs: () => getSupervisorPrs(supervisorId),
     projectMemory: projectMemoryActionsFor(supervisorId),
-    chatClient: remote ? { ...createSupervisorChatClient(polledChatTransport(chat)), computer: heldBy } : createSupervisorChatClient(chat),
+    chatClient: remote ? { ...createSupervisorChatClient(polledChatTransport(chat, shown)), computer: heldBy } : createSupervisorChatClient(chat),
   };
 }

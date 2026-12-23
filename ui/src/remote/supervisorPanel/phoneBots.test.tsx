@@ -114,3 +114,17 @@ it("drops a panel answer read for the previous bot and sends none of its actions
   expect(sent.ok).toBe(false);
   expect(fetchLike.mock.calls.some(([path]) => path === "/api/v1/supervisor/converse")).toBe(false);
 });
+
+// A list the relay could not fill holds only the default bot: the chosen one must not be left.
+it("stays on the chosen bot's holder when the list could not be read in full", async () => {
+  localStorage.setItem("ferryx.supervisor.bot.last", JSON.stringify(bot("work", "box", ["box"])) .replace('"supervisorId"', '"id"'));
+  const fetchLike: SupervisorFetch = async () =>
+    ok({ machineId: "mac", hostedBot: "default", bots: [bot("default", "mac", ["mac"])], registryError: { code: "RELAY", message: "no answer" } });
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac"), machine("box")];
+  const fetchFor = () => fetchLike;
+  selectBot("work");
+  const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor, bus }));
+  await waitFor(() => expect(result.current.servingId).toBe("box"));
+  expect(result.current.bot?.id).toBe("work");
+});

@@ -59,3 +59,16 @@ it("is an unnamed icon for an owner who only has the default bot", () => {
   render(<BotSwitcher view={view} shownId="default" directory={fakeDirectory(view).directory} onChanged={() => undefined} here="This computer" />);
   expect(screen.getByRole("button", { name: "Supervisor bots" }).textContent).toBe("");
 });
+
+// Hosting or stopping the shown bot remounts the whole panel, the switcher included.
+it("still shows an action's outcome after the switcher is remounted", async () => {
+  const { row } = await open(twoBots(), () => ({ ok: true, notes: [{ code: "HANDOVER_PENDING", message: "keep Ferryx running" }], botId: null }));
+  fireEvent.click(within(row("default")).getByRole("button", { name: "Stop hosting Default" }));
+  await act(async () => {
+    fireEvent.click(within(row("default")).getByRole("button", { name: "Continue" }));
+  });
+  cleanup();
+  const view = twoBots();
+  render(<BotSwitcher view={view} shownId="default" directory={fakeDirectory(view).directory} onChanged={() => undefined} here="This computer" />);
+  expect(within(screen.getByTestId("bot-report")).getByText("keep Ferryx running")).toBeTruthy();
+});
