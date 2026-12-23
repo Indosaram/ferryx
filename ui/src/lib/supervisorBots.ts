@@ -197,7 +197,7 @@ export function settledView(view: BotsView | null, readFailed: string | null, se
   if (!view && !last && selected === DEFAULT_BOT_ID) return view;
   const kept: SupervisorBot = last
     ? { ...last, hostedHere: listed?.hostedHere ?? last.hostedHere }
-    : (listed ?? { id: selected, name: selected, holder: null, hostedHere: false, deleted: false, warning: null });
+    : (listed ?? { id: selected, name: selected, holder: null, hostedBy: [], hostedHere: false, deleted: false, warning: null });
   const base: BotsView = view ?? { machineId: null, bots: [], hostedBot: null, registryError: trouble, settingsError: null };
   return { ...base, bots: [...base.bots.filter((bot) => bot.id !== selected), kept] };
 }

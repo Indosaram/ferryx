@@ -15,7 +15,6 @@ import {
   type BotAction,
   type BotDirectory,
   type BotMachine,
-  type BotTrouble,
   type BotsView,
   type SupervisorBot,
 } from "../../lib/supervisorBots";

@@ -4,7 +4,7 @@ import { resetSelectedBotForTest, selectBot, settledView, setBotDialog, useBotDi
 import { MemorySyncStatus } from "../supervisorChat/MemorySyncStatus";
 
 const bot = (id: string, holder: string | null, hostedHere = false) => ({
-  id, name: id, hostedHere, deleted: false, warning: null,
+  id, name: id, hostedHere, hostedBy: [], deleted: false, warning: null,
   holder: holder ? { machineId: holder, label: holder } : null,
 });
 const full = { machineId: "mac", hostedBot: "default", registryError: null, settingsError: null, bots: [bot("default", "mac", true), bot("work", "omarchy")] } as BotsView;
