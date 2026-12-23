@@ -330,11 +330,7 @@ impl ChatGate {
 
     /// Whether `reason` is about tokens its bot still uses: its own, which `read` gives, or lent
     /// ones. A replaced token leaves no refusal.
-    pub fn is_current(
-        &self,
-        reason: &Withheld,
-        read: impl Fn(&str) -> Option<String>,
-    ) -> bool {
+    pub fn is_current(&self, reason: &Withheld, read: impl Fn(&str) -> Option<String>) -> bool {
         let lent = self.lent(&reason.bot, &read);
         reason.tokens.iter().all(|token| {
             lent.contains(token)

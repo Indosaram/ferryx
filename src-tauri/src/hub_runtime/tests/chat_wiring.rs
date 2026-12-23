@@ -240,7 +240,7 @@ async fn a_discord_delivery_uses(name: &str, vars: &[(&str, &str)], file: &str, 
     if !in_child_with(name, &vars) {
         return;
     }
-    let relay = enrolled(&[]);
+    let _relay = enrolled(&[]);
     let default = SupervisorId::default();
     let home = ferryx_hub::hub_env::home_dir().unwrap();
     ferryx_hub::config::store_secret_for("DISCORD_BOT_TOKEN", file, &home, &default).unwrap();
@@ -268,7 +268,6 @@ async fn a_discord_delivery_uses(name: &str, vars: &[(&str, &str)], file: &str, 
         .collect();
     assert_eq!(discord.len(), 1);
     assert_eq!(discord[0].sha256, sha256_hex(used));
-    drop(relay);
 }
 
 #[tokio::test]

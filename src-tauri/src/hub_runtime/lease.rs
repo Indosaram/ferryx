@@ -1535,7 +1535,8 @@ fn note_self_check_line_on(
 /// does `delivered` tell the lease client the span it was about (the client reports it to the
 /// relay only while that is the current span, so no other machine raises it); a newer line, or
 /// a cancelled one, ends the attempts on it. What an attempt returns with its outcome (the loan
-/// of the token it used) is kept until the next one, so it lasts as long as the line. Ends with the lease client (`client` closes).
+/// of the token it used) is kept until the next one, so it lasts as long as the line.
+/// Ends with the lease client (`client` closes).
 async fn retry_no_holder_line<A, F, K>(
     mut lines: tokio::sync::watch::Receiver<Option<NoHolderLine>>,
     mut client: tokio::sync::watch::Receiver<bool>,
@@ -1634,7 +1635,9 @@ pub(super) struct SelfCheckDelivery {
 
 impl SelfCheckDelivery {
     pub(super) fn new(home: String, env: std::collections::BTreeMap<String, String>) -> Self {
-        let secrets = env.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+        let secrets = env
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()));
         let lent = ferryx_hub::chat_gate::gate().lend(&hosted_bot_or_default(), secrets);
         Self { home, env, lent }
     }
