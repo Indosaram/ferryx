@@ -51,7 +51,9 @@ pub mod session;
 mod shortcut_dispatch;
 pub mod ssh;
 pub mod supervisor_checkpoint;
+pub mod supervisor_final_release;
 pub mod supervisor_move;
+pub mod supervisor_takeover;
 #[cfg(feature = "desktop")]
 pub mod system_file_drop;
 pub mod terminal;
@@ -3064,6 +3066,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         ipc::agent_control_settings::cmd_agent_control_set,
         ipc::agent_control_settings::cmd_agent_control_enable_owner,
         ipc::supervisor::cmd_supervisor_goal,
+        ipc::supervisor::cmd_supervisor_bots,
         ipc::supervisor::cmd_supervisor_request,
         ipc::supervisor::cmd_supervisor_adopt_archived,
         ipc::supervisor::cmd_supervisor_adoptable,

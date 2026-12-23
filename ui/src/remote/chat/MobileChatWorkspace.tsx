@@ -52,6 +52,7 @@ import {
   EMPTY_VISIT,
   type ThreadVisitState,
 } from "./workspace/timelineWatermark";
+import type { AttachmentRef } from "../../lib/supervisorChatTypes";
 import { deriveTimelineMinimapItems, resolveTimelineMinimapCurrentIndex } from "./workspace/timelineMinimapItems";
 import {
   animatePageScroll,
@@ -81,7 +82,7 @@ export { FOLLOW_THRESHOLD_PX } from "./workspace/timelineScrollAnchoring";
 export interface MobileChatWorkspaceProps {
   readonly messages: readonly MobileChatMessageProps[];
   /** `false` means the owner kept the draft (held, refused); the box must not clear it. */
-  readonly onSendMessage: (text: string) => boolean | void;
+  readonly onSendMessage: (text: string, stagedAttachments?: readonly AttachmentRef[]) => boolean | void;
   readonly voiceConversation?: VoiceConversationProps;
   readonly onStopExecution?: () => void;
   /** Interrupt the running turn (t3code composer.md:269 — shown when running with an empty draft). */
@@ -260,8 +261,12 @@ export interface MobileChatWorkspaceProps {
   readonly composerEmptyPrimaryAction?: React.ReactNode;
   readonly composerInputTestId?: string;
   readonly composerSendTestId?: string;
+  readonly composerStopTestId?: string;
   readonly composerAttachTestId?: string;
   readonly composerFileInputTestId?: string;
+  readonly composerStopping?: boolean;
+  readonly composerOffline?: boolean;
+  readonly stageAttachment?: (file: File, signal: AbortSignal) => Promise<AttachmentRef>;
 }
 export type {
   AdditionalDirsControl,
@@ -596,8 +601,12 @@ const MobileChatWorkspaceBody: React.FC<
   composerEmptyPrimaryAction,
   composerInputTestId,
   composerSendTestId,
+  composerStopTestId,
   composerAttachTestId,
   composerFileInputTestId,
+  composerStopping,
+  composerOffline,
+  stageAttachment,
   paneClaim,
 }) => {
   const density = useChatDensity();
@@ -1274,8 +1283,12 @@ const MobileChatWorkspaceBody: React.FC<
             emptyPrimaryAction={composerEmptyPrimaryAction}
             inputTestId={composerInputTestId}
             sendTestId={composerSendTestId}
+            stopTestId={composerStopTestId}
             attachTestId={composerAttachTestId}
             fileInputTestId={composerFileInputTestId}
+            stopping={composerStopping}
+            offline={composerOffline}
+            stageAttachment={stageAttachment}
             {...composerParity}
           />
           </div>

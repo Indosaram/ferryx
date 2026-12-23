@@ -616,6 +616,7 @@ pub struct RoleSpec {
 pub struct MhcProfile {
     state_dir: PathBuf,
     cwd: PathBuf,
+    supervisor_id: crate::supervisor_home::SupervisorId,
     pub config: MhcProfileConfig,
 }
 
@@ -637,8 +638,26 @@ impl MhcProfile {
         Self {
             cwd: state_dir.join(PROFILE_DIRNAME),
             state_dir,
+            supervisor_id: crate::supervisor_home::SupervisorId::default(),
             config,
         }
+    }
+
+    /// Pins this profile to `supervisor_id` so `.omo/omo.jsonc` names that bot's memory identity.
+    pub fn with_supervisor_id(
+        mut self,
+        supervisor_id: crate::supervisor_home::SupervisorId,
+    ) -> Self {
+        self.supervisor_id = supervisor_id;
+        self
+    }
+
+    pub fn supervisor_id(&self) -> &crate::supervisor_home::SupervisorId {
+        &self.supervisor_id
+    }
+
+    pub fn memory_name(&self) -> String {
+        crate::supervisor::memory_name_for(&self.supervisor_id)
     }
 
     /// The engine's working directory, `<data>/mhc-supervisor`.
@@ -749,7 +768,7 @@ impl MhcProfile {
             std::fs::set_permissions(&self.cwd, std::fs::Permissions::from_mode(0o700))?;
         }
         let path = self.memory_config_path();
-        let wanted = memory_identity_config();
+        let wanted = memory_identity_config_for(&self.supervisor_id);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(wanted.as_str()) {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -1126,9 +1145,15 @@ pub fn profile_lock_held(state_dir: &Path) -> bool {
 /// `{"memory":{"agent":"ferryx-supervisor"}}`: the omo memory component resolves the native
 /// identity from this explicit value, so it is the same from any parent directory.
 pub fn memory_identity_config() -> String {
+    memory_identity_config_for(&crate::supervisor_home::SupervisorId::default())
+}
+
+/// [`memory_identity_config`] for `bot`: `ferryx-supervisor` for `default`,
+/// `ferryx-supervisor-<id>` otherwise (D8).
+pub fn memory_identity_config_for(bot: &crate::supervisor_home::SupervisorId) -> String {
     format!(
         "{}\n",
-        json!({"memory": {"agent": crate::supervisor::MEMORY_NAME}})
+        json!({"memory": {"agent": crate::supervisor::memory_name_for(bot)}})
     )
 }
 
@@ -1703,6 +1728,50 @@ mod tests {
                 Some("/opt/bin/mhc --mode rpc --multi-session"),
             ),
             StalePidAction::Reap(4200)
+        );
+    }
+
+    #[test]
+    fn profile_writes_per_bot_memory_identity_config() {
+        let dir = TempDir::new();
+        let default_bot = crate::supervisor_home::SupervisorId::default();
+        let work_bot = crate::supervisor_home::SupervisorId::parse("work").unwrap();
+        let home_bot = crate::supervisor_home::SupervisorId::parse("home").unwrap();
+
+        let default_profile = MhcProfile::new(&dir.path().join("hub"), MhcProfileConfig::default());
+        let work_profile =
+            MhcProfile::new(&dir.path().join("hubs/work"), MhcProfileConfig::default())
+                .with_supervisor_id(work_bot.clone());
+        let home_profile =
+            MhcProfile::new(&dir.path().join("hubs/home"), MhcProfileConfig::default())
+                .with_supervisor_id(home_bot.clone());
+
+        default_profile.prepare().unwrap();
+        work_profile.prepare().unwrap();
+        home_profile.prepare().unwrap();
+
+        for (profile, expected) in [
+            (&default_profile, "ferryx-supervisor"),
+            (&work_profile, "ferryx-supervisor-work"),
+            (&home_profile, "ferryx-supervisor-home"),
+        ] {
+            let text = std::fs::read_to_string(profile.memory_config_path()).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed, json!({"memory": {"agent": expected}}));
+            assert_eq!(profile.memory_name(), expected);
+        }
+        assert_eq!(
+            memory_identity_config(),
+            memory_identity_config_for(&default_bot)
+        );
+        assert_eq!(crate::supervisor::MEMORY_NAME, "ferryx-supervisor");
+        assert_eq!(
+            crate::supervisor::memory_name_for(&default_bot),
+            "ferryx-supervisor"
+        );
+        assert_eq!(
+            crate::supervisor::memory_name_for(&work_bot),
+            "ferryx-supervisor-work"
         );
     }
 }

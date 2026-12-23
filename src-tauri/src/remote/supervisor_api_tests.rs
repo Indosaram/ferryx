@@ -2036,3 +2036,492 @@ async fn a_peer_stop_on_the_holder_runs_locally_and_is_audited_under_the_caller_
     );
     gateway.stop().await;
 }
+
+#[tokio::test]
+async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let ops = ferryx_hub::supervisor_home::SupervisorId::parse("ops").unwrap();
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(
+        crate::hub_runtime::HostedBot::Bot(work),
+    ));
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(
+        &ops,
+        Some(crate::remote::protocol::SupervisorBotHolder {
+            machine_id: "mach-ops".into(),
+            label: Some("Ops Box".into()),
+            fence: 7,
+            expires_in_secs: 60,
+        }),
+    );
+
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+    let peer_token = gateway.machine_peer_token("mach-standby");
+
+    let (status, _, snap) = gateway.get("/api/v1/supervisor", &token).await;
+    assert_eq!(status, 200, "{snap}");
+    for path in [
+        "/api/v1/supervisor?supervisorId=ops",
+        "/api/v1/supervisor?supervisorId=default",
+        "/api/v1/supervisor/panel?supervisorId=ops",
+        "/api/v1/supervisor/prs?supervisorId=ops",
+        "/api/v1/supervisor/setup?supervisorId=ops",
+        "/api/v1/supervisor/conversation?projectId=p1&supervisorId=ops",
+        "/api/v1/supervisor/transcript?supervisorId=ops",
+        "/api/v1/supervisor/memory?supervisorId=ops",
+    ] {
+        let (status, _, body) = gateway.get(path, &token).await;
+        assert_eq!(status, 409, "{path}: {body}");
+        assert_eq!(
+            body["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
+            "{path}"
+        );
+        if path.contains("supervisorId=ops") {
+            assert_eq!(body["error"]["details"]["holderMachineId"], "mach-ops");
+            assert_eq!(body["error"]["details"]["holderLabel"], "Ops Box");
+        }
+    }
+
+    for (path, body) in [
+        (
+            "/api/v1/supervisor/pause",
+            r#"{"paused":true,"supervisorId":"ops"}"#,
+        ),
+        ("/api/v1/supervisor/start?supervisorId=ops", ""),
+        (
+            "/api/v1/supervisor/memory",
+            r#"{"requestId":"r1","goalId":"g1","expectedRevision":0,"action":"teach","payload":{"fact":"x"},"supervisorId":"ops"}"#,
+        ),
+        (
+            "/api/v1/supervisor/request",
+            r#"{"requestId":"r1","goalId":"g1","expectedRevision":0,"action":"pause","payload":{},"supervisorId":"default"}"#,
+        ),
+        (
+            "/api/v1/supervisor/converse",
+            r#"{"text":"hi","mentions":[],"requestId":"r1","supervisorId":"ops"}"#,
+        ),
+        ("/api/v1/supervisor/observe?supervisorId=ops", r#"{}"#),
+        (
+            "/api/v1/supervisor/lane-lifecycle?supervisorId=ops",
+            r#"{"operation":"read"}"#,
+        ),
+        ("/api/v1/supervisor/actions/1/undo?supervisorId=ops", ""),
+        ("/api/v1/supervisor/adopt-all?supervisorId=ops", ""),
+        (
+            "/api/v1/supervisor/adopt-archived?supervisorId=ops",
+            r#"{}"#,
+        ),
+        (
+            "/api/v1/supervisor/release-to?supervisorId=ops",
+            r#"{"targetMachineId":"mach-b"}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer?supervisorId=ops",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":"ops"}"#,
+        ),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &token, body).await;
+        assert_eq!(status, 409, "{path} {body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
+            "{path}"
+        );
+    }
+
+    // An explicit null and two different ids are refused outright.
+    for (path, body) in [
+        (
+            "/api/v1/supervisor/pause",
+            r#"{"paused":true,"supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/adopt-archived",
+            r#"{"supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/release-to",
+            r#"{"targetMachineId":"mach-b","supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/pause?supervisorId=work",
+            r#"{"paused":true,"supervisorId":"ops"}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":null}"#,
+        ),
+        (
+            "/api/v1/supervisor/decisions/local:s1/answer?supervisorId=work",
+            r#"{"promptId":"p1","screenRevision":"r","optionIndex":0,"supervisorId":"ops"}"#,
+        ),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &token, body).await;
+        assert_eq!(status, 400, "{path} {body}: {answer}");
+    }
+
+    for (path, body) in [
+        (PEER_READ, r#"{"view":"snapshot"}"#),
+        (PEER_READ, r#"{"view":"snapshot","supervisorId":"ops"}"#),
+        (
+            PEER_CONVERSE,
+            r#"{"text":"hi","mentions":[],"requestId":"r1","supervisorId":"ops"}"#,
+        ),
+        (PEER_CONTROL, r#"{"action":"globalPause","paused":true}"#),
+        (
+            PEER_CONTROL,
+            r#"{"action":"globalPause","paused":true,"supervisorId":"ops"}"#,
+        ),
+    ] {
+        let (status, _, answer) = gateway.post_to(path, &peer_token, body).await;
+        assert_eq!(status, 409, "{path} {body}: {answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED,
+            "{path}"
+        );
+        if body.contains(r#""ops""#) {
+            assert_eq!(answer["error"]["details"]["holderMachineId"], "mach-ops");
+            assert_eq!(answer["error"]["details"]["holderLabel"], "Ops Box");
+        }
+    }
+    let (status, _, ok_peer) = gateway
+        .post_to(
+            PEER_READ,
+            &peer_token,
+            r#"{"view":"snapshot","supervisorId":"work"}"#,
+        )
+        .await;
+    assert_eq!(status, 200, "{ok_peer}");
+
+    crate::hub_runtime::HOLDER_LOOKUP.cache_holder_for_test(&ops, None);
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_route_that_loses_its_bot_answers_not_hosted_and_a_default_host_refuses_work() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+
+    crate::hub_runtime::switch_at("admitted", bot("ops"));
+    let (status, _, lost) = gateway
+        .get("/api/v1/supervisor/setup?supervisorId=work", &token)
+        .await;
+    assert_eq!(status, 409, "{lost}");
+    assert_eq!(
+        lost["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+
+    crate::hub_runtime::set_hosted_state_for_test(Some(bot("default")));
+    let peer_token = gateway.machine_peer_token("mach-standby");
+    let (status, _, refused) = gateway
+        .post_to(
+            PEER_READ,
+            &peer_token,
+            r#"{"view":"snapshot","supervisorId":"work"}"#,
+        )
+        .await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(
+        refused["error"]["code"],
+        crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    );
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_over_http_and_to_a_peer() {
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id| {
+        crate::hub_runtime::HostedBot::Bot(
+            ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap(),
+        )
+    };
+    let prev = crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+    let peer_token = gateway.machine_peer_token("mach-standby");
+
+    for (path, peer_view) in [
+        ("/api/v1/supervisor?supervisorId=work", None),
+        ("/api/v1/supervisor/panel?supervisorId=work", None),
+        (PEER_READ, Some("snapshot")),
+        (PEER_READ, Some("panel")),
+    ] {
+        crate::hub_runtime::set_hosted_state_for_test(Some(bot("work")));
+        crate::hub_runtime::switch_at("admitted", bot("ops"));
+        let (status, _, answer) = match peer_view {
+            Some(view) => {
+                let body = format!(r#"{{"view":"{view}","supervisorId":"work"}}"#);
+                gateway.post_to(path, &peer_token, &body).await
+            }
+            None => gateway.get(path, &token).await,
+        };
+        assert_eq!(status, 409, "{path} {peer_view:?}: {answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+        );
+        assert!(
+            answer.get("hub").is_none() && answer.get("log").is_none(),
+            "{answer}"
+        );
+    }
+    crate::hub_runtime::set_hosted_state_for_test(prev);
+    gateway.stop().await;
+}
+
+const BOT_CHANGES: [&str; 6] = [
+    "/api/v1/supervisor/bots",
+    "/api/v1/supervisor/bots/unhost",
+    "/api/v1/supervisor/bots/work/rename",
+    "/api/v1/supervisor/bots/work/host",
+    "/api/v1/supervisor/bots/work/move",
+    "/api/v1/supervisor/bots/work/delete",
+];
+
+#[tokio::test]
+async fn only_an_admitted_machine_control_device_may_change_supervisor_bots() {
+    let gateway = Gateway::start().await;
+    let list = "/api/v1/supervisor/bots";
+    let (status, _, _) = gateway
+        .send(client().get(format!("http://{}{list}", gateway.addr)))
+        .await;
+    assert_eq!(status, 401, "a list without a token");
+    for path in BOT_CHANGES {
+        let (status, _, body) = gateway
+            .send(client().post(format!("http://{}{path}", gateway.addr)))
+            .await;
+        assert_eq!(status, 401, "{path} -> {body}");
+    }
+
+    let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
+    let outsider = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
+    gateway
+        .state()
+        .agent_control_policy
+        .restrict_to(["another-device"]);
+    let (status, _, body) = gateway.get(list, &mirror).await;
+    assert_eq!(status, 403, "{body}");
+    for token in [&mirror, &outsider] {
+        for path in BOT_CHANGES {
+            let (status, _, body) = gateway.post_to(path, token, "not json").await;
+            assert_eq!(status, 403, "{path} -> {body}");
+            assert_eq!(body["error"]["code"], "FORBIDDEN", "{path}");
+        }
+    }
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn the_bot_routes_answer_the_services_typed_refusals() {
+    use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let relay = TestRegistry::new(&[("default", None), ("work", Some("mach-b"))]);
+    set_test_env(Some(TestEnv {
+        home: home.path().to_owned(),
+        relay: Some(relay),
+        open: Arc::new(|_| Box::pin(async { panic!("no hub runs in this fixture") })),
+        peer: None,
+    }));
+    let gateway = Gateway::start().await;
+    let token = gateway.authorized_machine_token();
+    let bots = "/api/v1/supervisor/bots";
+
+    let (status, _, created) = gateway.post_to(bots, &token, r#"{"name": "Side"}"#).await;
+    assert_eq!(status, 200, "{created}");
+    let (status, cache, list) = gateway.get(bots, &token).await;
+    assert_eq!((status, cache.as_deref()), (200, Some("no-store")));
+    let row = |id: &str| {
+        let rows = list["bots"].as_array().unwrap();
+        rows.iter()
+            .find(|bot| bot["supervisorId"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("work")["holder"]["machineId"], "mach-b");
+    assert_eq!(row("work")["state"], "held");
+    let side = created["bot"]["supervisorId"].as_str().unwrap();
+    assert_eq!(row(side)["name"], "Side");
+
+    for (path, body, status, code) in [
+        ("", r#"{"name": "Side"}"#, 409, "SUPERVISOR_NAME_TAKEN"),
+        ("", r#"{"label": "Side"}"#, 400, "INVALID_REQUEST"),
+        ("/work/rename", "{}", 400, "INVALID_REQUEST"),
+        ("/work/move", "{}", 400, "INVALID_REQUEST"),
+        (
+            "/gone/rename",
+            r#"{"name": "x"}"#,
+            404,
+            "SUPERVISOR_UNKNOWN",
+        ),
+        ("/Not_An_Id/delete", "", 400, "SUPERVISOR_ID_INVALID"),
+        ("/work/delete", "", 409, "SUPERVISOR_HOSTED"),
+        ("/work/delete?supervisorId=side", "", 400, "INVALID_REQUEST"),
+        // This daemon runs no hub, so there is nothing to switch.
+        ("/work/host", "", 503, "SUPERVISOR_UNAVAILABLE"),
+        ("/unhost", "", 503, "SUPERVISOR_UNAVAILABLE"),
+        ("/work/release", "", 404, "NOT_FOUND"),
+    ] {
+        let (answered, _, value) = gateway
+            .post_to(&format!("{bots}{path}"), &token, body)
+            .await;
+        assert_eq!(answered, status, "{path} {body} -> {value}");
+        assert_eq!(value["error"]["code"], code, "{path} {body}");
+    }
+    set_test_env(None);
+    gateway.stop().await;
+}
+
+/// Another machine of the account may ask this one to take a bot while agent control is off, as
+/// it may ask for a release; every other change stays behind the switch.
+#[tokio::test]
+async fn a_machine_of_the_account_may_ask_only_for_a_bot_move() {
+    let gateway = Gateway::start().await;
+    let peer = gateway.machine_peer_token("mach-peer");
+    gateway.state().agent_control_policy.set_enabled(false);
+    let (status, _, body) = gateway
+        .post_to(
+            "/api/v1/supervisor/bots/work/move",
+            &peer,
+            r#"{"to": "local"}"#,
+        )
+        .await;
+    // Admitted: this fixture's daemon runs no hub to move the bot into.
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "SUPERVISOR_UNAVAILABLE");
+    for path in BOT_CHANGES
+        .into_iter()
+        .filter(|path| !path.ends_with("/move"))
+    {
+        let (status, _, body) = gateway.post_to(path, &peer, "").await;
+        assert_eq!(status, 403, "{path} -> {body}");
+    }
+    gateway.stop().await;
+}
+
+/// The machine that takes a bot after an `unhost` or a switch needs the final checkpoint this
+/// machine kept, so the checkpoint route alone still serves a bot that is not hosted here: only
+/// to a machine of the account that names it, only that bot's archive, and only while the account
+/// has the bot.
+#[tokio::test]
+async fn a_kept_checkpoint_is_served_only_to_a_machine_of_the_account_that_names_the_bot() {
+    use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
+    use crate::hub_runtime::HostedBot;
+    use crate::supervisor_checkpoint as cp;
+    let _guard = crate::hub_runtime::HOSTED_TEST_LOCK.lock().await;
+    let bot = |id: &str| ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap();
+    let previous = crate::hub_runtime::set_hosted_state_for_test(Some(HostedBot::Unhosted));
+    let home = tempfile::tempdir().unwrap();
+    let relay = TestRegistry::new(&[("default", None), ("work", None), ("ops", None)]);
+    set_test_env(Some(TestEnv {
+        home: home.path().to_owned(),
+        relay: Some(relay.clone()),
+        open: Arc::new(|_| Box::pin(async { panic!("no hub runs in this fixture") })),
+        peer: None,
+    }));
+    let gateway = Gateway::start().await;
+    let peer = gateway.machine_peer_token("mach-b");
+    let outsider = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
+    crate::remote::auth::TEST_REMOTE_DIR.with(|dir| {
+        *dir.borrow_mut() = Some(home.path().to_owned());
+    });
+    // `gone` was deleted from the account; its store is still on this machine's disk.
+    for id in ["work", "ops", "gone"] {
+        let bytes = format!("the state of {id}").into_bytes();
+        cp::CheckpointStore::new(cp::checkpoint_dir_for(&bot(id)).unwrap())
+            .save(&cp::checkpoint_id_of(&bytes), &bytes, 1, false)
+            .unwrap();
+    }
+    let read = |query: &'static str, token: &str| {
+        let request = client()
+            .get(format!(
+                "http://{}/api/v1/supervisor/checkpoint{query}",
+                gateway.addr
+            ))
+            .bearer_auth(token);
+        async move {
+            let response = request.send().await.expect("response");
+            let status = response.status().as_u16();
+            let id = response
+                .headers()
+                .get(cp::CHECKPOINT_ID_HEADER)
+                .map(|id| id.to_str().unwrap().to_owned());
+            (status, id, response.bytes().await.unwrap().to_vec())
+        }
+    };
+    let code = |body: &[u8]| {
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        body["error"]["code"].as_str().unwrap().to_owned()
+    };
+
+    for hosted in [HostedBot::Unhosted, HostedBot::Bot(bot("ops"))] {
+        crate::hub_runtime::set_hosted_state_for_test(Some(hosted));
+        let (status, id, body) = read("?supervisorId=work", &peer).await;
+        assert_eq!((status, body.as_slice()), (200, &b"the state of work"[..]));
+        assert_eq!(id, Some(cp::checkpoint_id_of(b"the state of work")));
+
+        // A device the account did not vouch for: a phone, or a machine of another account.
+        let (status, id, body) = read("?supervisorId=work", &outsider).await;
+        assert_eq!((status, id), (409, None));
+        assert_eq!(code(&body), crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+
+        for (query, status, refusal) in [
+            ("?supervisorId=gone", 404, "SUPERVISOR_UNKNOWN"),
+            ("?supervisorId=never", 404, "SUPERVISOR_UNKNOWN"),
+            ("?supervisorId=..%2Fwork", 400, "SUPERVISOR_ID_INVALID"),
+            ("?supervisorId=Work", 400, "SUPERVISOR_ID_INVALID"),
+            ("?supervisorId=", 400, "SUPERVISOR_ID_INVALID"),
+        ] {
+            let (answered, id, body) = read(query, &peer).await;
+            assert_eq!((answered, id), (status, None), "{query}");
+            assert_eq!(code(&body), refusal, "{query}");
+        }
+
+        // Every other read of that bot stays with the machine that hosts it (D18).
+        let (status, _, body) = gateway
+            .post_to(
+                PEER_READ,
+                &peer,
+                r#"{"view":"snapshot","supervisorId":"work"}"#,
+            )
+            .await;
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(
+            body["error"]["code"],
+            crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+        );
+    }
+
+    // A request that names no bot is about the hosted one.
+    let (status, _, body) = read("", &peer).await;
+    assert_eq!((status, body.as_slice()), (200, &b"the state of ops"[..]));
+
+    // Without the relay nobody can tell whether the account still has the bot.
+    relay.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, id, body) = read("?supervisorId=work", &peer).await;
+    assert_eq!((status, id), (503, None));
+    assert_eq!(code(&body), "SUPERVISOR_RELAY_UNREACHABLE");
+
+    crate::remote::auth::TEST_REMOTE_DIR.with(|dir| *dir.borrow_mut() = None);
+    set_test_env(None);
+    crate::hub_runtime::set_hosted_state_for_test(previous);
+    gateway.stop().await;
+}

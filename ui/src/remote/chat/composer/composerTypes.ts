@@ -1,6 +1,7 @@
 import type React from "react";
 import type { DesktopChatSendChoice } from "../../../lib/desktopChat";
 import type { SendMode } from "../../../lib/scopedContracts";
+import type { AttachmentRef } from "../../../lib/supervisorChatTypes";
 import type { VoiceConversationProps } from "../../../components/supervisor/VoiceConversationButton";
 import type { HeldMessage } from "../referenceQueue";
 import type { FollowUpMessage } from "../referenceFollowUp";
@@ -114,7 +115,9 @@ export interface MobileChatComposerProps {
   /** One thing the user can do about the warning (retry, reconnect), drawn beside it. */
   readonly warningAction?: { readonly label: string; readonly onAction: () => void } | null;
   /** Send the draft. `false` means the owner kept it (held, refused) and the box must not clear. */
-  readonly onSend: (text: string) => boolean | void;
+  readonly onSend: (text: string, stagedAttachments?: readonly AttachmentRef[]) => boolean | void;
+  /** True while a turn cancel request is in flight (shows spinner on Stop button). */
+  readonly stopping?: boolean;
   /**
    * Free-form voice for this conversation. Present, the composer draws a talk button beside
    * dictation and sends what was said through this same `onSend`, so a voice turn is a normal turn.
@@ -206,6 +209,7 @@ export interface MobileChatComposerProps {
   /** Override test ids when a host surface keeps an existing DOM contract. */
   readonly inputTestId?: string;
   readonly sendTestId?: string;
+  readonly stopTestId?: string;
   readonly attachTestId?: string;
   readonly fileInputTestId?: string;
 }

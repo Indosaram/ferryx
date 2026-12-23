@@ -9,16 +9,41 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 pub use ferryx_foundation::remote_paths::{
-    account_enrollment_message, canonical_auth_path, canonical_identity_dir, canonical_remote_dir,
-    enrollment_code_hash, is_valid_public_key, load_or_generate_machine_identity,
-    lock_private_json, resolve_canonical_remote_dir, sign_account_enrollment, sign_challenge,
-    sign_control_challenge, sign_message, validate_machine_grant, verify_account_enrollment,
-    verify_control_challenge, verify_machine_signature, verify_message, write_private_json,
-    write_private_json_locked, DeviceAccessScope, DeviceInfo, DevicePermission, InvalidAttachKey,
-    MachineGrantError, MachineIdentity, PairingWindowStatus, PrivateJsonLock, SshLoginGrant,
-    ACCOUNT_ENROLL_DOMAIN, DEVICE_IDLE_EXPIRY_SECS, TOKEN_ABSOLUTE_LIFETIME_SECS,
-    TOKEN_ROTATION_WINDOW_SECS,
+    account_enrollment_message, enrollment_code_hash, is_valid_public_key,
+    load_or_generate_machine_identity, lock_private_json, resolve_canonical_remote_dir,
+    sign_account_enrollment, sign_challenge, sign_control_challenge, sign_message,
+    validate_machine_grant, verify_account_enrollment, verify_control_challenge,
+    verify_machine_signature, verify_message, write_private_json, write_private_json_locked,
+    DeviceAccessScope, DeviceInfo, DevicePermission, InvalidAttachKey, MachineGrantError,
+    MachineIdentity, PairingWindowStatus, PrivateJsonLock, SshLoginGrant, ACCOUNT_ENROLL_DOMAIN,
+    DEVICE_IDLE_EXPIRY_SECS, TOKEN_ABSOLUTE_LIFETIME_SECS, TOKEN_ROTATION_WINDOW_SECS,
 };
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces the remote-state directory on the current test thread.
+    pub(crate) static TEST_REMOTE_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The one directory holding this machine's remote identity.
+pub(crate) fn canonical_identity_dir() -> Result<PathBuf, String> {
+    canonical_remote_dir().ok_or_else(|| "Cannot resolve machine identity directory".to_string())
+}
+
+/// Shared `<data>/remote` resolution used by every remote-state path.
+pub(crate) fn canonical_remote_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_REMOTE_DIR.with(|dir| dir.borrow().clone()) {
+        return Some(dir);
+    }
+    ferryx_foundation::remote_paths::canonical_remote_dir()
+}
+
+/// The pairing auth store, resolved through the same directory as the identity.
+pub(crate) fn canonical_auth_path() -> Option<PathBuf> {
+    canonical_remote_dir().map(|base| base.join("remote-auth.json"))
+}
 
 const PAIRING_EXPIRY: Duration = Duration::from_secs(60);
 

@@ -580,6 +580,18 @@ pub struct SupervisorLeaseTransfer {
     /// Stand-down deadline of the grant (request send time + TTL - margin), wall clock in
     /// milliseconds since the Unix epoch. Predecessor and successor share the machine's clock.
     pub deadline_unix_ms: u64,
+    /// The supervisor bot the lease is for. A record written before bots existed parses as
+    /// [`ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID`]; a successor hosting another bot
+    /// ignores the transfer.
+    #[serde(
+        default = "default_supervisor_id",
+        deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id"
+    )]
+    pub supervisor_id: String,
+}
+
+fn default_supervisor_id() -> String {
+    ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID.to_owned()
 }
 
 pub struct HandoverInventories {
@@ -1841,7 +1853,8 @@ mod tests {
             Some(SupervisorLeaseTransfer {
                 machine_id: "rec-a".into(),
                 fence: 7,
-                deadline_unix_ms: 42
+                deadline_unix_ms: 42,
+                supervisor_id: "default".into(),
             })
         );
     }
@@ -2033,6 +2046,51 @@ mod tests {
                     prop_assert_eq!(tx.frame_receipt_ledger().next_expected_sequence(), next_seq);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn supervisor_lease_transfer_enforces_one_supervisor_id_wire_rule() {
+        let absent: SupervisorLeaseTransfer = serde_json::from_value(serde_json::json!({
+            "machineId": "mach-a",
+            "fence": 3,
+            "deadlineUnixMs": 9999
+        }))
+        .unwrap();
+        assert_eq!(absent.supervisor_id, "default");
+
+        let work: SupervisorLeaseTransfer = serde_json::from_value(serde_json::json!({
+            "machineId": "mach-a",
+            "fence": 3,
+            "deadlineUnixMs": 9999,
+            "supervisorId": "work"
+        }))
+        .unwrap();
+        assert_eq!(work.supervisor_id, "work");
+
+        let overlong = "a".repeat(33);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
+        ] {
+            let payload = serde_json::json!({
+                "machineId": "mach-a",
+                "fence": 3,
+                "deadlineUnixMs": 9999,
+                "supervisorId": bad
+            });
+            assert!(
+                serde_json::from_value::<SupervisorLeaseTransfer>(payload).is_err(),
+                "SupervisorLeaseTransfer must refuse supervisorId {bad}"
+            );
         }
     }
 }

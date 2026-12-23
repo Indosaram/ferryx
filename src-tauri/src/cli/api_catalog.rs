@@ -139,6 +139,8 @@ macro_rules! sub {
 }
 
 const JSON: Flag = switch!("--json");
+const BOT: Flag = value!("--bot");
+const BOT_ID: Arg = arg!("id", "bot-id");
 const HOST: Flag = value!("--host");
 const REQUEST_ID: Flag = value!("--request-id");
 const SESSION: Arg = arg!("session", "session-id");
@@ -231,24 +233,25 @@ pub const CATALOG: &[Command] = &[
     },
     Command {
         name: "supervisor",
-        summary: "Manage supervisor goals, project setup, work dispatch and the supervisor engine",
+        summary: "Manage supervisor goals, bots, project setup, work dispatch and the supervisor engine",
         output: "json",
         subcommands: &[
             sub!(
                 "goal set",
                 &[LANE],
-                &[value!("--requirement"), value!("--requirements-json"), value!("--mode"), value!("--turn-limit"), JSON],
+                &[BOT, value!("--requirement"), value!("--requirements-json"), value!("--mode"), value!("--turn-limit"), JSON],
             ),
-            sub!("goal show", &[LANE], &[JSON]),
-            sub!("goal mode", &[LANE, arg!("mode", "off|supervised|full")], &[JSON]),
-            sub!("goal approve", &[LANE], &[JSON]),
-            sub!("goal discard", &[LANE], &[JSON]),
-            sub!("goal accept-revision", &[REVISION_ID], &[JSON]),
-            sub!("goal reject-revision", &[REVISION_ID], &[JSON]),
+            sub!("goal show", &[LANE], &[BOT, JSON]),
+            sub!("goal mode", &[LANE, arg!("mode", "off|supervised|full")], &[BOT, JSON]),
+            sub!("goal approve", &[LANE], &[BOT, JSON]),
+            sub!("goal discard", &[LANE], &[BOT, JSON]),
+            sub!("goal accept-revision", &[REVISION_ID], &[BOT, JSON]),
+            sub!("goal reject-revision", &[REVISION_ID], &[BOT, JSON]),
             sub!(
                 "setup",
                 &[],
                 &[
+                    BOT,
                     required!("--owner"),
                     required!("--project"),
                     required!("--repo-identity"),
@@ -258,11 +261,19 @@ pub const CATALOG: &[Command] = &[
                     JSON,
                 ],
             ),
-            sub!("submit", &[], &[required!("--request-file"), HOST, value!("--session"), JSON]),
-            sub!("dispatch status", &[], &[required!("--goal"), JSON]),
-            sub!("request", &[], &[required!("--json")]),
-            sub!("engine status", &[], &[JSON]),
-            sub!("engine assess", &[], &[value!("--prompt"), value!("--goal"), JSON]),
+            sub!("submit", &[], &[BOT, required!("--request-file"), HOST, value!("--session"), JSON]),
+            sub!("dispatch status", &[], &[BOT, required!("--goal"), JSON]),
+            sub!("request", &[], &[BOT, required!("--json")]),
+            sub!("bots list", &[], &[JSON]),
+            sub!("bots create", &[arg!("name", "string")], &[JSON]),
+            sub!("bots rename", &[BOT_ID, arg!("name", "string")], &[JSON]),
+            sub!("bots host", &[BOT_ID], &[JSON]),
+            sub!("bots unhost", &[], &[JSON]),
+            sub!("bots move", &[BOT_ID], &[required!("--to"), JSON]),
+            sub!("bots delete", &[BOT_ID], &[JSON]),
+            sub!("bots sync-group", &[arg!("group", "bot-id|none")], &[JSON]),
+            sub!("engine status", &[], &[BOT, JSON]),
+            sub!("engine assess", &[], &[BOT, value!("--prompt"), value!("--goal"), JSON]),
         ],
         exit_codes: DAEMON_JSON_EXIT_CODES,
     },
@@ -274,16 +285,16 @@ pub const CATALOG: &[Command] = &[
             sub!(
                 "migrate",
                 &[],
-                &[value!("--from-omo"), value!("--cwd"), value!("--imported-from"), switch!("--dry-run")],
+                &[BOT, value!("--from-omo"), value!("--cwd"), value!("--imported-from"), switch!("--dry-run")],
             ),
-            sub!("stop", &[], &[]),
-            sub!("start", &[], &[]),
-            sub!("status", &[], &[switch!("--check")]),
-            sub!("env import", &[], &[value!("--from-plist")]),
-            sub!("env keys", &[], &[]),
-            sub!("cron list", &[], &[]),
-            sub!("cron model", &[arg!("job-id", "string"), opt_arg!("model", "provider/model")], &[switch!("--clear")]),
-            sub!("cron approve-rerun", &[arg!("problem-id", "integer")], &[]),
+            sub!("stop", &[], &[BOT]),
+            sub!("start", &[], &[BOT]),
+            sub!("status", &[], &[BOT, switch!("--check")]),
+            sub!("env import", &[], &[BOT, value!("--from-plist")]),
+            sub!("env keys", &[], &[BOT]),
+            sub!("cron list", &[], &[BOT]),
+            sub!("cron model", &[arg!("job-id", "string"), opt_arg!("model", "provider/model")], &[BOT, switch!("--clear")]),
+            sub!("cron approve-rerun", &[arg!("problem-id", "integer")], &[BOT]),
         ],
         exit_codes: &[("0", "ok"), ("1", "failure or unhealthy status"), ("2", "usage error")],
     },
@@ -291,7 +302,7 @@ pub const CATALOG: &[Command] = &[
         name: "mcp",
         summary: "Serve the Ferryx MCP server over stdio",
         output: "mcp-stdio",
-        subcommands: &[sub!("", &[], &[])],
+        subcommands: &[sub!("", &[], &[BOT])],
         exit_codes: &[("0", "server exited"), ("1", "startup failure")],
     },
     Command {
@@ -792,6 +803,7 @@ pub const CATALOG: &[Command] = &[
                 "settings",
                 &[],
                 &[
+                    BOT,
                     value!("--enabled"),
                     value!("--brief"),
                     value!("--brief-time"),
@@ -801,10 +813,10 @@ pub const CATALOG: &[Command] = &[
                     value!("--phrase")
                 ]
             ),
-            sub!("jobs", &[], &[switch!("--all")]),
-            sub!("cancel", &[arg!("id", "job-id")], &[]),
-            sub!("approve", &[arg!("id", "proposal-id")], &[]),
-            sub!("decline", &[arg!("id", "proposal-id")], &[]),
+            sub!("jobs", &[], &[BOT, switch!("--all")]),
+            sub!("cancel", &[arg!("id", "job-id")], &[BOT]),
+            sub!("approve", &[arg!("id", "proposal-id")], &[BOT]),
+            sub!("decline", &[arg!("id", "proposal-id")], &[BOT]),
         ],
         exit_codes: &[("0", "ok"), ("1", "secretary error"), ("2", "usage error")],
     },

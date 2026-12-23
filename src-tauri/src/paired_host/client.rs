@@ -175,10 +175,18 @@ pub enum Operation {
         document_generation: Option<String>,
     },
     /// A new supervisor lease holder raises the host's fence for its account
-    /// (`POST supervisor/fence`, `supervisorFenceV1`).
+    /// (`POST supervisor/fence`, `supervisorFenceV1`). `supervisor_id` names a bot other than
+    /// `default` and is sent only to a `supervisorBotsV1` host; an older host is refused
+    /// `SUPERVISOR_PEER_TOO_OLD` before anything is sent.
     SupervisorFence {
         account: String,
         fence: u64,
+        #[serde(
+            default,
+            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        supervisor_id: Option<String>,
     },
     /// One supervisor request envelope for the machine holding the supervisor lease
     /// (`POST supervisor/request`), sent by a standby on behalf of its owner's CLI or MCP.
@@ -201,22 +209,30 @@ pub enum Operation {
     /// End-to-end only, like the other two peer operations.
     SupervisorRead {
         request: crate::daemon::protocol::SupervisorReadAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One owner message from a standby desktop's composer for the holder's supervisor
     /// (`POST supervisor/peer/converse`): `{text, mentions, requestId, questionId}`.
     SupervisorConverse {
         input: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One panel control from a standby desktop run on the holder
     /// (`POST supervisor/peer/control`): a tagged `action` such as `setPaused` or `handOver`.
     SupervisorControl {
         action: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One supervisor chat op from a standby for the holder's hub
     /// (`POST supervisor/peer/chat`, `supervisorChatPeerV1`, end-to-end only): a tagged
     /// `ferryx_hub::supervisor_chat::ops::ChatOp`.
     SupervisorPeerChat {
         op: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One synced-memory exchange round (`POST supervisor/peer/memory-sync`,
     /// `supervisorMemorySyncV1`, end-to-end only): a `ferryx_hub::sync::MemoryExchangeRequest`.
@@ -595,6 +611,12 @@ struct Route {
     query: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     capability: Option<&'static str>,
+    /// `supervisorBotsV1` when the body names a supervisor bot other than `default`: a host
+    /// without it is refused `SUPERVISOR_PEER_TOO_OLD` before anything is sent (D21).
+    bots_capability: Option<&'static str>,
+    /// Bot id to serialize on `"supervisorId"` when the peer advertises `supervisorBotsV1` (D20),
+    /// or strip when the peer lacks it.
+    bot_wire_id: Option<String>,
     request_id: Option<String>,
     response_limit: usize,
     /// Safe to resend over the relay after a direct transport loss.
@@ -666,6 +688,8 @@ impl Operation {
             query: vec![],
             body: None,
             capability: None,
+            bots_capability: None,
+            bot_wire_id: None,
             request_id: None,
             response_limit: m::MACHINE_JSON_MAX_BYTES,
             idempotent: true,
@@ -957,9 +981,13 @@ impl Operation {
                 path = "capabilities";
                 r.capability = Some(crate::remote::ssh_server::SSH_CAPABILITY);
             }
-            Self::SupervisorFence { .. } => {
+            Self::SupervisorFence { supervisor_id, .. } => {
                 path = "supervisor/fence";
                 r.capability = Some(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+                if supervisor_id.is_some() {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                }
             }
             Self::VaultLeaseRequest { .. } => {
                 path = "vault/lease";
@@ -1212,21 +1240,116 @@ impl Operation {
                 );
             }
             Self::SupervisorRequest { envelope: body }
-            | Self::SupervisorObserve { observation: body }
-            | Self::SupervisorConverse { input: body }
-            | Self::SupervisorControl { action: body }
-            | Self::SupervisorPeerChat { op: body }
-            | Self::SupervisorPeerMemorySync { exchange: body } => {
+            | Self::SupervisorObserve { observation: body } => {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
+                if let Some(bot) = body
+                    .get("supervisorId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|bot| !bot.is_empty())
+                {
+                    if bot != "default" {
+                        r.bots_capability =
+                            Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    }
+                    r.bot_wire_id = Some(bot.to_owned());
+                }
             }
-            Self::SupervisorRead { request } => {
+            Self::SupervisorPeerMemorySync { exchange: body } => {
                 r.method = Method::POST;
+                // A non-default bot exchange must never reach an older peer that would ignore
+                // `supervisorId` and merge rows into its `default` store (D20/D8). Absent means
+                // `default`; explicit JSON `null`, non-strings, malformed, and over-long ids are
+                // refused before sending.
+                if !body.is_object() {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                match body.get("supervisorId") {
+                    None => {}
+                    Some(serde_json::Value::String(raw)) => {
+                        let bot = ferryx_hub::supervisor_home::SupervisorId::parse(raw)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                        r.bot_wire_id = Some(raw.clone());
+                        if !bot.is_default() {
+                            r.bots_capability =
+                                Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                        }
+                    }
+                    Some(_) => return Err(ClientError::local("INVALID_REQUEST")),
+                }
                 r.body = Some(
-                    serde_json::to_vec(request)
+                    serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::SupervisorConverse {
+                input: body,
+                supervisor_id,
+            }
+            | Self::SupervisorControl {
+                action: body,
+                supervisor_id,
+            }
+            | Self::SupervisorPeerChat {
+                op: body,
+                supervisor_id,
+            } => {
+                r.method = Method::POST;
+                let effective = supervisor_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        body.get("supervisorId")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(bot) = effective.filter(|bot| *bot != "default") {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    let mut owned = body.clone();
+                    if let Some(obj) = owned.as_object_mut() {
+                        obj.insert("supervisorId".to_owned(), serde_json::json!(bot));
+                    }
+                    r.body = Some(
+                        serde_json::to_vec(&owned)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    );
+                } else {
+                    r.body = Some(
+                        serde_json::to_vec(body)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    );
+                }
+                r.bot_wire_id = Some(effective.unwrap_or("default").to_owned());
+            }
+            Self::SupervisorRead {
+                request,
+                supervisor_id,
+            } => {
+                r.method = Method::POST;
+                let mut value = serde_json::to_value(request)
+                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                if let Some(bot) = supervisor_id
+                    .as_deref()
+                    .filter(|bot| !bot.is_empty() && *bot != "default")
+                {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("supervisorId".to_owned(), serde_json::json!(bot));
+                    }
+                }
+                r.body = Some(
+                    serde_json::to_vec(&value)
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+                r.bot_wire_id = Some(
+                    supervisor_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_owned(),
                 );
             }
             Self::LaneLifecycle { operation, body } => {
@@ -1267,6 +1390,13 @@ impl Operation {
                     serde_json::to_vec(&agent_control_body(op, fence.as_ref()))
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
+                if fence
+                    .as_ref()
+                    .is_some_and(|fence| fence.peer_supervisor_id().is_some())
+                {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                }
             }
             Self::VaultLeaseRequest { request } => {
                 r.method = Method::POST;
@@ -1275,11 +1405,18 @@ impl Operation {
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
-            Self::SupervisorFence { account, fence } => {
+            Self::SupervisorFence {
+                account,
+                fence,
+                supervisor_id,
+            } => {
                 r.method = Method::POST;
+                let mut body = serde_json::json!({ "account": account, "fence": fence });
+                if let Some(supervisor_id) = supervisor_id {
+                    body["supervisorId"] = serde_json::json!(supervisor_id);
+                }
                 r.body = Some(
-                    serde_json::to_vec(&serde_json::json!({ "account": account, "fence": fence }))
-                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
             _ => {}
@@ -1488,6 +1625,56 @@ fn blocking_dialog_type(bytes: &[u8]) -> Option<&'static str> {
     ["alert", "confirm", "prompt", "beforeunload"]
         .into_iter()
         .find(|known| *known == kind)
+}
+
+/// D20: serialize `supervisorId` (including `default`) to every `supervisorBotsV1` peer, and
+/// omit it only when the peer lacks `supervisorBotsV1`.
+fn stamp_bot_id(
+    route: &mut Route,
+    peer_tells_bots_apart: bool,
+) -> std::result::Result<(), ClientError> {
+    let Some(bot_id) = route.bot_wire_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(raw) = route.body.take() else {
+        return Ok(());
+    };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        route.body = Some(raw);
+        return Ok(());
+    };
+    if let Some(obj) = value.as_object_mut() {
+        if peer_tells_bots_apart {
+            obj.insert("supervisorId".to_owned(), serde_json::json!(bot_id));
+        } else {
+            obj.remove("supervisorId");
+        }
+    }
+    route.body =
+        Some(serde_json::to_vec(&value).map_err(|_| ClientError::local("INVALID_REQUEST"))?);
+    Ok(())
+}
+
+/// A peer without `supervisorAgentMemorySyncV1` gets exactly the memory exchange it knows.
+fn strip_agent_memory(
+    route: &mut Route,
+    operation: &Operation,
+    peer_syncs_agents: bool,
+) -> std::result::Result<(), ClientError> {
+    if peer_syncs_agents || !matches!(operation, Operation::SupervisorPeerMemorySync { .. }) {
+        return Ok(());
+    }
+    let Some(raw) = &route.body else {
+        return Ok(());
+    };
+    let mut exchange: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+    if let Some(fields) = exchange.as_object_mut() {
+        fields.remove("agentMemory");
+    }
+    route.body =
+        Some(serde_json::to_vec(&exchange).map_err(|_| ClientError::local("INVALID_REQUEST"))?);
+    Ok(())
 }
 
 pub(crate) fn map_operation_http_error(
@@ -1903,6 +2090,8 @@ impl MachineClient {
             query: vec![],
             body: Some(b"{}".to_vec()),
             capability: None,
+            bots_capability: None,
+            bot_wire_id: None,
             request_id: None,
             response_limit: REMOTE_DESKTOP_PAIR_MAX_BYTES,
             // The host creates or returns the same record for this device.
@@ -3260,7 +3449,7 @@ impl MachineClient {
         let request: OperationRequest = decode(
             &serde_json::to_vec(&request).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
         )?;
-        let route = request.operation.route()?;
+        let mut route = request.operation.route()?;
         let (host, lease) = service
             .capture_operation(request.host_id.clone(), request.generation)
             .await?;
@@ -3342,11 +3531,18 @@ impl MachineClient {
             false
         };
         if let Some(missing) = route
-            .capability
+            .bots_capability
             .into_iter()
+            .chain(route.capability)
             .chain(additional_capability)
             .find(|c| !satisfies_capability(c))
         {
+            // A bot other than `default` is never fenced on a host that cannot tell bots apart.
+            if Some(missing) == route.bots_capability {
+                return Err(ClientError::local(
+                    crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+                ));
+            }
             // An old peer without sealed remote leases gets the plan's stable code, before any
             // lease payload is built or sent.
             if missing == crate::vault::VAULT_REMOTE_LEASE_CAPABILITY {
@@ -3356,6 +3552,17 @@ impl MachineClient {
             }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
         }
+        stamp_bot_id(
+            &mut route,
+            satisfies_capability(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY),
+        )?;
+        strip_agent_memory(
+            &mut route,
+            &request.operation,
+            satisfies_capability(
+                crate::remote::server::supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY,
+            ),
+        )?;
         let bytes = if matches!(request.operation, Operation::Capabilities) {
             serde_json::to_vec(&caps).expect("caps")
         } else {
@@ -3911,6 +4118,9 @@ fn agent_control_body(
     if let (Some(fence), Some(fields)) = (fence, body.as_object_mut()) {
         fields.insert("supervisorFence".into(), serde_json::json!(fence.fence));
         fields.insert("supervisorAccount".into(), serde_json::json!(fence.account));
+        if let Some(supervisor_id) = fence.peer_supervisor_id() {
+            fields.insert("supervisorId".into(), serde_json::json!(supervisor_id));
+        }
     }
     body
 }

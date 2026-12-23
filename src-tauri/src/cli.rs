@@ -19,6 +19,7 @@ pub mod direct;
 pub mod direct_trust;
 pub mod join_link;
 pub mod run_window;
+pub mod supervisor_bots;
 pub mod supervisor_dispatch;
 pub mod supervisor_engine;
 pub mod supervisor_goal;
@@ -7241,6 +7242,9 @@ pub fn run_daemon_headless(
     // Before any thread exists: keeps NOTIFY_SOCKET away from every PTY child.
     #[cfg(unix)]
     crate::daemon::supervisor_linux::capture_notify_socket();
+    // The bot the shell that started this daemon worked with is not the choice of every pane and
+    // hub child: without it their commands use the hosted bot.
+    std::env::remove_var(supervisor_bots::BOT_ENV);
     #[cfg(target_os = "linux")]
     let supervisor_unavailable = crate::daemon::supervisor_linux::availability().clone();
     let rt = daemon_runtime()?;

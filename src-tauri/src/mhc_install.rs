@@ -12,8 +12,8 @@
 //! Everything is downloaded and unpacked in `<root>/.staging-<triple>-<pid>-<uuid>` under the
 //! cross-process lock `<root>/.install.lock`, and the finished `<triple>/{mhc,bun,fetch.json}` is
 //! swapped into place (old one renamed aside, new one renamed in), so a failed, cut-off or
-//! cancelled install leaves no partial runtime behind. `<root>` is `<home>/.ferryx/hub/runtime/mhc`
-//! ([`ferryx_hub::meta::supervisor::installed_mhc_dir`]); the layout and `fetch.json` stamp are
+//! cancelled install leaves no partial runtime behind. `<root>` is `runtime/mhc` in the default
+//! bot's home ([`ferryx_hub::meta::supervisor::installed_mhc_dir`]); the layout and `fetch.json` stamp are
 //! the bundle's, so the hub resolves it with the same `bundled_mhc_in`/`bundled_bun_dir`.
 
 use std::collections::BTreeMap;

@@ -52,7 +52,7 @@ impl Relay {
     }
 
     fn row(&self) -> crate::account::store::SupervisorLeaseRecord {
-        lease::current_in(self.dir.path(), USER)
+        lease::current_in(self.dir.path(), USER, lease::DEFAULT_SUPERVISOR_ID)
             .unwrap()
             .expect("a lease row")
     }
@@ -63,14 +63,24 @@ impl Relay {
         checkpoint: Option<&str>,
         force: bool,
     ) -> Result<u64, lease::LeaseError> {
-        self.tx(|tx, now| lease::acquire(tx, USER, machine, now, checkpoint, force))
-            .map(|row| row.fence)
+        self.tx(|tx, now| {
+            lease::acquire(
+                tx,
+                USER,
+                lease::DEFAULT_SUPERVISOR_ID,
+                machine,
+                now,
+                checkpoint,
+                force,
+            )
+        })
+        .map(|row| row.fence)
     }
 
     /// The relay's query answer, as `query_outcome` + `describe_lease` give it.
     fn query(&self, machine: &str) -> SupervisorLeaseAck {
         let now = *self.now.lock();
-        let row = lease::current_in(self.dir.path(), USER).unwrap();
+        let row = lease::current_in(self.dir.path(), USER, lease::DEFAULT_SUPERVISOR_ID).unwrap();
         let epoch = lease::lease_read(self.dir.path(), lease::relay_epoch).unwrap();
         let (outcome, reason) = match &row {
             Some(row) if !row.released && now < row.expires_at + lease::GRACE_SECS => {
@@ -162,7 +172,18 @@ impl MoveLease for Lease<'_> {
             return false;
         };
         self.relay
-            .tx(|tx, now| lease::release_to(tx, USER, self.me, fence, now, checkpoint, previous))
+            .tx(|tx, now| {
+                lease::release_to(
+                    tx,
+                    USER,
+                    lease::DEFAULT_SUPERVISOR_ID,
+                    self.me,
+                    fence,
+                    now,
+                    checkpoint,
+                    previous,
+                )
+            })
             .unwrap()
     }
 }
@@ -200,7 +221,16 @@ impl MovePeer for Holder<'_> {
         let released = self
             .relay
             .tx(|tx, now| {
-                lease::release_to(tx, USER, A, self.fence, now, Some(id.as_str()), target)
+                lease::release_to(
+                    tx,
+                    USER,
+                    lease::DEFAULT_SUPERVISOR_ID,
+                    A,
+                    self.fence,
+                    now,
+                    Some(id.as_str()),
+                    target,
+                )
             })
             .unwrap();
         assert!(released);
@@ -345,7 +375,8 @@ async fn a_move_with_a_live_holder_transfers_the_checkpoint_and_the_lease() {
     assert_eq!(*lease.acquires.lock(), vec![false], "never forced");
     assert!(lease.hand_backs.lock().is_empty());
     // The old holder is a standby now: its renew is refused.
-    let renew = relay.tx(|tx, now| lease::renew(tx, USER, A, fence, now, None));
+    let renew = relay
+        .tx(|tx, now| lease::renew(tx, USER, lease::DEFAULT_SUPERVISOR_ID, A, fence, now, None));
     assert_eq!(renew.unwrap_err(), lease::LeaseError::NotHolder);
     assert_eq!(relay.query(A).outcome, SupervisorLeaseOutcome::Refused);
 }
@@ -386,7 +417,7 @@ async fn a_checkpoint_the_target_would_refuse_is_refused_before_the_holder_relea
     assert_eq!((row.holder_machine_id.as_str(), row.fence), (A, fence));
     assert!(
         relay
-            .tx(|tx, now| lease::renew(tx, USER, A, fence, now, None))
+            .tx(|tx, now| lease::renew(tx, USER, lease::DEFAULT_SUPERVISOR_ID, A, fence, now, None))
             .is_ok(),
         "A still holds"
     );
@@ -678,13 +709,25 @@ async fn a_move_release_from_an_older_relay_epoch_is_imported_as_a_restore() {
     let (holder, lease) = (holder(&relay, fence, true), lease(&relay, &state));
     let id = holder.newest();
     assert!(relay
-        .tx(|tx, now| lease::release_to(tx, USER, A, fence, now, Some(id.as_str()), B))
+        .tx(|tx, now| lease::release_to(
+            tx,
+            USER,
+            lease::DEFAULT_SUPERVISOR_ID,
+            A,
+            fence,
+            now,
+            Some(id.as_str()),
+            B
+        ))
         .unwrap());
     relay.tx(|tx, _| lease::bump_relay_epoch(tx)).unwrap();
     assert_eq!(
         relay.query(B).released,
-        Some(crate::remote::protocol::SupervisorLeaseReleased::default()),
-        "no move target is reported from an older epoch"
+        Some(crate::remote::protocol::SupervisorLeaseReleased {
+            final_checkpoint: Some(false),
+            ..Default::default()
+        }),
+        "neither a move target nor a final checkpoint is reported from an older epoch"
     );
 
     let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_010)
@@ -707,7 +750,18 @@ fn a_running_move_reservation_blocks_auto_promotion_of_every_other_machine() {
     let relay = Relay::new();
     let fence = relay.acquire(A, None, false).unwrap();
     relay
-        .tx(|tx, now| lease::release_to(tx, USER, A, fence, now, None, B))
+        .tx(|tx, now| {
+            lease::release_to(
+                tx,
+                USER,
+                lease::DEFAULT_SUPERVISOR_ID,
+                A,
+                fence,
+                now,
+                None,
+                B,
+            )
+        })
         .unwrap();
     let state = CheckpointState::default();
 
@@ -794,7 +848,7 @@ async fn a_clean_stop_publishes_the_final_checkpoint_before_it_releases() {
     let outcome = publish_then_release(
         move || async move {
             steps.lock().push("publish");
-            Ok("final".to_owned())
+            Ok(Some("final".to_owned()))
         },
         move || async move {
             steps.lock().push("release");
@@ -805,18 +859,21 @@ async fn a_clean_stop_publishes_the_final_checkpoint_before_it_releases() {
     assert_eq!(
         outcome,
         CleanStop::Released {
-            checkpoint: "final".into()
+            checkpoint: Some("final".into())
         }
     );
     assert_eq!(*log.lock(), vec!["publish", "release"]);
 
     // The relay did not release: reported, not hidden.
-    let outcome =
-        publish_then_release(|| async { Ok("final".to_owned()) }, || async { false }).await;
+    let outcome = publish_then_release(
+        || async { Ok(Some("final".to_owned())) },
+        || async { false },
+    )
+    .await;
     assert_eq!(
         outcome,
         CleanStop::NotReleased {
-            checkpoint: "final".into()
+            checkpoint: Some("final".into())
         }
     );
 }
@@ -970,4 +1027,160 @@ fn a_corrupt_index_prunes_orphaned_archives_on_the_next_save() {
     let index: Vec<StoredCheckpoint> =
         serde_json::from_slice(&std::fs::read(store.dir.join(INDEX_FILE)).unwrap()).unwrap();
     assert_eq!(index, vec![fresh]);
+}
+
+/// A's clean stop: it publishes `last` after its hub ended and releases recording it.
+fn stopped_with(relay: &Relay, last: &[u8]) -> u64 {
+    let id = checkpoint_id_of(last);
+    let fence = relay.acquire(A, None, false).unwrap();
+    assert!(relay
+        .tx(|tx, now| lease::release(
+            tx,
+            USER,
+            lease::DEFAULT_SUPERVISOR_ID,
+            A,
+            fence,
+            now,
+            Some(id.as_str())
+        ))
+        .unwrap());
+    fence
+}
+
+/// Todo 7: the owner stopped the hub on A, so its bot has no holder and the lease records A's
+/// final checkpoint, naming an `omo` conversation. Moving the bot to B continues that state; it
+/// was refused as if it went back to an older one.
+#[tokio::test]
+async fn a_bot_whose_holder_stopped_cleanly_moves_with_its_final_checkpoint() {
+    let relay = Relay::new();
+    let fence = stopped_with(&relay, b"final");
+    let (_dir, store) = store();
+    let state = CheckpointState::default();
+    let importer = Importer {
+        refuse_restore: true,
+        ..Default::default()
+    };
+    let (holder, lease) = (holder(&relay, fence, true), lease(&relay, &state));
+    *holder.archive.lock() = b"final".to_vec();
+
+    let moved = move_here(&lease, &holder, &importer, &store, &state, false, 1_010).await;
+
+    assert_eq!(moved, Ok(true));
+    assert_eq!(
+        *importer.imported.lock(),
+        vec![(
+            store.path_of(&checkpoint_id_of(b"final")),
+            ImportKind::Handoff
+        )]
+    );
+    let row = relay.row();
+    assert_eq!((row.holder_machine_id.as_str(), row.fence), (B, fence + 1));
+}
+
+/// A lapsed holder reported `synced` and may have run on: B neither imports it over the refusal
+/// nor takes the lease, and says which machine to start.
+#[tokio::test]
+async fn a_move_of_a_lapsed_bot_is_still_a_restore_and_names_the_machine_to_start() {
+    let relay = Relay::new();
+    let fence = expired_with(&relay, b"synced");
+    let (_dir, store) = store();
+    let state = CheckpointState::default();
+    state.set_local(Some(
+        store
+            .save(&checkpoint_id_of(b"synced"), b"synced", 1_100, true)
+            .unwrap(),
+    ));
+    let importer = Importer {
+        refuse_restore: true,
+        ..Default::default()
+    };
+    let (holder, lease) = (holder(&relay, fence, false), lease(&relay, &state));
+
+    let error = move_here(&lease, &holder, &importer, &store, &state, false, 1_200)
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.code,
+        ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED
+    );
+    assert!(error.message.contains("Laptop mach-a"), "{}", error.message);
+    assert!(importer.imported.lock().is_empty());
+    assert!(lease.acquires.lock().is_empty());
+    assert_eq!(relay.row().holder_machine_id, A);
+}
+
+/// Only a release that recorded the checkpoint itself says it is final: not one that recorded
+/// none in the second of the holder's last report, nor the holder's removal from the account.
+#[test]
+fn only_a_release_that_recorded_its_checkpoint_is_final() {
+    let told = |relay: &Relay| relay.query(B).released.unwrap().records_final_state();
+    let last = checkpoint_id_of(b"last");
+
+    let relay = Relay::new();
+    stopped_with(&relay, b"last");
+    assert_eq!(told(&relay), Some(true));
+
+    let relay = Relay::new();
+    let fence = relay.acquire(A, Some(last.as_str()), false).unwrap();
+    relay
+        .tx(|tx, now| {
+            let renewed = lease::renew(
+                tx,
+                USER,
+                lease::DEFAULT_SUPERVISOR_ID,
+                A,
+                fence,
+                now,
+                Some(last.as_str()),
+            )?;
+            assert_eq!(renewed.checkpoint_at, Some(now));
+            lease::release(tx, USER, lease::DEFAULT_SUPERVISOR_ID, A, fence, now, None)
+        })
+        .unwrap();
+    assert_eq!(relay.row().checkpoint_id.as_deref(), Some(last.as_str()));
+    assert_eq!(told(&relay), Some(false));
+
+    // A standby that finds such a row free takes it as a restore; from a relay that does not say
+    // (`None`), a plain release still counts as the clean stop it always was there.
+    for (says, kind) in [
+        (Some(true), ImportKind::Handoff),
+        (Some(false), ImportKind::Restore),
+        (None, ImportKind::Handoff),
+    ] {
+        let state = CheckpointState::default();
+        state.set_local(Some(StoredCheckpoint {
+            id: last.clone(),
+            at: 1,
+            pulled: true,
+        }));
+        let mut ack = relay.query(B);
+        ack.released.as_mut().unwrap().final_checkpoint = says;
+        state.note_query(&ack, B);
+        state.note_granted(Some(last.as_str()), false, Some(fence + 1));
+        assert_eq!(
+            state.pending_import(),
+            Some((last.clone(), kind)),
+            "{says:?}"
+        );
+    }
+}
+
+/// A takeover without the recorded state stays visible while this machine renews its lease, and the
+/// next takeover starts clean.
+#[test]
+fn a_takeover_without_the_recorded_state_is_told_until_the_next_one() {
+    let state = CheckpointState::default();
+    state.note_granted(None, false, Some(1));
+    state.note_import_refused(MoveError::new(409, "REFUSED", "too old"), true);
+    state.note_granted(None, true, Some(1));
+    let problem = state.status(0).takeover_problem.expect("still told");
+    assert_eq!(problem.code, "REFUSED");
+    assert!(
+        problem.message.contains("own older copy"),
+        "{}",
+        problem.message
+    );
+    state.note_granted(None, false, Some(2));
+    assert_eq!(state.status(0).takeover_problem, None);
 }

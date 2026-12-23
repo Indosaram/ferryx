@@ -28,15 +28,19 @@
 //! time out after 30 seconds and sessions after their kind's lifetime.
 
 use crate::account::store::SupervisorLeaseRecord;
+use crate::account::supervisor_bots::{self as bots, BotError};
 use crate::account::supervisor_lease::{self as lease, LeaseError};
 use crate::remote::auth::{verify_control_challenge, write_private_json};
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
     ControlChallenge, PairingState, RegisterPairingPin, RegisterPairingPinAck, SocketTicketRequest,
-    SocketTicketResponse, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
+    SocketTicketResponse, SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete,
+    SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
+    SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
-    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY,
-    SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
+    SupervisorTokenClaim, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
+    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY,
+    SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
 };
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
@@ -584,6 +588,13 @@ enum ControlRequest {
     SupervisorLeaseRenew(SupervisorLeaseRenew),
     SupervisorLeaseRelease(SupervisorLeaseRelease),
     SupervisorLeaseQuery(SupervisorLeaseQuery),
+    // Supervisor bot registry requests (`supervisorLeaseV2`), authenticated the same way.
+    SupervisorBotList(SupervisorBotList),
+    SupervisorBotCreate(SupervisorBotCreate),
+    SupervisorBotRename(SupervisorBotRename),
+    SupervisorBotDelete(SupervisorBotDelete),
+    SupervisorHolderLookup(SupervisorHolderLookup),
+    SupervisorTokenClaim(SupervisorTokenClaim),
 }
 
 struct RegisteredPairing {
@@ -1019,25 +1030,31 @@ fn lease_quarantine_end(started_at: u64) -> u64 {
 /// days still counts; a relay restart forgets every contact until each machine speaks again.
 pub const LEASE_CONTACT_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Machines that spoke `supervisorLeaseV1` to this relay, keyed by account and relay machine
-/// id, with the relay-clock time of their last enrolled lease request. In memory only.
+/// Machines that spoke the lease protocol to this relay, keyed by account, supervisor bot and
+/// relay machine id, with the relay-clock time of their last enrolled lease request for that
+/// bot. In memory only.
 #[derive(Default)]
-struct LeaseContacts(Mutex<HashMap<(String, String), u64>>);
+struct LeaseContacts(Mutex<HashMap<(String, String, String), u64>>);
 
 impl LeaseContacts {
-    /// Records `machine_id`'s request at `now` and returns the account's machines seen within
-    /// [`LEASE_CONTACT_WINDOW_SECS`], sorted; contacts past the window are dropped.
-    fn note(&self, user_id: &str, machine_id: &str, now: u64) -> Vec<String> {
+    /// Records `machine_id`'s lease request for bot `supervisor_id` at `now` and returns the
+    /// machines seen for that bot of the account within [`LEASE_CONTACT_WINDOW_SECS`], sorted;
+    /// contacts past the window are dropped.
+    fn note(&self, user_id: &str, supervisor_id: &str, machine_id: &str, now: u64) -> Vec<String> {
         let mut contacts = self.0.lock();
         contacts.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
         let seen = contacts
-            .entry((user_id.to_owned(), machine_id.to_owned()))
+            .entry((
+                user_id.to_owned(),
+                supervisor_id.to_owned(),
+                machine_id.to_owned(),
+            ))
             .or_insert(now);
         *seen = (*seen).max(now);
         let mut machines: Vec<String> = contacts
             .keys()
-            .filter(|(user, _)| user == user_id)
-            .map(|(_, machine)| machine.clone())
+            .filter(|(user, bot, _)| user == user_id && bot == supervisor_id)
+            .map(|(_, _, machine)| machine.clone())
             .collect();
         machines.sort();
         machines
@@ -1244,10 +1261,15 @@ fn primary_lease_step(
 ) -> Result<SupervisorLeaseAck, LeaseError> {
     let epoch = lease::relay_epoch(conn)?;
     let user_id = lease_owner(conn, machine_id, public_key)?;
-    let previous = lease::current(conn, &user_id)?;
+    let supervisor = request.supervisor_id();
+    // An unknown or deleted bot is refused before anything is recorded for it.
+    if !bots::is_live(conn, &user_id, supervisor)? {
+        return Err(LeaseError::UnknownSupervisor);
+    }
+    let previous = lease::current(conn, &user_id, supervisor)?;
     let base = SupervisorLeaseAck {
         account_machine_count: Some(account_machine_count(conn, &user_id)?),
-        lease_capable_machines: Some(contacts.note(&user_id, machine_id, now)),
+        lease_capable_machines: Some(contacts.note(&user_id, supervisor, machine_id, now)),
         ..lease_ack(
             request.request_id().to_string(),
             SupervisorLeaseOutcome::Refused,
@@ -1283,6 +1305,7 @@ fn primary_lease_step(
             match lease::acquire(
                 conn,
                 &user_id,
+                supervisor,
                 machine_id,
                 now,
                 acquire.checkpoint_id.as_deref(),
@@ -1328,6 +1351,7 @@ fn primary_lease_step(
             match lease::renew(
                 conn,
                 &user_id,
+                supervisor,
                 machine_id,
                 renew.fence,
                 now,
@@ -1358,18 +1382,27 @@ fn primary_lease_step(
                 Some(target) => lease::release_to(
                     conn,
                     &user_id,
+                    supervisor,
                     machine_id,
                     release.fence,
                     now,
                     checkpoint,
                     target,
                 )?,
-                None => lease::release(conn, &user_id, machine_id, release.fence, now, checkpoint)?,
+                None => lease::release(
+                    conn,
+                    &user_id,
+                    supervisor,
+                    machine_id,
+                    release.fence,
+                    now,
+                    checkpoint,
+                )?,
             };
             if !released {
                 return refuse(LeaseError::NotHolder.code());
             }
-            let row = lease::current(conn, &user_id)?;
+            let row = lease::current(conn, &user_id, supervisor)?;
             let ack = SupervisorLeaseAck {
                 outcome: SupervisorLeaseOutcome::Released,
                 ..base.clone()
@@ -1391,6 +1424,7 @@ fn primary_lease_step(
                     lease::no_holder_span(
                         conn,
                         &user_id,
+                        supervisor,
                         previous.as_ref(),
                         now,
                         query.no_holder_reported.then_some(machine_id),
@@ -1406,6 +1440,22 @@ fn primary_lease_step(
             describe_lease(conn, &user_id, ack, previous.as_ref(), quarantined, now)
         }
     }
+}
+
+/// The lease capabilities an account-enabled relay advertises for the store in `dir`:
+/// `supervisorLeaseV1` always, and `supervisorLeaseV2` only when the store has the bot
+/// registry. A read-only replica that predates schema v9 knows bot `default` only, and a client
+/// that believed it served bots would read every other bot as deleted.
+fn supervisor_lease_capabilities(dir: &std::path::Path) -> Vec<String> {
+    let mut capabilities = vec![SUPERVISOR_LEASE_CAPABILITY.to_string()];
+    match lease::lease_read(dir, |conn| bots::registry_exists(conn)) {
+        Ok(true) => capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string()),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, "supervisor bot registry check failed; not advertising v2")
+        }
+    }
+    capabilities
 }
 
 /// Advances the supervisor lease epoch of the account store in `dir` and returns the new epoch.
@@ -1437,6 +1487,12 @@ impl RelayState {
                 lease::LEASE_UNSUPPORTED,
             );
         };
+        if !bots::is_valid_supervisor_id(request.supervisor_id()) {
+            return lease_reason(
+                lease_ack(request_id, SupervisorLeaseOutcome::Refused),
+                BotError::InvalidId.code(),
+            );
+        }
         let public_key = self
             .inner
             .machine_public_keys
@@ -1470,6 +1526,59 @@ impl RelayState {
             })
         };
         result.unwrap_or_else(|error| lease_error_ack(request_id, &error))
+    }
+
+    /// Answers one supervisor bot registry request from the control socket of `machine_id`,
+    /// authenticated like a lease request. A list or holder lookup is a read and works on a
+    /// read-only standby; every change needs the writable primary.
+    fn answer_supervisor_bot(
+        &self,
+        machine_id: &str,
+        request: &SupervisorBotRequest,
+        now: u64,
+    ) -> SupervisorBotAck {
+        let request_id = request.request_id().to_string();
+        let Some(account) = self.account_state() else {
+            return bot_reason(
+                bot_ack(request_id, SupervisorBotOutcome::Unavailable),
+                lease::LEASE_UNSUPPORTED,
+            );
+        };
+        let public_key = self
+            .inner
+            .machine_public_keys
+            .lock()
+            .get(machine_id)
+            .cloned();
+        let Some(public_key) = public_key else {
+            return bot_reason(
+                bot_ack(request_id, SupervisorBotOutcome::Refused),
+                LeaseError::NotEnrolled.code(),
+            );
+        };
+        // A read-only relay still lists; the machine reports what it hosts again next session.
+        let read = match request {
+            SupervisorBotRequest::SupervisorBotList(list) => {
+                list.hosting.is_none() || account.is_read_only()
+            }
+            SupervisorBotRequest::SupervisorHolderLookup(_) => true,
+            _ => false,
+        };
+        let result = if read {
+            lease::lease_read(&account.data_dir, |conn| {
+                supervisor_bot_step(conn, machine_id, &public_key, request, true, now)
+            })
+        } else if account.is_read_only() {
+            return bot_reason(
+                bot_ack(request_id, SupervisorBotOutcome::Unavailable),
+                LEASE_READ_ONLY,
+            );
+        } else {
+            lease::lease_transaction(&account.data_dir, |tx| {
+                supervisor_bot_step(tx, machine_id, &public_key, request, false, now)
+            })
+        };
+        result.unwrap_or_else(|error| bot_error_ack(request_id, &error))
     }
 }
 
@@ -1512,10 +1621,14 @@ fn answer_standby_lease(
     lease::lease_read(dir, |conn| {
         let epoch = lease::relay_epoch(conn)?;
         let user_id = lease_owner(conn, machine_id, public_key)?;
-        let row = lease::current(conn, &user_id)?;
+        let supervisor = request.supervisor_id();
+        if !bots::is_live(conn, &user_id, supervisor)? {
+            return Err(LeaseError::UnknownSupervisor);
+        }
+        let row = lease::current(conn, &user_id, supervisor)?;
         let base = SupervisorLeaseAck {
             account_machine_count: Some(account_machine_count(conn, &user_id)?),
-            lease_capable_machines: Some(contacts.note(&user_id, machine_id, now)),
+            lease_capable_machines: Some(contacts.note(&user_id, supervisor, machine_id, now)),
             ..lease_ack(request_id, SupervisorLeaseOutcome::Refused)
         };
         match request {
@@ -1548,7 +1661,9 @@ fn answer_standby_lease(
                 let (outcome, code) = query_outcome(machine_id, row.as_ref(), None, epoch, now);
                 // A read-only replica reports the span as replicated and records no reporter.
                 let no_holder = (outcome == SupervisorLeaseOutcome::Released)
-                    .then(|| lease::no_holder_span(conn, &user_id, row.as_ref(), now, None))
+                    .then(|| {
+                        lease::no_holder_span(conn, &user_id, supervisor, row.as_ref(), now, None)
+                    })
                     .transpose()?;
                 let ack = SupervisorLeaseAck {
                     outcome,
@@ -1584,6 +1699,179 @@ async fn send_supervisor_lease_ack(
                 lease_ack(request_id, SupervisorLeaseOutcome::Unavailable),
                 LeaseError::Store(String::new()).code(),
             )
+        }
+    };
+    let Ok(payload) = serde_json::to_string(&ack) else {
+        return true;
+    };
+    matches!(
+        timeout(TRANSFER_TIMEOUT, socket.send(Message::Text(payload.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+fn bot_ack(request_id: String, outcome: SupervisorBotOutcome) -> SupervisorBotAck {
+    SupervisorBotAck {
+        request_id,
+        outcome,
+        bots: None,
+        bot: None,
+        reason_code: None,
+        conflict: None,
+        claim_revision: None,
+    }
+}
+
+fn bot_reason(ack: SupervisorBotAck, code: &str) -> SupervisorBotAck {
+    SupervisorBotAck {
+        reason_code: Some(code.to_string()),
+        ..ack
+    }
+}
+
+fn bot_error_ack(request_id: String, error: &BotError) -> SupervisorBotAck {
+    let (outcome, code) = match error {
+        BotError::Unsupported => (SupervisorBotOutcome::Unavailable, error.code()),
+        // The standby marker appeared between the read-only check and the write.
+        BotError::Store(message) if message.starts_with(LEASE_READ_ONLY) => {
+            (SupervisorBotOutcome::Unavailable, LEASE_READ_ONLY)
+        }
+        BotError::Store(_) => {
+            tracing::warn!(%error, "supervisor bot store error");
+            (SupervisorBotOutcome::Unavailable, error.code())
+        }
+        _ => (SupervisorBotOutcome::Refused, error.code()),
+    };
+    let conflict = match error {
+        BotError::TokenInUse(conflict) => Some(conflict.clone()),
+        _ => None,
+    };
+    SupervisorBotAck {
+        conflict,
+        ..bot_reason(bot_ack(request_id, outcome), code)
+    }
+}
+
+/// Answers one bot registry request for the account of the socket's machine on `conn` (the
+/// lease transaction for a change, a plain read connection for a list or holder lookup). Never
+/// records a lease contact: a holder lookup is not a lease request.
+fn supervisor_bot_step(
+    conn: &rusqlite::Connection,
+    machine_id: &str,
+    public_key: &str,
+    request: &SupervisorBotRequest,
+    read: bool,
+    now: u64,
+) -> Result<SupervisorBotAck, BotError> {
+    let ok = bot_ack(request.request_id().to_string(), SupervisorBotOutcome::Ok);
+    let user_id = match lease_owner(conn, machine_id, public_key) {
+        Ok(user_id) => user_id,
+        Err(error @ LeaseError::NotEnrolled) => {
+            return Ok(bot_reason(
+                SupervisorBotAck {
+                    outcome: SupervisorBotOutcome::Refused,
+                    ..ok
+                },
+                error.code(),
+            ))
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(match request {
+        SupervisorBotRequest::SupervisorBotList(list) => {
+            if let Some(hosting) = list.hosting.as_deref().filter(|_| !read) {
+                let bot = Some(hosting).filter(|bot| !bot.is_empty());
+                bots::record_hosting(conn, &user_id, machine_id, bot)?;
+            }
+            SupervisorBotAck {
+                bots: Some(bots::list(conn, &user_id, now)?),
+                ..ok
+            }
+        }
+        SupervisorBotRequest::SupervisorBotCreate(create) => {
+            let created = bots::create(conn, &user_id, &create.name, now)?;
+            SupervisorBotAck {
+                bot: Some(bots::holder_lookup(
+                    conn,
+                    &user_id,
+                    &created.supervisor_id,
+                    now,
+                )?),
+                ..ok
+            }
+        }
+        SupervisorBotRequest::SupervisorBotRename(rename) => {
+            bots::rename(conn, &user_id, &rename.supervisor_id, &rename.name, now)?;
+            SupervisorBotAck {
+                bot: Some(bots::holder_lookup(
+                    conn,
+                    &user_id,
+                    &rename.supervisor_id,
+                    now,
+                )?),
+                ..ok
+            }
+        }
+        SupervisorBotRequest::SupervisorBotDelete(delete) => {
+            bots::delete(conn, &user_id, &delete.supervisor_id, now)?;
+            ok
+        }
+        SupervisorBotRequest::SupervisorHolderLookup(lookup) => SupervisorBotAck {
+            bot: Some(bots::holder_lookup(
+                conn,
+                &user_id,
+                &lookup.supervisor_id,
+                now,
+            )?),
+            ..ok
+        },
+        SupervisorBotRequest::SupervisorTokenClaim(claim) => {
+            let revision = bots::claim_tokens(
+                conn,
+                &user_id,
+                &claim.supervisor_id,
+                &claim.fingerprints,
+                now,
+            )?;
+            if claim.replace {
+                bots::release_other_tokens(
+                    conn,
+                    &user_id,
+                    &claim.supervisor_id,
+                    &claim.fingerprints,
+                    machine_id,
+                    claim.release_before_revision,
+                    now,
+                )?;
+            }
+            SupervisorBotAck {
+                claim_revision: Some(revision),
+                ..ok
+            }
+        }
+    })
+}
+
+/// Answers a bot registry request off the async runtime and sends the ack; `false` ends the
+/// socket.
+async fn send_supervisor_bot_ack(
+    socket: &mut WebSocket,
+    state: &RelayState,
+    machine_id: &str,
+    request: SupervisorBotRequest,
+) -> bool {
+    let request_id = request.request_id().to_string();
+    let bot_state = state.clone();
+    let machine = machine_id.to_string();
+    let ack = match crate::ipc::run_blocking(move || {
+        Ok(bot_state.answer_supervisor_bot(&machine, &request, current_time_secs()))
+    })
+    .await
+    {
+        Ok(ack) => ack,
+        Err(error) => {
+            tracing::warn!(%error, "supervisor bot request failed");
+            bot_error_ack(request_id, &BotError::Store(String::new()))
         }
     };
     let Ok(payload) = serde_json::to_string(&ack) else {
@@ -4043,9 +4331,19 @@ async fn host_http_handler(
 /// image, so its paths get the bound derived from the frozen attachment limit; a supervisor chat
 /// send carries its images base64 too, so it gets the hub's send-turn bound. Only routes
 /// allowed_http_route has already admitted reach here.
+/// Large body bound for staging a supervisor chat attachment through the relay (base64 + envelope headroom).
+const SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX: usize = 16 * 1024 * 1024;
+
+/// Is this forwarded request a supervisor chat attachment stage upload?
+fn supervisor_chat_attachment_upload(method: &Method, route: &str) -> bool {
+    *method == Method::POST && route == "supervisor/chat/attachments"
+}
+
 fn forwarded_body_limit(method: &Method, route: &str, uri_path: &str) -> usize {
     if reference_chat_http_path(route) {
         REFERENCE_CHAT_RELAY_BODY_MAX
+    } else if supervisor_chat_attachment_upload(method, route) {
+        SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX
     } else if voice_http_path(route) {
         VOICE_RELAY_BODY_MAX
     } else if supervisor_chat_turn(method, uri_path) {
@@ -4191,6 +4489,7 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["supervisor", "peer", "control"]),
     ("POST", &["supervisor", "peer", "chat"]),
     ("POST", &["supervisor", "peer", "memory-sync"]),
+    ("POST", &["supervisor", "peer", "chat-attachment"]),
     ("POST", &["workspace", "worktree-file-read"]),
 ];
 
@@ -4305,6 +4604,10 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // Supervisor view. The lane key rides in the pause body, never in the path.
             | ("GET", ["supervisor"])
             | ("POST", ["supervisor", "pause" | "start"])
+            // Supervisor bot management (plan per-supervisor-lease D22).
+            | ("GET" | "POST", ["supervisor", "bots"])
+            | ("POST", ["supervisor", "bots", "unhost"])
+            | ("POST", ["supervisor", "bots", _, "rename" | "host" | "move" | "delete"])
             // Unified supervisor API (todo 13). The machine authorizes the device and derives
             // the actor; the relay only admits the route shape.
             | ("POST", ["supervisor", "request"])
@@ -4316,9 +4619,11 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // authorizes the device and maps each route to one chat op; harness writes and the
             // hub's `/sync/*` merges have no device route. The two `supervisor/peer/*` chat
             // routes stay end-to-end only (E2E_ONLY_ROUTES).
+            | ("POST", ["supervisor", "chat", "attachments"])
             | ("GET" | "POST", ["supervisor", "chat", "threads"])
             | ("GET", ["supervisor", "chat", "threads", _])
             | ("POST", ["supervisor", "chat", "threads", _, "children" | "turns"])
+            | ("POST", ["supervisor", "chat", "threads", _, "turns", _, "cancel"])
             | ("GET", ["supervisor", "chat", "threads", _, "events"])
             | ("GET", ["supervisor", "chat", "outbox"])
             | ("DELETE", ["supervisor", "chat", "outbox", _])
@@ -4494,7 +4799,30 @@ pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(),
         ["reference-chat", _, "files"] => reference_chat_read_fields,
         ["reference-chat", _, "files", _] => reference_chat_read_fields,
         ["agent-control", "events"] => &["after", "instance"],
-        ["supervisor", "conversation"] => &["projectId", "after"],
+        ["supervisor", "conversation"] => &["projectId", "after", "supervisorId"],
+        ["supervisor", "transcript"] => &["cursor", "supervisorId"],
+        ["supervisor", "chat", "threads"] => &[
+            "projectBinding",
+            "parentThreadId",
+            "topLevelOnly",
+            "limit",
+            "supervisorId",
+        ],
+        ["supervisor", "chat", "threads", _, "events"] => {
+            &["sinceRevision", "limit", "supervisorId"]
+        }
+        ["supervisor", "runtime-stamps"] => &["threadId", "limit", "supervisorId"],
+        ["supervisor", "memories"] => &[
+            "scope",
+            "projectBinding",
+            "threadId",
+            "q",
+            "sinceRevision",
+            "includeDeleted",
+            "limit",
+            "supervisorId",
+        ],
+        ["supervisor", ..] => &["supervisorId"],
         ["agent-control", "sessions", _, "wait"] => {
             &["until", "after", "instance", "timeoutMs", "revision"]
         }
@@ -6505,10 +6833,13 @@ async fn authenticate_control_socket(
         audience: Some(state.inner.control_audience.clone()),
         // Only an account-enabled relay can answer lease requests; without account state a
         // daemon keeps today's single-machine behavior.
-        capabilities: if state.account_state().is_some() {
-            vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]
-        } else {
-            Vec::new()
+        capabilities: match state.account_state() {
+            Some(account) => crate::ipc::run_blocking(move || {
+                Ok(supervisor_lease_capabilities(&account.data_dir))
+            })
+            .await
+            .unwrap_or_else(|_| vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]),
+            None => Vec::new(),
         },
     };
     // Set false when a refusal is not the caller's credential (billing, suspension, disk).
@@ -6874,6 +7205,42 @@ async fn handle_control_socket(
                             Ok(ControlRequest::SupervisorLeaseQuery(request)) => {
                                 if !send_supervisor_lease_ack(&mut socket, &state, &machine_token, SupervisorLeaseRequest::SupervisorLeaseQuery(request)).await {
                                     tracing::warn!("relay supervisor lease acknowledgment failed");
+                                    break;
+                                }
+                            }
+                            Ok(ControlRequest::SupervisorBotList(request)) => {
+                                if !send_supervisor_bot_ack(&mut socket, &state, &machine_token, SupervisorBotRequest::SupervisorBotList(request)).await {
+                                    tracing::warn!("relay supervisor bot acknowledgment failed");
+                                    break;
+                                }
+                            }
+                            Ok(ControlRequest::SupervisorBotCreate(request)) => {
+                                if !send_supervisor_bot_ack(&mut socket, &state, &machine_token, SupervisorBotRequest::SupervisorBotCreate(request)).await {
+                                    tracing::warn!("relay supervisor bot acknowledgment failed");
+                                    break;
+                                }
+                            }
+                            Ok(ControlRequest::SupervisorBotRename(request)) => {
+                                if !send_supervisor_bot_ack(&mut socket, &state, &machine_token, SupervisorBotRequest::SupervisorBotRename(request)).await {
+                                    tracing::warn!("relay supervisor bot acknowledgment failed");
+                                    break;
+                                }
+                            }
+                            Ok(ControlRequest::SupervisorBotDelete(request)) => {
+                                if !send_supervisor_bot_ack(&mut socket, &state, &machine_token, SupervisorBotRequest::SupervisorBotDelete(request)).await {
+                                    tracing::warn!("relay supervisor bot acknowledgment failed");
+                                    break;
+                                }
+                            }
+                            Ok(ControlRequest::SupervisorHolderLookup(request)) => {
+                                if !send_supervisor_bot_ack(&mut socket, &state, &machine_token, SupervisorBotRequest::SupervisorHolderLookup(request)).await {
+                                    tracing::warn!("relay supervisor bot acknowledgment failed");
+                                    break;
+                                }
+                            }
+                            Ok(ControlRequest::SupervisorTokenClaim(request)) => {
+                                if !send_supervisor_bot_ack(&mut socket, &state, &machine_token, SupervisorBotRequest::SupervisorTokenClaim(request)).await {
+                                    tracing::warn!("relay supervisor bot acknowledgment failed");
                                     break;
                                 }
                             }
@@ -7280,7 +7647,7 @@ async fn pump_relay_direction(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // `FERRYX_DOWNLOADS_DIR` is process-global and the harness runs tests in parallel
     // threads, so every test that sets it must hold this guard for the whole body.
     static DOWNLOAD_DIR_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -7669,7 +8036,7 @@ mod tests {
 
     #[test]
     fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 30);
+        assert_eq!(E2E_ONLY_ROUTES.len(), 31);
         test_agent_history_search_denied_on_plaintext_relay();
         for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
@@ -7708,7 +8075,11 @@ mod tests {
 
     #[test]
     fn test_supervisor_chat_peer_routes_are_e2e_only_and_device_routes_are_exact() {
-        for path in ["supervisor/peer/chat", "supervisor/peer/memory-sync"] {
+        for path in [
+            "supervisor/peer/chat",
+            "supervisor/peer/memory-sync",
+            "supervisor/peer/chat-attachment",
+        ] {
             assert!(
                 E2E_ONLY_ROUTES
                     .iter()
@@ -7718,12 +8089,17 @@ mod tests {
             assert!(!allowed_http_route(&Method::POST, path), "{path}");
         }
         for (method, path) in [
+            (Method::POST, "supervisor/chat/attachments"),
             (Method::GET, "supervisor/chat/threads"),
             (Method::POST, "supervisor/chat/threads"),
             (Method::GET, "supervisor/chat/threads/thr-1"),
             (Method::POST, "supervisor/chat/threads/thr-1/children"),
             (Method::GET, "supervisor/chat/threads/thr-1/events"),
             (Method::POST, "supervisor/chat/threads/thr-1/turns"),
+            (
+                Method::POST,
+                "supervisor/chat/threads/thr-1/turns/req-1/cancel",
+            ),
             (Method::GET, "supervisor/chat/outbox"),
             (Method::DELETE, "supervisor/chat/outbox/req-1"),
             (Method::GET, "supervisor/harnesses"),
@@ -7781,6 +8157,15 @@ mod tests {
         assert_eq!(limit(Method::GET, turns), 64 * 1024);
         assert_eq!(limit(Method::POST, "supervisor/chat/threads"), 64 * 1024);
         assert_eq!(limit(Method::POST, "supervisor/peer/chat"), 64 * 1024);
+        assert_eq!(
+            limit(Method::POST, "supervisor/chat/attachments"),
+            SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX
+        );
+        assert!(SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX >= 15 * 1024 * 1024);
+        assert_eq!(
+            limit(Method::GET, "supervisor/chat/attachments"),
+            64 * 1024
+        );
         assert_eq!(
             limit(Method::POST, "reference-chat/sess-1/submit"),
             REFERENCE_CHAT_RELAY_BODY_MAX
@@ -8411,6 +8796,26 @@ mod tests {
             &Method::GET,
             "/api/v1/sessions/host:pane-1/stop"
         ));
+        // Supervisor bot management: each verb as POST only, the list as GET.
+        assert!(allowed_http_route(&Method::GET, "supervisor/bots"));
+        for route in [
+            "supervisor/bots",
+            "supervisor/bots/unhost",
+            "supervisor/bots/work/rename",
+            "supervisor/bots/work/host",
+            "supervisor/bots/work/move",
+            "supervisor/bots/work/delete",
+        ] {
+            assert!(allowed_http_route(&Method::POST, route), "POST {route}");
+            assert!(!allowed_http_route(&Method::DELETE, route), "{route}");
+        }
+        for route in ["supervisor/bots/work", "supervisor/bots/work/release"] {
+            assert!(!allowed_http_route(&Method::POST, route), "POST {route}");
+        }
+        assert!(!allowed_http_route(
+            &Method::GET,
+            "supervisor/bots/work/host"
+        ));
         assert!(allowed_http_route(&Method::POST, "supervisor/start"));
         assert!(allowed_http_route(&Method::POST, "supervisor/request"));
         assert!(allowed_http_route(&Method::GET, "supervisor/conversation"));
@@ -8427,6 +8832,29 @@ mod tests {
         assert!(
             validate_http_query("supervisor/conversation", Some("projectId=p&after=3")).is_ok()
         );
+        assert!(validate_http_query(
+            "supervisor/conversation",
+            Some("projectId=p&after=3&supervisorId=work")
+        )
+        .is_ok());
+        for path in [
+            "supervisor",
+            "supervisor/panel",
+            "supervisor/prs",
+            "supervisor/setup",
+            "supervisor/memory",
+            "supervisor/request",
+            "supervisor/chat/threads",
+            "supervisor/chat/threads/t1/events",
+            "supervisor/runtime-stamps",
+            "supervisor/memories",
+            "supervisor/transcript",
+        ] {
+            assert!(
+                validate_http_query(path, Some("supervisorId=work")).is_ok(),
+                "{path} must allow ?supervisorId="
+            );
+        }
         assert!(validate_http_query("supervisor/conversation", Some("actor=x")).is_err());
         assert!(validate_http_query("supervisor/request", Some("actor=x")).is_err());
         for (method, path) in [
@@ -18417,9 +18845,138 @@ mod tests {
         (state, account)
     }
 
+    /// How the answer to a lease release goes missing.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum ReleaseFault {
+        /// The relay recorded it; the answer is lost.
+        AnswerLost,
+        /// Nothing arrives and the call does not end.
+        Unanswered,
+    }
+
+    /// One machine's control session with a real relay over a real account store.
+    pub(crate) struct RelayMachine {
+        state: RelayState,
+        pub(crate) machine: &'static str,
+        /// How far the relay's clock is ahead of the real one for this machine's requests.
+        pub(crate) ahead: std::sync::atomic::AtomicU64,
+        /// The relay records the next report that this machine hosts this bot, and its answer is
+        /// lost. Other reports are answered: the machine sends them whenever it likes.
+        pub(crate) lose_report_answer: Mutex<Option<String>>,
+        /// While set, no request reaches the relay.
+        pub(crate) down: std::sync::atomic::AtomicBool,
+        pub(crate) release_fault: Mutex<Option<ReleaseFault>>,
+        /// Every lease release the relay answered.
+        pub(crate) released: Mutex<Vec<SupervisorLeaseRelease>>,
+        /// What the machine told the relay it hosts, each sent once the relay recorded it.
+        hosting: tokio::sync::watch::Sender<Vec<String>>,
+        capability: tokio::sync::watch::Sender<Option<bool>>,
+    }
+
+    impl RelayMachine {
+        /// Two machines of one account on one relay.
+        pub(crate) fn pair(tmp: &std::path::Path) -> [Arc<Self>; 2] {
+            let (state, _account) = lease_relay(tmp);
+            ["owned-machine", "second-machine"].map(|machine| {
+                Arc::new(Self {
+                    state: state.clone(),
+                    machine,
+                    ahead: Default::default(),
+                    lose_report_answer: Default::default(),
+                    down: Default::default(),
+                    release_fault: Default::default(),
+                    released: Default::default(),
+                    hosting: tokio::sync::watch::channel(Vec::new()).0,
+                    capability: tokio::sync::watch::channel(Some(true)).0,
+                })
+            })
+        }
+
+        pub(crate) fn hosting(&self) -> tokio::sync::watch::Receiver<Vec<String>> {
+            self.hosting.subscribe()
+        }
+
+        /// Closes this machine's relay session, or opens one.
+        pub(crate) fn connect(&self, connected: bool) {
+            self.down.store(!connected, Ordering::SeqCst);
+            self.capability.send_replace(connected.then_some(true));
+        }
+
+        fn now(&self) -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + self.ahead.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::daemon::supervisor_lease_client::LeaseTransport for RelayMachine {
+        fn subscribe_capability(&self) -> tokio::sync::watch::Receiver<Option<bool>> {
+            self.capability.subscribe()
+        }
+
+        fn bots_capable(&self) -> bool {
+            true
+        }
+
+        async fn call(
+            &self,
+            request: SupervisorLeaseRequest,
+        ) -> Result<SupervisorLeaseAck, crate::remote::relay_client::LeaseCallError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(crate::remote::relay_client::LeaseCallError::NotConnected);
+            }
+            let fault = matches!(request, SupervisorLeaseRequest::SupervisorLeaseRelease(_))
+                .then(|| *self.release_fault.lock())
+                .flatten();
+            if fault == Some(ReleaseFault::Unanswered) {
+                std::future::pending::<()>().await;
+            }
+            let ack = self
+                .state
+                .answer_supervisor_lease(self.machine, &request, self.now());
+            if let SupervisorLeaseRequest::SupervisorLeaseRelease(release) = request {
+                self.released.lock().push(release);
+            }
+            if fault == Some(ReleaseFault::AnswerLost) {
+                return Err(crate::remote::relay_client::LeaseCallError::Timeout);
+            }
+            Ok(ack)
+        }
+
+        async fn bot_call(
+            &self,
+            request: SupervisorBotRequest,
+        ) -> Result<SupervisorBotAck, crate::remote::relay_client::LeaseCallError> {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(crate::remote::relay_client::LeaseCallError::NotConnected);
+            }
+            let ack = self
+                .state
+                .answer_supervisor_bot(self.machine, &request, self.now());
+            if let SupervisorBotRequest::SupervisorBotList(list) = request {
+                if let Some(hosting) = list.hosting {
+                    let lost = self
+                        .lose_report_answer
+                        .lock()
+                        .take_if(|bot| *bot == hosting)
+                        .is_some();
+                    self.hosting.send_modify(|sent| sent.push(hosting));
+                    if lost {
+                        return Err(crate::remote::relay_client::LeaseCallError::Timeout);
+                    }
+                }
+            }
+            Ok(ack)
+        }
+    }
+
     fn acquire_req(checkpoint: Option<&str>, force: bool) -> SupervisorLeaseRequest {
         SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
             request_id: "acquire".into(),
+            supervisor_id: None,
             checkpoint_id: checkpoint.map(str::to_string),
             force,
         })
@@ -18428,6 +18985,7 @@ mod tests {
     fn renew_req(fence: u64) -> SupervisorLeaseRequest {
         SupervisorLeaseRequest::SupervisorLeaseRenew(SupervisorLeaseRenew {
             request_id: "renew".into(),
+            supervisor_id: None,
             fence,
             checkpoint_id: None,
         })
@@ -18440,6 +18998,7 @@ mod tests {
     ) -> SupervisorLeaseRequest {
         SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
             request_id: "release".into(),
+            supervisor_id: None,
             fence,
             checkpoint_id: checkpoint.map(str::to_string),
             reserved_for: reserved_for.map(str::to_string),
@@ -18449,6 +19008,7 @@ mod tests {
     fn query_req() -> SupervisorLeaseRequest {
         SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
             request_id: "query".into(),
+            supervisor_id: None,
             no_holder_reported: false,
         })
     }
@@ -18457,7 +19017,8 @@ mod tests {
         account: &crate::account::service::AccountState,
         user_id: &str,
     ) -> Option<SupervisorLeaseRecord> {
-        lease::current_in(&account.data_dir, user_id).expect("read lease row")
+        lease::current_in(&account.data_dir, user_id, lease::DEFAULT_SUPERVISOR_ID)
+            .expect("read lease row")
     }
 
     fn set_standby(account: &crate::account::service::AccountState, on: bool) {
@@ -18504,6 +19065,435 @@ mod tests {
             ),
             Ok(ControlRequest::SupervisorLeaseQuery(_))
         ));
+    }
+
+    fn create_bot_req(name: &str) -> SupervisorBotRequest {
+        SupervisorBotRequest::SupervisorBotCreate(SupervisorBotCreate {
+            request_id: "create".into(),
+            name: name.into(),
+        })
+    }
+
+    fn lookup_req(supervisor_id: &str) -> SupervisorBotRequest {
+        SupervisorBotRequest::SupervisorHolderLookup(SupervisorHolderLookup {
+            request_id: "lookup".into(),
+            supervisor_id: supervisor_id.into(),
+        })
+    }
+
+    fn acquire_bot_req(supervisor_id: &str) -> SupervisorLeaseRequest {
+        SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
+            request_id: "acquire".into(),
+            supervisor_id: Some(supervisor_id.into()),
+            checkpoint_id: None,
+            force: false,
+        })
+    }
+
+    fn query_bot_req(supervisor_id: &str) -> SupervisorLeaseRequest {
+        SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
+            request_id: "query".into(),
+            supervisor_id: Some(supervisor_id.into()),
+            no_holder_reported: false,
+        })
+    }
+
+    fn bot_lease_row(
+        account: &crate::account::service::AccountState,
+        supervisor_id: &str,
+    ) -> Option<SupervisorLeaseRecord> {
+        lease::current_in(&account.data_dir, LEASE_USER, supervisor_id).expect("read lease row")
+    }
+
+    /// The new frames parse as control requests; a lease frame from a daemon that predates
+    /// bots (no `supervisorId`) addresses `default`.
+    #[test]
+    fn supervisor_bot_frames_parse_and_a_v1_frame_addresses_default() {
+        let v1 = serde_json::from_str::<ControlRequest>(
+            r#"{"type":"SupervisorLeaseAcquire","requestId":"a","force":false}"#,
+        );
+        let Ok(ControlRequest::SupervisorLeaseAcquire(acquire)) = v1 else {
+            panic!("v1 acquire frame must parse");
+        };
+        assert_eq!(acquire.supervisor_id, None);
+        assert_eq!(
+            SupervisorLeaseRequest::SupervisorLeaseAcquire(acquire).supervisor_id(),
+            lease::DEFAULT_SUPERVISOR_ID
+        );
+        for frame in [
+            r#"{"type":"SupervisorBotList","requestId":"l"}"#,
+            r#"{"type":"SupervisorBotCreate","requestId":"c","name":"Work"}"#,
+            r#"{"type":"SupervisorBotRename","requestId":"r","supervisorId":"work","name":"W"}"#,
+            r#"{"type":"SupervisorBotDelete","requestId":"d","supervisorId":"work"}"#,
+            r#"{"type":"SupervisorHolderLookup","requestId":"h","supervisorId":"work"}"#,
+            r#"{"type":"SupervisorTokenClaim","requestId":"t","supervisorId":"work","fingerprints":[]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ControlRequest>(frame).is_ok(),
+                "{frame}"
+            );
+        }
+    }
+
+    /// A v1 lease frame from an old daemon (no `supervisorId`) leases bot `default`, exactly as
+    /// before bots existed.
+    #[test]
+    fn a_v1_lease_frame_without_supervisor_id_leases_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        let ControlRequest::SupervisorLeaseAcquire(acquire) =
+            serde_json::from_str::<ControlRequest>(
+                r#"{"type":"SupervisorLeaseAcquire","requestId":"old","force":false}"#,
+            )
+            .unwrap()
+        else {
+            panic!("acquire frame");
+        };
+        let ack = state.answer_supervisor_lease(
+            "owned-machine",
+            &SupervisorLeaseRequest::SupervisorLeaseAcquire(acquire),
+            LEASE_T0,
+        );
+        assert_eq!(ack.outcome, SupervisorLeaseOutcome::Granted);
+        assert_eq!(ack.fence, Some(1));
+        let row = bot_lease_row(&account, lease::DEFAULT_SUPERVISOR_ID).expect("default row");
+        assert_eq!(row.holder_machine_id, "owned-machine");
+        assert_eq!(row.supervisor_id, lease::DEFAULT_SUPERVISOR_ID);
+        // An explicit `default` reaches the same row.
+        let again = state.answer_supervisor_lease(
+            "owned-machine",
+            &acquire_bot_req("default"),
+            LEASE_T0 + 1,
+        );
+        assert_eq!(again.outcome, SupervisorLeaseOutcome::Granted);
+        assert_eq!(again.fence, Some(1));
+    }
+
+    /// Two bots of one account are held at once by two machines; the one-holder rule and the
+    /// lease contacts stay per bot.
+    #[test]
+    fn two_supervisors_of_one_user_both_acquire_and_a_second_machine_on_one_gets_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        let created =
+            state.answer_supervisor_bot("owned-machine", &create_bot_req("Work"), LEASE_T0);
+        assert_eq!(created.outcome, SupervisorBotOutcome::Ok, "{created:?}");
+        let work = created.bot.expect("created bot").supervisor_id;
+        assert_eq!(work, "work");
+
+        let home =
+            state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
+        let office =
+            state.answer_supervisor_lease("second-machine", &acquire_bot_req(&work), LEASE_T0);
+        assert_eq!(home.outcome, SupervisorLeaseOutcome::Granted);
+        assert_eq!(office.outcome, SupervisorLeaseOutcome::Granted);
+        assert_eq!(home.fence, Some(1));
+        assert_eq!(office.fence, Some(1), "fences count per bot");
+        assert_eq!(
+            home.lease_capable_machines,
+            Some(vec!["owned-machine".into()])
+        );
+        assert_eq!(
+            office.lease_capable_machines,
+            Some(vec!["second-machine".into()]),
+            "lease contacts are per bot"
+        );
+        assert_eq!(
+            bot_lease_row(&account, &work).unwrap().holder_machine_id,
+            "second-machine"
+        );
+
+        let held =
+            state.answer_supervisor_lease("owned-machine", &acquire_bot_req(&work), LEASE_T0 + 1);
+        assert_eq!(held.outcome, SupervisorLeaseOutcome::Refused);
+        assert_eq!(held.reason_code.as_deref(), Some("LEASE_HELD"));
+        assert_eq!(held.holder_machine_id.as_deref(), Some("second-machine"));
+        let list = state.answer_supervisor_bot(
+            "owned-machine",
+            &SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                request_id: "list".into(),
+                hosting: None,
+            }),
+            LEASE_T0 + 2,
+        );
+        let holders: Vec<(String, Option<String>)> = list
+            .bots
+            .expect("bot list")
+            .into_iter()
+            .map(|bot| {
+                (
+                    bot.supervisor_id,
+                    bot.holder.map(|holder| holder.machine_id),
+                )
+            })
+            .collect();
+        assert_eq!(
+            holders,
+            vec![
+                ("default".into(), Some("owned-machine".into())),
+                ("work".into(), Some("second-machine".into()))
+            ]
+        );
+    }
+
+    /// D3 at the relay: a list that says what the machine hosts blocks another machine's delete of
+    /// that bot, without a lease, until the machine says it hosts none. A plain list says nothing.
+    #[test]
+    fn a_machine_that_reports_a_hosted_bot_blocks_its_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
+        let list = |hosting: Option<&str>| {
+            let request = SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                request_id: "list".into(),
+                hosting: hosting.map(str::to_owned),
+            });
+            let ack = state.answer_supervisor_bot("owned-machine", &request, LEASE_T0);
+            assert_eq!(ack.outcome, SupervisorBotOutcome::Ok, "{ack:?}");
+            let bots = ack.bots.unwrap();
+            bots.into_iter()
+                .find(|bot| bot.supervisor_id == "work")
+                .map(|bot| bot.hosted_by)
+        };
+        let delete = || {
+            let request = SupervisorBotRequest::SupervisorBotDelete(SupervisorBotDelete {
+                request_id: "delete".into(),
+                supervisor_id: "work".into(),
+            });
+            state.answer_supervisor_bot("second-machine", &request, LEASE_T0)
+        };
+        // A read-only standby lists and records nothing.
+        set_standby(&account, true);
+        assert_eq!(list(Some("work")), Some(Vec::new()));
+        set_standby(&account, false);
+        assert_eq!(list(Some("work")), Some(vec!["owned-machine".into()]));
+        assert_eq!(list(None), Some(vec!["owned-machine".into()]));
+        let refused = delete();
+        assert_eq!(refused.outcome, SupervisorBotOutcome::Refused);
+        assert_eq!(refused.reason_code.as_deref(), Some("SUPERVISOR_HOSTED"));
+        assert_eq!(list(Some("")), Some(Vec::new()));
+        assert_eq!(delete().outcome, SupervisorBotOutcome::Ok);
+        assert_eq!(list(None), None);
+    }
+
+    /// `SupervisorHolderLookup` is read-only: it reports the holder but never makes the asker a
+    /// lease contact of the bot.
+    #[test]
+    fn holder_lookup_reports_the_holder_without_adding_a_lease_contact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _account) = lease_relay(tmp.path());
+        state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
+        let granted =
+            state.answer_supervisor_lease("owned-machine", &acquire_bot_req("work"), LEASE_T0);
+        assert_eq!(granted.outcome, SupervisorLeaseOutcome::Granted);
+
+        let lookup =
+            state.answer_supervisor_bot("second-machine", &lookup_req("work"), LEASE_T0 + 1);
+        assert_eq!(lookup.outcome, SupervisorBotOutcome::Ok);
+        let holder = lookup.bot.and_then(|bot| bot.holder).expect("holder");
+        assert_eq!(holder.machine_id, "owned-machine");
+        assert_eq!(holder.fence, 1);
+
+        let query =
+            state.answer_supervisor_lease("owned-machine", &query_bot_req("work"), LEASE_T0 + 2);
+        assert_eq!(
+            query.lease_capable_machines,
+            Some(vec!["owned-machine".into()]),
+            "the lookup did not add second-machine"
+        );
+        // A machine of another account sees nothing of this bot.
+        let foreign =
+            state.answer_supervisor_bot("other-machine", &lookup_req("work"), LEASE_T0 + 3);
+        assert_eq!(foreign.outcome, SupervisorBotOutcome::Refused);
+        assert_eq!(
+            foreign.reason_code.as_deref(),
+            Some(lease::SUPERVISOR_UNKNOWN)
+        );
+    }
+
+    /// Malformed and unknown bot ids are refused with typed codes before anything is recorded;
+    /// a deleted bot cannot be leased again and a held bot cannot be deleted.
+    #[test]
+    fn unknown_malformed_and_deleted_bots_are_refused_with_typed_codes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        for bad in ["Work", "../x", "", "1abc", &"a".repeat(33)] {
+            let ack =
+                state.answer_supervisor_lease("owned-machine", &acquire_bot_req(bad), LEASE_T0);
+            assert_eq!(ack.outcome, SupervisorLeaseOutcome::Refused, "{bad:?}");
+            assert_eq!(
+                ack.reason_code.as_deref(),
+                Some("SUPERVISOR_ID_INVALID"),
+                "{bad:?}"
+            );
+        }
+        let ghost =
+            state.answer_supervisor_lease("owned-machine", &acquire_bot_req("ghost"), LEASE_T0);
+        assert_eq!(ghost.outcome, SupervisorLeaseOutcome::Refused);
+        assert_eq!(
+            ghost.reason_code.as_deref(),
+            Some(lease::SUPERVISOR_UNKNOWN)
+        );
+        assert_eq!(bot_lease_row(&account, "ghost"), None);
+        let ghost_query =
+            state.answer_supervisor_lease("owned-machine", &query_bot_req("ghost"), LEASE_T0);
+        assert_eq!(
+            ghost_query.reason_code.as_deref(),
+            Some(lease::SUPERVISOR_UNKNOWN)
+        );
+
+        state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
+        let held =
+            state.answer_supervisor_lease("owned-machine", &acquire_bot_req("work"), LEASE_T0);
+        let delete = |now| {
+            state.answer_supervisor_bot(
+                "second-machine",
+                &SupervisorBotRequest::SupervisorBotDelete(SupervisorBotDelete {
+                    request_id: "delete".into(),
+                    supervisor_id: "work".into(),
+                }),
+                now,
+            )
+        };
+        let hosted = delete(LEASE_T0 + 1);
+        assert_eq!(hosted.outcome, SupervisorBotOutcome::Refused);
+        assert_eq!(hosted.reason_code.as_deref(), Some("SUPERVISOR_HOSTED"));
+        let release = state.answer_supervisor_lease(
+            "owned-machine",
+            &SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
+                request_id: "release".into(),
+                supervisor_id: Some("work".into()),
+                fence: held.fence.unwrap(),
+                checkpoint_id: None,
+                reserved_for: None,
+            }),
+            LEASE_T0 + 2,
+        );
+        assert_eq!(release.outcome, SupervisorLeaseOutcome::Released);
+        assert_eq!(delete(LEASE_T0 + 3).outcome, SupervisorBotOutcome::Ok);
+
+        let deleted =
+            state.answer_supervisor_lease("owned-machine", &acquire_bot_req("work"), LEASE_T0 + 4);
+        assert_eq!(deleted.outcome, SupervisorLeaseOutcome::Refused);
+        assert_eq!(
+            deleted.reason_code.as_deref(),
+            Some(lease::SUPERVISOR_UNKNOWN)
+        );
+        let kept = bot_lease_row(&account, "work").expect("the lease row is kept");
+        assert!(kept.released);
+        let default_delete = state.answer_supervisor_bot(
+            "owned-machine",
+            &SupervisorBotRequest::SupervisorBotDelete(SupervisorBotDelete {
+                request_id: "delete".into(),
+                supervisor_id: "default".into(),
+            }),
+            LEASE_T0 + 5,
+        );
+        assert_eq!(
+            default_delete.reason_code.as_deref(),
+            Some("SUPERVISOR_DEFAULT_PROTECTED")
+        );
+    }
+
+    /// A chat token one bot claimed is refused for another bot of the account, naming the
+    /// first; a standby answers reads but refuses changes.
+    #[test]
+    fn token_claims_conflict_across_bots_and_a_standby_refuses_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
+        let token = vec![crate::remote::protocol::SupervisorTokenFingerprint {
+            platform: "slack".into(),
+            sha256: "0".repeat(64),
+        }];
+        let send = |machine: &str, bot: &str, fingerprints: Vec<_>, release: Option<u64>| {
+            state.answer_supervisor_bot(
+                machine,
+                &SupervisorBotRequest::SupervisorTokenClaim(SupervisorTokenClaim {
+                    request_id: "claim".into(),
+                    supervisor_id: bot.into(),
+                    fingerprints,
+                    replace: release.is_some(),
+                    release_before_revision: release,
+                }),
+                LEASE_T0,
+            )
+        };
+        let claim = |supervisor_id: &str| send("owned-machine", supervisor_id, token.clone(), None);
+        let claimed = claim("default");
+        assert_eq!(claimed.outcome, SupervisorBotOutcome::Ok);
+        assert!(claimed.claim_revision.is_some());
+        let refused = claim("work");
+        assert_eq!(refused.outcome, SupervisorBotOutcome::Refused);
+        assert_eq!(refused.reason_code.as_deref(), Some("CHAT_TOKEN_IN_USE"));
+        let conflict = refused.conflict.expect("conflict");
+        assert_eq!(conflict.supervisor_id, "default");
+        assert_eq!(conflict.platform, "slack");
+
+        // Only the machine holding the bot's lease frees a claim.
+        state.answer_supervisor_lease("owned-machine", &acquire_req(None, false), LEASE_T0);
+        send(
+            "second-machine",
+            "default",
+            Vec::new(),
+            claimed.claim_revision,
+        );
+        assert_eq!(claim("work").outcome, SupervisorBotOutcome::Refused);
+        send(
+            "owned-machine",
+            "default",
+            Vec::new(),
+            claimed.claim_revision,
+        );
+        assert_eq!(claim("work").outcome, SupervisorBotOutcome::Ok);
+
+        set_standby(&account, true);
+        let create = state.answer_supervisor_bot("owned-machine", &create_bot_req("lab"), LEASE_T0);
+        assert_eq!(create.outcome, SupervisorBotOutcome::Unavailable);
+        assert_eq!(create.reason_code.as_deref(), Some(LEASE_READ_ONLY));
+        let lookup = state.answer_supervisor_bot("owned-machine", &lookup_req("work"), LEASE_T0);
+        assert_eq!(lookup.outcome, SupervisorBotOutcome::Ok);
+        set_standby(&account, false);
+    }
+
+    /// A store with the bot registry advertises `supervisorLeaseV2`; a read-only replica that
+    /// predates schema v9 advertises v1 only and answers a non-default bot as unsupported, never
+    /// as unknown.
+    #[test]
+    fn a_pre_v9_standby_advertises_v1_only_and_reports_other_bots_unsupported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        assert_eq!(
+            supervisor_lease_capabilities(&account.data_dir),
+            vec![
+                SUPERVISOR_LEASE_CAPABILITY.to_string(),
+                SUPERVISOR_LEASE_V2_CAPABILITY.to_string()
+            ]
+        );
+        // Turn the store into a pre-v9 replica: drop the registry tables and stop migrations.
+        {
+            let conn = rusqlite::Connection::open(
+                crate::account::store::store_sqlite::sqlite_store_path(&account.data_dir),
+            )
+            .unwrap();
+            conn.execute_batch(
+                "DROP TABLE supervisor_registry; DROP TABLE supervisor_token_keys; \
+                 DROP TABLE supervisor_token_fingerprints; DROP TABLE supervisor_hosting; \
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        }
+        set_standby(&account, true);
+        assert_eq!(
+            supervisor_lease_capabilities(&account.data_dir),
+            vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]
+        );
+        let ack = state.answer_supervisor_lease("owned-machine", &query_bot_req("work"), LEASE_T0);
+        assert_eq!(ack.outcome, SupervisorLeaseOutcome::Unavailable);
+        assert_eq!(ack.reason_code.as_deref(), Some(lease::LEASE_UNSUPPORTED));
+        let default = state.answer_supervisor_lease("owned-machine", &query_req(), LEASE_T0);
+        assert_eq!(default.outcome, SupervisorLeaseOutcome::Released);
+        set_standby(&account, false);
     }
 
     #[test]
@@ -18684,6 +19674,7 @@ mod tests {
                 machine,
                 &SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                     request_id: "query".into(),
+                    supervisor_id: None,
                     no_holder_reported: true,
                 }),
                 now,
@@ -18859,7 +19850,11 @@ mod tests {
         );
         assert_eq!(
             plain.released,
-            Some(crate::remote::protocol::SupervisorLeaseReleased::default())
+            Some(crate::remote::protocol::SupervisorLeaseReleased {
+                final_checkpoint: Some(false),
+                ..Default::default()
+            }),
+            "it recorded no checkpoint of its own"
         );
     }
 
@@ -19243,7 +20238,10 @@ mod tests {
         let challenge: ControlChallenge = receive_json(&mut socket).await;
         assert_eq!(
             challenge.capabilities,
-            vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]
+            vec![
+                SUPERVISOR_LEASE_CAPABILITY.to_string(),
+                SUPERVISOR_LEASE_V2_CAPABILITY.to_string()
+            ]
         );
         let auth = ControlAuth {
             enrollment_token: None,

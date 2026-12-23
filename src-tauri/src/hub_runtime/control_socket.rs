@@ -96,7 +96,12 @@ pub(super) async fn control_reply(
         Ok(ferryx_hub::control::ControlOp::Stop) => {
             let persisted = ferryx_hub::control::mark_stopped(&launch.hub.pool).await;
             if persisted.is_ok() {
-                crate::supervisor_checkpoint::shared().set_hub_stopped(true);
+                let state = crate::supervisor_checkpoint::shared();
+                state.set_hub_stopped(true);
+                // A takeover that is still owed stays stopped over a restart too.
+                if let Err(error) = state.save_takeover().await {
+                    tracing::warn!(%error, "the hub stop was not recorded with its takeover");
+                }
                 // The cron scheduler reads the stop on its next pass; wake it now.
                 ferryx_hub::schedule::poke_scheduler();
             }
@@ -106,13 +111,16 @@ pub(super) async fn control_reply(
             }
             // A holder's clean stop hands the supervisor on: the final
             // checkpoint first (the release records it), then the lease.
-            let holder = lease_handle().filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
-            if let (Ok(()), Some(handle)) = (&persisted, holder) {
+            let held = lease_handle().and_then(|handle| Some((handle.state().held_fence()?, handle)));
+            if let (Ok(()), Some((fence, handle))) = (&persisted, held) {
+                let bot = handle.state().supervisor().clone();
+                let unkept = parking_lot::Mutex::new(None);
                 crate::supervisor_checkpoint::publish_then_release(
-                    || publish_checkpoint(&launch),
+                    || publish_final(&launch, &bot, fence, &unkept),
                     || async move { handle.release().await.is_some_and(|role| !role.runs_hub()) },
                 )
                 .await;
+                super::bots::send_kept_releases();
             }
             match persisted {
                 Ok(()) => {
@@ -130,7 +138,14 @@ pub(super) async fn control_reply(
             "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
         }
         Ok(ferryx_hub::control::ControlOp::Start) => match start_generation(&running, &launch).await {
-            Ok(_) => "{\"status\":\"ok\",\"op\":\"start\"}\n",
+            Ok(_) => {
+                let warnings = chat_tokens::start_warnings().await;
+                let mut reply = json!({"status": "ok", "op": "start"});
+                if !warnings.is_empty() {
+                    reply["warnings"] = json!(warnings);
+                }
+                return format!("{reply}\n");
+            }
             Err(HubStartError::HandedOver) => {
                 "{\"status\":\"failed\",\"error\":\"this daemon handed the hub over to its successor\"}\n"
             }

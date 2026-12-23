@@ -39,7 +39,7 @@ impl Hub {
         let path = config
             .database_path
             .clone()
-            .unwrap_or_else(default_database_path);
+            .unwrap_or_else(|| database_path_for(&crate::hub_env::active_bot()));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -549,16 +549,24 @@ pub fn notice_report(notice: &crate::sessions::watch::Notice) -> crate::report_g
     .with_origin(notice.target.clone())
 }
 
+/// Database path for bot `id`: `default` keeps [`default_database_path`] (honoring
+/// `FERRYX_HUB_DB`); every other bot uses `<home>/.ferryx/hubs/<id>/hub.sqlite` (D5).
+pub fn database_path_for(id: &crate::supervisor_home::SupervisorId) -> PathBuf {
+    if id.is_default() {
+        return default_database_path();
+    }
+    match crate::hub_env::home_dir() {
+        Some(home) => crate::supervisor_home::supervisor_home_in(&home, id).join("hub.sqlite"),
+        None => PathBuf::from("ferryx-hub.sqlite"),
+    }
+}
+
 pub fn default_database_path() -> PathBuf {
     if let Ok(path) = crate::hub_env::var("FERRYX_HUB_DB") {
         return PathBuf::from(path);
     }
-    let home = crate::hub_env::var_os("HOME").or_else(|| crate::hub_env::var_os("USERPROFILE"));
-    match home {
-        Some(home) => PathBuf::from(home)
-            .join(".ferryx")
-            .join("hub")
-            .join("hub.sqlite"),
+    match crate::meta::supervisor::default_state_dir() {
+        Some(dir) => dir.join("hub.sqlite"),
         None => PathBuf::from("ferryx-hub.sqlite"),
     }
 }

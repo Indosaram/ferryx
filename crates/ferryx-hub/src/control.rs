@@ -142,7 +142,11 @@ pub fn parse_control(line: &str) -> Result<ControlOp> {
 }
 
 pub fn control_socket(home: &std::path::Path) -> std::path::PathBuf {
-    home.join(".ferryx").join("hub").join("control.sock")
+    crate::supervisor_home::supervisor_home_in(
+        home,
+        &crate::supervisor_home::SupervisorId::default(),
+    )
+    .join("control.sock")
 }
 
 /// `hub stop` writes `hub_stopped = 1` and `hub start` writes `hub_stopped = 0`.
@@ -495,6 +499,9 @@ pub struct LiveLease {
     /// Filled by the auto-promotion code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promotion_block_reason: Option<PromotionBlock>,
+    /// Why this holder runs no hub, or runs without the last state its previous machine reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takeover_problem: Option<PromotionBlock>,
     /// Filled by the archived-goal adoption code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adoptable: Option<Vec<AdoptableGoal>>,
@@ -633,6 +640,13 @@ pub async fn status_report_with(
     {
         problems.push(format!("lease unavailable: {}", reason.message));
     }
+    let gate = crate::chat_gate::gate();
+    problems.extend(
+        gate.all()
+            .into_iter()
+            .filter(|reason| gate.is_current(reason, crate::config::configured_secret))
+            .map(|reason| reason.message),
+    );
     if live.running && !live.http_bound {
         problems.push(format!("http {} is not bound", live.http_addr));
     }

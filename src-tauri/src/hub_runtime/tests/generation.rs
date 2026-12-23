@@ -430,6 +430,8 @@ async fn the_control_socket_start_is_refused_on_standby() {
 /// the view and the next generation use keeps hub_stopped=0; regaining runs one again.
 #[tokio::test]
 async fn a_stand_down_leaves_the_published_hub_unstopped_and_regaining_starts_it() {
+    // A lost lease forgets the checkpoint this process published.
+    let _shared = HOSTED_TEST_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let config = HubConfig {
@@ -868,6 +870,7 @@ async fn an_enrolled_boot_without_a_relay_client_opens_no_generation_before_a_le
         BootLeaseFacts {
             enrolled: true,
             persisted: None,
+            hosted: HostedBot::Bot(Default::default()),
         },
         published,
         || None::<bool>,
@@ -920,11 +923,63 @@ async fn only_an_enrolled_or_latched_boot_holds_a_pending_lease() {
     let facts = |enrolled, persisted| BootLeaseFacts {
         enrolled,
         persisted,
+        hosted: HostedBot::Bot(Default::default()),
     };
     assert!(boot_pending_lease(facts(false, None), Arc::clone(&remote)).is_none());
     assert!(boot_pending_lease(facts(true, None), Arc::clone(&remote)).is_some());
     let latched = latched_lease(crate::daemon::supervisor_lease_role::LastRole::Standby, 2);
     assert!(boot_pending_lease(facts(false, Some(latched)), remote).is_some());
+}
+
+/// The boot lease is the hosted bot's: a bot other than `default` is never unleased (it needs
+/// an account and the relay), and a machine that hosts no bot, or cannot read which one, holds a
+/// lease that never runs a generation, not even provisionally after the boot wait.
+#[tokio::test]
+async fn the_boot_lease_follows_the_one_hosted_bot() {
+    let remote = Arc::clone(DaemonServer::new().remote_state());
+    let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
+    let facts = |enrolled, hosted| BootLeaseFacts {
+        enrolled,
+        persisted: None,
+        hosted,
+    };
+    let enrolled_work = boot_pending_lease(
+        facts(true, HostedBot::Bot(work.clone())),
+        Arc::clone(&remote),
+    )
+    .expect("an enrolled host of work always waits for its lease");
+    assert!(!enrolled_work.allows_hub());
+
+    for (hosted, code) in [
+        (
+            HostedBot::Bot(work.clone()),
+            crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+        ),
+        (HostedBot::Unhosted, SUPERVISOR_NOT_HOSTED),
+        (
+            HostedBot::Unreadable("SUPERVISORS_FILE_CORRUPT"),
+            "SUPERVISORS_FILE_CORRUPT",
+        ),
+    ] {
+        let pending = boot_pending_lease(facts(false, hosted.clone()), Arc::clone(&remote))
+            .expect("never unleased");
+        assert!(
+            !pending.relay_unreachable(),
+            "{hosted:?} never runs provisionally"
+        );
+        assert!(!pending.allows_hub());
+        assert_eq!(pending.unavailable().map(|(code, _)| code), Some(code));
+        assert!(!follows_holder(&facts(true, HostedBot::Unhosted)));
+    }
+    // A relay published later binds no client for a machine that hosts no bot.
+    let (gate, task) = unleased_bot_gate(&HostedBot::Unhosted);
+    assert!(!gate.allows_hub());
+    assert_eq!(
+        gate.unavailable().map(|(code, _)| code),
+        Some(SUPERVISOR_NOT_HOSTED)
+    );
+    task.await.expect("nothing to run");
+    install_holder_gate(None);
 }
 
 /// The boot wait applies the provisional rule: only a last holder of a single-machine
@@ -1162,4 +1217,114 @@ async fn the_daemon_wire_hub_start_starts_the_stopped_hub_for_the_owner_only() {
         1,
         "an already running hub is not started again"
     );
+}
+
+/// A hub at `dir` with its own database and, staged beside it, one another machine wrote.
+pub(super) async fn hub_with_staged_state(
+    dir: &std::path::Path,
+    effects: &Arc<CountingEffects>,
+) -> HubLaunch {
+    let database = dir.join("hub.sqlite");
+    let local = ferryx_hub::storage::connect(&database).await.unwrap();
+    let staged = ferryx_hub::storage::connect(&staged_database(&database).unwrap())
+        .await
+        .unwrap();
+    ferryx_hub::control::clear_stopped(&staged).await.unwrap();
+    ferryx_hub::storage::close_fully(&staged).await;
+    let config = HubConfig {
+        database_path: Some(database),
+        ..HubConfig::default()
+    };
+    test_launch(local, config, effects).0
+}
+
+/// Boot and `hub start` run on the state a takeover staged, as a promotion does.
+#[tokio::test]
+async fn every_start_of_a_generation_takes_the_staged_state_over() {
+    for boot in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let effects = CountingEffects::new();
+        let launch = hub_with_staged_state(dir.path(), &effects).await;
+        let running = if boot {
+            let holder = FakeLease::new(true, false);
+            boot_hub(&launch, false, Some(&holder as &dyn LeaseGate)).await
+        } else {
+            let running = Arc::new(tokio::sync::Mutex::new(None));
+            publish_hub(&launch, &running);
+            assert!(start_generation(&running, &launch).await.unwrap());
+            running
+        };
+        assert!(running.lock().await.is_some(), "boot {boot}");
+        assert!(launch.hub.pool.is_closed(), "boot {boot}: the older state");
+        let ran_on = effects.pools.lock().unwrap().clone();
+        assert_eq!(ran_on.len(), 1, "boot {boot}");
+        assert!(!ran_on[0].is_closed(), "boot {boot}: the staged state");
+        assert!(!staged_database(&dir.path().join("hub.sqlite"))
+            .unwrap()
+            .exists());
+    }
+}
+
+/// A grant that names a state to import reaches a hub that started before it: that generation
+/// ends and the next one starts through the import.
+#[tokio::test]
+async fn a_grant_with_a_state_to_import_replaces_a_generation_started_before_it() {
+    let state = crate::supervisor_checkpoint::shared();
+    let (older, ended) = pending_generation();
+    let running = Arc::new(tokio::sync::Mutex::new(Some(older)));
+    let (wanted, decisions) = tokio::sync::watch::channel(false);
+    let (promoted_tx, mut promoted) = tokio::sync::mpsc::unbounded_channel();
+    let follower = tokio::spawn(follow_lease(decisions, Arc::clone(&running), move || {
+        let _ = promoted_tx.send(
+            crate::supervisor_checkpoint::shared()
+                .pending_import()
+                .map(|(id, _)| id),
+        );
+        async { None }
+    }));
+    state.set_local(Some(crate::supervisor_checkpoint::StoredCheckpoint {
+        id: "recorded".into(),
+        at: 1,
+        pulled: true,
+    }));
+    state.note_granted(Some("recorded"), false, Some(1));
+    wanted.send_replace(true);
+
+    let limit = std::time::Duration::from_secs(10);
+    let imported = tokio::time::timeout(limit, promoted.recv())
+        .await
+        .expect("bounded");
+    assert_eq!(imported, Some(Some("recorded".to_owned())));
+    assert!(tokio::time::timeout(limit, ended)
+        .await
+        .expect("bounded")
+        .is_err());
+    follower.abort();
+}
+
+/// A staged database that cannot be opened leaves this holder without a hub, and says so.
+#[tokio::test]
+async fn a_staged_state_that_does_not_open_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("hub.sqlite");
+    let local = ferryx_hub::storage::connect(&database).await.unwrap();
+    std::fs::write(staged_database(&database).unwrap(), "no database").unwrap();
+    let config = HubConfig {
+        database_path: Some(database),
+        ..HubConfig::default()
+    };
+    let effects = CountingEffects::new();
+    let (launch, _) = test_launch(local, config, &effects);
+    publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+
+    assert!(promote_generation().await.is_none());
+    let problem = crate::supervisor_checkpoint::shared().takeover_problem();
+    assert_eq!(
+        problem.map(|problem| problem.code).as_deref(),
+        Some("SUPERVISOR_HUB_NOT_STARTED")
+    );
+    let holder = FakeLease::new(true, false);
+    let status = lease_status(Some(&holder as &dyn LeaseGate));
+    assert!(status.takeover_problem.is_some(), "the status names it");
+    assert_eq!(effects.counts().2, 0);
 }

@@ -5,6 +5,12 @@ use super::*;
 /// They do not restart the daemon, so live PTY sessions stay up.
 /// The report is row counts only.
 pub fn run_hub_cli(args: &[String]) -> i32 {
+    // Every hub command works on the hub of the bot this machine hosts, or asks its daemon to.
+    let args = match crate::cli::supervisor_bots::take_hosted_bot(args) {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
+    let args = args.as_slice();
     let mut source = None;
     let mut cwd = None;
     let mut record_as = None;
@@ -43,6 +49,9 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
             eprintln!("       ferryx hub lease reset-capability");
             eprintln!("       ferryx hub move-here [--force [--confirm]] [--replace-local]");
             eprintln!("       ferryx hub adopt-archived [--goal <id> | --all]");
+            eprintln!(
+                "       every command takes --bot <id>, which must be the bot this machine hosts"
+            );
             return 2;
         }
     }
@@ -89,7 +98,16 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         }
     };
     runtime.block_on(async move {
-        let config = match HubConfig::load() {
+        let hosted = read_hosted_bot().await;
+        let Some(bot) = hosted.bot().cloned() else {
+            let refusal = not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            );
+            eprintln!("migrate: {}", refusal.message);
+            return 1;
+        };
+        let config = match load_hub_config_for(&bot) {
             Ok(config) => config,
             Err(error) => {
                 eprintln!("config: {error}");
@@ -99,7 +117,7 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
         let path = config
             .database_path
             .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+            .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
         match ferryx_hub::import::open_and_migrate(
             &path,
             &source,
@@ -208,11 +226,20 @@ pub(super) fn hub_cron_cli(args: &[String]) -> i32 {
         op => op,
     };
     runtime.block_on(async move {
-        let config = HubConfig::load().unwrap_or_default();
+        let hosted = read_hosted_bot().await;
+        let Some(bot) = hosted.bot().cloned() else {
+            let refusal = not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            );
+            eprintln!("cron list: {}", refusal.message);
+            return 1;
+        };
+        let config = load_hub_config_for(&bot).unwrap_or_default();
         let path = config
             .database_path
             .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
+            .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
         if !path.exists() {
             eprintln!("hub database not found at {}", path.display());
             return 1;
@@ -384,12 +411,27 @@ pub(super) fn hub_cron_run_now(request: &RunNow) -> i32 {
     };
     #[cfg(not(unix))]
     let receipt = {
-        let config = HubConfig::load().unwrap_or_default();
-        let path = config
-            .database_path
-            .clone()
-            .unwrap_or_else(ferryx_hub::hub::default_database_path);
-        run_now_in_process(&path, request)
+        let hosted = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| rt.block_on(read_hosted_bot()))
+            .unwrap_or_else(hosted_state);
+        match hosted.bot().cloned() {
+            Some(bot) => {
+                let config = load_hub_config_for(&bot).unwrap_or_default();
+                let path = config
+                    .database_path
+                    .clone()
+                    .unwrap_or_else(|| ferryx_hub::hub::database_path_for(&bot));
+                run_now_in_process(&path, request)
+            }
+            None => Err(not_hosted_failure(
+                &ferryx_hub::supervisor_home::SupervisorId::default(),
+                &hosted,
+            )
+            .message),
+        }
     };
     match receipt {
         Ok(receipt) => report_run_now(request, &receipt),
@@ -477,16 +519,38 @@ pub(super) fn import_omo_env(plist: &std::path::Path) -> Result<Vec<String>, Str
     Ok(incoming.keys().cloned().collect())
 }
 
+pub(super) fn hosted_lease_file_for_cli(
+    home: Option<&std::path::Path>,
+    remote_dir: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, String> {
+    match read_hosted_bot_in(home) {
+        HostedBot::Bot(bot) => remote_dir
+            .map(|dir| dir.join(crate::daemon::supervisor_lease_client::lease_file_name(&bot)))
+            .ok_or_else(|| "cannot resolve the Ferryx data directory".to_owned()),
+        HostedBot::Unhosted => {
+            Err("this machine hosts no supervisor bot (SUPERVISOR_NOT_HOSTED)".to_owned())
+        }
+        HostedBot::Unreadable(code) => Err(format!(
+            "cannot read ~/.ferryx/supervisors.json ({code}); refusing to reset a supervisor lease latch"
+        )),
+    }
+}
+
 /// `ferryx hub lease reset-capability` forgets that this daemon's relay once served the
 /// supervisor lease, for a deliberate downgrade to a relay without it. Without the reset such a
 /// relay leaves the hub `RELAY_LEASE_UNSUPPORTED` (standby), never holder.
 pub(super) fn hub_lease_cli(args: &[String]) -> i32 {
-    use crate::daemon::supervisor_lease_client::{lease_file_path, reset_capability_latch};
+    use crate::daemon::supervisor_lease_client::reset_capability_latch;
     match args.first().map(String::as_str) {
         Some("reset-capability") if args.len() == 1 => {
-            let Some(path) = lease_file_path() else {
-                eprintln!("cannot resolve the Ferryx data directory");
-                return 1;
+            let home = ferryx_hub::hub_env::home_dir();
+            let remote_dir = crate::remote::auth::canonical_remote_dir();
+            let path = match hosted_lease_file_for_cli(home.as_deref(), remote_dir.as_deref()) {
+                Ok(path) => path,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return 1;
+                }
             };
             match reset_capability_latch(&path) {
                 Ok(()) => {
@@ -556,6 +620,7 @@ pub(super) fn hub_move_here_cli(args: &[String]) -> i32 {
     let request = DaemonRequest::SupervisorMoveHere {
         force: force && confirm,
         replace_local,
+        supervisor_id: crate::cli::supervisor_bots::named_bot().map(|bot| bot.to_string()),
     };
     match runtime.block_on(DaemonClient::new().send_request(request)) {
         Ok(DaemonResponse::SupervisorMoveHereOk { moved: true }) => {
@@ -656,7 +721,7 @@ pub(super) fn hub_env_cli(args: &[String]) -> i32 {
 pub(super) const HUB_TELEGRAM_USAGE: &str = "ferryx hub telegram set-token (reads the bot token from stdin) | clear-token | set-owner <numeric user id> [--home]";
 
 /// `ferryx hub telegram ...`: the owner's Telegram setup. The bot token goes to the hub secret
-/// file (`~/.ferryx/hub/secrets/telegram-bot-token`, mode 0600), read from stdin so it never
+/// file (`secrets/telegram-bot-token` in the default bot's home, mode 0600), read from stdin so it never
 /// reaches the argument list, shell history or a log; it is never printed back. The owner id
 /// (and `--home`, which makes Telegram the home platform) go to the hub env file. Refused
 /// inside a Ferryx pane: an agent never sets up the owner's chat.
@@ -665,10 +730,24 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
         eprintln!("hub telegram setup is the owner's act and is refused inside a Ferryx pane (FERRYX_SESSION_ID is set)");
         return crate::agent_control::EXIT_REFUSED;
     }
-    let Some(home) = ferryx_hub::config::secret_home() else {
+    // The token and the owner settings belong to the bot this machine hosts.
+    let bot = match read_hosted_bot_in(ferryx_hub::hub_env::home_dir().as_deref()) {
+        HostedBot::Bot(bot) => bot,
+        HostedBot::Unhosted => {
+            eprintln!("this machine hosts no supervisor bot (SUPERVISOR_NOT_HOSTED)");
+            return 1;
+        }
+        HostedBot::Unreadable(code) => {
+            eprintln!("cannot read ~/.ferryx/supervisors.json ({code})");
+            return 1;
+        }
+    };
+    ferryx_hub::hub_env::set_active_bot(bot.clone());
+    let Some(home) = ferryx_hub::config::secret_home_for(&bot) else {
         eprintln!("neither HOME nor USERPROFILE is set");
         return 1;
     };
+    chat_tokens::install_enrollment();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["set-token"] => {
@@ -681,9 +760,28 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
                 eprintln!("stdin: {error}");
                 return 1;
             }
-            match store_telegram_token(&line, &home) {
-                Ok(path) => {
+            let token = match check_telegram_token(&line) {
+                Ok(token) => token,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return 2;
+                }
+            };
+            let checked = ferryx_hub::chat_gate::needs_check(&bot);
+            match save_checked_token(token, &home, &bot, checked, send_to_daemon) {
+                Ok(saved) => {
+                    let path = match &saved {
+                        chat_tokens::Saved::Active(path) | chat_tokens::Saved::Inactive(path) => {
+                            path
+                        }
+                    };
                     println!("stored the Telegram bot token in {}", path.display());
+                    if matches!(saved, chat_tokens::Saved::Inactive(_)) {
+                        eprintln!(
+                            "warning {}: the token is inactive; the hub uses it by itself once the relay confirms that no other bot does",
+                            ferryx_hub::chat_gate::CHAT_TOKEN_UNCONFIRMED
+                        );
+                    }
                     println!("{TELEGRAM_RESTART_NOTE}");
                     0
                 }
@@ -694,9 +792,17 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
             }
         }
         ["clear-token"] => {
-            match ferryx_hub::config::remove_secret_at(ferryx_hub::chat::telegram::TOKEN_KEY, &home)
-            {
+            match ferryx_hub::config::remove_secret_for(
+                ferryx_hub::chat::telegram::TOKEN_KEY,
+                &home,
+                &bot,
+            ) {
                 Ok(removed) => {
+                    // The holder frees the removed token for another bot.
+                    send_to_daemon(DaemonRequest::SupervisorChatToken {
+                        sha256: None,
+                        supervisor_id: Some(bot.to_string()),
+                    });
                     println!(
                         "{}",
                         if removed {
@@ -757,12 +863,50 @@ pub(super) fn hub_telegram_cli(args: &[String]) -> i32 {
 
 pub(super) const TELEGRAM_RESTART_NOTE: &str = "apply it with `ferryx hub stop` and `ferryx hub start` (terminals keep running), then check `ferryx hub status`; a home platform change (--home) applies when the Ferryx daemon next starts";
 
-/// Checks a pasted bot token's shape and stores it as the hub secret. The error never quotes
-/// the value.
-pub(super) fn store_telegram_token(
-    raw: &str,
+/// `set-token`'s save: the daemon is asked to claim the token's hash before it is stored.
+pub(super) fn save_checked_token(
+    token: &str,
     home: &std::path::Path,
-) -> Result<std::path::PathBuf, String> {
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+    checked: bool,
+    send: impl FnOnce(DaemonRequest) -> Option<DaemonResponse>,
+) -> Result<chat_tokens::Saved, String> {
+    let ask = |sha256| {
+        let request = DaemonRequest::SupervisorChatToken {
+            sha256: Some(sha256),
+            supervisor_id: Some(bot.to_string()),
+        };
+        match send(request) {
+            Some(DaemonResponse::SupervisorChatTokenOk { value }) => {
+                chat_tokens::read_answer(&value)
+            }
+            // The daemon hosts another bot by now, so the token is not saved for this one.
+            Some(DaemonResponse::Error {
+                message,
+                code: Some(code),
+                ..
+            }) if code == SUPERVISOR_NOT_HOSTED => {
+                chat_tokens::Asked::Refused(format!("{code}: {message}"))
+            }
+            _ => chat_tokens::Asked::Unanswered,
+        }
+    };
+    chat_tokens::save_telegram(token, home, bot, checked, ask)
+}
+
+/// `None` when no daemon answered. The daemon request channel exists on every platform.
+fn send_to_daemon(request: DaemonRequest) -> Option<DaemonResponse> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    runtime
+        .block_on(DaemonClient::new().send_request(request))
+        .ok()
+}
+
+/// The trimmed token when it has a bot token's shape. The error never quotes the value.
+pub(super) fn check_telegram_token(raw: &str) -> Result<&str, String> {
     let token = raw.trim();
     if token.is_empty() {
         return Err("no token on stdin; nothing was stored".to_owned());
@@ -770,8 +914,7 @@ pub(super) fn store_telegram_token(
     if !ferryx_hub::chat::telegram::plausible_token(token) {
         return Err("that is not a Telegram bot token (<bot id>:<secret> from @BotFather); nothing was stored".to_owned());
     }
-    ferryx_hub::config::store_secret_at(ferryx_hub::chat::telegram::TOKEN_KEY, token, home)
-        .map_err(|error| error.to_string())
+    Ok(token)
 }
 
 /// The hub env entries `set-owner` writes: the owner's numeric id, and with `home` the home

@@ -8,13 +8,15 @@
 //! checkpoint rule decides; a forced takeover is only ever an explicit person's request.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::daemon::supervisor_lease_role::LEASE_CHECKPOINT_MISMATCH;
 use crate::remote::protocol::{SupervisorLeaseAck, SupervisorLeaseOutcome};
+use crate::supervisor_takeover::{self as takeover, Step, Takeover};
 pub use ferryx_hub::checkpoint_import::ImportKind;
 
 /// Directory under the remote data dir holding the checkpoints.
@@ -75,9 +77,31 @@ pub fn supervisor_conversation_provider() -> Option<ferryx_hub::checkpoint::Prov
     })
 }
 
-/// `<data>/supervisor-checkpoint`, `None` when the data dir cannot be resolved.
+/// The hosted bot's checkpoint store ([`checkpoint_dir_for`]), `None` when the hosted bot
+/// has not been resolved, this machine hosts no bot, settings are unreadable, or the data dir
+/// cannot be resolved.
 pub fn checkpoint_dir() -> Option<PathBuf> {
-    crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(CHECKPOINT_DIR))
+    checkpoint_dir_with(crate::remote::auth::canonical_remote_dir().as_deref())
+}
+
+pub(crate) fn checkpoint_dir_with(remote_dir: Option<&Path>) -> Option<PathBuf> {
+    let bot = crate::hub_runtime::hosted_bot()?;
+    remote_dir.map(|dir| dir.join(checkpoint_dir_name(&bot)))
+}
+
+/// Bot `bot`'s checkpoint store: `<data>/supervisor-checkpoint` for `default` (unchanged),
+/// `<data>/supervisor-checkpoint-<id>` otherwise. A checkpoint is pulled from and imported
+/// into machines hosting the same bot only, so stores of different bots never mix.
+pub fn checkpoint_dir_for(bot: &ferryx_hub::supervisor_home::SupervisorId) -> Option<PathBuf> {
+    crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(checkpoint_dir_name(bot)))
+}
+
+pub(crate) fn checkpoint_dir_name(bot: &ferryx_hub::supervisor_home::SupervisorId) -> String {
+    if bot.is_default() {
+        CHECKPOINT_DIR.to_owned()
+    } else {
+        format!("{CHECKPOINT_DIR}-{bot}")
+    }
 }
 
 /// The checkpoint id of an archive: lowercase sha256 hex of its bytes.
@@ -264,11 +288,14 @@ pub enum PromotionBlock {
     /// The lease records a checkpoint and this machine has none.
     CheckpointMissing {
         expected: Option<String>,
+        /// The machine the lease names, which has that checkpoint.
+        holder: Option<String>,
     },
     /// This machine's newest checkpoint is not the one the lease records.
     CheckpointStale {
         have: String,
         expected: Option<String>,
+        holder: Option<String>,
     },
     /// The holder's lease is still live (or in grace).
     HolderLive {
@@ -298,15 +325,21 @@ impl std::fmt::Display for PromotionBlock {
             Self::HubStopped => {
                 f.write_str("the hub is stopped on this machine, so it does not take over")
             }
-            Self::CheckpointMissing { expected } => write!(
+            Self::CheckpointMissing { expected, holder } => write!(
                 f,
-                "this machine has no checkpoint; the lease records {}",
-                expected.clone().unwrap_or_else(none)
+                "this machine has no checkpoint; the lease records {}. {}",
+                expected.clone().unwrap_or_else(none),
+                fetch_advice(holder.as_deref(), false)
             ),
-            Self::CheckpointStale { have, expected } => write!(
+            Self::CheckpointStale {
+                have,
+                expected,
+                holder,
+            } => write!(
                 f,
-                "this machine's checkpoint {have} is stale; the lease records {}",
-                expected.clone().unwrap_or_else(none)
+                "this machine's checkpoint {have} is stale; the lease records {}. {}",
+                expected.clone().unwrap_or_else(none),
+                fetch_advice(holder.as_deref(), true)
             ),
             Self::HolderLive { holder } => {
                 write!(
@@ -320,6 +353,24 @@ impl std::fmt::Display for PromotionBlock {
     }
 }
 
+/// What to do when the bot's recorded state could not be fetched from `holder`. Without a `copy`
+/// here a forced takeover starts empty.
+fn fetch_advice(holder: Option<&str>, copy: bool) -> String {
+    let holder = holder.unwrap_or("the machine that ran it last");
+    let forced = if copy {
+        "continues from this machine's older copy, without the last changes"
+    } else {
+        "starts the bot empty, because this machine has no copy of it"
+    };
+    format!(
+        "The newest state is on {holder}. If Ferryx is off or not connected there, start Ferryx there \
+         and connect it: this machine then takes over by itself, unless {holder} runs the bot \
+         again. If it is connected already, run `ferryx-cli supervisor bots host <id>` and then \
+         `ferryx-cli supervisor bots unhost` on {holder}, which hands the bot over again. If that \
+         machine is gone, `ferryx hub move-here --force --confirm` here {forced}"
+    )
+}
+
 /// The block reason for the given inputs; `None` when nothing blocks a promotion.
 pub fn block_reason_for(
     hub_stopped: bool,
@@ -331,20 +382,20 @@ pub fn block_reason_for(
     }
     let refusal = refusal?;
     let expected = refusal.expected_checkpoint.clone();
+    let holder = refusal
+        .holder_label
+        .clone()
+        .or_else(|| refusal.holder_machine_id.clone());
     Some(match refusal.code.as_str() {
         LEASE_CHECKPOINT_MISMATCH => match local {
-            None => PromotionBlock::CheckpointMissing { expected },
+            None => PromotionBlock::CheckpointMissing { expected, holder },
             Some(have) => PromotionBlock::CheckpointStale {
                 have: have.to_owned(),
                 expected,
+                holder,
             },
         },
-        "LEASE_HELD" => PromotionBlock::HolderLive {
-            holder: refusal
-                .holder_label
-                .clone()
-                .or_else(|| refusal.holder_machine_id.clone()),
-        },
+        "LEASE_HELD" => PromotionBlock::HolderLive { holder },
         code => PromotionBlock::Refused {
             code: code.to_owned(),
         },
@@ -359,6 +410,8 @@ pub struct PromotionStatus {
     pub block_reason: Option<String>,
     pub checkpoint_id: Option<String>,
     pub checkpoint_age_secs: Option<u64>,
+    /// See [`CheckpointState::takeover_problem`].
+    pub takeover_problem: Option<Trouble>,
 }
 
 #[derive(Debug, Default)]
@@ -367,29 +420,91 @@ struct Inner {
     published: Option<String>,
     reported: Option<String>,
     staged: Option<String>,
-    pending_import: Option<(String, ImportKind)>,
     hub_stopped: bool,
     refusal: Option<LeaseRefusal>,
-    /// The checkpoint and fence of the released (not lapsed) free lease the last query found.
+    /// The checkpoint of the released (not lapsed) free lease the last query found, unless the
+    /// relay says it is not the holder's final one, and the fence a grant of it to this machine
+    /// has.
     released: Option<(String, u64)>,
+    /// What the hub database here is to the lease, kept in `takeover_file`.
+    takeover: Option<Takeover>,
+    takeover_file: Option<PathBuf>,
+    /// The final release is on its way: a renew answered meanwhile does not mean the bot runs on.
+    releasing: bool,
+    /// Why this machine holds the lease and runs no hub: the imported database did not open.
+    start_failed: Option<Trouble>,
+}
+
+/// What is wrong with the hub this machine holds the lease for, as status and `host` say it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trouble {
+    pub code: String,
+    pub message: String,
+}
+
+/// The hub did not open on the state it took over ([`CheckpointState::note_start_failed`]).
+const SUPERVISOR_HUB_NOT_STARTED: &str = "SUPERVISOR_HUB_NOT_STARTED";
+
+impl Inner {
+    fn publish(&mut self, entry: StoredCheckpoint) {
+        self.staged = Some(entry.id.clone());
+        self.published = Some(entry.id.clone());
+        self.local = Some(entry);
+    }
+
+    fn unfinished(&self) -> Option<Unfinished> {
+        let takeover = self.takeover.as_ref()?;
+        (takeover.step != Step::Done).then(|| Unfinished {
+            newest: takeover.newest(),
+        })
+    }
 }
 
 /// Promotion inputs shared by the lease client, the hub runtime and status.
 #[derive(Debug, Default)]
 pub struct CheckpointState {
     inner: parking_lot::Mutex<Inner>,
+    /// Moves to this machine under way ([`Self::begin_move`]).
+    moves: AtomicUsize,
+    /// Orders the writes of the takeover record.
+    saving: tokio::sync::Mutex<()>,
 }
 
-static SHARED: LazyLock<Arc<CheckpointState>> = LazyLock::new(Arc::default);
+/// The hub database here is not the bot's newest state, so no checkpoint of it may be published.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    /// The recorded checkpoint that is, when it is known: a release may name it again.
+    pub newest: Option<String>,
+}
+
+/// Holds automatic takeovers back until dropped ([`CheckpointState::begin_move`]).
+pub struct MoveUnderWay(Arc<CheckpointState>);
+
+impl Drop for MoveUnderWay {
+    fn drop(&mut self) {
+        self.0.moves.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(test))]
+static SHARED: std::sync::LazyLock<Arc<CheckpointState>> = std::sync::LazyLock::new(Arc::default);
+#[cfg(test)]
+thread_local! {
+    /// One daemon per test thread, so no test takes another's pending import.
+    static SHARED: Arc<CheckpointState> = Arc::default();
+}
 
 /// This daemon's state.
 pub fn shared() -> Arc<CheckpointState> {
-    Arc::clone(&*SHARED)
+    #[cfg(not(test))]
+    return Arc::clone(&*SHARED);
+    #[cfg(test)]
+    return SHARED.with(Arc::clone);
 }
 
 /// [`CheckpointState::status`] of this daemon at `now` (unix seconds).
 pub fn promotion_status(now: u64) -> PromotionStatus {
-    SHARED.status(now)
+    shared().status(now)
 }
 
 impl CheckpointState {
@@ -402,13 +517,93 @@ impl CheckpointState {
         self.inner.lock().local = local;
     }
 
+    /// Forgets everything known of the bot hosted before, so the next one never reports or
+    /// releases with its checkpoint. The next open records its own `hub_stopped`.
+    pub fn reset_for_bot(&self) {
+        let mut inner = self.inner.lock();
+        *inner = Inner {
+            hub_stopped: inner.hub_stopped,
+            ..Inner::default()
+        };
+    }
+
+    /// A person moves the bot here: until the guard drops, only the move itself asks for the
+    /// lease. The standby's own takeover would otherwise race the move's import, and run the bot
+    /// on this machine's old database when that import is refused.
+    pub fn begin_move(self: &Arc<Self>) -> MoveUnderWay {
+        self.moves.fetch_add(1, Ordering::SeqCst);
+        MoveUnderWay(Arc::clone(self))
+    }
+
+    /// Whether this machine leaves the lease alone unless a person asks: the owner stopped the
+    /// hub here, or a move is under way.
+    pub fn waits_for_a_person(&self) -> bool {
+        self.hub_stopped() || self.moves.load(Ordering::SeqCst) > 0
+    }
+
+    /// A lapsed holder's last report cannot be continued, for `refused`: the hub goes on, on
+    /// purpose, with what this machine had, which is nothing without an `own_copy`.
+    pub fn note_import_refused(&self, refused: MoveError, own_copy: bool) {
+        let runs = if own_copy {
+            "the bot runs here from this machine's own older copy"
+        } else {
+            "the bot started empty here, because this machine had no copy of it"
+        };
+        let mut inner = self.inner.lock();
+        let fence = inner.takeover.as_ref().map_or(0, |takeover| takeover.fence);
+        let older_copy = Some(Trouble {
+            code: refused.code,
+            message: format!(
+                "{runs}, without the last state its previous machine reported: {}. That machine \
+                 still has its own hub database; copy it before it takes the bot back if you need it",
+                refused.message
+            ),
+        });
+        inner.takeover = Some(Takeover {
+            older_copy,
+            ..Takeover::done(fence)
+        });
+    }
+
+    /// Why this machine, which holds the lease, runs no hub, or runs it without the state its
+    /// last holder reported. The latter is kept until the next takeover.
+    pub fn takeover_problem(&self) -> Option<Trouble> {
+        let inner = self.inner.lock();
+        inner
+            .start_failed
+            .clone()
+            .or_else(|| inner.takeover.as_ref()?.older_copy.clone())
+    }
+
+    /// The hub did not open for the lease this machine holds, or (`None`) it did.
+    pub fn note_start_failed(&self, error: Option<String>) {
+        self.inner.lock().start_failed = error.map(|error| Trouble {
+            code: SUPERVISOR_HUB_NOT_STARTED.to_owned(),
+            message: format!(
+                "this machine holds the bot but its hub did not open on the state it took over \
+                 ({error}). That state is kept: run `ferryx-cli supervisor bots unhost` here, then \
+                 host the bot here again or on another machine"
+            ),
+        });
+    }
+
+    /// The hub lost the lease while it ran, so its last checkpoint misses what it wrote since: a
+    /// release that gives up a late grant must not record it as the final one.
+    pub fn forget_published(&self) {
+        self.inner.lock().published = None;
+    }
+
     pub fn hub_stopped(&self) -> bool {
         self.inner.lock().hub_stopped
     }
 
     /// The owner's `hub_stopped` here: a stopped machine never promotes itself.
     pub fn set_hub_stopped(&self, stopped: bool) {
-        self.inner.lock().hub_stopped = stopped;
+        let mut inner = self.inner.lock();
+        inner.hub_stopped = stopped;
+        if let Some(takeover) = inner.takeover.as_mut().filter(|t| t.step == Step::Owed) {
+            takeover.runs_here = !stopped;
+        }
     }
 
     /// This machine's hub database now reflects checkpoint `id` (it exported or imported it).
@@ -423,10 +618,135 @@ impl CheckpointState {
 
     /// The holder exported `entry`: newest local, reported on the next renew.
     pub fn publish(&self, entry: StoredCheckpoint) {
+        self.inner.lock().publish(entry);
+    }
+
+    /// [`Self::publish`] of an export of the database as it stood at `base`
+    /// ([`Self::takeover`]). False, with nothing changed, when that database was not this hold's
+    /// own state, or a grant came in while it was exported.
+    pub fn publish_from(&self, base: &Option<Takeover>, entry: StoredCheckpoint) -> bool {
         let mut inner = self.inner.lock();
-        inner.staged = Some(entry.id.clone());
-        inner.published = Some(entry.id.clone());
-        inner.local = Some(entry);
+        if inner.unfinished().is_some() || inner.takeover != *base {
+            return false;
+        }
+        inner.publish(entry);
+        true
+    }
+
+    pub fn takeover(&self) -> Option<Takeover> {
+        self.inner.lock().takeover.clone()
+    }
+
+    /// Why the hub database here may not be published. `None`: it is this hold's own state.
+    pub fn unfinished(&self) -> Option<Unfinished> {
+        self.inner.lock().unfinished()
+    }
+
+    /// Reads the record of the hosted bot's last takeover from `file`, before its hub runs.
+    pub async fn load_takeover(&self, file: Option<PathBuf>) {
+        let takeover = match &file {
+            Some(path) => takeover::load(path).await,
+            None => None,
+        };
+        let mut inner = self.inner.lock();
+        inner.takeover = takeover;
+        inner.takeover_file = file;
+    }
+
+    /// Writes the record down. Until it is, nothing may act on what it says.
+    pub async fn save_takeover(&self) -> Result<(), String> {
+        let _saving = self.saving.lock().await;
+        self.write_takeover().await
+    }
+
+    async fn write_takeover(&self) -> Result<(), String> {
+        let (file, takeover) = {
+            let inner = self.inner.lock();
+            (inner.takeover_file.clone(), inner.takeover.clone())
+        };
+        match file.zip(takeover) {
+            Some((file, takeover)) if takeover.step != Step::Unreadable => {
+                takeover::save(file, takeover).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The hub is open on the state `taken` owed: its database is this hold's own from here on. A
+    /// grant that arrived meanwhile stays owed. When the record cannot be written the import stays
+    /// owed too: a restart would otherwise import the checkpoint again over what the hub wrote.
+    pub async fn finish_takeover(&self, taken: Option<Takeover>) -> Result<(), String> {
+        let _saving = self.saving.lock().await;
+        {
+            let mut inner = self.inner.lock();
+            if let (Some(takeover), Some(taken)) = (inner.takeover.as_mut(), &taken) {
+                if takeover.step == Step::Owed
+                    && takeover.fence == taken.fence
+                    && takeover.checkpoint_id == taken.checkpoint_id
+                {
+                    takeover.step = Step::Done;
+                }
+            }
+        }
+        let written = self.write_takeover().await;
+        if written.is_err() {
+            let mut inner = self.inner.lock();
+            if let (Some(takeover), Some(taken)) = (inner.takeover.as_mut(), &taken) {
+                if takeover.step == Step::Done && taken.step == Step::Owed {
+                    *takeover = taken.clone();
+                }
+            }
+        }
+        written
+    }
+
+    /// Before the lease is asked for: when the last query found the bot handed over and this
+    /// machine has its final state, a grant will owe that import. Noted first, because the answer
+    /// may be lost with this process. Returns whether there is something to save.
+    pub fn note_asking(&self) -> bool {
+        let mut inner = self.inner.lock();
+        let Some((checkpoint, fence)) = inner.released.clone() else {
+            return false;
+        };
+        let have = inner
+            .local
+            .as_ref()
+            .is_some_and(|local| local.pulled && local.id == checkpoint);
+        let own_hold = inner
+            .takeover
+            .as_ref()
+            .is_some_and(|takeover| takeover.fence == fence);
+        if !have || own_hold {
+            return false;
+        }
+        inner.takeover = Some(Takeover {
+            step: Step::Asked,
+            checkpoint_id: Some(checkpoint),
+            handoff: true,
+            ..Takeover::done(fence)
+        });
+        true
+    }
+
+    /// The hub database here no longer is what the last import staged.
+    pub fn forget_own(&self) {
+        self.inner.lock().staged = None;
+    }
+
+    /// The final release is about to be sent, naming `checkpoint`.
+    pub fn release_with(&self, checkpoint: Option<String>) {
+        let mut inner = self.inner.lock();
+        inner.published = checkpoint;
+        inner.releasing = true;
+    }
+
+    pub fn releasing(&self) -> bool {
+        self.inner.lock().releasing
+    }
+
+    /// The hub runs: whatever release was on its way is over.
+    pub fn note_running(&self) {
+        self.inner.lock().releasing = false;
     }
 
     /// The published checkpoint the relay has not acknowledged yet (sent with a renew).
@@ -464,8 +784,12 @@ impl CheckpointState {
         let mut inner = self.inner.lock();
         let local = inner.local.as_ref().map(|local| local.id.clone());
         inner.released = match (ack.outcome, &ack.released, &ack.checkpoint_id, ack.fence) {
-            (SupervisorLeaseOutcome::Released, Some(_), Some(checkpoint), Some(fence)) => {
-                Some((checkpoint.clone(), fence))
+            (SupervisorLeaseOutcome::Released, Some(released), Some(checkpoint), Some(fence))
+                if released.records_final_state() != Some(false) =>
+            {
+                // The relay keeps a holder's fence when it takes its own bot back.
+                let own = ack.holder_machine_id.as_deref() == Some(machine_id);
+                Some((checkpoint.clone(), if own { fence } else { fence + 1 }))
             }
             _ => None,
         };
@@ -526,51 +850,90 @@ impl CheckpointState {
     }
 
     /// The relay granted an acquire at `fence` recording `checkpoint`. A takeover (`was_holder`
-    /// false) whose recorded checkpoint is this machine's newest, but not what its database
-    /// already reflects, leaves that checkpoint to import before the hub runs
-    /// ([`Self::take_pending_import`]).
+    /// false) whose recorded checkpoint is this machine's newest pulled one owes its import before
+    /// the hub runs or publishes ([`Self::pending_import`]). The caller saves the record
+    /// ([`Self::save_takeover`]) before it acts on the grant.
     ///
-    /// The import is a hand-off when the last query found the lease released in the granted
-    /// fence's epoch recording that checkpoint: a plain release the relay still records at the
-    /// holder's fence is a clean `hub stop`, which publishes its final checkpoint after the hub
-    /// generation ended ([`publish_then_release`]); a stale-fence release never matches a row
-    /// whose fence moved on. Anything else (a lapsed holder's last report, a row from an older
-    /// relay epoch, a takeover no query preceded) may be older than what the holder ran: a
-    /// restore.
+    /// The import is a hand-off when the last query found the lease released, with that checkpoint
+    /// recorded as the holder's final one, at the fence before this grant
+    /// ([`crate::remote::protocol::SupervisorLeaseReleased::records_final_state`]): a clean
+    /// `hub stop`, an unhost and a move publish it after the hub generation ended
+    /// ([`publish_then_release`]). A relay too old to say so is believed, as its plain releases
+    /// are clean stops too. Anything else (a lapsed holder's last report, a holder removed from
+    /// the account, a row from an older relay epoch, a takeover no query preceded) may be older
+    /// than what the holder ran: a restore.
+    ///
+    /// The relay gives a machine that takes its own bot back the same fence, so a record at the
+    /// granted fence is about this very hold: what it owed it still owes, and a finished takeover
+    /// is not repeated over what the hub wrote since.
     pub fn note_granted(&self, checkpoint: Option<&str>, was_holder: bool, fence: Option<u64>) {
+        use crate::account::supervisor_lease::fence_epoch;
         let mut inner = self.inner.lock();
         inner.refusal = None;
+        inner.releasing = false;
         let released = inner.released.take();
-        let Some(checkpoint) = checkpoint else { return };
-        let have = inner
-            .local
-            .as_ref()
-            .is_some_and(|local| local.id == checkpoint && local.pulled);
-        if !was_holder && have && inner.staged.as_deref() != Some(checkpoint) {
-            let handoff = matches!(
-                (released, fence),
-                (Some((released, released_fence)), Some(fence))
-                    if released == checkpoint
-                        && crate::account::supervisor_lease::fence_epoch(released_fence)
-                            == crate::account::supervisor_lease::fence_epoch(fence)
-            );
-            let kind = if handoff {
-                ImportKind::Handoff
-            } else {
-                ImportKind::Restore
-            };
-            tracing::info!(
-                checkpoint,
-                ?kind,
-                "supervisor promotion imports the recorded checkpoint"
-            );
-            inner.pending_import = Some((checkpoint.to_owned(), kind));
+        let fence = fence.unwrap_or(0);
+        let earlier = inner.takeover.take();
+        if was_holder {
+            inner.takeover = earlier
+                .filter(|takeover| takeover.step != Step::Asked)
+                .map(|takeover| Takeover { fence, ..takeover });
+            return;
         }
+        // Across a relay epoch the fence says nothing. What was owed then is still newer than the
+        // copy here.
+        let same_hold = earlier.filter(|takeover| {
+            takeover.fence == fence
+                || takeover.step == Step::Unreadable
+                || (takeover.step == Step::Owed
+                    && fence_epoch(takeover.fence) != fence_epoch(fence))
+        });
+        if same_hold.as_ref().is_some_and(|t| t.step == Step::Done) {
+            inner.takeover = same_hold;
+            return;
+        }
+        let runs_here = !inner.hub_stopped;
+        let pulled = checkpoint.filter(|checkpoint| {
+            inner
+                .local
+                .as_ref()
+                .is_some_and(|local| local.id == *checkpoint && local.pulled)
+        });
+        inner.takeover = Some(match (pulled, same_hold) {
+            (Some(checkpoint), same_hold) => {
+                let handoff = released
+                    .is_some_and(|(released, at)| released == checkpoint && at == fence)
+                    || same_hold.is_some_and(|t| {
+                        t.handoff && t.checkpoint_id.as_deref() == Some(checkpoint)
+                    });
+                tracing::info!(
+                    checkpoint,
+                    handoff,
+                    "supervisor promotion takes the recorded checkpoint over"
+                );
+                Takeover {
+                    step: Step::Owed,
+                    checkpoint_id: Some(checkpoint.to_owned()),
+                    handoff,
+                    runs_here,
+                    ..Takeover::done(fence)
+                }
+            }
+            (None, Some(owed)) if owed.step != Step::Asked => Takeover { fence, ..owed },
+            (None, _) => Takeover::done(fence),
+        });
     }
 
-    /// The checkpoint a promotion must import first, once, and how.
-    pub fn take_pending_import(&self) -> Option<(String, ImportKind)> {
-        self.inner.lock().pending_import.take()
+    /// The checkpoint this hold must import before its hub runs, and how.
+    pub fn pending_import(&self) -> Option<(String, ImportKind)> {
+        let inner = self.inner.lock();
+        let owed = inner.takeover.as_ref().filter(|t| t.step == Step::Owed)?;
+        let kind = if owed.handoff {
+            ImportKind::Handoff
+        } else {
+            ImportKind::Restore
+        };
+        Some((owed.checkpoint_id.clone()?, kind))
     }
 
     /// Whether this machine's hub database already reflects checkpoint `id`.
@@ -595,6 +958,7 @@ impl CheckpointState {
             block_reason: block.as_ref().map(ToString::to_string),
             checkpoint_id: local.as_ref().map(|local| local.id.clone()),
             checkpoint_age_secs: local.map(|local| now.saturating_sub(local.at)),
+            takeover_problem: self.takeover_problem(),
         }
     }
 }
@@ -658,14 +1022,15 @@ impl MoveError {
         holder: &str,
         checkpoint_at: Option<u64>,
     ) -> Self {
-        let since = checkpoint_at.map_or_else(|| "the last sync".to_owned(), |at| at.to_string());
+        let from = holder_label.as_deref().unwrap_or(holder);
+        let lost = checkpoint_at.map_or_else(
+            || format!("this machine has no copy of the supervisor, so it would start empty and everything on {from} would be lost"),
+            |at| format!("changes since {at} on {from} will be lost"),
+        );
         let mut error = Self::new(
             409,
             SUPERVISOR_FORCE_REQUIRED,
-            format!(
-                "changes since {since} on {} will be lost; confirm with force",
-                holder_label.as_deref().unwrap_or(holder)
-            ),
+            format!("{lost}; confirm with force"),
         );
         error
             .details
@@ -716,14 +1081,40 @@ pub trait MoveImport: Send + Sync {
     async fn discard(&self);
 }
 
-/// Imports checkpoint `id` from the local store unless the hub already reflects it.
+/// The refusal to go back to a lapsed holder's last report, saying what a person can do.
+/// `known`: whether the relay tells a hand-over from a lapse at all.
+fn lapsed_restore_refused(mut error: MoveError, holder: &str, known: bool) -> MoveError {
+    if error.code == ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED {
+        let why = if known {
+            format!("{holder} went away without handing the bot over")
+        } else {
+            format!("the account relay is too old to say whether {holder} handed the bot over")
+        };
+        error.message = format!(
+            "{why}: its last report may be older than \
+             what it ran, and this bot's conversation cannot go back to an older state ({}). Start \
+             Ferryx on {holder} and move the bot again. If that machine is gone, host the bot here \
+             (`ferryx-cli supervisor bots host <id>`): it then runs from this machine's own copy, \
+             without that report",
+            error.message
+        );
+    }
+    error
+}
+
+/// Imports checkpoint `id` from the local store unless the hub already reflects it. `granted` is
+/// the fence its lease will have here, for the record of the takeover.
 async fn import_local(
     importer: &dyn MoveImport,
     store: &CheckpointStore,
     state: &CheckpointState,
     id: &str,
     kind: ImportKind,
+    granted: Option<u64>,
 ) -> Result<bool, MoveError> {
+    if let (ImportKind::Handoff, Some(fence)) = (kind, granted) {
+        state.inner.lock().released = Some((id.to_owned(), fence));
+    }
     if state.reflects(id) {
         return Ok(false);
     }
@@ -773,10 +1164,10 @@ async fn acquire_or_discard(
 /// recorded one); otherwise only an explicit `force` takes over. A free lease recording a
 /// checkpoint this machine does not have (a retried move after a release-to whose target
 /// failed, or a lapsed holder's last report) is first pulled from the machine the row names
-/// ([`pull_recorded_from`]); only when that fails is `force` required. A free lease a move released
-/// (the relay reports its reservation target, kept after the reservation lapsed) records that
-/// holder's final checkpoint, taken after it stood its generation down, so it is imported as a
-/// hand-off: a move retried after a failed hand-back is not refused as a restore.
+/// ([`pull_recorded_from`]); only when that fails is `force` required. A free lease whose release
+/// recorded the holder's final checkpoint (a clean `hub stop`, an unhost, or a move, which the
+/// relay reports even after its reservation lapsed) is imported as a hand-off: that state was
+/// taken after the holder stood its generation down. A lapsed lease stays a restore.
 pub async fn move_here(
     lease: &dyn MoveLease,
     peer: &dyn MovePeer,
@@ -828,6 +1219,7 @@ pub async fn move_here(
                 state,
                 &holder,
                 final_checkpoint.as_deref(),
+                ack.fence.map(|fence| fence + 1),
                 now,
             )
             .await
@@ -884,26 +1276,39 @@ pub async fn move_here(
                 // a hub holding its own different supervisor is refused before the lease moves.
                 let mut imported = false;
                 if let Some(local) = local.as_ref().filter(|local| local.pulled) {
-                    imported = import_local(importer, store, state, &local.id, ImportKind::Restore)
-                        .await?;
+                    imported =
+                        import_local(importer, store, state, &local.id, ImportKind::Restore, None)
+                            .await?;
                 }
                 return acquire_or_discard(lease, importer, state, imported, true).await;
             }
-            // A move's release recorded the holder's newest state: a hand-off. Any other free
+            // A release that recorded its holder's final state is a hand-off. Any other free
             // lease may be a lapsed holder's last report, older than what it ran on: a restore.
-            let moved = ack
+            let is_final = ack
                 .released
                 .as_ref()
-                .is_some_and(|released| released.reserved_for.is_some());
-            let kind = if moved {
+                .is_some_and(|released| released.records_final_state() == Some(true));
+            let kind = if is_final {
                 ImportKind::Handoff
             } else {
                 ImportKind::Restore
             };
+            let granted = ack
+                .fence
+                .map(|fence| if holder == me { fence } else { fence + 1 });
             let mut imported = false;
             if let (Some(id), Some(local)) = (&ack.checkpoint_id, &local) {
                 if local.pulled {
-                    imported = import_local(importer, store, state, id, kind).await?;
+                    imported = import_local(importer, store, state, id, kind, granted)
+                        .await
+                        .map_err(|error| {
+                            let holder = ack.holder_label.as_deref().unwrap_or(&holder);
+                            let known = ack
+                                .released
+                                .as_ref()
+                                .is_none_or(|released| released.records_final_state().is_some());
+                            lapsed_restore_refused(error, holder, known)
+                        })?;
                 }
             }
             acquire_or_discard(lease, importer, state, imported, false).await
@@ -952,6 +1357,7 @@ async fn take_released(
     state: &CheckpointState,
     holder: &str,
     final_checkpoint: Option<&str>,
+    granted: Option<u64>,
     now: u64,
 ) -> Result<bool, MoveError> {
     let mut imported = false;
@@ -972,7 +1378,7 @@ async fn take_released(
             let saved = save_blocking(store, id, bytes, now).await?;
             state.set_local(Some(saved));
         }
-        imported = import_local(importer, store, state, id, ImportKind::Handoff).await?;
+        imported = import_local(importer, store, state, id, ImportKind::Handoff, granted).await?;
     }
     acquire_or_discard(lease, importer, state, imported, false).await
 }
@@ -1026,13 +1432,14 @@ pub async fn pull_recorded_from(
 /// What a holder's clean `hub stop` did with the supervisor lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanStop {
-    /// The final checkpoint was published, then the lease released recording it.
-    Released { checkpoint: String },
+    /// The final checkpoint was published, then the lease released recording it. `None`: the hub
+    /// here had no newer state than the relay records, which stands.
+    Released { checkpoint: Option<String> },
     /// No final checkpoint: the lease is kept rather than released with an older checkpoint
     /// recorded (a standby would take over without the last changes).
     NotPublished { error: String },
     /// Published, but the lease client did not release.
-    NotReleased { checkpoint: String },
+    NotReleased { checkpoint: Option<String> },
 }
 
 /// A holder's clean stop (plan todo 8): publishes the final checkpoint first, so the release
@@ -1041,7 +1448,7 @@ pub enum CleanStop {
 pub async fn publish_then_release<P, PF, R, RF>(publish: P, release: R) -> CleanStop
 where
     P: FnOnce() -> PF,
-    PF: std::future::Future<Output = Result<String, String>>,
+    PF: std::future::Future<Output = Result<Option<String>, String>>,
     R: FnOnce() -> RF,
     RF: std::future::Future<Output = bool>,
 {
@@ -1053,10 +1460,16 @@ where
         }
     };
     if release().await {
-        tracing::info!(checkpoint = %checkpoint, "hub stop: supervisor lease released with the final checkpoint");
+        tracing::info!(
+            ?checkpoint,
+            "hub stop: supervisor lease released with the final checkpoint"
+        );
         CleanStop::Released { checkpoint }
     } else {
-        tracing::warn!(checkpoint = %checkpoint, "hub stop: the supervisor lease was not released");
+        tracing::warn!(
+            ?checkpoint,
+            "hub stop: the supervisor lease was not released"
+        );
         CleanStop::NotReleased { checkpoint }
     }
 }

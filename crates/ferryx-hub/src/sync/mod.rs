@@ -26,18 +26,29 @@
 //!   and not on another.)
 //! - Echoes: the same version again is skipped without a revision bump, and a row records the
 //!   peer it came from (`received_from`) so an exchange never sends it back there.
+//! - Memory of the agent harnesses follows its own rule (compare-and-append, both versions of a
+//!   conflict kept) in [`agent_memory`]; it shares the rounds, the page and the route.
 //! - Session events are append-only and deduplicated by `event_id` while preserving
 //!   `parent_thread_id` for delegated child-thread folding.
 
+mod agent_memory;
+#[cfg(test)]
+mod agent_memory_tests;
 pub mod api;
 mod exchange;
 #[cfg(test)]
 mod exchange_tests;
 
+pub use agent_memory::{
+    append_export, export_cursor, pending_rows, record_outcomes, retry_refused, summary,
+    AgentExport, AgentIdentitySummary, AgentMemoryAnswer, AgentMemoryKey, AgentMemoryOffer,
+    AgentMemoryPage, AgentMemoryPush, AgentMemoryRow, Ancestor, AppendReport, ForeignMemory,
+    RowOutcome, AGENT_ROW_MAX_BYTES,
+};
 pub use exchange::{
-    apply_exchange, complete_exchange, import_from_hub, list_sync_peers, prepare_exchange,
-    record_exchange_failure, ExchangeOutcome, MemorySyncPeer, PreparedExchange, EXCHANGE_BODY_MAX,
-    EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
+    apply_exchange, apply_exchange_with, complete_exchange, import_from_hub, list_sync_peers,
+    prepare_exchange, prepare_exchange_for, record_exchange_failure, ExchangeOutcome,
+    MemorySyncPeer, PreparedExchange, EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
 };
 
 /// Most bytes one memory's text (content, project binding and thread id together) may hold.
@@ -223,6 +234,17 @@ impl MemoryStore {
     }
 }
 
+fn deserialize_absent_or_supervisor_id<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    crate::supervisor_home::SupervisorId::parse(&raw).map_err(serde::de::Error::custom)?;
+    Ok(Some(raw))
+}
+
 /// One exchange round a requester sends: rows it pushes and where its pull resumes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -233,6 +255,33 @@ pub struct MemoryExchangeRequest {
     pub pull_since: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Supervisor bot whose store this round addresses. Absent means `default` (older peers);
+    /// explicit `null`, non-strings, malformed, and over-long ids are rejected.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_absent_or_supervisor_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supervisor_id: Option<String>,
+    /// Agent memory of the bot's group. Sent only to a peer that advertises
+    /// `supervisorAgentMemorySyncV1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_memory: Option<AgentMemoryOffer>,
+}
+
+impl MemoryExchangeRequest {
+    /// Parses [`Self::supervisor_id`]; absent means `default`, malformed is an error.
+    pub fn parse_supervisor_id(
+        &self,
+    ) -> std::result::Result<
+        crate::supervisor_home::SupervisorId,
+        crate::supervisor_home::InvalidSupervisorId,
+    > {
+        match self.supervisor_id.as_deref() {
+            None => Ok(crate::supervisor_home::SupervisorId::default()),
+            Some(raw) => crate::supervisor_home::SupervisorId::parse(raw),
+        }
+    }
 }
 
 /// The responder's answer: what it merged from `pushed`, and one page of its own rows newer than
@@ -246,6 +295,39 @@ pub struct MemoryExchangeResponse {
     pub rows: Vec<SyncedMemory>,
     pub rows_through: i64,
     pub more: bool,
+    /// Supervisor bot whose store produced this answer. Absent from older peers means `default`;
+    /// explicit `null`, non-strings, malformed, and over-long ids are rejected.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_absent_or_supervisor_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supervisor_id: Option<String>,
+    /// The answer to the request's `agentMemory`; absent when it had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_memory: Option<AgentMemoryAnswer>,
+}
+
+impl MemoryExchangeResponse {
+    /// Parses [`Self::supervisor_id`]; absent means `default`, malformed is an error.
+    pub fn parse_supervisor_id(
+        &self,
+    ) -> std::result::Result<
+        crate::supervisor_home::SupervisorId,
+        crate::supervisor_home::InvalidSupervisorId,
+    > {
+        match self.supervisor_id.as_deref() {
+            None => Ok(crate::supervisor_home::SupervisorId::default()),
+            Some(raw) => crate::supervisor_home::SupervisorId::parse(raw),
+        }
+    }
+
+    /// Whether this answer came from `expected`. An absent id (older peer) matches only
+    /// `default`, so a non-default requester never merges a default store's rows.
+    pub fn matches_supervisor_id(&self, expected: &crate::supervisor_home::SupervisorId) -> bool {
+        self.parse_supervisor_id()
+            .is_ok_and(|actual| &actual == expected)
+    }
 }
 
 async fn migrate_store(pool: &SqlitePool) -> Result<()> {

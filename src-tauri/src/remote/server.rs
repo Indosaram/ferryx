@@ -6563,6 +6563,7 @@ fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+        capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
         // The machine event socket carries a `panel.session` frame for every agent transition.
         capabilities.push(super::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
@@ -6577,6 +6578,7 @@ fn gateway_capability_names(
             capabilities.push(supervisor_api::SUPERVISOR_PEER_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY);
         }
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());
@@ -6740,6 +6742,18 @@ mod gateway_capability_name_tests {
 
     #[test]
     fn a_view_device_is_never_offered_exec_or_tcp_forward() {
+        assert!(
+            !gateway_capability_names(true, true, false, true, true, true)
+                .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+        );
+        assert!(
+            gateway_capability_names(true, true, true, false, false, false)
+                .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+        );
+        assert!(
+            !gateway_capability_names(true, false, true, true, true, true)
+                .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+        );
         let names = gateway_capability_names(true, true, false, true, false, false);
         assert!(!names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
         assert!(!names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
@@ -14026,6 +14040,24 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/supervisor/start", post(supervisor_api::http_start))
         .route(
+            "/api/v1/supervisor/bots",
+            get(supervisor_api::bots::http_list)
+                .post(supervisor_api::bots::http_create)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+        )
+        .route(
+            "/api/v1/supervisor/bots/unhost",
+            post(supervisor_api::bots::http_unhost),
+        )
+        .route(
+            "/api/v1/supervisor/bots/{id}/{verb}",
+            post(supervisor_api::bots::http_change).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        .route(
             "/api/v1/supervisor/release-to",
             post(supervisor_api::http_release_to).layer(axum::extract::DefaultBodyLimit::max(
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
@@ -14172,6 +14204,22 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             ),
         )
         .route(
+            "/api/v1/supervisor/peer/chat-attachment",
+            post(supervisor_chat_peer_api::http_peer_chat_attachment).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
+                ),
+            ),
+        )
+        .route(
+            "/api/v1/supervisor/chat/attachments",
+            post(supervisor_chat_api::http_stage_attachment).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
+                ),
+            ),
+        )
+        .route(
             "/api/v1/supervisor/chat/threads",
             get(supervisor_chat_api::http_list_threads)
                 .post(supervisor_chat_api::http_create_thread),
@@ -14193,6 +14241,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
                 ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
             )),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
+            post(supervisor_chat_api::http_cancel_turn),
         )
         .route(
             "/api/v1/supervisor/chat/outbox",
@@ -14503,6 +14555,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/push/preferences", post(push_preferences))
         .fallback(remote_fallback)
         .method_not_allowed_fallback(remote_method_not_allowed)
+        .layer(axum::middleware::from_fn(bot_admission_middleware))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             token_lifetime_middleware,
@@ -14664,6 +14717,21 @@ tokio::task_local! {
     /// Set only by [`token_lifetime_middleware`] around the handler of a cookie-authenticated
     /// request, so [`authenticate_machine_request`] resolves it to the cookie's device.
     static COOKIE_AUTHENTICATED_DEVICE: CookieAuthenticatedDevice;
+}
+
+/// Binds the bot a supervisor route admits to its request (see `hub_runtime::with_admission`).
+async fn bot_admission_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    crate::hub_runtime::with_admission(async move {
+        let response = next.run(request).await;
+        match crate::hub_runtime::admission_override() {
+            Some(failure) => supervisor_api::service_refusal(&failure),
+            None => response,
+        }
+    })
+    .await
 }
 
 /// Enforces the bearer token's absolute lifetime on every route and rotates it on reconnect.

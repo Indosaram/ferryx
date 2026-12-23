@@ -111,7 +111,11 @@ impl RequestFailure {
 /// 500, never a silent conflict.
 pub fn status_for_code(code: &str) -> u16 {
     match code {
-        "INVALID_REQUEST" | "WAIT_CYCLE" | "CROSS_OWNER" | admission::LEGACY_DONE_CHECK_INVALID => 400,
+        "INVALID_REQUEST"
+        | "WAIT_CYCLE"
+        | "CROSS_OWNER"
+        | crate::supervisor_home::InvalidSupervisorId::CODE
+        | admission::LEGACY_DONE_CHECK_INVALID => 400,
         // A handover the owner must restate: no instruction, or an inline check that does not parse.
         "SUPERVISOR_INSTRUCTION_REQUIRED" | super::app_work::SUPERVISOR_CHECK_INVALID => 400,
         "UNAUTHORIZED" | "FORBIDDEN" => 403,
@@ -131,6 +135,7 @@ pub fn status_for_code(code: &str) -> u16 {
         | "RUN_MISMATCH"
         | "SESSION_MISMATCH"
         | "TURN_IN_FLIGHT"
+        | "SUPERVISOR_NOT_HOSTED"
         | NOTHING_TO_RELEASE
         | super::memory::MEMORY_CONTENT_RETAINED
         | super::memory::MEMORY_REFUSED
@@ -141,6 +146,9 @@ pub fn status_for_code(code: &str) -> u16 {
         | admission::LEGACY_TERMS_CHANGED
         | admission::LEGACY_GOAL_OFF
         | crate::holder::SUPERVISOR_STANDBY
+        | crate::holder::SUPERVISOR_NOT_HOSTED
+        | crate::holder::SUPERVISOR_DAEMON_TOO_OLD
+        | crate::holder::SUPERVISOR_PEER_TOO_OLD
         | crate::supervisor_chat::ops::TURN_IN_PROGRESS
         | crate::supervisor_chat::ops::CHAT_OUTBOX_FULL
         | crate::supervisor_chat::ops::CHAT_ATTACHMENTS_NOT_QUEUEABLE
@@ -160,7 +168,10 @@ pub fn status_for_code(code: &str) -> u16 {
         // the hub handed over): a conflict the caller can see, never a server fault.
         "INVALID_STATE" => 409,
         "STORAGE" | "INTERNAL" => 500,
-        "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" | "INVENTORY_INCOMPLETE" => 503,
+        "SUPERVISOR_UNAVAILABLE"
+        | "JUDGE_UNAVAILABLE"
+        | "INVENTORY_INCOMPLETE"
+        | crate::holder::SUPERVISOR_HOLDER_UNREACHABLE => 503,
         // The fleet or the session tools could not be read right now.
         "SUPERVISOR_FLEET_UNAVAILABLE" | "SUPERVISOR_SESSIONS_UNAVAILABLE" => 503,
         code if code.starts_with("MHC_") || code.starts_with("MEMORY_") => 503,

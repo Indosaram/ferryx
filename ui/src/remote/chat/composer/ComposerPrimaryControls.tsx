@@ -51,25 +51,34 @@ export const ComposerStopButton: React.FC<{
   readonly stopArmed: boolean;
   readonly handleStop: () => void;
   readonly density: ChatDensity;
-}> = ({ stopArmed, handleStop, density }) => {
+  readonly stopping?: boolean;
+  readonly testId?: string;
+}> = ({ stopArmed, handleStop, density, stopping = false, testId = "stop-button" }) => {
   const dc = chatDensityClasses(density);
   const roundAction = roundActionClass(density);
   return (
     <button
       type="button"
-      data-testid="stop-button"
+      data-testid={testId}
       data-armed={stopArmed || undefined}
-      aria-label={stopArmed ? "Tap again to stop the running turn" : "Stop the running turn"}
-      title="Stop the running turn"
+      aria-label={stopping ? "Stopping…" : stopArmed ? "Tap again to stop the running turn" : "Stop the running turn"}
+      title={stopping ? "Stopping…" : "Stop the running turn"}
+      disabled={stopping}
       onClick={handleStop}
       className={cn(
         roundAction,
-        stopArmed
-          ? "bg-chat-danger text-chat-screen ring-2 ring-chat-danger/40 ring-offset-1 ring-offset-chat-composer-surface"
-          : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
+        stopping
+          ? "cursor-wait bg-chat-surface-raised text-chat-foreground-secondary opacity-80"
+          : stopArmed
+            ? "bg-chat-danger text-chat-screen ring-2 ring-chat-danger/40 ring-offset-1 ring-offset-chat-composer-surface"
+            : "bg-chat-foreground text-chat-screen hover:bg-chat-foreground/90",
       )}
     >
-      <Square aria-hidden="true" className={cn(dc.composerStopIcon, "fill-current")} />
+      {stopping ? (
+        <Loader2 aria-hidden="true" className={cn(dc.composerStopIcon, "animate-spin motion-reduce:animate-none")} />
+      ) : (
+        <Square aria-hidden="true" className={cn(dc.composerStopIcon, "fill-current")} />
+      )}
     </button>
   );
 };
