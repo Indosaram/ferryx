@@ -721,6 +721,10 @@ async fn swap_staged_state(mut launch: HubLaunch) -> Result<HubLaunch, HubError>
     if !staged && !closed {
         return Ok(launch);
     }
+    if staged {
+        // Outbox ids of the database this one replaces: they name other rows from here on.
+        let _ = UNSENT_LINES.send_replace(UnsentLines::default());
+    }
     // Hub::open applies the staged swap before its pool exists.
     let hub = Hub::open(launch.config.clone(), launch.bridge.clone()).await?;
     #[cfg(test)]
@@ -1184,10 +1188,17 @@ where
         reload_memory_store().await;
         // A bot whose config could not be read has none: its hub stays closed, not parked.
         slot_set(&HUB_INPUTS, config.clone().map(inputs));
-        return match config.zip(open) {
-            Some((config, open)) => note_open(open(Arc::clone(server), config).await),
-            None => Ok(()),
+        let (parked, opened) = match config.zip(open) {
+            Some((config, open)) => {
+                let opened = note_open(open(Arc::clone(server), config).await);
+                (opened.is_err(), opened)
+            }
+            None => (true, Ok(())),
         };
+        if parked {
+            chat_tokens::start_parked(Arc::clone(server.remote_state())).await;
+        }
+        return opened;
     }
     crate::supervisor_checkpoint::shared().set_local(None);
     reload_memory_store().await;
@@ -1195,6 +1206,7 @@ where
     set_lease_gate(Some(gate));
     slot_set(&HUB_INPUTS, Some(inputs(HubConfig::default())));
     slot_set(&OPEN_FAILED_AT, None);
+    chat_tokens::start_parked(Arc::clone(server.remote_state())).await;
     tracing::info!(
         "this machine hosts no supervisor bot; hub parked without touching PTY sessions"
     );

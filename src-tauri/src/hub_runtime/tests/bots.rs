@@ -1395,6 +1395,46 @@ async fn the_sync_group_is_chosen_only_while_no_bot_is_hosted() {
     assert_eq!(saved().memory_sync_group, None);
 }
 
+/// Every change of the group ends the running memory driver and starts the new group's on its own
+/// store. The left group's store stays, which keeps what it owns out of the new one.
+#[tokio::test]
+async fn a_group_change_reaches_the_running_memory_driver() {
+    use crate::hub_runtime::memory_sync;
+    let machine = Machine::opening().await;
+    let data = machine.home.path().join("data");
+    memory_sync::use_test_paths(Some((machine.home.path().to_owned(), data.clone())));
+    let drivers: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
+    let log = Arc::clone(&drivers);
+    memory_sync::use_test_driver_starter(Some(Arc::new(move |bot, mut stop| {
+        log.lock().push(format!("{bot} runs"));
+        let log = Arc::clone(&log);
+        tokio::spawn(async move {
+            let _ = stop.wait_for(|stop| *stop).await;
+            log.lock().push(format!("{bot} ended"));
+        })
+    })));
+    let group = |id: Value| machine.ask(json!({"action": "syncGroup", "supervisorId": id}));
+    let ran = || std::mem::take(&mut *drivers.lock());
+
+    machine.ask(json!({"action": "unhost"})).await.unwrap();
+    assert_eq!(ran(), Vec::<String>::new());
+    group(json!("ops")).await.unwrap();
+    assert_eq!(ran(), ["ops runs"]);
+    group(json!("home")).await.unwrap();
+    assert_eq!(ran(), ["ops ended", "home runs"]);
+    let left = memory_sync::other_store_paths(&data, &bot("home")).unwrap();
+    assert_eq!(left, [memory_sync::store_path_in(&data, &bot("ops"))]);
+    // Hosting another bot ends the group: a hosting machine syncs with its own bot.
+    let host = json!({"action": "host", "supervisorId": "ops"});
+    machine.ask(host).await.unwrap();
+    assert_eq!(ran(), ["home ended", "ops runs"]);
+    machine.ask(json!({"action": "unhost"})).await.unwrap();
+    assert_eq!(ran(), ["ops ended"]);
+
+    memory_sync::use_test_driver_starter(None);
+    memory_sync::use_test_paths(None);
+}
+
 #[tokio::test]
 async fn an_unidentified_process_may_list_bots_and_change_nothing() {
     let machine = Machine::opening().await;

@@ -490,6 +490,85 @@ async fn starting_the_checks_again_clears_what_the_previous_bot_left() {
     assert!(gate.all().is_empty());
 }
 
+/// The production bot switch from this child's home; `target`'s hub does not open.
+async fn switch_to(
+    server: &Arc<crate::daemon::server::DaemonServer>,
+    target: Option<&SupervisorId>,
+) -> Result<Option<LeftBot>, RequestFailure> {
+    let home = ferryx_hub::hub_env::home_dir().unwrap();
+    let unopened = |_, _| async { Err("the database is locked".to_owned()) };
+    switch_hosted_bot_in(&home, Arc::clone(server), target.cloned(), unopened).await
+}
+
+#[tokio::test]
+async fn an_unhost_ends_the_token_checks_of_the_bot_it_left() {
+    if !in_child("an_unhost_ends_the_token_checks_of_the_bot_it_left") {
+        return;
+    }
+    let _relay = enrolled(&[("slack", BOT)]);
+    let (_root, server) = daemon();
+    chat_tokens::start(Arc::clone(server.remote_state())).await;
+    let gate = ferryx_hub::chat_gate::gate();
+    assert!(gate.withheld("slack").is_some());
+    assert!(switch_to(&server, None).await.unwrap().is_some());
+    assert_eq!(hosted_bot(), None);
+    assert!(gate.all().is_empty());
+}
+
+/// The bot that comes back parked has its tokens checked, and neither the answer nor the
+/// transition lock waits for the relay.
+#[tokio::test]
+async fn a_rollback_to_a_parked_bot_checks_its_tokens_behind_the_answer() {
+    if !in_child("a_rollback_to_a_parked_bot_checks_its_tokens_behind_the_answer") {
+        return;
+    }
+    let relay = enrolled(&[]);
+    let default = SupervisorId::default();
+    let (_root, server) = daemon();
+    let mut rounds = ferryx_hub::chat_gate::gate().subscribe_rounds();
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    let switch = async {
+        let refused = switch_to(&server, Some(&relay.work)).await.err();
+        assert_eq!(refused.unwrap().code, "SUPERVISOR_SWITCH_FAILED");
+        assert!(HUB_TRANSITION.try_lock().is_ok());
+        answered.send(()).unwrap();
+    };
+    // The relay answers no claim before the switch did.
+    let bound = std::time::Duration::from_secs(10);
+    relay
+        .while_parked(|claim| !claim.fingerprints.is_empty(), switch, async {
+            let answer = tokio::time::timeout(bound, answer).await;
+            answer
+                .expect("the switch does not wait for a claim")
+                .unwrap();
+        })
+        .await;
+    assert_eq!(hosted_bot(), Some(default.clone()));
+    let confirmed = rounds.wait_for(|_| claims_of(&default).tokens.len() == 3);
+    tokio::time::timeout(bound, confirmed)
+        .await
+        .expect("the parked bot's tokens are confirmed")
+        .unwrap();
+}
+
+/// The unsent lines are outbox ids: once a takeover replaced the database, the same ids are
+/// another machine's rows.
+#[tokio::test]
+async fn a_takeover_drops_the_unsent_lines_of_the_database_it_replaced() {
+    if !in_child("a_takeover_drops_the_unsent_lines_of_the_database_it_replaced") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let effects = CountingEffects::new();
+    let launch = generation::hub_with_staged_state(dir.path(), &effects).await;
+    let running = Arc::new(tokio::sync::Mutex::new(None));
+    publish_hub(&launch, &running);
+    UNSENT_LINES.send_modify(|lines| lines.ids.push(7));
+    assert!(start_generation(&running, &launch).await.unwrap());
+    assert!(launch.hub.pool.is_closed(), "the database was replaced");
+    assert_eq!(*UNSENT_LINES.borrow(), UnsentLines::default());
+}
+
 #[tokio::test]
 async fn taking_the_lease_asks_for_a_claim_round() {
     if !in_child("taking_the_lease_asks_for_a_claim_round") {

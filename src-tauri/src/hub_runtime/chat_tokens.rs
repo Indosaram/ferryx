@@ -408,10 +408,19 @@ fn relay_transport(remote: &RemoteGatewayState) -> Transport {
 
 /// Starts the token checks of the bot this machine hosts now, ending those of the bot before it:
 /// one claim round before the hub's first send, then [`follow`] on every lease role, so a
-/// standby's tokens are confirmed when it takes the lease. Opening a hub calls it; a bot switch
-/// (or its rollback) that opens none calls it once the hosted bot is set. With no hosted bot it
-/// only clears what the previous one left.
+/// standby's tokens are confirmed when it takes the lease. Opening a hub calls it.
 pub(super) async fn start(remote: Arc<RemoteGatewayState>) {
+    restart(remote, true).await;
+}
+
+/// [`start`] for a bot switch (or its rollback) that opens no hub, called once the hosted bot is
+/// set: nothing is about to send, so the first round runs behind the caller, who holds
+/// [`super::HUB_TRANSITION`]. With no hosted bot it only clears what the previous one left.
+pub(super) async fn start_parked(remote: Arc<RemoteGatewayState>) {
+    restart(remote, false).await;
+}
+
+async fn restart(remote: Arc<RemoteGatewayState>, before_first_send: bool) {
     static TASK: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>> =
         tokio::sync::Mutex::const_new(None);
     let mut task = TASK.lock().await;
@@ -423,7 +432,7 @@ pub(super) async fn start(remote: Arc<RemoteGatewayState>) {
     chat_gate::gate().forget_wanted();
     chat_gate::gate().publish(BTreeMap::new());
     let published = super::RELAY_PUBLISHED.subscribe();
-    if let Some(check) = hosted_check() {
+    if let Some(check) = hosted_check().filter(|_| before_first_send) {
         let first = relay_transport(&remote);
         let _ = tokio::time::timeout(SEND_WAIT, round(&check, chat_gate::gate(), &first)).await;
     }

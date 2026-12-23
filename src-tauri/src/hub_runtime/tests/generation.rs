@@ -1220,7 +1220,10 @@ async fn the_daemon_wire_hub_start_starts_the_stopped_hub_for_the_owner_only() {
 }
 
 /// A hub at `dir` with its own database and, staged beside it, one another machine wrote.
-async fn hub_with_staged_state(dir: &std::path::Path, effects: &Arc<CountingEffects>) -> HubLaunch {
+pub(super) async fn hub_with_staged_state(
+    dir: &std::path::Path,
+    effects: &Arc<CountingEffects>,
+) -> HubLaunch {
     let database = dir.join("hub.sqlite");
     let local = ferryx_hub::storage::connect(&database).await.unwrap();
     let staged = ferryx_hub::storage::connect(&staged_database(&database).unwrap())
