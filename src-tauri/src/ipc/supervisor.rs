@@ -852,20 +852,29 @@ pub async fn cmd_agent_control_team(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     let request = team_request(&op, body, &local_host_id())?;
-    let inbox = matches!(
-        &request,
-        DaemonRequest::AgentControl {
-            request: AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_),
-            host_id: None,
-            ..
-        }
-    );
-    if let Some(bot) = supervisor_id.filter(|_| inbox) {
+    if let Some(bot) = supervisor_id.filter(|_| belongs_to_bot_machine(&request)) {
         if let Some(answer) = forward(&daemon_client, bot, request.clone()).await? {
             return control_result(answer);
         }
     }
     control_result(daemon_client.send_request(request).await?)
+}
+
+/// Whether a team operation from the panel of a bot held elsewhere goes to that bot's machine: an
+/// inbox answer, and any row on another computer (the ids in such a panel are the holder's, which
+/// may be the only one that reaches the pane). A pane of this computer is operated here.
+fn belongs_to_bot_machine(request: &DaemonRequest) -> bool {
+    matches!(
+        request,
+        DaemonRequest::AgentControl {
+            request: AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_),
+            host_id: None,
+            ..
+        } | DaemonRequest::AgentControl {
+            host_id: Some(_),
+            ..
+        }
+    )
 }
 
 /// The `AgentControl` request for one named team operation. The name must be a team operation
@@ -2172,5 +2181,23 @@ mod tests {
         assert_eq!(jobs["value"]["jobs"].as_array().unwrap().len(), 1);
 
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod bot_machine_tests {
+    use super::*;
+
+    #[test]
+    fn a_row_on_another_computer_goes_to_the_bots_machine_and_a_local_pane_stays() {
+        let row = |host_id: Option<&str>| DaemonRequest::AgentControl {
+            request: AgentControlOp::List,
+            host_id: host_id.map(str::to_owned),
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: None,
+        };
+        assert!(belongs_to_bot_machine(&row(Some("third-computer"))));
+        assert!(!belongs_to_bot_machine(&row(None)));
     }
 }
