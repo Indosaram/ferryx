@@ -186,7 +186,6 @@ export function useSelectedBot(): string | null {
 export type SupervisorBots = {
   /** Null before the first answer, and for a backend without bots. */
   readonly view: BotsView | null;
-  /** True until the first answer. */
   readonly loading: boolean;
   readonly reload: () => void;
 };

@@ -35,53 +35,148 @@ export {
 import type { SupervisorGoalMode } from "./supervisorModel";
 
 export const SUPERVISOR_CHANGED_EVENT = "supervisor_changed";
-let snapshot: SupervisorSnapshot = EMPTY_SNAPSHOT;
-/** The last unified supervisor view the daemon reported, kept while it is unreachable. */
-let lastUnified: UnifiedSupervisorView | null = null;
-/** The last panel read from a holder, kept so a standby shows it while that holder is unreachable. */
-let lastPanel: { readonly holderMachineId: string; readonly snapshot: PanelSnapshot } | null = null;
-let supported = true;
-const listeners = new Set<() => void>();
-let started: Promise<void> | null = null;
 
-function publish(next: SupervisorSnapshot) {
-  snapshot = next;
-  if (next.supervisor) lastUnified = next.supervisor;
-  for (const listener of listeners) listener();
-}
+/**
+ * One bot's view of the hub supervisor. The desktop's own store follows the bot this daemon hosts;
+ * a surface showing a named bot makes its own, so nothing read of one bot is shown for another.
+ */
+export type SupervisorStore = {
+  readonly supervisorId: string | undefined;
+  readonly refresh: () => Promise<void>;
+  /** Subscribe before the first fetch so a change racing it is not lost. */
+  readonly start: () => Promise<void>;
+  /** A surface stopped using this store; the desktop's own keeps following. */
+  readonly release: () => void;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => SupervisorSnapshot;
+  readonly getLastUnified: () => UnifiedSupervisorView | null;
+  readonly rememberPanelSnapshot: (holderMachineId: string, snapshot: PanelSnapshot) => void;
+  /** The last panel read from `holderMachineId`; null when none was, or it came from another holder. */
+  readonly getLastPanelSnapshot: (holderMachineId: string | null | undefined) => PanelSnapshot | null;
+  readonly setLanePaused: (laneKey: string, paused: boolean) => Promise<void>;
+  readonly adoptArchivedGoals: (goalIds: readonly string[]) => Promise<SupervisorCallResult>;
+  readonly unifiedClient: UnifiedSupervisorClient;
+  readonly publish: (next: SupervisorSnapshot) => void;
+  readonly supported: () => boolean;
+  readonly reset: () => void;
+};
 
-export async function refreshSupervisor(): Promise<void> {
-  try {
-    publish(normalizeSnapshot(await invoke<unknown>("cmd_supervisor_snapshot")));
-    supported = true;
-  } catch (error) {
-    // Show the off state rather than stale data, and say why: an older daemon reports that it
-    // needs an upgrade, which is not the same as no hub.
-    supported = false;
-    const message = (error as { message?: unknown })?.message;
-    publish({ ...EMPTY_SNAPSHOT, hub: { available: false, running: false, error: typeof message === "string" ? message : String(error) } });
-  }
-}
+export function createSupervisorStore(supervisorId?: string): SupervisorStore {
+  const bot = supervisorId ? { supervisorId } : {};
+  const command = (name: string, args?: Record<string, unknown>) =>
+    args || supervisorId ? invoke<unknown>(name, { ...args, ...bot }) : invoke<unknown>(name);
+  let snapshot: SupervisorSnapshot = EMPTY_SNAPSHOT;
+  // The last unified view the daemon reported, kept while it is unreachable.
+  let lastUnified: UnifiedSupervisorView | null = null;
+  // The last panel read from a holder, kept so a standby shows it while that holder is unreachable.
+  let lastPanel: { readonly holderMachineId: string; readonly snapshot: PanelSnapshot } | null = null;
+  let supported = true;
+  const listeners = new Set<() => void>();
+  let started: Promise<void> | null = null;
+  let unlisten: (() => void) | null = null;
+  let users = 0;
 
-/** Subscribe before the first fetch so a change racing it is not lost. */
-export function startSupervisorFeed(): Promise<void> {
-  if (!isTauri()) return Promise.resolve();
-  if (started) return started;
-  started = (async () => {
+  const publish = (next: SupervisorSnapshot) => {
+    snapshot = next;
+    if (next.supervisor) lastUnified = next.supervisor;
+    for (const listener of listeners) listener();
+  };
+
+  const refresh = async () => {
     try {
-      await listen(SUPERVISOR_CHANGED_EVENT, () => void refreshSupervisor());
+      publish(normalizeSnapshot(await command("cmd_supervisor_snapshot")));
+      supported = true;
+    } catch (error) {
+      // Show the off state rather than stale data, and say why: an older daemon reports that it
+      // needs an upgrade, which is not the same as no hub.
+      supported = false;
+      const message = (error as { message?: unknown })?.message;
+      publish({ ...EMPTY_SNAPSHOT, hub: { available: false, running: false, error: typeof message === "string" ? message : String(error) } });
+    }
+  };
+
+  const follow = async () => {
+    try {
+      const stop = await listen(SUPERVISOR_CHANGED_EVENT, () => void refresh());
+      // Released while the listener was being set up: nothing follows it anymore.
+      if (supervisorId && users <= 0) stop();
+      else unlisten = stop;
     } catch {
       supported = false;
     }
-    await refreshSupervisor();
-  })();
-  return started;
+    await refresh();
+  };
+
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => void listeners.delete(listener);
+  };
+
+  return {
+    supervisorId,
+    refresh,
+    start: () => {
+      users += 1;
+      if (!isTauri()) return Promise.resolve();
+      started ??= follow();
+      return started;
+    },
+    release: () => {
+      users -= 1;
+      if (!supervisorId || users > 0) return;
+      unlisten?.();
+      unlisten = null;
+      started = null;
+    },
+    subscribe,
+    getSnapshot: () => snapshot,
+    getLastUnified: () => lastUnified,
+    rememberPanelSnapshot: (holderMachineId, panel) => {
+      lastPanel = { holderMachineId, snapshot: panel };
+    },
+    getLastPanelSnapshot: (holderMachineId) =>
+      lastPanel && holderMachineId && lastPanel.holderMachineId === holderMachineId ? lastPanel.snapshot : null,
+    setLanePaused: async (laneKey, paused) => {
+      await command("cmd_supervisor_set_paused", { laneKey, paused });
+      await refresh();
+    },
+    adoptArchivedGoals: async (goalIds) => {
+      try {
+        const value = await command("cmd_supervisor_adopt_archived", { goalIds: [...goalIds] });
+        await refresh();
+        return { kind: "ok", value: value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {} };
+      } catch (error) {
+        const { code, message, status } = ipcRefusal(error);
+        return { kind: "error", code, message, status };
+      }
+    },
+    // The unified supervisor through this desktop's daemon, which owns the hub.
+    unifiedClient: {
+      request: (envelope) => desktopCall(() => command("cmd_supervisor_request", { envelope })),
+      conversation: (projectId, after) =>
+        desktopCall(() => command("cmd_supervisor_read", { request: { view: "conversation", projectId, after } })),
+      memory: () => desktopCall(() => command("cmd_supervisor_read", { request: { view: "memory" } })),
+      remember: (envelope) => desktopCall(() => command("cmd_supervisor_request", { envelope })),
+      refresh: () => void refresh(),
+    },
+    publish,
+    supported: () => supported,
+    reset: () => {
+      lastUnified = null;
+      lastPanel = null;
+    },
+  };
 }
 
-export async function setSupervisorLanePaused(laneKey: string, paused: boolean): Promise<void> {
-  await invoke<boolean>("cmd_supervisor_set_paused", { laneKey, paused });
-  await refreshSupervisor();
+export const desktopSupervisorStore = createSupervisorStore();
+
+export const refreshSupervisor = desktopSupervisorStore.refresh;
+
+export function startSupervisorFeed(): Promise<void> {
+  return desktopSupervisorStore.start();
 }
+
+export const setSupervisorLanePaused = desktopSupervisorStore.setLanePaused;
 
 /**
  * Hand a running pane to the supervisor as one observed goal: the supervisor watches the pane the
@@ -114,7 +209,7 @@ export async function supervisorGoal(request: SupervisorGoalRequest): Promise<vo
 }
 
 export function supervisorFeedSupported(): boolean {
-  return supported;
+  return desktopSupervisorStore.supported();
 }
 
 /** A thrown IPC error as `{code, message, status}`; the UI branches on `code` only. */
@@ -129,30 +224,15 @@ function ipcRefusal(error: unknown): { code: string; message: string; status: nu
 }
 
 /** Adopts open goals of this computer's archived supervisor into the account supervisor. */
-export async function adoptArchivedGoals(goalIds: readonly string[]): Promise<SupervisorCallResult> {
-  try {
-    const value = await invoke<unknown>("cmd_supervisor_adopt_archived", { goalIds: [...goalIds] });
-    await refreshSupervisor();
-    return { kind: "ok", value: value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {} };
-  } catch (error) {
-    const { code, message, status } = ipcRefusal(error);
-    return { kind: "error", code, message, status };
-  }
-}
+export const adoptArchivedGoals = desktopSupervisorStore.adoptArchivedGoals;
 
 /** The last unified supervisor view this desktop saw, or null before the first one. */
 export function getLastUnifiedSupervisor(): UnifiedSupervisorView | null {
-  return lastUnified;
+  return desktopSupervisorStore.getLastUnified();
 }
 
-export function rememberPanelSnapshot(holderMachineId: string, snapshot: PanelSnapshot): void {
-  lastPanel = { holderMachineId, snapshot };
-}
-
-/** The last panel read from `holderMachineId`; null when none was, or it came from another holder. */
-export function getLastPanelSnapshot(holderMachineId: string | null | undefined): PanelSnapshot | null {
-  return lastPanel && holderMachineId && lastPanel.holderMachineId === holderMachineId ? lastPanel.snapshot : null;
-}
+export const rememberPanelSnapshot = desktopSupervisorStore.rememberPanelSnapshot;
+export const getLastPanelSnapshot = desktopSupervisorStore.getLastPanelSnapshot;
 
 /** A refusal keeps its wire code; the UI branches on `code`, never on the message. */
 async function desktopCall(call: () => Promise<unknown>): Promise<SupervisorCallResult> {
@@ -174,40 +254,25 @@ async function desktopCall(call: () => Promise<unknown>): Promise<SupervisorCall
   }
 }
 
-/** The unified supervisor through this desktop's daemon, which owns the hub. */
-export const desktopUnifiedClient: UnifiedSupervisorClient = {
-  request: (envelope) => desktopCall(() => invoke<unknown>("cmd_supervisor_request", { envelope })),
-  conversation: (projectId, after) =>
-    desktopCall(() => invoke<unknown>("cmd_supervisor_read", { request: { view: "conversation", projectId, after } })),
-  memory: () => desktopCall(() => invoke<unknown>("cmd_supervisor_read", { request: { view: "memory" } })),
-  remember: (envelope) => desktopCall(() => invoke<unknown>("cmd_supervisor_request", { envelope })),
-  refresh: () => void refreshSupervisor(),
-};
-
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+export const desktopUnifiedClient: UnifiedSupervisorClient = desktopSupervisorStore.unifiedClient;
 
 /** Snapshot access for non-React consumers (the Inbox hand-off recorder). */
 export function getSupervisorSnapshot(): SupervisorSnapshot {
-  return snapshot;
+  return desktopSupervisorStore.getSnapshot();
 }
 
 export function subscribeSupervisorSnapshot(listener: () => void): () => void {
-  const unsubscribe = subscribe(listener);
-  return () => { unsubscribe(); };
+  return desktopSupervisorStore.subscribe(listener);
 }
 
 /** For tests and previews: replace the snapshot without the daemon. */
 export function setSupervisorSnapshotForTest(next: SupervisorSnapshot) {
-  publish(next);
+  desktopSupervisorStore.publish(next);
 }
 
 /** For tests: forget the last unified view and the last panel. */
 export function resetLastUnifiedSupervisorForTest() {
-  lastUnified = null;
-  lastPanel = null;
+  desktopSupervisorStore.reset();
 }
 
 /**
@@ -229,15 +294,18 @@ export function shouldRefreshSupervisorClock(
 }
 
 /** The live snapshot, the last unified view seen, and a clock that ticks only when a derived state expires. */
-export function useSupervisor(): { snapshot: SupervisorSnapshot; now: number; lastUnified: UnifiedSupervisorView | null } {
-  const current = useSyncExternalStore(subscribe, () => snapshot, () => snapshot);
+export function useSupervisor(
+  store: SupervisorStore = desktopSupervisorStore,
+): { snapshot: SupervisorSnapshot; now: number; lastUnified: UnifiedSupervisorView | null } {
+  const current = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
   const [now, setNow] = useState(() => Date.now());
   const nowRef = useRef(now);
   nowRef.current = now;
   const hadActiveExpiryRef = useRef(false);
   useEffect(() => {
-    void startSupervisorFeed();
-  }, []);
+    void store.start();
+    return () => store.release();
+  }, [store]);
   useEffect(() => {
     const currentNow = Date.now();
     const hasActiveExpiry = nextSupervisionExpiry(current, currentNow) !== null;
@@ -257,5 +325,5 @@ export function useSupervisor(): { snapshot: SupervisorSnapshot; now: number; la
     }, expiry - currentNow + 16);
     return () => clearTimeout(timer);
   }, [current, now]);
-  return { snapshot: current, now, lastUnified };
+  return { snapshot: current, now, lastUnified: store.getLastUnified() };
 }

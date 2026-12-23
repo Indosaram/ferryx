@@ -19,6 +19,7 @@ const HOLDER_FAILURE_CODES: ReadonlySet<string> = new Set([
   'SUPERVISOR_UNAVAILABLE',
   'SUPERVISOR_HOLDER_OUTDATED',
   'SUPERVISOR_HOLDER_REPAIR_REQUIRED',
+  'SUPERVISOR_HOLDER_UNREACHABLE',
 ]);
 
 /** The holder failure an IPC refusal carries, or null for any other error. */
@@ -49,6 +50,11 @@ export function holderFailureText(code: string, holder: string): string {
     default:
       return `${holder} is unreachable. Messages you send are queued here and delivered when it returns or when this machine takes over.`;
   }
+}
+
+/** Why a bot held on another machine is read-only, in the backend's own words. */
+export function awayBotText(bot: string, holder: string, failure: HolderFailure): string {
+  return `${bot} on ${holder} is read-only: ${failure.message || holderFailureText(failure.code, holder)}`;
 }
 
 /** One Adopt per archived goal, for the workspace's overflow menu. */
@@ -83,9 +89,11 @@ export type HolderBannerProps = {
   readonly row?: { readonly adoptable: readonly ArchivedGoal[] };
   /** Sends queued in this machine's chat outbox; null while unknown. Shown while the holder is out of reach. */
   readonly outboxCount?: number | null;
+  /** Replaces the sentence an unreachable holder is told with. */
+  readonly awayText?: string;
 };
 
-export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetry, lease, variant, row, outboxCount = null }: HolderBannerProps) {
+export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetry, lease, variant, row, outboxCount = null, awayText }: HolderBannerProps) {
   const offline = failure !== null;
   const lastRead = showingLast && reachedAtMs !== null ? ` Showing what it reported at ${localTimeLabel(reachedAtMs)}, read-only.` : '';
   const button = leaseButton();
@@ -108,7 +116,7 @@ export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetr
       <div className="flex min-h-6 items-center gap-2">
         <Laptop aria-hidden className="size-3.5 shrink-0" />
         <p role="status" data-testid="supervisor-holder-text" className="min-w-0 flex-1">
-          {offline ? `${holderFailureText(failure.code, holder)}${lastRead}` : `Supervisor runs on ${holder}.`}
+          {offline ? `${awayText ?? holderFailureText(failure.code, holder)}${lastRead}` : `Supervisor runs on ${holder}.`}
         </p>
         {offline ? (
           <button

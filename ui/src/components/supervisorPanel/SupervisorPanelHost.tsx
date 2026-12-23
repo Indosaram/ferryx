@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
 import type { HandOffTarget, PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
@@ -11,7 +11,7 @@ import { applyPanelEvent } from '../../lib/supervisorPanel/model';
 import { legacyGoalsBySession } from '../../lib/supervisorPanel/legacyGoals';
 import { loadDesktopTranscriptPage, type TranscriptPageLoader } from '../../lib/supervisorPanel/transcript';
 import { useTranscript } from '../../lib/supervisorPanel/useTranscript';
-import { adoptArchivedGoals, desktopUnifiedClient, getLastPanelSnapshot, getLastUnifiedSupervisor, refreshSupervisor, rememberPanelSnapshot, useSupervisor } from '../../lib/supervisor';
+import { desktopSupervisorStore, useSupervisor, type SupervisorStore } from '../../lib/supervisor';
 import { SupervisorCallButton } from '../supervisor/SupervisorCallButton';
 import { isStandbyRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
@@ -20,7 +20,7 @@ import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatCl
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import type { WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import { DesktopSupervisorWorkspace } from './DesktopSupervisorWorkspace';
-import { HolderBanner, holderFailureOf, holderFailureText, holderMenuItems, holderName, showsHolderSupervisor, type HolderFailure } from './HolderBanner';
+import { awayBotText, HolderBanner, holderFailureOf, holderFailureText, holderMenuItems, holderName, showsHolderSupervisor, type HolderFailure } from './HolderBanner';
 import { LeaseNotices, StandbyCard, useStandbyLease, type LeaseAdoptResult } from './LeaseStatus';
 import { PanelSurface } from './PanelSurface';
 import { desktopVoicePort } from '../../lib/voiceCallPort';
@@ -64,6 +64,12 @@ export type SupervisorPanelHostProps = {
   chatClient?: SupervisorChatClient;
   /** Whether the supervisor panel is currently shown; defaults to sidebar visibility (true standalone). */
   visible?: boolean;
+  /** The hub state of the bot shown; the default follows the bot this daemon hosts. */
+  store?: SupervisorStore;
+  /** The bot shown, when it is named: `heldBy` is the other machine that holds it. */
+  bot?: { readonly name: string; readonly heldBy: string | null };
+  /** The bot switcher, drawn beside the title. */
+  switcher?: ReactNode;
   /** Desktop dedicated Supervisor rail tab uses the full 2-column workspace layout; sidebar stays compact. */
   layout?: 'sidebar' | 'workspace';
   /** Horizontal macOS traffic-light clearance (px) in the workspace header when sitting beside the rail. */
@@ -164,9 +170,12 @@ export function SupervisorPanelHost({
   triagePortFor = desktopSessionTriagePort,
   now = Date.now,
   loadTranscript = loadDesktopTranscriptPage,
-  adoptArchived = adoptArchivedGoals,
-  refreshHub = refreshSupervisor,
-  unifiedClient: unifiedClientProp = desktopUnifiedClient,
+  store = desktopSupervisorStore,
+  bot,
+  switcher,
+  adoptArchived = store.adoptArchivedGoals,
+  refreshHub = store.refresh,
+  unifiedClient: unifiedClientProp = store.unifiedClient,
   projectMemory = desktopProjectMemoryActions,
   loadPrs = getSupervisorPrs,
   loadWorktrees,
@@ -397,7 +406,7 @@ export function SupervisorPanelHost({
 
   // Legacy lanes are a property of their session: the hub snapshot is read only to find which
   // sessions carry a goal and whether it is paused.
-  const { snapshot: hub } = useSupervisor();
+  const { snapshot: hub } = useSupervisor(store);
   const holderMachineId = hub.hub.holderMachineId ?? null;
 
   // A view is the holder's that served it: when the lease moves (or this computer takes it) the
@@ -415,11 +424,11 @@ export function SupervisorPanelHost({
   }, [leaseKey, reload]);
 
   useEffect(() => {
-    if (fromRead && snapshot && holderMachineId && isStandbyRole(hub.hub.role)) rememberPanelSnapshot(holderMachineId, snapshot);
-  }, [fromRead, snapshot, holderMachineId, hub.hub.role]);
+    if (fromRead && snapshot && holderMachineId && isStandbyRole(hub.hub.role)) store.rememberPanelSnapshot(holderMachineId, snapshot);
+  }, [store, fromRead, snapshot, holderMachineId, hub.hub.role]);
   // The call reads the supervisor through the daemon the same way the panel does; before the
   // first unified view arrives there is nothing to talk to, so no button is offered.
-  const lastUnified = getLastUnifiedSupervisor();
+  const lastUnified = store.getLastUnified();
   const goals = useMemo(
     () => legacyGoalsBySession(snapshot?.sessions.map((session) => session.sessionRef) ?? [], hub.lanes),
     [snapshot, hub.lanes],
@@ -455,7 +464,7 @@ export function SupervisorPanelHost({
   const holderFailure = holderShown ? (readFailure ?? hub.hub.holderView?.error ?? null) : null;
   // The base view (the holder's last one read while this panel has none of its own, else this
   // panel's read), with the owner's pending triage marks painted on.
-  const baseSnapshot = holderShown && !fromRead ? getLastPanelSnapshot(holderMachineId) : snapshot;
+  const baseSnapshot = holderShown && !fromRead ? store.getLastPanelSnapshot(holderMachineId) : snapshot;
   const shownSnapshot = useMemo(() => (baseSnapshot ? applyTriage(baseSnapshot) : null), [baseSnapshot, applyTriage]);
   const shownReadError = holderFailure ? null : readError;
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
@@ -470,6 +479,10 @@ export function SupervisorPanelHost({
   // One time for the banner and the header: while the holder is out of reach it is when this
   // panel last read the holder, or, before any read here, when the hub last reached it.
   const holderTimeMs = holderFailure ? (fromRead ? heardAtMs : (hub.hub.holderView?.reachedAtMs ?? null)) : heardAtMs;
+  // A bot another machine holds: nothing is queued here for it, and what only this computer's hub
+  // offers is not shown.
+  const awayBot = bot?.heldBy ? bot.name : null;
+  const here = bot?.heldBy ?? 'This computer';
   const holderBanner = (variant: 'strip' | 'card') =>
     holderShown ? (
       <HolderBanner
@@ -482,10 +495,12 @@ export function SupervisorPanelHost({
         variant={variant}
         row={variant === 'card' ? { adoptable: hub.hub.adoptable ?? [] } : undefined}
         outboxCount={outboxCount}
+        awayText={awayBot && holderFailure ? awayBotText(awayBot, holder, holderFailure) : undefined}
       />
     ) : null;
+  // The voice call runs on this computer's hub, so a bot held elsewhere has none.
   const call =
-    lastUnified && !holderFailure
+    lastUnified && !holderFailure && !awayBot
       ? { view: lastUnified, client: unifiedClient, projectId: lastUnified.projects[0]?.projectId ?? null }
       : undefined;
 
@@ -493,7 +508,7 @@ export function SupervisorPanelHost({
     const standby = standbyCard ? (
       <StandbyCard
         hub={hub.hub}
-        here="This computer"
+        here={here}
         adoptArchived={adopt}
       />
     ) : undefined;
@@ -505,15 +520,17 @@ export function SupervisorPanelHost({
         triage={triage}
         secretPort={triagePort}
         nowMs={tick}
-        computerLabel="this computer"
+        computerLabel={bot?.heldBy ?? 'this computer'}
         standby={standby}
-        lease={<LeaseNotices hub={hub.hub} here="This computer" />}
+        lease={<LeaseNotices hub={hub.hub} here={here} />}
+        switcher={switcher}
+        automations={!awayBot}
         prLane={prLane}
         worktrees={worktrees}
         projectMemory={projectMemory}
         call={call}
         transcript={transcript}
-        voiceConversation={voiceConversation}
+        voiceConversation={awayBot ? undefined : voiceConversation}
         connection={{
           updatedAtMs: holderTimeMs,
           error: shownSnapshot || !offlineText ? shownReadError : offlineText,
@@ -524,7 +541,7 @@ export function SupervisorPanelHost({
         menuItems={holderShown ? holderMenuItems(hub.hub, lease) : undefined}
         readOnly={holderFailure !== null}
         visible={isVisible}
-        chat={chat}
+        chat={awayBot && holderFailure ? { ...chat, holderUnavailableReason: awayBotText(awayBot, holder, holderFailure) } : chat}
       />
     );
   }
@@ -534,13 +551,14 @@ export function SupervisorPanelHost({
       data-testid="supervisor-panel"
       className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 pt-1 text-xs scrollbar-sleek"
     >
+      {switcher ? <div className="flex min-w-0 justify-end pb-1">{switcher}</div> : null}
       {standbyCard ? (
         // Another computer holds the account supervisor lease and this one cannot show it: it
         // never offers to turn a second supervisor on, nor to move the one there is.
         <StandbyCard
           hub={hub.hub}
-          here="This computer"
-            adoptArchived={adopt}
+          here={here}
+          adoptArchived={adopt}
         />
       ) : shownSnapshot ? (
         <div className="flex flex-col gap-3">
@@ -556,7 +574,7 @@ export function SupervisorPanelHost({
               </button>
             </p>
           ) : null}
-          <LeaseNotices hub={hub.hub} here="This computer" />
+          <LeaseNotices hub={hub.hub} here={here} />
           {holderBanner('card')}
           {call ? (
             <div data-testid="supervisor-call" className="flex min-h-9 items-center gap-2">
@@ -565,14 +583,14 @@ export function SupervisorPanelHost({
             </div>
           ) : null}
           {/* A read-only view disables every control of the panel at once. */}
-          <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel="this computer" transcript={transcript} voiceConversation={voiceConversation} prLane={prLane} worktrees={worktrees} triage={triage} secretPort={triagePort} readOnly={holderFailure !== null} />
+          <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel={bot?.heldBy ?? 'this computer'} transcript={transcript} voiceConversation={awayBot ? undefined : voiceConversation} prLane={prLane} worktrees={worktrees} triage={triage} secretPort={triagePort} readOnly={holderFailure !== null} />
           <fieldset disabled={holderFailure !== null} className="m-0 min-w-0 border-0 p-0">
             <ProjectMemorySwitches actions={projectMemory} />
           </fieldset>
         </div>
       ) : holderShown ? (
         <div className="flex flex-col gap-3">
-          <LeaseNotices hub={hub.hub} here="This computer" />
+          <LeaseNotices hub={hub.hub} here={here} />
           {holderBanner('card')}
           {holderFailure ? null : <p className="text-muted-foreground">Loading supervisor…</p>}
         </div>
