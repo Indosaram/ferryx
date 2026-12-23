@@ -25,6 +25,19 @@ async function openSupervisor(page: Page, phone: boolean) {
   await page.getByRole("tab", { name: /^Supervisor/ }).first().click({ timeout: WAIT });
 }
 
+/** What the desktop side bar is made of: its machines in order, and which of them holds the tabs. */
+async function sidebar(page: Page) {
+  return page.evaluate(() => ({
+    sections: [...document.querySelectorAll('[data-testid="remote-sidebar-section"]')].map((node) => ({
+      machine: node.getAttribute("data-machine-id"),
+      label: node.getAttribute("aria-label"),
+      tabs: [...node.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent),
+      says: (node.textContent ?? "").slice(0, 160),
+    })),
+    tabs: [...document.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent),
+  }));
+}
+
 /** Until no animation that ends is still running. */
 async function stillness(page: Page) {
   await page.waitForFunction(() => document.getAnimations().every((one) => one.playState !== "running" || one.effect?.getTiming().iterations === Infinity), undefined, { timeout: WAIT });
@@ -45,6 +58,10 @@ try {
     const page = await context.newPage();
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(String(error).slice(0, 300)));
+    const refused: string[] = [];
+    page.on("response", (response) => {
+      if (response.status() >= 400) refused.push(`${response.status()} ${response.request().method()} ${new URL(response.url()).pathname}`);
+    });
     const shot = (what: string) => page.screenshot({ path: `${input.out}/${input.tag}-${name}-${what}.png` });
     try {
       await page.goto(input.origin + "/", { waitUntil: "domcontentloaded" });
@@ -85,12 +102,13 @@ try {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       if (overflow > 0) throw new Error(`the page is ${overflow} px too wide`);
       if (errors.length > 0) throw new Error("the page threw");
-      console.log(JSON.stringify({ width: name, opened }));
+      console.log(JSON.stringify({ width: name, sidebar: await sidebar(page), opened }));
     } catch (error) {
       failed = true;
       await shot("failed").catch(() => undefined);
       const text = (await page.locator("body").innerText().catch(() => "")).slice(0, 600);
-      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 600), text, errors }));
+      const seen = await sidebar(page).catch(() => null);
+      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 400), sidebar: seen, refused: [...new Set(refused)].slice(0, 12), text, errors }));
     }
     await context.close();
   }

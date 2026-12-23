@@ -4,7 +4,7 @@
     fake_chat.py <port> <log.jsonl>
 
 Slack: the hub is pointed here with FERRYX_HUB_SLACK_API. The Web API methods it calls and one
-Socket Mode websocket per app token are served; `POST /_qa/inject {token, event}` delivers an
+Socket Mode websocket per app token are served, and files below /files/; `POST /_qa/inject {token, event}` delivers an
 event to the sockets of one app token.
 
 Telegram: the hub's base URL is fixed to https://api.telegram.org, so no local server can answer
@@ -80,6 +80,16 @@ class Handler(BaseHTTPRequestHandler):
         self.reply({"error": "the test network has no way out"}, 403)
 
     def do_GET(self):
+        if self.path.startswith("/files/"):
+            # The file says by itself which bot's token fetched it.
+            token = tag(self.headers.get("Authorization", "").removeprefix("Bearer "))
+            log("file", path=self.path, token=token)
+            raw = ("%s fetched by %s\n" % (self.path, token)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            return self.wfile.write(raw)
         if not self.path.startswith("/socket/"):
             return self.reply({"ok": False}, 404)
         token = tickets.pop(self.path.rsplit("/", 1)[1], None)

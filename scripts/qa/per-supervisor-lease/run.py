@@ -2,8 +2,8 @@
 """Per-supervisor lease end to end: two bots on two machines, their chat tokens, opening one from
 the other's machine, memory sync inside a bot's group, and what happens when machines go away.
 
-    python3 scripts/qa/per-supervisor-lease/run.py --config scripts/qa/per-supervisor-lease/omarchy.json \\
-        --log <file> [--set hosts.omarchy.bin.cli=/path/ferryx-cli]... [--only step,step] [--keep]
+    python3 scripts/qa/per-supervisor-lease/run.py --config scripts/qa/per-supervisor-lease/one-linux.json \\
+        --log <file> [--set hosts.linux.bin.cli=/path/ferryx-cli]... [--only step,step] [--keep]
 
 The config names the hosts (over ssh, or this computer), the binaries on each of them and which
 host plays which machine:
@@ -12,14 +12,16 @@ host plays which machine:
     b  work group, hosts the bot `work`             d  syncs with no group at first, joins home late
     w  optional: a Windows machine of the home group with core.autocrlf=true
 
-omarchy.json plays all but w on one Linux host. three-hosts.json puts b on this Mac and w on Windows;
-set each BINARY with --set. A Mac or Windows daemon must be built with the feature local-split-qa:
-the port of its gateway is fixed otherwise, and the owner's daemon has it.
+one-linux.json plays all but w on one Linux host. three-hosts.json puts b on this Mac and w on Windows.
+{bin_dir} in a path is the host's folder of that name; change any value with --set. A
+daemon of a host without namespaces must be built with the feature local-split-qa: the port of its
+gateway is fixed otherwise, and the owner's daemon has it.
 
 Exit 0: every step held. 1: a step failed. 3: none failed and some did not run. Nothing of the
 hosts' owner is used: see agent.py for the isolation and rig.py for the relay and the account.
 """
 import argparse
+import base64
 import hashlib
 import json
 import re
@@ -36,7 +38,8 @@ WORK = "work"
 SYNC = 90
 # A file that is gone counts as deleted from the second look on.
 GONE = 240
-SLACK = {"a": ("xapp-psl-home", "xoxb-psl-home"), "b": ("xapp-psl-work", "xoxb-psl-work")}
+SLACK = {"a": ("xapp-psl-home", "xoxb-psl-home"), "b": ("xapp-psl-work", "xoxb-psl-work"), "s": ("xapp-psl-side", "xoxb-psl-side")}
+SIDE = "side"
 TELEGRAM = "7000000001:AAHpsl-qa-made-up-token-0000000000"
 
 
@@ -212,6 +215,51 @@ def slack_ready(machine):
     return slack if slack.get("connected") else None
 
 
+def forwarded(machine, bot, op, timeout=90):
+    """A chat request for a bot that another machine holds."""
+    request = {"type": "supervisorChatV1", "op": op, "supervisorId": bot}
+    answer = machine.ask({"type": "supervisorBots", "request": {"action": "forward", "supervisorId": bot, "request": request}}, timeout)
+    need(answer.get("type") != "error", "%s for %s: %s" % (op["op"], bot, json.dumps(answer)[:600]))
+    return answer
+
+
+def found(value, key):
+    """The first value under `key`, however deep the answer wraps it."""
+    if isinstance(value, dict):
+        if key in value:
+            return value[key]
+        value = list(value.values())
+    for item in value if isinstance(value, list) else []:
+        hit = found(item, key)
+        if hit is not None:
+            return hit
+    return None
+
+
+def direct_message(rig, who, name):
+    """The owner sends a bot a message with a file; the number of sockets that heard it."""
+    stamp = "%d.000100" % (1798000000 + int(time.time()) % 1000000)
+    file = {"id": "F" + name.upper(), "name": name + ".txt", "mimetype": "text/plain", "size": 64, "url_private": "http://127.0.0.1:%d/files/%s.txt" % (rig.chat_port, name)}
+    event = {"type": "event_callback", "event_id": "Ev" + name, "team_id": "TPSL", "event": {"type": "message", "subtype": "file_share", "channel": "DPSLOWNER", "channel_type": "im", "user": "UPSLOWNER", "text": "PSLCHAT keep this file", "files": [file], "ts": stamp, "event_ts": stamp}}
+    return rig.http("POST", "/_qa/inject", {"token": tag(SLACK[who][0]), "payload": event}, port=rig.chat_port)[1]["sent"]
+
+
+def takes_back(rig, note):
+    """c holds `default`, changes it last, gives it up without its relay; a hosts it and has the change."""
+    a, c = rig.machine("a"), rig.machine("c")
+    with c.offline():
+        setup_project(c, note, note.lower())
+        left = c.cli("supervisor", "bots", "unhost", "--json")
+        rig.measured("c is told", left)
+        need(left["hostedBot"] is None, "c still hosts %s" % left["hostedBot"])
+        need((left.get("handover") or {}).get("code") in ("HANDOVER_PENDING", "HANDOVER_FAILED"), "the owner is not told that the relay does not know yet: %s" % left)
+    rig.until("the relay learned that c hosts no bot", lambda: c.id not in a.bot("default")["hostedBy"] and holder(a, "default") != c.id, 200)
+    rig.measured("a hosts default", a.cli("supervisor", "bots", "host", "default", "--json"))
+    rig.until("a holds default and runs it", lambda: holder(a, "default") == a.id and role(a) == ("holder", True), 200)
+    rig.measured("projects on a", projects(a.snapshot()))
+    need(note in projects(a.snapshot()), "the change c made last is lost: %s" % projects(a.snapshot()))
+
+
 def steps(rig):
     step = rig.step
 
@@ -229,7 +277,11 @@ def steps(rig):
             if room["short"]:
                 raise NotRun("%s is short of memory, and more load could end the owner's processes: %s" % (host.name, room["short"]))
             host("fresh")
-            taken = host("free-ports", ports=[rig.relay_port, rig.chat_port])["taken"]
+            ports = [rig.relay_port, rig.chat_port]
+            for config in rig.config["machines"].values():
+                if config["host"] == host.name:
+                    ports += [config[port] for port in ("gateway_port", "gate_port", "tracker_port") if port in config]
+            taken = host("free-ports", ports=ports)["taken"]
             need(not taken, "ports %s of %s are in use" % (taken, host.name))
         for name in "abcd":
             rig.machine(name)
@@ -384,19 +436,14 @@ def steps(rig):
         rig.measured("machinesWithoutLease", found)
         need(not any(found.values()), "all machines run one build that has the lease, yet the owner is told to update: %s" % json.dumps(found))
 
-    @step("switch", "the owner turns agent control on where the daemon has not yet done it", ["chat"])
+    @step("switch", "agent control opens by itself on the machines that hold a bot, without the owner", ["open-cli"])
     def _(rig):
-        machines = [rig.machine(name) for name in "abcd"]
-        switched = lambda: {one.name: one.ask({"type": "agentControlSettingsGet"})["settings"]["enabled"] for one in machines}
-        before = switched()
-        rig.measured("agent control before the owner touched it", before)
-        # Signing in is the consent (reconcile_and_open_account_machines). A machine that misses it
-        # refuses the panel to the web client; the owner turns it on in Settings, as here.
-        for one in machines:
-            one.ask({"type": "agentControlSettingsSet", "enabled": True})
-        rig.measured("after the owner turned it on", switched())
-        need(all(switched().values()), "the switch does not hold")
-        rig.measured("closed until the next pass of the daemon, up to 10 minutes", [name for name, on in before.items() if not on])
+        switched = lambda: {name: one.ask({"type": "agentControlSettingsGet"})["settings"]["enabled"] for name, one in rig.machines.items()}
+        try:
+            # Signing in is the consent; the first machine that pairs opens it.
+            rig.until("agent control is on where a bot runs", lambda: (lambda on: on["a"] and on["b"])(switched()), 90)
+        finally:
+            rig.measured("agent control, untouched by the owner", switched())
 
     @step("open-web", "the web client opens `default` and `work` at desktop and phone width", ["open-cli"])
     def _(rig):
@@ -609,6 +656,93 @@ def steps(rig):
         rig.until("work is back on b", lambda: holder(a, WORK) == b.id and role(b) == ("holder", True), 200)
         rig.until("a reads work again", lambda: "PSLWORK" in projects(a.snapshot(WORK)), 90)
 
+    @step("bot-switch", "a changes to another bot and back: each uses its own Slack and keeps its own files", ["chat"])
+    def _(rig):
+        a = rig.machine("a")
+        folders = {"default": "home/.ferryx/hub", SIDE: "home/.ferryx/hubs/%s" % SIDE}
+        tokens = {"default": "a", SIDE: "s"}
+        kept = {}
+
+        def attach(bot, name):
+            rig.until("Slack of a as %s" % bot, lambda: slack_ready(a), 90)
+            who, other = tokens[bot], tokens[SIDE if bot == "default" else "default"]
+            heard = rig.until("one socket of %s" % bot, lambda: direct_message(rig, who, name), 60)[0]
+            need(heard == 1, "%s sockets of %s" % (heard, bot))
+            need(direct_message(rig, other, name + "-stray") == 0, "the socket of the other bot is still open while a runs %s" % bot)
+            done = a.wait(folders[bot] + "/workspace/attachments/slack/**", "/files/%s.txt fetched by" % name, 60)
+            everywhere = [path for path in a("marker", marker="/files/%s.txt fetched by" % name)["files"] if "/attachments/" in path]
+            rig.measured("file sent to %s" % bot, everywhere)
+            need(done["ok"], "%s has no file of its own; it is in %s" % (bot, everywhere))
+            need(len(everywhere) == 1, "the file is in %s" % everywhere)
+            need(tag(SLACK[who][1]) in a.read(done["path"]), "fetched with another token: %s" % a.read(done["path"]))
+            kept[done["path"]] = a.read(done["path"])
+
+        def said(since):
+            return {line["token"] for line in rig.chat_log()[since:] if line["kind"] in ("slack", "file")} & {tag(token) for who in tokens.values() for token in SLACK[who]}
+
+        attach("default", "first")
+        a.cli("supervisor", "bots", "create", SIDE, "--json")
+        a.write(folders[SIDE] + "/env", slack_env(rig, "s"), private=True)
+        for bot, name in ((SIDE, "second"), ("default", "third")):
+            rig.measured("a hosts %s" % bot, a.cli("supervisor", "bots", "host", bot, "--json"))
+            rig.until("a holds %s and runs it" % bot, lambda: holder(a, bot) == a.id and role(a) == ("holder", True), 200)
+            rig.until("Slack of a as %s" % bot, lambda: slack_ready(a), 90)
+            since = len(rig.chat_log())
+            attach(bot, name)
+            used = said(since)
+            rig.measured("tokens in use as %s" % bot, sorted(used))
+            need(used <= {tag(token) for token in SLACK[tokens[bot]]}, "as %s it used a token of the other bot" % bot)
+        need("PSLHOME" in projects(a.snapshot()), "default came back without its project: %s" % projects(a.snapshot()))
+        for path, held in kept.items():
+            need(a.read(path) == held, "%s changed or is gone" % path)
+
+    @step("image-stop", "from a: an image over 100 KB reaches `work` on b, and Stop ends a running reply there", ["open-cli"])
+    def _(rig):
+        a, b = rig.machine("a"), rig.machine("b")
+        log = "home/turns.jsonl"
+        image = b"\x89PNG\r\n\x1a\n" + b"".join(hashlib.sha256(b"psl%d" % index).digest() for index in range(9600))
+        digest = hashlib.sha256(image).hexdigest()
+        attachments = [{"name": "large.png", "mime": "image/png", "data": base64.b64encode(image).decode()}]
+        program = {"id": "psl-fake", "name": "PSL fake", "kind": "claude_code", "command": b.host.python, "args": [b.host.beside("fake_harness.py"), b.dir + "/" + log], "defaultModel": "claude-opus-5-5", "enabled": True}
+        made = b.ask({"type": "supervisorChatV1", "supervisorId": WORK, "op": {"op": "upsertHarness", "input": program}})
+        need(made.get("type") != "error", "the harness was refused: %s" % json.dumps(made)[:600])
+        thread = found(forwarded(a, WORK, {"op": "createThread", "input": {"title": "PSL images", "harnessId": "psl-fake"}}), "id")
+        rig.measured("image", "%d bytes, sha256 %s" % (len(image), digest))
+        turns = lambda: [json.loads(line) for line in (b.read(log) or "").splitlines()]
+
+        def send(prompt, request_id, into):
+            try:
+                into["answer"] = forwarded(a, WORK, {"op": "sendTurn", "threadId": thread, "input": {"prompt": prompt, "requestId": request_id, "harnessId": "psl-fake", "recallMemories": False, "attachments": attachments}}, 150)
+            except (Failed, NotRun) as error:
+                into["answer"] = {"error": str(error)}
+
+        plain = {}
+        send("PSLWORK look at this", "psl-image-1", plain)
+        rig.measured("the answered turn", json.dumps(plain["answer"])[:900])
+        seen = turns()
+        need(seen and [(one["size"], one["sha256"]) for one in seen[0]["images"]] == [(len(image), digest)], "b got %s; the turn says %s" % (seen, json.dumps(plain["answer"])[:600]))
+        need("PSLREPLY " + digest in json.dumps(plain["answer"]) + json.dumps(forwarded(a, WORK, {"op": "threadDetail", "threadId": thread})), "the reply did not come back to a")
+
+        held = {}
+        turn = threading.Thread(target=send, args=("PSLWORK PSLHOLD never answer", "psl-image-2", held))
+        turn.start()
+        try:
+            running = rig.until("the second reply runs on b", lambda: turns()[1:], 90)[0][0]
+            need(running["images"] and running["images"][0]["sha256"] == digest, "the second image is another: %s" % running)
+            stopped = forwarded(a, WORK, {"op": "cancelTurn", "threadId": thread, "requestId": "psl-image-2"})
+            rig.measured("Stop is answered", json.dumps(stopped)[:400])
+            need(found(stopped, "cancelled") is True, "Stop did not take: %s" % json.dumps(stopped)[:600])
+            rig.until("the program of the reply ended on b", lambda: not b("runs", pid=running["pid"])["runs"], 30)
+        finally:
+            turn.join()
+        rig.measured("the stopped turn", json.dumps(held["answer"])[:600])
+        detail = json.dumps(forwarded(a, WORK, {"op": "threadDetail", "threadId": thread}))
+        need("Stopped before it finished." in detail, "the thread does not say that it was stopped: %s" % detail[-900:])
+        need(not b("glob", pattern="tmp/ferryx-turn-images-*")["paths"], "the images of the turns are left on b")
+        later = {}
+        send("PSLWORK once more", "psl-image-3", later)
+        need("PSLREPLY " + digest in json.dumps(later["answer"]) + json.dumps(forwarded(a, WORK, {"op": "threadDetail", "threadId": thread})) and len(turns()) == 3, "no reply after a Stop: %s" % json.dumps(later["answer"])[:600])
+
     @step("takeover-killed", "c is killed while it takes `default` over, and still ends with all of it", ["sync-ready"])
     def _(rig):
         a, c = rig.machine("a"), rig.machine("c")
@@ -638,20 +772,25 @@ def steps(rig):
 
     @step("unhost-offline", "c gives `default` up without its relay, and a takes it with the last change", ["takeover-killed"])
     def _(rig):
-        a, c = rig.machine("a"), rig.machine("c")
-        if not c.spec["namespaces"]:
+        if not rig.machine("c").cuttable:
             raise NotRun("the host of c cannot cut the network of one machine")
-        with c.offline():
-            setup_project(c, "PSLLAST")
-            left = c.cli("supervisor", "bots", "unhost", "--json")
-            rig.measured("c is told", left)
-            need(left["hostedBot"] is None, "c still hosts %s" % left["hostedBot"])
-            need((left.get("handover") or {}).get("code") in ("HANDOVER_PENDING", "HANDOVER_FAILED"), "the owner is not told that the relay does not know yet: %s" % left)
-        rig.until("the relay learned that c hosts no bot", lambda: c.id not in a.bot("default")["hostedBy"] and holder(a, "default") != c.id, 200)
-        rig.measured("a hosts default", a.cli("supervisor", "bots", "host", "default", "--json"))
-        rig.until("a holds default and runs it", lambda: holder(a, "default") == a.id and role(a) == ("holder", True), 200)
-        rig.measured("projects on a", projects(a.snapshot()))
-        need("PSLLAST" in projects(a.snapshot()), "the change c made last is lost: %s" % projects(a.snapshot()))
+        takes_back(rig, "PSLLAST")
+
+    @step("unhost-old-pairing", "the same with pairings made before a pairing named the machine", ["unhost-offline"])
+    def _(rig):
+        a, c = rig.machine("a"), rig.machine("c")
+        rig.measured("moved to c", a.cli("supervisor", "bots", "move", "default", "--to", c.id, "--json"))
+        rig.until("c holds default and runs it", lambda: holder(c, "default") == c.id and role(c) == ("holder", True), 200)
+        c.stop()
+        try:
+            # What a build of before ee4c9d4c8 left: the devices of c without account_machine_id.
+            taken = c("unmark")["marks"]
+        finally:
+            c.start()
+        rig.measured("marks taken from the pairing store of c", taken)
+        need(taken, "no pairing of c had a mark, so this is not another case than the step before")
+        rig.until("c holds default again", lambda: holder(c, "default") == c.id and role(c) == ("holder", True), 200)
+        takes_back(rig, "PSLOLDPAIR")
 
     @step("crossing", "after all of it nothing of home is on work and nothing of work is at home", ["notes"])
     def _(rig):

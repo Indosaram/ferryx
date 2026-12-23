@@ -9,9 +9,10 @@ Linux, macOS and Windows. Everything it starts or writes is below the run root i
 
 Isolation. Every process gets a clean environment built here (nothing is inherited but PATH and the
 locale), with its own HOME and FERRYX_* directories. HTTPS_PROXY names the run's fake chat server,
-which records and refuses every CONNECT, so no request leaves for a real service. On Linux an
-instance also runs in its own mount and network namespace (bwrap): the owner's home and /tmp are not
-there, and the relay and the fake chat server are the only addresses it reaches. A process is only
+which records and refuses every CONNECT, so no request leaves for a real service. Where a Linux host
+has namespaces an instance also runs in its own mount and network namespace (bwrap): the owner's home and /tmp are not
+there, and the relay and the fake chat server are the only addresses it reaches. Where it has none, gate.c leads
+the daemon's connections to the relay through a process of its own that can be ended. A process is only
 ever signalled when its pid still has the start time recorded for it.
 """
 import glob
@@ -25,6 +26,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 WINDOWS = os.name == "nt"
@@ -160,6 +162,10 @@ class Instance:
         for part in ("home", "data", "run", "sessions", "account", "tmp", "net"):
             os.makedirs(self.at(part), exist_ok=True)
             os.chmod(self.at(part), 0o700)
+        if self.spec.get("gate_port"):
+            built = subprocess.run(["cc", "-shared", "-fPIC", "-o", self.at("net", "gate.so"), os.path.join(self.root, "gate.c"), "-ldl"], capture_output=True, text=True)
+            if built.returncode != 0:
+                raise Refused("gate.c: %s" % built.stderr[-400:])
         with open(os.path.join(self.home, ".gitconfig"), "w", newline="\n") as config:
             config.write("[user]\n\tname = PSL QA\n\temail = qa@psl.test\n[init]\n\tdefaultBranch = main\n")
             if self.spec.get("autocrlf"):
@@ -237,7 +243,11 @@ class Instance:
                 self.forward(procs, port)
                 inner.append("socat TCP-LISTEN:%d,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:%s 2>/dev/null &" % (port, sock))
             argv = self.jail(["sh", "-c", " ".join(inner) + ' exec "$0" "$@"'] + argv, network=False)
-        pid = spawn(procs, self.name, argv, self.env(), self.at("daemon.log"), cwd=self.home)
+        extra = {}
+        if spec.get("gate_port"):
+            self.gate(procs)
+            extra = {"LD_PRELOAD": self.at("net", "gate.so"), "PSLQA_RELAY_PORT": str(spec["relay_port"]), "PSLQA_GATE_PORT": str(spec["gate_port"])}
+        pid = spawn(procs, self.name, argv, self.env(extra), self.at("daemon.log"), cwd=self.home)
         if spec.get("namespaces"):
             pid = self.adopt(procs, pid)
         deadline = time.monotonic() + timeout
@@ -284,8 +294,22 @@ class Instance:
         spawn(procs, name, ["socat", "UNIX-LISTEN:%s,fork,mode=600" % sock, "TCP:127.0.0.1:%d" % port], self.env(), self.at("net", "forward.log"))
         wait_for(lambda: os.path.exists(sock), 10, "the forwarder of %s" % self.name)
 
+    def gate(self, procs):
+        """The one way of this instance's daemon to the relay."""
+        name, port = self.name + "-net-gate", self.spec["gate_port"]
+        if procs.alive(name):
+            return
+        spawn(procs, name, [sys.executable, os.path.join(self.root, "agent.py"), "--gate", str(port), str(self.spec["relay_port"])], self.env(), self.at("net", "gate.log"))
+        wait_for(lambda: listens(port), 10, "the gate of %s" % self.name)
+
     def network(self, procs, up):
         """Connects or cuts this instance's way to the relay, and nobody else's."""
+        if self.spec.get("gate_port"):
+            if up:
+                self.gate(procs)
+            else:
+                stop(procs, self.name + "-net-gate", kill=True)
+            return {"up": up}
         if not self.spec.get("namespaces"):
             raise Refused("%s has no network of its own" % self.name)
         port = self.spec["relay_port"]
@@ -351,6 +375,48 @@ class Instance:
         if not path.startswith(self.dir + os.sep):
             raise Refused("%s is outside of the instance" % relative)
         return path
+
+
+def listens(port):
+    with socket.socket() as sock:
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def gate(port, target):
+    """Passes every connection on `port` on to `target` until the process ends."""
+
+    def pump(source, sink):
+        try:
+            while True:
+                block = source.recv(65536)
+                if not block:
+                    break
+                sink.sendall(block)
+            sink.shutdown(socket.SHUT_WR)
+        except OSError:
+            # One side is gone: so is the connection.
+            for end in (source, sink):
+                try:
+                    end.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def pass_on(near):
+        try:
+            far = socket.create_connection(("127.0.0.1", target), timeout=10)
+            far.settimeout(None)
+        except OSError:
+            return near.close()
+        back = threading.Thread(target=pump, args=(far, near), daemon=True)
+        back.start()
+        pump(near, far)
+        back.join()
+        near.close()
+        far.close()
+
+    with socket.create_server(("127.0.0.1", port), backlog=128) as door:
+        while True:
+            threading.Thread(target=pass_on, args=(door.accept()[0],), daemon=True).start()
 
 
 def text(raw):
@@ -445,8 +511,11 @@ def room():
         return {"short": None}
     with open("/proc/meminfo") as file:
         mb = {line.split(":")[0]: int(line.split()[1]) // 1024 for line in file}
-    with open("/proc/pressure/memory") as file:
-        stalled = float(re.search(r"full .*avg60=([0-9.]+)", file.read()).group(1))
+    stalled = 0.0
+    # A container may not show it.
+    if os.path.exists("/proc/pressure/memory"):
+        with open("/proc/pressure/memory") as file:
+            stalled = float(re.search(r"full .*avg60=([0-9.]+)", file.read()).group(1))
     seen = {"available_mb": mb["MemAvailable"], "swap_free_mb": mb["SwapFree"], "swap_mb": mb["SwapTotal"], "stalled_percent": stalled}
     short = [what for what, is_short in (
         ("less than 6 GB available", mb["MemAvailable"] < 6144),
@@ -587,6 +656,28 @@ def handle(request):
             for path in glob.glob(one.at("data", "logs", "*.log")):
                 found += [line for line in tail(path, 4 << 20).splitlines() if re.search(request["pattern"], line)]
             return {"lines": found[-request.get("last", 40):]}
+        if op == "unmark":
+            # A pairing store of before the account's mark: no device says which machine it is.
+            if procs.alive(one.name):
+                raise Refused("%s runs" % one.name)
+            path = one.at("data", "remote", "remote-auth.json")
+            with open(path) as file:
+                store = json.load(file)
+
+            def strip(value):
+                if isinstance(value, list):
+                    return sum(strip(item) for item in value)
+                if not isinstance(value, dict):
+                    return 0
+                marks = [value.pop(key) for key in ("account_machine_id", "accountMachineId") if key in value]
+                return len([mark for mark in marks if mark]) + sum(strip(item) for item in value.values())
+
+            taken = strip(store)
+            with open(path, "w") as file:
+                json.dump(store, file)
+            return {"marks": taken}
+        if op == "runs":
+            return {"runs": started_at(request["pid"]) is not None}
         if op == "environ":
             proc = procs.alive(one.name) or refuse("%s does not run" % one.name)
             if not LINUX:
@@ -604,8 +695,7 @@ def handle(request):
             def listening():
                 if not procs.alive(request["name"]):
                     raise Refused("%s ended: %s" % (request["name"], tail(os.path.join(root, request["name"] + ".log"), 1500)))
-                with socket.socket() as sock:
-                    return sock.connect_ex(("127.0.0.1", port)) == 0
+                return listens(port)
 
             wait_for(listening, 60, request["name"])
         return {"pid": pid}
@@ -614,12 +704,7 @@ def handle(request):
     if op == "room":
         return room()
     if op == "free-ports":
-        taken = []
-        for port in request["ports"]:
-            with socket.socket() as sock:
-                if sock.connect_ex(("127.0.0.1", port)) == 0:
-                    taken.append(port)
-        return {"taken": taken}
+        return {"taken": [port for port in request["ports"] if listens(port)]}
     if op == "exec":
         done = subprocess.run(request["argv"], capture_output=True, timeout=request.get("timeout", 120), cwd=root, env={**os.environ, **request.get("env", {})})
         return {"rc": done.returncode, "out": text(done.stdout), "err": text(done.stderr)}
@@ -668,7 +753,7 @@ def handle(request):
     if op == "fresh":
         if any(started_at(proc["pid"]) == proc["started"] for proc in procs.read().values()):
             raise Refused("processes of an earlier run still run")
-        kept = ("agent.py", "fake_chat.py", "browser.ts", "procs.json")
+        kept = ("agent.py", "fake_chat.py", "fake_harness.py", "gate.c", "browser.ts", "procs.json")
         for name in os.listdir(root):
             path = os.path.join(root, name)
             if name not in kept:
@@ -682,6 +767,8 @@ def refuse(message):
 
 
 def main():
+    if sys.argv[1:2] == ["--gate"]:
+        return gate(int(sys.argv[2]), int(sys.argv[3]))
     try:
         answer = {"ok": handle(json.load(sys.stdin))}
     except (Refused, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
