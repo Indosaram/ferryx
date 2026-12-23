@@ -205,12 +205,18 @@ async fn serve_stream(
                 if size == 0 {
                     return;
                 }
-                let Ok(permit) = credit.acquire_many(size as u32).await else {
-                    return;
-                };
-                permit.forget();
-                if link.send(DATA, stream, &buffer[..size]).await.is_err() {
-                    return;
+                let mut rest = &buffer[..size];
+                while !rest.is_empty() {
+                    // Wait for any credit, then use what there is instead of holding a part back.
+                    let Ok(permit) = credit.acquire().await else {
+                        return;
+                    };
+                    permit.forget();
+                    let (part, left) = rest.split_at(1 + credit.forget_permits(rest.len() - 1));
+                    if link.send(DATA, stream, part).await.is_err() {
+                        return;
+                    }
+                    rest = left;
                 }
             }
         };
