@@ -2279,7 +2279,8 @@ impl MediaSource for MacMediaSource {
                                 match ScreenCapture::start_audio_cancellable(
                                     config.display_id,
                                     &audio_stopped,
-                                    Instant::now() + Duration::from_secs(3),
+                                    // Starting waits for a coreaudiod that is still coming up.
+                                    Instant::now() + Duration::from_secs(10),
                                 ) {
                                     Ok(started) => replacement = Some(started),
                                     Err(error) => warn!(%error, "host audio restart failed"),
