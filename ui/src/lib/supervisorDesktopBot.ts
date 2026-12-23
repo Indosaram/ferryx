@@ -9,7 +9,7 @@ import { agentControlTeam, getSupervisorPanel, getSupervisorPrs, isStructuredIpc
 import { nativePairedHostCommands } from "./pairedHostInventory";
 import { createSupervisorStore, SUPERVISOR_CHANGED_EVENT, type SupervisorStore } from "./supervisor";
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient, type SupervisorChatTransport } from "./supervisorChat";
-import { botOutcomeOf, parseBotsView, type BotDirectory } from "./supervisorBots";
+import { botOutcomeOf, botWorkOf, parseBotsView, type BotDirectory } from "./supervisorBots";
 import { desktopPanelActions } from "./supervisorPanel/desktopActions";
 import { desktopSessionTriagePort } from "./supervisorPanel/desktopTriagePort";
 import type { PanelActions } from "./supervisorPanel/actions";
@@ -44,6 +44,9 @@ export const desktopBotDirectory: BotDirectory = {
     if (view?.machineId) machines.set(view.machineId, "This computer");
     for (const host of hosts) if (host.machineId && !machines.has(host.machineId)) machines.set(host.machineId, host.displayLabel);
     return [...machines].map(([id, label]) => ({ id, label }));
+  },
+  async work(bot) {
+    return botWorkOf(await getSupervisorPanel(bot.id), Date.now());
   },
   subscribe(onChange) {
     if (!isTauri()) return () => undefined;
@@ -125,6 +128,10 @@ export function desktopBotSources(botId: string, botName: string, heldBy: string
     loadTranscript: (cursor) => loadDesktopTranscriptPage(cursor, supervisorId),
     loadPrs: () => getSupervisorPrs(supervisorId),
     projectMemory: projectMemoryActionsFor(supervisorId),
-    chatClient: remote ? { ...createSupervisorChatClient(polledChatTransport(chat)), computer: heldBy } : createSupervisorChatClient(chat),
+    chatClient: {
+      ...createSupervisorChatClient(remote ? polledChatTransport(chat) : chat),
+      botId,
+      ...(remote ? { computer: heldBy } : {}),
+    },
   };
 }

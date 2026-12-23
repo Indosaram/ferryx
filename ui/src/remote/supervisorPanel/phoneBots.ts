@@ -8,6 +8,7 @@ import {
   botOutcomeOf,
   botPlace,
   botTrouble,
+  botWorkOf,
   DEFAULT_BOT_ID,
   holderLabel,
   parseBotsView,
@@ -29,7 +30,7 @@ import {
   type SupervisorFetch,
   type SupervisorHttpResponse,
 } from "../remoteSupervisor";
-import type { PanelState } from "./usePhonePanel";
+import { fetchPanel, type PanelState } from "./usePhonePanel";
 
 const BOTS = "/api/v1/supervisor/bots";
 const scoped = new WeakMap<SupervisorFetch, Map<string, SupervisorFetch>>();
@@ -75,8 +76,10 @@ function actionRequest(action: BotAction): { path: string; body?: unknown } {
 export function phoneBotDirectory(input: {
   readonly fetch: SupervisorFetch;
   readonly machines: () => readonly BotMachine[];
+  /** The request function of the connected computer serving `bot`, if any. */
+  readonly servedBy: (bot: SupervisorBot) => SupervisorFetch | null;
 }): BotDirectory {
-  const { fetch, machines } = input;
+  const { fetch, machines, servedBy } = input;
   return {
     async list() {
       const res = await fetch(BOTS);
@@ -104,6 +107,11 @@ export function phoneBotDirectory(input: {
     },
     async machines() {
       return machines();
+    },
+    async work(bot) {
+      const served = servedBy(bot);
+      const panel = served ? await fetchPanel(botScopedFetch(served, bot.id)) : null;
+      return panel?.kind === "ready" ? botWorkOf(panel.snapshot, Date.now()) : null;
     },
     // `usePhoneBots` listens to every computer's frames, which change with the machine list.
     subscribe() {
@@ -182,6 +190,10 @@ export function usePhoneBots(input: {
               return init ? fetchLike(path, init) : fetchLike(path);
             },
             machines: () => machinesRef.current.map((machine) => ({ id: machine.machineId, label: machine.label })),
+            servedBy: (bot) => {
+              const machineId = servingMachine(bot, listedBy, (id) => fetchForRef.current(id) !== null);
+              return machineId ? fetchForRef.current(machineId) : null;
+            },
           })
         : null,
     [listedBy],

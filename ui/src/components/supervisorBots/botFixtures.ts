@@ -1,4 +1,4 @@
-import type { BotAction, BotDirectory, BotOutcome, BotsView, SupervisorBot } from "../../lib/supervisorBots";
+import type { BotAction, BotDirectory, BotOutcome, BotsView, BotWork, SupervisorBot } from "../../lib/supervisorBots";
 
 export function botFixture(over: Partial<SupervisorBot> & { id: string }): SupervisorBot {
   return { name: over.id, holder: null, hostedBy: [], hostedHere: false, deleted: false, warning: null, ...over };
@@ -19,7 +19,7 @@ export function twoBots(over: Partial<BotsView> = {}): BotsView {
   };
 }
 
-export function fakeDirectory(view: BotsView, answer: (action: BotAction) => BotOutcome = () => ({ ok: true, notes: [], botId: null })) {
+export function fakeDirectory(view: BotsView, answer: (action: BotAction) => BotOutcome = () => ({ ok: true, notes: [], botId: null }), work: (bot: SupervisorBot) => Promise<BotWork | null> = async () => null) {
   const runs: BotAction[] = [];
   let lists = 0;
   const directory: BotDirectory = {
@@ -35,6 +35,7 @@ export function fakeDirectory(view: BotsView, answer: (action: BotAction) => Bot
       { id: "mac", label: "This computer" },
       { id: "box", label: "omarchy" },
     ],
+    work,
     subscribe: () => () => undefined,
   };
   return { directory, runs, lists: () => lists };

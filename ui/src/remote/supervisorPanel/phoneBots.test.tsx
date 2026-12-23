@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { resetSelectedBotForTest, selectBot } from "../../lib/supervisorBots";
+import { botWorkOf, resetSelectedBotForTest, selectBot } from "../../lib/supervisorBots";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { createSupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
@@ -62,6 +62,20 @@ it("serves a bot from its holder and lets chat queue only on computers that host
   await waitFor(() => expect(result.current.servingId).toBe("box"));
   expect(result.current.chatMachines.map((item) => item.machineId)).toEqual(["box", "spare"]);
   expect(result.current.chatHolderId).toBe("box");
+});
+
+it("counts a bot's work on its own computer, naming it, and not at all when that is out of reach", async () => {
+  const listed = listing([bot("default", "mac", ["mac"]), bot("work", "box", ["box"]), bot("away", "gone", ["gone"])]);
+  const box = vi.fn<SupervisorFetch>(async () => ok(panelSnapshotFixture));
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac"), machine("box")];
+  const fetchFor = (id: string) => (id === "mac" ? listed : id === "box" ? box : null);
+  const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor, bus }));
+  await waitFor(() => expect(result.current.view).not.toBeNull());
+  const find = (id: string) => result.current.view!.bots.find((item) => item.id === id)!;
+  expect(await result.current.directory!.work(find("work"))).toEqual(botWorkOf(panelSnapshotFixture, Date.now()));
+  expect(box.mock.calls.map(([path]) => path)).toEqual(["/api/v1/supervisor/panel?supervisorId=work"]);
+  expect(await result.current.directory!.work(find("away"))).toBeNull();
 });
 
 it("keeps an out-of-reach bot's chat on its holder and says why it cannot be read", async () => {

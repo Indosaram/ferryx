@@ -36,6 +36,7 @@ it("keeps the newest list when an older read answers last", async () => {
     list: () => new Promise((resolve) => answers.push(resolve)),
     run: vi.fn(),
     machines: async () => [],
+    work: async () => null,
     subscribe: () => () => undefined,
   };
   const { result } = renderHook(() => useSupervisorBots(directory));
@@ -49,6 +50,9 @@ it("keeps the newest list when an older read answers last", async () => {
 it("names its bot on every desktop command of that bot's sources", async () => {
   invoke.mockResolvedValue({});
   const sources = desktopBotSources("work", "Work", "omarchy");
+  expect(sources.chatClient.botId).toBe("work");
+  expect(desktopBotSources("work", "Work", null).chatClient.botId).toBe("work");
+  await sources.chatClient.cancelTurn("thr-1", "req-1");
   await sources.load();
   await sources.loadPrs();
   await sources.actionsFor({ openSession: () => undefined, onChanged: () => undefined }).converse("hello", []);

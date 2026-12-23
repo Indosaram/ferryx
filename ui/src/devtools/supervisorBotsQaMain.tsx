@@ -41,7 +41,8 @@ const many: SupervisorBot[] = [
     warning: { code: "TAKEOVER_PENDING", message: "Handover pending: omarchy has not given this bot up yet." },
   }),
   bot("night", "Night shift"),
-  ...Array.from({ length: 5 }, (_, index) => bot(`extra-${index}`, `Project bot ${index + 1}`)),
+  bot("studio", "Studio", { holder: { machineId: "gone", label: "Studio iMac" }, hostedBy: ["gone"] }),
+  ...Array.from({ length: 4 }, (_, index) => bot(`extra-${index}`, `Project bot ${index + 1}`)),
 ];
 const view: BotsView = {
   machineId: "mac",
@@ -58,6 +59,8 @@ const directory: BotDirectory = {
     { id: "box", label: "omarchy" },
     { id: "spare", label: "Mac mini in the studio" },
   ],
+  // A held bot out of reach has no counts: nothing read it.
+  work: async (bot) => (bot.id === "work" ? { running: 3, waiting: 1 } : bot.id === "default" ? { running: 2, waiting: 0 } : null),
   subscribe: () => () => undefined,
 };
 

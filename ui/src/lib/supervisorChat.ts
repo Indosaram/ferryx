@@ -341,6 +341,8 @@ export function encodeTurnAttachment(file: File): Promise<TurnAttachment> {
 /** The typed client every chat surface uses, over either transport. */
 export type SupervisorChatClient = {
   readonly transport: SupervisorChatTransport;
+  /** The bot this client talks to; absent for the one its computer hosts. Drafts are kept per bot. */
+  readonly botId?: string;
   /** The other computer this client's bot runs on; absent for this one. */
   readonly computer?: string;
   listThreads(query?: ThreadListQuery): Promise<ChatResult<ChatAnswers["listThreads"]>>;
