@@ -57,10 +57,11 @@ pub enum ControlMessageType {
     MicState = 40,
     MicStatus = 41,
     MicStats = 42,
+    InputUnavailable = 43,
 }
 
 impl ControlMessageType {
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 44] = [
         Self::RequestKeyFrame,
         Self::StartStream,
         Self::StopStream,
@@ -104,6 +105,7 @@ impl ControlMessageType {
         Self::MicState,
         Self::MicStatus,
         Self::MicStats,
+        Self::InputUnavailable,
     ];
 
     /// Additional capability required on both peers for parity extensions.
@@ -132,6 +134,7 @@ impl ControlMessageType {
             Self::ClipboardTextChunk => Some(Capabilities::CLIPBOARD_TEXT_CHUNK),
             Self::UnicodeText => Some(Capabilities::UNICODE_TEXT),
             Self::MicState | Self::MicStatus | Self::MicStats => Some(Capabilities::MIC_UPLINK),
+            Self::InputUnavailable => Some(Capabilities::INPUT_STATUS),
             _ => None,
         }
     }
@@ -193,6 +196,7 @@ impl TryFrom<u8> for ControlMessageType {
             40 => Ok(Self::MicState),
             41 => Ok(Self::MicStatus),
             42 => Ok(Self::MicStats),
+            43 => Ok(Self::InputUnavailable),
             unknown => Err(CodecError::UnknownControlMessageType(unknown)),
         }
     }
@@ -1285,6 +1289,7 @@ pub enum ControlMessage {
     MicState(MicState),
     MicStatus(MicStatus),
     MicStats(MicStats),
+    InputUnavailable,
 }
 
 impl ControlMessage {
@@ -1333,6 +1338,7 @@ impl ControlMessage {
             Self::MicState(_) => ControlMessageType::MicState,
             Self::MicStatus(_) => ControlMessageType::MicStatus,
             Self::MicStats(_) => ControlMessageType::MicStats,
+            Self::InputUnavailable => ControlMessageType::InputUnavailable,
         }
     }
 }
@@ -1346,7 +1352,8 @@ impl WireCodec for ControlMessage {
             | Self::StopStream
             | Self::Disconnect
             | Self::Ping
-            | Self::Pong => return Ok(output),
+            | Self::Pong
+            | Self::InputUnavailable => return Ok(output),
             Self::BitrateAdjust(value) => value.encode()?,
             Self::StreamConfigRequest(value) => value.encode()?,
             Self::StreamConfigResponse(value) => value.encode()?,
@@ -1414,6 +1421,10 @@ impl WireCodec for ControlMessage {
             ControlMessageType::Pong => {
                 Decoder::new(body).finish("control message")?;
                 Ok(Self::Pong)
+            }
+            ControlMessageType::InputUnavailable => {
+                Decoder::new(body).finish("control message")?;
+                Ok(Self::InputUnavailable)
             }
             ControlMessageType::BitrateAdjust => {
                 Ok(Self::BitrateAdjust(BitrateAdjust::decode(body)?))

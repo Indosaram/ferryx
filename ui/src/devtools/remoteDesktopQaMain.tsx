@@ -6,7 +6,7 @@ import ReactDOM from "react-dom/client";
 import "../index.css";
 import "../settings-runtime.css";
 import { applyAppearanceSettings, loadAppearanceSettings } from "../lib/appearanceSettings";
-import { RD_FRAME_KIND_STATUS, RD_FRAME_KIND_VIDEO, RD_MIC_STATE_EVENT, RD_VIDEO_HEADER_BYTES } from "../lib/remoteDesktop";
+import { RD_FRAME_KIND_META, RD_FRAME_KIND_STATUS, RD_FRAME_KIND_VIDEO, RD_MIC_STATE_EVENT, RD_VIDEO_HEADER_BYTES } from "../lib/remoteDesktop";
 import { APPEARANCE_SETTINGS_STORAGE_KEY, RD_STATS_OVERLAY_STORAGE_KEY } from "../lib/storageKeys";
 import { GlobalRemoteDesktopCanvas } from "../components/remoteDesktop/GlobalRemoteDesktopCanvas";
 import { RemoteDesktopActivitySidebar } from "../components/remoteDesktop/RemoteDesktopActivitySidebar";
@@ -26,6 +26,16 @@ const micState =
     ? { ...fixtureMicState, stats: { lossPermille: 4, fecFrames: 3, plcFrames: 1, bufferedMs: 40 } }
     : fixtureMicState;
 if (showStats) window.localStorage.setItem(RD_STATS_OVERLAY_STORAGE_KEY, "true");
+/** `view=only`: a connected session whose host cannot inject input, drawn by a native surface. */
+const viewOnly = params.get("view") === "only";
+
+/** Stands in for the native child window: it sits above the WebView and covers its bounds. */
+function drawNativeSurface(bounds: { x: number; y: number; width: number; height: number }) {
+  const surface = document.getElementById("qa-native-surface") ?? document.body.appendChild(document.createElement("div"));
+  surface.id = "qa-native-surface";
+  surface.textContent = "native video surface";
+  surface.style.cssText = `position:fixed;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:#1f4e79;color:#fff;left:${bounds.x}px;top:${bounds.y}px;width:${bounds.width}px;height:${bounds.height}px`;
+}
 document.documentElement.dataset.theme = theme;
 window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme }));
 applyAppearanceSettings(loadAppearanceSettings());
@@ -125,6 +135,15 @@ mockIPC((command, args) => {
       captureToPresentUs: latency(9800, 12400, 14900),
     };
   }
+  if (viewOnly && command === "cmd_rd_surface_attach") {
+    drawNativeSurface((args as { bounds: Parameters<typeof drawNativeSurface>[0] }).bounds);
+    return { backend: "wgpu" };
+  }
+  if (viewOnly && command === "cmd_rd_surface_update_bounds") {
+    const { bounds, visible } = args as { bounds: Parameters<typeof drawNativeSurface>[0]; visible: boolean };
+    if (visible) drawNativeSurface(bounds);
+    return null;
+  }
   if (command === "cmd_rd_connect") {
     if (stateParam === "error") {
       return Promise.reject({ code: "RD_HOST_OFFLINE", message: "The remote machine is offline or unreachable." });
@@ -137,6 +156,20 @@ mockIPC((command, args) => {
       window.setInterval(() => void emit(RD_MIC_STATE_EVENT, micState), 200);
       // The statistics overlay reads over the desktop picture, not over "Waiting for video".
       if (showStats) void videoFrame().then((frame) => window.setTimeout(() => frames.onmessage(frame), 100));
+    }
+    if (viewOnly) {
+      const { frames } = args as { frames: { onmessage: (payload: Uint8Array) => void } };
+      const encode = (kind: number, body: unknown) => Uint8Array.of(kind, ...new TextEncoder().encode(JSON.stringify(body)));
+      window.setTimeout(() => {
+        frames.onmessage(encode(RD_FRAME_KIND_STATUS, { state: "connected", reason: null }));
+        frames.onmessage(encode(RD_FRAME_KIND_META, {
+          route: "direct", hostName: "Studio Mac", displays: [], activeDisplay: 0, supportsStreamOptions: true,
+          width: 2560, height: 1440, codec: "h264", targetFps: 60, scalePermille: 1000, jpegQuality: 72,
+          maxPresentFps: 60, fps: 60, rttMs: 8, packetLossRatio: 0, clipboardAllowed: true,
+          inputAllowed: false, inputUnavailable: true, audioAvailable: true, audioMuted: false,
+          displayModes: [], displayModeError: null,
+        }));
+      }, 50);
     }
     return { rdSessionId: "rd-qa-1", supportsStreamOptions: true };
   }
