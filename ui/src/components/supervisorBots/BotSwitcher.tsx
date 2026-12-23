@@ -17,7 +17,7 @@ import {
 } from "../../lib/supervisorBots";
 import { cn } from "../../lib/cn";
 import { Button } from "../ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { Input } from "../ui/input";
 
 export type BotSwitcherProps = {
@@ -150,10 +150,10 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
       </button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="flex max-h-[85dvh] w-[calc(100vw-2rem)] max-w-md flex-col gap-3 overflow-hidden">
-          <DialogHeader>
+          <div className="flex flex-col gap-1 pr-6">
             <DialogTitle>Supervisor bots</DialogTitle>
             <DialogDescription>Choosing a bot shows it here. It does not move it.</DialogDescription>
-          </DialogHeader>
+          </div>
           {registry ? (
             <p role="alert" data-testid="bot-registry-error" data-code={registry.code} className="text-xs text-status-warning">
               {registry.message}
