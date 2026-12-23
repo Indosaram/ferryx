@@ -226,14 +226,27 @@ describe("RemoteDesktopHostSection microphone", () => {
     expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
   });
 
-  it("takes the driver buttons from the same state as the status line", async () => {
-    // Installed outside the app: the sink is the host's earlier probe, the version was read since.
-    const mixed: RdHostMicState = { ...readyMic, sink: "notInstalled", installedVersion: 1 };
-    serveHost({ ...baseState, enabled: true, running: true, mic: mixed });
+  it("moves the status line and the driver buttons together when the host is read again", async () => {
+    let state: RdHostState = {
+      ...baseState,
+      enabled: true,
+      running: true,
+      mic: { ...readyMic, sink: "notInstalled", installedVersion: null },
+    };
+    invoke.mockImplementation(async (command) => {
+      if (command === "cmd_rd_host_state") return state;
+      if (command === "cmd_remote_list_devices") return [];
+      return undefined;
+    });
     render(<RemoteDesktopHostSection />);
     expect(await screen.findByRole("button", { name: "Install" })).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Uninstall" })).toBeNull();
-    expect(screen.getByTestId("rd-host-mic-sink")).toHaveAttribute("data-sink", "notInstalled");
+    await waitFor(() => expect(listeners.has("rd-host-mic")).toBe(true));
+    // Installed outside the app: the host's read probes again, so both halves are current.
+    state = { ...state, mic: readyMic };
+    act(() => listeners.get("rd-host-mic")?.({ payload: { activeGuests: [] } }));
+    expect(await screen.findByRole("button", { name: "Uninstall" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+    expect(screen.getByTestId("rd-host-mic-sink")).toHaveAttribute("data-sink", "ready");
   });
 
   it("shows the typed error and stays NotInstalled when the admin prompt is dismissed", async () => {

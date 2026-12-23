@@ -502,34 +502,34 @@ impl RemoteDesktopHost {
         }
     }
 
+    /// Reading the state probes the virtual microphone again, so a driver installed or removed
+    /// outside the app shows up, and every guest's `MicStatus` follows. Blocks, briefly.
     pub fn state(&self) -> RdHostState {
+        self.mic_hub.refresh_sink_state();
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
         if inner.settings.enabled {
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
                 inner.error = None;
+                // The talker watcher polls plain status, so only this read makes the worker
+                // probe again. A worker that predates microphones refuses; its status stands.
+                let status = match WorkerControlClient::refresh_mic(&endpoint) {
+                    Ok(refreshed) => refreshed,
+                    Err(error) => {
+                        tracing::warn!(
+                            code = %error.code,
+                            message = %error.message,
+                            "refreshing the external remote desktop worker's microphone failed"
+                        );
+                        status
+                    }
+                };
                 let status = Self::sync_external_policy(&endpoint, status, inner.settings);
                 return self.snapshot_from_worker(inner.settings, status);
             }
         }
         self.snapshot(&inner)
-    }
-
-    /// Probes the virtual microphone again after the GUI installed, updated or removed it, so
-    /// every guest's `MicStatus` and host settings show the new state.
-    pub fn refresh_mic(&self) -> RdHostState {
-        self.mic_hub.refresh_sink_state();
-        if let Some((endpoint, _)) = self.probe_external_worker() {
-            if let Err(error) = WorkerControlClient::refresh_mic(&endpoint) {
-                tracing::warn!(
-                    code = %error.code,
-                    message = %error.message,
-                    "refreshing the external remote desktop worker's microphone failed"
-                );
-            }
-        }
-        self.state()
     }
 
     /// The in-process host's virtual microphone. `installable` and `notice` belong to the GUI,
@@ -2099,14 +2099,9 @@ mod tests {
         assert_eq!(mic.sink, RdHostMicSink::NotInstalled);
         assert!(mic.active_guests.is_empty());
 
-        // The GUI installed the driver: a refresh shows it without restarting anything.
+        // The driver appears, installed from anywhere: the next read shows it.
         installed.store(MicSinkState::Ready as u8, Ordering::SeqCst);
-        assert_eq!(
-            host.state().mic.expect("mic").sink,
-            RdHostMicSink::NotInstalled
-        );
-        let refreshed = host.refresh_mic();
-        assert_eq!(refreshed.mic.expect("mic").sink, RdHostMicSink::Ready);
+        assert_eq!(host.state().mic.expect("mic").sink, RdHostMicSink::Ready);
         mic_event_reaches(serde_json::json!([]));
 
         let mut guest = host.mic_hub.join("Laptop");
