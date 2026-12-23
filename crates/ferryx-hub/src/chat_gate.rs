@@ -3,7 +3,7 @@
 //! (daemon, `ferryx-cli mcp`, cron on a standby, reconnects) gets the same answer. Only the
 //! daemon asks the relay and writes what it confirmed; a rejected read asks it to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -29,23 +29,39 @@ const LOCK_FILE: &str = "token-claims.lock";
 /// How long a running connector goes without re-reading its token.
 const RECHECK: Duration = Duration::from_secs(5);
 
-/// Every secret name [`platform_of`] knows.
-const NAMES: [&str; 5] = [
-    "SLACK_APP_TOKEN",
-    "SLACK_BOT_TOKEN",
-    "DISCORD_BOT_TOKEN",
-    "DISCORD_TOKEN",
-    "FERRYX_HUB_TELEGRAM_TOKEN",
+/// The platforms whose tokens are checked.
+pub const PLATFORMS: [&str; 3] = [SLACK, DISCORD, TELEGRAM];
+
+/// The one rule for which chat tokens a bot uses: each secret with its platform and the names it
+/// is read by. The first name that is set decides; the others are only other spellings of it.
+/// [`crate::config::configured_secret_for`] resolves every name through this table.
+const SECRETS: [(&str, &[&str]); 4] = [
+    (SLACK, &["SLACK_APP_TOKEN"]),
+    (SLACK, &["SLACK_BOT_TOKEN"]),
+    (DISCORD, &["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"]),
+    (TELEGRAM, &["FERRYX_HUB_TELEGRAM_TOKEN"]),
 ];
+
+fn secret_of(name: &str) -> Option<(&'static str, &'static [&'static str])> {
+    SECRETS.into_iter().find(|(_, names)| names.contains(&name))
+}
 
 /// The platform whose chat token the secret `name` is, `None` for any other secret.
 pub fn platform_of(name: &str) -> Option<&'static str> {
-    match name {
-        "SLACK_APP_TOKEN" | "SLACK_BOT_TOKEN" => Some(SLACK),
-        "DISCORD_BOT_TOKEN" | "DISCORD_TOKEN" => Some(DISCORD),
-        "FERRYX_HUB_TELEGRAM_TOKEN" => Some(TELEGRAM),
-        _ => None,
-    }
+    Some(secret_of(name)?.0)
+}
+
+/// Every name the chat token `name` is read by, in order; `None` for any other secret.
+pub fn names_of(name: &str) -> Option<&'static [&'static str]> {
+    Some(secret_of(name)?.1)
+}
+
+/// The secrets `platform` uses, by their first name.
+pub fn secrets_of(platform: &str) -> impl Iterator<Item = &'static str> + '_ {
+    SECRETS
+        .into_iter()
+        .filter(move |(owner, _)| *owner == platform)
+        .map(|(_, names)| names[0])
 }
 
 /// One token, as its platform and the SHA-256 of the raw value.
@@ -136,39 +152,38 @@ pub struct Withheld {
     /// The bot and the tokens it is about; it says nothing about any other token.
     pub bot: SupervisorId,
     pub tokens: Vec<Claim>,
-    /// The secret name the token was read as, when it is a borrowed one (see [`ChatGate::admit`]).
-    pub borrowed: Option<String>,
 }
 
-impl Withheld {
-    /// Whether `read` still gives the tokens this is about. A replaced token leaves no refusal.
-    pub fn is_current(&self, read: impl Fn(&str) -> Option<String>) -> bool {
-        if self
-            .borrowed
-            .as_ref()
-            .is_some_and(|name| read(name).is_none())
-        {
-            return true;
+/// Tokens another machine's checkpoint lends a bot that has none of its own, claimed with the
+/// bot's tokens until this is dropped.
+pub struct Loan<'a> {
+    gate: &'a ChatGate,
+    lent: Vec<Lent>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Lent {
+    bot: SupervisorId,
+    name: String,
+    claim: Claim,
+}
+
+impl Drop for Loan<'_> {
+    fn drop(&mut self) {
+        let mut held = locked(&self.gate.lent);
+        for lent in &self.lent {
+            if let Some(at) = held.iter().position(|other| other == lent) {
+                held.remove(at);
+            }
         }
-        self.tokens.iter().all(|token| {
-            NAMES
-                .iter()
-                .filter(|name| platform_of(name) == Some(token.platform.as_str()))
-                .filter_map(|name| read(name))
-                .any(|value| sha256_hex(&value) == token.sha256)
-        })
     }
-}
-
-/// A rejected token that asked for a claim round.
-struct Wanted {
-    borrowed: Option<String>,
-    taken: bool,
 }
 
 pub struct ChatGate {
     reasons: Mutex<BTreeMap<&'static str, Withheld>>,
-    wanted: Mutex<BTreeMap<(SupervisorId, Claim), Wanted>>,
+    /// The rejected tokens that asked for a claim round already.
+    wanted: Mutex<BTreeSet<(SupervisorId, Claim)>>,
+    lent: Mutex<Vec<Lent>>,
     /// Bumped to ask the daemon for a claim round.
     wake: watch::Sender<u64>,
     /// Bumped after every claim round.
@@ -182,6 +197,7 @@ impl Default for ChatGate {
         Self {
             reasons: Mutex::default(),
             wanted: Mutex::default(),
+            lent: Mutex::default(),
             wake: watch::channel(0).0,
             rounds: watch::channel(0).0,
             running: watch::channel(Vec::new()).0,
@@ -206,9 +222,8 @@ impl Drop for Running<'_> {
 }
 
 impl ChatGate {
-    /// `token` when `bot` may use it, else `None` after asking for a claim. A round reads the
-    /// bot's own tokens itself, so only a borrowed one (another machine's, lent to one task) is
-    /// remembered for it, with `borrowed` its secret name.
+    /// `token` when `bot` may use it, else `None` after asking for a claim round, which reads
+    /// the bot's tokens itself.
     pub fn admit(
         &self,
         platform: &str,
@@ -216,7 +231,6 @@ impl ChatGate {
         bot_home: &Path,
         bot: &SupervisorId,
         checked: bool,
-        borrowed: Option<&str>,
     ) -> Option<String> {
         if !checked {
             return Some(token);
@@ -228,28 +242,51 @@ impl ChatGate {
         if confirmed && self.refusal(bot, &claim).is_none() {
             return Some(token);
         }
-        let key = (bot.clone(), claim);
-        let mut wanted = locked(&self.wanted);
-        if !wanted.contains_key(&key) {
-            let borrowed = borrowed.map(str::to_owned);
-            let taken = false;
-            wanted.insert(key, Wanted { borrowed, taken });
-            drop(wanted);
+        if locked(&self.wanted).insert((bot.clone(), claim)) {
             self.wake();
         }
         None
     }
 
-    /// The rejected borrowed tokens of `bot` no round has taken yet, with their secret names.
-    pub fn take_wanted(&self, bot: &SupervisorId) -> Vec<(String, Claim)> {
-        locked(&self.wanted)
-            .iter_mut()
-            .filter(|((owner, _), wanted)| owner == bot && !wanted.taken)
-            .filter_map(|((_, claim), wanted)| {
-                wanted.taken = true;
-                Some((wanted.borrowed.clone()?, claim.clone()))
+    /// Lends `bot` the chat tokens among `secrets` (names and values) and asks for a claim round
+    /// when one of them was not lent already.
+    pub fn lend<'s>(
+        &self,
+        bot: &SupervisorId,
+        secrets: impl IntoIterator<Item = (&'s str, &'s str)>,
+    ) -> Loan<'_> {
+        let lent: Vec<Lent> = secrets
+            .into_iter()
+            .filter(|(_, value)| !value.trim().is_empty())
+            .filter_map(|(name, value)| {
+                Some(Lent {
+                    bot: bot.clone(),
+                    name: name.to_owned(),
+                    claim: Claim::new(platform_of(name)?, sha256_hex(value.trim())),
+                })
             })
-            .collect()
+            .collect();
+        let mut held = locked(&self.lent);
+        let new = lent.iter().any(|lent| !held.contains(lent));
+        held.extend(lent.iter().cloned());
+        drop(held);
+        if new {
+            self.wake();
+        }
+        Loan { gate: self, lent }
+    }
+
+    /// The tokens lent to `bot` in place of one of its own, which `read` gives.
+    pub fn lent(&self, bot: &SupervisorId, read: impl Fn(&str) -> Option<String>) -> Vec<Claim> {
+        let held = locked(&self.lent).clone();
+        let mut claims: Vec<Claim> = held
+            .into_iter()
+            .filter(|lent| lent.bot == *bot && read(&lent.name).is_none())
+            .map(|lent| lent.claim)
+            .collect();
+        claims.sort();
+        claims.dedup();
+        claims
     }
 
     /// The standing refusal of `bot`'s `token`: another bot uses it.
@@ -289,6 +326,22 @@ impl ChatGate {
 
     pub fn withheld(&self, platform: &str) -> Option<Withheld> {
         locked(&self.reasons).get(platform).cloned()
+    }
+
+    /// Whether `reason` is about tokens its bot still uses: its own, which `read` gives, or lent
+    /// ones. A replaced token leaves no refusal.
+    pub fn is_current(
+        &self,
+        reason: &Withheld,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> bool {
+        let lent = self.lent(&reason.bot, &read);
+        reason.tokens.iter().all(|token| {
+            lent.contains(token)
+                || secrets_of(&token.platform)
+                    .filter_map(&read)
+                    .any(|value| sha256_hex(&value) == token.sha256)
+        })
     }
 
     pub fn all(&self) -> Vec<Withheld> {
@@ -403,24 +456,16 @@ mod tests {
         let work = SupervisorId::parse("work").unwrap();
         let (home, other) = (TempHome::new(), TempHome::new());
         confirm(home.path(), "xoxb-one");
-        let admit = |dir: &Path, token: &str| {
-            gate.admit(
-                SLACK,
-                token.to_owned(),
-                dir,
-                &work,
-                true,
-                Some("SLACK_BOT_TOKEN"),
-            )
-        };
+        let admit = |dir: &Path, token: &str| gate.admit(SLACK, token.to_owned(), dir, &work, true);
         assert!(admit(home.path(), "xoxb-one").is_some());
         // Replaced while running, or read from another bot's home.
         assert_eq!(admit(home.path(), "xoxb-two"), None);
         assert_eq!(admit(other.path(), "xoxb-one"), None);
-        assert_eq!(gate.take_wanted(&work).len(), 2);
-        assert!(gate.take_wanted(&work).is_empty());
+        // Each rejected token asks for a claim round once.
+        assert_eq!(admit(other.path(), "xoxb-one"), None);
+        assert_eq!(*gate.subscribe_wake().borrow(), 2);
         assert!(gate
-            .admit(SLACK, "xoxb-two".into(), home.path(), &work, false, None)
+            .admit(SLACK, "xoxb-two".into(), home.path(), &work, false)
             .is_some());
     }
 
@@ -433,8 +478,7 @@ mod tests {
             tokens: Vec::new(),
         };
         store_claims(home.path(), &claims).unwrap();
-        let admit =
-            |bot: &SupervisorId| gate.admit(SLACK, "xoxb".into(), home.path(), bot, true, None);
+        let admit = |bot: &SupervisorId| gate.admit(SLACK, "xoxb".into(), home.path(), bot, true);
         assert!(admit(&SupervisorId::default()).is_some());
         assert!(admit(&SupervisorId::parse("work").unwrap()).is_none());
     }

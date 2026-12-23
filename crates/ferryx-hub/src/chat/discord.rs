@@ -158,7 +158,7 @@ pub fn active_bot_token() -> Option<String> {
 }
 
 pub fn bot_token() -> Option<String> {
-    secret_from_env("DISCORD_BOT_TOKEN").or_else(|| secret_from_env("DISCORD_TOKEN"))
+    secret_from_env("DISCORD_BOT_TOKEN")
 }
 
 pub fn should_auto_thread(enabled: bool, in_thread: bool) -> bool {

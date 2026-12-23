@@ -297,7 +297,6 @@ impl Host {
             &self.bot_home(),
             &self.bot,
             true,
-            None,
         )
     }
 
@@ -638,47 +637,54 @@ async fn a_token_replaced_during_a_round_leaves_no_refusal() {
     let default = Host::new(&relay, HOLDER, &SupervisorId::default(), PAIR);
     default.round().await;
     let work = Host::new(&relay, HOLDER, &relay.work, PAIR);
+    // The old token is rejected and replaced before the round reads what it will claim, so the
+    // round goes on, and must not take up the rejected one.
     let replacing = async {
         assert!(work.read("slack", "xoxb-shared-secret").is_none());
         work.set(&[(BOT, "xoxb-work")]);
     };
     relay
         .while_parked(
-            |claim| !claim.fingerprints.is_empty(),
+            |claim| claim.fingerprints.is_empty(),
             work.round(),
             replacing,
         )
         .await;
     assert!(work.gate.all().is_empty());
-    work.round().await;
-    assert!(work.gate.all().is_empty());
     assert!(work.read("slack", "xoxb-work").is_some());
 }
 
 #[tokio::test]
-async fn a_borrowed_token_is_claimed_until_the_bot_has_its_own() {
+async fn a_lent_token_stays_claimed_until_it_is_given_back_or_the_bot_has_its_own() {
     let relay = Relay::new(true);
     let default = Host::new(&relay, HOLDER, &SupervisorId::default(), PAIR);
     default.round().await;
     let work = Host::new(&relay, HOLDER, &relay.work, &[]);
-    let borrow = |token: &str| {
-        let (home, token) = (work.bot_home(), token.to_owned());
-        work.gate
-            .admit(chat_gate::SLACK, token, &home, &work.bot, true, Some(BOT))
-    };
-    assert!(borrow("xoxb-shared-secret").is_none());
+    let refused = work.gate.lend(&work.bot, [(BOT, "xoxb-shared-secret")]);
     work.round().await;
-    assert_eq!(work.refusal("slack"), Some("CHAT_TOKEN_IN_USE"));
-    assert!(borrow("xoxb-lent").is_none());
-    work.round().await;
-    assert!(borrow("xoxb-lent").is_some());
+    let reason = work.gate.withheld("slack").expect("refused");
+    assert_eq!(reason.code, "CHAT_TOKEN_IN_USE");
+    let own = |name: &str| (work.check().lookup)(name);
+    assert!(work.gate.is_current(&reason, own));
+    drop(refused);
+    assert!(!work.gate.is_current(&reason, own));
 
-    work.gate.forget_wanted();
-    assert!(borrow("xoxb-shared-secret").is_none());
+    let loan = work.gate.lend(&work.bot, [(BOT, "xoxb-lent")]);
+    for _ in 0..3 {
+        work.round().await;
+        assert!(work.read("slack", "xoxb-lent").is_some());
+    }
+    // Another bot on this machine borrows nothing by it.
+    assert!(work.gate.lent(&SupervisorId::default(), own).is_empty());
     work.set(&[(BOT, "xoxb-work")]);
     work.round().await;
-    assert!(work.gate.all().is_empty());
-    assert!(work.read("slack", "xoxb-work").is_some());
+    assert!(work.read("slack", "xoxb-lent").is_none());
+    work.set(&[]);
+    work.round().await;
+    assert!(work.read("slack", "xoxb-lent").is_some());
+    drop(loan);
+    work.round().await;
+    assert!(work.read("slack", "xoxb-lent").is_none());
 }
 
 #[tokio::test]

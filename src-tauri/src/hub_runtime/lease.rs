@@ -1534,15 +1534,16 @@ fn note_self_check_line_on(
 /// its first post missed would otherwise stay queued. Only once that exact line was delivered
 /// does `delivered` tell the lease client the span it was about (the client reports it to the
 /// relay only while that is the current span, so no other machine raises it); a newer line, or
-/// a cancelled one, ends the attempts on it. Ends with the lease client (`client` closes).
-async fn retry_no_holder_line<A, F>(
+/// a cancelled one, ends the attempts on it. What an attempt returns with its outcome (the loan
+/// of the token it used) is kept until the next one, so it lasts as long as the line. Ends with the lease client (`client` closes).
+async fn retry_no_holder_line<A, F, K>(
     mut lines: tokio::sync::watch::Receiver<Option<NoHolderLine>>,
     mut client: tokio::sync::watch::Receiver<bool>,
     delivered: impl Fn(Option<(u64, u64)>),
     attempt: A,
 ) where
     A: Fn(i64) -> F,
-    F: std::future::Future<Output = ferryx_hub::readiness::LineDelivery>,
+    F: std::future::Future<Output = (ferryx_hub::readiness::LineDelivery, K)>,
 {
     use ferryx_hub::readiness::LineDelivery;
     let closed = async move { while client.changed().await.is_ok() {} };
@@ -1553,8 +1554,11 @@ async fn retry_no_holder_line<A, F>(
             let mut replaced = false;
             if let Some((id, span)) = line {
                 let mut wait = NO_HOLDER_RETRY_FIRST;
+                let mut kept = None;
                 loop {
-                    match attempt(id).await {
+                    let (outcome, keep) = attempt(id).await;
+                    drop(kept.replace(keep));
+                    match outcome {
                         LineDelivery::Delivered => {
                             delivered(span);
                             break;
@@ -1588,15 +1592,20 @@ async fn retry_no_holder_line<A, F>(
 
 /// One delivery pass over self-check line `id` (see
 /// [`ferryx_hub::readiness::deliver_self_check_line`]), with this machine's delivery keys.
-async fn retry_self_check_line(id: i64) -> ferryx_hub::readiness::LineDelivery {
+async fn retry_self_check_line(
+    id: i64,
+) -> (
+    ferryx_hub::readiness::LineDelivery,
+    Option<ferryx_hub::chat_gate::Loan<'static>>,
+) {
     use ferryx_hub::readiness::LineDelivery;
     let Some(launch) = supervisor_launch() else {
-        return LineDelivery::Pending;
+        return (LineDelivery::Pending, None);
     };
     let Some(delivery) = self_check_delivery(&launch).await else {
-        return LineDelivery::Pending;
+        return (LineDelivery::Pending, None);
     };
-    match delivery
+    let outcome = match delivery
         .run(ferryx_hub::readiness::deliver_self_check_line(
             &launch.hub.pool,
             id,
@@ -1608,7 +1617,8 @@ async fn retry_self_check_line(id: i64) -> ferryx_hub::readiness::LineDelivery {
             tracing::warn!(%error, "hub self-check line was not retried");
             LineDelivery::Pending
         }
-    }
+    };
+    (outcome, Some(delivery.lent))
 }
 
 /// What the hub's self-check line goes out with: the home session it is queued to and the
@@ -1618,9 +1628,17 @@ async fn retry_self_check_line(id: i64) -> ferryx_hub::readiness::LineDelivery {
 pub(super) struct SelfCheckDelivery {
     pub(super) home: String,
     env: std::collections::BTreeMap<String, String>,
+    /// Keeps the checkpoint's chat token claimed while the delivery needs it.
+    lent: ferryx_hub::chat_gate::Loan<'static>,
 }
 
 impl SelfCheckDelivery {
+    pub(super) fn new(home: String, env: std::collections::BTreeMap<String, String>) -> Self {
+        let secrets = env.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+        let lent = ferryx_hub::chat_gate::gate().lend(&hosted_bot_or_default(), secrets);
+        Self { home, env, lent }
+    }
+
     /// Runs `future` with the delivery keys as the hub env's last fallback, in this task only.
     pub(super) async fn run<F: std::future::Future>(&self, future: F) -> F::Output {
         ferryx_hub::hub_env::with_fallback(self.env.clone(), future).await
@@ -1654,7 +1672,7 @@ pub(super) async fn self_check_delivery(launch: &HubLaunch) -> Option<SelfCheckD
         checkpoint_delivery_env().await
     };
     let home = home_with_fallback(local_home, &env).storage_key();
-    Some(SelfCheckDelivery { home, env })
+    Some(SelfCheckDelivery::new(home, env))
 }
 
 /// Whether this machine sets any Slack delivery setting itself, through the full local chain
@@ -1971,6 +1989,43 @@ mod no_holder_status_tests {
         }));
     }
 
+    /// The token lent to a line stays lent between its attempts and is given back after them.
+    #[tokio::test(start_paused = true)]
+    async fn what_an_attempt_borrows_is_kept_until_the_line_settles() {
+        use ferryx_hub::readiness::LineDelivery;
+        let (line, lines) = tokio::sync::watch::channel(Some((1_i64, None)));
+        let (_client, client_alive) = tokio::sync::watch::channel(true);
+        let loan = Arc::new(());
+        let lent = Arc::clone(&loan);
+        let (tried, mut tries) = tokio::sync::mpsc::unbounded_channel();
+        let retry = tokio::spawn(retry_no_holder_line(
+            lines,
+            client_alive,
+            |_| {},
+            move |id| {
+                tried.send((id, Arc::strong_count(&lent))).unwrap();
+                let settled = id == 2;
+                let keep = Arc::clone(&lent);
+                async move {
+                    if settled {
+                        (LineDelivery::Delivered, keep)
+                    } else {
+                        (LineDelivery::Pending, keep)
+                    }
+                }
+            },
+        ));
+        // Held here and by the closure; from the second attempt on also by the one before.
+        assert_eq!(tries.recv().await, Some((1, 2)));
+        assert_eq!(tries.recv().await, Some((1, 3)));
+        assert_eq!(tries.recv().await, Some((1, 3)));
+        line.send_replace(Some((2, None)));
+        assert_eq!(tries.recv().await, Some((2, 2)));
+        line.send_replace(Some((3, None)));
+        assert_eq!(tries.recv().await, Some((3, 2)));
+        retry.abort();
+    }
+
     /// The retry works on exactly the no-holder line the self-check queued: an older line that
     /// was delivered never counts. A line no transport took is posted again after 30 s, then
     /// 60 s; only once it was delivered is the lease client told. A newer line replaces it.
@@ -2006,7 +2061,7 @@ mod no_holder_status_tests {
                         .unwrap()
                         .push((id, tokio::time::Instant::now()));
                     let outcome = outcomes.lock().unwrap().pop_front().unwrap();
-                    async move { outcome }
+                    async move { (outcome, ()) }
                 },
             )
         });

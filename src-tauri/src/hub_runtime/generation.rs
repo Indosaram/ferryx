@@ -870,18 +870,14 @@ pub(super) async fn spawn_generation(
         }));
     }
     #[cfg(feature = "hub-discord")]
-    if ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN")
-        .or_else(|| ferryx_hub::config::configured_secret("DISCORD_TOKEN"))
-        .is_some()
+    if ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some()
         && !ferryx_hub::chat::discord::enabled()
     {
         tracing::info!("discord is off (set FERRYX_HUB_DISCORD=1 to enable it)");
     }
     #[cfg(feature = "hub-discord")]
     if ferryx_hub::chat::discord::enabled()
-        && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN")
-            .or_else(|| ferryx_hub::config::configured_secret("DISCORD_TOKEN"))
-            .is_some()
+        && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some()
     {
         let discord_owner = launch.config.owner_discord_id.clone().unwrap_or_default();
         let discord_bridge = launch.bridge.clone();

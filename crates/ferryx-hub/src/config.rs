@@ -327,9 +327,7 @@ pub fn usable_secret_for(name: &str, bot: &crate::supervisor_home::SupervisorId)
         return Some(value);
     }
     let bot_home = crate::supervisor_home::supervisor_home_in(&secret_home_for(bot)?, bot);
-    let own = crate::hub_env::without_fallback(|| configured_secret_for(name, bot));
-    let borrowed = own.is_none().then_some(name);
-    crate::chat_gate::gate().admit(platform, value, &bot_home, bot, true, borrowed)
+    crate::chat_gate::gate().admit(platform, value, &bot_home, bot, true)
 }
 
 /// Token from `NAME_FILE`, then `NAME`, then `secrets/<file>` in the active bot's home for the
@@ -339,11 +337,19 @@ pub fn configured_secret(name: &str) -> Option<String> {
     configured_secret_for(name, &crate::hub_env::active_bot())
 }
 
-/// [`configured_secret`] for `bot`, whichever bot is active.
+/// [`configured_secret`] for `bot`, whichever bot is active. A chat token has one value under
+/// all its names ([`crate::chat_gate::names_of`]), so every reader gets the same token.
 pub fn configured_secret_for(
     name: &str,
     bot: &crate::supervisor_home::SupervisorId,
 ) -> Option<String> {
+    match crate::chat_gate::names_of(name) {
+        Some(names) => names.iter().find_map(|name| secret_named(name, bot)),
+        None => secret_named(name, bot),
+    }
+}
+
+fn secret_named(name: &str, bot: &crate::supervisor_home::SupervisorId) -> Option<String> {
     let home = secret_home_for(bot);
     if bot.is_default() {
         return secret_from_lookup(

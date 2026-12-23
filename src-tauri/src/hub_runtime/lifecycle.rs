@@ -1182,9 +1182,7 @@ pub(super) fn live_hub(
         slack: None,
         #[cfg(feature = "hub-discord")]
         discord_configured: ferryx_hub::chat::discord::enabled()
-            && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN")
-                .or_else(|| ferryx_hub::config::configured_secret("DISCORD_TOKEN"))
-                .is_some(),
+            && ferryx_hub::config::configured_secret("DISCORD_BOT_TOKEN").is_some(),
         #[cfg(not(feature = "hub-discord"))]
         discord_configured: false,
         telegram_configured: cfg!(feature = "hub-telegram") && telegram_setup.token,

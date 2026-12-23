@@ -18,11 +18,17 @@ const DISCORD: &str = "discord-wiring";
 
 /// True in the child, which then runs the scenario; the parent runs the child and checks it.
 fn in_child(name: &str) -> bool {
+    in_child_with(name, &[])
+}
+
+/// [`in_child`] with these variables on top; an empty value unsets one.
+fn in_child_with(name: &str, vars: &[(&str, &str)]) -> bool {
     if std::env::var_os(WIRING_CHILD).is_some() {
         return true;
     }
     let home = tempfile::tempdir().unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
         .args([
             &format!("hub_runtime::tests::chat_wiring::{name}"),
             "--exact",
@@ -37,9 +43,15 @@ fn in_child(name: &str) -> bool {
         .env("SLACK_BOT_TOKEN", BOT)
         .env("DISCORD_BOT_TOKEN", DISCORD)
         .env("FERRYX_HUB_DISCORD", "1")
-        .env(WIRING_CHILD, "1")
-        .output()
-        .expect("run the wiring scenario");
+        .env(WIRING_CHILD, "1");
+    for (key, value) in vars {
+        if value.is_empty() {
+            child.env_remove(key);
+        } else {
+            child.env(key, value);
+        }
+    }
+    let output = child.output().expect("run the wiring scenario");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
@@ -219,6 +231,90 @@ async fn set_token(
     })
     .await
     .unwrap()
+}
+
+/// Discord configured twice with different values: `vars` in the environment and `file` in the
+/// secrets file. Discord itself is off, so a delivery that is let through posts nothing.
+async fn a_discord_delivery_uses(name: &str, vars: &[(&str, &str)], file: &str, used: &str) {
+    let vars = [vars, &[("FERRYX_HUB_DISCORD", "")]].concat();
+    if !in_child_with(name, &vars) {
+        return;
+    }
+    let relay = enrolled(&[]);
+    let default = SupervisorId::default();
+    let home = ferryx_hub::hub_env::home_dir().unwrap();
+    ferryx_hub::config::store_secret_for("DISCORD_BOT_TOKEN", file, &home, &default).unwrap();
+    let _open = open_hub_as(true).await;
+    let item = ferryx_hub::schedule::DueDelivery {
+        job_id: "job".into(),
+        text: "due".into(),
+        targets: vec![ferryx_hub::schedule::Delivery {
+            platform: "discord".into(),
+            chat_id: "1".into(),
+            thread_id: None,
+        }],
+        ack: None,
+    };
+    let error = post_cron_delivery(&item).await.expect("discord is off");
+    assert!(!error.contains("CHAT_TOKEN"), "{error}");
+    for name in ["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"] {
+        let read = ferryx_hub::secret_from_env(name);
+        assert_eq!(read.as_deref(), Some(used), "{name}");
+    }
+    let confirmed = claims_of(&default).tokens;
+    let discord: Vec<_> = confirmed
+        .iter()
+        .filter(|token| token.platform == "discord")
+        .collect();
+    assert_eq!(discord.len(), 1);
+    assert_eq!(discord[0].sha256, sha256_hex(used));
+    drop(relay);
+}
+
+#[tokio::test]
+async fn a_cron_delivery_goes_out_with_a_discord_token_over_an_older_file() {
+    let name = "a_cron_delivery_goes_out_with_a_discord_token_over_an_older_file";
+    a_discord_delivery_uses(name, &[], "discord-file", DISCORD).await;
+}
+
+#[tokio::test]
+async fn a_cron_delivery_goes_out_with_a_discord_file_over_the_other_name() {
+    let name = "a_cron_delivery_goes_out_with_a_discord_file_over_the_other_name";
+    let vars = [("DISCORD_BOT_TOKEN", ""), ("DISCORD_TOKEN", "discord-env")];
+    a_discord_delivery_uses(name, &vars, "discord-file", "discord-file").await;
+}
+
+#[tokio::test]
+async fn a_cron_delivery_goes_out_with_both_discord_names_set() {
+    let name = "a_cron_delivery_goes_out_with_both_discord_names_set";
+    let vars = [("DISCORD_TOKEN", "discord-env")];
+    a_discord_delivery_uses(name, &vars, "discord-file", DISCORD).await;
+}
+
+#[tokio::test]
+async fn a_standbys_checkpoint_token_outlives_the_round_that_confirmed_it() {
+    let name = "a_standbys_checkpoint_token_outlives_the_round_that_confirmed_it";
+    if !in_child_with(name, &[("SLACK_APP_TOKEN", ""), ("SLACK_BOT_TOKEN", "")]) {
+        return;
+    }
+    let _relay = enrolled(&[]);
+    let (_root, server) = daemon();
+    let env = std::collections::BTreeMap::from([("SLACK_BOT_TOKEN".into(), "xoxb-lent".into())]);
+    let read = || {
+        let env = env.clone();
+        ferryx_hub::hub_env::with_fallback(env, async {
+            ferryx_hub::secret_from_env("SLACK_BOT_TOKEN")
+        })
+    };
+    let delivery = SelfCheckDelivery::new("home".into(), env.clone());
+    // Each start runs one whole round.
+    for _ in 0..3 {
+        chat_tokens::start(Arc::clone(server.remote_state())).await;
+        assert_eq!(read().await.as_deref(), Some("xoxb-lent"));
+    }
+    drop(delivery);
+    chat_tokens::start(Arc::clone(server.remote_state())).await;
+    assert_eq!(read().await, None);
 }
 
 /// One data-protocol request over the daemon's client handler.

@@ -39,30 +39,18 @@ pub(super) static TEST_TRANSPORT: parking_lot::Mutex<Option<Arc<dyn LeaseTranspo
     parking_lot::Mutex::new(None);
 type Lookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-const SECRETS: [(&str, &[&str]); 3] = [
-    (chat_gate::SLACK, &["SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"]),
-    (chat_gate::DISCORD, &["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"]),
-    (chat_gate::TELEGRAM, &["FERRYX_HUB_TELEGRAM_TOKEN"]),
-];
-
-/// The hashes of the chat tokens `lookup` resolves, as the connectors would read them,
-/// grouped by platform: a platform's tokens are claimed together.
+/// The hashes of the chat tokens `lookup` resolves, as the connectors read them, grouped by
+/// platform: a platform's tokens are claimed together.
 fn configured(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<Vec<Claim>> {
-    SECRETS
-        .iter()
-        .filter_map(|(platform, names)| {
-            let mut tokens: Vec<Option<String>> = names.iter().map(|name| lookup(name)).collect();
-            if *platform == chat_gate::DISCORD {
-                // The second name is only an alias of the first.
-                tokens = vec![tokens.into_iter().flatten().next()];
-            }
-            let claims: Vec<Claim> = tokens
-                .into_iter()
-                .flatten()
+    chat_gate::PLATFORMS
+        .into_iter()
+        .map(|platform| {
+            chat_gate::secrets_of(platform)
+                .filter_map(lookup)
                 .map(|token| Claim::new(platform, sha256_hex(&token)))
-                .collect();
-            (!claims.is_empty()).then_some(claims)
+                .collect::<Vec<_>>()
         })
+        .filter(|claims| !claims.is_empty())
         .collect()
 }
 
@@ -136,9 +124,8 @@ fn unconfirmed(platform: &str, bot: &SupervisorId) -> String {
 }
 
 fn platform_name(platform: &str) -> Option<&'static str> {
-    SECRETS
-        .iter()
-        .map(|(name, _)| *name)
+    chat_gate::PLATFORMS
+        .into_iter()
         .find(|name| *name == platform)
 }
 
@@ -160,7 +147,6 @@ impl Check {
             message,
             bot: self.bot.clone(),
             tokens: tokens.to_vec(),
-            borrowed: None,
         }
     }
 
@@ -222,7 +208,7 @@ fn publish_unrecorded(
     gate.publish(reasons);
 }
 
-/// Claims the bot's configured and rejected tokens and records what the relay confirmed. The
+/// Claims the bot's configured and lent tokens and records what the relay confirmed. The
 /// claims lock is never held across a relay call, so a save is not kept waiting: the lock is
 /// taken again before writing, and a save that landed meanwhile wins. Once the machine hosts
 /// another bot, the round claims, writes, publishes and releases nothing more.
@@ -251,24 +237,19 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
     };
     let seen = view(check);
     drop(held);
-    let (own, mut confirmed) = seen.clone();
+    let (mut groups, mut confirmed) = seen.clone();
     if matches!(opened, Answer::Ok(_)) {
         // The relay has a registry now, so what an older one left unchecked is not confirmed.
         confirmed.unchecked = false;
     }
-    let mut groups: Vec<_> = own.into_iter().map(|group| (None, group)).collect();
-    for (name, wanted) in gate.take_wanted(&check.bot) {
-        // The bot's own token replaces a borrowed one.
-        if (check.lookup)(&name).is_none() {
-            groups.push((Some(name), vec![wanted]));
-        }
-    }
+    let lent = gate.lent(&check.bot, &*check.lookup);
+    groups.extend(lent.into_iter().map(|token| vec![token]));
     // Without a registry `default` is the account's only bot, so nothing of it is withheld.
     let only_bot = matches!(opened, Answer::NoRegistry) && check.bot.is_default();
     let mut kept = Vec::new();
     let mut reasons = BTreeMap::new();
     let mut unanswered = false;
-    for (borrowed, group) in groups.iter().filter(|_| !only_bot) {
+    for group in groups.iter().filter(|_| !only_bot) {
         let Some(platform) = group.first().and_then(|t| platform_name(&t.platform)) else {
             continue;
         };
@@ -284,8 +265,7 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
             Answer::Ok(_) => kept.extend(group.iter().cloned()),
             Answer::InUse(conflict) => {
                 let message = in_use(&conflict);
-                let mut withheld = check.withheld(chat_gate::CHAT_TOKEN_IN_USE, message, group);
-                withheld.borrowed = borrowed.clone();
+                let withheld = check.withheld(chat_gate::CHAT_TOKEN_IN_USE, message, group);
                 reasons.insert(platform, withheld);
             }
             Answer::NoRegistry | Answer::Unreachable => {
@@ -302,10 +282,7 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
                 if kept.len() - before < group.len() {
                     reasons.entry(platform).or_insert_with(|| {
                         let message = unconfirmed(platform, &check.bot);
-                        let code = chat_gate::CHAT_TOKEN_UNCONFIRMED;
-                        let mut withheld = check.withheld(code, message, group);
-                        withheld.borrowed = borrowed.clone();
-                        withheld
+                        check.withheld(chat_gate::CHAT_TOKEN_UNCONFIRMED, message, group)
                     });
                 }
             }
@@ -480,7 +457,7 @@ async fn settle_with(
                 return None;
             }
             if let Some(reason) = gate.withheld(platform) {
-                if reason.code == chat_gate::CHAT_TOKEN_IN_USE && reason.is_current(&read) {
+                if reason.code == chat_gate::CHAT_TOKEN_IN_USE && gate.is_current(&reason, &read) {
                     return Some(reason.message);
                 }
             }
@@ -495,14 +472,13 @@ async fn settle_with(
 }
 
 pub(super) async fn settle(platform: &'static str) -> Option<String> {
-    let names = SECRETS.iter().find(|(name, _)| *name == platform)?.1;
     let bot = super::hosted_bot_or_default();
     settle_with(
         chat_gate::gate(),
         platform,
         |name| ferryx_hub::config::configured_secret_for(name, &bot),
         || {
-            names.iter().any(|name| {
+            chat_gate::secrets_of(platform).any(|name| {
                 ferryx_hub::config::configured_secret_for(name, &bot).is_some()
                     && ferryx_hub::config::usable_secret_for(name, &bot).is_none()
             })
@@ -521,7 +497,7 @@ async fn reasons_after_round(gate: &ChatGate, read: Lookup, bound: Duration) -> 
     let _ = tokio::time::timeout(bound, rounds.changed()).await;
     gate.all()
         .into_iter()
-        .filter(|withheld| withheld.is_current(&*read))
+        .filter(|withheld| gate.is_current(withheld, &*read))
         .map(|withheld| withheld.message)
         .collect()
 }
