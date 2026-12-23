@@ -24,7 +24,6 @@ import { ShortcutHints } from "./components/ShortcutHints";
 import { TerminalSplitView, type RenderChatPane } from "./components/TerminalSplitView";
 import { LocalChatPane } from "./components/LocalChatPane";
 import { MailPane } from "./components/MailPane";
-import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
@@ -120,7 +119,7 @@ import {
   publishWindowAttentionItems,
   publishWindowSessions,
   readPeerWindowAttentionItems,
-  shouldThisWindowLeadAppState,
+  shouldThisWindowOwnBadge,
   subscribePeerWindowAttentionItems,
   subscribeWindowStateChanges,
 } from "./lib/notificationLeader";
@@ -700,21 +699,14 @@ export function secondaryWindowBootstrap(
 }
 
 /**
- * The binding a pane must take over from the live proxy under its proxy id, or null when it already
- * matches or no proxy is live. The id hashes the exact host, machine, epoch and session, so the
- * proxy is the same session; only a binding an older build saved can differ, by a random
- * incarnation or by the local daemon's epoch in place of the paired machine's.
+ * The live proxy that took over a pane's proxy id, or null when nothing was replaced. The id hashes
+ * the exact host, machine, epoch and session, while its incarnation is minted again whenever the
+ * local daemon is replaced (an app update), so a live proxy under the same id is the same session.
  */
-async function movedProxyBinding(captured: {
-  backendSessionId: string;
-  daemonEpoch?: string | null;
-  incarnation?: string | null;
-}) {
+async function replacedProxy(captured: { backendSessionId: string; incarnation?: string | null }) {
   const details = await tauriApi.describeTerminal(captured.backendSessionId);
-  if (details?.sessionId !== captured.backendSessionId || !details.isPairedProxy || !details.incarnation) return null;
-  const daemonEpoch = details.targetEpoch ?? captured.daemonEpoch;
-  return details.incarnation !== captured.incarnation || daemonEpoch !== captured.daemonEpoch
-    ? { daemonEpoch, incarnation: details.incarnation } : null;
+  return details?.sessionId === captured.backendSessionId && details.isPairedProxy &&
+    details.incarnation && details.incarnation !== captured.incarnation ? details : null;
 }
 
 /** A paired host key is `<relay origin>/host/<machineId>`; a descriptor's target names the bare machine id. */
@@ -1585,13 +1577,17 @@ const selectSplitViewActivity = (views: WorkspaceActivityViews) => ({
 const NO_PANE_ACTIVITY: Record<string, TerminalActivity> = {};
 const selectPaneActivity = (views: WorkspaceActivityViews) => views.paneActivityBySessionId ?? NO_PANE_ACTIVITY;
 
-/** Publishes this window's inbox to its peers and its count to the backend's dock badge. */
+/** Publishes this window's inbox to its peers and, from the badge leader, the dock badge. */
 function UnifiedAttentionEffects({
   attention,
   projects,
   activeWorkspaceId,
+  isAppStateLeader,
+  windowStateVersion,
   reportRuntimeErrorRef,
 }: AttentionScope & {
+  isAppStateLeader: () => boolean;
+  windowStateVersion: number;
   reportRuntimeErrorRef: { current: (error: unknown) => void };
 }): null {
   const localItems = useUnifiedAttention(attention, projects, activeWorkspaceId, selectLocalInboxItems);
@@ -1600,21 +1596,11 @@ function UnifiedAttentionEffects({
     publishWindowAttentionItems(localItems);
   }, [localItems]);
   // Every window publishes its local unacknowledged UnifiedInboxItem[] and unions peer items
-  // by canonical item.key. Every window sends its count; the backend shows the badge leader's
-  // (focused window, else primary) and re-applies it when focus moves.
-  const badgeErrorActiveRef = useRef(false);
+  // by canonical item.key. Only the badge leader (focused window, else primary) writes the dock.
   useEffect(() => {
-    void setBadgeCount(unifiedCounts.dockBadge).then(
-      () => {
-        badgeErrorActiveRef.current = false;
-      },
-      (error) => {
-        if (badgeErrorActiveRef.current) return;
-        badgeErrorActiveRef.current = true;
-        reportRuntimeErrorRef.current(error);
-      },
-    );
-  }, [unifiedCounts.dockBadge, reportRuntimeErrorRef]);
+    if (!isAppStateLeader()) return;
+    void setBadgeCount(unifiedCounts.dockBadge).catch((error) => reportRuntimeErrorRef.current(error));
+  }, [isAppStateLeader, unifiedCounts.dockBadge, windowStateVersion, reportRuntimeErrorRef]);
   return null;
 }
 
@@ -1878,9 +1864,9 @@ function WorkspaceApp({
   // Bumps when another Ferryx window's focus or badge contribution changes (multi-window).
   const [windowStateVersion, bumpWindowStateVersion] = useState(0);
   useEffect(() => subscribeWindowStateChanges(() => bumpWindowStateVersion((version) => version + 1)), []);
-  /** The focused Ferryx window, else the primary window: owns app-global remote selection. */
+  /** The focused Ferryx window, else the primary window: owns app-global badge and remote selection. */
   const isAppStateLeader = useCallback(
-    () => shouldThisWindowLeadAppState(isPrimary, getNativeWindowFocused() ?? isWindowForegroundFocused()),
+    () => shouldThisWindowOwnBadge(isPrimary, getNativeWindowFocused() ?? isWindowForegroundFocused()),
     [isPrimary],
   );
   const activeRemoteHost = useSyncExternalStore(
@@ -2140,7 +2126,6 @@ function WorkspaceApp({
     closeTabsToLeft,
     splitPane,
     openBrowserPane,
-    openRemoteBrowserTab,
     moveTabToGroup,
     moveTabToSplit,
     detachPaneToTab,
@@ -3510,7 +3495,7 @@ function WorkspaceApp({
               case "CONTROL_CONFLICT": case "STALE_GENERATION":
               case "PAIRED_HOST_STALE_GENERATION": case "PAIRED_HOST_UNAUTHORIZED":
               case "UNAUTHORIZED": case "PERMISSION_DENIED": case "PAIRED_HOST_WRONG_MACHINE":
-              case "PAIRED_HOST_INVALID_RESPONSE": case "PAIRED_HOST_MIGRATION_PENDING": case "UNSUPPORTED_PROTOCOL": {
+              case "PAIRED_HOST_MIGRATION_PENDING": case "UNSUPPORTED_PROTOCOL": {
                 if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
                     admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation ||
                     (admissionIdentity.generation != null && (!Number.isSafeInteger(admissionIdentity.generation) ||
@@ -3591,9 +3576,9 @@ function WorkspaceApp({
         }).then((outcome) => {
           if (!outcome || !live || settled || !checkCurrent()) return;
           if (outcome.staleTuple) {
-            return movedProxyBinding(captured).then((binding) => {
+            return replacedProxy(captured).then((details) => {
               if (!live || settled || !checkCurrent()) return;
-              if (!binding) {
+              if (!details) {
                 settle({ kind: "blocked", reason: "identity_conflict" });
                 return;
               }
@@ -3601,7 +3586,8 @@ function WorkspaceApp({
                 type: "REBIND_SESSION_BACKEND",
                 sessionId,
                 backendSessionId: captured.backendSessionId,
-                ...binding,
+                daemonEpoch: captured.daemonEpoch,
+                incarnation: details.incarnation,
               });
               settle({ kind: "rebound" });
             });
@@ -3665,11 +3651,11 @@ function WorkspaceApp({
             ? current : null;
         };
         // An SSH project's pane can still run through a paired proxy. The SSH retry carries no
-        // identity, so a stale binding has to be recognized before it, or attach keeps refusing.
-        const moved = isPairedProxySessionId(captured.backendSessionId)
-          ? movedProxyBinding(captured) : Promise.resolve(null);
-        void moved.then(async (binding) => {
-          const status = binding ? null : await operation.promise;
+        // identity, so a replaced proxy has to be recognized before it, or attach keeps refusing.
+        const replaced = isPairedProxySessionId(captured.backendSessionId)
+          ? replacedProxy(captured) : Promise.resolve(null);
+        void replaced.then(async (details) => {
+          const status = details ? null : await operation.promise;
           if (!live || activeProjectRef.current.workspaceId !== session.workspaceId) return;
           const current = currentOwner();
           if (!current) {
@@ -3681,7 +3667,9 @@ function WorkspaceApp({
               type: "REBIND_SESSION_BACKEND",
               sessionId,
               backendSessionId: captured.backendSessionId,
-              ...binding,
+              // These panes are fenced on the serving daemon's epoch, which moved with the proxy.
+              daemonEpoch: details?.daemonEpoch ?? captured.daemonEpoch,
+              incarnation: details?.incarnation,
             });
             onResult({ kind: "rebound" });
             return;
@@ -6082,8 +6070,6 @@ function WorkspaceApp({
     // exactly as it was. The detach runs in the dialog's onDeleted, after deletion is confirmed.
     setDeleteTarget(worktree);
   }, []);
-  const [isRemoteBrowserPickerOpen, setIsRemoteBrowserPickerOpen] = useState(false);
-  const handlePickRemoteBrowserTab = useCallback(() => setIsRemoteBrowserPickerOpen(true), []);
   const handleAddBrowserTab = useCallback(
     (url?: string, profileId?: string) => {
       const targetUrl = url ?? newBrowserTabUrl();
@@ -6442,7 +6428,6 @@ function WorkspaceApp({
             cwd,
             workspaceId,
             incarnation: described?.incarnation ?? null,
-            targetEpoch: described?.targetEpoch ?? null,
             worktree: described?.worktree ?? null,
           },
           { frontendSessionId: `session:${safeRandomUUID()}`, newLeafId: `pane:${safeRandomUUID()}` },
@@ -7858,6 +7843,8 @@ function WorkspaceApp({
         attention={unifiedAttention}
         projects={projects}
         activeWorkspaceId={activeProject.workspaceId}
+        isAppStateLeader={isAppStateLeader}
+        windowStateVersion={windowStateVersion}
         reportRuntimeErrorRef={reportRuntimeErrorRef}
       />
       <FocusedTerminalPublisher
@@ -8159,7 +8146,6 @@ function WorkspaceApp({
             listOtherWindows={isNativeRuntime ? handleListOtherWindows : undefined}
             onAddTab={handleAddTerminalTab}
             onAddBrowserTab={handleAddBrowserTab}
-            onAddRemoteBrowserTab={isNativeRuntime ? handlePickRemoteBrowserTab : undefined}
             onOpenSettings={handleOpenSettings}
             onOpenCommandPalette={handleOpenCommandPalette}
             agents={launchableAgents}
@@ -8305,9 +8291,6 @@ function WorkspaceApp({
         <Suspense fallback={null}>
           <SystemResourcesDialog onClose={() => setIsResourcesOpen(false)} />
         </Suspense>
-      ) : null}
-      {isRemoteBrowserPickerOpen ? (
-        <RemoteBrowserPickerDialog onOpen={openRemoteBrowserTab} onClose={() => setIsRemoteBrowserPickerOpen(false)} />
       ) : null}
       <RemoteDesktopConsentDialog />
       <MailOtpBanner

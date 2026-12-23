@@ -17,6 +17,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
+#[cfg(feature = "local-split-qa")]
 use {crate::paired_host::secure_http::PairedStream, tokio_tungstenite::MaybeTlsStream};
 type Result<T> = std::result::Result<T, ClientError>;
 /// Bound on one relay->direct upgrade. Input queued in the owner mailbox while
@@ -53,6 +54,17 @@ fn error(code: &str) -> ClientError {
     ClientError::local(code)
 }
 
+fn invalid_response(session_id: &str, reason: &'static str, sample: &str) -> ClientError {
+    let snippet: String = sample.chars().take(160).collect();
+    tracing::warn!(
+        session_id,
+        reason,
+        sample = %snippet,
+        "paired proxy received unreadable frame"
+    );
+    error("PAIRED_HOST_INVALID_RESPONSE")
+}
+
 /// Credential-free durable identity. Local output cursors are never remote cursors.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -69,15 +81,6 @@ pub struct Transport {
     pub(crate) direct_epoch: Option<u64>,
     /// Host-scoped pid the host reported for the attached session.
     pub(crate) remote_pid: Option<crate::ssh::bridge::RemotePid>,
-}
-
-impl Transport {
-    pub(crate) fn is_mux(&self) -> bool {
-        matches!(
-            self.socket.get_ref(),
-            MaybeTlsStream::Plain(PairedStream::Mux(_))
-        )
-    }
 }
 /// Live identity of a paired proxy as its owner actor last observed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +184,7 @@ pub struct PairedRouteReceipt {
     pub after_sequence: Option<Epoch>,
 }
 impl Proxy {
-    pub fn new(mut descriptor: Descriptor, hub: Arc<TerminalOutputHub>) -> Result<Self> {
+    pub fn new(descriptor: Descriptor, hub: Arc<TerminalOutputHub>) -> Result<Self> {
         let id = m::proxy_backend_id(&descriptor.host_id, &descriptor.target)
             .map_err(|_| error("INVALID_REQUEST"))?;
         // R4-N3: live-transport ownership is fenced separately from the retained
@@ -195,9 +198,6 @@ impl Proxy {
         // the old broadcast sender.
         if !hub.has_session(&id) {
             hub.register_session(&id);
-            // The stored cursor is only meaningful next to the output it continues. A new hub (a
-            // replaced daemon) holds none, so the host must send its history from the start.
-            descriptor.after_sequence = None;
         }
         Ok(Self {
             id,
@@ -315,6 +315,9 @@ impl Proxy {
         self.mark_disconnected();
         match failure.code.as_str() {
             "PAIRED_SESSION_EXITED" => self.exited = true,
+            // PAIRED_HOST_INVALID_RESPONSE is intentionally retryable (not permanently blocked):
+            // transient framing/tunnel glitches or unrecognized control frames must recover with
+            // exponential backoff instead of bricking live remote panes until daemon restart.
             "SESSION_EXPIRED"
             | "CONTROL_CONFLICT"
             | "STALE_GENERATION"
@@ -323,7 +326,6 @@ impl Proxy {
             | "UNAUTHORIZED"
             | "PERMISSION_DENIED"
             | "PAIRED_HOST_WRONG_MACHINE"
-            | "PAIRED_HOST_INVALID_RESPONSE"
             | "PAIRED_HOST_MIGRATION_PENDING"
             | "UNSUPPORTED_PROTOCOL" => {
                 self.blocked = Some(failure.code.clone());
@@ -361,9 +363,7 @@ impl Proxy {
         .map_err(|_| error("TIMEOUT"))
         .and_then(|attached| attached);
         if let (Err(failure), Some(epoch)) = (&result, direct) {
-            if crate::paired_host::direct_client::is_transport_failure(failure)
-                && !crate::paired_host::relay_mux::is_direct_live(&self.descriptor.host_id)
-            {
+            if crate::paired_host::direct_client::is_transport_failure(failure) {
                 routes.mark_disconnected(
                     &self.descriptor.host_id,
                     epoch,
@@ -386,7 +386,7 @@ impl Proxy {
         self.recovery = Some(service.clone());
         let mut transport = client.attach_terminal(service, &self.descriptor).await?;
         let Message::Text(text) = transport.receive().await? else {
-            return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+            return Err(invalid_response(&self.id, "attach_non_text_frame", "<non-text>"));
         };
         if let Ok(m::Control::Error { error: rejection }) = serde_json::from_str(&text) {
             return Err(ClientError {
@@ -404,7 +404,8 @@ impl Proxy {
             host_answers_vt_queries,
             deferred_history,
             ..
-        } = serde_json::from_str(&text).map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+        } = serde_json::from_str(&text)
+            .map_err(|_| invalid_response(&self.id, "attach_invalid_json", &text))?;
         if target != self.descriptor.target {
             return Err(error("PAIRED_HOST_WRONG_MACHINE"));
         }
@@ -414,7 +415,7 @@ impl Proxy {
             .await?;
         transport.lease.token()?;
         if cols == 0 || rows == 0 || cols > 1000 || rows > 1000 {
-            return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+            return Err(invalid_response(&self.id, "attach_invalid_geometry", &text));
         }
         if let Some((cols, rows)) = self.desired_geometry {
             transport.send(Message::Text(serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows}).to_string().into())).await?;
@@ -505,9 +506,7 @@ impl Proxy {
         .map_err(|_| error("TIMEOUT"))
         .and_then(|attached| attached);
         if let Err(failure) = &result {
-            if crate::paired_host::direct_client::is_transport_failure(failure)
-                && !crate::paired_host::relay_mux::is_direct_live(&self.descriptor.host_id)
-            {
+            if crate::paired_host::direct_client::is_transport_failure(failure) {
                 routes.mark_disconnected(
                     &self.descriptor.host_id,
                     epoch,
@@ -524,25 +523,17 @@ impl Proxy {
     #[cfg(feature = "local-split-qa")]
     pub(crate) fn qa_route_receipt(&self) -> std::result::Result<PairedRouteReceipt, &'static str> {
         let transport = self.transport.as_ref().ok_or("OWNER_UNAVAILABLE")?;
-        let loopback = match transport.socket.get_ref() {
-            MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket
-                .peer_addr()
-                .map_err(|_| "OWNER_UNAVAILABLE")?
-                .ip()
-                .is_loopback(),
-            MaybeTlsStream::Plain(PairedStream::Mux(_)) if transport.direct_epoch.is_some() => true,
+        let peer = match transport.socket.get_ref() {
+            MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket.peer_addr(),
             MaybeTlsStream::Rustls(socket) => match &socket.get_ref().0 {
-                PairedStream::Net(socket) => socket
-                    .peer_addr()
-                    .map_err(|_| "OWNER_UNAVAILABLE")?
-                    .ip()
-                    .is_loopback(),
+                PairedStream::Net(socket) => socket.peer_addr(),
                 PairedStream::Tunnel(_) | PairedStream::Mux(_) => {
                     return Err("QA_LOOPBACK_REQUIRED")
                 }
             },
             _ => return Err("QA_LOOPBACK_REQUIRED"),
-        };
+        }
+        .map_err(|_| "OWNER_UNAVAILABLE")?;
         Ok(PairedRouteReceipt {
             selected: if transport.direct_epoch.is_some() {
                 "direct"
@@ -554,7 +545,7 @@ impl Proxy {
             target: self.descriptor.target.clone(),
             generation: self.controller,
             direct_epoch: transport.direct_epoch,
-            loopback,
+            loopback: peer.ip().is_loopback(),
             after_sequence: self.descriptor.after_sequence,
         })
     }
@@ -605,12 +596,11 @@ impl Proxy {
             .await;
         if let Err(failure) = &result {
             let direct = self.transport.as_ref().and_then(|t| t.direct_epoch);
-            let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
             self.transport = None;
             self.controller = None;
             // The failed message is never resent; recovery only restores the
             // stream so the owner loop keeps receiving under a new generation.
-            self.retire_direct_loss(direct, is_mux, failure);
+            self.retire_direct_loss(direct, failure);
         }
         result
     }
@@ -618,16 +608,11 @@ impl Proxy {
     /// reattach from the retained cursor (the path manager now picks the relay or
     /// a newer direct route). Never CreateSession, never replays input, never
     /// resets the hub. Relay loss, remote exit and host answers keep old semantics.
-    /// When the terminal rides FXMUX1, a single logical channel closing does not
-    /// imply the shared QUIC direct link is dead while the direct mux stays live.
-    fn retire_direct_loss(&mut self, direct: Option<u64>, is_mux: bool, failure: &ClientError) {
+    fn retire_direct_loss(&mut self, direct: Option<u64>, failure: &ClientError) {
         let Some(epoch) = direct else {
             return;
         };
         if self.exited || !crate::paired_host::direct_client::is_transport_failure(failure) {
-            return;
-        }
-        if is_mux && crate::paired_host::relay_mux::is_direct_live(&self.descriptor.host_id) {
             return;
         }
         crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
@@ -774,12 +759,11 @@ impl Proxy {
     /// Lifecycle JSON is returned to the owner and never rendered as PTY bytes.
     pub async fn receive(&mut self) -> Result<Option<serde_json::Value>> {
         let direct = self.transport.as_ref().and_then(|t| t.direct_epoch);
-        let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
         let result = self.receive_inner().await;
         if let Err(failure) = &result {
             self.transport = None;
             self.controller = None;
-            self.retire_direct_loss(direct, is_mux, failure);
+            self.retire_direct_loss(direct, failure);
         }
         result
     }
@@ -792,11 +776,11 @@ impl Proxy {
             .await?;
         match message {
             Message::Binary(bytes) => {
-                let frame =
-                    decode_frame(&bytes).map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                let frame = decode_frame(&bytes)
+                    .map_err(|_| invalid_response(&self.id, "binary_frame_decode", "<binary>"))?;
                 if let Metadata::History { last, .. } = frame.metadata {
                     let Some(backfill) = self.backfill.as_mut() else {
-                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                        return Err(invalid_response(&self.id, "unexpected_history_frame", "<history>"));
                     };
                     backfill.append(false, frame.terminal_bytes);
                     if last {
@@ -809,7 +793,13 @@ impl Proxy {
                 let (end, gap) = match frame.metadata {
                     Metadata::Replay { end, gap, .. } if self.replay_pending => (end, gap),
                     Metadata::Output { sequence, gap } => (Some(sequence), gap),
-                    _ => return Err(error("PAIRED_HOST_INVALID_RESPONSE")),
+                    _ => {
+                        return Err(invalid_response(
+                            &self.id,
+                            "unexpected_binary_metadata",
+                            "<binary>",
+                        ));
+                    }
                 };
                 let live = matches!(frame.metadata, Metadata::Output { .. });
                 self.replay_pending = false;
@@ -841,23 +831,63 @@ impl Proxy {
                     return Err(error("PAYLOAD_TOO_LARGE"));
                 }
                 let value: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                    .map_err(|_| invalid_response(&self.id, "text_invalid_json", &text))?;
+                // terminalOutcome (remote/server.rs::terminal_outcome_message) carries a
+                // compact {sessionId, backendSessionId, daemonEpoch} target without machineId,
+                // e.g. when a newer direct attach displaces an older relay stream with
+                // blockedReason: SESSION_OWNERSHIP_CHANGED. Validate it before the full
+                // RemoteTerminalTarget check and recover cleanly without retiring direct QUIC.
+                if value["type"].as_str() == Some("terminalOutcome") {
+                    if let Some(target) = value.get("target") {
+                        let sid = target.get("sessionId").and_then(serde_json::Value::as_str);
+                        if sid != Some(self.descriptor.target.session_id.as_str()) {
+                            return Err(error("PAIRED_HOST_WRONG_MACHINE"));
+                        }
+                        if let Some(mid) = target.get("machineId").and_then(serde_json::Value::as_str) {
+                            if mid != self.descriptor.target.machine_id {
+                                return Err(error("PAIRED_HOST_WRONG_MACHINE"));
+                            }
+                        }
+                        let backend_sid = target
+                            .get("backendSessionId")
+                            .and_then(serde_json::Value::as_str);
+                        if backend_sid == Some(self.descriptor.target.session_id.as_str()) {
+                            let expected_epoch = self.descriptor.target.daemon_epoch.0;
+                            let epoch_ok = match target.get("daemonEpoch") {
+                                Some(serde_json::Value::String(s)) => s == &expected_epoch.to_string(),
+                                Some(serde_json::Value::Number(n)) => n.as_u64() == Some(expected_epoch),
+                                _ => false,
+                            };
+                            if !epoch_ok {
+                                return Err(error("PAIRED_HOST_WRONG_MACHINE"));
+                            }
+                        }
+                    }
+                    let state = value["state"].as_str();
+                    let blocked_reason = value["blockedReason"].as_str();
+                    if blocked_reason == Some("SESSION_OWNERSHIP_CHANGED") {
+                        tracing::info!(
+                            session_id = %self.id,
+                            state = state.unwrap_or("unknown"),
+                            "paired proxy stream displaced by owner terminalOutcome; reconnecting",
+                        );
+                        return Err(error("SESSION_OWNERSHIP_CHANGED"));
+                    }
+                    return Ok(Some(value));
+                }
                 if let Some(target) = value.get("target") {
                     let target: m::RemoteTerminalTarget = serde_json::from_value(target.clone())
-                        .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                        .map_err(|_| invalid_response(&self.id, "target_decode_failed", &text))?;
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));
                     }
                 }
-                if value["type"].as_str() == Some("pong") {
-                    return Ok(None);
-                }
                 if matches!(value["type"].as_str(), Some("exit")) {
                     let m::Control::Exit { target, exit } =
                         serde_json::from_value(value.clone())
-                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
+                            .map_err(|_| invalid_response(&self.id, "exit_decode_failed", &text))?
                     else {
-                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                        return Err(invalid_response(&self.id, "exit_unexpected_variant", &text));
                     };
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));
@@ -875,24 +905,36 @@ impl Proxy {
                         );
                         return Ok(None);
                     }
-                    let m::Control::Error { error: rejection } =
+                    if let Ok(m::Control::Error { error: rejection }) =
                         serde_json::from_value(value.clone())
-                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
-                    else {
-                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
-                    };
-                    return Err(ClientError {
-                        code: rejection.code.clone(),
-                        machine_error: Some(Box::new(rejection)),
-                        request_id: None,
-                        ambiguous: false,
-                    });
+                    {
+                        return Err(ClientError {
+                            code: rejection.code.clone(),
+                            machine_error: Some(Box::new(rejection)),
+                            request_id: None,
+                            ambiguous: false,
+                        });
+                    }
+                    // The paired server (remote/server.rs) also emits flat {"type":"error","code":...}
+                    // frames for stream-level errors (e.g. STALE_GENERATION, CONTROL_OVERFLOW).
+                    if let Some(code) = value.get("code").and_then(serde_json::Value::as_str) {
+                        if code == "STALE_GENERATION" || code == "SESSION_OWNERSHIP_CHANGED" {
+                            return Err(error("SESSION_OWNERSHIP_CHANGED"));
+                        }
+                        return Err(error(code));
+                    }
+                    return Err(invalid_response(&self.id, "error_decode_failed", &text));
                 } else if value["type"].as_str() == Some("status") {
+                    // remote/server.rs sends status: "disconnected" when the output hub closes
+                    // without a confirmed exit; reconnect cleanly instead of failing frame decode.
+                    if value["status"].as_str() == Some("disconnected") {
+                        return Err(error("HOST_UNAVAILABLE"));
+                    }
                     let m::Control::Status { target, status } =
                         serde_json::from_value(value.clone())
-                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
+                            .map_err(|_| invalid_response(&self.id, "status_decode_failed", &text))?
                     else {
-                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                        return Err(invalid_response(&self.id, "status_unexpected_variant", &text));
                     };
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));
@@ -915,7 +957,7 @@ impl Proxy {
                     let msg = serde_json::from_value::<
                         crate::remote::machine_agent_state::MachineAgentStateMessage,
                     >(value.clone())
-                    .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                    .map_err(|_| invalid_response(&self.id, "agent_state_decode_failed", &text))?;
                     // Exact compare kept as a backstop: the shared target check above
                     // only runs when the frame carries `target`, so this frame must
                     // still prove it belongs to this descriptor before its state lands.
