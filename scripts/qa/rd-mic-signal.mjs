@@ -364,6 +364,25 @@ const IMPAIRED_LIMITS_MS = { gap_ms_max: 30, recovery_ms: 2000 };
 const MIN_ARRIVED_PERCENT = { clean: 95, impaired: 90 };
 
 /** Why a run fails, from what its passes measured. The latency target binds the direct path only. */
+const result = (measured, ok) => (!measured ? "not measured" : ok ? "pass" : "fail");
+
+/** Each check on its own, so that it can be read when another one failed the run. */
+function checkResults({ passes, speech, impaired }) {
+  const clean = passes.find(({ name }) => name === "latency");
+  const lossy = passes.find(({ name }) => name === "impaired");
+  const arrived = (pass, percent) => result(pass, pass && !pass.fault && pass.arrived * 100 >= pass.count * percent);
+  const within = (name) => result(Number.isFinite(impaired?.[name]), impaired?.[name] <= IMPAIRED_LIMITS_MS[name]);
+  return {
+    chirps: arrived(clean, MIN_ARRIVED_PERCENT.clean),
+    silent_holes: result(clean?.holes, clean?.holes?.holes === 0),
+    // What arrived through the link with packet loss on it.
+    loss: arrived(lossy, MIN_ARRIVED_PERCENT.impaired),
+    gaps: within("gap_ms_max"),
+    recovery: within("recovery_ms"),
+    speech_level: result(speech, speech && speech.receivedDb >= speech.sentDb - SPEECH_MAX_DROP_DB),
+  };
+}
+
 export function verdict({ passes, speech, directPath, p50, p95, impaired }) {
   const failures = [];
   // Present only when the impaired pass was asked for: then both figures must exist and hold.
@@ -390,8 +409,12 @@ export function verdict({ passes, speech, directPath, p50, p95, impaired }) {
   // A figure that was never measured meets nothing.
   // A measurement's uncertainty counts against the targets.
   const unsure = passes.find(({ name }) => name === "latency")?.uncertaintyMs ?? 0;
-  const met = p50 != null && p95 != null && p50 + unsure <= TARGET_MS.p50 && p95 + unsure <= TARGET_MS.p95;
-  const target = directPath ? { ...TARGET_MS, met } : null;
-  if (target && !target.met) failures.push(`latency target missed: p50 ${p50} ms, p95 ${p95} ms${unsure ? `, uncertainty ${unsure} ms` : ""}`);
-  return { failures, target };
+  const within = p50 != null && p95 != null && p50 + unsure <= TARGET_MS.p50 && p95 + unsure <= TARGET_MS.p95;
+  // Without a verified latency the figures are upper bounds: one inside the target meets it, one
+  // above it proves nothing. The run still fails, on the unchecked stats latency above.
+  const unverified = passes.find(({ name }) => name === "latency")?.agrees === null;
+  const met = unverified && !within ? null : within;
+  const target = directPath ? { ...TARGET_MS, met, ...(met === null && { reason: "not verified" }) } : null;
+  if (target && target.met === false) failures.push(`latency target missed: p50 ${p50} ms, p95 ${p95} ms${unsure ? `, uncertainty ${unsure} ms` : ""}`);
+  return { failures, target, checks: checkResults({ passes, speech, impaired }) };
 }

@@ -598,7 +598,7 @@ async function main() {
   const judged = verdict({ passes: checks, speech: speechLevels, directPath: report.directPath, p50, p95, impaired });
   const { target } = judged;
   failures.push(...judged.failures);
-  log(`latency target: ${target ? (target.met ? "MET" : "MISSED") : "not applied to this path"} (p50 ${p50}, p95 ${p95})`);
+  log(`latency target: ${target ? (target.met === null ? "NOT VERIFIED" : target.met ? "MET" : "MISSED") : "not applied to this path"} (p50 ${p50}, p95 ${p95})`);
   // One row per host report: milliseconds since the pass began, stats latency, jitter buffer depth.
   const statsSeries = report.mic.latency
     .filter(([at]) => at >= clean.from && at <= clean.until)
@@ -612,6 +612,7 @@ async function main() {
     mic_path: report.directPath ? "direct-udp" : report.transportFinal,
     ...measured,
     target,
+    checks: judged.checks,
     stats_series: statsSeries,
     speech,
     erl_db: round(erlDb),

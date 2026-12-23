@@ -44,7 +44,7 @@ const good = { passes: [clean], speech: { sentDb: -21, receivedDb: -22 }, direct
 const judge = (change) => verdict({ ...good, ...change }).failures;
 
 test("a good direct pass succeeds", () => {
-  expect(verdict(good)).toEqual({ failures: [], target: { p50: 40, p95: 70, met: true } });
+  expect(verdict(good)).toMatchObject({ failures: [], target: { p50: 40, p95: 70, met: true } });
 });
 
 test("a relay pass has no latency target", () => {
@@ -188,4 +188,33 @@ test.each([
 
 test("a figure inside the target with its uncertainty passes", () => {
   expect(unsure({ p50: 36, p95: 66 }).failures).toEqual([]);
+});
+
+const separate = (over) => verdict({ ...good, passes: [{ name: "latency", count: 60, arrived: 60, fault: null, holes: null, agrees: null }], ...over });
+
+test("an unverified latency above the target is not called missed, and still fails the run", () => {
+  const { target, failures } = separate({ p50: 72, p95: 82 });
+
+  expect(target).toEqual({ p50: 40, p95: 70, met: null, reason: "not verified" });
+  expect(failures).toEqual([expect.stringContaining("not checked")]);
+});
+
+test("an unverified upper bound inside the target meets it", () => {
+  expect(separate({ p50: 39, p95: 69 }).target).toEqual({ p50: 40, p95: 70, met: true });
+});
+
+test("each check reads on its own when the latency is unverified", () => {
+  expect(separate({ impaired: { gap_ms_max: 31, recovery_ms: null } }).checks).toEqual({
+    chirps: "pass", silent_holes: "not measured", loss: "not measured", gaps: "fail", recovery: "not measured", speech_level: "pass",
+  });
+});
+
+test("each check can pass or fail", () => {
+  const passes = [
+    { name: "latency", count: 60, arrived: 10, fault: null, holes: { holes: 1, chirps: 1 }, agrees: true },
+    { name: "impaired", count: 30, arrived: 30, fault: null, holes: null },
+  ];
+  const { checks } = verdict({ ...good, passes, speech: { sentDb: -20, receivedDb: -40 }, impaired: { gap_ms_max: 0, recovery_ms: 155 } });
+
+  expect(checks).toEqual({ chirps: "fail", silent_holes: "fail", loss: "pass", gaps: "pass", recovery: "pass", speech_level: "fail" });
 });
