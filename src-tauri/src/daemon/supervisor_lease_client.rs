@@ -629,6 +629,15 @@ impl SupervisorLeaseState {
         self.inner.machine.lock().releasable_fence(now)
     }
 
+    /// The fence a final release of this machine's own hold is due at ([`RoleMachine::held_fence`]);
+    /// `None` once a handover gave the hold to the successor.
+    pub fn held_fence(&self) -> Option<u64> {
+        if self.handed_over() {
+            return None;
+        }
+        self.inner.machine.lock().held_fence()
+    }
+
     /// Status hint, e.g. the `RELAY_LEASE_UNSUPPORTED` reset-capability hint.
     pub fn status_hint(&self) -> Option<&'static str> {
         self.inner.machine.lock().status_hint()
@@ -1112,6 +1121,8 @@ impl crate::agent_control::fence::SupervisorFenceSource for SupervisorLeaseState
     /// start cannot resurrect the generation on the stale fence.
     fn stand_down(&self) {
         crate::hub_runtime::stand_down_now();
+        // The hub ran past its last checkpoint: the release must not record that as final.
+        self.inner.checkpoints.forget_published();
         let commands = self
             .inner
             .commands
@@ -1748,14 +1759,22 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                             checkpoint_id: self.checkpoints.published(),
                             reserved_for: None,
                         });
-                    // A release ack has no role effect; failures leave the relay lease to expire.
+                    let kept = self.kept_release().await;
+                    // A release ack has no role effect. A failure leaves the relay lease to
+                    // expire, and a kept final release to be sent again.
                     match self.call(release).await {
-                        Ok(ack) if ack.outcome == SupervisorLeaseOutcome::Released => {}
-                        Ok(ack) => tracing::warn!(
-                            outcome = ?ack.outcome,
-                            reason = ?ack.reason_code,
-                            "supervisor lease release not acknowledged"
-                        ),
+                        Ok(ack) => {
+                            if let Some(kept) = kept {
+                                kept.answered(&ack).await;
+                            }
+                            if ack.outcome != SupervisorLeaseOutcome::Released {
+                                tracing::warn!(
+                                    outcome = ?ack.outcome,
+                                    reason = ?ack.reason_code,
+                                    "supervisor lease release not acknowledged"
+                                );
+                            }
+                        }
                         Err(error) => {
                             tracing::warn!("supervisor lease release not acknowledged: {error}")
                         }
@@ -1775,7 +1794,10 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             }
             sends += 1;
             let sent_at = (self.clock)();
-            let was_holder = matches!(self.state.role(), Role::Holder { fence } if fence > 0);
+            let role = self.state.role();
+            let was_holder = matches!(role, Role::Holder { fence } if fence > 0);
+            let ran = role.runs_hub();
+            let kept = self.kept_release().await;
             let mut pulled = false;
             match self.call(request).await {
                 Ok(ack) => {
@@ -1801,6 +1823,9 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                             was_holder,
                             ack.fence,
                         );
+                        if let Some(kept) = kept {
+                            kept.granted().await;
+                        }
                     }
                     let ack = LeaseAck::from_wire(&ack);
                     let event = if renew {
@@ -1809,6 +1834,11 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         Event::AcquireAck { sent_at, ack }
                     };
                     queue.extend(self.state.handle(event));
+                    if ran && self.checkpoints.has_pending_import() {
+                        // The hub ran without a lease until now (offline, or no relay): the role
+                        // machine starts nothing, but the hub must take the granted state over.
+                        self.hub.start_hub();
+                    }
                     if pulled && !explicit && matches!(self.state.role(), Role::Standby { .. }) {
                         // Asked again now, not at the next cadence: a person who just hosted
                         // the bot is waiting for its hub.
@@ -1820,6 +1850,15 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             }
         }
         self.state.note_burst_done();
+    }
+
+    /// The final release of this bot that waits for an answer, held against its other sender.
+    async fn kept_release(&self) -> Option<crate::supervisor_final_release::KeptBeside> {
+        crate::supervisor_final_release::KeptBeside::hold(
+            self.lease_file.as_deref(),
+            &self.supervisor,
+        )
+        .await
     }
 
     /// A move's release: sent only while this machine holds a releasable lease on an open

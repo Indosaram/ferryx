@@ -499,6 +499,9 @@ pub struct LiveLease {
     /// Filled by the auto-promotion code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promotion_block_reason: Option<PromotionBlock>,
+    /// Why this holder runs no hub, or runs without the last state its previous machine reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub takeover_problem: Option<PromotionBlock>,
     /// Filled by the archived-goal adoption code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adoptable: Option<Vec<AdoptableGoal>>,

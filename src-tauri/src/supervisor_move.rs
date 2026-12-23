@@ -736,7 +736,8 @@ pub async fn move_supervisor_here(
 /// pulled checkpoint is staged before the hub reopens. A failed import is logged; the hub then
 /// reopens on its own database, as the import never touched it. Promotion never replaces a
 /// local supervisor with another identity (only an owner's `--replace-local` move does).
-pub async fn import_pending(hub_dir: &std::path::Path) {
+/// `own_copy`: whether the hub in `hub_dir` ran the bot before.
+pub async fn import_pending(hub_dir: &std::path::Path, own_copy: bool) {
     let state = cp::shared();
     let Some((id, kind)) = state.take_pending_import() else {
         return;
@@ -772,10 +773,7 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
         import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id, kind).await
     {
         tracing::warn!(code = %error.code, "promotion did not import the synced checkpoint: {}", error.message);
-        state.note_import_refused(cp::ImportRefused {
-            code: error.code,
-            message: error.message,
-        });
+        state.note_import_refused(error, own_copy);
     }
 }
 

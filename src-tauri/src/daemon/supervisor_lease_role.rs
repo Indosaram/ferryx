@@ -628,6 +628,13 @@ impl RoleMachine {
         self.held_fence
     }
 
+    /// The fence of this machine's own hold until it is released or another machine holds the
+    /// lease, past its deadline too: the row still names this machine, so a final release at this
+    /// fence is worth sending. `None` for a hub that needs no lease.
+    pub fn held_fence(&self) -> Option<u64> {
+        self.held_fence.filter(|_| self.leased())
+    }
+
     /// When an [`Event::Tick`] next has work, on the monotonic clock: the next renew, acquire or
     /// query attempt while a capable session is open, the end of the held grant, the end of
     /// Provisional. `None` when only an event (a session, an ack, a command) changes anything.

@@ -14,6 +14,16 @@ describe("normalizeSnapshot lastReason", () => {
   });
 });
 
+describe("normalizeSnapshot hub.takeoverProblem", () => {
+  it("warns that a holder did not continue from the last state", () => {
+    const takeoverProblem = { code: "SUPERVISOR_HUB_NOT_STARTED", message: "the hub did not open" };
+    const snapshot = normalizeSnapshot({ hub: { available: true, running: false, role: "holder", takeoverProblem } });
+    const notices = leaseNotices(snapshot.hub, "Studio");
+    expect(notices.map((notice) => notice.kind)).toEqual(["takeover-problem"]);
+    expect(notices[0]?.text).toContain("the hub did not open");
+  });
+});
+
 describe("normalizeSnapshot hub.telegram", () => {
   const hub = { available: true, running: true };
 

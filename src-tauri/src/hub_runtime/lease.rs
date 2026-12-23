@@ -867,6 +867,14 @@ pub(super) fn lease_status_with(
 ) -> ferryx_hub::control::LiveLease {
     use crate::daemon::supervisor_lease_role::Role;
     use ferryx_hub::control::{LeaseRole, LiveLease};
+    let takeover_problem =
+        checkpoints
+            .takeover_problem
+            .clone()
+            .map(|trouble| ferryx_hub::control::PromotionBlock {
+                code: trouble.code,
+                message: trouble.message,
+            });
     let (checkpoint_id, checkpoint_age, promotion_block_reason) =
         checkpoint_status_fields(checkpoints);
     let mut lease = LiveLease {
@@ -891,6 +899,7 @@ pub(super) fn lease_status_with(
         Role::Holder { fence } => {
             lease.fence = fence;
             lease.lease_expires_in = gate.lease_expires_in();
+            lease.takeover_problem = takeover_problem;
         }
         Role::Provisional => {}
         Role::Standby {
@@ -1968,6 +1977,7 @@ mod no_holder_status_tests {
                     block_reason: None,
                     checkpoint_id: None,
                     checkpoint_age_secs: None,
+                    takeover_problem: None,
                 },
             )
             .no_holder_past_ttl

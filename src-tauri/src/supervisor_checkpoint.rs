@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -328,7 +328,7 @@ impl std::fmt::Display for PromotionBlock {
                 f,
                 "this machine has no checkpoint; the lease records {}. {}",
                 expected.clone().unwrap_or_else(none),
-                fetch_advice(holder.as_deref())
+                fetch_advice(holder.as_deref(), false)
             ),
             Self::CheckpointStale {
                 have,
@@ -338,7 +338,7 @@ impl std::fmt::Display for PromotionBlock {
                 f,
                 "this machine's checkpoint {have} is stale; the lease records {}. {}",
                 expected.clone().unwrap_or_else(none),
-                fetch_advice(holder.as_deref())
+                fetch_advice(holder.as_deref(), true)
             ),
             Self::HolderLive { holder } => {
                 write!(
@@ -352,13 +352,21 @@ impl std::fmt::Display for PromotionBlock {
     }
 }
 
-/// What to do when the bot's recorded state could not be fetched from `holder`.
-fn fetch_advice(holder: Option<&str>) -> String {
+/// What to do when the bot's recorded state could not be fetched from `holder`. Without a `copy`
+/// here a forced takeover starts empty.
+fn fetch_advice(holder: Option<&str>, copy: bool) -> String {
     let holder = holder.unwrap_or("the machine that ran it last");
+    let forced = if copy {
+        "continues from this machine's older copy, without the last changes"
+    } else {
+        "starts the bot empty, because this machine has no copy of it"
+    };
     format!(
-        "The newest state is on {holder}, which has not handed it over: start Ferryx there and \
-         connect it to the account, and this machine takes over by itself. If that machine is \
-         gone, `ferryx hub move-here --force` here takes over without its last changes"
+        "The newest state is on {holder}. If Ferryx is off or not connected there, start Ferryx there \
+         and connect it: this machine then takes over by itself, unless {holder} runs the bot \
+         again. If it is connected already, run `ferryx-cli supervisor bots host <id>` and then \
+         `ferryx-cli supervisor bots unhost` on {holder}, which hands the bot over again. If that \
+         machine is gone, `ferryx hub move-here --force --confirm` here {forced}"
     )
 }
 
@@ -401,6 +409,8 @@ pub struct PromotionStatus {
     pub block_reason: Option<String>,
     pub checkpoint_id: Option<String>,
     pub checkpoint_age_secs: Option<u64>,
+    /// See [`CheckpointState::takeover_problem`].
+    pub takeover_problem: Option<Trouble>,
 }
 
 #[derive(Debug, Default)]
@@ -417,15 +427,20 @@ struct Inner {
     released: Option<(String, u64)>,
     /// Why the last takeover did not import the recorded checkpoint: the hub runs on this
     /// machine's own database.
-    import_refused: Option<ImportRefused>,
+    older_copy: Option<Trouble>,
+    /// Why this machine holds the lease and runs no hub: the imported database did not open.
+    start_failed: Option<Trouble>,
 }
 
-/// A takeover that runs without the state its last holder reported.
+/// What is wrong with the hub this machine holds the lease for, as status and `host` say it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportRefused {
+pub struct Trouble {
     pub code: String,
     pub message: String,
 }
+
+/// The hub did not open on the state it took over ([`CheckpointState::note_start_failed`]).
+const SUPERVISOR_HUB_NOT_STARTED: &str = "SUPERVISOR_HUB_NOT_STARTED";
 
 /// Promotion inputs shared by the lease client, the hub runtime and status.
 #[derive(Debug, Default)]
@@ -444,16 +459,26 @@ impl Drop for MoveUnderWay {
     }
 }
 
-static SHARED: LazyLock<Arc<CheckpointState>> = LazyLock::new(Arc::default);
+#[cfg(not(test))]
+static SHARED: std::sync::LazyLock<Arc<CheckpointState>> =
+    std::sync::LazyLock::new(Arc::default);
+#[cfg(test)]
+thread_local! {
+    /// One daemon per test thread, so no test takes another's pending import.
+    static SHARED: Arc<CheckpointState> = Arc::default();
+}
 
 /// This daemon's state.
 pub fn shared() -> Arc<CheckpointState> {
-    Arc::clone(&*SHARED)
+    #[cfg(not(test))]
+    return Arc::clone(&*SHARED);
+    #[cfg(test)]
+    return SHARED.with(Arc::clone);
 }
 
 /// [`CheckpointState::status`] of this daemon at `now` (unix seconds).
 pub fn promotion_status(now: u64) -> PromotionStatus {
-    SHARED.status(now)
+    shared().status(now)
 }
 
 impl CheckpointState {
@@ -490,12 +515,40 @@ impl CheckpointState {
         self.hub_stopped() || self.moves.load(Ordering::SeqCst) > 0
     }
 
-    pub fn note_import_refused(&self, refused: ImportRefused) {
-        self.inner.lock().import_refused = Some(refused);
+    /// The takeover did not import the recorded checkpoint, for `refused`: the hub runs on what
+    /// this machine had, which is nothing without an `own_copy`.
+    pub fn note_import_refused(&self, refused: MoveError, own_copy: bool) {
+        let runs = if own_copy {
+            "the bot runs here from this machine's own older copy"
+        } else {
+            "the bot started empty here, because this machine had no copy of it"
+        };
+        self.inner.lock().older_copy = Some(Trouble {
+            code: refused.code,
+            message: format!(
+                "{runs}, without the last state its previous machine reported: {}. That machine \
+                 still has its own hub database; copy it before it takes the bot back if you need it",
+                refused.message
+            ),
+        });
     }
 
-    pub fn import_refused(&self) -> Option<ImportRefused> {
-        self.inner.lock().import_refused.clone()
+    /// Why this machine, which holds the lease, runs no hub, or runs it without the state its
+    /// last holder reported. The latter is kept until the next takeover.
+    pub fn takeover_problem(&self) -> Option<Trouble> {
+        let inner = self.inner.lock();
+        inner.start_failed.clone().or_else(|| inner.older_copy.clone())
+    }
+
+    /// The hub did not open for the lease this machine holds, or (`None`) it did.
+    pub fn note_start_failed(&self, error: Option<String>) {
+        self.inner.lock().start_failed = error.map(|error| Trouble {
+            code: SUPERVISOR_HUB_NOT_STARTED.to_owned(),
+            message: format!(
+                "this machine holds the bot but its hub did not open on the state it took over \
+                 ({error}); run `ferryx-cli supervisor bots unhost` here and host the bot again"
+            ),
+        });
     }
 
     /// The hub lost the lease while it ran, so its last checkpoint misses what it wrote since: a
@@ -645,7 +698,9 @@ impl CheckpointState {
     pub fn note_granted(&self, checkpoint: Option<&str>, was_holder: bool, fence: Option<u64>) {
         let mut inner = self.inner.lock();
         inner.refusal = None;
-        inner.import_refused = None;
+        if !was_holder {
+            inner.older_copy = None;
+        }
         let released = inner.released.take();
         let Some(checkpoint) = checkpoint else { return };
         let have = inner
@@ -679,6 +734,11 @@ impl CheckpointState {
         self.inner.lock().pending_import.take()
     }
 
+    /// Whether a grant left a checkpoint to import before the hub runs.
+    pub fn has_pending_import(&self) -> bool {
+        self.inner.lock().pending_import.is_some()
+    }
+
     /// Whether this machine's hub database already reflects checkpoint `id`.
     pub fn reflects(&self, id: &str) -> bool {
         self.inner.lock().staged.as_deref() == Some(id)
@@ -701,6 +761,7 @@ impl CheckpointState {
             block_reason: block.as_ref().map(ToString::to_string),
             checkpoint_id: local.as_ref().map(|local| local.id.clone()),
             checkpoint_age_secs: local.map(|local| now.saturating_sub(local.at)),
+            takeover_problem: self.takeover_problem(),
         }
     }
 }
@@ -764,14 +825,15 @@ impl MoveError {
         holder: &str,
         checkpoint_at: Option<u64>,
     ) -> Self {
-        let since = checkpoint_at.map_or_else(|| "the last sync".to_owned(), |at| at.to_string());
+        let from = holder_label.as_deref().unwrap_or(holder);
+        let lost = checkpoint_at.map_or_else(
+            || format!("this machine has no copy of the supervisor, so it would start empty and everything on {from} would be lost"),
+            |at| format!("changes since {at} on {from} will be lost"),
+        );
         let mut error = Self::new(
             409,
             SUPERVISOR_FORCE_REQUIRED,
-            format!(
-                "changes since {since} on {} will be lost; confirm with force",
-                holder_label.as_deref().unwrap_or(holder)
-            ),
+            format!("{lost}; confirm with force"),
         );
         error
             .details
@@ -822,12 +884,17 @@ pub trait MoveImport: Send + Sync {
     async fn discard(&self);
 }
 
-/// Imports checkpoint `id` from the local store unless the hub already reflects it.
 /// The refusal to go back to a lapsed holder's last report, saying what a person can do.
-fn lapsed_restore_refused(mut error: MoveError, holder: &str) -> MoveError {
+/// `known`: whether the relay tells a hand-over from a lapse at all.
+fn lapsed_restore_refused(mut error: MoveError, holder: &str, known: bool) -> MoveError {
     if error.code == ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED {
+        let why = if known {
+            format!("{holder} went away without handing the bot over")
+        } else {
+            format!("the account relay is too old to say whether {holder} handed the bot over")
+        };
         error.message = format!(
-            "{holder} went away without handing the bot over: its last report may be older than \
+            "{why}: its last report may be older than \
              what it ran, and this bot's conversation cannot go back to an older state ({}). Start \
              Ferryx on {holder} and move the bot again. If that machine is gone, host the bot here \
              (`ferryx-cli supervisor bots host <id>`): it then runs from this machine's own copy, \
@@ -838,6 +905,7 @@ fn lapsed_restore_refused(mut error: MoveError, holder: &str) -> MoveError {
     error
 }
 
+/// Imports checkpoint `id` from the local store unless the hub already reflects it.
 async fn import_local(
     importer: &dyn MoveImport,
     store: &CheckpointStore,
@@ -1028,7 +1096,10 @@ pub async fn move_here(
                         .await
                         .map_err(|error| {
                             let holder = ack.holder_label.as_deref().unwrap_or(&holder);
-                            lapsed_restore_refused(error, holder)
+                            let known = ack.released.as_ref().is_none_or(|released| {
+                                released.records_final_state().is_some()
+                            });
+                            lapsed_restore_refused(error, holder, known)
                         })?;
                 }
             }

@@ -1162,3 +1162,22 @@ fn only_a_release_that_recorded_its_checkpoint_is_final() {
         );
     }
 }
+
+/// A takeover without the recorded state stays visible while this machine renews its lease, and the
+/// next takeover starts clean.
+#[test]
+fn a_takeover_without_the_recorded_state_is_told_until_the_next_one() {
+    let state = CheckpointState::default();
+    state.note_granted(None, false, Some(1));
+    state.note_import_refused(MoveError::new(409, "REFUSED", "too old"), true);
+    state.note_granted(None, true, Some(1));
+    let problem = state.status(0).takeover_problem.expect("still told");
+    assert_eq!(problem.code, "REFUSED");
+    assert!(
+        problem.message.contains("own older copy"),
+        "{}",
+        problem.message
+    );
+    state.note_granted(None, false, Some(2));
+    assert_eq!(state.status(0).takeover_problem, None);
+}

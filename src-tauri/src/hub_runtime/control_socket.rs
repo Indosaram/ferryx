@@ -106,13 +106,15 @@ pub(super) async fn control_reply(
             }
             // A holder's clean stop hands the supervisor on: the final
             // checkpoint first (the release records it), then the lease.
-            let holder = lease_handle().filter(|handle| handle.current_fence() != 0 && handle.is_holder_now());
-            if let (Ok(()), Some(handle)) = (&persisted, holder) {
+            let held = lease_handle().and_then(|handle| Some((handle.state().held_fence()?, handle)));
+            if let (Ok(()), Some((fence, handle))) = (&persisted, held) {
+                let bot = handle.state().supervisor().clone();
                 crate::supervisor_checkpoint::publish_then_release(
-                    || publish_checkpoint(&launch),
+                    || publish_final(&launch, &bot, fence),
                     || async move { handle.release().await.is_some_and(|role| !role.runs_hub()) },
                 )
                 .await;
+                super::bots::send_kept_releases();
             }
             match persisted {
                 Ok(()) => {

@@ -40,6 +40,9 @@ pub(crate) const SUPERVISOR_SWITCH_FAILED: &str = "SUPERVISOR_SWITCH_FAILED";
 /// A hosting machine's memory group is its hosted bot (D9).
 pub(crate) const SUPERVISOR_GROUP_IS_HOSTED: &str = "SUPERVISOR_GROUP_IS_HOSTED";
 
+/// The final state of the bot this machine left waits for the relay.
+const HANDOVER_PENDING: &str = "HANDOVER_PENDING";
+
 /// How long a move waits for the lease client of the bot it just hosted.
 #[cfg(not(test))]
 const LEASE_CLIENT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -142,8 +145,10 @@ async fn run_action(
                     lease_settled().await;
                 }
                 // Also after a failed switch, which hosts the previous bot again.
-                let answer = standing(&reporting, &bot).await;
-                Ok((switched?.is_some(), answer))
+                let mut answer = standing(&reporting, &bot).await;
+                let replaced = switched?;
+                answer["handover"] = handover_of(replaced.as_ref()).await;
+                Ok((replaced.is_some(), answer))
             })
             .await?;
             tracing::info!(by, bot = %hosted, changed, reason = %answer["reason"]["code"], "supervisor bot hosted");
@@ -154,16 +159,17 @@ async fn run_action(
         SupervisorBotsAction::Unhost => {
             let server = switching_daemon()?;
             let reporting = Arc::clone(state);
-            let changed = detached(async move {
+            let (changed, handover) = detached(async move {
                 let switched = super::switch_hosted_bot(server, None).await;
                 // Unreachable now: [`follow_hosting`] reports it once the relay is back.
                 let _ = report_or_retry(&reporting).await;
-                Ok(switched?.is_some())
+                let left = switched?;
+                Ok((left.is_some(), handover_of(left.as_ref()).await))
             })
             .await?;
             tracing::info!(by, changed, "supervisor bot unhosted");
             publish(state);
-            Ok(json!({ "hostedBot": null, "changed": changed }))
+            Ok(json!({ "hostedBot": null, "changed": changed, "handover": handover }))
         }
         SupervisorBotsAction::Move { supervisor_id, to } => {
             move_bot(state, parse(&supervisor_id)?, &to, by).await
@@ -181,6 +187,28 @@ async fn run_action(
             operation,
         } => call(state, parse(&supervisor_id)?, *operation).await,
     }
+}
+
+/// What a switch still owes the relay for the bot it `left`: `null` once the relay recorded the
+/// bot's final state (or there was none to record), else why no other machine can take it yet.
+async fn handover_of(left: Option<&HostedBot>) -> Value {
+    let Some(bot) = left.and_then(HostedBot::bot) else {
+        return Value::Null;
+    };
+    if crate::supervisor_final_release::kept(bot).await.is_none() {
+        return Value::Null;
+    }
+    send_kept_releases();
+    json!({
+        "supervisorId": bot.as_str(),
+        "code": HANDOVER_PENDING,
+        "message": format!("the account relay has not recorded the final state of '{bot}' yet, so no other machine can take it; this machine sends it by itself when the relay answers, so keep Ferryx running and connected here"),
+    })
+}
+
+/// Has [`follow_hosting`] send the kept final releases now.
+pub(super) fn send_kept_releases() {
+    REPORT_NOW.notify_one();
 }
 
 /// Waits until the relay answered the lease client of the bot just hosted and, when it gave this
@@ -202,6 +230,19 @@ async fn lease_settled() {
     let _ = tokio::time::timeout(LEASE_SETTLE_WAIT, settled).await;
 }
 
+/// Whether the lease follower still works on a lease this machine holds: the hub runs only after it
+/// imported the recorded state.
+fn hub_starting() -> bool {
+    let holds = super::lease_handle()
+        .is_some_and(|handle| handle.current_fence() != 0 && handle.is_holder_now());
+    let Some((_, running)) = super::supervisor_view().filter(|_| holds) else {
+        return false;
+    };
+    // The slot is locked while a generation starts.
+    let started = running.try_lock().is_ok_and(|slot| slot.is_some());
+    !started && !*super::lease_followed().borrow()
+}
+
 /// Reports what this machine hosts and tells how `bot`, which it was just asked to run, stands:
 /// its holder, whether this machine's hub is stopped, and in `reason` why the bot does not run
 /// here, or runs here without the state its last holder reported (`null` otherwise).
@@ -219,13 +260,12 @@ async fn standing(state: &Arc<RemoteGatewayState>, bot: &SupervisorId) -> Value 
             "HUB_STOPPED".to_owned(),
             format!("the supervisor hub is stopped on this machine, so '{bot}' does not run here; run `ferryx hub start` on this machine"),
         ))
-    } else if let (true, Some(refused)) = (runs_here, checkpoints.import_refused()) {
+    } else if let (true, Some(trouble)) = (runs_here, checkpoints.takeover_problem()) {
+        Some((trouble.code, trouble.message))
+    } else if runs_here && hub_starting() {
         Some((
-            refused.code,
-            format!(
-                "'{bot}' runs here from this machine's own copy, without the last state its previous machine reported: {}. That machine still has its own hub database; copy it before it takes the bot back if you need it",
-                refused.message
-            ),
+            "SUPERVISOR_HUB_STARTING".to_owned(),
+            format!("this machine holds '{bot}' and is still taking over its state; `ferryx-cli supervisor bots list` shows when something is wrong with it"),
         ))
     } else if let (false, Some(block)) = (runs_here, checkpoints.block_reason()) {
         Some((block.code().to_owned(), block.to_string()))
@@ -380,6 +420,14 @@ async fn list(state: &Arc<RemoteGatewayState>) -> Result<Value, RequestFailure> 
         if gone.as_deref() == Some(&bot.supervisor_id) {
             entry["state"] = json!("deleted");
         }
+        if hosted
+            .bot()
+            .is_some_and(|here| here.as_str() == bot.supervisor_id)
+        {
+            if let Some(trouble) = crate::supervisor_checkpoint::shared().takeover_problem() {
+                entry["warning"] = json!({ "code": trouble.code, "message": trouble.message });
+            }
+        }
         entry
     });
     let mut value = json!({
@@ -487,9 +535,9 @@ async fn report_hosting(
 /// How long a report the relay did not answer waits before it is sent again.
 const REPORT_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Reports what this machine hosts at every relay session: at start, after an unhost made
-/// offline, after the relay lost the record, and after a report whose answer was lost. Runs until
-/// the daemon hands the hub over.
+/// Sends the kept final releases ([`crate::supervisor_final_release`]) and reports what this
+/// machine hosts at every relay session: at start, after an unhost made offline, after the relay
+/// lost the record, and after an answer that was lost. Runs until the daemon hands the hub over.
 pub(super) async fn follow_hosting(state: Arc<RemoteGatewayState>) {
     let mut published = super::RELAY_PUBLISHED.subscribe();
     loop {
@@ -503,10 +551,12 @@ pub(super) async fn follow_hosting(state: Arc<RemoteGatewayState>) {
         let mut session = relay.subscribe_capability();
         loop {
             let connected = *session.borrow_and_update() == Some(true);
-            let retry = connected
-                && report_hosting(&state)
-                    .await
-                    .is_err_and(|failure| failure.code == SUPERVISOR_RELAY_UNREACHABLE);
+            let retry = connected && {
+                let released = crate::supervisor_final_release::send_kept(relay.as_ref()).await;
+                let reported = report_hosting(&state).await;
+                !released
+                    || reported.is_err_and(|failure| failure.code == SUPERVISOR_RELAY_UNREACHABLE)
+            };
             tokio::select! {
                 changed = session.changed() => if changed.is_err() {
                     if published.changed().await.is_err() {
@@ -648,11 +698,14 @@ async fn move_bot(
     let (state, by) = (Arc::clone(state), by.to_owned());
     let moved_bot = bot.clone();
     let moved = detached(async move {
+        let left = super::hosted_state();
         let moved = host_and_take(&state, server, bot, &by).await;
         if moved.is_ok() {
             lease_settled().await;
         }
-        let answer = standing(&state, &moved_bot).await;
+        let mut answer = standing(&state, &moved_bot).await;
+        let left = Some(&left).filter(|left| left.bot() != Some(&moved_bot));
+        answer["handover"] = handover_of(left).await;
         Ok((moved?, answer))
     })
     .await?;
@@ -748,7 +801,13 @@ async fn take_lease(
     .await;
     match switched {
         Some(failure) => Err(failure),
-        None => moved.map_err(move_failure),
+        None => moved.map_err(|error| {
+            let mut failure = move_failure(error);
+            if failure.code == crate::supervisor_checkpoint::SUPERVISOR_FORCE_REQUIRED {
+                failure.message.push_str(". A bot move has no force: run `ferryx-cli supervisor bots host <id>` on the machine that should run the bot, and its answer says how to get the newest state or go on without it");
+            }
+            failure
+        }),
     }
 }
 

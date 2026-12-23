@@ -9,8 +9,9 @@ use crate::remote::protocol::{
     SupervisorBotDelete, SupervisorBotOutcome, SupervisorBotRequest, SupervisorLeaseAcquire,
     SupervisorLeaseOutcome, SupervisorLeaseRelease, SupervisorLeaseRequest,
 };
-use crate::remote::relay_server::tests::RelayMachine;
+use crate::remote::relay_server::tests::{RelayMachine, ReleaseFault};
 use crate::supervisor_checkpoint as cp;
+use crate::supervisor_final_release as final_release;
 use ferryx_hub::supervisor_home::{load_supervisors_in, save_supervisors_in, SupervisorId};
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -563,6 +564,159 @@ async fn hosting_a_bot_whose_last_machine_is_offline_says_what_to_do() {
     assert_eq!(hosted["reason"]["code"], "CHECKPOINT_MISSING", "{hosted}");
     let message = hosted["reason"]["message"].as_str().unwrap();
     assert!(message.contains("start Ferryx there"), "{message}");
+    assert!(message.contains("--force --confirm"), "{message}");
+    assert!(message.contains("starts the bot empty"), "{message}");
+}
+
+/// How the relay misses A's final release of `work`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Missed {
+    /// The relay session is closed before the unhost.
+    Offline,
+    /// The same, and the lease lapsed before the session is back.
+    OfflineUntilLapsed,
+    /// The link drops during the switch: the request itself fails.
+    LinkDropped,
+    AnswerLost,
+    /// The switch stops waiting for the release.
+    Unanswered,
+}
+
+impl Leased {
+    /// A runs `work` with an earlier final checkpoint on record, writes more, and gives it up
+    /// while the relay misses the release.
+    async fn unhost_unheard(&self, missed: Missed) {
+        self.create("work").await;
+        self.host("work").await.unwrap();
+        self.ask(json!({"action": "unhost"})).await.unwrap();
+        self.host("work").await.unwrap();
+        mark_as_a(
+            &self
+                .machine
+                .home
+                .path()
+                .join(".ferryx/hubs/work/hub.sqlite"),
+        );
+        match missed {
+            Missed::Offline | Missed::OfflineUntilLapsed => self.relay.connect(false),
+            Missed::LinkDropped => self.relay.down.store(true, Ordering::SeqCst),
+            Missed::AnswerLost => {
+                *self.relay.release_fault.lock() = Some(ReleaseFault::AnswerLost)
+            }
+            Missed::Unanswered => {
+                *self.relay.release_fault.lock() = Some(ReleaseFault::Unanswered)
+            }
+        }
+        let left = self.ask(json!({"action": "unhost"})).await.unwrap();
+        assert_eq!(left["changed"], true, "{missed:?} {left}");
+        assert_eq!(
+            left["handover"]["code"], "HANDOVER_PENDING",
+            "{missed:?} {left}"
+        );
+        assert!(final_release::kept(&bot("work")).await.is_some());
+    }
+
+    /// The relay answers again, and a daemon that knows only what is on disk runs one session.
+    async fn relay_is_back(&self) {
+        *self.relay.release_fault.lock() = None;
+        self.relay.connect(true);
+        let mut hosting = self.relay.hosting();
+        hosting.mark_unchanged();
+        let state = Arc::clone(self.machine.server.remote_state());
+        let follower = tokio::spawn(crate::hub_runtime::bots::follow_hosting(state));
+        // The session's report follows the kept releases.
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, hosting.changed())
+            .await
+            .expect("the session's report arrives")
+            .unwrap();
+        follower.abort();
+    }
+}
+
+/// However the relay missed A's final release, A sends it again and B then runs the bot with what
+/// A wrote last.
+#[tokio::test]
+async fn a_final_release_the_relay_missed_is_sent_when_it_answers_again() {
+    use crate::account::supervisor_lease::{GRACE_SECS, TTL_SECS};
+    for missed in [
+        Missed::Offline,
+        Missed::OfflineUntilLapsed,
+        Missed::LinkDropped,
+        Missed::AnswerLost,
+        Missed::Unanswered,
+    ] {
+        let leased = Leased::start().await;
+        leased.unhost_unheard(missed).await;
+        if missed == Missed::OfflineUntilLapsed {
+            for machine in [&leased.relay, &leased.other] {
+                machine
+                    .ahead
+                    .store(TTL_SECS + GRACE_SECS + 5, Ordering::SeqCst);
+            }
+        }
+        leased.relay_is_back().await;
+        assert_eq!(final_release::kept(&bot("work")).await, None, "{missed:?}");
+        let a = leased.first_machine();
+        let home = leased.become_b(a).await;
+
+        let hosted = leased.host("work").await.unwrap();
+        assert_runs_on_b(&leased, &hosted, &home).await;
+    }
+}
+
+/// A takes the bot back before the relay heard of the release: the release is dropped and never
+/// ends the new hold, which has the same fence.
+#[tokio::test]
+async fn a_kept_release_is_dropped_when_this_machine_runs_the_bot_again() {
+    let leased = Leased::start().await;
+    leased.unhost_unheard(Missed::Offline).await;
+    leased.relay.connect(true);
+    let before = leased.relay.released.lock().len();
+
+    let hosted = leased.host("work").await.unwrap();
+    assert_eq!(hosted["holder"]["machineId"], "owned-machine", "{hosted}");
+    assert_eq!(final_release::kept(&bot("work")).await, None);
+    leased.relay_is_back().await;
+    assert_eq!(leased.relay.released.lock().len(), before);
+    let work = leased.listed("work").await;
+    assert_eq!(work["holder"]["machineId"], "owned-machine");
+}
+
+/// Another machine took the bot meanwhile, or the account deleted it: the relay's answer ends the
+/// kept release and changes nothing.
+#[tokio::test]
+async fn a_kept_release_ends_when_the_bot_moved_on_or_is_gone() {
+    let leased = Leased::start().await;
+    leased.unhost_unheard(Missed::Offline).await;
+    let taken = SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
+        request_id: "acquire".into(),
+        supervisor_id: Some("work".into()),
+        checkpoint_id: None,
+        force: true,
+    });
+    use crate::account::supervisor_lease::{GRACE_SECS, TTL_SECS};
+    let lapsed = TTL_SECS + GRACE_SECS + 5;
+    leased.other.ahead.store(lapsed, Ordering::SeqCst);
+    leased.relay.ahead.store(lapsed, Ordering::SeqCst);
+    let ack = leased.other.call(taken).await.unwrap();
+    assert_eq!(ack.outcome, SupervisorLeaseOutcome::Granted);
+    leased.relay_is_back().await;
+    assert_eq!(final_release::kept(&bot("work")).await, None);
+    let work = leased.listed("work").await;
+    assert_eq!(work["holder"]["machineId"], "second-machine");
+
+    leased.create("ops").await;
+    leased.delete_elsewhere("ops").await.unwrap();
+    final_release::keep(final_release::FinalRelease {
+        supervisor_id: bot("ops"),
+        fence: 1,
+        checkpoint_id: "c".repeat(64),
+    })
+    .await
+    .unwrap();
+    leased.relay_is_back().await;
+    assert_eq!(final_release::kept(&bot("ops")).await, None);
 }
 
 /// The owner stopped the hub on A. Its stop is about A: hosting or moving the bot to B runs it
@@ -634,6 +788,10 @@ async fn a_lapsed_bot_is_never_continued_as_if_it_was_handed_over() {
     assert_eq!(hosted["stopped"], false, "{hosted}");
     assert_eq!(hosted["reason"]["code"], refusal, "{hosted}");
     assert!(!has_as_state(&home), "not the lapsed machine's last report");
+    let message = hosted["reason"]["message"].as_str().unwrap();
+    assert!(message.contains("started empty here"), "{message}");
+    // A takeover nobody asked for says the same in the list.
+    assert_eq!(leased.listed("work").await["warning"]["code"], refusal);
 }
 
 /// The relay recorded the claim of `work` and its answer was lost, so the switch did not happen:

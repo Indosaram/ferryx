@@ -249,15 +249,16 @@ pub(super) async fn start_generation(
     // The admission gate reads this daemon's sampler instead of its own `/proc` probes.
     ferryx_hub::lanes::guard::install_resource_source(Box::new(hub_resource_sample));
     gated_start(running, &launch.hub.pool, lease.as_deref(), || {
-        open_generation(launch)
+        open_held_generation(launch.clone())
     })
     .await
 }
 
 /// Clears the persisted stop and runs `spawn` into the empty slot, but only on the lease holder:
 /// a standby first asks for the lease (never forced) and is refused with the holder when the
-/// relay says no, before anything is written.
-pub(super) async fn gated_start<F, Fut>(
+/// relay says no, before anything is written. The slot is taken before the lease is asked for, so
+/// the lease follower, which hears of the same grant, starts nothing beside this start.
+pub(super) async fn gated_start<F, Fut, G>(
     running: &tokio::sync::Mutex<Option<Generation>>,
     pool: &ferryx_hub::goals::SqlitePool,
     lease: Option<&dyn LeaseGate>,
@@ -265,10 +266,11 @@ pub(super) async fn gated_start<F, Fut>(
 ) -> Result<bool, HubStartError>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Generation>,
+    Fut: std::future::Future<Output = G>,
+    G: Into<Option<Generation>>,
 {
-    // Serialised with park and a bot switch. No holder of this lock starts a generation (they
-    // call `open_generation` directly), so this cannot deadlock.
+    // Serialised with park and a bot switch. No holder of this lock calls this function, so this
+    // cannot deadlock.
     let _transition = HUB_TRANSITION.lock().await;
     if HUB_TASKS.is_retired() {
         return Err(HubStartError::HandedOver);
@@ -277,6 +279,7 @@ where
         // The caller's hub was switched away or parked while this start waited.
         return Err(HubStartError::Unavailable);
     }
+    let mut slot = running.lock().await;
     if let Some(lease) = lease {
         if !lease.allows_hub() {
             let role = lease
@@ -295,11 +298,13 @@ where
     crate::supervisor_checkpoint::shared().set_hub_stopped(false);
     // The cron scheduler idles while the owner's stop stands; wake it.
     ferryx_hub::schedule::poke_scheduler();
-    let mut slot = running.lock().await;
     if slot.is_some() {
         return Ok(false);
     }
-    *slot = Some(spawn().await);
+    *slot = spawn().await.into();
+    if slot.is_none() {
+        return Err(HubStartError::Unavailable);
+    }
     Ok(true)
 }
 
@@ -408,8 +413,11 @@ pub(super) async fn boot_facts(launch: &HubLaunch) -> ferryx_hub::readiness::Boo
 
 /// The side effects of a running hub that must never run on a standby: owner directives are
 /// refreshed, stored chat replies are posted and the supervisor pane is launched, then the
-/// generation's tasks start.
-pub(super) async fn open_generation(launch: &HubLaunch) -> Generation {
+/// generation's tasks start. The caller took the lease's state over first ([`take_over_state`]).
+async fn open_generation(launch: &HubLaunch) -> Generation {
+    if let Some(bot) = hosted_bot() {
+        crate::supervisor_final_release::withdraw(&bot).await;
+    }
     launch.effects.refresh_directives(launch).await;
     launch.effects.flush_pending(&launch.hub.pool).await;
     if let Some(cwd) = supervisor_pane_cwd(&launch.config) {
@@ -435,19 +443,23 @@ pub(super) async fn boot_generation(
     if stopped || standby {
         return None;
     }
-    Some(open_generation(launch).await)
+    open_held_generation(launch.clone()).await
 }
 
-/// The boot of [`start_opened`]: the boot generation (if any) goes into the running slot,
-/// which is published with the hub for the view, the phone and control.sock.
+/// The boot of [`start_opened`]: the running slot is published with the hub for the view, the
+/// phone and control.sock, and the boot generation (if any) goes into it. The relay may have
+/// granted the lease already, so the boot takes the state the grant names like any other start.
 pub(super) async fn boot_hub(
     launch: &HubLaunch,
     stopped: bool,
     lease: Option<&dyn LeaseGate>,
 ) -> Arc<tokio::sync::Mutex<Option<Generation>>> {
-    let generation = boot_generation(launch, stopped, lease).await;
-    let running = Arc::new(tokio::sync::Mutex::new(generation));
+    let running = Arc::new(tokio::sync::Mutex::new(None));
+    // Taken before the slot is published, so nobody sees the hub as not running meanwhile.
+    let mut slot = running.lock().await;
     publish_hub(launch, &running);
+    *slot = boot_generation(launch, stopped, lease).await;
+    drop(slot);
     running
 }
 
@@ -496,7 +508,8 @@ pub(super) fn lease_followed() -> Arc<tokio::sync::watch::Sender<bool>> {
 }
 
 /// Follows the lease client's start/stop decisions: `false` stands the generation down,
-/// `true` (promotion) runs `promote` into the empty slot.
+/// `true` (promotion) runs `promote` into the empty slot. A grant that names a state to import
+/// ends a generation that started before it: that one runs on this machine's older state.
 pub(super) async fn follow_lease<F, Fut>(
     mut wanted: tokio::sync::watch::Receiver<bool>,
     running: Arc<tokio::sync::Mutex<Option<Generation>>>,
@@ -509,6 +522,11 @@ pub(super) async fn follow_lease<F, Fut>(
         let run = *wanted.borrow_and_update();
         if run {
             let mut slot = running.lock().await;
+            if crate::supervisor_checkpoint::shared().has_pending_import() {
+                if let Some(older) = slot.take() {
+                    older.end().await;
+                }
+            }
             if slot.is_none() {
                 *slot = promote().await;
                 if slot.is_some() {
@@ -581,11 +599,20 @@ pub(super) async fn close_for_staged_swap(
     Ok(true)
 }
 
-/// Promotion (Standby -> Holder): reopens the hub on a staged database first, then runs a
-/// generation when the owner has not stopped the hub (or FERRYX_HUB=on).
-pub(super) async fn promote_generation() -> Option<Generation> {
-    let (_, running) = supervisor_view()?;
-    let mut launch = supervisor_launch()?;
+/// The hub as the lease this machine holds wants it: imports the checkpoint a grant left to
+/// import, and reopens the hub on a staged database. `None`, with the reason kept for status and
+/// `host`, when the staged database did not open.
+async fn take_over_state(launch: HubLaunch) -> Option<HubLaunch> {
+    let taken = swap_staged_state(launch).await;
+    let failed = taken.as_ref().err().map(ToString::to_string);
+    if let Some(error) = &failed {
+        tracing::warn!(%error, "the hub did not open on the state it took over");
+    }
+    crate::supervisor_checkpoint::shared().note_start_failed(failed);
+    taken.ok()
+}
+
+async fn swap_staged_state(mut launch: HubLaunch) -> Result<HubLaunch, HubError> {
     let database = launch
         .config
         .database_path
@@ -597,39 +624,49 @@ pub(super) async fn promote_generation() -> Option<Generation> {
         .unwrap_or(true);
     // A takeover granted against a pulled checkpoint stages it first (todo 7's import).
     if let Some(dir) = database.parent() {
-        crate::supervisor_move::import_pending(dir).await;
+        // A hub that never ran the bot has no supervisor identity. Unreadable counts as a copy.
+        let own_copy = ferryx_hub::supervisor::identities(&launch.hub.pool)
+            .await
+            .map_or(true, |identities| !identities.is_empty());
+        crate::supervisor_move::import_pending(dir, own_copy).await;
     }
-    match close_for_staged_swap(&launch.hub.pool, &database).await {
-        Ok(false) => {}
-        // Hub::open applies the staged swap before its pool exists.
-        Ok(true) => match Hub::open(launch.config.clone(), launch.bridge.clone()).await {
-            Ok(hub) => {
-                if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_schema(&hub.pool).await {
-                    tracing::warn!(%error, "kibitzer schema was not created");
-                }
-                launch.hub = hub;
-                // The database carries its last holder's stop, which was about that machine: this
-                // one was given the lease because its own owner did not stop the hub here (D14).
-                if !stopped_here {
-                    if let Err(error) = ferryx_hub::control::clear_stopped(&launch.hub.pool).await {
-                        tracing::warn!(%error, "the previous machine's hub stop was not cleared");
-                    }
-                }
-                publish_hub(&launch, &running);
-                panel_autonomy::install(&launch).await;
-                launch.effects.start_cron(&launch).await;
-                tracing::info!(path = %database.display(), "hub reopened on the staged database");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "hub did not reopen on the staged database");
-                return None;
-            }
-        },
-        Err(error) => {
-            tracing::warn!(%error, "staged hub database was not swapped in");
-            return None;
+    if !close_for_staged_swap(&launch.hub.pool, &database).await? {
+        return Ok(launch);
+    }
+    // Hub::open applies the staged swap before its pool exists.
+    let hub = Hub::open(launch.config.clone(), launch.bridge.clone()).await?;
+    if let Err(error) = ferryx_hub::lanes::kibitzer::ensure_schema(&hub.pool).await {
+        tracing::warn!(%error, "kibitzer schema was not created");
+    }
+    launch.hub = hub;
+    // The database carries its last holder's stop, which was about that machine: this one was
+    // given the lease because its own owner did not stop the hub here (D14).
+    if !stopped_here {
+        if let Err(error) = ferryx_hub::control::clear_stopped(&launch.hub.pool).await {
+            tracing::warn!(%error, "the previous machine's hub stop was not cleared");
         }
     }
+    if let Some((_, running)) = supervisor_view() {
+        publish_hub(&launch, &running);
+    }
+    panel_autonomy::install(&launch).await;
+    launch.effects.start_cron(&launch).await;
+    tracing::info!(path = %database.display(), "hub reopened on the staged database");
+    Ok(launch)
+}
+
+/// The one way a generation starts, at boot, at a promotion and at `hub start`: on the state the
+/// lease names. Callers hold the running slot, so [`follow_lease`] acts afterwards on a grant that
+/// arrives meanwhile.
+async fn open_held_generation(launch: HubLaunch) -> Option<Generation> {
+    let launch = take_over_state(launch).await?;
+    Some(open_generation(&launch).await)
+}
+
+/// Promotion (Standby -> Holder): takes the lease's state over, then runs a generation when the
+/// owner has not stopped the hub (or FERRYX_HUB=on).
+pub(super) async fn promote_generation() -> Option<Generation> {
+    let launch = take_over_state(supervisor_launch()?).await?;
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
     if !forced_on && settle_stop(&launch.hub.pool, &hosted_bot_or_default()).await {
         tracing::info!("supervisor lease held; hub stays stopped until hub start");
@@ -858,6 +895,25 @@ async fn settings_step<T: Send + 'static>(
 /// How long a switch waits for the relay to answer the old bot's release.
 const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The final checkpoint of a hub that ended at `fence`, with the release that records it kept until
+/// the relay answers: the relay may be away, or the client may end before the answer.
+pub(super) async fn publish_final(
+    launch: &HubLaunch,
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+    fence: u64,
+) -> Result<String, String> {
+    let checkpoint = publish_checkpoint(launch).await?;
+    let release = crate::supervisor_final_release::FinalRelease {
+        supervisor_id: bot.clone(),
+        fence,
+        checkpoint_id: checkpoint.clone(),
+    };
+    if let Err(error) = crate::supervisor_final_release::keep(release).await {
+        tracing::warn!(%error, %bot, "the final supervisor release is sent once only: it was not stored");
+    }
+    Ok(checkpoint)
+}
+
 /// Ends the hosted bot's generation and closes its hub; HUB_TASKS (control.sock) and every PTY
 /// session remain untouched. No bot is served until [`enter_hosted`] sets the next one.
 async fn close_hosted_hub(server: &Arc<DaemonServer>) {
@@ -869,7 +925,7 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .take();
-    // An unreachable relay leaves the lease to expire and the switch goes on.
+    // An unreachable relay does not hold the switch up: the kept release is sent later.
     let release = || async {
         let handle = previous_lease.as_ref()?;
         tokio::time::timeout(RELEASE_WAIT, handle.release())
@@ -877,21 +933,24 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) {
             .ok()
             .flatten()
     };
-    let holds = previous_lease
-        .as_ref()
-        .is_some_and(|handle| handle.current_fence() != 0 && handle.is_holder_now());
+    // Also past the hold's deadline: unless another machine took the lease meanwhile, which the
+    // relay then answers, this hub's database is still the bot's newest state.
+    let held = previous_lease.as_ref().and_then(|handle| {
+        let state = handle.state();
+        Some((state.supervisor().clone(), state.held_fence()?))
+    });
     let view = slot_get(&SUPERVISOR_VIEW);
-    match (&view, slot_get(&SUPERVISOR_LAUNCH)) {
+    match (&view, slot_get(&SUPERVISOR_LAUNCH), held) {
         // As `hub stop`: the final checkpoint holds every write and precedes the release.
-        (Some((_, running)), Some(launch)) if holds => {
+        (Some((_, running)), Some(launch), Some((bot, fence))) => {
             stand_down_then_release(
                 running,
-                || publish_checkpoint(&launch),
+                || publish_final(&launch, &bot, fence),
                 || async { release().await.is_some_and(|role| !role.runs_hub()) },
             )
             .await;
         }
-        (view, _) => {
+        (view, _, _) => {
             if let Some((_, running)) = view {
                 if stand_down(running).await {
                     // It ran past its last checkpoint without the lease ([`follow_lease`]).

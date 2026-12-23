@@ -18988,6 +18988,15 @@ pub(crate) mod tests {
     }
 
     /// One machine's control session with a real relay over a real account store.
+    /// How the answer to a lease release goes missing.
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum ReleaseFault {
+        /// The relay recorded it; the answer is lost.
+        AnswerLost,
+        /// Nothing arrives and the call does not end.
+        Unanswered,
+    }
+
     pub(crate) struct RelayMachine {
         state: RelayState,
         pub(crate) machine: &'static str,
@@ -18997,6 +19006,7 @@ pub(crate) mod tests {
         pub(crate) lose_report_answer: std::sync::atomic::AtomicBool,
         /// While set, no request reaches the relay.
         pub(crate) down: std::sync::atomic::AtomicBool,
+        pub(crate) release_fault: Mutex<Option<ReleaseFault>>,
         /// Every lease release the relay answered.
         pub(crate) released: Mutex<Vec<SupervisorLeaseRelease>>,
         /// What the machine told the relay it hosts, each sent once the relay recorded it.
@@ -19015,6 +19025,7 @@ pub(crate) mod tests {
                     ahead: Default::default(),
                     lose_report_answer: Default::default(),
                     down: Default::default(),
+                    release_fault: Default::default(),
                     released: Default::default(),
                     hosting: tokio::sync::watch::channel(Vec::new()).0,
                     capability: tokio::sync::watch::channel(Some(true)).0,
@@ -19024,6 +19035,12 @@ pub(crate) mod tests {
 
         pub(crate) fn hosting(&self) -> tokio::sync::watch::Receiver<Vec<String>> {
             self.hosting.subscribe()
+        }
+
+        /// Closes this machine's relay session, or opens one.
+        pub(crate) fn connect(&self, connected: bool) {
+            self.down.store(!connected, Ordering::SeqCst);
+            self.capability.send_replace(connected.then_some(true));
         }
 
         fn now(&self) -> u64 {
@@ -19052,11 +19069,20 @@ pub(crate) mod tests {
             if self.down.load(Ordering::SeqCst) {
                 return Err(crate::remote::relay_client::LeaseCallError::NotConnected);
             }
+            let fault = matches!(request, SupervisorLeaseRequest::SupervisorLeaseRelease(_))
+                .then(|| *self.release_fault.lock())
+                .flatten();
+            if fault == Some(ReleaseFault::Unanswered) {
+                std::future::pending::<()>().await;
+            }
             let ack = self
                 .state
                 .answer_supervisor_lease(self.machine, &request, self.now());
             if let SupervisorLeaseRequest::SupervisorLeaseRelease(release) = request {
                 self.released.lock().push(release);
+            }
+            if fault == Some(ReleaseFault::AnswerLost) {
+                return Err(crate::remote::relay_client::LeaseCallError::Timeout);
             }
             Ok(ack)
         }

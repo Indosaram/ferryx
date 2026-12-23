@@ -50,6 +50,7 @@ mod shortcut_dispatch;
 pub mod ssh;
 pub mod structured_chat;
 pub mod supervisor_checkpoint;
+pub mod supervisor_final_release;
 pub mod supervisor_move;
 #[cfg(feature = "desktop")]
 pub mod system_file_drop;
