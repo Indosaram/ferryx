@@ -659,7 +659,8 @@ export function DesktopSupervisorWorkspace({
       <div data-testid="supervisor-status-line" className="flex flex-col gap-1 pb-1">
         <div className="flex h-8 items-center gap-2">
           <SupervisorMark className="size-6 rounded-lg" />
-          <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
+          <h1 className="shrink-0 text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
+          {switcher ? <div className="flex min-w-0 flex-1">{switcher}</div> : null}
           <span
             data-testid="supervisor-connection"
             data-state={connection?.error ? "error" : "live"}
@@ -669,7 +670,6 @@ export function DesktopSupervisorWorkspace({
             className={cn("ml-auto size-2 shrink-0 rounded-full", connection?.error || readOnly ? "bg-status-warning" : view.paused ? "bg-muted-foreground" : "bg-status-success")}
           />
         </div>
-        {switcher ? <div className="flex min-w-0">{switcher}</div> : null}
         {connection?.error ? (
           <div className="flex items-center gap-1.5 text-xs text-status-warning">
             <span className="min-w-0 flex-1 truncate">{status}</span>
