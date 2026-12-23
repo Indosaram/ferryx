@@ -16,6 +16,7 @@ pub(crate) mod holder_refs;
 // contract; each other module is owned by the lane its doc comment names.
 mod agent_memory;
 mod agent_memory_mhc;
+pub mod chat_attachments;
 pub(crate) mod chat_dispatch;
 pub(crate) mod chat_events;
 pub(crate) mod chat_outbox;

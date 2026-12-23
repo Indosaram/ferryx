@@ -3,13 +3,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSupervisorFrameBus } from "../remote/home/machineSupervisorSources";
 import type { SupervisorFetch } from "../remote/remoteSupervisor";
 import {
+  CHAT_NOT_IMPLEMENTED,
   CHAT_OFFLINE,
   CHAT_OP_UNAVAILABLE,
+  chatEventTouchesThread,
   createSupervisorChatClient,
   desktopChatTransport,
   encodeTurnAttachment,
   isDeferredTurn,
   newRequestId,
+  parseChatEvent,
   phoneChatRoute,
   phoneChatTransport,
   SUPERVISOR_CHAT_COMMAND,
@@ -111,6 +114,7 @@ describe("phone transport", () => {
       [{ op: "discoverHarnesses" }, "GET", "/api/v1/supervisor/harnesses/discover"],
       [{ op: "forgetMemory", memoryId: "m1" }, "DELETE", "/api/v1/supervisor/memories/m1"],
       [{ op: "outboxDiscard", requestId: "r1" }, "DELETE", "/api/v1/supervisor/chat/outbox/r1"],
+      [{ op: "cancelTurn", threadId: "t 1", requestId: "r/1" }, "POST", "/api/v1/supervisor/chat/threads/t%201/turns/r%2F1/cancel"],
     ];
     for (const [op, method, path] of cases) expect(phoneChatRoute(op)).toMatchObject({ method, path });
     expect(phoneChatRoute({ op: "deleteHarness", harnessId: "h" })).toBeNull();
@@ -247,5 +251,40 @@ describe("turn attachments", () => {
     expect(pdf.ok ? null : pdf.error.code).toBe("INVALID_REQUEST");
     const one = await fake.run({ op: "sendTurn", threadId: "t1", input: { prompt: "x", effortOverride: "high", attachments: [png] } });
     expect(one.ok).toBe(true);
+  });
+});
+
+describe("wave 0 streaming, cancel, and staging contracts", () => {
+  it("parses and routes turnDelta and activityChanged events", () => {
+    const delta = parseChatEvent({ kind: "turnDelta", threadId: "t1", turnId: "u1", requestId: "r1", delta: "hi", seq: 1 });
+    const activity = parseChatEvent({ kind: "activityChanged", threadId: "t1", turnId: "u1", state: "running_tool", label: "bash" });
+    expect(delta).toMatchObject({ kind: "turnDelta", seq: 1 });
+    expect(activity).toMatchObject({ kind: "activityChanged", state: "running_tool", label: "bash" });
+    expect(delta && chatEventTouchesThread(delta, "t1")).toBe(true);
+    expect(delta && chatEventTouchesThread(delta, "t2")).toBe(false);
+    expect(activity && chatEventTouchesThread(activity, "t1")).toBe(true);
+    expect(activity && chatEventTouchesThread(activity, "t2")).toBe(false);
+  });
+
+  it("supports cancelTurn and stageAttachment across transports", async () => {
+    const fake = createFakeChatTransport();
+    const fakeClient = createSupervisorChatClient(fake);
+    await expect(fakeClient.cancelTurn("t1", "r1")).resolves.toEqual({ ok: true, value: { cancelled: false, status: "not_running" } });
+    const staged = await fakeClient.stageAttachment({ name: "a.png", mediaType: "image/png", data: btoa("PNG") });
+    expect(staged.ok && staged.value.name).toBe("a.png");
+
+    const desktopClient = createSupervisorChatClient(desktopChatTransport({ invoke: vi.fn(), listen: fakeListen().listen }));
+    const desktopStaged = await desktopClient.stageAttachment({ name: "a.png", mediaType: "image/png", data: btoa("PNG") });
+    expect(desktopStaged.ok ? null : desktopStaged.error.code).toBe(CHAT_NOT_IMPLEMENTED);
+
+    const fetch = fetchReturning(501, { error: { code: CHAT_NOT_IMPLEMENTED, message: "not implemented yet" } });
+    const phoneClient = createSupervisorChatClient(phoneChatTransport({ fetch, machineId: "m1", bus: createSupervisorFrameBus() }));
+    const phoneStaged = await phoneClient.stageAttachment({ name: "a.png", mediaType: "image/png", data: btoa("PNG") });
+    expect(fetch).toHaveBeenCalledWith("/api/v1/supervisor/chat/attachments", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "a.png", mediaType: "image/png", data: btoa("PNG") }),
+    });
+    expect(phoneStaged.ok ? null : phoneStaged.error.code).toBe(CHAT_NOT_IMPLEMENTED);
   });
 });

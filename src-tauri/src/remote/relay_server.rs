@@ -4521,6 +4521,7 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["supervisor", "peer", "control"]),
     ("POST", &["supervisor", "peer", "chat"]),
     ("POST", &["supervisor", "peer", "memory-sync"]),
+    ("POST", &["supervisor", "peer", "chat-attachment"]),
     ("POST", &["workspace", "worktree-file-read"]),
 ];
 
@@ -4677,9 +4678,11 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // authorizes the device and maps each route to one chat op; harness writes and the
             // hub's `/sync/*` merges have no device route. The two `supervisor/peer/*` chat
             // routes stay end-to-end only (E2E_ONLY_ROUTES).
+            | ("POST", ["supervisor", "chat", "attachments"])
             | ("GET" | "POST", ["supervisor", "chat", "threads"])
             | ("GET", ["supervisor", "chat", "threads", _])
             | ("POST", ["supervisor", "chat", "threads", _, "children" | "turns"])
+            | ("POST", ["supervisor", "chat", "threads", _, "turns", _, "cancel"])
             | ("GET", ["supervisor", "chat", "threads", _, "events"])
             | ("GET", ["supervisor", "chat", "outbox"])
             | ("DELETE", ["supervisor", "chat", "outbox", _])
@@ -8097,7 +8100,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 30);
+        assert_eq!(E2E_ONLY_ROUTES.len(), 31);
         test_agent_history_search_denied_on_plaintext_relay();
         for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
@@ -8136,7 +8139,11 @@ pub(crate) mod tests {
 
     #[test]
     fn test_supervisor_chat_peer_routes_are_e2e_only_and_device_routes_are_exact() {
-        for path in ["supervisor/peer/chat", "supervisor/peer/memory-sync"] {
+        for path in [
+            "supervisor/peer/chat",
+            "supervisor/peer/memory-sync",
+            "supervisor/peer/chat-attachment",
+        ] {
             assert!(
                 E2E_ONLY_ROUTES
                     .iter()
@@ -8146,12 +8153,17 @@ pub(crate) mod tests {
             assert!(!allowed_http_route(&Method::POST, path), "{path}");
         }
         for (method, path) in [
+            (Method::POST, "supervisor/chat/attachments"),
             (Method::GET, "supervisor/chat/threads"),
             (Method::POST, "supervisor/chat/threads"),
             (Method::GET, "supervisor/chat/threads/thr-1"),
             (Method::POST, "supervisor/chat/threads/thr-1/children"),
             (Method::GET, "supervisor/chat/threads/thr-1/events"),
             (Method::POST, "supervisor/chat/threads/thr-1/turns"),
+            (
+                Method::POST,
+                "supervisor/chat/threads/thr-1/turns/req-1/cancel",
+            ),
             (Method::GET, "supervisor/chat/outbox"),
             (Method::DELETE, "supervisor/chat/outbox/req-1"),
             (Method::GET, "supervisor/harnesses"),

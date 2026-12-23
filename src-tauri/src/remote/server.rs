@@ -8,6 +8,20 @@ pub(crate) mod supervisor_api;
 pub(crate) mod supervisor_chat_api;
 #[path = "supervisor_chat_peer_api.rs"]
 pub(crate) mod supervisor_chat_peer_api;
+
+/// Wave 0 stub handler for supervisor chat attachment and cancel routes (filled in Wave 1).
+async fn http_supervisor_chat_not_implemented() -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({
+            "error": {
+                "code": "NOT_IMPLEMENTED",
+                "message": "not implemented yet"
+            }
+        })),
+    )
+        .into_response()
+}
 #[path = "supervisor_memory_peer_api.rs"]
 pub(crate) mod supervisor_memory_peer_api;
 #[path = "voice_api.rs"]
@@ -15365,6 +15379,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             ),
         )
         .route(
+            "/api/v1/supervisor/peer/chat-attachment",
+            post(http_supervisor_chat_not_implemented),
+        )
+        .route(
+            "/api/v1/supervisor/chat/attachments",
+            post(http_supervisor_chat_not_implemented),
+        )
+        .route(
             "/api/v1/supervisor/chat/threads",
             get(supervisor_chat_api::http_list_threads)
                 .post(supervisor_chat_api::http_create_thread),
@@ -15386,6 +15408,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
                 ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
             )),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
+            post(http_supervisor_chat_not_implemented),
         )
         .route(
             "/api/v1/supervisor/chat/outbox",
