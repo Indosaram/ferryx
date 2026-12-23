@@ -143,8 +143,7 @@ const THREAD_READ_REUSE: std::time::Duration = std::time::Duration::from_secs(60
 type ThreadReads =
     std::collections::HashMap<(String, String, String), (std::time::Instant, Vec<Value>)>;
 
-static THREAD_READS: crate::running_bot::BotSlot<ThreadReads> =
-    crate::running_bot::BotSlot::new();
+static THREAD_READS: crate::running_bot::BotSlot<ThreadReads> = crate::running_bot::BotSlot::new();
 
 /// Every message of a thread, root first (`conversations.replies`, every cursor page up to
 /// [`crate::context::MAX_REPLIES_PAGES`]). One read per (API base, channel, thread) is reused

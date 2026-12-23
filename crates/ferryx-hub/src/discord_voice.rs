@@ -65,13 +65,17 @@ impl Drop for GatewayAttachment {
     }
 }
 
-/// Ends every live voice call: its hub is closing, and no later bot speaks in it.
-pub async fn end_calls() {
-    for (_, call) in CALLS.with(std::mem::take) {
-        let _ = call.stop.send(true);
-        call.generation.fetch_add(1, Ordering::AcqRel);
-        call.driver.lock().await.leave();
-    }
+/// Ends every live voice call: its hub is closing, and no later bot speaks in it. Boxed, so the
+/// callers' futures do not carry the voice driver's types.
+pub fn end_calls() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    let calls = CALLS.with(std::mem::take);
+    Box::pin(async move {
+        for call in calls.into_values() {
+            let _ = call.stop.send(true);
+            call.generation.fetch_add(1, Ordering::AcqRel);
+            call.driver.lock().await.leave();
+        }
+    })
 }
 
 pub fn attach(sender: mpsc::Sender<String>) -> GatewayAttachment {

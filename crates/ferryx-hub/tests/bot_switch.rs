@@ -104,7 +104,9 @@ async fn serves_only_itself(
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let strange = message(other.owner, api, ts);
     if !config.allow_all_users {
-        assert!(slack_turn::admit_for_hub(&pool, &config, &strange).await.is_none());
+        assert!(slack_turn::admit_for_hub(&pool, &config, &strange)
+            .await
+            .is_none());
     }
     let admitted = slack_turn::admit_for_hub(&pool, &config, &message(bot.owner, api, ts))
         .await
@@ -112,7 +114,10 @@ async fn serves_only_itself(
     let prompt = slack_turn::prepare_prompt(&pool, &admitted).await;
     let saved = bot.workspace.join("attachments").join("slack");
     assert!(prompt.contains(&*saved.to_string_lossy()), "{prompt}");
-    assert!(!prompt.contains(&*other.workspace.to_string_lossy()), "{prompt}");
+    assert!(
+        !prompt.contains(&*other.workspace.to_string_lossy()),
+        "{prompt}"
+    );
     let mut used = std::mem::take(&mut *tokens.lock().unwrap());
     used.dedup();
     assert_eq!(used, [bot.token]);
@@ -201,7 +206,11 @@ fn a_switch_to_another_bot_and_back_uses_nothing_of_the_other() {
         assert_eq!(child_sees(), "CSECOND||");
         switched.send(()).unwrap();
         let (workspace, token, config) = turn.await.unwrap();
-        assert_eq!(workspace, Some(first.workspace.clone()), "it ends as it began");
+        assert_eq!(
+            workspace,
+            Some(first.workspace.clone()),
+            "it ends as it began"
+        );
         assert_ne!(token.as_deref(), Some(second.token));
         assert!(config.is_none_or(|config| Arc::ptr_eq(&config, &mine)));
 
@@ -215,7 +224,10 @@ fn a_switch_to_another_bot_and_back_uses_nothing_of_the_other() {
         assert!(slack_turn::installed().is_none());
         slack_turn::install(SlackTurnConfig::from_env("mhc", None));
         ferryx_hub::running_bot::leave();
-        assert!(slack_turn::installed().is_none(), "a closed hub leaves nothing");
+        assert!(
+            slack_turn::installed().is_none(),
+            "a closed hub leaves nothing"
+        );
     });
     std::fs::remove_dir_all(&home).unwrap();
 }

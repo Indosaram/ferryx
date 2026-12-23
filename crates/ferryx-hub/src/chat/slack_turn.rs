@@ -2577,11 +2577,7 @@ pub async fn drain_outbox(pool: &SqlitePool, lead: &str) -> Result<usize> {
 
 /// Entry from the Socket Mode frame handler. Returns false when this frame is not an event the
 /// omo path takes (the caller keeps its usual handling).
-pub async fn intercept(
-    config: &Arc<SlackTurnConfig>,
-    pool: &SqlitePool,
-    frame: &Value,
-) -> bool {
+pub async fn intercept(config: &Arc<SlackTurnConfig>, pool: &SqlitePool, frame: &Value) -> bool {
     if frame.get("type").and_then(Value::as_str) != Some("events_api") {
         return false;
     }

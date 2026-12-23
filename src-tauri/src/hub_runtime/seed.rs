@@ -242,11 +242,7 @@ pub(crate) async fn seed_with_roots(
             .map(PathBuf::from);
         (
             memory_file_sessions(&home, file_bounds.max_turns_per_session),
-            recent_sessions(
-                roots,
-                configured_workspace.as_deref(),
-                bounds.max_sessions,
-            ),
+            recent_sessions(roots, configured_workspace.as_deref(), bounds.max_sessions),
         )
     })
     .await;
@@ -442,7 +438,8 @@ mod tests {
             (
                 "another bot of this machine",
                 None,
-                home.path().join(".ferryx/hubs/work/workspace/agents/bot-ops"),
+                home.path()
+                    .join(".ferryx/hubs/work/workspace/agents/bot-ops"),
             ),
             (
                 "configured persona",

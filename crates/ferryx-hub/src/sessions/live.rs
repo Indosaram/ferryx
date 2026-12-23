@@ -140,11 +140,7 @@ pub async fn snapshots_on(
     paired: Option<&dyn PairedHosts>,
     refresh: bool,
 ) -> Vec<Snapshot> {
-    let cached = if refresh {
-        None
-    } else {
-        LAST_LOCAL.get()
-    };
+    let cached = if refresh { None } else { LAST_LOCAL.get() };
     let mut snapshots = match cached {
         Some(local) => local,
         None => {
