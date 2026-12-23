@@ -115,7 +115,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
   );
 
   return (
-    <>
+    <div className="flex min-w-0 max-w-full flex-col items-start gap-1">
       <button
         type="button"
         data-testid="supervisor-bot-switcher"
@@ -292,6 +292,6 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
           )}
         </DialogContent>
       </Dialog>
-    </>
+    </div>
   );
 }

@@ -8,7 +8,7 @@ const shots: { name: string; query: string; size: typeof desktop; open?: boolean
   { name: "r2-desktop-relay-silent", query: "theme=dark&shown=work&registry=1", size: desktop },
   { name: "r2-desktop-action-outcome", query: "theme=light", size: desktop, open: true, click: 'button[aria-label="Host Work on this computer"]', then: "Continue" },
   { name: "r2-phone-unreachable", query: "surface=phone&theme=dark&shown=work&unreachable=1", size: phone },
-  { name: "r2-phone-confirm", query: "surface=phone&theme=light", size: phone, open: true, click: 'button[aria-label="Host Work on this computer"]' },
+  { name: "r2-phone-confirm", query: "surface=phone&theme=light", size: phone, open: true, click: 'button[aria-label^="Host Work"]' },
 ];
 const browser = await puppeteer.launch({ executablePath: process.env.CHROME!, args: ["--no-sandbox"] });
 for (const shot of shots) {
