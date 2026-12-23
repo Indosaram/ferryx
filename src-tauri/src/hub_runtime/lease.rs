@@ -1512,7 +1512,10 @@ pub(super) static UNSENT_LINES: std::sync::LazyLock<tokio::sync::watch::Sender<U
 /// Whether a self-check with `facts` ran on the machine that runs the hub.
 pub(super) fn runs_hub(facts: &ferryx_hub::readiness::BootFacts) -> bool {
     let holder = ferryx_hub::control::LeaseRole::Holder;
-    facts.lease.as_ref().is_none_or(|lease| lease.role == holder)
+    facts
+        .lease
+        .as_ref()
+        .is_none_or(|lease| lease.role == holder)
 }
 
 /// Hands `lines`, recorded by a self-check with `facts`, to [`retry_unsent_lines`]. A holder

@@ -177,7 +177,9 @@ fn only_a_confirmed_token_of_the_active_bot_posts() {
         let read = || ferryx_hub::config::configured_secret_for("SLACK_BOT_TOKEN", &lab);
         assert_eq!(read(), None);
         assert_eq!(
-            ferryx_hub::hub_env::with_fallback(lent, async { read() }).await.as_deref(),
+            ferryx_hub::hub_env::with_fallback(lent, async { read() })
+                .await
+                .as_deref(),
             Some("xoxb-lent")
         );
     });

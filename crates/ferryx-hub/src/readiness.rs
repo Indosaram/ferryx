@@ -1128,7 +1128,10 @@ mod tests {
         let again = queue_self_check(&pool, &home(), &facts).await.unwrap();
         assert_eq!((again.line, again.queued), (None, None));
         assert_eq!(again.unsent, [id]);
-        assert_eq!(deliver(&pool, &sent(true), id).await, LineDelivery::Delivered);
+        assert_eq!(
+            deliver(&pool, &sent(true), id).await,
+            LineDelivery::Delivered
+        );
         let told = queue_self_check(&pool, &home(), &facts).await.unwrap();
         assert_eq!(told, SelfCheckLines::default());
     }
@@ -1138,20 +1141,18 @@ mod tests {
     #[tokio::test]
     async fn a_line_without_a_channel_goes_to_the_home_known_later() {
         let pool = crate::storage::memory().await.unwrap();
-        let nowhere = crate::chat::session::SessionKey::new(
-            "slack",
-            None::<String>,
-            "",
-            None::<String>,
-            "",
-        );
+        let nowhere =
+            crate::chat::session::SessionKey::new("slack", None::<String>, "", None::<String>, "");
         let facts = BootFacts {
             lease: Some(standby(Some("Laptop B"))),
             ..healthy()
         };
         let lines = queue_self_check(&pool, &nowhere.storage_key(), &facts).await;
         let id = lines.unwrap().line.expect("queued");
-        assert_eq!(deliver(&pool, &sent(false), id).await, LineDelivery::Pending);
+        assert_eq!(
+            deliver(&pool, &sent(false), id).await,
+            LineDelivery::Pending
+        );
         let key: String = sqlx::query_scalar("SELECT session_key FROM chat_outbox WHERE id = ?")
             .bind(id)
             .fetch_one(&pool)
