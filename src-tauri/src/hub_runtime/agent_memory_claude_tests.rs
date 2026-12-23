@@ -254,14 +254,41 @@ fn a_line_settled_by_removing_it_too_is_settled_by_the_made_one() {
     // Without an index nobody can tell what the owner decided.
     assert!(b.exports_after_two_looks(&mut cursor).is_empty());
     b.write(INDEX, "# Notes\n");
+    let mut before = cursor.clone();
     let rows = b.export(&mut cursor).export.rows;
 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].content, "- [deploy](deploy.md)");
     assert_eq!(rows[0].parent_sha256, holds(ours));
     assert_eq!(rows[0].supersedes[0].content_sha256, theirs.content_sha256);
-    assert!(b.export(&mut cursor).export.rows.is_empty());
+    let mut taken = cursor.clone();
+    assert!(b.export(&mut taken).export.rows.is_empty());
     assert_eq!(b.read(INDEX).as_deref(), Some("# Notes\n"));
+
+    // A store that did not take that export still names the cursor before it.
+    let again = b.export(&mut before).export.rows;
+    let line = again.iter().find(|row| row.id.kind == INDEX_KIND).unwrap();
+    assert_eq!(line.content, rows[0].content);
+    assert_eq!(line.supersedes, rows[0].supersedes);
+}
+
+#[test]
+fn a_copy_of_a_text_another_machine_had_later_settles_that_one_too() {
+    let b = Fixture::new();
+    b.write(TOPIC, "ours\n");
+    let mut cursor = None;
+    b.export(&mut cursor);
+    let later = row(TOPIC_KIND, TOPIC, "theirs\n", 2);
+    b.apply(&[row(TOPIC_KIND, TOPIC, "theirs\n", 1)]);
+    b.apply(std::slice::from_ref(&later));
+    let names = b.names();
+    let copies: Vec<_> = names.iter().filter(|n| n.contains(CONFLICT_MARK)).collect();
+    assert_eq!(copies.len(), 1, "{names:?}");
+
+    std::fs::remove_file(b.memory.join(copies[0])).unwrap();
+    let rows = b.exports_after_two_looks(&mut cursor);
+
+    assert_eq!(rows[0].supersedes[0].hlc, later.hlc);
 }
 
 #[test]

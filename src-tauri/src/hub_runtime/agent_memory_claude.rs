@@ -722,10 +722,16 @@ impl Files {
                 left_out += 1;
             }
         }
-        // The owner settled a line and has none of their own.
+        // The owner settled a line and has none of their own. It counts on as here once it went out:
+        // the store may not have taken that export.
         if index.is_some() {
             for (topic, made) in &topics {
-                if !entries.contains(topic) && state.settles(&slot(INDEX_KIND, topic)) {
+                let slot = slot(INDEX_KIND, topic);
+                let is_out = state
+                    .known
+                    .get(&slot)
+                    .is_some_and(|known| !known.deleted && known.sha == sha256_hex(made));
+                if !entries.contains(topic) && (is_out || state.settles(&slot)) {
                     items.push(entry_item(topic, made, index_file.clone()));
                 }
             }
@@ -951,21 +957,27 @@ fn apply_topic(
 
 /// Keeps the version of `row` as a copy the owner sees, once.
 fn put_beside(dir: &Path, state: &mut State, row: &AgentMemoryRow) -> Result<(), FileError> {
-    let kept = state.beside.iter().any(|copy| {
+    let kept = state.beside.iter_mut().find(|copy| {
         copy.kind == row.id.kind && copy.key == row.id.key && copy.sha == row.content_sha256
     });
-    if !kept {
-        state.beside.push(Beside {
-            kind: row.id.kind.clone(),
-            key: row.id.key.clone(),
-            file: match earlier_copy(dir, state, row)? {
-                Some(file) => file,
-                None => keep_beside(dir, row)?,
-            },
-            sha: row.content_sha256.clone(),
-            hlc: row.hlc.clone(),
-        });
+    if let Some(copy) = kept {
+        // Another machine had the same text later.
+        if copy.hlc < row.hlc {
+            copy.hlc.clone_from(&row.hlc);
+        }
+        return Ok(());
     }
+    let file = match earlier_copy(dir, state, row)? {
+        Some(file) => file,
+        None => keep_beside(dir, row)?,
+    };
+    state.beside.push(Beside {
+        kind: row.id.kind.clone(),
+        key: row.id.key.clone(),
+        file,
+        sha: row.content_sha256.clone(),
+        hlc: row.hlc.clone(),
+    });
     Ok(())
 }
 
