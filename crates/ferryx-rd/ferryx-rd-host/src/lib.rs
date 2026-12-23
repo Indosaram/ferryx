@@ -60,6 +60,7 @@ pub mod service_windows;
 pub mod session;
 mod sleep_inhibit;
 pub mod virtual_mic;
+pub mod virtual_mic_default;
 #[cfg(target_os = "linux")]
 pub mod virtual_mic_linux;
 #[cfg(target_os = "macos")]
