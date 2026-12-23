@@ -101,7 +101,8 @@ async function main() {
   let results = (await Promise.all(jobs)).flat();
   const missing = Array.from({ length: o.shards }, (_, i) => i).filter(i => !results.some(r => r.index === i));
   // Only shards that never reported move; a failed or crashed test is a result, not a lost machine.
-  if (missing.length) {
+  // No result anywhere means the revision does not build, which another machine will not change.
+  if (missing.length && results.length) {
     console.log(`fleet: shards ${missing.join(",")} were lost, running them again`);
     const again = { ...ctx, tag: `${tag}-r` };
     const n = Math.min(o.gha, missing.length);

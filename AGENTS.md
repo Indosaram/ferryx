@@ -171,7 +171,7 @@ scripts/farm-test.sh --attach <RUN_ID>
 ```
 
 - Workflow: `.github/workflows/farm-test.yml` (`workflow_dispatch`, `permissions: contents: read`; reads `vars.SCCACHE_S3_ENDPOINT`, `secrets.SCCACHE_S3_ACCESS_KEY_ID`, `secrets.SCCACHE_S3_SECRET_ACCESS_KEY`).
-- Recipes: `scripts/farm-test/{lib.sh,ferryx-test.sh,ferryx-build.sh}` (sets up swap/SDK cleanup, Zig `0.17.0`, Bun, Tauri/PipeWire/FFmpeg Linux deps, and `sccache 0.21.0` with `SCCACHE_IDLE_TIMEOUT=0`).
+- Recipes: `scripts/farm-test/{lib.sh,ferryx-test.sh,ferryx-build.sh}` (sets up swap/SDK cleanup, Zig `0.17.0`, Bun, Tauri/PipeWire/FFmpeg Linux deps); the workflow sets up `sccache` through `.github/actions/configure-sccache` on every OS and fails without the shared bucket.
 - Host `sccache` setup: `scripts/sccache/{install-host.sh,sccache-wrap,s3.toml}` (expects `~/.config/sccache/s3.env` with the R2 bucket token, never committed).
 
 Linux build facts that cost a full experiment to learn — apply them when a remote build fails:
@@ -191,7 +191,7 @@ Linux build facts that cost a full experiment to learn — apply them when a rem
 ### Test fleet
 - `bun scripts/test-fleet/fleet.mjs --ref <rev> [--os linux|darwin|windows] [--shards 24] [--gha 6] [--hosts 1] [--host-shards 8]` runs the whole `src-tauri --lib` suite on hosted runners and our build hosts at once. The revision must be pushed.
 - GitHub compiles the test binary once and hands it to its runners; every build host compiles its own, because the binary embeds source paths and links that machine's libraries. Hosts go through `build-remote.sh`, so claims and sccache apply as usual.
-- PASS means every listed test ran exactly once and none failed. Shards of a lost machine are run again once; a failed test is not retried. Results and logs are in `~/.cache/test-fleet/<run>`.
+- PASS means every listed test ran exactly once and none failed. Shards of a lost machine are run again once; a failed test is not retried. A test still running after ten minutes is recorded as failed (`STUCK` in the log) and the rest of its shard continues. Results and logs are in `~/.cache/test-fleet/<run>`.
 - The renderer (real GPU) and omo CLI tests that `ci-native-tests.sh` skips are skipped here too. Integration tests and the split crates are not covered.
 
 ### Batch gate
