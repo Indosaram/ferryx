@@ -99,6 +99,88 @@ fn inbox_ask_of(request: &DaemonRequest) -> Option<&str> {
     }
 }
 
+/// The fields of the desktop snapshot's `hub` that describe the holder's own hub. For a bot this
+/// machine does not host, nothing local describes it.
+const FOREIGN_HUB_FIELDS: [&str; 8] = [
+    "available",
+    "running",
+    "error",
+    "takeoverProblem",
+    "chatProblems",
+    "telegram",
+    "unreachableHosts",
+    "machinesWithoutLease",
+];
+
+/// [`holder_response_via`] for a bot this machine does not host, reached on `route`'s holder:
+/// nothing of this machine's own bot is in the answer, and nothing is queued here. `None`: the
+/// request is not one the holder answers for this machine.
+pub(crate) async fn foreign_response(
+    route: &HolderRoute<'_>,
+    state: &Arc<RemoteGatewayState>,
+    request: &DaemonRequest,
+) -> Option<DaemonResponse> {
+    use ferryx_hub::supervisor_chat::ops::ChatOp;
+    match request {
+        DaemonRequest::SupervisorSnapshot { .. } => Some(DaemonResponse::SupervisorSnapshotOk {
+            snapshot: foreign_snapshot(route).await,
+        }),
+        // The outbox is each machine's own, and this machine queues nothing for the bot.
+        DaemonRequest::SupervisorChatV1 {
+            op: ChatOp::OutboxList {},
+            ..
+        } => Some(DaemonResponse::SupervisorChatOk {
+            value: json!({ "entries": [] }),
+        }),
+        DaemonRequest::SupervisorChatV1 {
+            op: ChatOp::OutboxDiscard { .. },
+            ..
+        } => None,
+        DaemonRequest::SupervisorChatV1 { op, .. } => Some(
+            match forward(route, HolderCall::Chat(op.clone())).await {
+                Ok(value) => DaemonResponse::SupervisorChatOk { value },
+                Err(failure) => DaemonResponse::Error {
+                    message: failure.message.clone(),
+                    code: Some(failure.code.clone()),
+                    details: Some(failure.to_json()),
+                },
+            },
+        ),
+        _ => holder_response_via(route, state, request, false).await,
+    }
+}
+
+/// The desktop snapshot of a bot another machine holds, in the shape a standby's has: the holder's
+/// lanes and hub state, and in `hub.holderView` when it was last reached and why it was not now.
+async fn foreign_snapshot(route: &HolderRoute<'_>) -> Value {
+    let local = json!({
+        "lanes": [],
+        "watched": [],
+        "actions": [],
+        "supervisor": null,
+        "hub": {
+            "available": true,
+            "running": true,
+            "role": "standby",
+            "holderMachineId": route.holder.machine_id,
+            "holderLabel": route.holder.label,
+            "holderPairing": "paired",
+        },
+    });
+    let mut view = holder_snapshot(route, local).await;
+    if let (Some(seen), Some(hub)) = (
+        route.link.seen_from(route.holder),
+        view.get_mut("hub").and_then(Value::as_object_mut),
+    ) {
+        for key in FOREIGN_HUB_FIELDS {
+            if let Some(value) = seen.snapshot["hub"].get(key) {
+                hub.insert(key.into(), value.clone());
+            }
+        }
+    }
+    view
+}
+
 /// Whether this daemon is on standby (a lease holder other than itself is named).
 pub(crate) fn on_standby() -> bool {
     current_holder().is_some()

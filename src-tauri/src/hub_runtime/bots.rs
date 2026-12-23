@@ -14,7 +14,7 @@ use ferryx_hub::HubConfig;
 use serde_json::{json, Value};
 
 use super::{HostedBot, HUB_SERVER};
-use crate::daemon::protocol::SupervisorBotsAction;
+use crate::daemon::protocol::{DaemonRequest, SupervisorBotsAction};
 use crate::daemon::server::DaemonServer;
 use crate::daemon::supervisor_lease_client::LeaseTransport;
 use crate::daemon::supervisor_lease_role::{
@@ -187,6 +187,10 @@ async fn run_action(
             supervisor_id,
             operation,
         } => call(state, parse(&supervisor_id)?, *operation).await,
+        SupervisorBotsAction::Forward {
+            supervisor_id,
+            request,
+        } => forward(state, parse(&supervisor_id)?, *request).await,
     }
 }
 
@@ -879,6 +883,42 @@ async fn call(
             "a call to another machine's bot must be a supervisor operation naming that bot",
         ));
     }
+    let (relay, hosts) = foreign_channel(state)?;
+    super::foreign_bot::call_foreign_bot(relay.as_ref(), &hosts, &bot, operation).await
+}
+
+/// The desktop's own request for a bot another machine holds (D18), answered by that machine.
+async fn forward(
+    state: &Arc<RemoteGatewayState>,
+    bot: SupervisorId,
+    request: DaemonRequest,
+) -> Result<Value, RequestFailure> {
+    let (relay, hosts) = foreign_channel(state)?;
+    // Boxed: the daemon's request-dispatch stack.
+    let answer = Box::pin(super::foreign_bot::forward_over(
+        &super::HOLDER_LOOKUP,
+        &super::foreign_bot::foreign_link(&bot),
+        relay.as_ref(),
+        &hosts,
+        &super::holder_link::AccountService,
+        state,
+        &bot,
+        &request,
+    ))
+    .await?;
+    serde_json::to_value(answer).map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))
+}
+
+/// The relay and the paired machines another machine's bot is reached through.
+fn foreign_channel(
+    state: &Arc<RemoteGatewayState>,
+) -> Result<
+    (
+        Arc<dyn LeaseTransport>,
+        super::holder_link::ServicePairedHosts,
+    ),
+    RequestFailure,
+> {
     let relay = transport(state).ok_or_else(|| {
         RequestFailure::new(
             SUPERVISOR_RELAY_UNREACHABLE,
@@ -891,8 +931,7 @@ async fn call(
             "this daemon has no paired machines service",
         )
     })?;
-    let hosts = super::holder_link::ServicePairedHosts(hosts);
-    super::foreign_bot::call_foreign_bot(relay.as_ref(), &hosts, &bot, operation).await
+    Ok((relay, super::holder_link::ServicePairedHosts(hosts)))
 }
 
 /// The live relay control session.

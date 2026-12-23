@@ -19,9 +19,11 @@ pub async fn cmd_supervisor_chat(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     chat_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorChatV1 { op, supervisor_id })
-            .await?,
+        super::supervisor::send(
+            &daemon_client,
+            DaemonRequest::SupervisorChatV1 { op, supervisor_id },
+        )
+        .await?,
     )
 }
 

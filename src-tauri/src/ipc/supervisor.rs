@@ -5,11 +5,43 @@ use super::error::{IpcError, IpcErrorCode};
 use crate::agent_control::AgentControlOp;
 use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, SupervisorDispatchAction, SupervisorGoalAction,
-    SupervisorReadAction, SupervisorSetupAction,
+    DaemonRequest, DaemonResponse, SupervisorBotsAction, SupervisorDispatchAction,
+    SupervisorGoalAction, SupervisorReadAction, SupervisorSetupAction,
 };
 use crate::remote::reference_chat::types::ReferencePromptAnswer;
 use std::sync::Arc;
+
+/// Sends a desktop request to the daemon. One naming a bot this machine does not host is sent on
+/// to the machine that holds it (D18): the daemon refused it before doing anything.
+pub(crate) async fn send(
+    client: &DaemonClient,
+    request: DaemonRequest,
+) -> Result<DaemonResponse, IpcError> {
+    let Some(Some(bot)) = request.supervisor_bot_scope() else {
+        return client.send_request(request).await;
+    };
+    let bot = bot.to_owned();
+    let refused = client.send_request(request.clone()).await?;
+    let elsewhere = matches!(&refused, DaemonResponse::Error { code: Some(code), .. }
+        if code == ferryx_hub::holder::SUPERVISOR_NOT_HOSTED);
+    if !elsewhere {
+        return Ok(refused);
+    }
+    let forward = DaemonRequest::SupervisorBots {
+        request: SupervisorBotsAction::Forward {
+            supervisor_id: bot,
+            request: Box::new(request),
+        },
+    };
+    match client.send_request(forward).await? {
+        DaemonResponse::SupervisorControlOk { result } => {
+            serde_json::from_value::<Option<DaemonResponse>>(result)
+                .map(|answer| answer.unwrap_or(refused))
+                .map_err(|error| IpcError::internal(error.to_string()))
+        }
+        failed => Ok(failed),
+    }
+}
 
 /// A daemon that knows these requests types every failure, so an untyped error is an older daemon.
 fn failure(message: String, code: Option<String>) -> IpcError {
@@ -101,8 +133,7 @@ pub async fn cmd_supervisor_snapshot(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     snapshot_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorSnapshot { supervisor_id })
+        send(&daemon_client, DaemonRequest::SupervisorSnapshot { supervisor_id })
             .await?,
     )
 }
@@ -115,8 +146,7 @@ pub async fn cmd_supervisor_set_paused(
     supervisor_id: Option<String>,
 ) -> Result<bool, IpcError> {
     paused_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorSetPaused {
+        send(&daemon_client, DaemonRequest::SupervisorSetPaused {
                 lane_key,
                 paused,
                 supervisor_id,
@@ -135,8 +165,7 @@ pub async fn cmd_supervisor_hand_over(
     supervisor_id: Option<String>,
 ) -> Result<String, IpcError> {
     hand_over_goal_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorHandOver {
+        send(&daemon_client, DaemonRequest::SupervisorHandOver {
                 host_id,
                 session_id,
                 instruction,
@@ -154,8 +183,7 @@ pub async fn cmd_supervisor_goal(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     goal_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorGoal {
+        send(&daemon_client, DaemonRequest::SupervisorGoal {
                 request,
                 supervisor_id,
             })
@@ -191,8 +219,7 @@ pub async fn cmd_supervisor_request(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     receipt_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorRequestV1 {
+        send(&daemon_client, DaemonRequest::SupervisorRequestV1 {
                 envelope,
                 cli: false,
                 mcp: false,
@@ -279,8 +306,7 @@ pub async fn cmd_supervisor_read(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     read_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorReadV1 {
+        send(&daemon_client, DaemonRequest::SupervisorReadV1 {
                 request,
                 supervisor_id,
             })
@@ -642,8 +668,7 @@ pub async fn cmd_supervisor_converse(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     converse_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorConverseV1 {
+        send(&daemon_client, DaemonRequest::SupervisorConverseV1 {
                 text,
                 mentions,
                 request_id,
@@ -675,8 +700,7 @@ pub async fn cmd_supervisor_setup_status(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorSetup {
+        send(&daemon_client, DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::Status,
                 supervisor_id,
             })
@@ -692,8 +716,7 @@ pub async fn cmd_supervisor_panel(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     read_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorReadV1 {
+        send(&daemon_client, DaemonRequest::SupervisorReadV1 {
                 request: SupervisorReadAction::Panel,
                 supervisor_id,
             })
@@ -709,8 +732,7 @@ pub async fn cmd_supervisor_prs(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     read_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorReadV1 {
+        send(&daemon_client, DaemonRequest::SupervisorReadV1 {
                 request: SupervisorReadAction::Prs,
                 supervisor_id,
             })
@@ -757,7 +779,7 @@ pub async fn cmd_agent_spawn(
         supervisor_account: None,
         supervisor_id: None,
     };
-    control_result(daemon_client.send_request(request).await?)
+    control_result(send(&daemon_client, request).await?)
 }
 
 /// Deliver text to a live agent pane on this machine (agent control `Deliver`). `request_id`
@@ -771,8 +793,7 @@ pub async fn cmd_agent_deliver(
     request_id: String,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        daemon_client
-            .send_request(deliver_request(session_id, text, request_id))
+        send(&daemon_client, deliver_request(session_id, text, request_id))
             .await?,
     )
 }
@@ -787,8 +808,7 @@ pub async fn cmd_agent_control_team(
     body: serde_json::Value,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        daemon_client
-            .send_request(team_request(&op, body, &local_host_id())?)
+        send(&daemon_client, team_request(&op, body, &local_host_id())?)
             .await?,
     )
 }
@@ -889,8 +909,7 @@ pub async fn cmd_supervisor_setup_run(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorSetup {
+        send(&daemon_client, DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::Run {
                     import_memory,
                     projects,
@@ -909,8 +928,7 @@ pub async fn cmd_supervisor_project_memory(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorSetup {
+        send(&daemon_client, DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::ProjectMemory,
                 supervisor_id,
             })
@@ -927,8 +945,7 @@ pub async fn cmd_supervisor_set_project_memory(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorSetup {
+        send(&daemon_client, DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::SetProjectMemory {
                     repo_identity,
                     enabled,
@@ -946,8 +963,7 @@ pub async fn cmd_supervisor_adopt_all(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorSetup {
+        send(&daemon_client, DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::AdoptAll,
                 supervisor_id,
             })
@@ -1086,7 +1102,7 @@ pub async fn cmd_session_stop(
         &local_host_id(),
         uuid::Uuid::new_v4().to_string(),
     )?;
-    control_result(daemon_client.send_request(request).await?)
+    control_result(send(&daemon_client, request).await?)
 }
 
 /// The owner dismissed one session's attention (an Inbox row): its current episode is marked
@@ -1099,7 +1115,7 @@ pub async fn cmd_session_acknowledge(
     expected_episode: Option<String>,
 ) -> Result<(), IpcError> {
     let request = acknowledge_request(&session_ref, &local_host_id(), expected_episode)?;
-    match daemon_client.send_request(request).await? {
+    match send(&daemon_client, request).await? {
         DaemonResponse::AcknowledgeAgentOutcomeOk | DaemonResponse::AgentControlOk { .. } => Ok(()),
         DaemonResponse::Error { message, code, .. } => Err(failure(message, code)),
         _ => Err(IpcError::internal("Unexpected daemon acknowledge response")),
@@ -1127,7 +1143,7 @@ pub async fn cmd_supervisor_answer(
     if supervisor_id.is_some() {
         request.set_supervisor_id(supervisor_id);
     }
-    control_result(daemon_client.send_request(request).await?)
+    control_result(send(&daemon_client, request).await?)
 }
 
 /// Pause (`true`) or resume (`false`) every supervisor action at once.
@@ -1138,8 +1154,7 @@ pub async fn cmd_supervisor_pause(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorGlobalPause {
+        send(&daemon_client, DaemonRequest::SupervisorGlobalPause {
                 paused,
                 supervisor_id,
             })
@@ -1156,8 +1171,7 @@ pub async fn cmd_supervisor_settings(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorSettings {
+        send(&daemon_client, DaemonRequest::SupervisorSettings {
                 enabled,
                 supervisor_id,
             })
@@ -1173,8 +1187,7 @@ pub async fn cmd_supervisor_action_undo(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        daemon_client
-            .send_request(DaemonRequest::SupervisorActionUndo { id, supervisor_id })
+        send(&daemon_client, DaemonRequest::SupervisorActionUndo { id, supervisor_id })
             .await?,
     )
 }
@@ -1197,7 +1210,7 @@ async fn supervisor_bots(
     // Peer operations have their own typed commands; the webview never names one here.
     if matches!(
         request,
-        crate::daemon::protocol::SupervisorBotsAction::Call { .. }
+        SupervisorBotsAction::Call { .. } | SupervisorBotsAction::Forward { .. }
     ) {
         return Err(IpcError::new(
             IpcErrorCode::InvalidArgument,
@@ -1246,8 +1259,7 @@ pub async fn cmd_supervisor_start(
 ) -> Result<bool, IpcError> {
     if cfg!(not(unix)) {
         if let Some(started) = hub_start_from(
-            daemon_client
-                .send_request(DaemonRequest::SupervisorHubStart {
+            send(&daemon_client, DaemonRequest::SupervisorHubStart {
                     supervisor_id: supervisor_id.clone(),
                 })
                 .await?,
@@ -1344,7 +1356,7 @@ pub async fn cmd_supervisor_dispatch(
     if supervisor_id.is_some() {
         request.set_supervisor_id(supervisor_id);
     }
-    match daemon_client.send_request(request).await? {
+    match send(&daemon_client, request).await? {
         DaemonResponse::SupervisorDispatchOk { result } => Ok(result),
         DaemonResponse::Error {
             message,
