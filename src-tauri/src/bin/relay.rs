@@ -43,16 +43,25 @@ use base64::Engine as _;
 use ferryx_lib::account::origin::{
     deployment_mode_with, missing_lemon_squeezy_env_vars, DeploymentMode,
 };
+use ferryx_lib::account::relay_routes::admin::{admin_router, AdminAuth, AdminState};
+use ferryx_lib::account::relay_routes::validate_node_origin;
+use ferryx_lib::account::store::{lock_account_dir, random_token};
+use ferryx_lib::remote::relay_client::is_loopback_host;
 use ferryx_lib::remote::relay_server::{
     bump_supervisor_lease_epoch, relay_router_with_account, spawn_session_reaper,
     spawn_suspension_sweeper, RelayState,
 };
 use ferryx_lib::remote::relay_tls::{self, AcmeSettings, TlsAcceptorMode};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 const DEFAULT_HTTP_PORT: u16 = 8787;
 const DEFAULT_TLS_PORT: u16 = 443;
+const ADMIN_TOKEN_FILENAME: &str = "relay-admin-token";
+const ADMIN_USAGE: &str = "usage: ferryx-relay node <add <node-id> <origin>|list|drain <node-id>|activate <node-id>|revoke <node-id>>
+       ferryx-relay route <assign <machine-id> <node-id>|show <machine-id>|list>
+options: --control-origin <origin> --admin-token-file <path>";
 
 #[derive(Debug, PartialEq)]
 enum TlsConfig {
@@ -70,12 +79,72 @@ enum TlsConfig {
     },
 }
 
+#[derive(PartialEq)]
 struct RelayConfig {
     port: u16,
     machine_tokens: Vec<String>,
     account_public_key: Option<String>,
     deployment_mode: DeploymentMode,
     tls: TlsConfig,
+    admin_token: Option<String>,
+    admin_token_file: Option<PathBuf>,
+}
+
+/// Debug output leaves out every token.
+impl std::fmt::Debug for RelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayConfig")
+            .field("port", &self.port)
+            .field("deployment_mode", &self.deployment_mode)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How an admin command reaches the running control process.
+#[derive(Clone, PartialEq, Eq)]
+struct AdminCliOptions {
+    control_origin: String,
+    admin_token: Option<String>,
+    admin_token_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for AdminCliOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminCliOptions")
+            .field("control_origin", &self.control_origin)
+            .field("admin_token_file", &self.admin_token_file)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdminCommand {
+    NodeAdd {
+        node_id: String,
+        origin: String,
+    },
+    NodeList,
+    /// `action` is `drain`, `activate` or `revoke`.
+    NodeChange {
+        node_id: String,
+        action: String,
+    },
+    RouteAssign {
+        machine_id: String,
+        node_id: String,
+    },
+    RouteShow {
+        machine_id: String,
+    },
+    RouteList,
+}
+
+#[derive(Debug, PartialEq)]
+enum RelayCliAction {
+    Serve(RelayConfig),
+    BumpLeaseEpoch,
+    Admin(AdminCommand, AdminCliOptions),
 }
 
 fn split_list(value: &str) -> impl Iterator<Item = String> + '_ {
@@ -132,6 +201,8 @@ fn parse_args_with(
     let mut tls_staging = env("FERRYX_RELAY_TLS_STAGING").is_some_and(|value| parse_flag(&value));
     let mut tls_cert = non_empty(env("FERRYX_RELAY_TLS_CERT")).map(PathBuf::from);
     let mut tls_key = non_empty(env("FERRYX_RELAY_TLS_KEY")).map(PathBuf::from);
+    let admin_token = non_empty(env("FERRYX_RELAY_ADMIN_TOKEN"));
+    let mut admin_token_file = non_empty(env("FERRYX_RELAY_ADMIN_TOKEN_FILE")).map(PathBuf::from);
 
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -161,6 +232,13 @@ fn parse_args_with(
             "--tls-staging" => tls_staging = true,
             "--tls-cert" => tls_cert = Some(PathBuf::from(value_of("--tls-cert")?)),
             "--tls-key" => tls_key = Some(PathBuf::from(value_of("--tls-key")?)),
+            "--admin-token-file" => {
+                let value = value_of("--admin-token-file")?;
+                if value.trim().is_empty() {
+                    return Err("--admin-token-file must not be empty".into());
+                }
+                admin_token_file = Some(PathBuf::from(value));
+            }
             other => {
                 return Err(format!("unrecognized argument: {other}"));
             }
@@ -208,7 +286,106 @@ fn parse_args_with(
         account_public_key,
         deployment_mode,
         tls,
+        admin_token,
+        admin_token_file,
     })
+}
+
+fn parse_admin_options<F>(
+    args: &[String],
+    env: &F,
+) -> Result<(Vec<String>, AdminCliOptions), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let port = match non_empty(env("FERRYX_RELAY_PORT")) {
+        Some(raw) => raw
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("invalid FERRYX_RELAY_PORT value: {raw:?}"))?,
+        None => DEFAULT_HTTP_PORT,
+    };
+    let mut control_origin = non_empty(env("FERRYX_RELAY_CONTROL_ORIGIN"))
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let mut admin_token_file = non_empty(env("FERRYX_RELAY_ADMIN_TOKEN_FILE")).map(PathBuf::from);
+    let mut positionals = Vec::new();
+
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value_of = |flag: &str| -> Result<String, String> {
+            args.next()
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+                .ok_or_else(|| format!("{flag} requires a value"))
+        };
+        match arg.as_str() {
+            "--control-origin" => control_origin = value_of("--control-origin")?,
+            "--admin-token-file" => {
+                admin_token_file = Some(PathBuf::from(value_of("--admin-token-file")?))
+            }
+            flag if flag.starts_with('-') => return Err(format!("unrecognized argument: {flag}")),
+            // A URL path cannot carry "." or "..", so they are refused here.
+            "." | ".." => return Err(format!("invalid argument: {arg:?}")),
+            value if value.trim().is_empty() => return Err("arguments must not be empty".into()),
+            value => positionals.push(value.to_string()),
+        }
+    }
+
+    // The control origin follows the node origin rule: https, or http on loopback only, so the
+    // admin token never crosses a network in plaintext.
+    let control_origin = validate_node_origin(&control_origin)
+        .map_err(|err| format!("invalid control origin: {err}"))?;
+    Ok((
+        positionals,
+        AdminCliOptions {
+            control_origin,
+            admin_token: non_empty(env("FERRYX_RELAY_ADMIN_TOKEN")),
+            admin_token_file,
+        },
+    ))
+}
+
+fn parse_cli_action_with<F>(args: &[String], env: F) -> Result<RelayCliAction, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match args.first().map(String::as_str) {
+        Some("bump-lease-epoch") => {
+            if let Some(arg) = args.get(1) {
+                return Err(format!("bump-lease-epoch: unrecognized argument: {arg}"));
+            }
+            Ok(RelayCliAction::BumpLeaseEpoch)
+        }
+        Some(group @ ("node" | "route")) => {
+            let verb = args.get(1).ok_or(ADMIN_USAGE)?;
+            let (positionals, options) = parse_admin_options(&args[2..], &env)?;
+            let positionals: Vec<&str> = positionals.iter().map(String::as_str).collect();
+            let command = match (group, verb.as_str(), positionals.as_slice()) {
+                ("node", "add", [node_id, origin]) => AdminCommand::NodeAdd {
+                    node_id: node_id.to_string(),
+                    origin: origin.to_string(),
+                },
+                ("node", "list", []) => AdminCommand::NodeList,
+                ("node", action @ ("drain" | "activate" | "revoke"), [node_id]) => {
+                    AdminCommand::NodeChange {
+                        node_id: node_id.to_string(),
+                        action: action.to_string(),
+                    }
+                }
+                ("route", "assign", [machine_id, node_id]) => AdminCommand::RouteAssign {
+                    machine_id: machine_id.to_string(),
+                    node_id: node_id.to_string(),
+                },
+                ("route", "show", [machine_id]) => AdminCommand::RouteShow {
+                    machine_id: machine_id.to_string(),
+                },
+                ("route", "list", []) => AdminCommand::RouteList,
+                _ => return Err(ADMIN_USAGE.into()),
+            };
+            Ok(RelayCliAction::Admin(command, options))
+        }
+        _ => parse_args_with(args, env).map(RelayCliAction::Serve),
+    }
 }
 
 /// `<home>/.ferryx`. There is deliberately no working-directory fallback: a relay
@@ -231,30 +408,189 @@ fn default_account_data_dir() -> Option<PathBuf> {
     ferryx_home_dir().map(|dir| dir.join("account-data"))
 }
 
-/// `FERRYX_ACCOUNT_DATA_DIR`, else [`default_account_data_dir`]; exits when neither resolves.
-fn account_data_dir_or_exit() -> PathBuf {
+fn optional_account_data_dir() -> Option<PathBuf> {
     match std::env::var_os("FERRYX_ACCOUNT_DATA_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => match default_account_data_dir() {
-            Some(dir) => dir,
-            None => {
-                eprintln!(
-                    "ferryx-relay: cannot resolve the account data directory; set \
-                     FERRYX_ACCOUNT_DATA_DIR or HOME (USERPROFILE on Windows), otherwise \
-                     persistent account data would be written relative to the working directory"
-                );
-                std::process::exit(2);
-            }
-        },
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => default_account_data_dir(),
     }
 }
 
-/// `ferryx-relay bump-lease-epoch`: one write transaction on the account store, then exit.
-fn run_bump_lease_epoch(extra_args: &[String]) -> ! {
-    if let Some(arg) = extra_args.first() {
-        eprintln!("ferryx-relay: bump-lease-epoch: unrecognized argument: {arg}");
-        std::process::exit(2);
+/// `FERRYX_ACCOUNT_DATA_DIR`, else [`default_account_data_dir`]; exits when neither resolves.
+fn account_data_dir_or_exit() -> PathBuf {
+    match optional_account_data_dir() {
+        Some(dir) => dir,
+        None => {
+            eprintln!(
+                "ferryx-relay: cannot resolve the account data directory; set \
+                 FERRYX_ACCOUNT_DATA_DIR or HOME (USERPROFILE on Windows), otherwise \
+                 persistent account data would be written relative to the working directory"
+            );
+            std::process::exit(2);
+        }
     }
+}
+
+fn admin_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ADMIN_TOKEN_FILENAME)
+}
+
+fn read_non_empty_token_file(path: &Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read admin token file {}: {err}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(format!("admin token file {} is empty", path.display()));
+    }
+    Ok(trimmed)
+}
+
+/// The admin token from the environment or a token file, else the one in the data directory,
+/// which is created (owner-readable only) on first start. A standby never writes one.
+fn resolve_server_admin_auth(
+    config: &RelayConfig,
+    data_dir: &Path,
+    standby: bool,
+) -> Result<AdminAuth, String> {
+    if let Some(token) = &config.admin_token {
+        return AdminAuth::from_plaintext_token(token);
+    }
+    if let Some(path) = &config.admin_token_file {
+        return AdminAuth::from_plaintext_token(&read_non_empty_token_file(path)?);
+    }
+    let path = admin_token_path(data_dir);
+    if !path.exists() {
+        if standby {
+            return Ok(AdminAuth::unconfigured());
+        }
+        let _guard = lock_account_dir(data_dir)?;
+        if !path.exists() {
+            write_new_token_file(&path)?;
+        }
+    }
+    AdminAuth::from_plaintext_token(&read_non_empty_token_file(&path)?)
+}
+
+/// Writes through a rename, so a crash or a full disk never leaves an empty token file behind.
+fn write_new_token_file(path: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    let partial = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&partial)
+        .and_then(|mut file| {
+            writeln!(file, "{}", random_token())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&partial, path))
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+/// The data-directory token is only ever sent to a loopback control origin.
+fn resolve_cli_admin_token(
+    options: &AdminCliOptions,
+    data_dir: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(token) = &options.admin_token {
+        return Ok(token.clone());
+    }
+    if let Some(path) = &options.admin_token_file {
+        return read_non_empty_token_file(path);
+    }
+    let loopback = reqwest::Url::parse(&options.control_origin)
+        .is_ok_and(|url| url.host_str().is_some_and(is_loopback_host));
+    if let Some(path) = data_dir.filter(|_| loopback).map(admin_token_path) {
+        if path.exists() {
+            return read_non_empty_token_file(&path);
+        }
+    }
+    Err(
+        "missing admin token: set FERRYX_RELAY_ADMIN_TOKEN, pass --admin-token-file, or run on \
+         the control host with its account data directory"
+            .into(),
+    )
+}
+
+/// Sends one admin command to the running control process and returns its JSON answer.
+async fn execute_admin_command(
+    command: &AdminCommand,
+    options: &AdminCliOptions,
+    data_dir: Option<&Path>,
+) -> Result<String, (String, String)> {
+    let fail = |code: &str, message: String| (code.to_string(), message);
+    let (method, path, body) = match command {
+        AdminCommand::NodeAdd { node_id, origin } => (
+            reqwest::Method::POST,
+            vec!["nodes"],
+            Some(serde_json::json!({ "nodeId": node_id, "origin": origin })),
+        ),
+        AdminCommand::NodeList => (reqwest::Method::GET, vec!["nodes"], None),
+        AdminCommand::NodeChange { node_id, action } => {
+            (reqwest::Method::POST, vec!["nodes", node_id, action], None)
+        }
+        AdminCommand::RouteAssign {
+            machine_id,
+            node_id,
+        } => (
+            reqwest::Method::POST,
+            vec!["routes", "assign"],
+            Some(serde_json::json!({ "machineId": machine_id, "nodeId": node_id })),
+        ),
+        AdminCommand::RouteShow { machine_id } => {
+            (reqwest::Method::GET, vec!["routes", machine_id], None)
+        }
+        AdminCommand::RouteList => (reqwest::Method::GET, vec!["routes"], None),
+    };
+
+    let token = resolve_cli_admin_token(options, data_dir)
+        .map_err(|message| fail("ADMIN_TOKEN_MISSING", message))?;
+    let mut url = reqwest::Url::parse(&options.control_origin)
+        .map_err(|err| fail("INVALID_CONTROL_ORIGIN", err.to_string()))?;
+    url.path_segments_mut()
+        .map_err(|()| fail("INVALID_CONTROL_ORIGIN", "not a base URL".into()))?
+        .clear()
+        .extend(["internal", "admin", "v1"])
+        .extend(path);
+
+    let unreachable =
+        |err: reqwest::Error| fail("CONTROL_UNREACHABLE", format!("request failed: {err}"));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(unreachable)?;
+    let mut request = client.request(method, url).bearer_auth(token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.map_err(unreachable)?;
+    let status = response.status();
+    let text = response.text().await.map_err(unreachable)?;
+    let answer = serde_json::from_str::<serde_json::Value>(&text);
+
+    if !status.is_success() {
+        let field = |name: &str| {
+            answer
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get(name))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        return Err((
+            field("code").unwrap_or_else(|| format!("HTTP_{}", status.as_u16())),
+            field("message").unwrap_or_else(|| text.clone()),
+        ));
+    }
+    answer
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .map_err(|err| fail("INVALID_ADMIN_RESPONSE", err.to_string()))
+}
+
+/// `ferryx-relay bump-lease-epoch`: one write transaction on the account store, then exit.
+fn run_bump_lease_epoch() -> ! {
     let data_dir = account_data_dir_or_exit();
     match bump_supervisor_lease_epoch(&data_dir) {
         Ok(epoch) => {
@@ -319,11 +655,22 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("bump-lease-epoch") {
-        run_bump_lease_epoch(&args[1..]);
-    }
-    let config = match parse_args(&args) {
-        Ok(config) => config,
+    let config = match parse_cli_action_with(&args, |name| std::env::var(name).ok()) {
+        Ok(RelayCliAction::BumpLeaseEpoch) => run_bump_lease_epoch(),
+        Ok(RelayCliAction::Admin(command, options)) => {
+            let data_dir = optional_account_data_dir();
+            match execute_admin_command(&command, &options, data_dir.as_deref()).await {
+                Ok(out) => {
+                    println!("{out}");
+                    return;
+                }
+                Err((code, message)) => {
+                    eprintln!("ferryx-relay: {code}: {message}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(RelayCliAction::Serve(config)) => config,
         Err(err) => {
             eprintln!("ferryx-relay: {err}");
             std::process::exit(2);
@@ -360,7 +707,7 @@ async fn main() {
         }
     }
 
-    let state = RelayState::new(config.machine_tokens);
+    let state = RelayState::new(config.machine_tokens.clone());
     spawn_session_reaper(state.clone());
 
     let origin = std::env::var("FERRYX_ACCOUNT_ORIGIN")
@@ -391,6 +738,15 @@ async fn main() {
             .with_deployment_mode(config.deployment_mode)
             .with_proxy_headers(proxy_headers),
     );
+    let standby = account_state.is_read_only();
+    let admin_auth = match resolve_server_admin_auth(&config, &data_dir, standby) {
+        Ok(auth) => auth,
+        Err(err) => {
+            eprintln!("ferryx-relay: {err}");
+            std::process::exit(1);
+        }
+    };
+    let admin_state = Arc::new(AdminState::new(&data_dir, admin_auth));
 
     let account_public_key = config.account_public_key.or_else(|| {
         account_state
@@ -402,11 +758,11 @@ async fn main() {
         state.clone(),
         account_public_key,
         Some(account_state.clone()),
-    );
+    )
+    .merge(admin_router(admin_state));
 
     // A warm standby's account store is a read-only replica; the write-side sweepers start
     // after a promotion, which removes the marker and restarts the unit.
-    let standby = account_state.is_read_only();
     if standby {
         tracing::info!(
             "ferryx-relay running as a read-only warm standby: account writes are refused"
@@ -620,5 +976,194 @@ mod tests {
         ] {
             assert!(parse(args, &[]).is_err(), "{args:?} must be rejected");
         }
+    }
+
+    fn parse_cli(args: &[&str], env: &[(&str, &str)]) -> Result<RelayCliAction, String> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        parse_cli_action_with(&args, |name| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn node_and_route_cli_parser_handles_valid_and_malformed_inputs() {
+        let action = parse_cli(
+            &["node", "add", "node-1", "https://node-1.relay.ferryx.dev"],
+            &[
+                ("FERRYX_RELAY_PORT", "18787"),
+                ("FERRYX_RELAY_ADMIN_TOKEN", "tok-123"),
+            ],
+        )
+        .unwrap();
+        assert!(!format!("{action:?}").contains("tok-123"));
+        assert_eq!(
+            action,
+            RelayCliAction::Admin(
+                AdminCommand::NodeAdd {
+                    node_id: "node-1".into(),
+                    origin: "https://node-1.relay.ferryx.dev".into(),
+                },
+                AdminCliOptions {
+                    control_origin: "http://127.0.0.1:18787".into(),
+                    admin_token: Some("tok-123".into()),
+                    admin_token_file: None,
+                },
+            )
+        );
+        assert_eq!(
+            parse_cli(
+                &[
+                    "route",
+                    "assign",
+                    "m1",
+                    "node-1",
+                    "--control-origin",
+                    "https://relay.example.com",
+                    "--admin-token-file",
+                    "/run/token",
+                ],
+                &[],
+            )
+            .unwrap(),
+            RelayCliAction::Admin(
+                AdminCommand::RouteAssign {
+                    machine_id: "m1".into(),
+                    node_id: "node-1".into(),
+                },
+                AdminCliOptions {
+                    control_origin: "https://relay.example.com".into(),
+                    admin_token: None,
+                    admin_token_file: Some(PathBuf::from("/run/token")),
+                },
+            )
+        );
+
+        for bad in [
+            &["node"][..],
+            &["node", "bogus"],
+            &["node", "add"],
+            &["node", "add", "node-1"],
+            &["node", "add", "", "https://a.example"],
+            &["node", "add", "node-1", "https://a.example", "extra"],
+            &["node", "list", "extra"],
+            &["node", "drain"],
+            &["node", "activate"],
+            &["node", "revoke", ".."],
+            &["route"],
+            &["route", "bogus"],
+            &["route", "assign", "m1"],
+            &["route", "assign", "m1", "node-1", "extra"],
+            &["route", "show"],
+            &["route", "show", ""],
+            &["route", "show", "."],
+            &["route", "list", "extra"],
+            &["node", "list", "--unknown-flag"],
+            &["node", "list", "--admin-token-file"],
+            &["node", "list", "--control-origin", "http://public.example"],
+            &[
+                "node",
+                "list",
+                "--control-origin",
+                "https://relay.example.com/path",
+            ],
+            &["bump-lease-epoch", "extra"],
+        ] {
+            assert!(parse_cli(bad, &[]).is_err(), "{bad:?} must fail");
+        }
+    }
+
+    #[test]
+    fn server_admin_token_is_created_once_private_and_never_on_a_standby() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = parse(&[], &[]).unwrap();
+        let path = admin_token_path(dir.path());
+
+        resolve_server_admin_auth(&config, dir.path(), true).unwrap();
+        assert!(!path.exists(), "a standby writes nothing");
+
+        resolve_server_admin_auth(&config, dir.path(), false).unwrap();
+        let token = read_non_empty_token_file(&path).unwrap();
+        assert_eq!(token.len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let auth = resolve_server_admin_auth(&config, dir.path(), false).unwrap();
+        assert_eq!(read_non_empty_token_file(&path).unwrap(), token);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        assert!(auth.verify(&headers).is_ok());
+        assert!(AdminAuth::unconfigured().verify(&headers).is_err());
+    }
+
+    #[tokio::test]
+    async fn mounted_admin_router_handles_cli_happy_and_refusal_flows() {
+        ferryx_lib::install_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(ferryx_lib::account::mailer::FileMailer::with_dir(
+            dir.path().join("mail"),
+        ));
+        let account_state = Arc::new(ferryx_lib::account::service::AccountState::new(
+            dir.path(),
+            "http://127.0.0.1:8787",
+            mailer,
+        ));
+        let config = parse(&[], &[]).unwrap();
+        let auth = resolve_server_admin_auth(&config, dir.path(), false).unwrap();
+        let admin_state = Arc::new(AdminState::new(dir.path(), auth));
+        let app = relay_router_with_account(RelayState::new(vec![]), None, Some(account_state))
+            .merge(admin_router(admin_state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        // No token in the options: the CLI reads the control host's data directory.
+        let run = |args: &'static [&'static str]| {
+            let origin = origin.clone();
+            let data_dir = dir.path().to_path_buf();
+            async move {
+                let mut args = args.to_vec();
+                args.extend(["--control-origin", &origin]);
+                let Ok(RelayCliAction::Admin(command, options)) = parse_cli(&args, &[]) else {
+                    panic!("{args:?} must parse as an admin command");
+                };
+                execute_admin_command(&command, &options, Some(&data_dir))
+                    .await
+                    .map(|out| serde_json::from_str::<serde_json::Value>(&out).unwrap())
+            }
+        };
+
+        let added = run(&["node", "add", "node-1", "https://node-1.example.com"])
+            .await
+            .expect("node add");
+        assert_eq!(added["node"]["nodeId"], "node-1");
+        assert_eq!(added["token"].as_str().unwrap().len(), 64);
+        let listed = run(&["node", "list"]).await.unwrap();
+        assert!(listed["nodes"][0].get("token").is_none());
+
+        let assigned = run(&["route", "assign", "m1", "node-1"]).await.unwrap();
+        assert_eq!(assigned["route"]["routeEpoch"], 1);
+
+        let assign = &["route", "assign", "m1", "node-1"];
+        let unknown = run(&["route", "assign", "m1", "missing-node"]).await;
+        assert_eq!(unknown.unwrap_err().0, "NODE_UNKNOWN");
+        run(&["node", "drain", "node-1"]).await.unwrap();
+        assert_eq!(run(assign).await.unwrap_err().0, "NODE_DRAINING");
+        run(&["node", "revoke", "node-1"]).await.unwrap();
+        assert_eq!(run(assign).await.unwrap_err().0, "NODE_REVOKED");
+
+        let shown = run(&["route", "show", "m1"]).await.unwrap();
+        assert_eq!(shown["route"]["routeEpoch"], 1);
+        let unrouted = run(&["route", "show", "m2"]).await.unwrap();
+        assert_eq!(unrouted["route"]["nodeId"], "node-0");
+
+        server.abort();
     }
 }

@@ -15,6 +15,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::account::relay_routes::{reissue_routes, RouteError};
 use crate::account::store::store_sqlite::codec::{
     column_exists, supervisor_lease_from_row, table_exists, SUPERVISOR_LEASE_SELECT,
     SUPERVISOR_LEASE_SELECT_UNKEYED,
@@ -156,7 +157,8 @@ pub fn relay_epoch(conn: &Connection) -> Result<u64, LeaseError> {
     Ok(epoch.unwrap_or(0) as u64)
 }
 
-/// Advances the relay epoch by one and returns the new value. Called by a standby promotion.
+/// Advances the relay epoch by one, reissues every stored machine route in the new epoch inside
+/// the same transaction, and returns the new relay epoch. Called by a standby promotion.
 pub fn bump_relay_epoch(conn: &Connection) -> Result<u64, LeaseError> {
     let next = relay_epoch(conn)? + 1;
     conn.execute("DELETE FROM supervisor_relay_epoch", [])
@@ -166,6 +168,10 @@ pub fn bump_relay_epoch(conn: &Connection) -> Result<u64, LeaseError> {
         params![next as i64],
     )
     .map_err(sql_error("Failed to write relay epoch"))?;
+    reissue_routes(conn, crate::account::store::now_secs()).map_err(|error| match error {
+        RouteError::EpochExhausted => LeaseError::FenceExhausted,
+        other => LeaseError::Store(other.to_string()),
+    })?;
     Ok(next)
 }
 
@@ -1438,5 +1444,32 @@ mod tests {
             .expect("row kept");
         assert!(kept.released);
         assert_eq!(kept.fence, lease.fence);
+    }
+
+    #[test]
+    fn bump_relay_epoch_reissues_all_stored_routes_in_one_transaction() {
+        use crate::account::relay_routes::{
+            assign_machine_in, build_route_epoch, get_route_in, register_node_in,
+            route_epoch_relay, CONTROL_NODE_ID,
+        };
+
+        let dir = seeded();
+        register_node_in(dir.path(), "node-1", "https://node-1.example.com").unwrap();
+        let r1 = assign_machine_in(dir.path(), "m1", "node-1", T0 + 1).unwrap();
+        let r2 = assign_machine_in(dir.path(), "m2", CONTROL_NODE_ID, T0 + 2).unwrap();
+        assert_eq!(r1.route_epoch, build_route_epoch(0, 1).unwrap());
+        assert_eq!(r2.route_epoch, build_route_epoch(0, 2).unwrap());
+
+        let epoch = bump(dir.path());
+        assert_eq!(epoch, 1);
+
+        let after_1 = get_route_in(dir.path(), "m1").unwrap().unwrap();
+        let after_2 = get_route_in(dir.path(), "m2").unwrap().unwrap();
+        assert_eq!(route_epoch_relay(after_1.route_epoch), 1);
+        assert_eq!(route_epoch_relay(after_2.route_epoch), 1);
+        assert_eq!(after_1.node_id, "node-1");
+        assert_eq!(after_2.node_id, CONTROL_NODE_ID);
+        assert!(after_1.route_epoch > r1.route_epoch);
+        assert!(after_2.route_epoch > r2.route_epoch);
     }
 }

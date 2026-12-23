@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -32,6 +32,8 @@ const NO_HOLDER_REPORT_SCHEMA_VERSION: u32 = 8;
 const SUPERVISOR_BOTS_SCHEMA_VERSION: u32 = 9;
 /// Schema version written by the token claim revision migration.
 const TOKEN_CLAIM_REVISION_SCHEMA_VERSION: u32 = 10;
+/// Schema version written by the relay nodes and machine routes migration.
+const RELAY_ROUTES_SCHEMA_VERSION: u32 = 11;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -318,6 +320,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     }
     if user_version < TOKEN_CLAIM_REVISION_SCHEMA_VERSION && !read_only {
         migrate_to_v10(conn)?;
+    }
+    if user_version < RELAY_ROUTES_SCHEMA_VERSION && !read_only {
+        migrate_to_v11(conn)?;
     }
 
     Ok(())
@@ -699,6 +704,37 @@ fn migrate_to_v10(conn: &mut Connection) -> Result<(), String> {
         })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v10 token claim revision migration: {error}"))
+}
+
+fn migrate_to_v11(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|error| {
+        format!("Failed to begin v11 relay routes migration transaction: {error}")
+    })?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS relay_nodes (
+            node_id TEXT PRIMARY KEY,
+            origin TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('active', 'draining', 'down')),
+            last_heartbeat INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS machine_routes (
+            machine_id TEXT PRIMARY KEY,
+            node_id TEXT NOT NULL,
+            route_epoch INTEGER NOT NULL CHECK (route_epoch > 0),
+            updated_at INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS machine_routes_epoch ON machine_routes(route_epoch);
+        "#,
+    )
+    .map_err(|error| format!("Failed to create relay routes tables: {error}"))?;
+    tx.pragma_update(None, "user_version", RELAY_ROUTES_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {RELAY_ROUTES_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v11 relay routes migration: {error}"))
 }
 
 #[cfg(test)]
