@@ -549,7 +549,7 @@ describe("TabBar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New tab" }));
     clickMenuItem("new-browser");
-    expect(onAddBrowser).toHaveBeenCalledWith("about:blank");
+    expect(onAddBrowser).toHaveBeenCalledWith("about:blank", "default");
 
     fireEvent.pointerDown(screen.getByRole("button", { name: "Action" }), { button: 0 });
     expect(nativeWindow.startDragging).not.toHaveBeenCalled();
@@ -571,7 +571,28 @@ describe("TabBar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New tab" }));
     clickMenuItem("new-browser");
-    expect(onAddBrowser).toHaveBeenCalledWith("https://example.com/start");
+    expect(onAddBrowser).toHaveBeenCalledWith("https://example.com/start", "default");
+  });
+
+  it("explicitly passes private profileId on New Browser Tab when Private is configured as default", () => {
+    saveBrowserSettings({ defaultProfileId: "private" });
+    const onAddBrowser = vi.fn();
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        onAddBrowser={onAddBrowser}
+      />,
+    );
+
+    const plusBtn = screen.getByRole("button", { name: "New tab" });
+    expect(plusBtn).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(plusBtn);
+    clickMenuItem("new-browser");
+    expect(onAddBrowser).toHaveBeenCalledWith("about:blank", "private");
   });
 
   it("disables terminal split for browser tabs while preserving whole-tab split", () => {

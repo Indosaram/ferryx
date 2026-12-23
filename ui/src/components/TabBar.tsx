@@ -401,7 +401,7 @@ export function TabBar({
         icon: defaultProfileId === "private" ? "browser-private" : "browser",
         ...(newBrowserShortcut ? { shortcut: newBrowserShortcut } : {}),
       });
-      actions["new-browser"] = () => onAddBrowser(newBrowserTabUrl(browserSettings));
+      actions["new-browser"] = () => onAddBrowser(newBrowserTabUrl(browserSettings), defaultProfileId);
 
       if (profiles.length === 2) {
         const secondary = profiles.find((profile) => profile.id !== defaultProfileId) ?? profiles[1];
@@ -897,6 +897,7 @@ export function TabBar({
               label="New tab"
               title={newTerminalChord ? `New tab (${newTerminalChord})` : "New tab"}
               data-shortcut={offerBrowser ? "tab.newTerminal tab.newBrowser" : "tab.newTerminal"}
+              aria-haspopup="menu"
               size="sm"
               className="no-drag my-auto ml-1"
               onClick={handleNewTabClick}
