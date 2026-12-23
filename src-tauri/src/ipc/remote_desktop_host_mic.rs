@@ -132,7 +132,19 @@ pub fn run(action: MicDriverAction, resource_dir: &Path) -> Result<(), MicInstal
         ),
         MicDriverAction::Uninstall => None,
     };
-    elevated::run(action, resource_dir, package.as_deref())
+    // The default input is the owner's preference, so it is kept here rather than by the
+    // privileged step.
+    ferryx_rd_host::virtual_mic_default::keeping_default_input(
+        action == MicDriverAction::Install,
+        chosen_input_marker().as_deref(),
+        || elevated::run(action, resource_dir, package.as_deref()),
+    )
+}
+
+/// Remembers across an uninstall that the owner's default input was the virtual microphone.
+fn chosen_input_marker() -> Option<PathBuf> {
+    crate::worktree::naming::data_dir_with_env(|name| std::env::var_os(name))
+        .map(|data| data.join("rd-mic-default-input"))
 }
 
 #[cfg(target_os = "windows")]

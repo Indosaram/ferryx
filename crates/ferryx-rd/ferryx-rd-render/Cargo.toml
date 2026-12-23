@@ -14,6 +14,7 @@ cpal-output = [
     "dep:block2",
     "dep:objc2",
     "dep:objc2-av-foundation",
+    "dep:core-foundation",
 ]
 # Microphone echo cancellation, noise suppression and gain control (WebRTC AEC3), fed by the
 # playback tap. Builds libwebrtc-audio-processing from source: needs meson >= 0.63, ninja,
@@ -36,9 +37,11 @@ webrtc-audio-processing = { git = "https://github.com/Indosaram/webrtc-audio-pro
 thiserror.workspace = true
 tracing.workspace = true
 
-# Microphone permission preflight (AVCaptureDevice authorization).
+# Microphone permission preflight (AVCaptureDevice authorization), and device names and lists
+# read from CoreAudio properties.
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6", optional = true }
+core-foundation = { version = "0.10", optional = true }
 objc2 = { version = "0.6", optional = true }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"], optional = true }
 

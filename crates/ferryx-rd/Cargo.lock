@@ -1089,6 +1089,7 @@ name = "ferryx-rd-render"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "core-foundation",
  "cpal",
  "objc2",
  "objc2-av-foundation",

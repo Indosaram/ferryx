@@ -7,7 +7,9 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
 use core_foundation::number::CFNumber;
@@ -21,8 +23,9 @@ use crate::virtual_mic::{
     samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
     RING_SAMPLES,
 };
+use crate::virtual_mic_default::{AudioChange, AudioInputs};
 
-pub const MIC_UID: &str = "dev.ferryx.mic";
+pub use crate::virtual_mic_default::MIC_UID;
 pub const WRITER_UID: &str = "dev.ferryx.mic.writer";
 /// The plug-in contract version this host was built against
 /// (`FerryxMicConfig.hpp` `DriverVersion`); an older plug-in needs an update.
@@ -62,6 +65,13 @@ const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
 const DEVICE_IS_ALIVE: u32 = fourcc(b"livn");
 /// `'fxvr'`: a CFNumber holding the plug-in's `DriverVersion`.
 const VERSION_PROPERTY: u32 = fourcc(b"fxvr");
+const DEVICES: u32 = fourcc(b"dev#");
+const DEFAULT_INPUT_DEVICE: u32 = fourcc(b"dIn ");
+const SERVICE_RESTARTED: u32 = fourcc(b"srst");
+const DEVICE_UID: u32 = fourcc(b"uid ");
+
+type PropertyListener =
+    unsafe extern "C" fn(AudioObjectId, u32, *const PropertyAddress, *mut c_void) -> OsStatus;
 
 #[link(name = "CoreAudio", kind = "framework")]
 extern "C" {
@@ -90,6 +100,18 @@ extern "C" {
     fn AudioDeviceDestroyIOProcID(device: AudioObjectId, proc_id: IoProc) -> OsStatus;
     fn AudioDeviceStart(device: AudioObjectId, proc_id: Option<IoProc>) -> OsStatus;
     fn AudioDeviceStop(device: AudioObjectId, proc_id: Option<IoProc>) -> OsStatus;
+    fn AudioObjectAddPropertyListener(
+        object: AudioObjectId,
+        address: *const PropertyAddress,
+        listener: PropertyListener,
+        client_data: *mut c_void,
+    ) -> OsStatus;
+    fn AudioObjectRemovePropertyListener(
+        object: AudioObjectId,
+        address: *const PropertyAddress,
+        listener: PropertyListener,
+        client_data: *mut c_void,
+    ) -> OsStatus;
 }
 
 fn global(selector: u32) -> PropertyAddress {
@@ -178,6 +200,152 @@ pub fn probe() -> MicSinkState {
 /// The installed plug-in's contract version (`'fxvr'`), if one is loaded.
 pub fn installed_version() -> Option<u32> {
     device_for_uid(WRITER_UID).and_then(driver_version)
+}
+
+const INPUT_NOTIFICATIONS: [u32; 3] = [DEVICES, DEFAULT_INPUT_DEVICE, SERVICE_RESTARTED];
+
+/// Where the HAL's notification thread delivers. A static, not the listener's client data: a
+/// notification already in flight when the listener is removed must have nothing to dangle.
+static INPUT_CHANGES: Mutex<Option<Sender<AudioChange>>> = Mutex::new(None);
+
+unsafe extern "C" fn input_changed(
+    _object: AudioObjectId,
+    count: u32,
+    addresses: *const PropertyAddress,
+    _client_data: *mut c_void,
+) -> OsStatus {
+    // SAFETY: the HAL passes `count` addresses, valid for this call.
+    let addresses = unsafe { std::slice::from_raw_parts(addresses, count as usize) };
+    let changes = INPUT_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(changes) = changes.as_ref() {
+        for address in addresses {
+            let change = if address.selector == SERVICE_RESTARTED {
+                AudioChange::ServiceRestarted
+            } else {
+                AudioChange::Devices
+            };
+            // The receiver outlives the listeners, so this cannot fail while they are installed.
+            let _ = changes.send(change);
+        }
+    }
+    0
+}
+
+/// The HAL's inputs and their notifications, for one driver install at a time.
+pub struct HalInputs(Receiver<AudioChange>);
+
+impl HalInputs {
+    /// Starts listening; subscribe before whatever restarts the audio service.
+    pub fn subscribe() -> Result<Self, OsStatus> {
+        let (sender, receiver) = mpsc::channel();
+        *INPUT_CHANGES.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        // Dropping removes whatever was added if a later listener fails.
+        let inputs = Self(receiver);
+        for selector in INPUT_NOTIFICATIONS {
+            // SAFETY: the address is read during the call, and the listener is a plain
+            // function that uses no client data.
+            let status = unsafe {
+                AudioObjectAddPropertyListener(
+                    SYSTEM_OBJECT,
+                    &global(selector),
+                    input_changed,
+                    ptr::null_mut(),
+                )
+            };
+            if status != 0 {
+                return Err(status);
+            }
+        }
+        Ok(inputs)
+    }
+}
+
+impl Drop for HalInputs {
+    fn drop(&mut self) {
+        for selector in INPUT_NOTIFICATIONS {
+            // SAFETY: the same object, address, listener and client data as the add.
+            unsafe {
+                AudioObjectRemovePropertyListener(
+                    SYSTEM_OBJECT,
+                    &global(selector),
+                    input_changed,
+                    ptr::null_mut(),
+                );
+            }
+        }
+        INPUT_CHANGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+fn device_uid(device: AudioObjectId) -> Option<String> {
+    let mut uid: CFStringRef = ptr::null();
+    let mut size = size_of::<CFStringRef>() as u32;
+    // SAFETY: the output is one CFStringRef slot of the size passed.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device,
+            &global(DEVICE_UID),
+            0,
+            ptr::null(),
+            &mut size,
+            ptr::from_mut(&mut uid).cast(),
+        )
+    };
+    if status != 0 || uid.is_null() {
+        return None;
+    }
+    // SAFETY: the HAL hands out the UID retained for the caller.
+    Some(unsafe { CFString::wrap_under_create_rule(uid) }.to_string())
+}
+
+impl AudioInputs for HalInputs {
+    fn default_input(&self) -> Option<String> {
+        let mut device: AudioObjectId = 0;
+        let mut size = size_of::<AudioObjectId>() as u32;
+        // SAFETY: the output is a live AudioObjectID of the size passed.
+        let status = unsafe {
+            AudioObjectGetPropertyData(
+                SYSTEM_OBJECT,
+                &global(DEFAULT_INPUT_DEVICE),
+                0,
+                ptr::null(),
+                &mut size,
+                ptr::from_mut(&mut device).cast(),
+            )
+        };
+        (status == 0 && device != 0)
+            .then(|| device_uid(device))
+            .flatten()
+    }
+
+    fn has_device(&self, uid: &str) -> bool {
+        device_for_uid(uid).is_some()
+    }
+
+    fn set_default_input(&self, uid: &str) -> bool {
+        let Some(device) = device_for_uid(uid) else {
+            return false;
+        };
+        // SAFETY: the input is one AudioObjectID of the size passed.
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                SYSTEM_OBJECT,
+                &global(DEFAULT_INPUT_DEVICE),
+                0,
+                ptr::null(),
+                size_of::<AudioObjectId>() as u32,
+                ptr::from_ref(&device).cast(),
+            )
+        };
+        status == 0
+    }
+
+    fn next_change(&self, quiet: Duration) -> Option<AudioChange> {
+        self.0.recv_timeout(quiet).ok()
+    }
 }
 
 /// A started IOProc on the writer device.
