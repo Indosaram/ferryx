@@ -18,7 +18,6 @@ const goodConfig = () => ({
   relayOrigin: 'https://o.example.ts.net:8448',
   relayFront: { kind: 'tailscale-serve', publicPort: 8448, backendPort: 18448 },
   ownerEmail: 'qa@example.com',
-  structuredProvider: 'claude',
   hosts: {
     lnx: { platform: 'linux', sshDestination: 'lnx', bun: '/b/bun', checkout: '/c', binary: '/c/ferryx', cli: '/c/ferryx-cli', relay: '/c/ferryx-relay' },
     win: { platform: 'win32', sshDestination: 'win', bun: 'C:\\b\\bun.exe', checkout: 'C:\\c', binary: 'C:\\c\\ferryx.exe', cli: 'C:\\c\\ferryx-cli.exe' },
@@ -154,13 +153,12 @@ test('historyTurns reads the turns of a history page wherever the page nests the
 
 test('refusalOf reads every lane envelope and passes a success as null', () => {
   assert.equal(refusalOf({ type: 'referenceChatOk', reply: { status: 200, body: { turns: [] } } }), null);
-  assert.equal(refusalOf({ type: 'structuredChatForwardOk', hostId: 'h', status: 200, body: { parts: [] } }), null);
   assert.equal(refusalOf({ type: 'referenceChatFileOk', reply: { status: 204, body: null } }), null);
   const expired = refusalOf({ type: 'referenceChatOk', reply: { status: 410, body: { error: { code: 'TARGET_EXPIRED', message: 'gone', details: { hostId: 'h', hostLabel: 'Owner', cause: 'expired' } } } } });
   assert.equal(expired.code, 'TARGET_EXPIRED');
   assert.equal(causeOf(expired), WIRE.cause.expired);
   assert.deepEqual(refusalOf({ type: 'error', code: 'X', message: 'm' }), { status: null, code: 'X', message: 'm', details: null });
-  assert.equal(refusalOf({ type: 'structuredChatForwardOk', status: 502, body: {} }).code, 'HTTP_502');
+  assert.equal(refusalOf({ type: 'referenceChatOk', reply: { status: 502, body: {} } }).code, 'HTTP_502');
   assert.equal(causeOf(refusalOf({ type: 'referenceChatOk', reply: { status: 404, body: { error: { code: 'NOT_FOUND' } } } })), null);
   // A submit the link dropped after dispatch names its host but no cause: it may have landed.
   const dropped = refusalOf({ type: 'referenceChatOk', reply: { status: 409, body: { error: { code: WIRE.code.outcomeUnknown, message: 'm', details: { hostId: 'h', hostLabel: 'Owner' } } } } });
@@ -239,11 +237,6 @@ test('agentCommand starts this file with --agent, never the --rpc native-remote-
 });
 
 test('the wire block builds the daemon frames the product round-trips', () => {
-  // daemon/protocol.rs (rpcv/w2-t3) StructuredChatForward round-trip fixture.
-  assert.deepEqual(WIRE.request.structuredChatForward(WIRE.structuredRoute.pane('daemon-session:abc'), WIRE.structuredOp.openForPane('codex')),
-    { type: 'structuredChatForward', route: { pane: { backendSessionId: 'daemon-session:abc' } }, request: { op: 'openForPane', body: { provider: 'codex' } } });
-  assert.deepEqual(WIRE.request.structuredChatForward(WIRE.structuredRoute.host('host-1'), WIRE.structuredOp.turn('sc-1', 'hi')),
-    { type: 'structuredChatForward', route: { host: { hostId: 'host-1' } }, request: { op: 'turn', sessionId: 'sc-1', body: { text: 'hi' } } });
   assert.deepEqual(WIRE.request.referenceChatFile('daemon-session:abc', WIRE.fileOp.remove('a-1')), { type: 'referenceChatFile', sessionId: 'daemon-session:abc', op: { kind: 'remove', attachmentId: 'a-1' } });
   const stage = WIRE.fileOp.stage({ name: 'n.txt', bytes: Buffer.from('abc') });
   assert.deepEqual(stage, { kind: 'stage', params: { name: 'n.txt', mediaType: 'text/plain', sizeBytes: 3, contentBase64: 'YWJj' } });

@@ -135,6 +135,7 @@ mod tests {
             is_paired_proxy: Some(true),
             generation: None,
             stream_attachments: None,
+            target_epoch: None,
         };
 
         assert!(paired_details.is_paired_proxy_actor());
@@ -176,6 +177,7 @@ mod tests {
             is_paired_proxy: Some(false),
             generation: None,
             stream_attachments: None,
+            target_epoch: None,
         };
 
         assert!(exited_details.is_affirmative_exit());
@@ -214,6 +216,7 @@ mod tests {
             is_paired_proxy: Some(false),
             generation: None,
             stream_attachments: None,
+            target_epoch: None,
         };
 
         assert!(!live_details.matches_incarnation("incarnation-epoch-1"));

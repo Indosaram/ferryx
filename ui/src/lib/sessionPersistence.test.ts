@@ -131,6 +131,23 @@ describe("sessionPersistence v3 serialization and migration", () => {
     expect(paneLayout?.sessionIdsByLeafId[leafId]).toBe("");
   });
 
+  it("round trips a remote browser tab by its host and tab, without a terminal session", () => {
+    const state = workspaceState();
+    state.layout = layoutReducer(state.layout, {
+      type: "ADD_TAB",
+      tab: { kind: "remoteBrowser", id: "tab-rb", label: "Docs", hostId: "host-1", browserId: "browser-1", title: "Docs", sessionId: "" },
+    });
+    const saved = serializeWorkspaceState("default", "/workspace/main", state);
+    const restored = deserializeWorkspaceState("default", saved, ["backend-1", "backend-2", "backend-3"]);
+    expect(restored?.layout.tabs.find((tab) => tab.id === "tab-rb")).toMatchObject({
+      kind: "remoteBrowser", label: "Docs", hostId: "host-1", browserId: "browser-1", title: "Docs", sessionId: "",
+    });
+    const paneLayout = restored?.layout.layoutsByTabId["tab-rb"];
+    const leafId = paneLayout?.activeLeafId ?? "";
+    expect(paneLayout?.contentsByLeafId?.[leafId]).toEqual({ kind: "remoteBrowser", hostId: "host-1", browserId: "browser-1" });
+    expect(paneLayout?.sessionIdsByLeafId[leafId]).toBe("");
+  });
+
   it("round trips the mail tab without inventing a terminal session", () => {
     const state = workspaceState();
     state.layout = layoutReducer(state.layout, {
@@ -166,6 +183,21 @@ describe("sessionPersistence v3 serialization and migration", () => {
     });
     expect(restored?.sessions["sess-1"].remoteConnectionState).toBeUndefined();
     expect(restored?.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId).toEqual(state.layout.layoutsByTabId["tab-1"].sessionIdsByLeafId);
+  });
+
+  it.each([
+    ["a paired proxy with its machine's epoch", "daemon-session:proxy", "target"],
+    ["an SSH session with the serving daemon's epoch", "ssh-backend", "serving"],
+  ])("restores %s", (_label, backendSessionId, daemonEpoch) => {
+    const workspaceId = "ssh:host:project";
+    const state = workspaceState();
+    state.sessions["sess-1"] = { ...state.sessions["sess-1"], workspaceId, backendSessionId,
+      daemonEpoch: "target", lastOutputSequence: "12" };
+    const saved = serializeWorkspaceState(workspaceId, "/workspace/main", state);
+    const restored = deserializeWorkspaceState(workspaceId, saved, [
+      { sessionId: backendSessionId, worktreePath: "/workspace/main", daemonEpoch: "serving", running: true },
+    ]);
+    expect(restored?.sessions["sess-1"]).toMatchObject({ backendSessionId, daemonEpoch, lastOutputSequence: null });
   });
 
   it("restores a local pane saved asleep as process-absent, not as a reconnecting session", () => {

@@ -222,6 +222,24 @@ impl ChatBackend for GenerationChatBackend {
                 "the hosted bot changed during this delivery",
             ));
         }
+        if let ChatOp::CancelTurn {
+            thread_id,
+            request_id,
+        } = op
+        {
+            let result = ferryx_hub::supervisor_chat::cancel::cancel_turn(&thread_id, &request_id);
+            let transitioned = result.cancelled;
+            let value = serde_json::to_value(result).map_err(|error| {
+                RequestFailure::new(
+                    "INTERNAL_ERROR",
+                    format!("failed to encode cancelTurn result: {error}"),
+                )
+            })?;
+            if transitioned {
+                super::mark_changed(&value);
+            }
+            return Ok(value);
+        }
         let mutates = op.mutates();
         let memory_write = op.is_memory() && mutates;
         let value = ops::run_op(&pool, &memory, op, caller).await?;

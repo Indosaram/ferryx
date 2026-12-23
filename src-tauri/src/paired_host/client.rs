@@ -140,6 +140,16 @@ pub enum Operation {
     },
     /// Host and per-session resource sample (`resourceUsageV1`); read-only.
     Resources,
+    /// The browser tabs the paired host shares (`browserRemoteV1`); read-only.
+    BrowserSessions,
+    /// Opens a headless browser tab on the paired host (`browserHeadlessV1`).
+    BrowserOpen {
+        url: String,
+    },
+    /// Closes a headless browser tab on the paired host (`browserHeadlessV1`).
+    BrowserClose {
+        browser_id: String,
+    },
     /// One browser command on the paired host (`browserRemoteV1`). The host's browser backend
     /// validates it exactly as it validates a remote UI client: a closed command whitelist,
     /// `eval` refused because a forwarded operation never carries an approval, and every
@@ -277,7 +287,7 @@ pub enum OperationResult {
     /// A layout write whose base revision the host had already moved past.
     LayoutConflict(m::SharedLayout),
     AgentControl(serde_json::Value),
-    /// One browser command's answer from the paired host.
+    /// The paired host's answer to a browser command, tab listing or tab open.
     Browser(serde_json::Value),
     Resources(crate::daemon::resource_usage::HostResourceSnapshot),
     /// The holder's answer to a supervisor request or observation.
@@ -445,6 +455,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "SESSION_NOT_FOUND"
         | "SESSION_OWNERSHIP_CHANGED"
         | "AGENT_RESUME_UNSUPPORTED"
+        | "AGENT_LAUNCH_UNSUPPORTED"
         | "AGENT_SESSION_CONFLICT"
         | "PARENT_SESSION_MISMATCH"
         | "CONTROL_CONFLICT"
@@ -485,7 +496,15 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "DAEMON_RETIRING"
         | "HANDOVER_BUSY"
         | "SPAWN_FAILED"
-        | "STALE_SUPERVISOR_FENCE" => error.code.as_str(),
+        | "STALE_SUPERVISOR_FENCE"
+        // Browser tab refusals of the session routes (`headless_browser_refusal`).
+        | "BROWSER_NOT_FOUND"
+        | "BROWSER_UNAVAILABLE"
+        | "BROWSER_FORBIDDEN"
+        | "BROWSER_INVALID_REQUEST"
+        | "BROWSER_URL_SCHEME_DENIED"
+        | "BROWSER_ENGINE_NOT_INSTALLED"
+        | "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
         // a code of the wire shape passes; the contract's prefix rules accept any suffix.
@@ -679,6 +698,7 @@ impl Operation {
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: false,
         };
+        let close_path;
         let mut path;
         match self {
             Self::Capabilities => {
@@ -687,6 +707,34 @@ impl Operation {
             Self::Resources => {
                 path = "resources";
                 r.capability = Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+            }
+            Self::BrowserSessions => {
+                path = "browser/sessions";
+                r.capability = Some(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
+            }
+            Self::BrowserOpen { url } => {
+                path = "browser/sessions";
+                r.method = Method::POST;
+                r.capability =
+                    Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
+                // A replay would open a second tab.
+                r.idempotent = false;
+                r.body = Some(
+                    serde_json::to_vec(&serde_json::json!({ "url": url }))
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::BrowserClose { browser_id } => {
+                if !crate::remote::server::valid_socket_target(&format!(
+                    "/api/v1/browser/{browser_id}"
+                )) {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                close_path = format!("browser/sessions/{browser_id}");
+                path = &close_path;
+                r.method = Method::DELETE;
+                r.capability =
+                    Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
             }
             Self::Browser {
                 browser_id,
@@ -858,6 +906,7 @@ impl Operation {
                     m::Startup::AgentContinue { .. } => {
                         crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY
                     }
+                    m::Startup::AgentLaunch { .. } => m::SESSION_AGENT_LAUNCH_CAPABILITY,
                     // An older host would refuse the unknown key; ask it only of a host that
                     // reads it, and never drop the user's shell silently.
                     _ if request.shell.is_some() => m::SHELL_PREFERENCE_CAPABILITY,
@@ -1847,6 +1896,15 @@ pub(crate) fn map_websocket_upgrade_error(
     }
 }
 
+/// A refused upgrade carries no request id, and a body without one does not parse on the other side
+/// of the daemon socket. The code alone says what the caller needs.
+fn without_unidentified_body(mut error: ClientError) -> ClientError {
+    error.machine_error = error
+        .machine_error
+        .filter(|body| !body.request_id.is_empty());
+    error
+}
+
 /// Records a non-revoking probe outcome for one exact generation. Returns the state now
 /// recorded (`Checking` when the generation is no longer current).
 async fn record_outcome(
@@ -1886,6 +1944,12 @@ pub struct PairedExecStream {
     pub lease: CredentialLease,
 }
 
+/// A live authenticated screencast and input stream of one browser tab (`browserRemoteV1`).
+pub struct PairedBrowserStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
 /// A live authenticated generic TCP forward stream (`tcp_forward_v1`).
 pub struct PairedTcpForward {
     pub socket: super::secure_http::PairedSocket,
@@ -1904,6 +1968,9 @@ pub struct PairedDagStream {
     pub socket: super::secure_http::PairedSocket,
     pub lease: CredentialLease,
 }
+
+/// Largest browser message, the gateway's own limit: one encoded frame plus its metadata.
+pub(crate) const BROWSER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Ticket target of the machine event socket.
 pub const MACHINE_EVENTS_SOCKET_TARGET: &str = "/api/v1/events";
@@ -2090,8 +2157,8 @@ impl MachineClient {
             None => {
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                let socket = self
-                    .open_relay_socket(
+                let (socket, _) = self
+                    .open_relay_socket_with_path(
                         &host,
                         &lease,
                         &relay,
@@ -2099,6 +2166,7 @@ impl MachineClient {
                         &[],
                         REMOTE_DESKTOP_STREAM_TARGET,
                         REMOTE_DESKTOP_MAX_FRAME_BYTES,
+                        false,
                     )
                     .await?;
                 RdStreamConnection {
@@ -2460,6 +2528,49 @@ impl MachineClient {
         Ok(PairedExecStream { socket, lease })
     }
 
+    /// Opens the screencast and input socket of one browser tab on the paired host. The host
+    /// decides whether the tab is in its shared inventory; the capability round trip binds its
+    /// identity and grant before a socket exists.
+    pub async fn attach_browser(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+        browser_id: &str,
+    ) -> Result<PairedBrowserStream> {
+        let target = format!("/api/v1/browser/{browser_id}");
+        if !crate::remote::server::valid_socket_target(&target) {
+            return Err(ClientError::local("INVALID_REQUEST"));
+        }
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::Capabilities,
+            },
+            Some(crate::remote::server::BROWSER_REMOTE_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "browser", browser_id].map(str::to_owned),
+                &[],
+                &target,
+                BROWSER_MAX_FRAME_BYTES,
+            )
+            .await
+            .map_err(without_unidentified_body)?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedBrowserStream { socket, lease })
+    }
+
     pub async fn attach_tcp_forward(
         &self,
         service: &PairedHostService,
@@ -2590,7 +2701,7 @@ impl MachineClient {
     /// The paired host's `/api/v1/events` machine socket for a standby desktop's supervisor
     /// relay, over end-to-end transport only: a generation paired without the machine attach
     /// key is refused (`REPAIR_REQUIRED`) before anything is opened, never downgraded to the
-    /// plaintext relay socket [`Self::open_relay_socket`] falls back to.
+    /// plaintext relay socket [`Self::open_relay_socket_with_path`] falls back to.
     pub async fn open_supervisor_events(
         &self,
         service: &PairedHostService,
@@ -2685,9 +2796,13 @@ impl MachineClient {
         max_frame: usize,
     ) -> Result<(super::secure_http::PairedSocket, Option<u64>)> {
         let base = super::direct_client::request_base(host)?;
-        if base.direct_epoch.is_none() {
-            return self
-                .open_relay_socket(
+        // E2E-paired hosts multiplex all terminals and control sockets over one shared `FXMUX1`
+        // tunnel (including over `AttachPath::Direct`), instead of opening one raw QUIC stream
+        // per pane. Legacy hosts paired without an attach key keep the raw direct path.
+        let use_mux = lease.attach().is_some() && super::relay_mux::mux_enabled();
+        if base.direct_epoch.is_none() || use_mux {
+            let (socket, path) = self
+                .open_relay_socket_with_path(
                     host,
                     lease,
                     &base.url,
@@ -2695,9 +2810,18 @@ impl MachineClient {
                     query,
                     ticket_target,
                     max_frame,
+                    base.direct_epoch.is_some(),
                 )
-                .await
-                .map(|socket| (socket, None));
+                .await?;
+            let direct_epoch = if path == super::path_select::AttachPath::Direct {
+                super::direct_route::GLOBAL_DIRECT_ROUTES
+                    .direct_for(&host.host_id)
+                    .map(|(_, epoch)| epoch)
+                    .or(base.direct_epoch)
+            } else {
+                None
+            };
+            return Ok((socket, direct_epoch));
         }
         let first = self
             .open_socket_at(&base.url, lease, segments, query, ticket_target, max_frame)
@@ -2707,7 +2831,7 @@ impl MachineClient {
                 super::direct_client::report_direct_loss(host, epoch);
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                self.open_relay_socket(
+                self.open_relay_socket_with_path(
                     host,
                     lease,
                     &relay,
@@ -2715,20 +2839,21 @@ impl MachineClient {
                     query,
                     ticket_target,
                     max_frame,
+                    false,
                 )
                 .await
-                .map(|socket| (socket, None))
+                .map(|(socket, _)| (socket, None))
             }
             (result, epoch) => result.map(|socket| (socket, epoch)),
         }
     }
 
-    /// A relay socket: end-to-end encrypted when this generation was paired with the
+    /// A secure multiplexed socket: end-to-end encrypted when this generation was paired with the
     /// machine's attach key (the bearer travels inside the tunnel, no ticket), else the
     /// legacy plaintext relay path with a one-time `REPAIR_REQUIRED` warning. A relay that
     /// cannot allocate an encrypted session (`E2E_UNSUPPORTED`) is a hard error.
     #[allow(clippy::too_many_arguments)]
-    async fn open_relay_socket(
+    async fn open_relay_socket_with_path(
         &self,
         host: &HostView,
         lease: &CredentialLease,
@@ -2737,12 +2862,17 @@ impl MachineClient {
         query: &[(String, String)],
         ticket_target: &str,
         max_frame: usize,
-    ) -> Result<super::secure_http::PairedSocket> {
+        prefer_direct_mux: bool,
+    ) -> Result<(
+        super::secure_http::PairedSocket,
+        super::path_select::AttachPath,
+    )> {
         let Some(attach) = lease.attach() else {
             super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
             return self
                 .open_socket_at(relay, lease, segments, query, ticket_target, max_frame)
-                .await;
+                .await
+                .map(|socket| (socket, super::path_select::AttachPath::Relay));
         };
         let path = gateway_path(segments, query)?;
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -2766,7 +2896,12 @@ impl MachineClient {
         let mut cancelled = lease.cancellation();
         tokio::select! { biased;
             _ = cancelled.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
-            result = super::secure_http::open_secure_websocket(&target, &path, config) => result,
+            result = async {
+                if prefer_direct_mux {
+                    let _ = super::secure_http::promote_mux_to_direct(&target).await;
+                }
+                super::secure_http::open_secure_websocket_with_path(&target, &path, config).await
+            } => result,
         }
     }
 
@@ -2935,7 +3070,8 @@ impl MachineClient {
         // the encrypted session or refuses it. One `http_relay` call site rather than a second
         // `http_secure` one keeps this function's poll frame, which every paired operation
         // stacks on the daemon's request loop, from growing by another secure-request future.
-        if route.e2e_only || base.direct_epoch.is_none() {
+        let use_mux = lease.attach().is_some() && super::relay_mux::mux_enabled();
+        if route.e2e_only || base.direct_epoch.is_none() || use_mux {
             return self
                 .http_relay(host, base.url, lease, route, directory)
                 .await;
@@ -3888,7 +4024,10 @@ fn map_result(
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),
-        Operation::Browser { .. } => OperationResult::Browser(decode(bytes)?),
+        Operation::Browser { .. }
+        | Operation::BrowserSessions
+        | Operation::BrowserOpen { .. }
+        | Operation::BrowserClose { .. } => OperationResult::Browser(decode(bytes)?),
         Operation::SupervisorRequest { .. }
         | Operation::SupervisorObserve { .. }
         | Operation::LaneLifecycle { .. }
@@ -4283,6 +4422,26 @@ mod rd_dgram_header_tests {
             "overflows u64"
         );
         assert_eq!(rd_dgram_channel_id(&HeaderMap::new()), None);
+    }
+}
+
+#[cfg(test)]
+mod browser_attach_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_browser_upgrade_keeps_its_code_over_the_daemon_socket() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(403)
+            .body(Some(br#"{"code":"BROWSER_FORBIDDEN"}"#.to_vec()))
+            .unwrap();
+        let refused = without_unidentified_body(map_websocket_upgrade_error(
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(response)),
+            true,
+        ));
+        let wire = serde_json::to_string(&refused).unwrap();
+        let read: ClientError = serde_json::from_str(&wire).unwrap();
+        assert_eq!(read.code, "BROWSER_FORBIDDEN");
     }
 }
 

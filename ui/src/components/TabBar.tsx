@@ -73,6 +73,8 @@ type TabBarProps = {
   onMoveTabToSplit?: (tabId: string, edge: TabDropEdge) => void;
   onAdd: (shell?: string) => void;
   onAddBrowser?: (url?: string, profileId?: string) => void;
+  /** Opens the picker of browser tabs on paired machines. */
+  onAddRemoteBrowser?: () => void;
   onDuplicateBrowser?: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -178,6 +180,7 @@ export function TabBar({
   onMoveTabToSplit,
   onAdd,
   onAddBrowser,
+  onAddRemoteBrowser,
   onDuplicateBrowser,
   onAddMarkdown,
   onAddMobileEmulator,
@@ -342,6 +345,9 @@ export function TabBar({
         label: "New Browser Tab",
         shortcut: shortcutLabel("tab.newBrowser", isMac, shortcutOverrides),
       });
+      if (onAddRemoteBrowser) {
+        items.push({ kind: "item", id: "remote-browser", label: "Browser Tab on Another Machine…" });
+      }
     }
     if (onAddMarkdown) {
       items.push({
@@ -396,6 +402,7 @@ export function TabBar({
     const actions: Record<string, () => void> = {
       "new-terminal": () => onAdd(),
       "new-browser": () => onAddBrowser?.(newBrowserTabUrl(browserSettings)),
+      "remote-browser": () => onAddRemoteBrowser?.(),
       "agent-settings": () => onOpenSettings?.(),
     };
     if (isWindows) {
@@ -474,7 +481,7 @@ export function TabBar({
     }
     // Browser and remote desktop panes attach to a terminal tab only: they need a shell pane to
     // sit beside, and their own tabs already offer "move into split".
-    if (onSplitWithBrowser && canSplitTerminal) {
+    if (advancedFeatures && onSplitWithBrowser && canSplitTerminal) {
       items.push({
         kind: "submenu",
         label: "Split with browser",
@@ -667,7 +674,7 @@ export function TabBar({
       return;
     }
     void listOtherWindows().catch(() => [] as string[]).then(openWithWindows);
-  }, [browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
+  }, [advancedFeatures, browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
 
   const handleCommitRename = useCallback((tabId: string) => {
     const cancelled = renameCancelledRef.current;

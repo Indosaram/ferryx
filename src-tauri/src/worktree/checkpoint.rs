@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::git::{run_git, strip_verbatim_prefix};
 use super::model::WorktreeError;
-use crate::structured_chat::revert_files::{is_tree_oid, TempIndex};
+use super::temp_index::{is_tree_oid, TempIndex};
 
 /// Namespace every checkpoint ref lives under.
 pub const CHECKPOINT_REF_PREFIX: &str = "refs/ferryx/checkpoints/";

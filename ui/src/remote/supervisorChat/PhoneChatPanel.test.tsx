@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SupervisorChatSurfaceProps } from "../../components/supervisorChat/SupervisorChatSurface";
 import type { SyncedMemoryDrawerProps } from "../../components/supervisorChat/SyncedMemoryDrawer";
+import { createApprovalShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel } from "./PhoneChatPanel";
 import { chatInputs, fakeMachine, json, THREAD } from "./phoneChatTestUtils";
 
@@ -71,7 +72,7 @@ describe("PhoneChatPanel", () => {
     expect(screen.getByTestId("chat-surface")).toHaveAttribute("data-queue", "Laptop");
   });
 
-  it("opens memory in a sheet whose client reaches a standby's memory", async () => {
+  it("opens memory with a client that reaches a standby's memory", async () => {
     const holder = fakeMachine("mach-holder", "Studio", null);
     const standby = fakeMachine("mach-standby", "Laptop", {
       "GET /api/v1/supervisor/memories": () => json(200, { memories: [] }),
@@ -79,8 +80,7 @@ describe("PhoneChatPanel", () => {
     render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} variant="phone" />);
 
     fireEvent.click(screen.getByTestId("phone-chat-open-memory"));
-    const sheet = await screen.findByTestId("phone-chat-memory-sheet");
-    expect(within(sheet).getByTestId("memory-drawer")).toBeInTheDocument();
+    expect(await screen.findByTestId("memory-drawer")).toBeInTheDocument();
     const props = drawer.props[drawer.props.length - 1];
     expect(props.variant).toBe("mobile");
     expect(props.open).toBe(true);
@@ -115,5 +115,22 @@ describe("PhoneChatPanel", () => {
     expect(row).toHaveTextContent("Claude Code");
     expect(row).toHaveTextContent("ANTHROPIC_API_KEY set");
     expect(within(screen.getByTestId("phone-chat-harness-sheet")).queryByRole("textbox")).toBeNull();
+  });
+
+  it("hands SupervisorChatSurface the shown bot's client and the decision shelf items", () => {
+    const onAction = vi.fn();
+    const decisionItems = [createApprovalShelfItem("ap-1", "Allow command?", { onAction })];
+
+    render(
+      <PhoneChatPanel
+        chat={{ ...chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"), botId: "work" }}
+        variant="phone"
+        decisionItems={decisionItems}
+      />,
+    );
+
+    const props = lastSurface();
+    expect(props.client.botId).toBe("work");
+    expect(props.decisionItems).toEqual(decisionItems);
   });
 });

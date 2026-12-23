@@ -72,3 +72,30 @@ it("still shows an action's outcome after the switcher is remounted", async () =
   render(<BotSwitcher view={view} shownId="default" directory={fakeDirectory(view).directory} onChanged={() => undefined} here="This computer" />);
   expect(within(screen.getByTestId("bot-report")).getByText("keep Ferryx running")).toBeTruthy();
 });
+
+// A count nobody read would say "nothing waits" about a bot whose machine is out of reach.
+it("shows each bot's own counts, and none for a bot that could not be read or runs nowhere", async () => {
+  const idle = botFixture({ id: "idle", name: "Idle" });
+  const view = twoBots({ bots: [...twoBots().bots, botFixture({ id: "away", name: "Away", holder: { machineId: "gone", label: "Gone" } }), idle] });
+  const asked: string[] = [];
+  const work = async (bot: { id: string }) => {
+    asked.push(bot.id);
+    if (bot.id === "away") throw new Error("unreachable");
+    return bot.id === "work" ? { running: 2, waiting: 1 } : { running: 0, waiting: 3 };
+  };
+  render(<BotSwitcher view={view} shownId="default" directory={fakeDirectory(view, undefined, work).directory} onChanged={() => undefined} here="This computer" />);
+  expect(asked).toEqual([]);
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("supervisor-bot-switcher"));
+  });
+  const row = (id: string) => within(screen.getAllByTestId("bot-row").find((item) => item.getAttribute("data-bot") === id)!);
+  expect(row("work").getByTestId("bot-running-count")).toHaveTextContent("2 running");
+  expect(row("work").getByTestId("bot-waiting-count")).toHaveTextContent("1 waiting");
+  expect(row("default").queryByTestId("bot-running-count")).toBeNull();
+  expect(row("default").getByTestId("bot-waiting-count")).toHaveTextContent("3 waiting");
+  for (const id of ["away", "idle"]) {
+    expect(row(id).queryByTestId("bot-running-count")).toBeNull();
+    expect(row(id).queryByTestId("bot-waiting-count")).toBeNull();
+  }
+  expect(asked).not.toContain("idle");
+});

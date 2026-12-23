@@ -1516,6 +1516,7 @@ mod retired_rows_tests {
             (&trashed, "ferryx/ws/gone"),
             (&archived, "ferryx/ws/old"),
         ] {
+            let git_path = crate::worktree::git::strip_verbatim_prefix(path.to_str().unwrap());
             run_git(
                 manager.repo_root(),
                 &[
@@ -1524,7 +1525,7 @@ mod retired_rows_tests {
                     "--quiet",
                     "-b",
                     branch,
-                    path.to_str().unwrap(),
+                    git_path.as_str(),
                 ],
             )
             .unwrap();

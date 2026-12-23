@@ -187,4 +187,21 @@ describe("paired desktop operation boundary", () => {
     await expect(s.adapters[0].projects()).rejects.toMatchObject({ code: "HOST_UNAVAILABLE", retryable: true, ambiguous: true });
   });
 
+  it("reads the host's browser tabs from the bare list the browser result carries", async () => {
+    const s = setup();
+    const adapter = createPairedDaemonProjectAdapter(s.hosts[0], {
+      store: s.store,
+      isNative: () => true,
+      invoke: async (_command, { request }) => ({
+        hostId: request.hostId,
+        generation: request.generation,
+        result: request.operation.kind === "capabilities"
+          ? { kind: "capabilities", data: { ...fixture("capabilities"), capabilities: ["browserRemoteV1"], machineId: s.hosts[0].machineId } }
+          : { kind: "browser", data: [{ browserId: "tab-1", title: null, url: "https://example.com/", visible: true }] },
+      }),
+    });
+    await adapter.capabilities();
+    expect(await adapter.browserSessions()).toEqual([{ browserId: "tab-1", url: "https://example.com/", visible: true }]);
+    await expect(adapter.browserOpen("https://example.com/")).rejects.toMatchObject({ code: "UNSUPPORTED_CAPABILITY" });
+  });
 });

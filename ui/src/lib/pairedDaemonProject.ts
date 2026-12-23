@@ -4,6 +4,7 @@ import { decodeMachineJson, decodePairedProject, decodeU64, type DiscoveredRepos
 import { decodeSharedLayout, isValidSharedWorktreeKey, type SharedLayout } from "../state/layoutSync";
 import type { AgentContinueStartup } from "./tauri";
 import type { AgentProviderSession } from "./types";
+import type { BrowserSessionSummary } from "../remote/headlessBrowserApi";
 
 export interface PairedHostContext { readonly hostId: string; readonly generation: string }
 export interface WorktreeIdentity { wsId: string; slug: string }
@@ -32,7 +33,8 @@ export type PairedHostOperation =
   | { kind: "closeSession"; sessionId: string; request: CloseSessionRequest }
   | { kind: "operation"; requestId: string }
   | { kind: "layoutGet"; workspaceId: string; worktreeKey?: string; afterRevision?: string }
-  | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: string; tabs: unknown };
+  | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: string; tabs: unknown }
+  | { kind: "browserSessions" } | { kind: "browserOpen"; url: string } | { kind: "browserClose"; browserId: string };
 export interface PairedHostOperationRequest extends PairedHostContext { operation: PairedHostOperation }
 export type PairedHostInvoke = (command: "paired_host_operation", args: { request: PairedHostOperationRequest }) => Promise<unknown>;
 export class PairedOperationError extends Error {
@@ -92,7 +94,21 @@ const requiredCapability = {
   createWorktree: "managedWorktreesV1", deleteWorktree: "managedWorktreesV1", sessions: "terminalCreateV1",
   session: "terminalCreateV1", createSession: "terminalCreateV1", closeSession: "terminalCreateV1", operation: "machineWorkspaceV1",
   layoutGet: "layoutSyncV1", layoutPut: "layoutSyncV1",
+  browserSessions: "browserRemoteV1", browserOpen: "browserHeadlessV1", browserClose: "browserHeadlessV1",
 };
+function browserSession(value: unknown): BrowserSessionSummary {
+  const row = object(value);
+  if (typeof row.browserId !== "string" || !row.browserId) return invalid();
+  return {
+    browserId: row.browserId,
+    ...(typeof row.title === "string" ? { title: row.title } : {}),
+    ...(typeof row.url === "string" ? { url: row.url } : {}),
+    ...(typeof row.visible === "boolean" ? { visible: row.visible } : {}),
+  };
+}
+function browserSessions(value: unknown): BrowserSessionSummary[] {
+  return Array.isArray(value) ? value.map(browserSession) : invalid();
+}
 function safeError(value: unknown): PairedOperationError {
   try {
     const native = object(value);
@@ -155,13 +171,15 @@ export function createPairedDaemonProjectAdapter(
     if (typeof result.kind !== "string" || !acceptedKinds(operation).includes(result.kind)) return invalid();
     // Check every remote session target, including journal outcomes, before parsing/adoption.
     function provenance(value: unknown): void {
+      if (Array.isArray(value)) {
+        value.forEach(provenance);
+        return;
+      }
       if (!value || typeof value !== "object") return;
       const row = object(value);
       if ("machineId" in row && row.machineId !== host.machineId) return invalid("CROSS_HOST_RESULT");
       if ("remoteWorkspaceId" in row) remoteId(row.remoteWorkspaceId);
-      for (const child of Object.values(row)) {
-        if (Array.isArray(child)) child.forEach(provenance); else provenance(child);
-      }
+      Object.values(row).forEach(provenance);
     }
     provenance(result.data);
     if (operation.kind === "session") {
@@ -211,6 +229,12 @@ export function createPairedDaemonProjectAdapter(
     layoutPut: (workspaceId: string, baseRevision: string, tabs: unknown, worktreeKey?: string) =>
       execute({ kind: "layoutPut", workspaceId, ...(worktreeKey === undefined ? {} : { worktreeKey }), baseRevision, tabs },
         (value, kind) => layoutDocument(value, kind)),
+    /** The browser tabs this host shares right now. */
+    browserSessions: () => execute({ kind: "browserSessions" }, browserSessions),
+    /** Opens a tab in the host's own background browser. */
+    browserOpen: (url: string) => execute({ kind: "browserOpen", url }, browserSession),
+    /** Closes a tab `browserOpen` opened. */
+    browserClose: (browserId: string) => execute({ kind: "browserClose", browserId }, noContent),
   };
 }
 function noContent(value: unknown): null { if (value !== null) return invalid(); return null; }
@@ -222,6 +246,7 @@ function acceptedKinds(operation: PairedHostOperation): string[] {
   // A read never conflicts, so a conflict answer to one is a host bug worth rejecting.
   if (operation.kind === "layoutGet") return ["layout"];
   if (operation.kind === "layoutPut") return ["layout", "layoutConflict"];
+  if (operation.kind === "browserSessions" || operation.kind === "browserOpen" || operation.kind === "browserClose") return ["browser"];
   return [operation.kind];
 }
 /**

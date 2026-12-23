@@ -23,6 +23,17 @@ pub fn effective_layer_count(max_texture_array_layers: u32) -> u32 {
     ATLAS_MAX_PAGES.min(max_texture_array_layers.max(1))
 }
 
+/// Layers to allocate for a texture that shaders sample as `D2Array`. wgpu's GL backend picks the
+/// texture target from the layer count and makes a single-layer texture `TEXTURE_2D`, which an
+/// array sampler reads as black, so GL gets a spare layer that no view exposes.
+pub(super) fn array_texture_layers(device: &wgpu::Device, layers: u32) -> u32 {
+    if layers == 1 && device.adapter_info().backend == wgpu::Backend::Gl {
+        2.min(device.limits().max_texture_array_layers.max(1))
+    } else {
+        layers
+    }
+}
+
 /// Generations are unique across every atlas in the process, so a row cache that moves to a
 /// different shared atlas can never mistake that atlas's UVs for the ones it cached.
 fn next_generation() -> u64 {
@@ -325,7 +336,7 @@ impl GlyphAtlas {
             size: wgpu::Extent3d {
                 width: dimension,
                 height: dimension,
-                depth_or_array_layers: layers,
+                depth_or_array_layers: array_texture_layers(device, layers),
             },
             mip_level_count: 1,
             sample_count: 1,

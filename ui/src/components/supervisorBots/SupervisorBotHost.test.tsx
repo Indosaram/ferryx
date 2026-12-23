@@ -25,7 +25,7 @@ function sources(load: (botId: string) => Promise<PanelSnapshot>) {
       store: createSupervisorStore(botId),
       load: () => load(botId),
       subscribe: async () => () => undefined,
-      actionsFor: (input) => ({
+      actionsFor: (input: Parameters<DesktopBotSources["actionsFor"]>[0]) => ({
         answer: vi.fn(async () => ({ ok: true }) as const),
         setPaused: vi.fn(async () => ({ ok: true }) as const),
         setLanePaused: vi.fn(async () => ({ ok: true }) as const),

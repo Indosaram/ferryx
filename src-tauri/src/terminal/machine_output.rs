@@ -39,6 +39,20 @@ pub struct MachineAttachment {
     pub deferred: Option<DeferredHistory>,
 }
 
+impl MachineAttachment {
+    /// A grid viewer is sent the current screen, never history. Its replay is released before
+    /// the socket starts, so a session with a long history leaves the budget to the screen
+    /// frame and to live output instead of closing the socket on the first charge.
+    pub fn without_history(mut self) -> Self {
+        self.snapshot.value.history = Vec::new();
+        self.snapshot.value.gap = None;
+        let charged = self.snapshot._charge.num_permits();
+        drop(self.snapshot._charge.split(charged));
+        self.deferred = None;
+        self
+    }
+}
+
 /// The full cleaned replay of an attach whose replay was over budget. It ends at the same
 /// sequence as the tail sent in its place, so live output after it continues both.
 #[derive(Debug)]
@@ -460,7 +474,9 @@ mod tests {
                 .expect_err("cap exhausted"),
             MachineOutputError::Overflow
         );
-        drop(attachment.snapshot);
+        // A grid viewer gives the replay back, so its first screen fits.
+        let attachment = attachment.without_history();
+        assert!(attachment.snapshot.value.history.is_empty());
         assert_eq!(attachment.receiver.pending_bytes(), MACHINE_CONTROL_BYTES);
 
         hub.register_session("oversize");

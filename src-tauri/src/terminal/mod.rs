@@ -72,7 +72,9 @@ impl PtyError {
 }
 
 pub mod admission_store;
+pub(crate) mod continue_startup;
 pub(crate) mod foreground;
+pub mod launch_startup;
 pub mod manual_ssh;
 pub(crate) mod metrics;
 pub mod output_hub;
@@ -87,7 +89,6 @@ pub mod pty;
 pub(crate) mod qa_liveness;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub use qa_liveness::run_exact_pid_probe;
-pub(crate) mod continue_startup;
 pub mod remote;
 #[cfg(test)]
 mod remote_runtime_tests;

@@ -31,11 +31,13 @@ pub mod ipc;
 pub mod linux_file_drop;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub mod macos_file_drop;
+pub mod mcp;
 pub mod mhc_install;
 pub mod native_terminal;
 pub mod notification;
 pub mod paired_host;
 pub mod permissions;
+pub mod platform_accent;
 pub mod power;
 /// Front end of the remote desktop host, reached as `ferryx rd-host`.
 #[cfg(feature = "remote-desktop")]
@@ -43,12 +45,11 @@ pub mod rd_host;
 pub mod remote;
 #[cfg(test)]
 mod rollout_tests;
-pub mod scoped_contracts;
+pub use ferryx_foundation::scoped_contracts;
 pub mod session;
 #[cfg(all(feature = "desktop", any(target_os = "macos", test)))]
 mod shortcut_dispatch;
 pub mod ssh;
-pub mod structured_chat;
 pub mod supervisor_checkpoint;
 pub mod supervisor_final_release;
 pub mod supervisor_move;
@@ -61,7 +62,7 @@ pub(crate) mod test_support;
 pub mod theme;
 #[cfg(feature = "desktop")]
 pub mod tray;
-pub mod util;
+pub use ferryx_foundation::util;
 pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod watchdog;
@@ -91,10 +92,10 @@ use tauri::{Emitter, Manager};
 #[cfg(feature = "desktop")]
 use worktree::WorkspaceRegistry;
 
-pub mod fd_limit;
 pub use fd_limit::{
     file_descriptor_limit_target, raise_file_descriptor_limit, FILE_DESCRIPTOR_LIMIT_CAP,
 };
+pub use ferryx_foundation::fd_limit;
 
 /// Installs the process-wide rustls `CryptoProvider`.
 ///
@@ -1018,7 +1019,6 @@ fn macos_focused_browser_guest(
     manager: &browser::BrowserManager,
     event: &objc2_app_kit::NSEvent,
 ) -> Option<String> {
-    use objc2::rc::Retained;
     use objc2_app_kit::NSView;
 
     if !manager.has_guest_views() {
@@ -1027,9 +1027,18 @@ fn macos_focused_browser_guest(
     let mtm = objc2::MainThreadMarker::new()?;
     let window = event.window(mtm)?;
     let responder = window.firstResponder()?;
-    let mut view: Option<Retained<NSView>> = responder.downcast::<NSView>().ok();
+    macos_browser_guest_containing(manager, responder.downcast::<NSView>().ok())
+}
+
+/// The browser whose guest WKWebView is `view` or one of its ancestors.
+#[cfg(target_os = "macos")]
+fn macos_browser_guest_containing(
+    manager: &browser::BrowserManager,
+    view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
+) -> Option<String> {
+    let mut view = view;
     while let Some(current) = view {
-        let ptr = Retained::as_ptr(&current) as usize;
+        let ptr = objc2::rc::Retained::as_ptr(&current) as usize;
         if let Some(browser_id) = manager.browser_for_guest_view(ptr) {
             return Some(browser_id);
         }
@@ -1037,6 +1046,27 @@ fn macos_focused_browser_guest(
         view = unsafe { current.superview() };
     }
     None
+}
+
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "macos")]
+fn macos_hit_browser_guest(
+    manager: &browser::BrowserManager,
+    ns_window: &objc2_app_kit::NSWindow,
+    event: &objc2_app_kit::NSEvent,
+) -> Option<String> {
+    if !manager.has_guest_views() {
+        return None;
+    }
+    let content_view = ns_window.contentView()?;
+    // `hitTest:` takes a point in the receiver's superview coordinate space.
+    // SAFETY: the superview is retained by the returned `Retained` while it is used here.
+    let point = if let Some(superview) = unsafe { content_view.superview() } {
+        superview.convertPoint_fromView(event.locationInWindow(), None)
+    } else {
+        event.locationInWindow()
+    };
+    macos_browser_guest_containing(manager, content_view.hitTest(point))
 }
 
 /// Whether the key window's first responder (WKWebView's content view in a guest) is
@@ -1207,6 +1237,7 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         .clone();
     let paste_latch = Cell::new(NativeTerminalPasteLatch::new());
     let control_was_down = Cell::new(false);
+    let last_key_guest: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
     // TEMPORARY-DIAGNOSTIC: opt-in outside callback; no added locks or file I/O.
     let shortcut_debug = crate::ipc::debug::switch_debug_sink_enabled(
         cfg!(debug_assertions),
@@ -1334,7 +1365,9 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         // Guest-focused chords come from this native source, which page script cannot
         // synthesize (design 4.2). The main window keeps the menu_* routing below.
         if event_type == NSEventType::KeyDown {
-            if let Some(browser_id) = macos_focused_browser_guest(&browser_manager, event) {
+            let focused_guest = macos_focused_browser_guest(&browser_manager, event);
+            *last_key_guest.borrow_mut() = focused_guest.clone();
+            if let Some(browser_id) = focused_guest {
                 // IME composition in the guest: the key belongs to the input method, so hand
                 // the event to WebKit untouched (no chord, no menu routing).
                 if macos_first_responder_has_marked_text(event) {
@@ -1357,6 +1390,29 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
                         },
                     );
                     return ptr::null_mut();
+                }
+            }
+        } else if event_type == NSEventType::KeyUp {
+            // Detect keyboard focus transitions (e.g. Tab from DOM into WKWebView or out) while
+            // never re-emitting on key release inside an already-focused guest or after a chord.
+            let current_guest = macos_focused_browser_guest(&browser_manager, event);
+            let changed = *last_key_guest.borrow() != current_guest;
+            if changed {
+                *last_key_guest.borrow_mut() = current_guest.clone();
+                if let Some(window) = macos_event_app_window(&app_handle, event) {
+                    match current_guest {
+                        Some(browser_id) => {
+                            crate::ipc::browser::note_user_page_focused(
+                                &app_handle,
+                                &browser_manager,
+                                Some(window.label()),
+                                &browser_id,
+                            );
+                        }
+                        None => {
+                            browser_manager.clear_user_page_focus(Some(window.label()));
+                        }
+                    }
                 }
             }
         }
@@ -1517,11 +1573,17 @@ pub(crate) fn configure_app_window<R: tauri::Runtime>(
     #[cfg(target_os = "linux")]
     {
         let _ = window.set_focus();
+        crate::browser::bridge::linux::install_app_webview_focus_observer(window);
         if let Err(error) = crate::linux_file_drop::install(window) {
             tracing::warn!("failed to install the Linux file drop destination: {error}");
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window.set_focus();
+        crate::browser::bridge::windows::install_app_webview_focus_observer(window);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = window.set_focus();
     }
@@ -1611,6 +1673,56 @@ fn install_macos_engine_raise_monitor<R: tauri::Runtime>(app: &tauri::App<R>) {
         Some(monitor) => std::mem::forget(monitor),
         None => tracing::warn!("could not install the engine window raise monitor"),
     }
+}
+
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "macos")]
+fn install_macos_browser_focus_monitor<R: tauri::Runtime>(
+    app: &tauri::App<R>,
+) -> tauri::Result<()> {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask, NSWindow};
+    use std::ptr::NonNull;
+
+    let app_handle = app.handle().clone();
+    let browser_manager = app.state::<Arc<browser::BrowserManager>>().inner().clone();
+    let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+        let event = unsafe { event_ptr.as_ref() };
+        if let Some(window) = macos_app_window_by_number(&app_handle, event.windowNumber()) {
+            if let Ok(raw_window) = window.ns_window() {
+                if !raw_window.is_null() {
+                    let ns_window = unsafe { &*(raw_window as *const NSWindow) };
+                    if let Some(browser_id) =
+                        macos_hit_browser_guest(&browser_manager, ns_window, event)
+                    {
+                        // A mouse press is the user's own, never the echo of a programmatic focus.
+                        browser_manager.expect_user_page_focus(Some(window.label()), &browser_id);
+                        crate::ipc::browser::note_user_page_focused(
+                            &app_handle,
+                            &browser_manager,
+                            Some(window.label()),
+                            &browser_id,
+                        );
+                    } else {
+                        browser_manager.clear_user_page_focus(Some(window.label()));
+                    }
+                }
+            }
+        }
+        event_ptr.as_ptr()
+    });
+
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown,
+            &block,
+        )
+    };
+    if let Some(monitor) = monitor {
+        std::mem::forget(monitor);
+    }
+
+    Ok(())
 }
 
 #[cfg(all(target_os = "macos", feature = "native-terminal"))]
@@ -2113,8 +2225,35 @@ fn build_isolated_main_window<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::
     Ok(())
 }
 
+/// Launch options passed from `main.rs` into the desktop GUI runtime.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuiRunOptions {
+    pub demo: bool,
+}
+
+/// Tauri managed state indicating whether the current GUI process was launched with `--demo`.
+/// When `true`, session persistence writes are safe no-ops and background daemon connections are
+/// skipped so live user sessions and `session_state.json` remain untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DemoModeState(pub bool);
+
+impl DemoModeState {
+    pub fn is_demo(self) -> bool {
+        self.0
+    }
+}
+
 #[cfg(feature = "desktop")]
 pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    create_app_with_options(builder, GuiRunOptions::default())
+}
+
+#[cfg(feature = "desktop")]
+pub fn create_app_with_options<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    options: GuiRunOptions,
+) -> tauri::Builder<R> {
+    let demo_mode = options.demo;
     let daemon_client = Arc::new(DaemonClient::new());
     let bridge_daemon_client = Arc::clone(&daemon_client);
     let remote_manager = Arc::new(ipc::remote::RemoteGatewayManager::from_daemon(Arc::clone(
@@ -2188,6 +2327,19 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         );
     }
 
+    // A window closed under a label and built again takes badge writes once its page loads.
+    let builder = builder.on_page_load(|webview, payload| {
+        if payload.event() == tauri::webview::PageLoadEvent::Started
+            && window_registry::is_app_window_label(webview.label())
+        {
+            crate::ipc::notifications::observe_badge_window_event(
+                webview.app_handle(),
+                webview.label(),
+                crate::ipc::notifications::BadgeWindowEvent::Opened,
+            );
+        }
+    });
+
     let builder = builder.on_window_event(|window, event| {
         match event {
             tauri::WindowEvent::Destroyed => {
@@ -2224,6 +2376,25 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 end_macos_dialog_sheets(window);
             }
             _ => {}
+        }
+        // The backend decides the badge leader from native focus, so two windows never both lead.
+        if window_registry::is_app_window_label(window.label()) {
+            let badge_event = match event {
+                tauri::WindowEvent::Focused(focused) => Some(
+                    crate::ipc::notifications::BadgeWindowEvent::Focused(*focused),
+                ),
+                tauri::WindowEvent::Destroyed => {
+                    Some(crate::ipc::notifications::BadgeWindowEvent::Closed)
+                }
+                _ => None,
+            };
+            if let Some(badge_event) = badge_event {
+                crate::ipc::notifications::observe_badge_window_event(
+                    window.app_handle(),
+                    window.label(),
+                    badge_event,
+                );
+            }
         }
         // The GUI watchdog paces its heartbeat by window visibility and focus.
         if window_registry::is_app_window_label(window.label())
@@ -2404,6 +2575,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             }
             #[cfg(target_os = "macos")]
             install_macos_key_monitor(app)?;
+            #[cfg(target_os = "macos")]
+            install_macos_browser_focus_monitor(app)?;
             // The initial window keeps today's setup: chrome, first responder, focus and the
             // macOS file drop destination. Every later window runs the same function on creation.
             match app.get_webview_window(window_registry::PRIMARY_WINDOW_LABEL) {
@@ -2419,7 +2592,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             // platform without a tray reports `supported: false` through `cmd_tray_status`.
             let tray_status = crate::tray::install(app.handle());
             tracing::info!(?tray_status, "Tray initialized");
-            if crate::ipc::window::multi_window_enabled() {
+            if !demo_mode && crate::ipc::window::multi_window_enabled() {
                 let restore_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     match crate::ipc::window::restore_saved_windows(&restore_app).await {
@@ -2436,26 +2609,43 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             #[cfg(all(target_os = "macos", feature = "native-terminal"))]
             install_macos_terminal_focus_monitor(app)?;
             #[cfg(all(target_os = "macos", feature = "native-terminal"))]
-            install_macos_terminal_scroll_monitor(app, Arc::clone(&scroll_daemon_client))?;
+            if !demo_mode {
+                install_macos_terminal_scroll_monitor(app, Arc::clone(&scroll_daemon_client))?;
+            }
             #[cfg(all(target_os = "windows", feature = "native-terminal"))]
             install_windows_terminal_focus_monitor(app)?;
-            ipc::browser_cli::start_browser_cli_server(
-                app.handle().clone(),
-                Arc::clone(&browser_cli_manager),
-            )?;
+            if !demo_mode {
+                ipc::browser_cli::start_browser_cli_server(
+                    app.handle().clone(),
+                    Arc::clone(&browser_cli_manager),
+                )?;
+            }
             ipc::native_menu::register_menu_event_forwarder(app.handle());
             crate::browser::download::register_download_event_forwarder(app.handle());
-            ipc::browser_sync::start_sync_loop(app.handle().clone());
-            start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
-            // P10/P11: schedule the ambiguous-close and pending-create reapers
-            // for the whole app lifetime. Both run their first pass immediately
-            // so restart-time leftovers are resolved without waiting a tick.
-            tauri::async_runtime::spawn(async move {
-                ipc::terminal::start_cleanup_reaper(cleanup_reaper_client).await;
-            });
-            tauri::async_runtime::spawn(async move {
-                ipc::terminal::start_pending_create_reaper(pending_create_reaper_client).await;
-            });
+            if !demo_mode {
+                ipc::browser_sync::start_sync_loop(app.handle().clone());
+                start_remote_event_bridge(app.handle().clone(), Arc::clone(&bridge_daemon_client));
+                // P10/P11: schedule the ambiguous-close and pending-create reapers
+                // for the whole app lifetime. Both run their first pass immediately
+                // so restart-time leftovers are resolved without waiting a tick.
+                tauri::async_runtime::spawn(async move {
+                    ipc::terminal::start_cleanup_reaper(cleanup_reaper_client).await;
+                });
+                tauri::async_runtime::spawn(async move {
+                    ipc::terminal::start_pending_create_reaper(pending_create_reaper_client).await;
+                });
+            } else {
+                let _ = (
+                    bridge_daemon_client,
+                    cleanup_reaper_client,
+                    pending_create_reaper_client,
+                );
+                #[cfg(all(target_os = "macos", feature = "native-terminal"))]
+                let _ = scroll_daemon_client;
+                tracing::info!(
+                    "Demo mode active: skipping daemon bridge, reapers, and browser CLI socket"
+                );
+            }
             // Task 3 (local-split-qa): install the private QA barrier channel on
             // the GUI boot path and settle `fixture-setup` from the real
             // isolated-profile session inventory. No-op without the runner env.
@@ -2499,6 +2689,23 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 remote_mgr.set_browser_backend(Arc::clone(&in_process_backend_setup)
                     as Arc<dyn crate::remote::browser_backend::RemoteBrowserBackend>);
             }
+            let mcp_manager = if app
+                .try_state::<DemoModeState>()
+                .map(|s| s.is_demo())
+                .unwrap_or(false)
+            {
+                crate::mcp::McpManager::new(None, Arc::new(crate::mcp::UnavailableMcpBackend))
+            } else {
+                let mcp_config_path = crate::ipc::mcp::resolve_gui_mcp_config_path(app.handle());
+                let mcp_backend = Arc::new(crate::ipc::mcp::TauriMcpBackend::new(
+                    app.handle().clone(),
+                    app.state::<Arc<DaemonClient>>().inner().clone(),
+                    app.state::<WorkspaceRegistry>().inner().clone(),
+                    Arc::clone(&browser_cli_manager),
+                ));
+                crate::mcp::McpManager::new(mcp_config_path, mcp_backend)
+            };
+            app.manage(mcp_manager);
             Ok(())
         })
         // Rust-side plugins only. The frontend uses rorca's own typed commands,
@@ -2536,11 +2743,13 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 Arc::clone(&daemon_client),
             )) as Arc<dyn crate::ipc::browser::DaemonReclaimTransport>,
         )
+        .manage(DemoModeState(demo_mode))
         .manage(daemon_client)
         .manage(remote_manager)
         .manage(workspace_registry)
         .manage(ipc::worktree_disk::WorktreeDiskScans::default())
         .manage(ipc::terminal_grid::TerminalGridStreams::default())
+        .manage(ipc::paired_browser::PairedBrowserStreams::default())
         .manage(notification_audio)
         .manage(notification_activations)
         .manage(driver_broker)
@@ -2574,6 +2783,11 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     let builder = builder.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
 
     #[tauri::command]
+    fn cmd_app_is_demo_mode(state: tauri::State<'_, DemoModeState>) -> bool {
+        state.is_demo()
+    }
+
+    #[tauri::command]
     fn cmd_native_qa_enabled() -> bool {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         {
@@ -2585,6 +2799,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         }
     }
     let product_handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
+        cmd_app_is_demo_mode,
         cmd_native_qa_enabled,
         cmd_shortcuts_set_native_table,
         cmd_menu_set_table,
@@ -2609,6 +2824,12 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::summary::cmd_summary_set_enabled,
         crate::ipc::agent_history::cmd_agent_history_index_status,
         crate::ipc::agent_history::cmd_agent_history_index_rebuild,
+        crate::ipc::mcp::cmd_mcp_status,
+        crate::ipc::mcp::cmd_mcp_set_enabled,
+        crate::ipc::mcp::cmd_mcp_rotate_token,
+        crate::ipc::mcp::cmd_mcp_get_client_snippets,
+        crate::ipc::mcp::cmd_mcp_audit_list,
+        crate::ipc::mcp::cmd_mcp_audit_clear,
         crate::attribution::cmd_attribution_why,
         crate::ipc::account::cmd_account_enrollment_status,
         crate::ipc::account::cmd_account_enroll_this_machine,
@@ -2680,6 +2901,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_terminal_grid_attach,
         cmd_terminal_grid_resize,
         cmd_terminal_grid_detach,
+        cmd_paired_browser_attach,
+        cmd_paired_browser_send,
+        cmd_paired_browser_detach,
         cmd_terminal_preferences,
         cmd_terminal_apply_overrides,
         cmd_terminal_set_appearance,
@@ -2688,6 +2912,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_theme_set_environment,
         cmd_theme_clear_environment,
         cmd_theme_read_background,
+        cmd_platform_get_accent,
         cmd_native_terminal_attach,
         cmd_native_terminal_attach_viewer,
         cmd_native_terminal_detach,
@@ -2734,8 +2959,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::reference_chat::cmd_desktop_reference_chat,
         crate::ipc::reference_chat::cmd_desktop_reference_chat_file_stage,
         crate::ipc::reference_chat::cmd_desktop_reference_chat_file_remove,
-        crate::ipc::structured_chat::cmd_structured_chat,
-        crate::ipc::structured_chat::cmd_paired_structured_chat,
         cmd_project_register,
         cmd_sync_desktop_local_projects,
         cmd_project_catalog,
@@ -2808,6 +3031,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_notification_open_system_settings,
         cmd_notification_play_sound,
         cmd_notification_pick_audio,
+        cmd_notification_page_generation,
         cmd_notification_set_badge_count,
         cmd_notification_take_activations,
         cmd_permissions_get_status,
@@ -2902,6 +3126,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_browser_focus_app,
         cmd_browser_get_state,
         cmd_browser_capture_thumbnail,
+        cmd_browser_capture_still,
         cmd_browser_find,
         cmd_browser_clear_find,
         cmd_browser_media_control,
@@ -4395,6 +4620,11 @@ fn handle_run_event<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>, event: 
 #[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_options(GuiRunOptions { demo: false });
+}
+
+#[cfg(feature = "desktop")]
+pub fn run_with_options(options: GuiRunOptions) {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_max_level(tracing::Level::INFO)
@@ -4458,10 +4688,27 @@ pub fn run() {
             .expect("error while building the app's async runtime"),
     ));
     tauri::async_runtime::set(runtime.handle().clone());
-    create_app(tauri::Builder::default())
+    create_app_with_options(tauri::Builder::default(), options)
         .build(context)
         .expect("error while building tauri application")
         .run(|app_handle, event| handle_run_event(app_handle, &event));
+}
+
+#[cfg(test)]
+mod demo_mode_tests {
+    use super::{DemoModeState, GuiRunOptions};
+
+    #[test]
+    fn gui_run_options_defaults_to_non_demo() {
+        assert!(!GuiRunOptions::default().demo);
+    }
+
+    #[test]
+    fn demo_mode_state_reports_configured_flag() {
+        assert!(!DemoModeState::default().is_demo());
+        assert!(!DemoModeState(false).is_demo());
+        assert!(DemoModeState(true).is_demo());
+    }
 }
 
 /// Todo 7 regression pin: quitting the app or destroying its window never sends a request to

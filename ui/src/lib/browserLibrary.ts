@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -122,22 +122,30 @@ function safeLocalStorage(): Storage | null {
 export function useBookmarks(): { tree: BookmarkTree; error: string | null; refresh: () => void } {
   const [tree, setTree] = useState<BookmarkTree>(EMPTY_BOOKMARK_TREE);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
   const refresh = useCallback(() => {
+    const seq = ++requestSeqRef.current;
     void Promise.resolve()
       .then(() => getBookmarks())
       .then((view) => {
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
         setTree(view?.tree ?? EMPTY_BOOKMARK_TREE);
         setError(view?.recovery ?? null);
       })
-      .catch((err: unknown) => setError(errorCode(err)));
+      .catch((err: unknown) => {
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        setError(errorCode(err));
+      });
   }, []);
   useEffect(() => {
+    mountedRef.current = true;
     let disposed = false;
     let unlisten: UnlistenFn | undefined;
     refresh();
     void Promise.resolve()
       .then(() => onBrowserLibraryChanged((kind) => {
-        if (kind === "bookmarks") refresh();
+        if (!disposed && kind === "bookmarks") refresh();
       }))
       .then((cleanup) => {
         if (disposed) cleanup?.();
@@ -145,6 +153,7 @@ export function useBookmarks(): { tree: BookmarkTree; error: string | null; refr
       })
       .catch(() => undefined);
     return () => {
+      mountedRef.current = false;
       disposed = true;
       unlisten?.();
     };
@@ -261,18 +270,25 @@ export function rankOmniboxSuggestions(query: string, sources: OmniboxSources, l
     put({ kind: "tab", browserId: tab.browserId, url: tab.url, title: tab.title, score: match * 10 + 15 });
   }
   const local = [...byUrl.values()].sort((a, b) => b.score - a.score);
-  const remote: OmniboxSuggestion[] = sources.searchSuggestions
-    .filter((text) => text.trim() && text.trim().toLowerCase() !== query.trim().toLowerCase())
-    .slice(0, 4)
-    .map((text, index) => ({
-      id: `search:${text}`,
-      kind: "search",
-      url: "",
-      title: text,
-      query: text,
-      bookmarked: false,
-      score: -index,
-    }));
+  const seenSuggestions = new Set<string>([query.trim().toLowerCase()]);
+  const uniqueSuggestions: string[] = [];
+  for (const raw of sources.searchSuggestions) {
+    const trimmed = raw.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seenSuggestions.has(key)) continue;
+    seenSuggestions.add(key);
+    uniqueSuggestions.push(trimmed);
+    if (uniqueSuggestions.length >= 4) break;
+  }
+  const remote: OmniboxSuggestion[] = uniqueSuggestions.map((text, index) => ({
+    id: `search:${text.toLowerCase()}`,
+    kind: "search",
+    url: "",
+    title: text,
+    query: text,
+    bookmarked: false,
+    score: -index,
+  }));
   const localSlots = Math.max(0, limit - Math.min(remote.length, query.trim() ? 3 : 0));
   return [...local.slice(0, localSlots), ...remote].slice(0, limit);
 }

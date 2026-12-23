@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
-  MAIN_ACTIVITY, NDK_VERSION, installAndroidExtensions, installBiometricBridge, installHapticsBridge,
+  MAIN_ACTIVITY, NDK_VERSION, GOOGLE_SERVICES_TARGET, installAndroidExtensions, installBiometricBridge, installHapticsBridge,
   installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp,
   patchAppGradle, patchAppGradleFirebaseGuard, patchBuildTask, patchColors, patchGradleProperties,
   patchGradleWrapper, patchManifestExtensions, patchManifestNetworkSecurity, patchTheme,
@@ -19,6 +19,17 @@ if (!ndkHome.includes(NDK_VERSION)) {
 }
 
 execFileSync(process.execPath, [cli, "android", "init", "--ci"], { cwd: mobile, stdio: "inherit" });
+
+// FCM push needs Firebase config: FERRYX_ANDROID_GOOGLE_SERVICES_JSON names a google-services.json to
+// copy in, or one already placed at gen/android/app/ is kept. Without it the FCM service is left out.
+const googleServices = path.join(gen, GOOGLE_SERVICES_TARGET);
+if (process.env.FERRYX_ANDROID_GOOGLE_SERVICES_JSON) {
+  copyFileSync(process.env.FERRYX_ANDROID_GOOGLE_SERVICES_JSON, googleServices);
+}
+const fcm = existsSync(googleServices);
+if (!fcm) {
+  console.warn(`WARNING: no ${GOOGLE_SERVICES_TARGET} (set FERRYX_ANDROID_GOOGLE_SERVICES_JSON); FCM push service skipped.`);
+}
 
 function patch(file, transform) {
   const target = path.join(gen, file);
@@ -44,10 +55,10 @@ installTranscriptExportBridge(mobile, gen);
 // Haptic feedback bridge (preserved from Task 7).
 installHapticsBridge(mobile, gen);
 // Native extensions (FCM E2EE push, Share receive, Android 16 Live Updates).
-installAndroidExtensions(mobile, gen);
+installAndroidExtensions(mobile, gen, { fcm });
 // Cleartext is allowed only to the loopback preview listener (debug builds also reach the dev server).
 installNetworkSecurityConfig(mobile, gen);
-patch("app/src/main/AndroidManifest.xml", s => patchManifestExtensions(patchManifestNetworkSecurity(s)));
+patch("app/src/main/AndroidManifest.xml", s => patchManifestExtensions(patchManifestNetworkSecurity(s), { fcm }));
 patch("buildSrc/src/main/java/com/ferryx/mobile/kotlin/BuildTask.kt", s => patchBuildTask(s, cli));
 
 // Committed launcher icons (mipmaps + adaptive XML + background colour) from `bun scripts/icons.mjs`.

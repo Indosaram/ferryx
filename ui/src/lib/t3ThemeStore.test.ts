@@ -4,11 +4,13 @@ import { themeColorToHex } from "./themePalettes";
 import {
   filterT3StoreThemes,
   getT3StoreThemeStatus,
+  installT3StoreThemeBackground,
   loadT3StoreCatalog,
   resetT3StoreCache,
   type T3StoreFetch,
   type T3StoreTheme,
 } from "./t3ThemeStore";
+import { _resetThemeBackgroundStoreForTest, loadThemeBackgroundUrl } from "./themeBackgroundStore";
 
 const DARK_COLORS = {
   canvas: "#181c1e",
@@ -450,12 +452,49 @@ describe("loadT3StoreCatalog", () => {
       vi.useRealTimers();
     }
   });
+  it("discovers companion wallpaper files from the repository tree and accepts v1 themes without id", async () => {
+    _resetThemeBackgroundStoreForTest();
+    const { fetchImpl } = storeFetch(
+      {
+        "living-ascii": t3File("living-ascii", { css: "[data-workspace-area='conversation'] { background: var(--theme-background-image); }" }),
+        inkgrid: { version: 1, name: "Inkgrid", appearance: "dark", colors: DARK_COLORS },
+      },
+      {
+        tree: {
+          tree: [
+            { path: "themes/living-ascii.json" },
+            { path: "themes/living-ascii.webp" },
+            { path: "themes/inkgrid.json" },
+          ],
+        },
+      },
+    );
+    const result = await loadT3StoreCatalog({ fetchImpl });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.skipped).toBe(0);
+    const ascii = result.themes.find((t) => t.id === "living-ascii")!;
+    expect(ascii.backgroundFileName).toBe("living-ascii.webp");
+    expect(ascii.backgroundUrl).toBe("https://raw.githubusercontent.com/SunkenInTime/t3-themes/main/themes/living-ascii.webp");
+    expect(result.themes.find((t) => t.id === "inkgrid")).toBeDefined();
+
+    const bgInstall = await installT3StoreThemeBackground(ascii, {
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => "image/webp" },
+        blob: async () => new Blob(["webp-bytes"], { type: "image/webp" }),
+      }),
+    });
+    expect(bgInstall).toEqual({ ok: true, installed: true });
+    expect(await loadThemeBackgroundUrl("living-ascii")).toBeTruthy();
+  });
 });
 
 describe("filterT3StoreThemes", () => {
   const themes = [
-    { id: "basalt-shore", sourcePath: "basalt-shore", name: "Basalt Shore", author: "ada", description: "Cold slate" },
-    { id: "ember-ash", sourcePath: "ember-ash-key", name: "Ember Ash", author: "bo", description: "Warm cinder" },
+    { id: "basalt-shore", sourcePath: "basalt-shore", name: "Basalt Shore", author: "ada", description: "Cold slate", base: "dark", doc: { variants: { light: {} } } },
+    { id: "ember-ash", sourcePath: "ember-ash-key", name: "Ember Ash", author: "bo", description: "Warm cinder", base: "dark", doc: {} },
   ] as unknown as T3StoreTheme[];
 
   it("matches name, author, description and id case-insensitively", () => {
@@ -464,6 +503,11 @@ describe("filterT3StoreThemes", () => {
     expect(filterT3StoreThemes(themes, "cinder").map((theme) => theme.id)).toEqual(["ember-ash"]);
     expect(filterT3StoreThemes(themes, "basalt-sh").map((theme) => theme.id)).toEqual(["basalt-shore"]);
     expect(filterT3StoreThemes(themes, "ember-ash-key").map((theme) => theme.id)).toEqual(["ember-ash"]);
+  });
+
+  it("filters by supported appearance including opposite variants", () => {
+    expect(filterT3StoreThemes(themes, "", "light").map((theme) => theme.id)).toEqual(["basalt-shore"]);
+    expect(filterT3StoreThemes(themes, "", "dark").map((theme) => theme.id)).toEqual(["basalt-shore", "ember-ash"]);
   });
 
   it("returns every theme for a blank query and nothing for a miss", () => {

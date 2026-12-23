@@ -168,13 +168,13 @@ pub mod macos {
             .any(|name| name.eq_ignore_ascii_case(requested))
     }
 
-    /// Test builds register the `tests/fixtures/fonts` Noto Sans KR variable-font Hangul subset
-    /// for this process when the machine has no Noto Sans KR installed, so Hangul rasterization
-    /// tests resolve the same variable face on every Mac (as `freetype_raster` does on Linux)
-    /// instead of whatever system Hangul font CoreText's cascade picks. An installed copy wins so
-    /// two faces never share the family name.
+    /// Test builds register all `.ttf` fixture fonts in `tests/fixtures/fonts` for this process
+    /// when a matching family is not already installed on the machine, so rasterization and cell
+    /// geometry tests resolve the same faces on every Mac (as `freetype_raster` does on Linux)
+    /// instead of falling back to system fonts. An installed copy wins so two faces never share
+    /// the family name.
     #[cfg(test)]
-    fn register_fixture_hangul_font() {
+    fn register_fixture_fonts() {
         extern "C" {
             fn CFURLCreateFromFileSystemRepresentation(
                 allocator: *const c_void,
@@ -189,38 +189,62 @@ pub mod macos {
             ) -> bool;
         }
         const K_CT_FONT_MANAGER_SCOPE_PROCESS: u32 = 1;
-        const FAMILY: &str = "Noto Sans KR";
-        const PATH: &str = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/fonts/NotoSansKR-Hangul-VF.ttf"
-        );
+        const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fonts");
         static REGISTERED: std::sync::Once = std::sync::Once::new();
         REGISTERED.call_once(|| {
-            let probe =
-                unsafe { CTFont::with_name(&CFString::from_str(FAMILY), 13.0, ptr::null()) };
-            if font_matches_requested_name(&probe, FAMILY) {
-                return;
+            let entries = std::fs::read_dir(FIXTURE_DIR)
+                .unwrap_or_else(|e| panic!("failed to read fixture font dir {FIXTURE_DIR}: {e}"));
+            let mut paths: Vec<std::path::PathBuf> = entries
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    let is_ttf = path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf"));
+                    is_ttf.then_some(path)
+                })
+                .collect();
+            paths.sort();
+            assert!(
+                !paths.is_empty(),
+                "no .ttf fixture fonts found in {FIXTURE_DIR}"
+            );
+            for path in paths {
+                let installed_family = match path.file_name().and_then(|n| n.to_str()) {
+                    Some("NotoSansKR-Hangul-VF.ttf") => Some("Noto Sans KR"),
+                    Some("MesloLGS-NF-Regular-subset.ttf") => Some("MesloLGS NF"),
+                    _ => None,
+                };
+                if let Some(family) = installed_family {
+                    let probe = unsafe {
+                        CTFont::with_name(&CFString::from_str(family), 13.0, ptr::null())
+                    };
+                    if font_matches_requested_name(&probe, family) {
+                        continue;
+                    }
+                }
+                let path_str = path.to_str().expect("fixture font path must be UTF-8");
+                // SAFETY: path_str is a valid byte buffer of the given length for the whole call.
+                let url = unsafe {
+                    CFURLCreateFromFileSystemRepresentation(
+                        ptr::null(),
+                        path_str.as_ptr(),
+                        path_str.len() as isize,
+                        false,
+                    )
+                };
+                assert!(!url.is_null(), "CFURL for the fixture font {path_str}");
+                // SAFETY: `url` is the live CFURL created above; a null error pointer is allowed.
+                let registered = unsafe {
+                    CTFontManagerRegisterFontsForURL(
+                        url,
+                        K_CT_FONT_MANAGER_SCOPE_PROCESS,
+                        ptr::null_mut(),
+                    )
+                };
+                unsafe { CFRelease(url) };
+                assert!(registered, "CoreText rejected the fixture font {path_str}");
             }
-            // SAFETY: PATH is a valid byte buffer of the given length for the whole call.
-            let url = unsafe {
-                CFURLCreateFromFileSystemRepresentation(
-                    ptr::null(),
-                    PATH.as_ptr(),
-                    PATH.len() as isize,
-                    false,
-                )
-            };
-            assert!(!url.is_null(), "CFURL for the fixture font {PATH}");
-            // SAFETY: `url` is the live CFURL created above; a null error pointer is allowed.
-            let registered = unsafe {
-                CTFontManagerRegisterFontsForURL(
-                    url,
-                    K_CT_FONT_MANAGER_SCOPE_PROCESS,
-                    ptr::null_mut(),
-                )
-            };
-            unsafe { CFRelease(url) };
-            assert!(registered, "CoreText rejected the fixture font {PATH}");
         });
     }
 
@@ -521,7 +545,7 @@ pub mod macos {
                 .collect();
 
             #[cfg(test)]
-            register_fixture_hangul_font();
+            register_fixture_fonts();
             let fs = font_size as f64;
             let (primary_name, configured_fallbacks) =
                 resolve_installed_families(&family_names, fs);

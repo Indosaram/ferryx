@@ -17,6 +17,7 @@ import {
   referenceTaskStatusWord,
   referenceTurnSkills,
 } from "./MobileChatComponents";
+import { ChatDensityProvider } from "./ChatDensityContext";
 import { MobileChatMessage } from "./MobileChatMessage";
 import {
   REFERENCE_SCROLLBACK_DISCLOSURE,
@@ -940,5 +941,48 @@ describe("native turn props as mapReferenceTurns builds them", () => {
 
     fireEvent.click(screen.getByTestId("message-copy-button"));
     expect(copySpy).toHaveBeenCalledWith("Done.");
+  });
+
+  it("matches t3code desktop prose and borderless 80% user bubble while keeping mobile classes intact", () => {
+    render(
+      <ChatDensityProvider value="desktop">
+        <MobileChatMessage id="desktop-u" role="user" content="Ship desktop parity" />
+        <MobileChatMessage id="desktop-a-plain" role="assistant" content="Plain desktop prose." />
+        <MobileChatMessage
+          id="desktop-a-rich"
+          role="assistant"
+          content=""
+          referenceParts={[{ kind: "text", text: "Rich desktop prose." }]}
+        />
+      </ChatDensityProvider>,
+    );
+
+    const desktopBubble = screen.getByTestId("user-message-bubble");
+    expect(desktopBubble.parentElement).toHaveClass("max-w-[80%]");
+    expect(desktopBubble).toHaveClass("rounded-2xl", "p-3", "text-sm", "leading-relaxed", "bg-chat-user-bubble");
+    expect(desktopBubble).not.toHaveClass("border");
+    expect(screen.getByTestId("assistant-message-body")).toHaveClass("text-sm", "leading-relaxed");
+    const richProse = screen.getByText("Rich desktop prose.").closest(".chat-markdown")!.parentElement!;
+    expect(richProse).toHaveClass("text-sm", "leading-relaxed", "text-chat-foreground");
+    cleanup();
+
+    render(
+      <>
+        <MobileChatMessage id="mobile-u" role="user" content="Ship mobile guard" />
+        <MobileChatMessage id="mobile-a-plain" role="assistant" content="Plain mobile prose." />
+      </>,
+    );
+    const mobileBubble = screen.getByTestId("user-message-bubble");
+    expect(mobileBubble.parentElement).toHaveClass("max-w-[88%]");
+    expect(mobileBubble).toHaveClass(
+      "rounded-2xl",
+      "border",
+      "border-chat-border/50",
+      "px-3.5",
+      "py-2.5",
+      "text-base",
+      "leading-[1.6]",
+    );
+    expect(screen.getByTestId("assistant-message-body")).toHaveClass("text-base", "leading-[1.6]");
   });
 });

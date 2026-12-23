@@ -2499,7 +2499,9 @@ impl PtyManager {
             ));
         }
         // The child keeps running under the other daemon (the predecessor after an aborted
-        // adoption, the successor after a commit); the writer dropped below must not send it EOF.
+        // adoption, the successor after a commit); the writer dropped below must not send it EOF,
+        // and whoever watches this session end must not take it for an exit.
+        session.mark_relinquished();
         session.keep_writer_from_sending_eof();
         session.release_paused_reader();
         session.close_output();

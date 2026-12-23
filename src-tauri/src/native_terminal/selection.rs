@@ -2,6 +2,9 @@
 
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use super::error::NativeTerminalError;
 use super::guards::{SelectionGestureEventGuard, SelectionGestureGuard};
@@ -25,16 +28,16 @@ use super::sys::types::{
     GhosttyTerminalSelectionFormatOptions, GHOSTTY_FORMATTER_FORMAT_PLAIN, GHOSTTY_NO_VALUE,
     GHOSTTY_OUT_OF_SPACE, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_POINT_TAG_VIEWPORT,
     GHOSTTY_ROW_DATA_WRAP, GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
-    GHOSTTY_SELECTION_GESTURE_DATA_CLICK_COUNT, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY,
-    GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
-    GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE,
+    GHOSTTY_SELECTION_GESTURE_DATA_ANCHOR, GHOSTTY_SELECTION_GESTURE_DATA_CLICK_COUNT,
+    GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION,
+    GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE,
     GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_INTERVAL_NS,
     GHOSTTY_SELECTION_GESTURE_EVENT_OPT_TIME_NS, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_DRAG,
     GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_PRESS, GHOSTTY_SELECTION_GESTURE_EVENT_TYPE_RELEASE,
     GHOSTTY_SELECTION_ORDER_FORWARD, GHOSTTY_SUCCESS, GHOSTTY_TERMINAL_DATA_SELECTION,
     GHOSTTY_TERMINAL_OPT_SELECTION,
 };
-use super::url::url_span_at;
+use super::url::{url_span_at, WIDE_SCRIPT_CLASS};
 
 fn viewport_ref(
     handle: NonNull<GhosttyTerminalImpl>,
@@ -122,14 +125,13 @@ pub fn select_all(handle: NonNull<GhosttyTerminalImpl>) -> Result<(), NativeTerm
     install_selection(handle, &selection)
 }
 
-pub fn select_word_at(
+fn word_selection(
     handle: NonNull<GhosttyTerminalImpl>,
-    col: u16,
-    row: u16,
-) -> Result<(), NativeTerminalError> {
+    grid_ref: GhosttyGridRef,
+) -> Result<GhosttySelection, NativeTerminalError> {
     let options = GhosttyTerminalSelectWordOptions {
         size: std::mem::size_of::<GhosttyTerminalSelectWordOptions>(),
-        grid_ref: viewport_ref(handle, col, row)?,
+        grid_ref,
         boundary_codepoints: std::ptr::null(),
         boundary_codepoints_len: 0,
     };
@@ -138,6 +140,15 @@ pub fn select_word_at(
     // Invariant: options contains a fresh ref from this terminal and default boundary pointers are null with zero length.
     let result = unsafe { ghostty_terminal_select_word(handle.as_ptr(), &options, &mut selection) };
     NativeTerminalError::from_c_result(result, "ghostty_terminal_select_word")?;
+    Ok(selection)
+}
+
+pub fn select_word_at(
+    handle: NonNull<GhosttyTerminalImpl>,
+    col: u16,
+    row: u16,
+) -> Result<(), NativeTerminalError> {
+    let selection = word_selection(handle, viewport_ref(handle, col, row)?)?;
     install_selection(handle, &selection)
 }
 
@@ -436,6 +447,45 @@ fn is_wide_script(ch: char) -> bool {
     )
 }
 
+/// A file name containing wide script, optionally followed by an attached particle or
+/// sentence punctuation: `보고서_최종.txt는` captures `보고서_최종.txt`.
+static FILE_NAME_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^(.*[^./\\]\.[A-Za-z][A-Za-z0-9]{{0,9}})(?:[{WIDE_SCRIPT_CLASS}][^/\\]*|[.!?]+)?$"
+    ))
+    .expect("file name pattern is a valid regex")
+});
+
+/// Index range `[start, end)` to select inside a Ghostty word for a press on `pressed`.
+///
+/// `cells` holds the leading character of each cell; `None` is a blank cell, such as a
+/// wide glyph's spacer, which belongs to the cell before it. A file name stays whole even
+/// when it mixes scripts; anything else is cut to the same-script run.
+fn word_span(cells: &[Option<char>], pressed: usize) -> (usize, usize) {
+    let classes: Vec<Option<bool>> = cells.iter().map(|cell| cell.map(is_wide_script)).collect();
+    if classes.contains(&Some(true)) {
+        let text: String = cells.iter().flatten().collect();
+        let name_chars = FILE_NAME_PATTERN
+            .captures(&text)
+            .and_then(|captures| captures.get(1))
+            .map(|name| name.as_str().chars().count());
+        if let Some(name_chars) = name_chars {
+            let end = cells
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| cell.is_some())
+                .nth(name_chars)
+                .map_or(cells.len(), |(index, _)| index);
+            if pressed < end {
+                return (0, end);
+            }
+            let (run_start, run_end) = script_run(&classes[end..], pressed - end);
+            return (end + run_start, end + run_end);
+        }
+    }
+    script_run(&classes, pressed)
+}
+
 /// Index range `[start, end)` of the same-script run containing `pressed`.
 ///
 /// `classes` holds one entry per cell; `None` (a blank cell, such as a wide glyph's
@@ -461,9 +511,9 @@ fn script_run(classes: &[Option<bool>], pressed: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Narrow a double-click word selection to the script run under `grid_ref`, so a
-/// double click on `matrix` in `matrix부` selects only `matrix`.
-fn script_run_selection(
+/// Narrow a double-click word selection to the file name or script run under `grid_ref`,
+/// so a double click on `matrix` in `matrix부` selects only `matrix`.
+fn narrowed_word_selection(
     handle: NonNull<GhosttyTerminalImpl>,
     grid_ref: GhosttyGridRef,
     selection: &GhosttySelection,
@@ -503,7 +553,7 @@ fn script_run_selection(
 
     let cols = super::queries::query_cols(handle)?;
     let mut cells: Vec<(u16, u32)> = Vec::new();
-    let mut classes: Vec<Option<bool>> = Vec::new();
+    let mut chars: Vec<Option<char>> = Vec::new();
     for row in start.y..=end.y {
         let first_col = if row == start.y { start.x } else { 0 };
         let last_col = if row == end.y {
@@ -514,11 +564,7 @@ fn script_run_selection(
         for col in first_col..=last_col {
             let text = screen_cell_text(handle, col, row)?;
             // Blank cells read as " "; inside a word they are wide-glyph spacers.
-            classes.push(
-                text.chars()
-                    .find(|ch| !ch.is_whitespace())
-                    .map(is_wide_script),
-            );
+            chars.push(text.chars().find(|ch| !ch.is_whitespace()));
             cells.push((col, row));
         }
     }
@@ -528,7 +574,7 @@ fn script_run_selection(
     else {
         return Ok(None);
     };
-    let (run_start, run_end) = script_run(&classes, pressed_index);
+    let (run_start, run_end) = word_span(&chars, pressed_index);
     if run_start == 0 && run_end == cells.len() {
         return Ok(None);
     }
@@ -540,6 +586,70 @@ fn script_run_selection(
         end: screen_ref(handle, end_col, end_row)?,
         rectangle: false,
     }))
+}
+
+/// Selection a double click on `grid_ref` makes, or `None` on an unwritten cell.
+fn double_click_selection_at(
+    handle: NonNull<GhosttyTerminalImpl>,
+    grid_ref: GhosttyGridRef,
+) -> Result<Option<GhosttySelection>, NativeTerminalError> {
+    if let Some(url) = url_selection_at(handle, grid_ref)? {
+        return Ok(Some(url));
+    }
+    let word = match word_selection(handle, grid_ref) {
+        Err(NativeTerminalError::NoValue) => return Ok(None),
+        word => word?,
+    };
+    Ok(Some(
+        narrowed_word_selection(handle, grid_ref, &word)?.unwrap_or(word),
+    ))
+}
+
+/// Apply the double-click rules to both ends of a word drag. Ghostty recomputes plain
+/// words on every motion event, even within the pressed cell, which would undo them.
+fn double_click_drag_selection(
+    gesture: &SelectionGestureGuard,
+    handle: NonNull<GhosttyTerminalImpl>,
+    drag_ref: GhosttyGridRef,
+    dragged: &GhosttySelection,
+) -> Result<GhosttySelection, NativeTerminalError> {
+    let mut anchor_ref = GhosttyGridRef::default();
+    // SAFETY: Category: Foreign Data Extraction.
+    // Invariant: both handles are live; out pointer is writable storage of the documented GhosttyGridRef type.
+    let result = unsafe {
+        ghostty_selection_gesture_get(
+            gesture.as_ptr(),
+            handle.as_ptr(),
+            GHOSTTY_SELECTION_GESTURE_DATA_ANCHOR,
+            &mut anchor_ref as *mut GhosttyGridRef as *mut c_void,
+        )
+    };
+    NativeTerminalError::from_c_result(result, "ghostty_selection_gesture_get(Anchor)")?;
+
+    let anchor = screen_point(
+        handle,
+        &anchor_ref,
+        "ghostty_terminal_point_from_grid_ref(DragAnchor)",
+    )?;
+    let drag = screen_point(
+        handle,
+        &drag_ref,
+        "ghostty_terminal_point_from_grid_ref(DragCurrent)",
+    )?;
+    let (first, last) = if (drag.y, drag.x) < (anchor.y, anchor.x) {
+        (drag_ref, anchor_ref)
+    } else {
+        (anchor_ref, drag_ref)
+    };
+    // An end on an unwritten cell keeps the nearest word Ghostty picked for it.
+    let mut selection = *dragged;
+    if let Some(word) = double_click_selection_at(handle, first)? {
+        selection.start = word.start;
+    }
+    if let Some(word) = double_click_selection_at(handle, last)? {
+        selection.end = word.end;
+    }
+    Ok(selection)
 }
 
 /// Current click count of an active gesture (0 when inactive).
@@ -939,7 +1049,7 @@ pub fn apply_mouse_gesture(
                 let widened = if gesture_click_count(gesture, terminal)? == 2 {
                     match url_selection_at(terminal, grid_ref)? {
                         Some(url) => Some(url),
-                        None => script_run_selection(terminal, grid_ref, &selection)?,
+                        None => narrowed_word_selection(terminal, grid_ref, &selection)?,
                     }
                 } else {
                     None
@@ -1030,6 +1140,10 @@ pub fn apply_mouse_gesture(
                 )
             };
             if event_res == GHOSTTY_SUCCESS {
+                if gesture_click_count(gesture, terminal)? == 2 {
+                    selection =
+                        double_click_drag_selection(gesture, terminal, grid_ref, &selection)?;
+                }
                 install_selection(terminal, &selection)?;
             } else if event_res != GHOSTTY_NO_VALUE {
                 NativeTerminalError::from_c_result(

@@ -47,6 +47,7 @@ import {
   runAutoArchiveSweep,
   saveAutoArchiveHours,
 } from "./mahoAutoArchive";
+import { activateMahoTab } from "./mahoBrowserTabActions";
 import { MahoNowPlayingCard, formatMediaTime } from "./MahoNowPlayingCard";
 import { fitMahoSwitcher, MAHO_SWITCHER_IDLE_COMMIT_MS, MahoTabSwitcher } from "./MahoTabSwitcher";
 import { planTidyGroups, tidyDomainOf, tidyTodayTabs } from "./mahoTabTidy";
@@ -159,6 +160,15 @@ describe("MahoTabSwitcher", () => {
     expect(cards[0]).toHaveAttribute("aria-selected", "true");
     expect(cards[0]).toHaveAccessibleName("Gamma");
     expect(cards[0]).toHaveStyle({ width: "220px" });
+  });
+
+  it("shows an accessible private indicator on private tab switcher cards", () => {
+    const store = makeStore();
+    addTab(store, "tab-priv", { title: "Private", private: true });
+    store.touch("tab-priv");
+
+    renderSwitcher(store);
+    expect(screen.getByRole("img", { name: "Private tab" })).toBeInTheDocument();
   });
 
   it("fits the source card geometry before reducing the visible count", () => {
@@ -449,6 +459,62 @@ describe("auto-archive hours setting", () => {
   });
 });
 
+describe("tabs shown in one place only", () => {
+  it("moves the mini page out of its card when it is picked as a tab", () => {
+    const store = makeStore();
+    addTab(store, "tab-mini", {});
+    store.setMini("tab-mini");
+    store.touch("tab-mini");
+    expect(store.getState().miniBrowserId).toBeNull();
+    expect(store.getState().activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("tab-mini");
+  });
+
+  it("keeps the split when its second pane is activated again", async () => {
+    const store = makeStore();
+    addTab(store, "tab-main", {});
+    addTab(store, "tab-side", {});
+    store.touch("tab-main");
+    store.openSplit(DEFAULT_SPACE_ID, "tab-side");
+    await activateMahoTab(store, "tab-side");
+    const state = store.getState();
+    expect(state.activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("tab-main");
+    expect(state.splitSecondaryBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+    expect(state.focusedBrowserIdBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+  });
+
+  it("keeps the split when the switcher picks its second pane", () => {
+    const store = makeStore();
+    addTab(store, "tab-main", {});
+    addTab(store, "tab-side", {});
+    store.touch("tab-side");
+    store.touch("tab-main");
+    store.openSplit(DEFAULT_SPACE_ID, "tab-side");
+    const tabs = selectMruTabs(store.getState());
+    render(<MahoTabSwitcher open tabs={tabs} selectedIndex={tabs.findIndex((tab) => tab.browserId === "tab-side")}
+      onSelect={(browserId) => store.focusSplitPane(browserId)} onClose={vi.fn()} store={store} />);
+    fireEvent.keyUp(window, { key: "Control" });
+    const state = store.getState();
+    expect(state.focusedBrowserIdBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+    expect(state.activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("tab-main");
+    expect(state.splitSecondaryBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+  });
+
+  it("leaves the other split pane showing when the main tab moves to another Space", () => {
+    const store = makeStore();
+    addTab(store, "tab-main", {});
+    addTab(store, "tab-side", {});
+    store.touch("tab-main");
+    store.openSplit(DEFAULT_SPACE_ID, "tab-side");
+    const created = store.createSpace({ name: "Other" });
+    if (!created.ok) throw new Error("space not created");
+    expect(store.moveTab("tab-main", { spaceId: created.value.id }).ok).toBe(true);
+    const state = store.getState();
+    expect(state.activeBrowserIdBySpace[DEFAULT_SPACE_ID]).toBe("tab-side");
+    expect(state.splitSecondaryBySpace?.[DEFAULT_SPACE_ID]).toBeNull();
+    expect(state.focusedBrowserIdBySpace?.[DEFAULT_SPACE_ID]).toBe("tab-side");
+  });
+});
+
 describe("runAutoArchiveSweep", () => {
   it("archives Today tabs idle for more than 12 hours, using the injected clock", () => {
     const store = makeStore();
@@ -495,6 +561,19 @@ describe("runAutoArchiveSweep", () => {
     expect(store.getState().tabs["tab-pinned"]).toBeDefined();
     expect(store.getState().tabs["tab-agent"]).toBeDefined();
     expect(store.getState().tabs["tab-active"]).toBeDefined();
+  });
+
+  it("keeps the second split pane while it is shown and for the idle time after the split closes", () => {
+    const store = makeStore();
+    addTab(store, "tab-main", { lastActiveAt: T0 });
+    addTab(store, "tab-side", { lastActiveAt: T0 - 48 * HOUR });
+    store.touch("tab-main");
+    expect(store.openSplit(DEFAULT_SPACE_ID, "tab-side")).toBe("tab-side");
+    expect(runAutoArchiveSweep(store, { now: () => T0 }).archivedCount).toBe(0);
+
+    store.closeSplit();
+    const closedAt = store.getState().tabs["tab-side"].lastActiveAt;
+    expect(runAutoArchiveSweep(store, { now: () => closedAt + HOUR }).archivedIds).not.toContain("tab-side");
   });
 
   it("never archives the Mini Pane tab or a private tab", () => {

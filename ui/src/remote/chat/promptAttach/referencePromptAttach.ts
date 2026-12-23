@@ -17,7 +17,7 @@
  * The store holds only state and the refusal rules; the card drives the upload calls.
  *
  * Limits: as many files per answer set as the server stages in one turn
- * (`ATTACHMENT_MAX_FILES_PER_TURN` in `src-tauri/src/scoped_contracts.rs`, enforced per
+ * (`ATTACHMENT_MAX_FILES_PER_TURN` in `crates/ferryx-foundation/src/scoped_contracts.rs`, enforced per
  * target by `reference_file_bounds_check`), per-file and answer-set byte budgets identical
  * to the composer's staged files (`REFERENCE_FILE_LIMITS`), and only media types the
  * composer accepts (`referenceMediaTypeFor`).
@@ -33,7 +33,7 @@ import type { ReferenceFileReceipt } from "../referenceTypes";
 /**
  * How many files one answer set may carry: the server's per-turn cap, read from the same
  * frozen constant the composer's staged files use (`ATTACHMENT_MAX_FILES_PER_TURN`,
- * `src-tauri/src/scoped_contracts.rs`), which `reference_file_bounds_check` enforces when
+ * `crates/ferryx-foundation/src/scoped_contracts.rs`), which `reference_file_bounds_check` enforces when
  * the files are staged. A larger number here would accept files the server then refuses,
  * so it is that constant and not a copy of its value.
  */

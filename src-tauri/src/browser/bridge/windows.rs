@@ -66,8 +66,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
-    ExecuteScriptCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    ExecuteScriptCompletedHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler,
     ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PWSTR};
@@ -519,6 +520,7 @@ fn leak_probe(core: &ICoreWebView2, done: Done<ProbeOutcome>) {
 #[derive(Clone)]
 struct Installed {
     label: String,
+    window_label: String,
     ctx: BridgeInstallCtx,
 }
 
@@ -1308,8 +1310,13 @@ fn install_on_ui_thread<R: tauri::Runtime>(
     if let Err(error) = register_navigation_observers(&core, &app, &installed.ctx) {
         tracing::warn!(browser_id = %browser_id, %error, "navigation observer registration failed; load errors stay generic");
     }
-    if let Err(error) = register_accelerators(&controller, app, browser_id.clone()) {
+    if let Err(error) = register_accelerators(&controller, app.clone(), browser_id.clone()) {
         tracing::warn!(browser_id = %browser_id, %error, "AcceleratorKeyPressed registration failed");
+    }
+    if let Err(error) =
+        register_focus_observers(&controller, app, &installed.ctx, &installed.window_label)
+    {
+        tracing::warn!(browser_id = %browser_id, %error, "GotFocus/LostFocus registration failed");
     }
     if let Err(error) = register_user_initiated_observers(&core, &installed.ctx) {
         tracing::warn!(browser_id = %browser_id, %error, "IsUserInitiated observer registration failed");
@@ -1322,15 +1329,69 @@ fn install_on_ui_thread<R: tauri::Runtime>(
     start_cdp_chain(core, installed);
 }
 
+fn register_focus_observers<R: tauri::Runtime>(
+    controller: &ICoreWebView2Controller,
+    app: tauri::AppHandle<R>,
+    ctx: &BridgeInstallCtx,
+    window_label: &str,
+) -> webview2_com::Result<()> {
+    let got_manager = Arc::clone(&ctx.manager);
+    let got_id = ctx.browser_id.clone();
+    let got_window = window_label.to_string();
+    let got_focus = FocusChangedEventHandler::create(Box::new(move |_, _| {
+        crate::ipc::browser::note_user_page_focused(&app, &got_manager, Some(&got_window), &got_id);
+        Ok(())
+    }));
+    let mut got_token = 0i64;
+    unsafe { controller.add_GotFocus(&got_focus, &mut got_token) }?;
+
+    let lost_manager = Arc::clone(&ctx.manager);
+    let lost_id = ctx.browser_id.clone();
+    let lost_window = window_label.to_string();
+    let lost_focus = FocusChangedEventHandler::create(Box::new(move |_, _| {
+        lost_manager.clear_user_page_focus_if(Some(&lost_window), &lost_id);
+        Ok(())
+    }));
+    let mut lost_token = 0i64;
+    unsafe { controller.add_LostFocus(&lost_focus, &mut lost_token) }?;
+    Ok(())
+}
+
+/// Clears the window's tracked focused page when the Ferryx app webview takes focus back from a
+/// guest or Chromium pane, so clicking back into that same page emits `browser_page_focused`.
+pub(crate) fn install_app_webview_focus_observer<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) {
+    let app = window.app_handle().clone();
+    let window_label = window.label().to_string();
+    if let Err(error) = window.with_webview(move |platform| {
+        let controller = platform.controller();
+        let handler = FocusChangedEventHandler::create(Box::new(move |_, _| {
+            if let Some(manager) = app.try_state::<Arc<BrowserManager>>() {
+                manager.clear_user_page_focus(Some(&window_label));
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        if let Err(error) = unsafe { controller.add_GotFocus(&handler, &mut token) } {
+            tracing::warn!(%error, "app webview GotFocus registration failed");
+        }
+    }) {
+        tracing::warn!(%error, "could not attach app webview focus observer on Windows");
+    }
+}
+
 /// See the module docs: returns Unavailable now and upgrades asynchronously.
 pub(crate) fn install<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     ctx: &BridgeInstallCtx,
 ) -> TrustedBridgeKind {
     let label = webview.label().to_string();
+    let window_label = webview.window().label().to_string();
     WORLDS.lock().insert(label.clone(), WorldState::default());
     let installed = Installed {
         label: label.clone(),
+        window_label,
         ctx: ctx.clone(),
     };
     let app = webview.app_handle().clone();

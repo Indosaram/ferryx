@@ -4,7 +4,7 @@
 //! (`client`).
 //!
 //! Nothing here persists keys or talks to a desktop store. The desktop app keeps its on-disk
-//! identity and locking in `src-tauri/src/remote/attach_identity.rs`; the mobile companion keeps
+//! identity and locking in `crates/ferryx-foundation/src/attach_identity.rs`; the mobile companion keeps
 //! its own app-private storage in `mobile/src-tauri/src/attach_bridge.rs`.
 
 pub mod client;

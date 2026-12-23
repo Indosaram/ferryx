@@ -205,6 +205,7 @@ def main():
         raise SystemExit(probe())
     server = Server(("127.0.0.1", PORT), Handler)
     threading.Thread(target=reader, args=(server,), daemon=True).start()
+    send({"t": "ready", "port": PORT})
     sys.stderr.write("model-bridge: listening on 127.0.0.1:%d\n" % PORT)
     sys.stderr.flush()
     try:

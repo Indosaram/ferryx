@@ -2,8 +2,10 @@ import { isDesktopShell as selectDesktopShell } from "./clientRuntime";
 import {
   APPEARANCE_SETTINGS_EVENT,
   applyAppearanceSettings,
+  applyResolvedSystemAccent,
   applyThemeBackgroundUrl,
   getPublishedEnvironmentThemes,
+  getThemeDraftPreview,
   loadAppearanceSettings,
   prefersLightColorScheme,
   resolveActiveTerminalPalette,
@@ -18,7 +20,9 @@ import {
   type AppearanceTheme,
   type PublishedEnvironmentTheme,
 } from "./appearanceSettings";
+import { type ThemeMode } from "./contrastAudit";
 import {
+  getPlatformAccent,
   listEnvironmentThemes,
   readEnvironmentThemeBackground,
   setTerminalAppearance,
@@ -27,6 +31,12 @@ import {
 import { setBrowserAppearance } from "./browserTauri";
 import { themeColorToHex } from "./themePalettes";
 import { parseAnyThemeImport } from "./vscodeThemeImport";
+import {
+  getThemeBackgroundStoreVersion,
+  hasCachedThemeBackground,
+  loadThemeBackgroundUrl,
+  subscribeThemeBackgrounds,
+} from "./themeBackgroundStore";
 
 import { isPrimaryWindow } from "./windowIdentity";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
@@ -51,6 +61,8 @@ let lastAppliedEnvRevision: number | null = null;
 let lastBackgroundKey: string | null | undefined;
 let browserPushRequest = 0;
 let lastPushedBrowserAppearanceKey: string | null = null;
+let systemAccentRequest = 0;
+let lastSystemAccentHex: string | null = null;
 let uninstallListeners: (() => void) | null = null;
 
 export function _resetSettingsRuntimeBridgeForTest() {
@@ -71,6 +83,8 @@ export function _resetSettingsRuntimeBridgeForTest() {
   lastBackgroundKey = undefined;
   browserPushRequest = 0;
   lastPushedBrowserAppearanceKey = null;
+  systemAccentRequest++;
+  lastSystemAccentHex = null;
 }
 
 function isDesktopShell() {
@@ -153,16 +167,49 @@ function pushBrowserAppearance(settings: AppearanceSettingsState) {
 }
 
 function syncThemeBackground(settings: AppearanceSettingsState) {
+  const preview = getThemeDraftPreview();
+  if (preview) {
+    backgroundRequest++;
+    lastBackgroundKey = `preview:${preview.doc.id}:${preview.backgroundUrl ?? ""}`;
+    applyThemeBackgroundUrl(preview.backgroundUrl);
+    return;
+  }
   const { doc } = resolveActiveThemeChoice(settings);
-  const isSavedOverride = Boolean(doc && settings.customThemes.some((t) => t.id === doc.id));
-  const published =
-    doc && !isSavedOverride
-      ? getPublishedEnvironmentThemes().find((item) => item.doc.id === doc.id && item.hasBackground)
-      : undefined;
-  const key = published ? `${published.doc.id}:${published.backgroundRevision ?? ""}` : null;
+  if (!doc) {
+    if (lastBackgroundKey !== null) {
+      backgroundRequest++;
+      lastBackgroundKey = null;
+      applyThemeBackgroundUrl(null);
+    }
+    return;
+  }
+  const isSavedOverride = settings.customThemes.some((t) => t.id === doc.id);
+  const published = !isSavedOverride
+    ? getPublishedEnvironmentThemes().find((item) => item.doc.id === doc.id && item.hasBackground)
+    : undefined;
+  const hasLocalBg = hasCachedThemeBackground(doc.id);
+  const storeVer = getThemeBackgroundStoreVersion();
+  const key = `${doc.id}:store=${storeVer}:pub=${published?.backgroundRevision ?? ""}`;
   if (key === lastBackgroundKey) return;
   const request = ++backgroundRequest;
   lastBackgroundKey = key;
+
+  if (hasLocalBg || isSavedOverride) {
+    void loadThemeBackgroundUrl(doc.id).then(
+      (localUrl) => {
+        if (request !== backgroundRequest) return;
+        applyThemeBackgroundUrl(localUrl);
+      },
+      () => {
+        if (request === backgroundRequest) {
+          lastBackgroundKey = null;
+          applyThemeBackgroundUrl(null);
+        }
+      },
+    );
+    return;
+  }
+
   if (!published || !isDesktopShell() || typeof readEnvironmentThemeBackground !== "function") {
     applyThemeBackgroundUrl(null);
     return;
@@ -260,9 +307,48 @@ function refreshEnvironmentThemes() {
   );
 }
 
+function resolveThemeMode(): ThemeMode {
+  const theme = document.documentElement.dataset.theme;
+  if (theme === "light" || theme === "dark" || theme === "charcoal") return theme;
+  return "charcoal";
+}
+
+function syncSystemAccent(settings: AppearanceSettingsState) {
+  if (settings.syncSystemAccent !== true) {
+    systemAccentRequest++;
+    lastSystemAccentHex = null;
+    applyResolvedSystemAccent(null, resolveThemeMode());
+    return;
+  }
+  const mode = resolveThemeMode();
+  if (lastSystemAccentHex) {
+    applyResolvedSystemAccent(lastSystemAccentHex, mode);
+  }
+  if (!isDesktopShell() || typeof getPlatformAccent !== "function") {
+    applyResolvedSystemAccent(null, mode);
+    return;
+  }
+  const request = ++systemAccentRequest;
+  void Promise.resolve(getPlatformAccent()).then(
+    (accent) => {
+      if (!installed || request !== systemAccentRequest) return;
+      if (loadAppearanceSettings().syncSystemAccent !== true) return;
+      lastSystemAccentHex = accent?.hex ?? null;
+      applyResolvedSystemAccent(lastSystemAccentHex, resolveThemeMode());
+    },
+    (error: unknown) => {
+      if (!installed || request !== systemAccentRequest) return;
+      lastSystemAccentHex = null;
+      applyResolvedSystemAccent(null, resolveThemeMode());
+      console.warn("Ferryx could not read the OS accent color", error);
+    },
+  );
+}
+
 function coordinate(settings: AppearanceSettingsState) {
   runtimeGeneration++;
   applyAppearanceSettings(settings);
+  syncSystemAccent(settings);
   pushTerminalAppearance(settings);
   pushBrowserAppearance(settings);
   syncThemeBackground(settings);
@@ -288,21 +374,28 @@ export function installSettingsRuntimeBridge() {
     coordinate(current);
   };
   const unsubscribePreview = subscribeThemeDraftPreview(() => coordinate(loadAppearanceSettings()));
+  const unsubscribeBackgrounds = subscribeThemeBackgrounds(() => syncThemeBackground(loadAppearanceSettings()));
   const handleStorage = (event: StorageEvent) => {
     if (event.key === null || event.key === APPEARANCE_SETTINGS_STORAGE_KEY) coordinate(loadAppearanceSettings());
   };
+  const handleFocus = () => {
+    refreshEnvironmentThemes();
+    const settings = loadAppearanceSettings();
+    if (settings.syncSystemAccent === true) syncSystemAccent(settings);
+  };
   const handleVisibility = () => {
-    if (document.visibilityState === "visible") refreshEnvironmentThemes();
+    if (document.visibilityState === "visible") handleFocus();
   };
   window.addEventListener("storage", handleStorage);
-  window.addEventListener("focus", refreshEnvironmentThemes);
+  window.addEventListener("focus", handleFocus);
   document.addEventListener("visibilitychange", handleVisibility);
   window.addEventListener(APPEARANCE_SETTINGS_EVENT, handleAppearanceSettingChange);
   uninstallListeners = () => {
     unsubscribeSystemTheme();
     unsubscribePreview();
+    unsubscribeBackgrounds();
     window.removeEventListener("storage", handleStorage);
-    window.removeEventListener("focus", refreshEnvironmentThemes);
+    window.removeEventListener("focus", handleFocus);
     document.removeEventListener("visibilitychange", handleVisibility);
     window.removeEventListener(APPEARANCE_SETTINGS_EVENT, handleAppearanceSettingChange);
   };

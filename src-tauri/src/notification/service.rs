@@ -17,6 +17,8 @@ use super::model::{
 use super::permission::{platform_permission_provider, NotificationPermissionProvider};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Per-session rolling-window tracker for background notification bursts and mute state.
 #[derive(Debug, Default)]
@@ -135,6 +137,38 @@ pub trait NativeNotificationBackend: Send + Sync {
 /// Maximum number of pane targets the order fence remembers.
 const FENCE_CAPACITY: usize = 1024;
 
+/// How long an identical banner still on screen absorbs a repeat for the same pane.
+///
+/// Every window arms its own settle timer and judges leadership from its own view, so two windows
+/// can each believe they lead for a moment and dispatch the same completion. It stays below the
+/// frontend's bell throttle, so two bells from one window are never merged.
+const DUPLICATE_WINDOW: Duration = Duration::from_millis(900);
+
+/// Run the show step of a fenced submit: the one check both the platform backend and the trace
+/// backend must make between registering a banner slot and showing it.
+///
+/// `slot` is what the caller registered. A withdrawal that settled before that registration found
+/// nothing to close, so a superseded dispatch releases the slot and shows nothing (`Ok(None)`). A
+/// failed `show` releases it too.
+pub(crate) fn show_unless_superseded<S, H>(
+    slot: S,
+    superseded: &(dyn Fn() -> bool + Send + Sync),
+    release: impl FnOnce(S),
+    show: impl FnOnce() -> Result<H, String>,
+) -> Result<Option<(S, H)>, String> {
+    if superseded() {
+        release(slot);
+        return Ok(None);
+    }
+    match show() {
+        Ok(handle) => Ok(Some((slot, handle))),
+        Err(error) => {
+            release(slot);
+            Err(error)
+        }
+    }
+}
+
 /// Fence key for one pane: `(workspace_id, session_id)`.
 type TargetKey = (String, String);
 
@@ -142,25 +176,106 @@ fn target_key(target: &NotificationTarget) -> TargetKey {
     target.fence_key()
 }
 
-/// Highest sequence this fence has settled for one pane target.
-///
-/// Both counters only ever move forward, so a late stale operation is always
-/// recognised as stale and can never re-open an older window.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Recalls remembered per pane before the oldest folds into [`TargetFence::floor`].
+const RECALL_PAGES: usize = 8;
+
+/// One frontend page and its own count of intents. The count means nothing to another page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageOrder {
+    pub window: String,
+    pub generation: u64,
+    pub seq: u64,
+}
+
+/// One dispatch or withdrawal: when it reached the backend, and its place within its own page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Intent {
+    pub arrival: u64,
+    pub page: Option<PageOrder>,
+}
+
+impl From<u64> for Intent {
+    fn from(arrival: u64) -> Self {
+        Self {
+            arrival,
+            page: None,
+        }
+    }
+}
+
+impl Intent {
+    fn same_page(&self, other: &Self) -> bool {
+        matches!((&self.page, &other.page), (Some(a), Some(b))
+            if a.window == b.window && a.generation == b.generation)
+    }
+
+    /// Commands of one page may arrive in any order, so its own count decides between them.
+    /// Intents of different pages, or without a page, are ordered by arrival.
+    fn newer_than(&self, other: &Self) -> bool {
+        match (&self.page, &other.page) {
+            (Some(a), Some(b)) if self.same_page(other) => a.seq > b.seq,
+            _ => self.arrival > other.arrival,
+        }
+    }
+}
+
+/// What this fence has settled for one pane target.
+#[derive(Debug, Clone, Default)]
 struct TargetFence {
-    last_submitted_seq: u64,
-    last_withdrawn_seq: u64,
+    last_submitted: Intent,
+    /// The newest withdrawal of each recent page.
+    recalls: VecDeque<Intent>,
+    /// Arrival of the newest withdrawal no longer held in `recalls`.
+    floor: u64,
+    /// The banner last shown for this pane and when; cleared by a withdrawal.
+    shown: Option<(NotificationContent, Instant)>,
 }
 
 impl TargetFence {
-    /// Highest sequence acted on for this target, dispatch or withdrawal.
+    fn record_recall(&mut self, recall: &Intent) {
+        let mut newest = recall.clone();
+        if let Some(at) = self.recalls.iter().position(|held| held.same_page(recall)) {
+            if let Some(held) = self.recalls.remove(at) {
+                if held.newer_than(&newest) {
+                    newest = held;
+                }
+            }
+        }
+        self.recalls.push_back(newest);
+        if self.recalls.len() > RECALL_PAGES {
+            if let Some(oldest) = self.recalls.pop_front() {
+                self.floor = self.floor.max(oldest.arrival);
+            }
+        }
+    }
+
+    fn recalled(&self, dispatch: &Intent) -> bool {
+        self.floor > dispatch.arrival
+            || self
+                .recalls
+                .iter()
+                .any(|recall| recall.newer_than(dispatch))
+    }
+
+    fn supersedes(&self, dispatch: &Intent) -> bool {
+        !dispatch.newer_than(&self.last_submitted) || self.recalled(dispatch)
+    }
+
+    fn recall_arrival(&self) -> u64 {
+        self.recalls
+            .iter()
+            .map(|recall| recall.arrival)
+            .fold(self.floor, u64::max)
+    }
+
+    /// Highest arrival acted on for this target, dispatch or withdrawal.
     fn watermark(&self) -> u64 {
-        self.last_submitted_seq.max(self.last_withdrawn_seq)
+        self.last_submitted.arrival.max(self.recall_arrival())
     }
 
     /// True while a submitted prompt has not been withdrawn yet.
     fn is_live(&self) -> bool {
-        self.last_submitted_seq > self.last_withdrawn_seq
+        self.last_submitted.arrival > 0 && !self.recalled(&self.last_submitted)
     }
 }
 
@@ -175,6 +290,14 @@ impl TargetFence {
 pub struct NotificationOrderFence {
     next_seq: AtomicU64,
     targets: parking_lot::Mutex<HashMap<TargetKey, TargetFence>>,
+    /// One lock per pane, held from a fenced decision through the backend call it authorises.
+    ///
+    /// A withdrawal that released the watermark lock before closing the pane let a newer dispatch
+    /// claim and show its banner in between, and the late close then deleted that newer banner.
+    /// Per pane, so a slow native submit never delays another pane. Re-entrant so a backend may
+    /// settle a withdrawal from inside its own fenced submit. Idle locks are dropped, so the map
+    /// holds only panes with an operation in flight (plus the last few finished ones).
+    delivery: parking_lot::Mutex<HashMap<TargetKey, Arc<parking_lot::ReentrantMutex<()>>>>,
 }
 
 impl Default for NotificationOrderFence {
@@ -184,6 +307,7 @@ impl Default for NotificationOrderFence {
             // `TargetFence` holds, or the first dispatch would look stale.
             next_seq: AtomicU64::new(1),
             targets: parking_lot::Mutex::new(HashMap::new()),
+            delivery: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 }
@@ -194,26 +318,40 @@ impl NotificationOrderFence {
         self.next_seq.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Has a withdrawal at or above `seq` already settled for `key`?
+    /// The intent of a command arriving now, carrying its page's own stamp if it sent one.
+    pub fn arrive(&self, page: Option<PageOrder>) -> Intent {
+        Intent {
+            arrival: self.next_seq(),
+            page,
+        }
+    }
+
+    /// The delivery lock for one pane. Locks nobody holds or waits on are pruned first.
+    fn delivery_lock(&self, key: &TargetKey) -> Arc<parking_lot::ReentrantMutex<()>> {
+        let mut locks = self.delivery.lock();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(locks.entry(key.clone()).or_default())
+    }
+
+    /// Has a withdrawal that covers `intent` already settled for `key`?
     ///
     /// Asked by a backend after it registers its banner slot and before it shows: a `true` answer
     /// means the withdrawal found no slot to close, so this dispatch has to close its own.
-    fn superseded(&self, key: &TargetKey, seq: u64) -> bool {
+    fn superseded(&self, key: &TargetKey, intent: &Intent) -> bool {
         self.targets
             .lock()
             .get(key)
-            .is_some_and(|entry| entry.last_withdrawn_seq >= seq)
+            .is_some_and(|entry| entry.recalled(intent))
     }
 
-    /// Record a withdrawal's watermark without a backend call, for tests that drive the ordering
-    /// between the fence claim and the banner registration.
+    /// Record a withdrawal without a backend call, for tests that drive the ordering between the
+    /// fence claim and the banner registration.
     #[cfg(test)]
     fn withdraw_for_test(&self, target: &NotificationTarget, seq: u64) {
         let mut targets = self.targets.lock();
         let entry = fence_entry(&mut targets, target_key(target));
-        if entry.last_submitted_seq <= seq {
-            entry.last_withdrawn_seq = entry.last_withdrawn_seq.max(seq);
-        }
+        entry.record_recall(&seq.into());
+        entry.shown = None;
     }
 }
 
@@ -227,7 +365,7 @@ fn fence_entry(targets: &mut HashMap<TargetKey, TargetFence>, key: TargetKey) ->
     if !targets.contains_key(&key) && targets.len() >= FENCE_CAPACITY {
         // Withdrawal-only entries (`last_submitted_seq == 0`) stay: dropping one
         // would forget a watermark an older queued dispatch still has to lose to.
-        targets.retain(|_, entry| entry.is_live() || entry.last_submitted_seq == 0);
+        targets.retain(|_, entry| entry.is_live() || entry.last_submitted.arrival == 0);
         if targets.len() >= FENCE_CAPACITY {
             let oldest = targets
                 .iter()
@@ -440,8 +578,9 @@ impl NotificationService {
         &self,
         request: &DispatchNotificationRequest,
         fence: &NotificationOrderFence,
-        seq: u64,
+        intent: impl Into<Intent>,
     ) -> DispatchNotificationResult {
+        let intent = intent.into();
         if let Some(session_id) = Self::target_session_id(request) {
             if self.is_session_muted(session_id) {
                 return DispatchNotificationResult::muted();
@@ -452,7 +591,7 @@ impl NotificationService {
             let targets = fence.targets.lock();
             if targets
                 .get(key)
-                .is_some_and(|entry| seq <= entry.watermark())
+                .is_some_and(|entry| entry.supersedes(&intent))
             {
                 return DispatchNotificationResult::suppressed();
             }
@@ -464,28 +603,50 @@ impl NotificationService {
         }
 
         let content = format_notification(request);
+        // The claim and the banner it authorises form one critical section, so no withdrawal can
+        // settle between them and then close a banner newer than itself.
+        let lock = key.as_ref().map(|key| fence.delivery_lock(key));
+        let _delivery = lock.as_ref().map(|lock| lock.lock());
         if let Some(key) = &key {
             // Re-check and claim the sequence under the lock so the submit
             // below can never be ordered behind a withdrawal that already
             // settled, and a later dispatch can never claim a lower sequence.
             let mut targets = fence.targets.lock();
             let entry = fence_entry(&mut targets, key.clone());
-            if seq <= entry.watermark() {
+            if entry.supersedes(&intent) {
                 return DispatchNotificationResult::suppressed();
             }
-            entry.last_submitted_seq = entry.last_submitted_seq.max(seq);
+            entry.last_submitted = intent.clone();
+            if entry
+                .shown
+                .as_ref()
+                .is_some_and(|(shown, at)| *shown == content && at.elapsed() < DUPLICATE_WINDOW)
+            {
+                // The banner this request asks for is already on screen.
+                return DispatchNotificationResult::submitted();
+            }
         }
 
         // A withdrawal can settle between that claim and the backend's banner registration, and a
         // slot registered after it would never be closed. The backend re-asks this once its slot
         // exists and before the banner is shown.
         let superseded = || match &key {
-            Some(key) => fence.superseded(key, seq),
+            Some(key) => fence.superseded(key, &intent),
             None => false,
         };
 
         match self.backend.submit_fenced(&content, &superseded) {
-            Ok(()) => DispatchNotificationResult::submitted(),
+            Ok(()) => {
+                if let Some(key) = &key {
+                    let mut targets = fence.targets.lock();
+                    if let Some(entry) = targets.get_mut(key) {
+                        if !entry.recalled(&intent) {
+                            entry.shown = Some((content.clone(), Instant::now()));
+                        }
+                    }
+                }
+                DispatchNotificationResult::submitted()
+            }
             Err(error) => {
                 tracing::warn!("native notification submission failed: {error}");
                 DispatchNotificationResult::rejected(NotificationDispatchReason::BackendError)
@@ -503,15 +664,23 @@ impl NotificationService {
         &self,
         target: &NotificationTarget,
         fence: &NotificationOrderFence,
-        seq: u64,
+        intent: impl Into<Intent>,
     ) -> Result<(), String> {
+        let intent = intent.into();
+        // Held through the backend call: a dispatch claimed after this withdrawal settled shows
+        // only once the pane is closed, so this recall can never delete the newer banner.
+        let key = target_key(target);
+        let lock = fence.delivery_lock(&key);
+        let _delivery = lock.lock();
         {
             let mut targets = fence.targets.lock();
-            let entry = fence_entry(&mut targets, target_key(target));
-            if entry.last_submitted_seq > seq {
+            let entry = fence_entry(&mut targets, key);
+            // Recorded even when the live banner is newer: an older dispatch may still arrive.
+            entry.record_recall(&intent);
+            if entry.last_submitted.newer_than(&intent) {
                 return Ok(());
             }
-            entry.last_withdrawn_seq = entry.last_withdrawn_seq.max(seq);
+            entry.shown = None;
         }
         self.backend.withdraw(target)
     }
@@ -1110,10 +1279,7 @@ mod tests {
             ) -> Result<(), String> {
                 // The withdrawal lands exactly between the fence claim and this registration.
                 self.fence.withdraw_for_test(&self.target, self.seq + 1);
-                if superseded() {
-                    return Ok(());
-                }
-                self.submit(_content)
+                show_unless_superseded((), superseded, drop, || self.submit(_content)).map(drop)
             }
         }
 
@@ -1161,6 +1327,114 @@ mod tests {
         assert_eq!(backend.count(), 1, "the default seam forwards to submit");
     }
 
+    /// Blocks the submit of one pane until the test releases it.
+    struct GatedBackend {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        inner: Arc<FakeBackend>,
+    }
+    impl NativeNotificationBackend for GatedBackend {
+        fn submit(&self, content: &NotificationContent) -> Result<(), String> {
+            if content
+                .target
+                .as_ref()
+                .is_some_and(|t| t.session_id == "slow")
+            {
+                self.entered.send(()).expect("test waits for entry");
+                self.release
+                    .lock()
+                    .expect("release lock")
+                    .recv()
+                    .expect("test releases the submit");
+            }
+            self.inner.submit(content)
+        }
+        fn withdraw(&self, target: &NotificationTarget) -> Result<(), String> {
+            self.inner.withdraw(target)
+        }
+    }
+
+    #[test]
+    fn a_slow_submit_does_not_block_another_pane() {
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let inner = Arc::new(FakeBackend::default());
+        let service = Arc::new(NotificationService::new(
+            Box::new(FakePermissionProvider::new(macos_status(
+                NotificationAuthorization::Authorized,
+            ))),
+            Box::new(GatedBackend {
+                entered: entered_tx,
+                release: std::sync::Mutex::new(release_rx),
+                inner: Arc::clone(&inner),
+            }),
+        ));
+        let fence = Arc::new(NotificationOrderFence::default());
+        let slow = {
+            let (service, fence) = (Arc::clone(&service), Arc::clone(&fence));
+            let seq = fence.next_seq();
+            std::thread::spawn(move || {
+                service.dispatch_sequenced(&targeted_request("ws", "slow"), &fence, seq)
+            })
+        };
+        entered.recv().expect("slow submit started");
+        let other = {
+            let (service, fence) = (Arc::clone(&service), Arc::clone(&fence));
+            std::thread::spawn(move || {
+                let result =
+                    service.withdraw_sequenced(&target_of("ws", "other"), &fence, fence.next_seq());
+                done_tx.send(result).expect("test waits for the recall");
+            })
+        };
+        // Bounded so a global lock fails the test instead of hanging it.
+        let recalled = done.recv_timeout(Duration::from_secs(10));
+        release.send(()).expect("release the slow submit");
+        assert_eq!(recalled.expect("recall ran during the slow submit"), Ok(()));
+        other.join().expect("recall thread");
+        assert!(slow.join().expect("slow thread").submitted);
+        // Idle pane locks are not retained.
+        drop(fence.delivery_lock(&("ws".into(), "third".into())));
+        assert_eq!(fence.delivery.lock().len(), 1);
+    }
+
+    #[test]
+    fn a_repeat_of_the_live_banner_is_shown_once_until_it_is_withdrawn() {
+        let backend = Arc::new(FakeBackend::default());
+        let service = service_with(
+            macos_status(NotificationAuthorization::Authorized),
+            Arc::clone(&backend),
+        );
+        let fence = NotificationOrderFence::default();
+        let request = targeted_request("ws-1", "fe-1");
+        let dispatch = || service.dispatch_sequenced(&request, &fence, fence.next_seq());
+
+        // Two windows dispatching one completion.
+        assert!(dispatch().submitted);
+        assert!(dispatch().submitted);
+        assert_eq!(backend.count(), 1);
+
+        // After a recall the same content is a new banner.
+        service
+            .withdraw_sequenced(&target_of("ws-1", "fe-1"), &fence, fence.next_seq())
+            .expect("withdraw");
+        assert!(dispatch().submitted);
+        assert_eq!(backend.count(), 2);
+    }
+
+    #[test]
+    fn a_failed_show_releases_the_registered_slot() {
+        let released = std::cell::Cell::new(0);
+        let result = show_unless_superseded::<u8, ()>(
+            7,
+            &|| false,
+            |slot| released.set(slot),
+            || Err("boom".into()),
+        );
+        assert_eq!(result, Err("boom".into()));
+        assert_eq!(released.get(), 7);
+    }
+
     #[test]
     fn fence_prunes_settled_targets_before_live_ones_at_capacity() {
         // An unbounded map would grow with every pane ever notified. Settled
@@ -1171,8 +1445,10 @@ mod tests {
             targets.insert(
                 key,
                 TargetFence {
-                    last_submitted_seq: index as u64 + 1,
-                    last_withdrawn_seq: index as u64 + 1,
+                    last_submitted: Intent::from(index as u64 + 1),
+                    recalls: VecDeque::from([Intent::from(index as u64 + 2)]),
+                    floor: 0,
+                    shown: None,
                 },
             );
         }
@@ -1180,14 +1456,16 @@ mod tests {
         targets.insert(
             live_key.clone(),
             TargetFence {
-                last_submitted_seq: 1,
-                last_withdrawn_seq: 0,
+                last_submitted: Intent::from(1),
+                recalls: VecDeque::new(),
+                floor: 0,
+                shown: None,
             },
         );
 
         let entry = fence_entry(&mut targets, ("ws-new".to_string(), "fe".to_string()));
 
-        assert_eq!(entry.last_submitted_seq, 0);
+        assert_eq!(entry.last_submitted.arrival, 0);
         assert!(targets.contains_key(&live_key));
         assert_eq!(targets.len(), 2);
     }
@@ -1199,8 +1477,10 @@ mod tests {
             targets.insert(
                 (format!("ws-{index}"), "fe".to_string()),
                 TargetFence {
-                    last_submitted_seq: index as u64 + 1,
-                    last_withdrawn_seq: index as u64 + 1,
+                    last_submitted: Intent::from(index as u64 + 1),
+                    recalls: VecDeque::from([Intent::from(index as u64 + 2)]),
+                    floor: 0,
+                    shown: None,
                 },
             );
         }
@@ -1208,15 +1488,17 @@ mod tests {
         targets.insert(
             withdrawn_key.clone(),
             TargetFence {
-                last_submitted_seq: 0,
-                last_withdrawn_seq: 9_999,
+                last_submitted: Intent::from(0),
+                recalls: VecDeque::from([Intent::from(9_999)]),
+                floor: 0,
+                shown: None,
             },
         );
 
         fence_entry(&mut targets, ("ws-new".to_string(), "fe".to_string()));
 
         assert_eq!(
-            targets.get(&withdrawn_key).map(|e| e.last_withdrawn_seq),
+            targets.get(&withdrawn_key).map(TargetFence::recall_arrival),
             Some(9_999)
         );
         assert_eq!(targets.len(), 2);
@@ -1289,5 +1571,362 @@ mod tests {
         // Once 60s have passed since the earliest alert, older entries expire.
         assert!(tracker.record_alert("s1", CHATTY_WINDOW_SECS + 5).is_none());
         assert_eq!(tracker.alert_count("s1", CHATTY_WINDOW_SECS + 5), 4);
+    }
+
+    #[test]
+    fn fenced_backend_effects_run_inside_the_delivery_critical_section() {
+        // A withdrawal that settled its watermark and only then closed the pane let a newer
+        // dispatch show in between, and the late close deleted that newer banner. Each backend
+        // effect must run while another thread cannot enter the fence.
+        struct ProbeBackend {
+            fence: Arc<NotificationOrderFence>,
+            key: TargetKey,
+            effects_held_out: Arc<std::sync::Mutex<Vec<bool>>>,
+        }
+        impl ProbeBackend {
+            fn record_whether_other_threads_are_held_out(&self) {
+                let held_out = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| self.fence.delivery_lock(&self.key).try_lock().is_none())
+                        .join()
+                        .expect("probe thread")
+                });
+                self.effects_held_out
+                    .lock()
+                    .expect("probe lock")
+                    .push(held_out);
+            }
+        }
+        impl NativeNotificationBackend for ProbeBackend {
+            fn submit(&self, _content: &NotificationContent) -> Result<(), String> {
+                self.record_whether_other_threads_are_held_out();
+                Ok(())
+            }
+            fn withdraw(&self, _target: &NotificationTarget) -> Result<(), String> {
+                self.record_whether_other_threads_are_held_out();
+                Ok(())
+            }
+        }
+
+        let fence = Arc::new(NotificationOrderFence::default());
+        let effects_held_out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = NotificationService::new(
+            Box::new(FakePermissionProvider::new(macos_status(
+                NotificationAuthorization::Authorized,
+            ))),
+            Box::new(ProbeBackend {
+                fence: Arc::clone(&fence),
+                key: target_key(&target_of("ws-1", "fe-1")),
+                effects_held_out: Arc::clone(&effects_held_out),
+            }),
+        );
+        let target = target_of("ws-1", "fe-1");
+
+        let withdraw_seq = fence.next_seq();
+        let dispatch_seq = fence.next_seq();
+        assert_eq!(
+            service.withdraw_sequenced(&target, &fence, withdraw_seq),
+            Ok(())
+        );
+        assert!(
+            service
+                .dispatch_sequenced(&targeted_request("ws-1", "fe-1"), &fence, dispatch_seq)
+                .submitted
+        );
+
+        assert_eq!(
+            *effects_held_out.lock().expect("probe lock"),
+            vec![true, true],
+            "the withdrawal's close and the dispatch's show both ran under the delivery lock"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // TLA+ trace export (specs/NotificationDeliveryTrace.tla)
+    // -----------------------------------------------------------------------
+
+    /// Fake OS notification centre shared by every service in one trace.
+    #[derive(Default)]
+    struct TraceOs {
+        visible: std::sync::Mutex<HashMap<String, usize>>,
+        withdraw_calls: AtomicUsize,
+    }
+
+    impl TraceOs {
+        fn visible(&self, pane: &str) -> usize {
+            self.visible
+                .lock()
+                .expect("os lock")
+                .get(pane)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    #[derive(Default)]
+    struct TraceRecorder {
+        events: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl TraceRecorder {
+        fn push(&self, event: serde_json::Value) {
+            self.events.lock().expect("recorder lock").push(event);
+        }
+
+        fn events(&self) -> Vec<serde_json::Value> {
+            self.events.lock().expect("recorder lock").clone()
+        }
+    }
+
+    /// A withdrawal the backend settles re-entrantly between the fence claim and its banner
+    /// registration: the Linux `submit_fenced` window.
+    struct TraceRace {
+        fence: Arc<NotificationOrderFence>,
+        recorder: Arc<TraceRecorder>,
+        pane: String,
+        dispatch_seq: u64,
+        withdraw_seq: u64,
+    }
+
+    struct TraceBackend {
+        os: Arc<TraceOs>,
+        race: Option<TraceRace>,
+    }
+
+    impl NativeNotificationBackend for TraceBackend {
+        fn submit(&self, content: &NotificationContent) -> Result<(), String> {
+            let pane = content
+                .target
+                .as_ref()
+                .map(|target| target.session_id.clone())
+                .unwrap_or_default();
+            *self
+                .os
+                .visible
+                .lock()
+                .expect("os lock")
+                .entry(pane)
+                .or_default() += 1;
+            Ok(())
+        }
+
+        fn submit_fenced(
+            &self,
+            content: &NotificationContent,
+            superseded: &(dyn Fn() -> bool + Send + Sync),
+        ) -> Result<(), String> {
+            if let Some(race) = &self.race {
+                race.recorder.push(serde_json::json!({
+                    "event": "dispatch_claim", "pane": race.pane, "seq": race.dispatch_seq,
+                }));
+                trace_withdraw(
+                    &trace_service(Arc::clone(&self.os), None),
+                    &race.fence,
+                    &race.recorder,
+                    &self.os,
+                    &race.pane,
+                    race.withdraw_seq,
+                );
+            }
+            show_unless_superseded((), superseded, drop, || self.submit(content)).map(drop)
+        }
+
+        fn withdraw(&self, target: &NotificationTarget) -> Result<(), String> {
+            self.os.withdraw_calls.fetch_add(1, Ordering::SeqCst);
+            self.os
+                .visible
+                .lock()
+                .expect("os lock")
+                .insert(target.session_id.clone(), 0);
+            Ok(())
+        }
+    }
+
+    fn trace_service(os: Arc<TraceOs>, race: Option<TraceRace>) -> NotificationService {
+        NotificationService::new(
+            Box::new(FakePermissionProvider::new(macos_status(
+                NotificationAuthorization::Authorized,
+            ))),
+            Box::new(TraceBackend { os, race }),
+        )
+    }
+
+    fn trace_alloc(
+        fence: &NotificationOrderFence,
+        recorder: &TraceRecorder,
+        kind: &str,
+        pane: &str,
+    ) -> u64 {
+        let seq = fence.next_seq();
+        recorder.push(serde_json::json!({
+            "event": "alloc", "kind": kind, "pane": pane, "seq": seq,
+        }));
+        seq
+    }
+
+    fn trace_dispatch(
+        service: &NotificationService,
+        fence: &NotificationOrderFence,
+        recorder: &TraceRecorder,
+        os: &TraceOs,
+        pane: &str,
+        seq: u64,
+    ) -> DispatchNotificationResult {
+        let before = os.visible(pane);
+        let result = service.dispatch_sequenced(&targeted_request("ws", pane), fence, seq);
+        let after = os.visible(pane);
+        recorder.push(serde_json::json!({
+            "event": "dispatch_done", "pane": pane, "seq": seq,
+            "submitted": result.submitted, "shown": after > before, "visible": after,
+        }));
+        result
+    }
+
+    fn trace_withdraw(
+        service: &NotificationService,
+        fence: &NotificationOrderFence,
+        recorder: &TraceRecorder,
+        os: &TraceOs,
+        pane: &str,
+        seq: u64,
+    ) {
+        let calls_before = os.withdraw_calls.load(Ordering::SeqCst);
+        service
+            .withdraw_sequenced(&target_of("ws", pane), fence, seq)
+            .expect("trace withdrawal");
+        let applied = os.withdraw_calls.load(Ordering::SeqCst) > calls_before;
+        recorder.push(serde_json::json!({
+            "event": "withdraw_done", "pane": pane, "seq": seq,
+            "applied": applied, "visible": os.visible(pane),
+        }));
+    }
+
+    fn write_trace(name: &str, events: &[serde_json::Value]) -> std::path::PathBuf {
+        let dir = std::env::var_os("FERRYX_TRACE_OUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ferryx-notification-traces"));
+        std::fs::create_dir_all(&dir).expect("create trace output dir");
+        let mut body = String::new();
+        for (index, event) in events.iter().enumerate() {
+            let mut line = event.clone();
+            line.as_object_mut()
+                .expect("trace events are objects")
+                .insert("step".into(), serde_json::json!(index + 1));
+            body.push_str(&line.to_string());
+            body.push('\n');
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write ndjson trace");
+        path
+    }
+
+    fn mutate_trace(
+        events: &[serde_json::Value],
+        event: &str,
+        seq: u64,
+        field: &str,
+        value: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        let mut mutated = events.to_vec();
+        let line = mutated
+            .iter_mut()
+            .find(|line| line["event"] == event && line["seq"] == seq)
+            .expect("event to mutate");
+        line[field] = value;
+        mutated
+    }
+
+    #[test]
+    fn trace_export_notification_fence() {
+        let os = Arc::new(TraceOs::default());
+        let recorder = Arc::new(TraceRecorder::default());
+        let fence = Arc::new(NotificationOrderFence::default());
+        let service = trace_service(Arc::clone(&os), None);
+
+        // p1: dispatch, recall, newer dispatch stamped in that order; the blocking threads finish
+        // newest first, then the recall, then the oldest dispatch.
+        let stale_dispatch = trace_alloc(&fence, &recorder, "dispatch", "p1");
+        let stale_withdraw = trace_alloc(&fence, &recorder, "withdraw", "p1");
+        let newest = trace_alloc(&fence, &recorder, "dispatch", "p1");
+        assert!(trace_dispatch(&service, &fence, &recorder, &os, "p1", newest).submitted);
+        trace_withdraw(&service, &fence, &recorder, &os, "p1", stale_withdraw);
+        assert_eq!(
+            trace_dispatch(&service, &fence, &recorder, &os, "p1", stale_dispatch),
+            DispatchNotificationResult::suppressed()
+        );
+        assert_eq!(
+            os.visible("p1"),
+            1,
+            "the newest banner survives the stale recall"
+        );
+        let recall = trace_alloc(&fence, &recorder, "withdraw", "p1");
+        trace_withdraw(&service, &fence, &recorder, &os, "p1", recall);
+        assert_eq!(os.visible("p1"), 0);
+
+        // p2: the recall settles before the dispatch it supersedes starts.
+        let early_dispatch = trace_alloc(&fence, &recorder, "dispatch", "p2");
+        let early_withdraw = trace_alloc(&fence, &recorder, "withdraw", "p2");
+        trace_withdraw(&service, &fence, &recorder, &os, "p2", early_withdraw);
+        assert!(!trace_dispatch(&service, &fence, &recorder, &os, "p2", early_dispatch).submitted);
+
+        // p2: a recall lands between the claim and the banner registration.
+        let raced_dispatch = trace_alloc(&fence, &recorder, "dispatch", "p2");
+        let raced_withdraw = trace_alloc(&fence, &recorder, "withdraw", "p2");
+        let racing = trace_service(
+            Arc::clone(&os),
+            Some(TraceRace {
+                fence: Arc::clone(&fence),
+                recorder: Arc::clone(&recorder),
+                pane: "p2".into(),
+                dispatch_seq: raced_dispatch,
+                withdraw_seq: raced_withdraw,
+            }),
+        );
+        assert!(trace_dispatch(&racing, &fence, &recorder, &os, "p2", raced_dispatch).submitted);
+        assert_eq!(os.visible("p2"), 0, "the raced banner was never shown");
+
+        // A fresh prompt after all of that still shows.
+        let fresh = trace_alloc(&fence, &recorder, "dispatch", "p1");
+        assert!(trace_dispatch(&service, &fence, &recorder, &os, "p1", fresh).submitted);
+        assert_eq!(os.visible("p1"), 1);
+
+        let events = recorder.events();
+        write_trace("notification_fence.valid.ndjson", &events);
+        // Mutations TLC must reject: the stale dispatch resurrecting its banner, and an applied
+        // recall that left the banner on screen.
+        let resurrected = mutate_trace(
+            &events,
+            "dispatch_done",
+            stale_dispatch,
+            "submitted",
+            serde_json::json!(true),
+        );
+        let resurrected = mutate_trace(
+            &resurrected,
+            "dispatch_done",
+            stale_dispatch,
+            "shown",
+            serde_json::json!(true),
+        );
+        write_trace(
+            "notification_fence.negative_resurrected_dispatch.ndjson",
+            &mutate_trace(
+                &resurrected,
+                "dispatch_done",
+                stale_dispatch,
+                "visible",
+                serde_json::json!(2),
+            ),
+        );
+        write_trace(
+            "notification_fence.negative_dropped_withdraw.ndjson",
+            &mutate_trace(
+                &events,
+                "withdraw_done",
+                recall,
+                "visible",
+                serde_json::json!(1),
+            ),
+        );
     }
 }

@@ -750,6 +750,7 @@ fn rollback_target(data_dir: &Path, executable: &str) -> Option<PathBuf> {
 
 /// Makes the kept earlier engine active again; the one it replaces becomes the kept one.
 pub fn rollback(data_dir: &Path, executable: &str) -> Result<EngineStatus, InstallError> {
+    let _guard = InstallGuard::acquire()?;
     let root = engine_root(data_dir);
     let target = rollback_target(data_dir, executable).ok_or(InstallError::NoRollback)?;
     let name = target
@@ -768,6 +769,7 @@ pub fn rollback(data_dir: &Path, executable: &str) -> Result<EngineStatus, Insta
 /// Removes every installed engine and the pointers (the user's Remove), and records the removal
 /// so later runs do not reinstall the bundled engine on their own.
 pub fn remove_all(data_dir: &Path) -> Result<(), InstallError> {
+    let _guard = InstallGuard::acquire()?;
     let root = engine_root(data_dir);
     if root.exists() {
         std::fs::remove_dir_all(&root)?;
@@ -1846,6 +1848,7 @@ mod tests {
 
     #[test]
     fn installs_keep_one_previous_engine_and_roll_back_to_it() {
+        let _serial = INSTALL_SERIAL.lock();
         let data = tempfile::tempdir().expect("tempdir");
         let first =
             unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
@@ -1930,6 +1933,7 @@ mod tests {
 
     #[test]
     fn a_rollback_restores_the_earlier_supported_engine_after_an_update() {
+        let _serial = INSTALL_SERIAL.lock();
         let data = tempfile::tempdir().expect("tempdir");
         let root = engine_root(data.path());
         let older = format!("{}_aaaaaaaaaaaa", SUPPORTED_ENGINE_VERSIONS[1]);
@@ -1964,6 +1968,7 @@ mod tests {
 
     #[test]
     fn rollback_needs_a_complete_supported_earlier_engine() {
+        let _serial = INSTALL_SERIAL.lock();
         let data = tempfile::tempdir().expect("tempdir");
         assert_eq!(
             rollback(data.path(), "engine.exe"),
@@ -2045,6 +2050,35 @@ mod tests {
         assert!(matches!(InstallGuard::acquire(), Err(InstallError::Busy)));
         drop(guard);
         assert!(InstallGuard::acquire().is_ok());
+    }
+
+    #[test]
+    fn rollback_and_remove_all_refuse_when_install_guard_is_held() {
+        let _serial = INSTALL_SERIAL.lock();
+        let data = tempfile::tempdir().expect("tempdir");
+        let v1 = unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
+        let v2 = unpack(&zip_of(&[("engine.exe", b"v2")]), data.path(), "engine.exe").expect("v2");
+
+        // While an install holds InstallGuard (e.g. inside activate()/prune()), neither rollback()
+        // nor remove_all() may swap pointers or delete the active directory.
+        let guard = InstallGuard::acquire().expect("guard");
+        assert_eq!(rollback(data.path(), "engine.exe"), Err(InstallError::Busy));
+        assert_eq!(active_dir(data.path()), Some(v2.clone()));
+        assert_eq!(rollback_target(data.path(), "engine.exe"), Some(v1.clone()));
+
+        assert_eq!(remove_all(data.path()), Err(InstallError::Busy));
+        assert!(v2.exists() && v1.exists());
+        assert!(!data.path().join(REMOVED_MARKER).exists());
+        drop(guard);
+
+        // Once the guard is released, both operations proceed and keep active_dir valid.
+        rollback(data.path(), "engine.exe").expect("rollback after drop");
+        assert_eq!(active_dir(data.path()), Some(v1.clone()));
+        assert!(v1.exists() && v2.exists());
+
+        remove_all(data.path()).expect("remove_all after drop");
+        assert_eq!(active_dir(data.path()), None);
+        assert!(data.path().join(REMOVED_MARKER).is_file());
     }
 
     /// A server that accepts, sends `head` and then neither sends more nor closes.
@@ -2239,6 +2273,7 @@ mod tests {
 
     #[test]
     fn any_install_clears_the_removed_marker() {
+        let _serial = INSTALL_SERIAL.lock();
         // Given: the user removed the engine.
         let data = tempfile::tempdir().expect("tempdir");
         remove_all(data.path()).expect("remove");

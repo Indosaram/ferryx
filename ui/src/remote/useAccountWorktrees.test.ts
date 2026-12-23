@@ -38,7 +38,8 @@ vi.mock("./deviceIdentity", () => ({
   suggestDeviceName: () => "Test Device",
 }));
 
-vi.mock("../lib/storageKeys", () => ({
+vi.mock("../lib/storageKeys", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/storageKeys")>()),
   getOrCreateInstallationId: () => "test-install-id",
 }));
 
@@ -291,6 +292,52 @@ describe("useAccountWorktrees machine discovery and plan limits", () => {
     // Then the structured reason survives without exposing transport diagnostics.
     expect(outcome).toMatchObject({ ok: false, code, message: expect.any(String) });
     expect(onPlanLimit).toHaveBeenCalledTimes(code === "PLAN_LIMIT" ? 1 : 0);
+  });
+
+  it("files a computer the relay answers 'unknown host' for under offline, with no raw text", async () => {
+    // Given a listed computer the relay no longer knows (a stale `.local` name).
+    const listed = createDeferred<AccountMachineView[]>();
+    vi.mocked(listMachines).mockReturnValue(listed.promise);
+    const unknownHost = () => new AccountSessionError("GRANT_FAILED", "HTTP 400: unknown host", 400);
+    vi.mocked(requestGrant).mockRejectedValueOnce(unknownHost());
+    const { result } = renderHook(() => useAccountWorktrees("https://relay.test", "token-xyz", true));
+
+    // When discovery probes it.
+    await act(async () => { listed.resolve([sampleMachine]); });
+
+    // Then it is offline, not an error, and nothing user-facing names the transport.
+    await waitFor(() => expect(result.current.machineStatuses[sampleMachine.machineId]?.status).toBe("offline"));
+    const status = result.current.machineStatuses[sampleMachine.machineId];
+    expect(status).toMatchObject({ errorCode: "HOST_UNKNOWN", options: [] });
+    expect(result.current.error).toBeNull();
+    vi.mocked(requestGrant).mockRejectedValueOnce(unknownHost());
+    const outcome = await result.current.acquireConnectionDetailed(sampleMachine.machineId);
+    expect(outcome).toMatchObject({ ok: false, code: "MISSING_MACHINE" });
+    for (const text of [status?.error, outcome.ok ? "" : outcome.message]) {
+      expect(text).toBe("This computer is no longer connected to your account.");
+      expect(text).not.toMatch(/HTTP|unknown host/i);
+    }
+  });
+
+  it("asks an offline computer again when the app returns to the screen, keeping its row while it stays down", async () => {
+    vi.mocked(listMachines).mockResolvedValue([{ ...sampleMachine, online: false }]);
+    const { result } = renderHook(() => useAccountWorktrees("https://relay.test", "token-xyz", true));
+    await waitFor(() => expect(result.current.machineStatuses[sampleMachine.machineId]?.status).toBe("offline"));
+    expect(requestGrant).not.toHaveBeenCalled();
+
+    // Back on the relay, but the first answer fails: the row does not turn into an error.
+    vi.mocked(listMachines).mockResolvedValue([sampleMachine]);
+    const asked = createDeferred<void>();
+    vi.mocked(requestGrant).mockImplementationOnce(async () => {
+      asked.resolve();
+      throw new AccountSessionError("GRANT_FAILED", "HTTP 400: unknown host", 400);
+    });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await awaitBoundedSignal(asked, 1000, "grant request");
+    });
+    expect(result.current.machines[0]?.online).toBe(true);
+    expect(result.current.machineStatuses[sampleMachine.machineId]?.status).toBe("offline");
   });
 
   it("returns MACHINE_OFFLINE without opening a tunnel when presence is offline", async () => {

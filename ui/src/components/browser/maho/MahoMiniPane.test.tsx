@@ -4,35 +4,57 @@
 // (replace, promote, close), not the native page surface, which the pane's own suite covers.
 // Everything else - `browserStore`, Space fallback, the key handling - is the shipped code.
 
-import { act, fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BrowserReloadOptions } from "../../../lib/browserTauri";
+
+let lastBrowserPaneOnReload: ((options?: BrowserReloadOptions) => void) | undefined;
 
 vi.mock("../../BrowserPane", () => ({
-  BrowserPane: ({ tab, chromeMode, visible }: { tab: { browserId: string }; chromeMode?: string; visible?: boolean }) => (
-    <div
-      data-testid="browser-pane-probe"
-      data-browser-id={tab.browserId}
-      data-chrome={chromeMode}
-      data-visible={String(visible)}
-    />
-  ),
+  BrowserPane: ({
+    tab,
+    chromeMode,
+    visible,
+    onReload,
+  }: {
+    tab: { browserId: string };
+    chromeMode?: string;
+    visible?: boolean;
+    onReload?: (options?: BrowserReloadOptions) => void;
+  }) => {
+    lastBrowserPaneOnReload = onReload;
+    return (
+      <div
+        data-testid="browser-pane-probe"
+        data-browser-id={tab.browserId}
+        data-chrome={chromeMode}
+        data-visible={String(visible)}
+      />
+    );
+  },
 }));
 
 /** The native page-focused shortcut events (`browser:shortcut-requested`) the pane subscribes to. */
 const shortcutListeners = vi.hoisted(() => new Set<(payload: { browserId: string; action: string }) => void>());
 
-vi.mock("../../../lib/browserTauri", () => ({
-  navigateBrowser: vi.fn(() => Promise.resolve()),
-  reloadBrowser: vi.fn(() => Promise.resolve()),
-  setBrowserVisible: vi.fn(() => Promise.resolve()),
-  setBrowserBounds: vi.fn(() => Promise.resolve()),
-  focusBrowser: vi.fn(() => Promise.resolve()),
-  focusAppWebview: vi.fn(() => Promise.resolve()),
-  onBrowserShortcutRequested: vi.fn((listener: (payload: { browserId: string; action: string }) => void) => {
-    shortcutListeners.add(listener);
-    return Promise.resolve(() => { shortcutListeners.delete(listener); });
-  }),
-}));
+vi.mock("../../../lib/browserTauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../lib/browserTauri")>();
+  return {
+    ...actual,
+    navigateBrowser: vi.fn(() => Promise.resolve()),
+    reloadBrowser: vi.fn(() => Promise.resolve()),
+    setBrowserVisible: vi.fn(() => Promise.resolve()),
+    setBrowserBounds: vi.fn(() => Promise.resolve()),
+    focusBrowser: vi.fn(() => Promise.resolve()),
+    focusAppWebview: vi.fn(() => Promise.resolve()),
+    onBrowserShortcutRequested: vi.fn((listener: (payload: { browserId: string; action: string }) => void) => {
+      shortcutListeners.add(listener);
+      return Promise.resolve(() => { shortcutListeners.delete(listener); });
+    }),
+  };
+});
+
+vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 
 import {
   DEFAULT_SPACE_ID,
@@ -41,7 +63,13 @@ import {
   type BrowserStore,
 } from "../../../state/browserStore";
 import { browserViewportCoordinator } from "../../../lib/browserViewportCoordinator";
-import { focusAppWebview, focusBrowser, setBrowserVisible } from "../../../lib/browserTauri";
+import { focusAppWebview, focusBrowser, navigateBrowser, reloadBrowser, setBrowserVisible } from "../../../lib/browserTauri";
+import {
+  notifyNativeSurfaceOcclusionChanged,
+  resetNativeTerminalVisibilityForTests,
+  useNativeSurfaceUnobstructed,
+  useNativeTerminalVisibilityState,
+} from "../../../lib/nativeTerminalVisibility";
 import { MAHO_MINI_PANE_PREFS_STORAGE_KEY } from "../../../lib/storageKeys";
 import {
   DEFAULT_MINI_PANE_GEOMETRY,
@@ -50,6 +78,7 @@ import {
   MINI_PANE_VIEWPORT_MARGIN,
   saveMahoMiniPaneGeometry,
 } from "../../../lib/mahoMiniPanePrefs";
+import { toast } from "../../ui/sonner";
 import { MahoMiniPane } from "./MahoMiniPane";
 
 function makeStore(): BrowserStore {
@@ -89,6 +118,21 @@ describe("MahoMiniPane", () => {
     // The address field is centered on the bare host, Maho-style.
     expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue("example.com");
     expect(screen.getByTestId("maho-mini-space-chip")).toHaveTextContent("Personal");
+  });
+
+  it("keeps the bar's room for the host: the shortcut lives in the tooltip, not as bar text", () => {
+    const store = makeStore();
+    seed(store, "mini-1", "https://example.com/docs");
+    expect(store.setMini("mini-1").ok).toBe(true);
+
+    render(<MahoMiniPane store={store} scheme="dark" onDestroyMiniSession={vi.fn()} />);
+
+    const promote = screen.getByRole("button", { name: "Open in Personal" });
+    expect(promote.querySelector("kbd")).toBeNull();
+    expect(promote.getAttribute("aria-keyshortcuts")).toMatch(/^(Meta|Control)\+O$/);
+    expect(promote.getAttribute("title")).toMatch(/\((⌘O|Ctrl\+O)\)$/);
+    // The Space name is its own element, so the stylesheet can collapse the chip to its icon.
+    expect(screen.getByTestId("maho-mini-space-chip").querySelector(".maho-mini-space-name")).toHaveTextContent("Personal");
   });
 
   it("replaces a single slot and destroys the previous transient session", () => {
@@ -300,7 +344,18 @@ describe("MahoMiniPane as Peek's card", () => {
   beforeEach(() => {
     window.localStorage.clear();
     browserViewportCoordinator.reset();
+    resetNativeTerminalVisibilityForTests();
+    lastBrowserPaneOnReload = undefined;
+    vi.mocked(navigateBrowser).mockClear();
+    vi.mocked(reloadBrowser).mockClear();
     vi.mocked(focusBrowser).mockClear();
+    vi.mocked(focusAppWebview).mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    resetNativeTerminalVisibilityForTests();
+    document.body.innerHTML = "";
   });
 
   function openMini(url = "https://www.docs.example.co.uk/guide"): { store: BrowserStore; props: ReturnType<typeof paneProps> } {
@@ -425,5 +480,224 @@ describe("MahoMiniPane as Peek's card", () => {
     render(<MahoMiniPane {...props} />);
     await act(async () => {});
     expect(shortcutListeners.size).toBe(0);
+  });
+
+  it("exposes a browser-only rect occluder that masks overlapped sibling panes, keeps its own page visible, and updates on move/resize without yielding terminals", async () => {
+    const { props } = openMini();
+    const terminalHook = renderHook(() => useNativeTerminalVisibilityState());
+
+    const overlappedPane = document.createElement("div");
+    overlappedPane.getBoundingClientRect = () => ({ left: 40, top: 40, right: 500, bottom: 600, width: 460, height: 560, x: 40, y: 40, toJSON: () => ({}) } as DOMRect);
+    const splitPane = document.createElement("div");
+    splitPane.getBoundingClientRect = () => ({ left: 560, top: 40, right: 980, bottom: 600, width: 420, height: 560, x: 560, y: 40, toJSON: () => ({}) } as DOMRect);
+    document.body.append(overlappedPane, splitPane);
+
+    const overlappedHook = renderHook(() => useNativeSurfaceUnobstructed({ current: overlappedPane }));
+    const splitHook = renderHook(() => useNativeSurfaceUnobstructed({ current: splitPane }));
+
+    render(<MahoMiniPane {...props} initialGeometry={{ width: 380, height: 500, x: 50, y: 60 }} />);
+    const card = screen.getByTestId("maho-mini-pane");
+    expect(card).toHaveAttribute("data-native-browser-occlusion", "rect");
+    let cardBox = { left: 50, top: 60, right: 430, bottom: 560, width: 380, height: 500, x: 50, y: 60, toJSON: () => ({}) } as DOMRect;
+    card.getBoundingClientRect = () => cardBox;
+
+    const innerProbe = screen.getByTestId("browser-pane-probe");
+    innerProbe.getBoundingClientRect = () => cardBox;
+    const innerHook = renderHook(() => useNativeSurfaceUnobstructed({ current: innerProbe }));
+
+    await act(async () => {
+      notifyNativeSurfaceOcclusionChanged();
+    });
+
+    expect(overlappedHook.result.current).toBe(false);
+    expect(splitHook.result.current).toBe(true);
+    expect(innerHook.result.current).toBe(true);
+    expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+
+    // Dragging the mini card's bar onto the split pane moves the occlusion rect with it.
+    const bar = document.querySelector<HTMLElement>('[data-maho-mini-drag="move"]');
+    if (!bar) throw new Error("Expected mini drag bar");
+    cardBox = { left: 570, top: 60, right: 950, bottom: 560, width: 380, height: 500, x: 570, y: 60, toJSON: () => ({}) } as DOMRect;
+    await act(async () => {
+      fireEvent.pointerDown(bar, { pointerId: 1, button: 0, clientX: 100, clientY: 80 });
+      fireEvent.pointerMove(window, { pointerId: 1, clientX: 620, clientY: 80 });
+      fireEvent.pointerUp(window, { pointerId: 1, clientX: 620, clientY: 80 });
+    });
+
+    expect(overlappedHook.result.current).toBe(true);
+    expect(splitHook.result.current).toBe(false);
+    expect(innerHook.result.current).toBe(true);
+    expect(terminalHook.result.current).toEqual({ visible: true, interactive: true });
+  });
+
+  it("ignores Escape when prevented, handled by find bar, blocked by command bar/menus/IME, or typed in a terminal", () => {
+    const { store, props } = openMini();
+    const findClosed = vi.fn();
+    render(
+      <div>
+        <div data-testid="native-terminal-pane">
+          <textarea data-testid="terminal-input" />
+        </div>
+        <div data-testid="browser-find-bar">
+          <input
+            aria-label="Find in page"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                findClosed();
+              }
+            }}
+          />
+        </div>
+        <MahoMiniPane {...props} />
+      </div>,
+    );
+
+    // 1. Find bar bubbles Escape to window with defaultPrevented=true: find closes, mini survives.
+    const findInput = screen.getByRole("textbox", { name: "Find in page" });
+    findInput.focus();
+    fireEvent.keyDown(findInput, { key: "Escape" });
+    expect(findClosed).toHaveBeenCalledTimes(1);
+    expect(store.getState().miniBrowserId).toBe("mini-1");
+    expect(props.onDestroyMiniSession).not.toHaveBeenCalled();
+
+    // 2. Escape typed into a focused terminal never destroys the floating mini.
+    const terminalInput = screen.getByTestId("terminal-input");
+    terminalInput.focus();
+    fireEvent.keyDown(terminalInput, { key: "Escape" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(store.getState().miniBrowserId).toBe("mini-1");
+    expect(props.onDestroyMiniSession).not.toHaveBeenCalled();
+
+    // Move focus back to the mini's Address bar for the remaining overlay/IME checks.
+    const address = screen.getByRole("textbox", { name: "Address" });
+    address.focus();
+
+    // 3. Explicit defaultPrevented event is ignored.
+    const prevented = new KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true });
+    prevented.preventDefault();
+    window.dispatchEvent(prevented);
+    expect(store.getState().miniBrowserId).toBe("mini-1");
+
+    // 4. IME composition Escape (including WebKit post-compositionend keyCode 229) is ignored.
+    fireEvent.compositionStart(address);
+    fireEvent.keyDown(address, { key: "Escape", isComposing: true });
+    fireEvent.compositionEnd(address);
+    fireEvent.keyDown(address, { key: "Escape", isComposing: false, keyCode: 229 });
+    expect(store.getState().miniBrowserId).toBe("mini-1");
+
+    // 5. Command bar or open menu mounted after the mini keeps ownership of Escape.
+    const commandBar = document.createElement("div");
+    commandBar.setAttribute("data-maho-command-bar", "true");
+    commandBar.setAttribute("role", "dialog");
+    document.body.appendChild(commandBar);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(store.getState().miniBrowserId).toBe("mini-1");
+    commandBar.remove();
+
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    document.body.appendChild(menu);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(store.getState().miniBrowserId).toBe("mini-1");
+    menu.remove();
+
+    // 6. An unconsumed Escape with no higher surface or terminal focus still closes the mini.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(store.getState().miniBrowserId).toBeNull();
+    expect(props.onDestroyMiniSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores IME-composing Enter (including WebKit post-compositionend keyCode 229) and navigates on normal Enter", () => {
+    const { props } = openMini("https://example.com");
+    render(<MahoMiniPane {...props} />);
+    const address = screen.getByRole("textbox", { name: "Address" });
+    fireEvent.change(address, { target: { value: "ferryx.dev" } });
+
+    fireEvent.compositionStart(address);
+    fireEvent.keyDown(address, { key: "Enter", isComposing: true });
+    fireEvent.compositionEnd(address);
+    fireEvent.keyDown(address, { key: "Enter", isComposing: false, keyCode: 229 });
+    expect(vi.mocked(navigateBrowser)).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(address, { key: "Enter" });
+    expect(vi.mocked(navigateBrowser)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(navigateBrowser)).toHaveBeenCalledWith("mini-1", "https://ferryx.dev");
+  });
+
+  it("does not double-handle reload, reload-hard, back, or forward and forwards reload options from BrowserPane", async () => {
+    const { props } = openMini();
+    render(<MahoMiniPane {...props} answersAddressShortcut />);
+    await act(async () => {});
+
+    for (const action of ["reload", "reload-hard", "back", "forward"]) {
+      act(() => {
+        for (const listener of shortcutListeners) listener({ browserId: "mini-1", action });
+      });
+    }
+    fireEvent.keyDown(window, { key: "r", metaKey: true });
+    fireEvent.keyDown(window, { key: "r", metaKey: true, shiftKey: true });
+    fireEvent.keyDown(window, { key: "[", metaKey: true });
+    fireEvent.keyDown(window, { key: "]", metaKey: true });
+    expect(vi.mocked(reloadBrowser)).not.toHaveBeenCalled();
+
+    lastBrowserPaneOnReload?.({ ignoreCache: true });
+    expect(vi.mocked(reloadBrowser)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(reloadBrowser)).toHaveBeenCalledWith("mini-1", { ignoreCache: true });
+  });
+
+  it("offsets docked mini by rightOffset and keeps dragged mini out of the agent panel and reachable on 900px windows", () => {
+    const originalInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 900 });
+    try {
+      const { props } = openMini();
+      render(<MahoMiniPane {...props} rightOffset={320} />);
+      const dockedCard = screen.getByTestId("maho-mini-pane");
+      expect(dockedCard.style.position).toBe("fixed");
+      expect(dockedCard.style.top).toBe("64px");
+      expect(dockedCard.style.right).toBe(`${MINI_PANE_VIEWPORT_MARGIN + 320}px`);
+      expect(dockedCard.style.maxWidth).toBe(`calc(100vw - ${MINI_PANE_VIEWPORT_MARGIN * 2 + 320}px)`);
+
+      // Dragged mini positioned over the panel at x=520 clamps left to 900 - 320 - 380 - 12 = 188px.
+      cleanup();
+      render(
+        <MahoMiniPane
+          {...props}
+          rightOffset={320}
+          initialGeometry={{ width: DEFAULT_MINI_PANE_WIDTH, height: DEFAULT_MINI_PANE_HEIGHT, x: 520, y: 80 }}
+        />,
+      );
+      const clampedDraggedCard = screen.getByTestId("maho-mini-pane");
+      expect(clampedDraggedCard.style.left).toBe("188px");
+      expect(
+        Number.parseInt(clampedDraggedCard.style.left, 10) + Number.parseInt(clampedDraggedCard.style.width, 10),
+      ).toBeLessThanOrEqual(900 - 320 - MINI_PANE_VIEWPORT_MARGIN);
+
+      // Oversized dragged mini at 900px shrinks width to 900 - 320 - 24 = 556px and stays reachable at left=12px.
+      cleanup();
+      render(
+        <MahoMiniPane
+          {...props}
+          rightOffset={320}
+          initialGeometry={{ width: 650, height: DEFAULT_MINI_PANE_HEIGHT, x: 400, y: 80 }}
+        />,
+      );
+      const oversizedCard = screen.getByTestId("maho-mini-pane");
+      expect(oversizedCard.style.width).toBe(`${900 - 320 - MINI_PANE_VIEWPORT_MARGIN * 2}px`);
+      expect(oversizedCard.style.left).toBe(`${MINI_PANE_VIEWPORT_MARGIN}px`);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalInnerWidth });
+    }
+  });
+
+  it("reports mini reload failures exactly once via reportMahoActionFailure", async () => {
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(reloadBrowser).mockRejectedValueOnce(new Error("mini-reload-boom"));
+    const { props } = openMini();
+    render(<MahoMiniPane {...props} />);
+
+    lastBrowserPaneOnReload?.();
+    await vi.waitFor(() => expect(vi.mocked(toast.error)).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(toast.error)).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
   });
 });

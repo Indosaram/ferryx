@@ -11,6 +11,7 @@ import {
   selectBot,
   setBotDialog,
   useBotDialog,
+  useBotWork,
   DEFAULT_BOT_ID,
   type BotAction,
   type BotDirectory,
@@ -38,6 +39,23 @@ export type BotSwitcherProps = {
 /** An action waiting for its confirmation, with what it will do. */
 type Pending = { readonly botId: string; readonly action: BotAction; readonly consequence: string };
 
+/** "2 running": a dot and a count in a status colour. */
+function CountPill({ count, word, testId, tone }: { count: number; word: string; testId: string; tone: "working" | "warning" }) {
+  if (count === 0) return null;
+  return (
+    <span
+      data-testid={testId}
+      className={cn(
+        "inline-flex items-center gap-1 whitespace-nowrap rounded-full bg-muted px-1.5 py-0.5 text-xs font-medium tabular-nums",
+        tone === "working" ? "text-status-working" : "text-status-warning",
+      )}
+    >
+      <span aria-hidden className={cn("size-1.5 rounded-full", tone === "working" ? "bg-status-working" : "bg-status-warning")} />
+      {count} {word}
+    </span>
+  );
+}
+
 /** Only the default bot, hosted by the answering machine, with nothing to report. */
 function plain(view: BotsView): boolean {
   const [bot] = view.bots;
@@ -58,6 +76,7 @@ export function hostConsequence(view: BotsView, bot: SupervisorBot, here: string
 export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }: BotSwitcherProps) {
   const { open, busy, report } = useBotDialog();
   const setOpen = useCallback((next: boolean) => setBotDialog({ open: next }), []);
+  const work = useBotWork(open, view, directory);
   const [machines, setMachines] = useState<readonly BotMachine[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
   const [moving, setMoving] = useState<string | null>(null);
@@ -179,6 +198,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
           <ul aria-label="Supervisor bots" className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 scrollbar-sleek">
             {view.bots.map((bot) => {
               const selected = bot.id === shown.id;
+              const counts = work.get(bot.id);
               const confirming = pending?.botId === bot.id ? pending : null;
               const targets = machines.filter((machine) => machine.id !== bot.holder?.machineId);
               return (
@@ -205,6 +225,12 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                         </span>
                       ) : null}
                     </span>
+                    {counts ? (
+                      <span className="flex shrink-0 flex-wrap justify-end gap-1 pt-0.5">
+                        <CountPill count={counts.running} word="running" testId="bot-running-count" tone="working" />
+                        <CountPill count={counts.waiting} word="waiting" testId="bot-waiting-count" tone="warning" />
+                      </span>
+                    ) : null}
                   </button>
                   {bot.deleted && !bot.hostedHere ? null : confirming ? (
                     <div role="group" aria-label={`Confirm for ${bot.name}`} className="flex flex-col gap-2 px-2 pt-1.5 text-xs">

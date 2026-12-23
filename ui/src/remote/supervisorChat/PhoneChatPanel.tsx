@@ -15,11 +15,13 @@ import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEven
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
+import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { MobileSheet } from "../chat/MobileSheet";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import { publishPhoneChatPresence } from "./phoneChatPresence";
+import { userFacingError } from "../userFacingError";
 import { usePhoneChatTransport, type PhoneChatRoute, type PhoneChatRouting } from "./usePhoneChatTransport";
 
 /** What the phone needs to reach supervisor chat on the account's machines. */
@@ -29,6 +31,8 @@ export type PhoneChatInputs = {
   readonly holderMachineId: string | null;
   readonly fetchFor: (machineId: string) => SupervisorFetch | null;
   readonly bus: Pick<SupervisorFrameBus, "subscribe">;
+  /** The bot the requests of `fetchFor` name; null for the one the holder hosts. */
+  readonly botId?: string | null;
 };
 
 /** A chat client already routed to the holder (the QA harness), named by the holder's label. */
@@ -45,6 +49,10 @@ export type PhoneChatPanelProps = {
   readonly feed?: readonly ChatFeedEntry[];
   /** Extra composer controls beside Send (the voice button). */
   readonly composerActions?: ReactNode;
+  /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
+  readonly decisionItems?: readonly DecisionShelfItem[];
+  /** True when device access is revoked; wipes persisted drafts immediately. */
+  readonly revoked?: boolean;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
   readonly nowMs?: number;
@@ -91,7 +99,17 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
   return <PhoneChatView {...props} routing={routing} />;
 }
 
-function PhoneChatView({ threadId, variant, feed, composerActions, fill = false, nowMs, routing }: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
+function PhoneChatView({
+  threadId,
+  variant,
+  feed,
+  composerActions,
+  decisionItems,
+  revoked = false,
+  fill = false,
+  nowMs,
+  routing,
+}: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);
   const [sheet, setSheet] = useState<Sheet | null>(null);
@@ -139,7 +157,12 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
     setHarnesses(null);
     void client.listHarnesses().then((result) => {
       if (cancelled) return;
-      setHarnesses(result.ok ? { list: result.value.harnesses, error: null } : { list: [], error: result.error.message });
+      if (!result.ok) console.warn("supervisor chat: the harness list could not be read", result.error);
+      setHarnesses(
+        result.ok
+          ? { list: result.value.harnesses, error: null }
+          : { list: [], error: userFacingError(result.error, { action: "load the harnesses" }) },
+      );
     });
     return () => {
       cancelled = true;
@@ -251,11 +274,14 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
         headerActions={fill ? (
           <>
             {harnessButton}
-            {memoryButton}
             {childrenButton}
           </>
         ) : undefined}
         composerActions={composerActions}
+        decisionItems={decisionItems}
+        hostId={routing.holder?.machineId ?? "direct"}
+        offline={!routing.holderReachable}
+        revoked={revoked}
         nowMs={nowMs}
         className={fill ? "min-h-0 flex-1" : undefined}
       />
@@ -291,9 +317,7 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
         </div>
       </MobileSheet>
 
-      <MobileSheet open={sheet === "memory"} onOpenChange={closeSheet} title="Memory" ariaLabel="Memory" testId="phone-chat-memory-sheet" fullHeight>
-        <SyncedMemoryDrawer client={client} computer={routing.holder?.label} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
-      </MobileSheet>
+      <SyncedMemoryDrawer client={client} computer={routing.holder?.label} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
 
       <MobileSheet open={sheet === "children"} onOpenChange={closeSheet} title="Sub-threads" ariaLabel="Sub-threads" testId="phone-chat-children-sheet">
         <FoldedChildrenSection

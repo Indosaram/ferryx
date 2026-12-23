@@ -2,8 +2,8 @@
 
 The remote gateway is the HTTP and WebSocket server a Ferryx host runs so that paired
 clients can reach it: the remote web and phone client, and other Ferryx machines paired to
-this one. It serves terminals, workspaces and worktrees, agent control, structured and
-reference chat, the remote browser, push registration and machine-to-machine operations.
+this one. It serves terminals, workspaces and worktrees, agent control, reference chat,
+the remote browser, push registration and machine-to-machine operations.
 
 - A started gateway always listens on loopback. Network exposure is off by default; a LAN or
   Tailscale listener, or the relay tunnel, is added only when the owner turns it on.
@@ -107,7 +107,7 @@ same-origin only.
 | Workspaces and worktrees | `/api/v1/workspace/...`, `/api/v1/worktrees/...`, `/api/v1/fs/...`, `/api/v1/github/pr/...` |
 | Agents | `/api/v1/agent-control/...`, `/api/v1/agent-history/...`, `/api/v1/agent-accounts...`, `/api/v1/approvals/issue` |
 | Supervisor | `/api/v1/supervisor...`, `/api/v1/fleet/sessions` |
-| Chat | `/api/v1/reference-chat/...`, `/api/v1/structured-chat/...` |
+| Chat | `/api/v1/reference-chat/...` |
 | Browser | `/api/v1/browser/...` |
 | Machine channels | `/api/v1/attach`, `/api/v1/direct/offer`, `/api/v1/exec/stream`, `/api/v1/tunnel/tcp`, `/api/v1/tunnel/ssh`, `/api/v1/cloud/socket`, `/api/v1/workspace/dag` |
 | Vault | `/api/v1/vault/...` |

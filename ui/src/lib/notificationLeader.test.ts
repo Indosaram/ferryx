@@ -12,7 +12,7 @@ import {
   WINDOW_ATTENTION_STORAGE_PREFIX,
   WindowFocusTracker,
   getPeerWindowAttentionVersion,
-  isBadgeLeader,
+  isAppStateLeader,
   publishWindowAttentionItems,
   publishWindowFocus,
   readPeerWindowAttentionItems,
@@ -94,27 +94,27 @@ describe("notification ownership rule", () => {
   });
 });
 
-describe("dock badge leader", () => {
-  it("gives the badge to the focused window, else the primary window", () => {
-    expect(isBadgeLeader({ selfFocused: true, anyAppWindowFocused: true, isPrimary: false })).toBe(true);
-    expect(isBadgeLeader({ selfFocused: false, anyAppWindowFocused: true, isPrimary: true })).toBe(false);
-    expect(isBadgeLeader({ selfFocused: false, anyAppWindowFocused: false, isPrimary: true })).toBe(true);
-    expect(isBadgeLeader({ selfFocused: false, anyAppWindowFocused: false, isPrimary: false })).toBe(false);
+describe("app state leader", () => {
+  it("gives leadership to the focused window, else the primary window", () => {
+    expect(isAppStateLeader({ selfFocused: true, anyAppWindowFocused: true, isPrimary: false })).toBe(true);
+    expect(isAppStateLeader({ selfFocused: false, anyAppWindowFocused: true, isPrimary: true })).toBe(false);
+    expect(isAppStateLeader({ selfFocused: false, anyAppWindowFocused: false, isPrimary: true })).toBe(true);
+    expect(isAppStateLeader({ selfFocused: false, anyAppWindowFocused: false, isPrimary: false })).toBe(false);
   });
 
-  it("elects exactly one badge owner across two windows for every focus combination", () => {
+  it("elects exactly one leader across two windows for every focus combination", () => {
     for (const focused of [null, "main", "ws-test"] as const) {
       const main = new WindowFocusTracker("main");
       const secondary = new WindowFocusTracker("ws-test");
       for (const tracker of [main, secondary]) {
         if (focused) tracker.apply({ label: focused, focused: true });
       }
-      const badgeOwners = [main, secondary].filter((tracker) => isBadgeLeader({
+      const leaders = [main, secondary].filter((tracker) => isAppStateLeader({
         selfFocused: tracker.isSelfFocused(),
         anyAppWindowFocused: tracker.isAnyFocused(),
         isPrimary: tracker.selfLabel === "main",
       }));
-      expect(badgeOwners.map((tracker) => tracker.selfLabel)).toEqual([focused ?? "main"]);
+      expect(leaders.map((tracker) => tracker.selfLabel)).toEqual([focused ?? "main"]);
     }
   });
 

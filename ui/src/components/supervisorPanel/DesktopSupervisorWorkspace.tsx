@@ -525,7 +525,7 @@ export function DesktopSupervisorWorkspace({
       const entry = view.log.all.find((line) => line.id === id);
       void feedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
     };
-    const waitingRows = view.sessions.filter((row) => row.glyph === "needsYou" || row.glyph === "failed");
+    const waitingRows = view.sessions.filter((row) => row.waiting);
     const heldDraftFor = (sessionRef: string) => {
       const heldDraft = heldDraftControlsFor(sessionRef, chipsFor(sessionRef));
       return heldDraft ? <HeldDraftIndicator heldDraft={heldDraft} /> : null;
@@ -1086,7 +1086,7 @@ export function DesktopSupervisorWorkspace({
                       <ConfirmedDecision key={entry.promptId} entry={entry} onDone={() => dismissAnswered(entry.promptId)} />
                     ))}
                     {view.sessions
-                      .filter((row) => row.glyph === "needsYou" || row.glyph === "failed")
+                      .filter((row) => row.waiting)
                       .map((row) => {
                         const chips = chipsFor(row.sessionRef);
                         const heldDraft = heldDraftControlsFor(row.sessionRef, chips);

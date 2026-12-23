@@ -2011,7 +2011,9 @@ mod retirement_tests {
         manager.restore_retired_worktree(&receipt.id).unwrap();
         assert!(!receipt.retired_path.exists());
         assert_eq!(
-            fs::read_to_string(path.join("vendor/lib.txt")).unwrap(),
+            fs::read_to_string(path.join("vendor/lib.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "library\n"
         );
         assert!(!git_status_porcelain(&path.join("vendor")).unwrap().is_dirty);

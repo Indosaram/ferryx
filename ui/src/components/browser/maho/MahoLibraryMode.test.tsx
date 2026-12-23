@@ -28,6 +28,11 @@ const host = vi.hoisted(() => ({
   recovery: null as "recoveredFromBackup" | "resetCorrupt" | null,
   /** One-shot host failure: the next bookmarks read rejects with a structured IPC error. */
   failNextBookmarksRead: false,
+  /** Optional one-shot error code for bookmark/history/download calls. */
+  nextReadErrorCode: null as string | null,
+  /** When true, bookmark mutations pause until `pendingBookmarkWrite.resolve/reject` is called. */
+  deferBookmarkWrite: false,
+  pendingBookmarkWrite: null as { resolve: () => void; reject: (err: unknown) => void } | null,
   tree: { version: 1, folders: [] as unknown[], bookmarks: [] as unknown[] },
   history: [] as unknown[],
   downloads: [] as unknown[],
@@ -41,11 +46,16 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "cmd_browser_bookmarks_get") {
       if (host.failNextBookmarksRead) {
         host.failNextBookmarksRead = false;
-        throw { code: "IO_ERROR", message: "unreadable" };
+        throw { code: host.nextReadErrorCode ?? "IO_ERROR", message: "unreadable" };
       }
       return { tree: host.tree, recovery: host.recovery };
     }
     if (command === "cmd_browser_bookmark_add") {
+      if (host.deferBookmarkWrite) {
+        await new Promise<void>((resolve, reject) => {
+          host.pendingBookmarkWrite = { resolve, reject };
+        });
+      }
       const mark = {
         id: "b-new",
         title: String(args.title ?? ""),
@@ -58,6 +68,11 @@ vi.mock("@tauri-apps/api/core", () => ({
       return mark;
     }
     if (command === "cmd_browser_bookmark_update") {
+      if (host.deferBookmarkWrite) {
+        await new Promise<void>((resolve, reject) => {
+          host.pendingBookmarkWrite = { resolve, reject };
+        });
+      }
       host.tree = {
         ...host.tree,
         bookmarks: host.tree.bookmarks.map((candidate) => {
@@ -76,10 +91,29 @@ vi.mock("@tauri-apps/api/core", () => ({
       return { tree: host.tree, recovery: host.recovery };
     }
     if (command === "cmd_browser_bookmark_folder_create") {
+      if (host.deferBookmarkWrite) {
+        await new Promise<void>((resolve, reject) => {
+          host.pendingBookmarkWrite = { resolve, reject };
+        });
+      }
       return { id: "f-new", name: String(args.name ?? ""), parentId: String(args.parentId ?? "bar"), position: 0, createdAt: 1 };
     }
-    if (command === "cmd_browser_history_list") return host.history;
-    if (command === "cmd_browser_download_list") return host.downloads;
+    if (command === "cmd_browser_history_list") {
+      if (host.nextReadErrorCode) {
+        const code = host.nextReadErrorCode;
+        host.nextReadErrorCode = null;
+        throw { code, message: "history failed" };
+      }
+      return host.history;
+    }
+    if (command === "cmd_browser_download_list") {
+      if (host.nextReadErrorCode) {
+        const code = host.nextReadErrorCode;
+        host.nextReadErrorCode = null;
+        throw { code, message: "download list failed" };
+      }
+      return host.downloads;
+    }
     return undefined;
   }),
 }));
@@ -114,6 +148,9 @@ beforeEach(() => {
   host.calls.length = 0;
   host.recovery = null;
   host.failNextBookmarksRead = false;
+  host.nextReadErrorCode = null;
+  host.deferBookmarkWrite = false;
+  host.pendingBookmarkWrite = null;
   host.history = [];
   host.downloads = [];
   host.tree = { version: 1, folders: [], bookmarks: [] };
@@ -504,7 +541,8 @@ describe("bookmarks", () => {
     render(<MahoLibraryMode store={makeStore()} defaultCategory="bookmarks" />);
 
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("IO_ERROR");
+    expect(alert.textContent?.trim().length).toBeGreaterThan(0);
+    expect(alert.textContent).not.toContain("IO_ERROR");
     expect(screen.queryByTestId("maho-library-bookmark-recovery")).toBeNull();
   });
 });
@@ -544,5 +582,173 @@ describe("native occlusion", () => {
     });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByTestId("native-interactive")).toHaveTextContent("true");
+  });
+});
+
+describe("media, archive errors, async bookmark forms, and readable error text", () => {
+  it("never fetches remote tab URLs in Media, excludes private tabs, uses local thumbnails, and shows an empty state", () => {
+    const store = makeStore();
+    const { rerender } = render(<MahoLibraryMode store={store} showMedia defaultCategory="media" />);
+    expect(screen.getByTestId("maho-library-media")).toHaveTextContent("No media tabs");
+
+    expect(store.upsertTab({ browserId: "img-remote", url: "https://cdn.test/photo.png", title: "Remote photo" }).ok).toBe(true);
+    expect(store.upsertTab({ browserId: "img-thumb", url: "https://cdn.test/chart.jpg", title: "Captured chart" }).ok).toBe(true);
+    expect(store.upsertTab({ browserId: "img-private", url: "https://secret.test/pic.png", title: "Secret pic", private: true }).ok).toBe(true);
+
+    rerender(
+      <MahoLibraryMode
+        store={store}
+        showMedia
+        defaultCategory="media"
+        thumbnails={{
+          "img-thumb": "data:image/png;base64,iVBORw0KGgo=",
+          "img-private": "data:image/png;base64,iVBORw0KGgo=",
+        }}
+      />,
+    );
+
+    const mediaList = screen.getByTestId("maho-library-media");
+    const imgs = mediaList.querySelectorAll("img");
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0]).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
+    expect(mediaList).toHaveTextContent("Remote photo");
+    expect(mediaList).not.toHaveTextContent("Secret pic");
+  });
+
+  it("reports archive restore and delete failures without leaking raw store or IPC codes", () => {
+    const store = makeStore();
+    archiveClosedTab(store, "arch-1", "Docs");
+    const restoreSpy = vi.spyOn(store, "restoreFromArchive")
+      .mockReturnValueOnce({ ok: false, error: "unknown-archive-entry" })
+      .mockReturnValueOnce({ ok: false, error: "unknown-space" });
+    const onOpenTab = vi.fn();
+
+    render(<MahoLibraryMode store={store} onOpenTab={onOpenTab} />);
+    fireEvent.click(screen.getByRole("button", { name: "Restore archived tab Docs" }));
+
+    expect(restoreSpy).toHaveBeenCalledWith("arch-1");
+    expect(onOpenTab).not.toHaveBeenCalled();
+    const restoreAlert1 = screen.getByRole("alert");
+    expect(restoreAlert1.textContent?.trim().length).toBeGreaterThan(0);
+    expect(restoreAlert1.textContent).not.toContain("unknown-archive-entry");
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore archived tab Docs" }));
+    const restoreAlert2 = screen.getByRole("alert");
+    expect(restoreAlert2.textContent?.trim().length).toBeGreaterThan(0);
+    expect(restoreAlert2.textContent).not.toContain("unknown-space");
+
+    const row = screen.getByRole("button", { name: "Restore archived tab Docs" }).closest(".maho-library-row") as Element;
+    const setStateSpy = vi.spyOn(store, "setState").mockImplementationOnce(() => {
+      throw { code: "UNKNOWN_ERROR" };
+    });
+    fireEvent.contextMenu(row);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(setStateSpy).toHaveBeenCalled();
+    const deleteAlert = screen.getByRole("alert");
+    expect(deleteAlert.textContent?.trim().length).toBeGreaterThan(0);
+    expect(deleteAlert.textContent).not.toContain("UNKNOWN_ERROR");
+  });
+
+  it("keeps bookmark add, folder, and edit inputs until save resolves, blocks double submit, preserves post-submit typing, and clears stale errors", async () => {
+    host.tree = {
+      version: 1,
+      folders: [],
+      bookmarks: [{ id: "b1", title: "Docs", url: "https://docs.test", parentId: "bar", position: 0, createdAt: 1 }],
+    };
+    host.deferBookmarkWrite = true;
+    render(<MahoLibraryMode store={makeStore()} defaultCategory="bookmarks" />);
+    await screen.findByText("Docs");
+
+    // 1. Add bookmark: keep input while pending, block double submit, preserve post-submit edit.
+    const titleInput = screen.getByLabelText("New bookmark title") as HTMLInputElement;
+    const urlInput = screen.getByLabelText("New bookmark URL") as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: "Guide" } });
+    fireEvent.change(urlInput, { target: { value: "https://guide.test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add bookmark" }));
+
+    expect(titleInput.value).toBe("Guide");
+    expect(urlInput.value).toBe("https://guide.test");
+    expect(screen.getByRole("button", { name: "Add bookmark" })).toBeDisabled();
+    fireEvent.submit(titleInput.closest("form") as HTMLFormElement);
+    expect(host.calls.filter((c) => c.command === "cmd_browser_bookmark_add")).toHaveLength(1);
+
+    // Reject first attempt -> inputs stay intact, error shown.
+    await act(async () => {
+      host.pendingBookmarkWrite?.reject({ code: "UNKNOWN_ERROR" });
+      host.pendingBookmarkWrite = null;
+    });
+    const addAlert = await screen.findByRole("alert");
+    expect(addAlert.textContent?.trim().length).toBeGreaterThan(0);
+    expect(addAlert.textContent).not.toContain("UNKNOWN_ERROR");
+    expect(titleInput.value).toBe("Guide");
+
+    // Resubmit, type new text while in-flight, and resolve -> stale error cleared, new text preserved.
+    fireEvent.click(screen.getByRole("button", { name: "Add bookmark" }));
+    fireEvent.change(titleInput, { target: { value: "Next draft" } });
+    await act(async () => {
+      host.pendingBookmarkWrite?.resolve();
+      host.pendingBookmarkWrite = null;
+    });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(titleInput.value).toBe("Next draft");
+
+    // 2. Folder creation: keep open while saving and block double submit.
+    fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+    const folderInput = screen.getByLabelText("New folder name") as HTMLInputElement;
+    fireEvent.change(folderInput, { target: { value: "Research" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+    expect(screen.getByLabelText("New folder name")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create folder" })).toBeDisabled();
+    await act(async () => {
+      host.pendingBookmarkWrite?.resolve();
+      host.pendingBookmarkWrite = null;
+    });
+    await waitFor(() => expect(screen.queryByLabelText("New folder name")).toBeNull());
+
+    // 3. Edit bookmark: keep form open on failure, close on success when untouched.
+    fireEvent.click(screen.getByRole("button", { name: "Edit Docs" }));
+    const editTitle = screen.getByLabelText("Bookmark name") as HTMLInputElement;
+    fireEvent.change(editTitle, { target: { value: "Docs v2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByLabelText("Bookmark name")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    await act(async () => {
+      host.pendingBookmarkWrite?.reject({ code: "BROWSER_NOT_FOUND" });
+      host.pendingBookmarkWrite = null;
+    });
+    const editAlert = await screen.findByRole("alert");
+    expect(editAlert.textContent?.trim().length).toBeGreaterThan(0);
+    expect(editAlert.textContent).not.toContain("BROWSER_NOT_FOUND");
+    expect((screen.getByLabelText("Bookmark name") as HTMLInputElement).value).toBe("Docs v2");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await act(async () => {
+      host.pendingBookmarkWrite?.resolve();
+      host.pendingBookmarkWrite = null;
+    });
+    await waitFor(() => expect(screen.queryByLabelText("Bookmark name")).toBeNull());
+  });
+
+  it("translates raw IPC error codes into readable descriptions in Bookmarks, History, and Downloads", async () => {
+    host.failNextBookmarksRead = true;
+    host.nextReadErrorCode = "UNKNOWN_ERROR";
+    const { unmount } = render(<MahoLibraryMode store={makeStore()} defaultCategory="bookmarks" />);
+    const bmAlert = await screen.findByRole("alert");
+    expect(bmAlert.textContent?.trim().length).toBeGreaterThan(0);
+    expect(bmAlert).not.toHaveTextContent("UNKNOWN_ERROR");
+    unmount();
+
+    host.nextReadErrorCode = "BROWSER_NOT_FOUND";
+    const { unmount: unmountHistory } = render(<MahoLibraryMode store={makeStore()} defaultCategory="history" />);
+    const histAlert = await screen.findByRole("alert");
+    expect(histAlert.textContent?.trim().length).toBeGreaterThan(0);
+    expect(histAlert).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    unmountHistory();
+
+    host.nextReadErrorCode = "UNKNOWN_ERROR";
+    render(<MahoLibraryMode store={makeStore()} defaultCategory="downloads" />);
+    const dlAlert = await screen.findByRole("alert");
+    expect(dlAlert.textContent?.trim().length).toBeGreaterThan(0);
+    expect(dlAlert).not.toHaveTextContent("UNKNOWN_ERROR");
   });
 });

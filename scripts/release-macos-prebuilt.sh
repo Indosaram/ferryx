@@ -26,6 +26,10 @@ out=$4
 : "${CARGO_TARGET_DIR:?set CARGO_TARGET_DIR to a private target directory}"
 mkdir -p "$CARGO_TARGET_DIR" "$out/release" "$out/bundle/macos" "$out/ffmpeg-payload"
 
+# One Ferryx build at a time on a host with scripts/lib/cargo-host-lock.pl installed. Taken before
+# the target lock, in the same order as the script that runs this one.
+if [[ -x $HOME/.local/bin/ferryx-build-lock ]]; then "$HOME/.local/bin/ferryx-build-lock" hold $$; fi
+
 # One release at a time owns CARGO_TARGET_DIR, from the prune below to the last copy into $out.
 # The release build script that runs this one holds the lock already (its pid is our parent's);
 # run on its own, this script takes it, waiting up to an hour for another release.

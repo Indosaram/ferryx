@@ -685,7 +685,8 @@ pub(super) fn published_create_provider_session_for_startup(
     startup: &crate::remote::machine_protocol::Startup,
 ) -> Option<crate::daemon::protocol::AgentProviderSession> {
     match startup {
-        crate::remote::machine_protocol::Startup::Shell => None,
+        crate::remote::machine_protocol::Startup::Shell
+        | crate::remote::machine_protocol::Startup::AgentLaunch { .. } => None,
         crate::remote::machine_protocol::Startup::AgentResume {
             provider_session, ..
         } => published_create_provider_session(None, provider_session),
@@ -694,6 +695,19 @@ pub(super) fn published_create_provider_session_for_startup(
             mode,
             ..
         } => published_create_provider_session(Some(*mode), provider_session),
+    }
+}
+
+fn launched_agent_for_startup(
+    startup: &crate::remote::machine_protocol::Startup,
+) -> Option<String> {
+    match startup {
+        crate::remote::machine_protocol::Startup::AgentLaunch { agent_type, .. } => Some(
+            crate::agent_detect::registry::by_id(agent_type)
+                .map(|spec| spec.id.to_string())
+                .unwrap_or_else(|| agent_type.trim().to_ascii_lowercase()),
+        ),
+        _ => None,
     }
 }
 
@@ -2042,7 +2056,7 @@ impl DaemonSessionService {
                 sources.push(crate::terminal::continue_startup::ContinueSource {
                     session_id: state.session_id.clone(),
                     running: self.session_is_live(&state.session_id),
-                    working: state.state.trim().eq_ignore_ascii_case("working"),
+                    working: crate::daemon::agent_state::is_working(&state.state),
                 });
             }
         }
@@ -2053,14 +2067,15 @@ impl DaemonSessionService {
         )
     }
 
+    /// The activity word a remote client is shown for this session: the kernel whitelist, plus
+    /// `idle`, which the daemon knows first-hand (a word handed in by a peer stays filtered).
     pub fn session_activity_state(&self, session_id: &str) -> Option<String> {
         let current = self.agent_states.current(session_id)?;
-        match current.state.trim().to_ascii_lowercase().as_str() {
-            "working" => Some("working".to_string()),
-            "waiting" | "blocked" => Some("waiting".to_string()),
-            "done" => Some("done".to_string()),
-            _ => None,
+        let state = current.state.trim();
+        if state.eq_ignore_ascii_case("idle") {
+            return Some("idle".to_string());
         }
+        ferryx_core::protocol_kernels::sanitize_activity_state(state).map(str::to_string)
     }
 
     /// The agent the daemon knows runs in this PTY: one that reported itself, or one the process
@@ -2242,6 +2257,87 @@ impl DaemonSessionService {
         session_id: &str,
     ) -> Option<crate::daemon::protocol::AgentProviderSession> {
         self.agent_states.current(session_id)?.provider_session
+    }
+
+    /// Fill the labels an inventory listing reads live and never journals: the screen's OSC
+    /// title where the record has none, the agent or program in the pane's foreground, and an
+    /// agent conversation's first prompt. Every source that cannot answer leaves its field empty,
+    /// so a client falls back exactly as it does for an older host. One process listing serves the
+    /// pass.
+    pub(crate) fn label_inventory_sessions(
+        &self,
+        sessions: &mut [crate::remote::machine_protocol::Session],
+    ) {
+        let mut listing: Option<Option<crate::terminal::foreground::ProcessSnapshot>> = None;
+        for session in sessions.iter_mut().filter(|session| session.running) {
+            let id = session.target.session_id.clone();
+            if session.title.is_none() {
+                session.title = self
+                    .terminal_service
+                    .output_hub()
+                    .screen_title(&id)
+                    .map(|(_, title)| title.trim().to_owned())
+                    .filter(|title| !title.is_empty());
+            }
+            if let Some(pty) = self.terminal_service.get_session(&id) {
+                let snapshot = listing.get_or_insert_with(|| {
+                    crate::terminal::foreground::capture_process_snapshot().ok()
+                });
+                match snapshot.as_ref().and_then(|snapshot| {
+                    crate::terminal::foreground::foreground_label(&pty, snapshot)
+                }) {
+                    // The listing is positive process evidence: an agent pane the observer has
+                    // not sampled since this daemon started (an idle pane) is still that agent.
+                    Some(crate::terminal::foreground::ForegroundLabel::Agent(agent)) => {
+                        session.agent_type.get_or_insert(agent);
+                    }
+                    Some(crate::terminal::foreground::ForegroundLabel::Program(program)) => {
+                        session.foreground = Some(program);
+                    }
+                    None => {}
+                }
+            }
+            if let Some(agent) = session.agent_type.clone() {
+                session.thread_title = self.agent_thread_title(session, &agent);
+            }
+        }
+    }
+
+    /// The first prompt of the conversation `agent` holds in this pane, read from the same store
+    /// the reference-chat history route resolves. A conversation's first prompt never changes, so
+    /// a found title is kept per provider session and the store is read once.
+    fn agent_thread_title(
+        &self,
+        session: &crate::remote::machine_protocol::Session,
+        agent: &str,
+    ) -> Option<String> {
+        static TITLES: std::sync::OnceLock<Mutex<HashMap<(String, String), String>>> =
+            std::sync::OnceLock::new();
+        let provider = self.session_provider_session(&session.target.session_id)?;
+        let key = (agent.to_owned(), provider.id.clone());
+        let titles = TITLES.get_or_init(Default::default);
+        if let Some(title) = titles.lock().get(&key) {
+            return Some(title.clone());
+        }
+        use crate::remote::reference_chat::{history, ReferenceTargetRef};
+        let target = ReferenceTargetRef::with_provider_session(
+            crate::scoped_contracts::TargetRef {
+                host_id: crate::remote::reference_chat::files::reference_host_id(),
+                owner_id: String::new(),
+                epoch: session.target.daemon_epoch,
+                backend_session_id: session.target.session_id.clone(),
+            },
+            provider.id.clone(),
+        );
+        let mut identity = history::ReferenceHistoryIdentity::new(target, agent)
+            .with_agent_session_id(provider.id.clone());
+        if let Some(path) = provider.transcript_path {
+            identity = identity.with_provider_transcript_path(path);
+        }
+        let home = crate::ipc::file_link::home_dir()?;
+        let title = history::reference_history_first_prompt(&home, &identity)?;
+        titles.lock().insert(key, title.clone());
+        Some(title)
     }
 
     /// Durable store of paired-host sessions, keyed by `descriptor.backendSessionId`.
@@ -2602,6 +2698,8 @@ impl DaemonSessionService {
                     .paired()
                     .live_state(session_id)
                     .and_then(|live| live.remote_pid),
+                thread_title: None,
+                foreground: None,
             });
         }
 
@@ -2631,6 +2729,8 @@ impl DaemonSessionService {
                 start_sequence,
                 end_sequence,
                 pid: details.pid,
+                thread_title: None,
+                foreground: None,
             });
         }
 
@@ -2726,6 +2826,8 @@ impl DaemonSessionService {
                     start_sequence,
                     end_sequence,
                     pid: None,
+                    thread_title: None,
+                    foreground: None,
                 });
             }
         };
@@ -2748,6 +2850,8 @@ impl DaemonSessionService {
             start_sequence,
             end_sequence,
             pid: pty.pid().map(crate::ssh::bridge::RemotePid),
+            thread_title: None,
+            foreground: None,
         })
     }
 
@@ -3021,6 +3125,25 @@ impl DaemonSessionService {
                     mode: *mode,
                 })
             }
+            Startup::AgentLaunch {
+                agent_type,
+                model,
+                effort,
+                permission_mode,
+            } => {
+                let plan = crate::terminal::launch_startup::resolve_agent_launch_plan(
+                    agent_type,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    permission_mode.as_deref(),
+                )
+                .map_err(str::to_string)?;
+                Some(TerminalStartup::AgentLaunch {
+                    command: plan.command,
+                    args: plan.args,
+                    account_id: None,
+                })
+            }
         };
         let worktree = request.worktree.as_ref().map(|w| WorktreeIdentity {
             ws_id: w.ws_id.clone(),
@@ -3105,6 +3228,8 @@ impl DaemonSessionService {
                 | "OPERATION_OUTCOME_UNKNOWN"
                 | "REQUEST_CONFLICT"
                 | "AGENT_RESUME_UNSUPPORTED"
+                | "AGENT_LAUNCH_UNSUPPORTED"
+                | "AGENT_NOT_INSTALLED"
                 | "AGENT_TRANSCRIPT_UNVERIFIED"
                 | "AGENT_CWD_MISMATCH"
                 | "DAEMON_RETIRING" => code,
@@ -3122,14 +3247,24 @@ impl DaemonSessionService {
         let Some(mut record) = self.workspace_service.journal.session(id)? else {
             return self.desktop_gui_detail(id, epoch);
         };
-        if let Some(exit) = record.exit {
-            record.session.running = false;
-            return Ok(SessionDetail::Exited {
-                session: record.session,
-                exit,
-            });
+        let process = self.machine_process(id);
+        if let Some(exit) = record.exit.take() {
+            let handed_over_alive = matches!(&process, Some(MachineProcess::Pty(pty))
+                if pty.is_adopted() && pty.state() == PtySessionState::Running);
+            if !handed_over_alive {
+                record.session.running = false;
+                return Ok(SessionDetail::Exited {
+                    session: record.session,
+                    exit,
+                });
+            }
+            // Daemons before 2026.1223.4 recorded the end of a session they were only handing over.
+            record.session.running = true;
+            self.workspace_service
+                .journal
+                .save_session(record.clone())?;
         }
-        match self.machine_process(id) {
+        match process {
             None => {
                 return Ok(SessionDetail::Expired {
                     target: record.session.target,
@@ -4982,6 +5117,18 @@ impl DaemonSessionService {
                 } else {
                     cwd
                 };
+                if machine.is_some() {
+                    if let Some(TerminalStartup::AgentLaunch { command, .. }) = &spawn_startup {
+                        if !crate::terminal::launch_startup::is_launch_command_installed_in(
+                            command,
+                            &crate::terminal::shell::legacy_search_paths(),
+                        ) {
+                            return Err(SpawnError::Other(
+                                crate::terminal::launch_startup::AGENT_NOT_INSTALLED.to_string(),
+                            ));
+                        }
+                    }
+                }
                 let resume_cwd = if machine.is_some() {
                     if let Some((agent_type, provider_session, continue_mode)) = match &spawn_startup {
                         Some(TerminalStartup::AgentResume {
@@ -5100,7 +5247,7 @@ impl DaemonSessionService {
                         if key.agent_type == agent && key.provider_id == id {
                             let working = agent_states
                                 .current(session_id)
-                                .is_some_and(|state| state.state.trim().eq_ignore_ascii_case("working"));
+                                .is_some_and(|state| crate::daemon::agent_state::is_working(&state.state));
                             sources.push(crate::terminal::continue_startup::ContinueSource {
                                 session_id: session_id.clone(),
                                 running: live(session_id),
@@ -5124,7 +5271,7 @@ impl DaemonSessionService {
                             sources.push(crate::terminal::continue_startup::ContinueSource {
                                 session_id: state.session_id.clone(),
                                 running: live(&state.session_id),
-                                working: state.state.trim().eq_ignore_ascii_case("working"),
+                                working: crate::daemon::agent_state::is_working(&state.state),
                             });
                         }
                     }
@@ -5295,6 +5442,9 @@ impl DaemonSessionService {
                     .output_hub()
                     .session_sequence_range(&session_id)
                     .unwrap_or_default();
+                let launched_agent = machine
+                    .as_ref()
+                    .and_then(|machine| launched_agent_for_startup(&machine.request.startup));
                 let durable = machine.as_ref().map(|machine| {
                     crate::remote::machine_operation_journal::MachineSession {
                         creator_device: machine.device.clone(),
@@ -5317,6 +5467,9 @@ impl DaemonSessionService {
                                     agent_type,
                                     ..
                                 } => Some(agent_type.clone()),
+                                crate::remote::machine_protocol::Startup::AgentLaunch { .. } => {
+                                    launched_agent.clone()
+                                }
                             },
                             provider_session: published_create_provider_session_for_startup(
                                 &machine.request.startup,
@@ -5326,6 +5479,8 @@ impl DaemonSessionService {
                             ),
                             end_sequence: crate::scoped_contracts::Epoch(end_sequence.unwrap_or(0)),
                             pid: None,
+                            thread_title: None,
+                            foreground: None,
                         },
                         exit: None,
                         agent_stamps: None,
@@ -5351,7 +5506,7 @@ impl DaemonSessionService {
                     session_id.clone(),
                     StoredSessionMeta {
                         lineage: None,
-                        spawned_agent: None,
+                        spawned_agent: launched_agent,
                         client_request_id: client_request_id.to_string(),
                         machine_session: durable.as_ref().map(|r| r.session.clone()),
                         workspace_id: workspace_id_owned.clone(),
@@ -5464,6 +5619,12 @@ impl DaemonSessionService {
                 };
                 tokio::spawn(async move {
                     let _ = lifecycle_rx.changed().await;
+                    // A session handed to a successor daemon is still running there: its worktree
+                    // stays held, and neither the journal nor a client may learn of an exit.
+                    let handed_over = exited_pty
+                        .as_ref()
+                        .is_some_and(|pty| pty.is_relinquished());
+                    let on_worktree_exit = on_worktree_exit.filter(|_| !handed_over);
                     if let (Some(callback), Some(path)) = (on_worktree_exit, custody_path) {
                         let id = cleanup_session_id.clone();
                         if let Err(error) = crate::ipc::run_blocking(move || {
@@ -5486,7 +5647,7 @@ impl DaemonSessionService {
                     }
                     let had_durable_exit = durable_exit.is_some();
                     let gui_exit_workspaces = Arc::clone(&lifecycle_workspaces);
-                    if let Some(mut record) = durable_exit {
+                    if let Some(mut record) = durable_exit.filter(|_| !handed_over) {
                         record.session.running = false;
                         record.exit = Some(crate::remote::machine_protocol::ExitMetadata {
                             code: exited_pty.as_ref().and_then(|p| match p.state() {
@@ -5530,7 +5691,7 @@ impl DaemonSessionService {
                         .retain(|_, entry| entry.session_id != cleanup_session_id);
                     let removed_meta = cleanup_metadata.write().remove(&cleanup_session_id);
                     if let Some(meta) = removed_meta {
-                        if !had_durable_exit {
+                        if !had_durable_exit && !handed_over {
                             // A desktop GUI session has no machine journal record, but the machine
                             // inventory still has to learn it exited.
                             let exit_workspaces = Arc::clone(&gui_exit_workspaces);
@@ -6124,11 +6285,12 @@ impl DaemonSessionService {
                     is_paired_proxy: Some(false),
                     generation: Some(details.generation.to_string()),
                     stream_attachments: None,
+                    target_epoch: None,
                 },
             };
         }
         if super::super::terminal::paired_runtime::Runtime::owns(session_id) {
-            if let Some(_descriptor) = self.terminal_service.paired().descriptor(session_id) {
+            if let Some(descriptor) = self.terminal_service.paired().descriptor(session_id) {
                 let (start_sequence, end_sequence) = self
                     .terminal_service
                     .output_hub()
@@ -6138,7 +6300,7 @@ impl DaemonSessionService {
                 let (outcome, generation, exit_code, reason) =
                     status.unwrap_or_else(|| ("owner_unavailable".into(), None, None, None));
                 let running = outcome == "proxy_attached";
-                // The proxy actor's own lifetime incarnation. Reporting `None` here left the
+                // The live proxy's session identity. Reporting `None` here left the
                 // attach fence unable to prove identity, so every paired attach was rejected as
                 // unprovable (`Attach binding incarnation cannot be proven`, ipc/terminal.rs).
                 let incarnation = self
@@ -6177,6 +6339,7 @@ impl DaemonSessionService {
                         is_paired_proxy: Some(true),
                         generation: generation.map(|g| g.0.to_string()),
                         stream_attachments: None,
+                        target_epoch: Some(descriptor.target.daemon_epoch.0.to_string()),
                     },
                 };
             }
@@ -6312,6 +6475,7 @@ impl DaemonSessionService {
                 is_paired_proxy: Some(false),
                 generation: None,
                 stream_attachments: None,
+                target_epoch: None,
             },
         }
     }
@@ -6390,6 +6554,7 @@ fn keeper_describe_ok(
             is_paired_proxy: Some(false),
             generation: Some(status.epoch.to_string()),
             stream_attachments: None,
+            target_epoch: None,
         },
     }
 }
@@ -6670,6 +6835,11 @@ mod tests {
         assert!(
             !incarnation.is_empty(),
             "an incarnation must be a real value"
+        );
+        assert_eq!(
+            first.target_epoch.as_deref(),
+            Some("10"),
+            "a paired describe names the epoch its pane binding must carry"
         );
         assert_eq!(
             Some(incarnation.clone()),

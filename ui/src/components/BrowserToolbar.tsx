@@ -6,8 +6,6 @@ import {
   ExternalLink,
   ZoomIn,
   ZoomOut,
-  Target,
-  RefreshCw,
   History as HistoryIcon,
   Bug,
   MousePointer2,
@@ -17,15 +15,13 @@ import {
   MoreHorizontal,
   BookOpen,
   Puzzle,
+  X,
   type LucideIcon,
 } from "lucide-react";
 import {
   BROWSER_SHORTCUT_EVENT,
-  extractBrowserErrorCode,
-  focusBrowser,
   focusAppWebview,
   getBrowserEngineStatus,
-  getBrowserState,
   onBrowserShortcutRequested,
   openBrowserDevtools,
   openExternalUrl,
@@ -35,6 +31,7 @@ import {
   type BrowserShortcutDomEvent,
   type DesignFeedbackTarget,
 } from "../lib/browserTauri";
+import { describeBrowserError } from "../lib/browserErrorText";
 import { UrlSecurityIcon } from "./browser/UrlSecurityIcon";
 import { BrowserHistoryMenu } from "./browser/BrowserHistoryMenu";
 import { BrowserOmniboxList, omniboxSuggestionTarget, useOmniboxSuggestions } from "./browser/BrowserOmniboxSuggestions";
@@ -138,11 +135,10 @@ function ToolbarButton({
 
 type ExtensionsStatus = "loading" | "error" | BrowserEngineStatus;
 
-/** Every toolbar failure names the action the user took plus the backend's structured code, so a
- * failed action can never read as a successful one. The code comes from the IPC error contract,
- * never from matching message prose. */
-function actionFailureMessage(action: string, error: unknown): string {
-  return `${action} failed: ${extractBrowserErrorCode(error)}`;
+/** Every toolbar failure names the action the user took plus plain-words error text so a
+ * failed action can never read as a successful one. */
+function actionFailureMessage(action: string, error: unknown, privateTab = false): string {
+  return `${action} failed: ${describeBrowserError(error, { context: action, privateTab })}`;
 }
 
 interface BrowserToolbarProps {
@@ -152,7 +148,7 @@ interface BrowserToolbarProps {
   // (macOS `WKWebView.reloadFromOrigin`, Linux WebKitGTK `reload_bypass_cache`) and answers a
   // structured error where this build has no such binding (Windows carries no WebView2 binding),
   // so the flag is never silently dropped on the way to the engine.
-  onReload: (options?: BrowserReloadOptions) => void;
+  onReload: (options?: BrowserReloadOptions) => void | Promise<void>;
   onGoBack?: () => void;
   onGoForward?: () => void;
   onToggleElementPick?: () => void;
@@ -210,7 +206,26 @@ export function BrowserToolbar({
   const [omniboxOpen, setOmniboxOpen] = useState(false);
   const [selectedHistoryIndex, setSelectedHistoryIndex] = useState(-1);
   const { tree: bookmarkTree } = useBookmarks();
-  const [actionError, setActionError] = useState<string | null>(null);
+  const isPrivateTab = isPrivateBrowserProfileId(tab.profileId);
+  const isPrivateTabRef = useRef(isPrivateTab);
+  isPrivateTabRef.current = isPrivateTab;
+  const actionSeqRef = useRef(0);
+  const actionLastSuccessSeqRef = useRef<Record<string, number>>({});
+  // Actions up to this sequence were started for the tab this toolbar showed before.
+  const actionFloorRef = useRef(0);
+  const [actionErrorState, setActionErrorState] = useState<{ seq: number; action: string; message: string } | null>(null);
+  const actionError = actionErrorState?.message ?? null;
+  const beginToolbarAction = useCallback(() => ++actionSeqRef.current, []);
+  const failToolbarAction = useCallback((action: string, error: unknown, seq = ++actionSeqRef.current) => {
+    if (seq <= actionFloorRef.current || seq < (actionLastSuccessSeqRef.current[action] ?? 0)) return;
+    const message = actionFailureMessage(action, error, isPrivateTabRef.current);
+    setActionErrorState((current) => (current && seq < current.seq ? current : { seq, action, message }));
+  }, []);
+  const succeedToolbarAction = useCallback((action: string, seq: number) => {
+    actionLastSuccessSeqRef.current[action] = Math.max(actionLastSuccessSeqRef.current[action] ?? 0, seq);
+    setActionErrorState((current) => (current && current.action === action && seq > current.seq ? null : current));
+  }, []);
+  const clearToolbarError = useCallback(() => setActionErrorState(null), []);
   const { settings } = useBrowserSettings();
   const recentHistory = useRecentBrowserHistory(settings.rememberBrowsingHistory);
   // The toolbar owns the picker's armed state so the element-pick -> design-feedback flow works
@@ -219,8 +234,12 @@ export function BrowserToolbar({
     browserId: tab.browserId,
     designFeedbackTargets,
     picking: elementPickingProp,
+    privateTab: isPrivateTab,
     onToggle: onToggleElementPick,
-    onFailure: (failure) => setActionError(failure ? actionFailureMessage(failure.action, failure.error) : null),
+    onFailure: (failure) => {
+      if (failure) failToolbarAction(failure.action, failure.error);
+      else setActionErrorState((current) => (current?.action.startsWith("Element pick") ? null : current));
+    },
   });
   const navigation = useBrowserTabNavigation(tab.browserId, Boolean(tab.canGoBack), Boolean(tab.canGoForward));
 
@@ -251,7 +270,9 @@ export function BrowserToolbar({
       })
       .catch((error: unknown) => {
         if (disposed) return;
-        setExtensionsErrorCode(extractBrowserErrorCode(error));
+        setExtensionsErrorCode(
+          describeBrowserError(error, { context: "Browser engine check", privateTab: isPrivateTabRef.current }),
+        );
         setExtensionsStatus("error");
       });
     return () => {
@@ -300,6 +321,12 @@ export function BrowserToolbar({
     showZoom(tab.zoomFactor ?? 1.0);
   }, [showZoom, tab.browserId, tab.zoomFactor]);
 
+  useEffect(() => {
+    setActionErrorState(null);
+    actionLastSuccessSeqRef.current = {};
+    actionFloorRef.current = actionSeqRef.current;
+  }, [tab.browserId]);
+
   // The host applies the site's remembered zoom when a page loads, but that change does not
   // reach the tab's state event, so after a navigation the readout would keep the previous
   // site's zoom. Asking the host to apply the site zoom answers the zoom the page now has.
@@ -310,6 +337,7 @@ export function BrowserToolbar({
     // The first render and a toolbar reused for another tab take the zoom from tab state.
     if (previous.browserId !== tab.browserId || previous.url === tab.url) return;
     const request = ++zoomRequestRef.current;
+    const seq = beginToolbarAction();
     const isPrivate = isPrivateBrowserProfileId(tab.profileId);
     void applyBrowserSiteZoom(tab.browserId)
       .then((applied) => {
@@ -318,42 +346,46 @@ export function BrowserToolbar({
         // tab is at 100% (no remembered zoom and nothing to change).
         if (applied !== null) showZoom(applied);
         else if (!isPrivate) showZoom(1.0);
+        succeedToolbarAction("Site zoom", seq);
       })
       .catch((error: unknown) => {
-        if (request === zoomRequestRef.current) setActionError(actionFailureMessage("Site zoom", error));
+        if (request === zoomRequestRef.current) failToolbarAction("Site zoom", error, seq);
       });
-  }, [showZoom, tab.browserId, tab.url, tab.profileId]);
+  }, [beginToolbarAction, failToolbarAction, showZoom, succeedToolbarAction, tab.browserId, tab.url, tab.profileId]);
 
   const toggleBookmark = async () => {
     if (!/^(https?|file):/i.test(tab.url)) return;
+    const seq = beginToolbarAction();
     try {
       if (currentBookmark) await deleteBookmark(currentBookmark.id);
       else await addBookmark(tab.title?.trim() || tab.url, tab.url);
-      setActionError(null);
+      succeedToolbarAction("Bookmark", seq);
     } catch (error) {
-      setActionError(actionFailureMessage("Bookmark", error));
+      failToolbarAction("Bookmark", error, seq);
     }
   };
 
   const handleGoBack = async () => {
+    const seq = beginToolbarAction();
     try {
       // After a restart the engine's own history is empty; the tab's saved stack takes over.
       await goBackInBrowserTab(tab.browserId);
-      setActionError(null);
+      succeedToolbarAction("Back", seq);
       onGoBack?.();
     } catch (error) {
       // Native state remains authoritative, but the user's click must not vanish as a no-op.
-      setActionError(actionFailureMessage("Back", error));
+      failToolbarAction("Back", error, seq);
     }
   };
 
   const handleGoForward = async () => {
+    const seq = beginToolbarAction();
     try {
       await goForwardInBrowserTab(tab.browserId);
-      setActionError(null);
+      succeedToolbarAction("Forward", seq);
       onGoForward?.();
     } catch (error) {
-      setActionError(actionFailureMessage("Forward", error));
+      failToolbarAction("Forward", error, seq);
     }
   };
 
@@ -363,7 +395,7 @@ export function BrowserToolbar({
   const pickElement = () => {
     if (pick.supported) pick.toggle();
   };
-  const shortcutHandlers = { onReload, goBack: handleGoBack, goForward: handleGoForward, toggleBookmark, zoomIn: handleZoomIn, zoomOut: handleZoomOut, zoomReset: handleZoomReset, showHistory: toggleHistory, pickElement };
+  const shortcutHandlers = { goBack: handleGoBack, goForward: handleGoForward, toggleBookmark, zoomIn: handleZoomIn, zoomOut: handleZoomOut, zoomReset: handleZoomReset, showHistory: toggleHistory, pickElement };
   const shortcutHandlersRef = useRef(shortcutHandlers);
   shortcutHandlersRef.current = shortcutHandlers;
   const ownsChordsRef = useRef(ownsChords);
@@ -415,10 +447,10 @@ export function BrowserToolbar({
           handlers.pickElement();
           break;
         case "reload":
-          handlers.onReload();
+          runReloadRef.current();
           break;
         case "reload-hard":
-          handlers.onReload({ ignoreCache: true });
+          runReloadRef.current({ ignoreCache: true });
           break;
         case "back":
           void handlers.goBack();
@@ -462,7 +494,7 @@ export function BrowserToolbar({
     }).catch((error: unknown) => {
       // Without this subscription the native shortcut bridge is inert for this tab, which the
       // user experiences as shortcuts that simply do nothing.
-      if (!disposed) setActionError(actionFailureMessage("Shortcut listener", error));
+      if (!disposed) failToolbarAction("Shortcut listener", error);
     });
 
     return () => {
@@ -470,7 +502,7 @@ export function BrowserToolbar({
       unlisten?.();
       window.removeEventListener(BROWSER_SHORTCUT_EVENT, handleDomShortcut);
     };
-  }, [settings.rememberBrowsingHistory, tab.browserId]);
+  }, [failToolbarAction, settings.rememberBrowsingHistory, tab.browserId]);
 
   const navigateFromAddress = (raw: string) => {
     const url = normalizeBrowserAddress(raw, settings);
@@ -532,9 +564,10 @@ export function BrowserToolbar({
 
   const handleExternalOpen = () => {
     if (!tab.url || tab.url === "about:blank") return;
+    const seq = beginToolbarAction();
     void openExternalUrl(tab.url)
-      .then(() => setActionError(null))
-      .catch((error: unknown) => setActionError(actionFailureMessage("Open in system browser", error)));
+      .then(() => succeedToolbarAction("Open in system browser", seq))
+      .catch((error: unknown) => failToolbarAction("Open in system browser", error, seq));
   };
 
   const applyZoom = async (direction: BrowserZoomDirection) => {
@@ -542,6 +575,7 @@ export function BrowserToolbar({
     // 100% is exactly the lie the zoom readout must never tell.
     const previousZoom = zoomFactorRef.current;
     const request = ++zoomRequestRef.current;
+    const seq = beginToolbarAction();
     setOmniboxOpen(false);
     showZoom(guessZoomStep(previousZoom, direction));
     try {
@@ -550,11 +584,11 @@ export function BrowserToolbar({
       const applied = await stepBrowserZoom(tab.browserId, direction);
       if (request !== zoomRequestRef.current) return;
       if (typeof applied === "number" && Number.isFinite(applied)) showZoom(applied);
-      setActionError(null);
+      succeedToolbarAction("Zoom", seq);
     } catch (error) {
       if (request !== zoomRequestRef.current) return;
       showZoom(previousZoom);
-      setActionError(actionFailureMessage("Zoom", error));
+      failToolbarAction("Zoom", error, seq);
     }
   };
 
@@ -570,30 +604,6 @@ export function BrowserToolbar({
     await applyZoom("reset");
   }
 
-  const handleFocus = async () => {
-    try {
-      await focusBrowser(tab.browserId);
-      setActionError(null);
-    } catch (error) {
-      setActionError(actionFailureMessage("Focus", error));
-    }
-  };
-
-  const handleSyncState = async () => {
-    try {
-      const state = await getBrowserState(tab.browserId);
-      if (state.url && state.url !== inputUrl) {
-        inputDirtyRef.current = false;
-        setInputUrl(state.url);
-        setHistoryQuery("");
-      }
-      showZoom(state.zoomFactor);
-      setActionError(null);
-    } catch (error) {
-      setActionError(actionFailureMessage("Sync state", error));
-    }
-  };
-
   // A declaration: the shortcut handlers above read it before this line runs.
   function toggleHistory() {
     recentHistory.refresh();
@@ -608,20 +618,38 @@ export function BrowserToolbar({
   const omniboxListOpen = omniboxOpen && omniboxEntries.length > 0;
   const omniboxOptionId = (index: number) => `${omniboxId}-option-${index}`;
 
+  const runReload = (options?: BrowserReloadOptions) => {
+    const seq = beginToolbarAction();
+    try {
+      const result = options ? onReload(options) : onReload();
+      if (result) {
+        void result.then(
+          () => succeedToolbarAction("Reload", seq),
+          (error: unknown) => failToolbarAction("Reload", error, seq),
+        );
+      }
+    } catch (error) {
+      failToolbarAction("Reload", error, seq);
+    }
+  };
+  const runReloadRef = useRef(runReload);
+  runReloadRef.current = runReload;
+
   const handleReload = (event: React.MouseEvent<HTMLButtonElement>) => {
     if (hardReloadSupported && event.shiftKey) {
-      onReload({ ignoreCache: true });
+      runReload({ ignoreCache: true });
       return;
     }
-    onReload();
+    runReload();
   };
 
   const handleDevtools = () => {
+    const seq = beginToolbarAction();
     // A rejected devtools open is otherwise an unhandled rejection: the user clicks and
     // nothing happens, with no reason shown anywhere.
     void openBrowserDevtools(tab.browserId)
-      .then(() => setActionError(null))
-      .catch((error: unknown) => setActionError(actionFailureMessage("DevTools", error)));
+      .then(() => succeedToolbarAction("DevTools", seq))
+      .catch((error: unknown) => failToolbarAction("DevTools", error, seq));
   };
 
   const openChromiumTab = () => {
@@ -630,7 +658,7 @@ export function BrowserToolbar({
     );
   };
 
-  // The same four actions render as icon buttons (wide) or icon + text buttons (More row).
+  // The secondary actions render as icon buttons (wide) or icon + text buttons (More row).
   const secondaryActionButtons = (variant: "icon" | "row") => (
     <>
       <ToolbarButton
@@ -642,20 +670,6 @@ export function BrowserToolbar({
         shortcut="browser.readerMode"
         testId="browser-toolbar-reader"
         onClick={() => toggleBrowserReader(tab.browserId)}
-      />
-      <ToolbarButton
-        icon={Target}
-        label="Focus webview"
-        title="Focus webview: send keyboard input to the page"
-        variant={variant}
-        onClick={() => void handleFocus()}
-      />
-      <ToolbarButton
-        icon={RefreshCw}
-        label="Sync browser state"
-        title="Sync browser state: re-read the page URL and zoom"
-        variant={variant}
-        onClick={() => void handleSyncState()}
       />
       <ToolbarButton icon={Bug} label="DevTools" title="Open DevTools for this page" variant={variant} onClick={handleDevtools} />
       <ToolbarButton
@@ -675,9 +689,10 @@ export function BrowserToolbar({
         title={`Print (${modKey}+P)`}
         variant={variant}
         onClick={() => {
+          const seq = beginToolbarAction();
           void printBrowser(tab.browserId)
-            .then(() => setActionError(null))
-            .catch((error: unknown) => setActionError(actionFailureMessage("Print", error)));
+            .then(() => succeedToolbarAction("Print", seq))
+            .catch((error: unknown) => failToolbarAction("Print", error, seq));
         }}
       />
       <ToolbarButton
@@ -686,9 +701,10 @@ export function BrowserToolbar({
         title="Save as PDF"
         variant={variant}
         onClick={() => {
+          const seq = beginToolbarAction();
           void saveBrowserPdf(tab.browserId)
-            .then(() => setActionError(null))
-            .catch((error: unknown) => setActionError(actionFailureMessage("Save as PDF", error)));
+            .then(() => succeedToolbarAction("Save as PDF", seq))
+            .catch((error: unknown) => failToolbarAction("Save as PDF", error, seq));
         }}
       />
     </>
@@ -827,7 +843,7 @@ export function BrowserToolbar({
             <ToolbarButton
               icon={MoreHorizontal}
               label="More"
-              title="More actions: reader view, zoom, focus, sync, DevTools, select element, print, save as PDF"
+              title="More actions: reader view, zoom, DevTools, select element, print, save as PDF"
               hasPopup
               expanded={moreRowOpen}
               controls={moreRowOpen ? moreRowId : undefined}
@@ -839,7 +855,7 @@ export function BrowserToolbar({
       </div>
 
       {moreRowOpen ? (
-        <div id={moreRowId} data-testid="browser-toolbar-more-row" className="flex flex-wrap items-center gap-1 border-t border-border/70 px-3 py-1.5">
+        <div id={moreRowId} data-testid="browser-toolbar-more-row" className="flex max-h-32 flex-wrap items-center gap-1 overflow-y-auto border-t border-border/70 px-3 py-1.5">
           {zoomControls("row")}
           <span aria-hidden="true" className="mx-1 h-4 w-px bg-border/70" />
           {secondaryActionButtons("row")}
@@ -847,12 +863,22 @@ export function BrowserToolbar({
       ) : null}
 
       {extensionsOpen ? (
-        <div id={extensionsRowId} data-testid="browser-extensions-row" className="flex flex-wrap items-center gap-2 border-t border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
+        <div id={extensionsRowId} data-testid="browser-extensions-row" className="flex max-h-24 flex-wrap items-center gap-2 overflow-y-auto border-t border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground">
           <Puzzle className="size-3.5 shrink-0" />
           {extensionsStatus === "loading" ? (
             <span role="status">Checking the browser engine…</span>
           ) : extensionsStatus === "error" ? (
-            <span role="alert" className="text-destructive">Couldn't check the browser engine: {extensionsErrorCode}</span>
+            <span role="alert" className="inline-flex items-center gap-1.5 text-destructive">
+              <span>Couldn't check the browser engine: {extensionsErrorCode}</span>
+              <button
+                type="button"
+                aria-label="Dismiss"
+                onClick={() => setExtensionsOpen(false)}
+                className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            </span>
           ) : extensionsStatus.state === "installed" ? (
             <>
               <span>This tab uses the system webview. New tabs open in Chromium with extensions.</span>
@@ -870,8 +896,16 @@ export function BrowserToolbar({
       ) : null}
 
       {actionError ? (
-        <div role="alert" data-testid="browser-toolbar-error" className="border-t border-border/70 px-3 py-1 text-[10px] text-destructive">
-          {actionError}
+        <div role="alert" data-testid="browser-toolbar-error" className="flex items-center justify-between gap-2 border-t border-border/70 px-3 py-1 text-[10px] text-destructive">
+          <span className="min-w-0 flex-1 truncate">{actionError}</span>
+          <button
+            type="button"
+            aria-label="Dismiss"
+            onClick={clearToolbarError}
+            className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <X className="size-3" aria-hidden="true" />
+          </button>
         </div>
       ) : null}
       {pick.popover}
@@ -892,7 +926,7 @@ export function BrowserToolbar({
           entries={recentHistory.entries}
           onNavigate={navigateFromAddress}
           onClose={() => setHistoryOpen(false)}
-          onError={(action, error) => setActionError(actionFailureMessage(action, error))}
+          onError={(action, error) => failToolbarAction(action, error)}
         />
       ) : null}
     </div>

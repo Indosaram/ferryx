@@ -1604,6 +1604,83 @@ mod tests {
         );
     }
 
+    /// Double click at column `press`, drag to column `drag` before releasing, and
+    /// return the selected text.
+    fn double_click_with_motion(line: &str, press: u16, drag: u16) -> Option<String> {
+        let mut terminal = NativeTerminal::new(80, 24).expect("create native terminal");
+        terminal
+            .feed(format!("{line}\r\n").as_bytes())
+            .expect("write terminal line");
+        let size = MouseRendererSize {
+            screen_width: 800,
+            screen_height: 480,
+            cell_width: 10,
+            cell_height: 20,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        };
+        let press_x = f32::from(press) * 10.0 + 5.0;
+        let drag_x = f32::from(drag) * 10.0 + 6.0;
+        for (action, x, time_ns) in [
+            (MouseAction::Press, press_x, 1_000_000_000),
+            (MouseAction::Release, press_x, 1_050_000_000),
+            (MouseAction::Press, press_x, 1_200_000_000),
+            (MouseAction::Motion, drag_x, 1_220_000_000),
+            (MouseAction::Release, drag_x, 1_250_000_000),
+        ] {
+            terminal
+                .handle_mouse_gesture(&MouseEvent {
+                    action,
+                    button: Some(MouseButton::Left),
+                    position: MousePosition { x, y: 10.0 },
+                    modifiers: Default::default(),
+                    size: Some(size),
+                    timestamp_ns: Some(time_ns),
+                })
+                .expect("double click gesture");
+        }
+        terminal.selection_text().expect("query selection text")
+    }
+
+    #[test]
+    fn native_terminal_double_click_keeps_its_rules_through_pointer_motion() {
+        // "보고서_최종.txt는": name in columns 0..=14, particle in 15..=16.
+        for col in [0, 1, 6, 8, 11, 14] {
+            assert_eq!(
+                double_click_with_motion("보고서_최종.txt는 끝", col, col).as_deref(),
+                Some("보고서_최종.txt"),
+                "double click on column {col}"
+            );
+        }
+        for (line, col, expected) in [
+            ("보고서_최종.txt는 끝", 15, "는"),
+            ("보고서_최종.txt 끝", 0, "보고서_최종.txt"),
+            ("matrix부 x", 2, "matrix"),
+            (
+                "https://ferryx.dev/docs에서 x",
+                10,
+                "https://ferryx.dev/docs",
+            ),
+            ("https://ferryx.dev/docs에서 x", 23, "에서"),
+        ] {
+            assert_eq!(
+                double_click_with_motion(line, col, col).as_deref(),
+                Some(expected),
+                "double click on column {col} of {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_terminal_double_click_drag_applies_its_rules_to_both_ends() {
+        let line = "보고서.txt는 https://ferryx.dev/docs에서";
+        let expected = Some("보고서.txt는 https://ferryx.dev/docs");
+        assert_eq!(double_click_with_motion(line, 2, 25).as_deref(), expected);
+        assert_eq!(double_click_with_motion(line, 25, 2).as_deref(), expected);
+    }
+
     #[test]
     fn native_terminal_double_click_selects_url_across_a_soft_wrap() {
         // 20 columns forces the URL to soft-wrap onto a second row.

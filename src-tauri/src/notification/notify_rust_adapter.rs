@@ -22,6 +22,7 @@ use super::activation::{route_activation, ActivationAction, NotificationActivati
 use super::model::{
     NotificationContent, NotificationPlatform, NotificationSound, NotificationTarget,
 };
+use super::service::show_unless_superseded;
 use notify_rust::{Notification, NotificationResponse};
 use std::sync::Arc;
 
@@ -268,25 +269,23 @@ pub fn submit_with_click_routing(
 
     // The slot exists now, so a withdrawal that settled between the fence claim and that
     // registration has nothing left to close: release the slot and show nothing.
-    if superseded() {
-        #[cfg(target_os = "linux")]
+    #[cfg(target_os = "linux")]
+    let release = |registration: Option<(_, _, _)>| {
         if let Some((key, token, _)) = &registration {
             linux_registry().finish_token(key, *token);
         }
-        return Ok(());
-    }
-
-    let handle = match builder.show() {
-        Ok(handle) => handle,
-        Err(error) => {
-            // Nothing was shown, so release the slot instead of leaving a dead one.
-            #[cfg(target_os = "linux")]
-            if let Some((key, token, _)) = &registration {
-                linux_registry().finish_token(key, *token);
-            }
-            return Err(error.to_string());
-        }
     };
+    #[cfg(not(target_os = "linux"))]
+    let (registration, release) = ((), drop::<()>);
+    let Some((registration, handle)) =
+        show_unless_superseded(registration, superseded, release, || {
+            builder.show().map_err(|error| error.to_string())
+        })?
+    else {
+        return Ok(());
+    };
+    #[cfg(not(target_os = "linux"))]
+    let () = registration;
 
     let Some(target) = target else {
         return Ok(());

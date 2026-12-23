@@ -12,13 +12,19 @@ import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
 import type { ChatAttachment, ChatWorkItem } from "../remote/chat/MobileChatComponents";
 import { MobileKeyDock } from "../components/MobileKeyDock";
 import { QA_KEYBOARD_HEIGHT, QaTerminalSurface, chatQaComposerProps, chatQaMessages, seedChatQaAnswerAttachments } from "./chatQaStates";
-import {
-  StructuredChatQaFixture,
-  isStructuredChatQaState,
-} from "./structuredChatQaStates";
 import { PHONE_HOME_QA_STATES, PhoneHomeQaState, QaSessionStrip, SESSION_STRIP_QA_STATES } from "./phoneHomeQaStates";
 import { SIDEBAR_PARITY_QA_STATES, SidebarParityQaState } from "./sidebarParityQa";
 import { PHONE_NAV_QA_STATE, PhoneNavQaState } from "./phoneNavQa";
+import {
+  createApprovalShelfItem,
+  type ApprovalAction,
+  type DecisionShelfItem,
+} from "../remote/chat/DockedDecisionShelf";
+import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
+import {
+  CHAT_ATTACHMENTS_NOT_QUEUEABLE,
+  CHAT_OUTBOX_FULL,
+} from "../lib/supervisorChatTypes";
 
 const STATE = (() => {
   if (typeof window === "undefined") return "stream";
@@ -249,6 +255,144 @@ function buildMessages(state: string): MobileChatMessageProps[] {
   return base;
 }
 
+const PSL_QA_STAGED_FILES: readonly ReferenceFileReceipt[] = [
+  {
+    receipt: {
+      hostId: "maho-mac",
+      attachmentId: "psl-att-1",
+      sha256: "a".repeat(64),
+      sizeBytes: 188_416,
+      mediaType: "image/png",
+    },
+    displayName: "screenshot-390x844.png",
+    mentionText: "@screenshot-390x844.png",
+  },
+];
+
+const PslUnificationQaState: React.FC = () => {
+  const [isRunning, setIsRunning] = useState<boolean>(true);
+  const [draft, setDraft] = useState<string>("Keep this draft intact offline");
+  const [stagedFiles, setStagedFiles] = useState<readonly ReferenceFileReceipt[]>(PSL_QA_STAGED_FILES);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [shelfActionResult, setShelfActionResult] = useState<string | null>(null);
+  const [outboxFull, setOutboxFull] = useState<boolean>(true);
+  const [messages, setMessages] = useState<MobileChatMessageProps[]>(() => [
+    {
+      id: "psl-user-1",
+      role: "user",
+      content: "Check the remote build host gates and summarize any waiting decisions.",
+      timestamp: Date.now() - 60_000,
+    },
+    {
+      id: "psl-assistant-1",
+      role: "assistant",
+      content: "Running the Linux gate checks now. I will pause once the approval below is accepted.",
+      timestamp: Date.now() - 12_000,
+      durationLabel: "18s",
+      activityState: isRunning ? "thinking" : undefined,
+    },
+  ]);
+
+  const renderedMessages = useMemo(
+    () =>
+      messages.map((message) =>
+        message.id === "psl-assistant-1"
+          ? { ...message, activityState: isRunning ? ("thinking" as const) : undefined }
+          : message,
+      ),
+    [isRunning, messages],
+  );
+
+  const decisionCards: readonly DecisionShelfItem[] = useMemo(() => {
+    if (shelfActionResult !== null) return [];
+    return [
+      createApprovalShelfItem("psl-decision-1", "Allow remote gate run?", {
+        description: "Run cargo clippy and unit tests on linux-dev.",
+        onAction: (action: ApprovalAction) => {
+          setShelfActionResult(action);
+        },
+      }),
+    ];
+  }, [shelfActionResult]);
+
+  const handleSend = useCallback(
+    (text: string): boolean => {
+      if (stagedFiles.length > 0) {
+        setAttachError(
+          `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
+        );
+        return false;
+      }
+      setMessages((prev) => [
+        ...prev,
+        { id: `psl-user-${Date.now()}`, role: "user", content: text, timestamp: Date.now() },
+      ]);
+      return true;
+    },
+    [stagedFiles.length],
+  );
+
+  return (
+    <div
+      className="remote-app-root h-[100dvh] w-full bg-chat-screen flex flex-col overflow-hidden"
+      data-testid="psl-unification-qa"
+    >
+      {outboxFull ? (
+        <div
+          role="alert"
+          data-testid="outbox-full-banner"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-chat-border bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground"
+        >
+          <span className="min-w-0 flex-1">
+            {CHAT_OUTBOX_FULL}: Too many messages are waiting to be delivered. Discard one or wait for the supervisor to come back.
+          </span>
+          <button
+            type="button"
+            data-testid="outbox-full-dismiss"
+            onClick={() => setOutboxFull(false)}
+            className="shrink-0 rounded-md border border-chat-border px-2.5 py-1 text-xs font-medium text-chat-foreground hover:bg-chat-surface-hover"
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
+
+      {shelfActionResult ? (
+        <div
+          role="status"
+          data-testid="psl-shelf-result"
+          className="shrink-0 border-b border-chat-border bg-chat-surface px-3 py-1.5 text-xs text-chat-foreground-secondary"
+        >
+          Decision handled: {shelfActionResult}
+        </div>
+      ) : null}
+
+      <div className="flex-1 min-h-0 w-full">
+        <MobileChatWorkspace
+          showHeader={false}
+          headerTitle="Alpha Bot"
+          headerSubtitle="maho-mac"
+          workspaceLabel="ferryx"
+          worktreeLabel="feat/psl-chat-ui-unification"
+          messages={renderedMessages}
+          isRunning={isRunning}
+          activityState={isRunning ? "thinking" : undefined}
+          onStopExecution={() => setIsRunning(false)}
+          onSendMessage={handleSend}
+          draft={draft}
+          onDraftChange={setDraft}
+          stagedFiles={stagedFiles}
+          onRemoveStagedFile={(attachmentId) =>
+            setStagedFiles((prev) => prev.filter((item) => item.receipt.attachmentId !== attachmentId))
+          }
+          attachError={attachError}
+          decisionCards={decisionCards}
+        />
+      </div>
+    </div>
+  );
+};
+
 export const MobileChatQaHarness: React.FC = () => {
   // The visual QA script waits on this flag instead of a fixed delay.
   useEffect(() => {
@@ -259,8 +403,8 @@ export const MobileChatQaHarness: React.FC = () => {
   useEffect(() => {
     seedChatQaAnswerAttachments(STATE);
   }, []);
-  if (isStructuredChatQaState(STATE)) {
-    return <StructuredChatQaFixture state={STATE} />;
+  if (STATE === "psl-unification") {
+    return <PslUnificationQaState />;
   }
   if ((PHONE_HOME_QA_STATES as readonly string[]).includes(STATE)) {
     return <PhoneHomeQaState state={STATE} model={SEEDED_MODEL} />;

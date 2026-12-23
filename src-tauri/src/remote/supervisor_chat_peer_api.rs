@@ -118,6 +118,59 @@ pub(crate) async fn run_for_peer(
     }
 }
 
+/// `POST /api/v1/supervisor/peer/chat-attachment`: stages one attachment sent by a standby
+/// machine of the same account on the lease holder, returning its verified `AttachmentRef`.
+pub(crate) async fn http_peer_chat_attachment(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let mut parsed_value = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    let (supervisor_id, invalid_bot) = match parsed_value.as_mut() {
+        Some(value) => match supervisor_api::extract_supervisor_id_opt(value) {
+            Ok(id) => (id, false),
+            Err(()) => (None, true),
+        },
+        None => (None, false),
+    };
+    let machine_id = match admit(
+        &state,
+        &headers,
+        true,
+        supervisor_id.as_deref(),
+        invalid_bot,
+    )
+    .await
+    {
+        Ok(machine_id) => machine_id,
+        Err(response) => return response,
+    };
+    let Some(request) = parsed_value.and_then(|value| {
+        serde_json::from_value::<crate::hub_runtime::chat_attachments::StageAttachmentRequest>(
+            value,
+        )
+        .ok()
+    }) else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be {name, mediaType, data, ...}",
+        );
+    };
+    tracing::info!(%machine_id, name = %request.name, "supervisor peer chat attachment");
+    match crate::hub_runtime::chat_attachments::stage_attachment(request).await {
+        Ok(receipt) => match serde_json::to_value(receipt) {
+            Ok(value) => supervisor_api::no_store(value),
+            Err(error) => crate::remote::server::machine_error_with_details(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL",
+                &format!("failed to serialize attachment receipt: {error}"),
+                serde_json::Map::new(),
+            ),
+        },
+        Err(error) => supervisor_chat_api::attachment_error_response(&error),
+    }
+}
+
 #[cfg(test)]
 #[path = "supervisor_chat_peer_api_tests.rs"]
 mod tests;

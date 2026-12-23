@@ -90,7 +90,10 @@ impl ImageTextures {
                 };
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("Kitty image"),
-                    size,
+                    size: wgpu::Extent3d {
+                        depth_or_array_layers: super::atlas::array_texture_layers(device, 1),
+                        ..size
+                    },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,

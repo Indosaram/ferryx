@@ -10,7 +10,7 @@
  * This module is types plus pure helpers: no fetch, no DOM, no storage.
  *
  * Frozen contract: `docs/chat/herdr-port-contract.md`. The Rust twin is
- * `src-tauri/src/remote/reference_chat/types.rs`; a wire field added here must be
+ * `crates/ferryx-remote-chat/src/types.rs`; a wire field added here must be
  * added there in the same change.
  *
  * Revision 3 (§10) is additive. Absent rev3 fields stay absent so a rev2 page is unchanged.
@@ -209,7 +209,14 @@ export type ReferencePart =
     }
   | { readonly kind: "image"; readonly mediaType: string; readonly ref: string; readonly id?: string | null }
   | { readonly kind: "compact"; readonly text: string; readonly id?: string | null }
-  | { readonly kind: "notice"; readonly text: string; readonly source?: string | null; readonly id?: string | null }
+  | {
+      readonly kind: "notice";
+      readonly text: string;
+      readonly source?: string | null;
+      readonly id?: string | null;
+      /** Client-side only: how many failed requests a collapsed agent-failure notice stands for. */
+      readonly attempts?: number;
+    }
   | { readonly kind: "taskResult"; readonly tasks: readonly ReferenceTaskResult[]; readonly id?: string | null };
 
 /** Turns a `/tree` walked away from; disclosed rather than dropped in silence. */

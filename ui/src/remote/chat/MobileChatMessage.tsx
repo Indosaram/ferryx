@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { ChevronRight, Loader2 } from "lucide-react";
 import { formatWorkedDuration } from "../agentConversation";
 import { cn } from "../../lib/cn";
-import { useChatDensity } from "./ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { ImageActionsProvider, type ImageActions } from "./messages/imageLightbox";
 import { MarkdownLinkActionsProvider, type MarkdownLinkActions } from "./messages/markdownLinks";
 import { AssistantSelectionToolbar, type CiteSelection } from "./messages/AssistantSelectionToolbar";
@@ -57,6 +57,10 @@ export interface MobileChatMessageProps {
   toolCalls?: ChatWorkItem[];
   approvalAction?: ApprovalActionCardProps;
   activityState?: ActivityState;
+  /** Optional label for the live activity indicator (e.g. active tool name). */
+  activityLabel?: string;
+  /** True while this assistant turn is receiving live streaming deltas. */
+  isStreaming?: boolean;
   durationLabel?: string;
   /** Epoch ms the running turn started: its "Worked for" ticks once a second instead of jumping per poll. */
   durationStartedAt?: number;
@@ -82,17 +86,6 @@ export interface MobileChatMessageProps {
   /** Tool calls in chat (t3code Settings -> Chat). Absent shows everything. */
   toolCallVisibility?: ToolCallVisibility;
   /**
-   * The `seq` this user turn was written at, for a lane that can rewind to it. Absent on every
-   * surface that cannot (the reference chat, a legacy turn), which is what keeps the affordance
-   * from appearing where nothing would happen.
-   */
-  editFromSeq?: number;
-  /**
-   * "Edit from here" (t3code composer.md:191-193): rewind the conversation to before this
-   * message and put its text back in the composer. Only a user turn that names its `seq` gets it.
-   */
-  onEditFrom?: (seq: number) => void;
-  /**
    * Zen: true for the reply that closes the turn; in-between replies stay hidden. The
    * transcript marks its own final reply (`phase: "finalAnswer"`), so this is only needed
    * for a turn whose parts carry no phase; the part's own mark always wins.
@@ -109,6 +102,16 @@ export interface MobileChatMessageProps {
   onCiteSelection?: (citation: CiteSelection) => void;
   /** Screen reader announcements for the live turn; absent announces nothing. */
   announceLevel?: AnnounceLevel;
+  /** Custom node rendered in place of a normal bubble/prose turn (e.g. inline feed events or queued rows). */
+  customContent?: React.ReactNode;
+  /** Optional header rendered above the turn body (e.g. speaker/status row). */
+  headerSlot?: React.ReactNode;
+  /** Optional footer rendered below the turn body and action bar (e.g. runtime stamp, turn error). */
+  footerSlot?: React.ReactNode;
+  /** Optional test id for the outer turn element. */
+  turnTestId?: string;
+  /** Optional status attribute on the outer turn element (e.g. running/completed/error). */
+  turnStatus?: string;
 }
 
 /**
@@ -168,6 +171,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   toolCalls = [],
   approvalAction,
   activityState,
+  activityLabel,
+  isStreaming = false,
   durationLabel: settledDurationLabel,
   durationStartedAt,
   pending = false,
@@ -178,17 +183,20 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
   referenceMeta,
   toolCallVisibility = "all",
   isTurnFinalReply: isTurnFinalReplyProp = false,
-  editFromSeq,
-  onEditFrom,
   onOpenFile,
   onOpenExternal,
   onSaveImage,
   onCopyImage,
   onCiteSelection,
   announceLevel,
+  customContent,
+  headerSlot,
+  footerSlot,
+  turnTestId,
+  turnStatus,
   className,
 }) => {
-  const desktopDensity = useChatDensity() === "desktop";
+  const dc = chatDensityClasses(useChatDensity());
   const isUser = role === "user";
   const hasDuration = durationStartedAt !== undefined || Boolean(settledDurationLabel);
   // A native turn's start is an ISO instant; it prints as a local time like every other turn.
@@ -363,15 +371,31 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
     );
   }
 
+  if (customContent !== undefined) {
+    return (
+      <div
+        data-testid={turnTestId}
+        data-status={turnStatus}
+        className={cn("min-w-0 w-full", className)}
+      >
+        {customContent}
+      </div>
+    );
+  }
+
   if (isUser) {
     return (
       <MarkdownLinkActionsProvider actions={linkActions}>
         <ImageActionsProvider actions={imageActions}>
           <article
             aria-label={turnLabel}
+            data-testid={turnTestId}
+            data-role={turnTestId ? role : undefined}
+            data-status={turnStatus}
             data-message-role="user"
             className={cn(
-              "group/message mb-5 flex flex-col items-end gap-1 max-w-[88%] ml-auto",
+              "group/message mb-5 flex min-w-0 flex-col items-end gap-1 ml-auto",
+              dc.userRow,
               className
             )}
           >
@@ -380,8 +404,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               data-testid="user-message-bubble"
               data-user-message-bubble=""
               className={cn(
-                "min-w-0 gap-2 border border-chat-border/50 bg-chat-user-bubble text-chat-foreground leading-[1.6] break-words select-text",
-                desktopDensity ? "rounded-xl px-3.5 py-2 text-[15px]" : "rounded-2xl px-3.5 py-2.5 text-base",
+                "min-w-0 max-w-full gap-2 bg-chat-user-bubble text-chat-foreground [overflow-wrap:anywhere] select-text",
+                dc.userBubble,
               )}
             >
               <p className="whitespace-pre-wrap">{findMessage.highlight(copyText, 0)}</p>
@@ -408,20 +432,8 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               )}
             </div>
             {metaRow}
-            {isUser && editFromSeq !== undefined && onEditFrom !== undefined ? (
-              <button
-                type="button"
-                data-testid="message-edit-from-here"
-                data-seq={editFromSeq}
-                aria-label="Edit from here"
-                title="Edit from here"
-                onClick={() => onEditFrom(editFromSeq)}
-                className="flex min-h-11 items-center gap-1 rounded px-2.5 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                Edit from here
-              </button>
-            ) : null}
             <ReferenceTurnSkills parts={richParts} />
+            {footerSlot}
           </article>
           {announcementNode}
         </ImageActionsProvider>
@@ -454,10 +466,14 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
       <ImageActionsProvider actions={imageActions}>
         <article
           ref={articleRef}
+          data-testid={turnTestId}
+          data-role={turnTestId ? role : undefined}
+          data-status={turnStatus}
           data-message-role="assistant"
           aria-label={turnLabel}
           className={cn("group/message flex flex-col items-start gap-1.5 mt-1 mb-4 w-full", className)}
         >
+          {headerSlot}
           {referenceAbandoned && (
             <ReferenceAbandonedBranchDisclosure abandoned={referenceAbandoned} />
           )}
@@ -471,7 +487,10 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               data-testid="worked-for-toggle"
               aria-expanded={workExpanded}
               onClick={() => setWorkExpanded((prev) => !prev)}
-              className="flex min-h-11 items-center gap-1.5 pr-3 rounded-md text-sm text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex items-center gap-1.5 rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.workedForToggle,
+              )}
             >
               <ChevronRight
                 aria-hidden="true"
@@ -525,7 +544,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
           ) : hasProse ? (
             <div
               data-testid="assistant-message-body"
-              className="w-full text-chat-foreground leading-[1.6] text-base break-words select-text"
+              className={cn("w-full text-chat-foreground break-words select-text", dc.prose)}
             >
               {findActive ? (
                 // While find is open the prose is drawn as highlighted text: the match
@@ -535,9 +554,25 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
                 <ChatProseMarkdown text={content} assistant={role === "assistant"} />
               )}
 
+              {isStreaming && (
+                <span
+                  data-testid="streaming-cursor"
+                  aria-hidden="true"
+                  className="ml-0.5 inline-block h-[1em] w-[2px] translate-y-[2px] bg-chat-foreground align-baseline animate-pulse motion-reduce:animate-none"
+                />
+              )}
+
               {attachments.length > 0 && (
                 <AttachmentList attachments={attachments} className="mt-2" />
               )}
+            </div>
+          ) : isStreaming ? (
+            <div data-testid="assistant-message-body" className="w-full text-chat-foreground leading-[1.6] text-base">
+              <span
+                data-testid="streaming-cursor"
+                aria-hidden="true"
+                className="inline-block h-[1em] w-[2px] translate-y-[2px] bg-chat-foreground align-baseline animate-pulse motion-reduce:animate-none"
+              />
             </div>
           ) : null}
 
@@ -549,11 +584,12 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
 
           {activityState && activityState !== "idle" && (
             <div className="mt-2">
-              <ActivityIndicator state={activityState} />
+              <ActivityIndicator state={activityState} label={activityLabel} />
             </div>
           )}
 
           {hasProse && !zenHideBody && metaRow}
+          {footerSlot}
         </article>
         {role === "assistant" && hasProse && !zenHideBody && (
           <AssistantSelectionToolbar

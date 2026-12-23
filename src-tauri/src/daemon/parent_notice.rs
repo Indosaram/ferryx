@@ -35,7 +35,9 @@ fn presence_for(
     }
     // A parent mid-turn is never interrupted; it hears about the child on its next idle.
     match services.sessions.agent_states.current(parent_session_id) {
-        Some(state) if state.state == "working" => ParentPresence::Working,
+        Some(state) if crate::daemon::agent_state::is_working(&state.state) => {
+            ParentPresence::Working
+        }
         _ => ParentPresence::Idle,
     }
 }

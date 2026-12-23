@@ -3,7 +3,7 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { BookOpen, FileText, Loader2, RefreshCw, X } from "lucide-react";
 
-import { browserErrorText } from "../../lib/browserErrorText";
+import { browserErrorText, logBrowserError } from "../../lib/browserErrorText";
 import { extractBrowserErrorCode, focusAppWebview } from "../../lib/browserTauri";
 import { readBrowserArticle, readerLinkUrl, readerViewFromRead, type BrowserReaderView as ReaderView } from "../../lib/browserReader";
 
@@ -16,6 +16,7 @@ interface BrowserReaderViewProps {
   browserId: string;
   /** The page being read; a new page reads again. */
   pageUrl: string;
+  privateTab?: boolean;
   onClose: () => void;
   onOpenLink: (url: string) => void;
 }
@@ -24,7 +25,7 @@ const SECONDARY_BUTTON =
   "inline-flex items-center gap-1.5 rounded border border-border px-3 py-1.5 text-xs text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 /** The reader overlay: the distilled article in the active theme's tokens, over the hidden page. */
-export function BrowserReaderView({ browserId, pageUrl, onClose, onOpenLink }: BrowserReaderViewProps) {
+export function BrowserReaderView({ browserId, pageUrl, privateTab = false, onClose, onOpenLink }: BrowserReaderViewProps) {
   const [state, setState] = useState<ReaderState>({ phase: "loading" });
   const [attempt, setAttempt] = useState(0);
   const rootRef = useRef<HTMLElement>(null);
@@ -37,12 +38,15 @@ export function BrowserReaderView({ browserId, pageUrl, onClose, onOpenLink }: B
         if (!disposed) setState({ phase: "ready", view: readerViewFromRead(read) });
       })
       .catch((error: unknown) => {
-        if (!disposed) setState({ phase: "failed", code: extractBrowserErrorCode(error) });
+        if (!disposed) {
+          logBrowserError("reader-view", error, { privateTab });
+          setState({ phase: "failed", code: extractBrowserErrorCode(error) });
+        }
       });
     return () => {
       disposed = true;
     };
-  }, [browserId, pageUrl, attempt]);
+  }, [browserId, pageUrl, attempt, privateTab]);
 
   useEffect(() => {
     // Opened by Mod+Alt+R from a focused page, the page view (a Chromium engine window or a child

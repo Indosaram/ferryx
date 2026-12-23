@@ -9,7 +9,7 @@ import { agentControlTeam, getSupervisorPanel, getSupervisorPrs, isStructuredIpc
 import { nativePairedHostCommands } from "./pairedHostInventory";
 import { createSupervisorStore, SUPERVISOR_CHANGED_EVENT, type SupervisorStore } from "./supervisor";
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient, type SupervisorChatTransport } from "./supervisorChat";
-import { botOutcomeOf, parseBotsView, type BotDirectory } from "./supervisorBots";
+import { botOutcomeOf, botWorkOf, parseBotsView, type BotDirectory } from "./supervisorBots";
 import { desktopPanelActions } from "./supervisorPanel/desktopActions";
 import { desktopSessionTriagePort } from "./supervisorPanel/desktopTriagePort";
 import type { PanelActions } from "./supervisorPanel/actions";
@@ -20,6 +20,18 @@ import type { ProjectMemoryActions } from "./projectMemory";
 import { projectMemoryActionsFor } from "./supervisorSetup";
 
 /** How often a bot held on another machine is read again. */
+const panelReads = new Map<string, ReturnType<typeof getSupervisorPanel>>();
+
+/** One read of a bot's panel at a time: the counts and the polled panel share the one under way. */
+function sharedPanelRead(botId: string): ReturnType<typeof getSupervisorPanel> {
+  let read = panelReads.get(botId);
+  if (!read) {
+    read = getSupervisorPanel(botId).finally(() => panelReads.delete(botId));
+    panelReads.set(botId, read);
+  }
+  return read;
+}
+
 export const REMOTE_BOT_REFRESH_MS = 5_000;
 
 const botsCommand = (request: unknown) => invoke<unknown>("cmd_supervisor_bots", { request });
@@ -44,6 +56,9 @@ export const desktopBotDirectory: BotDirectory = {
     if (view?.machineId) machines.set(view.machineId, "This computer");
     for (const host of hosts) if (host.machineId && !machines.has(host.machineId)) machines.set(host.machineId, host.displayLabel);
     return [...machines].map(([id, label]) => ({ id, label }));
+  },
+  async work(bot) {
+    return botWorkOf(await sharedPanelRead(bot.id), Date.now());
   },
   subscribe(onChange) {
     if (!isTauri()) return () => undefined;
@@ -99,15 +114,11 @@ export function desktopBotSources(botId: string, botName: string, heldBy: string
     invoke: (command, args) => invoke(command, { ...args, supervisorId }),
   });
   const remote = heldBy !== null;
-  let reading: ReturnType<typeof getSupervisorPanel> | null = null;
   return {
     store,
     // A remote bot's read may outlast the poll: later polls share it, so its answer still lands.
     load: remote
-      ? () =>
-          (reading ??= getSupervisorPanel(supervisorId).finally(() => {
-            reading = null;
-          }))
+      ? () => sharedPanelRead(supervisorId)
       : () => getSupervisorPanel(supervisorId),
     subscribe: remote
       ? async (handler) => {
@@ -132,6 +143,10 @@ export function desktopBotSources(botId: string, botName: string, heldBy: string
     loadTranscript: (cursor) => loadDesktopTranscriptPage(cursor, supervisorId),
     loadPrs: () => getSupervisorPrs(supervisorId),
     projectMemory: projectMemoryActionsFor(supervisorId),
-    chatClient: remote ? { ...createSupervisorChatClient(polledChatTransport(chat, shown)), computer: heldBy } : createSupervisorChatClient(chat),
+    chatClient: {
+      ...createSupervisorChatClient(remote ? polledChatTransport(chat, shown) : chat),
+      botId,
+      ...(remote ? { computer: heldBy } : {}),
+    },
   };
 }

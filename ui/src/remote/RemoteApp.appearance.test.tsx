@@ -98,7 +98,7 @@ describe("RemoteApp appearance", () => {
     expect(screen.getByRole("button", { name: "Appearance" })).toHaveClass("size-11");
     const dialog = openAppearance();
     const theme = screen.getByRole("combobox", { name: "Theme" });
-    expect(Array.from(theme.querySelectorAll("option"), (option) => option.value)).toEqual(["charcoal", "dark", "light", "system"]);
+    expect(Array.from(theme.querySelectorAll("option"), (option) => option.value)).toEqual(["dark", "light", "system"]);
     expect(theme).toHaveClass("min-h-11");
     for (const control of dialog.querySelectorAll("button, input, select, textarea")) {
       expect(control.classList.contains("min-h-11") || control.classList.contains("size-11") || control.closest("[class*='[&_button]:min-h-11']")).toBeTruthy();
@@ -141,12 +141,15 @@ describe("RemoteApp appearance", () => {
     setPublishedEnvironmentThemes([{ doc: { ...savedTheme, id: "environment", name: "Environment light" }, hasBackground: false }]);
     render(<Surface />);
     openAppearance();
-    const curated = within(screen.getByRole("region", { name: "Curated T3 Code themes" })).getAllByRole("button")[0];
+    const curatedButtons = within(screen.getByRole("region", { name: "Curated T3 Code themes" })).getAllByRole("button");
+    const curated = curatedButtons.find((button) => button.textContent?.includes("T3 Chat"))!;
     setThemeDraftPreview(savedTheme);
     fireEvent.click(curated);
-    expect(loadAppearanceSettings().activeCustomThemeId).not.toBeNull();
+    expect(loadAppearanceSettings().activeCustomThemeId).toBe("t3-chat");
     expect(loadAppearanceSettings().themeHalves).toBeUndefined();
     expect(getThemeDraftPreview()).toBeNull();
+    fireEvent.click(curatedButtons.find((button) => button.textContent?.includes("Default"))!);
+    expect(loadAppearanceSettings().activeCustomThemeId).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Environment light" }));
     expect(loadAppearanceSettings().activeCustomThemeId).toBe("environment");
     setThemeDraftPreview(savedTheme);

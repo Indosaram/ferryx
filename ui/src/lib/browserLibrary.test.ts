@@ -1,11 +1,21 @@
+import { act, renderHook } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
+const listen = vi.hoisted(() =>
+  vi.fn(
+    async (_event: string, _listener: (event: { payload: { kind: "bookmarks" | "history" } }) => void): Promise<() => void> =>
+      () => {},
+  ),
+);
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@tauri-apps/api/event", () => ({ listen }));
 
 import {
   normalizeSuggestionUrl,
   rankOmniboxSuggestions,
+  useBookmarks,
+  type BookmarksView,
   type HostHistoryEntry,
 } from "./browserLibrary";
 import { BROWSER_HISTORY_STORAGE_KEY } from "./storageKeys";
@@ -58,6 +68,18 @@ describe("rankOmniboxSuggestions", () => {
     })).toEqual([]);
   });
 
+  it("deduplicates search suggestions case-insensitively before slicing", () => {
+    const ranked = rankOmniboxSuggestions("rust", {
+      history: [],
+      bookmarks: [],
+      tabs: [],
+      searchSuggestions: ["Rust", "Rust async", "rust async", "Rust book", "rust cli", "rust cargo"],
+    });
+    const searches = ranked.filter((s) => s.kind === "search");
+    expect(searches.map((s) => s.query)).toEqual(["Rust async", "Rust book", "rust cli", "rust cargo"]);
+    expect(new Set(searches.map((s) => s.id)).size).toBe(4);
+  });
+
   it("normalizes scheme/host case, fragments and trailing slashes", () => {
     expect(normalizeSuggestionUrl("HTTPS://Example.COM/a/#frag")).toBe("https://example.com/a");
   });
@@ -103,5 +125,92 @@ describe("migrateLegacyBrowserHistory", () => {
     const { migrateLegacyBrowserHistory } = await import("./browserLibrary");
     await expect(migrateLegacyBrowserHistory()).resolves.toBe(0);
     expect(invoke).not.toHaveBeenCalled();
+  });
+});
+
+describe("useBookmarks", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    listen.mockReset();
+    listen.mockImplementation(async () => () => {});
+  });
+
+  it("ignores stale responses when an older refresh resolves after a newer one", async () => {
+    const resolvers: Array<(view: BookmarksView) => void> = [];
+    invoke.mockImplementation((command: string) => {
+      if (command === "cmd_browser_bookmarks_get") {
+        return new Promise<BookmarksView>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const { result, unmount } = renderHook(() => useBookmarks());
+    await act(async () => {});
+    expect(resolvers).toHaveLength(1);
+
+    // Trigger a newer refresh before the first response returns.
+    await act(async () => {
+      result.current.refresh();
+    });
+    expect(resolvers).toHaveLength(2);
+
+    // Newer response arrives first.
+    await act(async () => {
+      resolvers[1]({
+        tree: {
+          version: 1,
+          folders: [],
+          bookmarks: [{ id: "new", title: "Newer", url: "https://new.test", parentId: "bar", position: 0, createdAt: 2 }],
+        },
+        recovery: null,
+      });
+    });
+    expect(result.current.tree.bookmarks.map((b) => b.title)).toEqual(["Newer"]);
+
+    // Older response arrives later: must NOT overwrite the newer state.
+    await act(async () => {
+      resolvers[0]({
+        tree: {
+          version: 1,
+          folders: [],
+          bookmarks: [{ id: "old", title: "Stale", url: "https://old.test", parentId: "bar", position: 0, createdAt: 1 }],
+        },
+        recovery: "recoveredFromBackup",
+      });
+    });
+    expect(result.current.tree.bookmarks.map((b) => b.title)).toEqual(["Newer"]);
+    expect(result.current.error).toBeNull();
+    unmount();
+  });
+
+  it("ignores bookmark-changed events received after unmount while listener cleanup is pending", async () => {
+    // Asserted, not annotated: assignments inside the mock are invisible to narrowing.
+    let capturedListener = null as ((event: { payload: { kind: "bookmarks" | "history" } }) => void) | null;
+    let resolveListen = null as ((cleanup: () => void) => void) | null;
+    const unlisten = vi.fn();
+    listen.mockImplementation((_event: string, listener: (event: { payload: { kind: "bookmarks" | "history" } }) => void) => {
+      capturedListener = listener;
+      return new Promise<() => void>((resolve) => {
+        resolveListen = resolve;
+      });
+    });
+    invoke.mockResolvedValue({ tree: { version: 1, folders: [], bookmarks: [] }, recovery: null });
+
+    const { unmount } = renderHook(() => useBookmarks());
+    await act(async () => {});
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(capturedListener).not.toBeNull();
+
+    unmount();
+    capturedListener?.({ payload: { kind: "bookmarks" } });
+    await act(async () => {});
+    expect(invoke).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveListen?.(unlisten);
+    });
+    expect(unlisten).toHaveBeenCalledTimes(1);
   });
 });

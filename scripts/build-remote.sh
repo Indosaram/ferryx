@@ -15,14 +15,20 @@ FX_NOT_STARTED=__FERRYX_NOT_STARTED__
 
 usage() {
   cat >&2 <<'MSG'
-usage: scripts/build-remote.sh [--os <linux|darwin|windows>] <slug> -- <command...>
-  --os      pick only a host of that OS (forwarded to the picker; same filter as
-            FERRYX_BUILD_OS, win32 is accepted for windows)
-  <slug>    short name for this run, used in the log path (lowercase, - only)
-  command   executed on the picked host, via that host's transport
+usage: scripts/build-remote.sh [--os <linux|darwin|windows>] [--no-preflight] [--ref <r>...] [--refs <r1,r2,...>] [--base <ref>] [--attribute] <slug> -- <command...>
+  --os            pick only a host of that OS (forwarded to the picker; same filter as
+                  FERRYX_BUILD_OS, win32 is accepted for windows)
+  --no-preflight  skip rustfmt and cargo check preflight (same as FERRYX_NO_PREFLIGHT=1)
+  --ref / --refs  merge one or more refs onto --base in a throwaway worktree and run once
+  --base          base ref for batch mode (default: origin/main)
+  --attribute     on a red batch gate, rerun only the failing command per ref
+  <slug>          short name for this run, used in the log path (lowercase, - only)
+  command         executed on the picked host, via that host's transport
 env (passed to scripts/pick-build-host.sh):
   FERRYX_BUILD_OS=linux|darwin|windows   pick only a host running that OS
   FERRYX_BUILD_NO_CLOUD=1                never fall back to a cloud sandbox
+  FERRYX_NO_PREFLIGHT=1                  skip preflight checks
+  FERRYX_PREFLIGHT_CHECK=auto|always|never
 env (relay transport, terminal-session fallback only):
   FERRYX_BUILD_RELAY_TIMEOUT=<seconds>   stop waiting for the command after this long
                                          (default 14400); its host heartbeat keeps the
@@ -31,23 +37,84 @@ Every run compiles through sccache: before the command, scripts/sccache/ensure-h
 or refreshes the host's sccache setup (including the Mac's s3.env with the R2 bucket token), the command runs with RUSTC_WRAPPER from `sccache-wrap --fx-env`, and the run ends
 with the cache location and this run's requests/hits.
 exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours,
-      6 sccache could not be set up on the host (nothing was run), 1 untrusted status
+      6 sccache could not be set up on the host (nothing was run),
+      10 preflight rustfmt failed, 11 preflight cargo check failed,
+      12 batch merge conflict, 13 batch worktree setup failed, 1 untrusted status
 MSG
   exit 2
 }
 
 pick_os=""
-if [ "${1:-}" = "--os" ]; then
-  # An explicit empty value is a usage error, never a silently disabled filter.
-  [ $# -ge 2 ] && [ -n "$2" ] || usage
-  pick_os=$2; shift 2
-fi
+no_preflight="${FERRYX_NO_PREFLIGHT:-0}"
+declare -a batch_refs=()
+batch_base="origin/main"
+batch_base_set=0
+batch_attribute=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --os)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      pick_os=$2; shift 2 ;;
+    --no-preflight)
+      no_preflight=1; shift ;;
+    --ref)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      batch_refs+=("$2"); shift 2 ;;
+    --refs)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      IFS=',' read -r -a _split_refs <<< "$2"
+      for _r in "${_split_refs[@]}"; do
+        [ -n "$_r" ] && batch_refs+=("$_r")
+      done
+      shift 2 ;;
+    --base)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      batch_base=$2; batch_base_set=1; shift 2 ;;
+    --attribute)
+      batch_attribute=1; shift ;;
+    -*)
+      usage ;;
+    *)
+      break ;;
+  esac
+done
 [ $# -ge 3 ] || usage
 slug=$1; shift
 [ "$1" = "--" ] || usage
 shift
 [ $# -ge 1 ] || usage
 case "$slug" in ''|*[!a-z0-9-]*) echo "slug must be lowercase letters, digits and -" >&2; exit 2 ;; esac
+if [ "${#batch_refs[@]}" -eq 0 ] && { [ "$batch_base_set" -eq 1 ] || [ "$batch_attribute" -eq 1 ]; }; then
+  echo "build-remote: --base and --attribute require --ref or --refs" >&2
+  exit 2
+fi
+declare -a cmd_argv=("$@")
+
+batch_mode=0
+if [ "${#batch_refs[@]}" -gt 0 ]; then
+  batch_mode=1
+  . "$HERE/lib/batch-gate.sh" || { echo "build-remote: batch library missing: $HERE/lib/batch-gate.sh" >&2; exit 2; }
+  batch_repo=$(fx_batch_find_repo) || { echo "build-remote: batch mode must run inside a git repository" >&2; exit 2; }
+  trap 'fx_batch_cleanup' EXIT
+  trap 'fx_batch_cleanup; exit 130' INT
+  trap 'fx_batch_cleanup; exit 143' TERM
+  trap 'fx_batch_cleanup; exit 129' HUP
+  prep_rc=0
+  if [ "${#batch_refs[@]}" -ge 2 ] || [ "$batch_base_set" -eq 1 ]; then
+    fx_batch_prepare "$batch_repo" "$batch_base" auto "${batch_refs[@]}" || prep_rc=$?
+  else
+    fx_batch_prepare_single "$batch_repo" auto "${batch_refs[0]}" || prep_rc=$?
+  fi
+  if [ "$prep_rc" -ne 0 ]; then
+    fx_batch_cleanup
+    exit "$prep_rc"
+  fi
+  # The exact base commit, which the pushed ref carries to the host; a host's origin/main may be old.
+  batch_base_sha=${FX_BATCH_BASE_SHA:-$(git -C "$batch_repo" merge-base "$batch_base" "$FX_BATCH_MERGED_SHA" 2>/dev/null || echo "$batch_base")}
+  if [ "${FX_BATCH_PUSHED:-0}" -eq 1 ] && [ -n "${FX_BATCH_CI_REF:-}" ]; then
+    export FERRYX_BUILD_REV="$FX_BATCH_CI_REF"
+  fi
+fi
 
 PICK=$HERE/pick-build-host.sh
 [ -x "$PICK" ] || { echo "picker not found or not executable: $PICK" >&2; exit 2; }
@@ -130,13 +197,17 @@ codespace_stop() {
   fi
 }
 on_signal() {
+  local sig_rc="${1:-1}"
   cloud_cleanup
   codespace_stop
   release_claim
-  exit 1
+  if [ "$batch_mode" -eq 1 ]; then fx_batch_cleanup; fi
+  exit "$sig_rc"
 }
-trap 'cloud_cleanup; codespace_stop; release_claim' EXIT
-trap 'on_signal' INT TERM HUP
+trap 'cloud_cleanup; codespace_stop; release_claim; if [ "$batch_mode" -eq 1 ]; then fx_batch_cleanup; fi' EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
 roster=${FERRYX_BUILD_HOSTS_FILE:-$HOME/.config/ferryx/build-hosts}
 read -r transport target extra < <(awk -v h="$host" '$1==h && $2 !~ /^#/ {$1=""; print; exit}' "$roster")
@@ -191,11 +262,115 @@ fi"
 
 quoted=$(fx_quote_argv "$@")
 echo "build-remote: $host ($transport, slot $build_slot) <- $quoted" >&2
-quoted="$slot_env
+batch_remote_enter=""
+batch_remote_leave=""
+batch_remote_setup=""
+if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; then
+  case "$transport" in
+    cloud) ;;
+    *)
+      if [ "${FX_BATCH_PUSHED:-0}" -ne 1 ] || [ -z "${FX_BATCH_CI_REF:-}" ] || [ -z "${FX_BATCH_MERGED_SHA:-}" ]; then
+        echo "batch-gate: batch mode requires a pushed revision on $host" >&2
+        release_claim
+        fx_batch_cleanup
+        exit 1
+      fi
+      batch_remote_enter=$(printf '%s\n' \
+        "_fx_b_repo=\"\"" \
+        "for _fx_cand in \"\$HOME/code/ferryx\" \"\$HOME/code/project/ferryx\" \"\$HOME/ferryx\"; do [ -d \"\$_fx_cand/.git\" ] && { _fx_b_repo=\"\$_fx_cand\"; break; }; done" \
+        "_fx_b_wt=\"\"" \
+        "_fx_b_sha=$(fx_shquote "$FX_BATCH_MERGED_SHA")" \
+        "if [ -z \"\$_fx_b_repo\" ] || ! git -C \"\$_fx_b_repo\" remote get-url origin >/dev/null 2>&1; then" \
+        "  echo \"batch-gate: no canonical clone with origin found on \$(hostname)\" >&2" \
+        "  exit 1" \
+        "fi" \
+        "_fx_b_wt=\"\$(dirname \"\$_fx_b_repo\")/ferryx-wt/batch-\${FERRYX_BUILD_SLOT:-1}-\$\$\"" \
+        "git -C \"\$_fx_b_repo\" fetch --quiet origin $(fx_shquote "refs/heads/$FX_BATCH_CI_REF") || { echo \"batch-gate: failed to fetch $FX_BATCH_CI_REF on \$(hostname)\" >&2; exit 1; }" \
+        "git -C \"\$_fx_b_repo\" cat-file -e \"\${_fx_b_sha}^{commit}\" 2>/dev/null || { echo \"batch-gate: merged commit \$_fx_b_sha not found on \$(hostname)\" >&2; exit 1; }" \
+        "git -C \"\$_fx_b_repo\" worktree add --quiet --detach \"\$_fx_b_wt\" \"\$_fx_b_sha\" || { echo \"batch-gate: failed to create worktree at \$_fx_b_sha on \$(hostname)\" >&2; exit 1; }" \
+        "cd \"\$_fx_b_wt\" || exit 1" \
+        "_fx_b_head=\$(git rev-parse HEAD 2>/dev/null || true)" \
+        "[ \"\$_fx_b_head\" = \"\$_fx_b_sha\" ] || { echo \"batch-gate: expected HEAD \$_fx_b_sha, got \${_fx_b_head:-none}\" >&2; exit 1; }" \
+        "echo \"batch-gate: remote testing \$_fx_b_head in \$_fx_b_wt\" >&2")
+      # Runs after the cleanup trap is set, so a failed setup still removes the worktree.
+      batch_remote_setup="$(cat "$HERE/lib/batch-setup.sh")
+fx_batch_setup \"\$_fx_b_repo\" \"\$_fx_b_wt\" || exit 13"
+      batch_remote_leave='if [ -n "${_fx_b_wt:-}" ] && [ -n "${_fx_b_repo:-}" ]; then cd "$HOME" || true; git -C "$_fx_b_repo" worktree remove --force "$_fx_b_wt" >/dev/null 2>&1 || rm -rf -- "$_fx_b_wt"; git -C "$_fx_b_repo" worktree prune >/dev/null 2>&1 || true; fi'
+      ;;
+  esac
+fi
+
+gate_preflight=""
+if [ -f "$HERE/lib/gate-preflight.sh" ]; then
+  if [ -f "$HERE/lib/split-crates.sh" ]; then
+    gate_preflight=$(cat "$HERE/lib/split-crates.sh"; echo; cat "$HERE/lib/gate-preflight.sh")
+  else
+    gate_preflight=$(cat "$HERE/lib/gate-preflight.sh")
+  fi
+fi
+
+preflight_env=""
+if [ "$no_preflight" = "1" ]; then
+  preflight_env="export FERRYX_NO_PREFLIGHT=1; "
+fi
+if [ -n "${FERRYX_PREFLIGHT_CHECK:-}" ]; then
+  preflight_env="${preflight_env}export FERRYX_PREFLIGHT_CHECK=$(fx_shquote "$FERRYX_PREFLIGHT_CHECK"); "
+fi
+if [ -n "${FERRYX_PREFLIGHT_BASE:-}" ]; then
+  preflight_env="${preflight_env}export FERRYX_PREFLIGHT_BASE=$(fx_shquote "$FERRYX_PREFLIGHT_BASE"); "
+elif [ "$batch_mode" -eq 1 ]; then
+  preflight_env="${preflight_env}export FERRYX_PREFLIGHT_BASE=$(fx_shquote "$batch_base_sha"); "
+fi
+
+# On a host with scripts/lib/cargo-host-lock.pl installed the whole command holds the build lock,
+# so no build started another way gets in between two of its cargo calls.
+host_lock='[ ! -x "$HOME/.local/bin/ferryx-build-lock" ] || "$HOME/.local/bin/ferryx-build-lock" hold "$$" || exit 75'
+if [ -n "$gate_preflight" ]; then
+  quoted="$host_lock
+$slot_env
 $prune_target
 $scc_build_env
+$preflight_env
+$batch_remote_enter
+_fx_pf_dir=\$(mktemp -d) || exit 1
+cat > \"\$_fx_pf_dir/lib.sh\" <<'__FX_PREFLIGHT_EOF_9F3A__'
+$gate_preflight
+__FX_PREFLIGHT_EOF_9F3A__
+cat > \"\$_fx_pf_dir/cargo\" <<__FX_SHIM_EOF_9F3A__
+#!/usr/bin/env bash
+set -uo pipefail
+export FERRYX_PREFLIGHT_SHIM_DIR="\$_fx_pf_dir"
+. \"\$_fx_pf_dir/lib.sh\"
+fx_preflight_cargo_wrapper \"\\\$@\"
+__FX_SHIM_EOF_9F3A__
+: >\"\$_fx_pf_dir/.fx-cargo-shim\"
+chmod +x \"\$_fx_pf_dir/cargo\"
+export PATH=\"\$_fx_pf_dir:\$PATH\"
+export FERRYX_PREFLIGHT_SHIM_DIR=\"\$_fx_pf_dir\"
+if [ -n \"\${BASH_VERSION:-}\" ]; then cargo() { if ! shopt -q login_shell; then case \":\$PATH:\" in *\":\$FERRYX_PREFLIGHT_SHIM_DIR:\"*) command cargo \"\$@\"; return ;; esac; fi; \"\$FERRYX_PREFLIGHT_SHIM_DIR/cargo\" \"\$@\"; }; export -f cargo; fi
+trap 'rm -rf \"\$_fx_pf_dir\"; $batch_remote_leave' EXIT
+$batch_remote_setup
 $quoted
+_fx_cmd_rc=\$?
+rm -rf \"\$_fx_pf_dir\"
+$batch_remote_leave
+(exit \$_fx_cmd_rc)
 fx_scc_report \"\$?\""
+else
+  quoted="$host_lock
+$slot_env
+$prune_target
+$scc_build_env
+$preflight_env
+$batch_remote_enter
+trap '$batch_remote_leave' EXIT
+$batch_remote_setup
+$quoted
+_fx_cmd_rc=\$?
+$batch_remote_leave
+(exit \$_fx_cmd_rc)
+fx_scc_report \"\$?\""
+fi
 # What every shell transport runs on the host: the command under this claim's heartbeat.
 run=$(fx_remote_run_script "$claim" "$quoted")
 
@@ -206,6 +381,11 @@ scc_stage=$(mktemp -d) || exit 1
 for f in install-host.sh sccache-wrap s3.toml; do
   cat "$HERE/sccache/$f" >"$scc_stage/$f" || { rm -rf "$scc_stage"; echo "build-remote: missing $HERE/sccache/$f" >&2; exit 2; }
 done
+if [ "${FERRYX_INSTALL_JANITOR:-1}" = "1" ] && [ -f "$HERE/ferryx-disk-janitor.sh" ] && [ -f "$HERE/lib/install-disk-janitor.sh" ]; then
+  cat "$HERE/ferryx-disk-janitor.sh" >"$scc_stage/ferryx-disk-janitor.sh"
+  cat "$HERE/lib/install-disk-janitor.sh" >"$scc_stage/install-disk-janitor.sh"
+fi
+cat "$HERE/lib/cargo-host-lock.pl" >"$scc_stage/cargo-host-lock.pl"
 [ ! -f "$HOME/.config/sccache/s3.env" ] || cat "$HOME/.config/sccache/s3.env" >"$scc_stage/s3.env"
 scc_script="fx_scc_payload='$(COPYFILE_DISABLE=1 tar --no-xattrs -czf - -C "$scc_stage" . | base64 | tr -d '\n')'
 $(cat "$HERE/sccache/ensure-host.sh")"
@@ -679,8 +859,17 @@ PY
     # polls its log and exit file. The clone sits at ~/code/ferryx and the command starts
     # in ~, the same layout as the ssh-unix hosts.
     repo_dir=$(cd "$HERE/.." && pwd)
+    [ "$batch_mode" -eq 1 ] && [ -n "${batch_repo:-}" ] && repo_dir="$batch_repo"
     repo_url=${FERRYX_BUILD_REPO_URL:-https://github.com/Indosaram/ferryx.git}
-    rev=$(git -C "$repo_dir" rev-parse "${FERRYX_BUILD_REV:-HEAD}" 2>/dev/null) || rev=""
+    if [ "$batch_mode" -eq 1 ]; then
+      if [ "${FX_BATCH_PUSHED:-0}" -ne 1 ] || [ -z "${FX_BATCH_MERGED_SHA:-}" ]; then
+        rev=""
+      else
+        rev="$FX_BATCH_MERGED_SHA"
+      fi
+    else
+      rev=$(git -C "$repo_dir" rev-parse "${FERRYX_BUILD_REV:-HEAD}" 2>/dev/null) || rev=""
+    fi
     stage=$(mktemp -d) || exit 1
     if [ -z "$rev" ] || [ -z "$(git -C "$repo_dir" branch -r --contains "$rev" 2>/dev/null | head -1)" ]; then
       echo "build-remote: ${rev:-${FERRYX_BUILD_REV:-HEAD}} is on no pushed branch; a cloud box clones $repo_url, so push it or set FERRYX_BUILD_REV to a pushed revision" >&2
@@ -702,6 +891,7 @@ cd "\$HOME"
 {
   echo '== provision $rev'
   bash "\$HOME/fxjob/provision.sh" '$repo_url' '$rev' "\$HOME/code/ferryx" &&
+  { _fx_c_head=\$(git -C "\$HOME/code/ferryx" rev-parse HEAD 2>/dev/null || true); [ "\$_fx_c_head" = '$rev' ] || { echo "batch-gate: cloud HEAD \$_fx_c_head != $rev" >&2; exit 1; }; echo "batch-gate: cloud testing \$_fx_c_head"; } &&
   { echo '== sccache'; sh "\$HOME/fxjob/sccache-ensure.sh" >/dev/null; } &&
   { echo '== command'; [ ! -f "\$HOME/.cargo/env" ] || . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"
     # Boxes have 10-14 GB of disk: debuginfo and incremental state would fill it in one test build.
@@ -775,7 +965,40 @@ esac
 fi
 codespace_stop
 release_claim
+if [ "$batch_mode" -eq 1 ]; then
+  merged_sha="$FX_BATCH_MERGED_SHA"
+  fx_batch_cleanup
+fi
 trap - EXIT INT TERM HUP
+if [ "$batch_mode" -eq 1 ] && [ "${#batch_refs[@]}" -ge 2 ] && [ "$status" -ne 0 ]; then
+  echo "batch-gate: FAILED (exit $status) testing merged revision $merged_sha (base=$batch_base, refs=${batch_refs[*]})" >&2
+  echo "batch-gate: culprit not guessed" >&2
+  if [ "$batch_attribute" -eq 1 ]; then
+    echo "batch-gate: attributing failure by rerunning failing command per ref" >&2
+    declare -a attr_lines=()
+    any_fail=0
+    for r in "${batch_refs[@]}"; do
+      r_sha=$(fx_batch_resolve_ref "$batch_repo" "$r" 2>/dev/null || echo "$r")
+      r_rc=0
+      declare -a rerun_args=()
+      [ -n "$pick_os" ] && rerun_args+=(--os "$pick_os")
+      [ "$no_preflight" = "1" ] && rerun_args+=(--no-preflight)
+      rerun_args+=(--base "$batch_base_sha" --ref "$r" "$slug" -- "${cmd_argv[@]}")
+      "$0" "${rerun_args[@]}" || r_rc=$?
+      if [ "$r_rc" -eq 0 ]; then
+        attr_lines+=("  PASS  $r ($r_sha)")
+      else
+        any_fail=1
+        attr_lines+=("  FAIL  $r ($r_sha, exit $r_rc)")
+      fi
+    done
+    echo "batch-gate: attribution results (merged=$merged_sha):" >&2
+    printf '%s\n' "${attr_lines[@]}" >&2
+    if [ "$any_fail" -eq 0 ]; then
+      echo "batch-gate: all refs passed individually; failure is a merge interaction across: ${batch_refs[*]}" >&2
+    fi
+  fi
+fi
 # A claim this run could not release is not something to swallow: it means the host
 # is still booked by a run that is over. Report that instead of a clean exit.
 if [ "$release_rc" != 0 ]; then

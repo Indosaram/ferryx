@@ -72,3 +72,8 @@ pub async fn cmd_theme_read_background(theme_id: String) -> Result<ThemeBackgrou
     })
     .await
 }
+
+#[tauri::command]
+pub async fn cmd_platform_get_accent() -> Result<crate::platform_accent::PlatformAccent, IpcError> {
+    run_blocking(|| Ok(crate::platform_accent::detect_platform_accent())).await
+}

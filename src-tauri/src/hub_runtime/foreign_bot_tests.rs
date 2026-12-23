@@ -232,10 +232,9 @@ async fn a_recovery_card_answer_for_a_bot_held_elsewhere_reaches_its_holder() {
     };
     hosts.hosts.replies.lock().push_back(Ok(json!({})));
     hosts.hosts.replies.lock().push_back(Ok(json!({})));
-    let standby = crate::hub_runtime::holder_forward::holder_response_via(
-        &route, &state, &request, false,
-    )
-    .await;
+    let standby =
+        crate::hub_runtime::holder_forward::holder_response_via(&route, &state, &request, false)
+            .await;
     assert!(
         matches!(standby, Some(DaemonResponse::AgentControlOk { .. })),
         "{standby:?}"
@@ -312,6 +311,31 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
     )
     .await
     .unwrap();
+    // A holder that does not know the stop says so; the owner is told the reply goes on there.
+    let mut unknown = crate::hub_runtime::holder_link::tests::service_forbidden(Default::default());
+    if let Some(machine) = unknown.machine_error.as_mut() {
+        machine.code = "INVALID_REQUEST".into();
+    }
+    hosts.hosts.replies.lock().push_back(Err(unknown));
+    let stopped = ask(
+        &work_link,
+        &work,
+        DaemonRequest::SupervisorChatV1 {
+            op: ChatOp::CancelTurn {
+                thread_id: "thr-1".into(),
+                request_id: "req-1".into(),
+            },
+            supervisor_id: Some("work".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let Some(DaemonResponse::Error { code, message, .. }) = stopped else {
+        panic!("{stopped:?}");
+    };
+    assert_eq!(code.as_deref(), Some("CHAT_STOP_UNSUPPORTED"));
+    assert!(message.contains("older Ferryx"), "{message}");
+
     let named: Vec<Option<String>> = hosts
         .operations
         .lock()
@@ -323,7 +347,7 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
             other => panic!("unexpected {other:?}"),
         })
         .collect();
-    assert_eq!(named, vec![Some("work".to_string()); 2]);
+    assert_eq!(named, vec![Some("work".to_string()); 3]);
 
     // Another bot whose holder cannot be read shows nothing of the first.
     hosts.hosts.replies.lock().push_back(Err(

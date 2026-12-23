@@ -152,7 +152,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
   if (!open) return null;
 
   const body = (
-    <div data-testid="synced-memory-drawer" data-variant={variant} className="flex min-h-0 flex-1 flex-col gap-3">
+    <div data-testid="synced-memory-drawer" data-variant={variant} className={cn("flex min-h-0 flex-1 flex-col gap-3", mobile && "px-2 pb-3")}>
       <div className="flex flex-col gap-2">
         <label className="flex flex-col gap-1">
           <span className={cn("text-chat-foreground-secondary", mobile ? "text-phone-label" : "text-xs")}>Search memories</span>
@@ -169,7 +169,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
             )}
           />
         </label>
-        <div role="group" aria-label="Filter by scope" className="flex flex-wrap gap-1">
+        {scopes.length > 1 ? <div role="group" aria-label="Filter by scope" className="flex flex-wrap gap-1">
           {scopes.map((scope) => (
             <button
               key={scope}
@@ -188,7 +188,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
               {SCOPE_LABEL[scope]}
             </button>
           ))}
-        </div>
+        </div> : null}
       </div>
 
       {sync ? <MemorySyncStatus sync={sync} mobile={mobile} computer={computer ?? client.computer} /> : null}

@@ -99,7 +99,7 @@ export const SortableTab = memo(function SortableTab({
     disabled: isRenaming,
     data: sortableData,
   });
-  const resolvedActivity = tab.kind === "browser" || tab.kind === "file" || tab.kind === "remoteDesktop" || tab.kind === "mail" ? null : resolveActivityIndicator(activity);
+  const resolvedActivity = tab.kind === "browser" || tab.kind === "file" || tab.kind === "remoteDesktop" || tab.kind === "remoteBrowser" || tab.kind === "mail" ? null : resolveActivityIndicator(activity);
   const activityIndicator = unread && (resolvedActivity === null || resolvedActivity === "done") ? "unread" : resolvedActivity;
   const isPinned = Boolean(tab.pinned);
   const agentType = activity?.agentType;
@@ -156,7 +156,7 @@ export const SortableTab = memo(function SortableTab({
         sortable.isDragging && "z-40 opacity-30",
       )}
     >
-      {tab.kind === "browser" ? (
+      {tab.kind === "browser" || tab.kind === "remoteBrowser" ? (
         <Globe className="size-3 shrink-0 text-primary" />
       ) : tab.kind === "remoteDesktop" ? (
         <Monitor data-testid="tab-remote-desktop-icon" className="size-3 shrink-0 text-primary" />

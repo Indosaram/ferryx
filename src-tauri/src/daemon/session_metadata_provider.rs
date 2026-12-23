@@ -234,24 +234,20 @@ impl DaemonSessionService {
         // path-bearing provider may be legitimate on a pane whose owner is `mhc` (a peer that could
         // not classify `maho` forwards the report unmodified).
         let owner = crate::ipc::agents::prove_pane_owner(pid);
-        let owned_provider;
-        let provider = if reported_provider.transcript_path.is_some() {
-            // Nothing but an `mhc` owner justifies a path: that owner re-admits the report pathless
-            // and proves the store against the pane's own cwd below. Any other owner keeps the
-            // refusal, so a path is never accepted on the strength of the report alone.
-            if !matches!(owner, crate::agent_detect::OwnerProof::Mhc) {
-                return Err("AGENT_RESUME_INVALID".into());
-            }
-            owned_provider = AgentProviderSession {
-                launcher: reported_provider.launcher,
-                key: reported_provider.key,
-                id: reported_provider.id.clone(),
-                transcript_path: None,
-            };
-            &owned_provider
-        } else {
-            reported_provider
-        };
+        let owned_by_mhc = matches!(owner, crate::agent_detect::OwnerProof::Mhc);
+        let mut provider = reported_provider.clone();
+        // Nothing but an mhc owner justifies a path: that owner re-admits the report pathless
+        // and proves the store against the pane's own cwd below. Any other owner keeps the
+        // refusal, so a path is never accepted on the strength of the report alone.
+        if provider.transcript_path.take().is_some() && !owned_by_mhc {
+            return Err("AGENT_RESUME_INVALID".into());
+        }
+        // The ingress proves no owner for a machine pane, so its report names no launcher. The proof
+        // above does, and without it maho's conversations in omo's store are never searched.
+        if agent == "maho" && owned_by_mhc {
+            provider.launcher = Some(crate::daemon::protocol::AgentLauncher::Mhc);
+        }
+        let provider = &provider;
         match crate::ipc::agents::discover_agent_session(pid, agent).and_then(|(found, source)| {
             crate::daemon::server::binding_discovery(agent, found, source)
         }) {

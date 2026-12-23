@@ -40,8 +40,9 @@ export type WindowSessionsPayload = { label: string; backendSessionIds: string[]
  *   session no other window has announced (WINDOW_SESSIONS_EVENT), so a broadcast yields exactly
  *   one notification. A session announced late can race this; that window then stays silent.
  *
- * The dock badge is app-global state rather than a per-event effect, so it uses the focus-based
- * badge rule below: the focused window publishes it, else the primary window.
+ * App-global state (such as the remote session selection) is not a per-event effect, so it uses the
+ * focus-based rule below: the focused window publishes it, else the primary window. The Dock badge
+ * is not part of this: the backend elects its own badge leader.
  */
 export function shouldNotifyForSession(input: {
   ownsSession: boolean;
@@ -78,7 +79,7 @@ export class SessionClaimTracker {
   }
 }
 
-export function isBadgeLeader(input: {
+export function isAppStateLeader(input: {
   selfFocused: boolean;
   anyAppWindowFocused: boolean;
   isPrimary: boolean;
@@ -265,12 +266,12 @@ export function publishWindowFocus(focused: boolean): void {
   emitQuietly(WINDOW_FOCUS_EVENT, payload);
 }
 
-/** Whether this window publishes the app-global dock badge. */
-export function shouldThisWindowOwnBadge(isPrimary: boolean, fallbackSelfFocused: boolean): boolean {
+/** Whether this window publishes app-global state for all Ferryx windows. */
+export function shouldThisWindowLeadAppState(isPrimary: boolean, fallbackSelfFocused: boolean): boolean {
   if (!started) return true;
   const self = sharedTracker();
   const selfFocused = self.isSelfFocused() || fallbackSelfFocused;
-  return isBadgeLeader({ selfFocused, anyAppWindowFocused: selfFocused || self.isAnyFocused(), isPrimary });
+  return isAppStateLeader({ selfFocused, anyAppWindowFocused: selfFocused || self.isAnyFocused(), isPrimary });
 }
 
 export const WINDOW_ATTENTION_CHANNEL = "ferryx://window-attention";

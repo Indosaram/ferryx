@@ -58,32 +58,6 @@ export interface ComposerSeams {
   readonly onInterruptQueued?: (id: string) => void;
 }
 
-/**
- * Providers whose agent speaks the structured session protocol
- * (`lib/structuredChatTypes.ts`): one provider process per session, a journal of typed parts, and
- * `steer`/`rollback`/`settings` verbs instead of a PTY transcript. A pane whose agent is not in
- * this set has no structured lane to attach, so it keeps the reference chat over the terminal.
- *
- * The list is the registry ids `structured_chat` implements (lane H6's brief names the same set);
- * an id that is not here is simply not offered a structured mount rather than being guessed at.
- */
-export const STRUCTURED_CHAT_PROVIDERS: ReadonlySet<string> = new Set([
-  "codex",
-  "claude",
-  "maho",
-  "omo",
-  "antigravity",
-  "opencode",
-  "cline",
-]);
-
-/** Whether a pane's detected agent has a structured lane to attach to. */
-export function isStructuredChatProvider(agentType: string | null | undefined): boolean {
-  if (typeof agentType !== "string") return false;
-  const id = agentType.trim().toLowerCase();
-  return id.length > 0 && STRUCTURED_CHAT_PROVIDERS.has(id);
-}
-
 /** The message seams a workspace forwards, in G4's names. */
 export interface MessageSeams {
   /** The reader asked to cite a selection: the workspace routes it into the composer. */
@@ -101,11 +75,6 @@ export interface MessageSeams {
   /** Save/copy image bytes; without these the lightbox falls back to a download anchor. */
   readonly onSaveImage?: (src: string, name?: string) => void;
   readonly onCopyImage?: (src: string) => void;
-  /**
-   * "Edit from here" (t3code composer.md:191-193). The message carries its own `editFromSeq`; a
-   * transcript whose lane cannot rewind supplies no callback, so no turn draws the affordance.
-   */
-  readonly onEditFrom?: (seq: number) => void;
 }
 
 /** Only the seams a caller actually supplied: an explicit `undefined` would beat a child default. */

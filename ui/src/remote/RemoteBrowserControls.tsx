@@ -71,6 +71,8 @@ export interface RemoteBrowserControlsProps {
   pointClickEnabled?: boolean;
   pointClickDisabledReason?: string | null;
   onTogglePointClick?: () => void;
+  /** A mouse and keyboard drive the page itself: no key or fill tools, and navigating takes control. */
+  directInput?: boolean;
   onClaim?: () => void;
   onRelease?: () => void;
   onNavigate?: (url: string) => void;
@@ -106,6 +108,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
   pointClickEnabled = false,
   pointClickDisabledReason = null,
   onTogglePointClick,
+  directInput = false,
   onClaim,
   onRelease,
   onNavigate,
@@ -144,6 +147,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
   }, [url]);
 
   const isDriving = driverState === "driving";
+  const canNavigate = isDriving || (directInput && driverState === "viewing");
 
   useEffect(() => {
     setClaimConfirming(false);
@@ -159,7 +163,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
 
   const handleNavigateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!isDriving || !inputUrl.trim() || !onNavigate) return;
+    if (!canNavigate || !inputUrl.trim() || !onNavigate) return;
     urlEditedRef.current = false;
     onNavigate(inputUrl.trim());
   };
@@ -326,7 +330,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
       <button
         type="button"
         data-testid="remote-browser-back-btn"
-        disabled={!isDriving}
+        disabled={!canNavigate}
         onClick={onBack}
         aria-label="Go back"
         className={iconBtn}
@@ -336,7 +340,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
       <button
         type="button"
         data-testid="remote-browser-forward-btn"
-        disabled={!isDriving}
+        disabled={!canNavigate}
         onClick={onForward}
         aria-label="Go forward"
         className={iconBtn}
@@ -346,7 +350,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
       <button
         type="button"
         data-testid="remote-browser-reload-btn"
-        disabled={!isDriving}
+        disabled={!canNavigate}
         onClick={onReload}
         aria-label="Reload"
         className={iconBtn}
@@ -371,16 +375,16 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
           urlEditedRef.current = true;
           setInputUrl(e.target.value);
         }}
-        disabled={!isDriving}
+        disabled={!canNavigate}
         aria-label="Page URL"
-        placeholder={isDriving ? "https://example.com" : "Take control to navigate"}
+        placeholder={canNavigate ? "https://example.com" : "Take control to navigate"}
         className={`w-full min-w-0 font-mono ${inputCls}`}
       />
       {!phone && (
         <button
           type="submit"
           data-testid="remote-browser-navigate-btn"
-          disabled={!isDriving || !inputUrl.trim()}
+          disabled={!canNavigate || !inputUrl.trim()}
           className={primaryBtn}
         >
           Go
@@ -662,22 +666,24 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
 
       {occupiedNotice}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-chat-border">
-        {fillForm}
-        {pointClickToggle}
-        {keysRow}
-        <button
-          type="button"
-          data-testid="remote-browser-eval-toggle"
-          onClick={() => {
-            setShowAdvancedEval((prev) => !prev);
-            setEvalConfirming(false);
-          }}
-          className={`text-xs text-chat-foreground-secondary hover:text-chat-foreground underline underline-offset-2 ml-auto rounded transition-colors ${focus}`}
-        >
-          {showAdvancedEval ? "Hide advanced JS eval" : "Advanced JS eval"}
-        </button>
-      </div>
+      {!directInput && (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-chat-border">
+          {fillForm}
+          {pointClickToggle}
+          {keysRow}
+          <button
+            type="button"
+            data-testid="remote-browser-eval-toggle"
+            onClick={() => {
+              setShowAdvancedEval((prev) => !prev);
+              setEvalConfirming(false);
+            }}
+            className={`text-xs text-chat-foreground-secondary hover:text-chat-foreground underline underline-offset-2 ml-auto rounded transition-colors ${focus}`}
+          >
+            {showAdvancedEval ? "Hide advanced JS eval" : "Advanced JS eval"}
+          </button>
+        </div>
+      )}
 
       {refusalBanner}
 

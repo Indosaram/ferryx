@@ -1417,7 +1417,7 @@ async function acquireSshOwnerHostReceipt({ host, create, args, ledger, candidat
 /**
  * Registry ids with a native reader. Same set as
  * `ReferenceNativeHistoryKind::from_registry_id`
- * (src-tauri/src/remote/reference_chat/types.rs:201-220).
+ * (crates/ferryx-remote-chat/src/types.rs:201-220).
  */
 export const NATIVE_READER_IDS = Object.freeze([
   "claude", "codex", "omp", "omo", "gjc", "pi", "copilot",

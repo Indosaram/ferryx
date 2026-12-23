@@ -1,0 +1,676 @@
+use crate::browser::model::{
+    BrowserAutomationAction, BrowserAutomationRequest, CreateBrowserRequest,
+};
+use crate::browser::BrowserManager;
+use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
+use crate::daemon::DaemonClient;
+use crate::ipc::project::register_canonical_project;
+use crate::ipc::{run_blocking, IpcError};
+use crate::mcp::audit::McpAuditEntry;
+use crate::mcp::config::mcp_config_path_in_dir;
+use crate::mcp::protocol::McpToolCallResult;
+use crate::mcp::tools::{McpBackend, McpToolError, McpToolFuture};
+use crate::mcp::{McpClientSnippetsDto, McpManager, McpRotateTokenDto, McpStatusDto};
+use crate::notification::model::DispatchNotificationRequest;
+use crate::terminal::TerminalSignal;
+use crate::worktree::{WorkspaceRegistry, WorktreeIdentity};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{AppHandle, Manager, Runtime, State};
+
+/// Resolve the GUI process MCP config path respecting dev vs prod separation and `FERRYX_DATA_DIR`.
+pub fn resolve_gui_mcp_config_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    if let Some(root) =
+        crate::browser::data_paths::isolated_root(std::env::var_os("FERRYX_DATA_DIR").as_deref())
+    {
+        return Some(root.join(crate::mcp::config::MCP_CONFIG_FILENAME));
+    }
+    let app_dir = app.path().app_data_dir().ok()?;
+    Some(mcp_config_path_in_dir(
+        &app_dir,
+        crate::daemon::server::is_dev_runtime(),
+    ))
+}
+
+/// GUI-backed MCP tool executor.
+///
+/// Dispatches workspace/worktree/terminal operations through the GUI's existing `DaemonClient`
+/// (never instantiating a second `DaemonSessionService`) and browser/notification operations
+/// through GUI managed state.
+pub struct TauriMcpBackend<R: Runtime> {
+    app: AppHandle<R>,
+    daemon_client: Arc<DaemonClient>,
+    workspace_registry: WorkspaceRegistry,
+    browser_manager: Arc<BrowserManager>,
+}
+
+impl<R: Runtime> TauriMcpBackend<R> {
+    pub fn new(
+        app: AppHandle<R>,
+        daemon_client: Arc<DaemonClient>,
+        workspace_registry: WorkspaceRegistry,
+        browser_manager: Arc<BrowserManager>,
+    ) -> Self {
+        Self {
+            app,
+            daemon_client,
+            workspace_registry,
+            browser_manager,
+        }
+    }
+}
+
+fn ipc_to_mcp(err: IpcError) -> McpToolError {
+    McpToolError::internal(format!("{:?}", err.code), err.message)
+}
+
+fn parse_signal(raw: &str) -> Result<TerminalSignal, McpToolError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "int" | "sigint" | "interrupt" => Ok(TerminalSignal::Interrupt),
+        "term" | "sigterm" | "terminate" => Ok(TerminalSignal::Terminate),
+        "kill" | "sigkill" => Ok(TerminalSignal::Kill),
+        other => Err(McpToolError::invalid_params(
+            "INVALID_SIGNAL",
+            format!("unsupported signal `{other}`; expected interrupt, terminate, or kill"),
+        )),
+    }
+}
+
+fn parse_worktree_identity(
+    args: &Value,
+    workspace_id: &str,
+    key: &str,
+) -> Result<WorktreeIdentity, McpToolError> {
+    let raw = args
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpToolError::invalid_params(
+                "INVALID_PARAMS",
+                format!("missing or empty required string argument `{key}`"),
+            )
+        })?;
+    Ok(WorktreeIdentity {
+        ws_id: workspace_id.to_string(),
+        slug: raw.to_string(),
+    })
+}
+
+impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
+    fn execute_tool<'a>(&'a self, name: &'a str, args: Value) -> McpToolFuture<'a> {
+        let name = name.to_string();
+        let app = self.app.clone();
+        let daemon = Arc::clone(&self.daemon_client);
+        let registry = self.workspace_registry.clone();
+        let browser_manager = Arc::clone(&self.browser_manager);
+
+        Box::pin(async move {
+            match name.as_str() {
+                // --- Workspaces ---
+                "ferryx_workspace_list" => {
+                    let catalog = daemon.list_catalog_projects().await.map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(catalog)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_workspace_register" => {
+                    let repo_path = PathBuf::from(
+                        args.get("repoPath")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    );
+                    let requested_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let registered = run_blocking(move || {
+                        register_canonical_project(&registry, &repo_path, requested_id.as_deref())
+                    })
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    daemon
+                        .register_workspace(
+                            &registered.workspace_id,
+                            &registered.repo_root.to_string_lossy(),
+                        )
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(registered)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_workspace_unregister" => {
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    daemon
+                        .unregister_workspace(&workspace_id)
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    registry.unregister(&workspace_id);
+                    Ok(McpToolCallResult::ok_json(&json!({
+                        "unregistered": true,
+                        "workspaceId": workspace_id
+                    })))
+                }
+
+                // --- Worktrees ---
+                "ferryx_worktree_list" => {
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let worktrees = run_blocking(move || {
+                        let manager = registry.manager(&workspace_id).map_err(IpcError::from)?;
+                        manager.list_worktrees().map_err(IpcError::from)
+                    })
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(worktrees)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_worktree_create" => {
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let identity = parse_worktree_identity(&args, &workspace_id, "branch")?;
+                    let base_ref = args
+                        .get("baseRef")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let resp = daemon
+                        .send_request(DaemonRequest::CreateWorktree {
+                            workspace_id,
+                            worktree: identity,
+                            base_ref,
+                        })
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    match resp {
+                        DaemonResponse::CreateWorktreeOk { worktree } => {
+                            let value = serde_json::to_value(worktree).map_err(|e| {
+                                McpToolError::internal("SERIALIZE_ERROR", e.to_string())
+                            })?;
+                            Ok(McpToolCallResult::ok_json(&value))
+                        }
+                        DaemonResponse::WorktreeError { error } => Err(ipc_to_mcp(error)),
+                        _ => Err(McpToolError::internal(
+                            "UNEXPECTED_RESPONSE",
+                            "unexpected daemon response for CreateWorktree",
+                        )),
+                    }
+                }
+                "ferryx_worktree_status" => {
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let identity = parse_worktree_identity(&args, &workspace_id, "worktree")?;
+                    let status = run_blocking(move || {
+                        let (manager, wt) = registry
+                            .resolve_worktree(&workspace_id, &identity)
+                            .map_err(IpcError::from)?;
+                        let canonical = manager
+                            .canonical_allowed_path(&wt.path)
+                            .map_err(IpcError::from)?;
+                        crate::worktree::git_status_porcelain(&canonical).map_err(IpcError::from)
+                    })
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(status)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_worktree_delete" => {
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let identity = parse_worktree_identity(&args, &workspace_id, "worktree")?;
+                    let destructive = args
+                        .get("destructive")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let resp = daemon
+                        .send_request(DaemonRequest::DeleteWorktree {
+                            workspace_id,
+                            worktree: identity,
+                            delete_branch: false,
+                            destructive,
+                        })
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    match resp {
+                        DaemonResponse::DeleteWorktreeOk { pruned } => {
+                            Ok(McpToolCallResult::ok_json(&json!({
+                                "deleted": true,
+                                "pruned": pruned,
+                                "destructive": destructive
+                            })))
+                        }
+                        DaemonResponse::WorktreeError { error } => Err(ipc_to_mcp(error)),
+                        _ => Err(McpToolError::internal(
+                            "UNEXPECTED_RESPONSE",
+                            "unexpected daemon response for DeleteWorktree",
+                        )),
+                    }
+                }
+
+                // --- Terminals / PTY Sessions ---
+                "ferryx_terminal_list" => {
+                    let summaries = daemon.list_session_summaries().await.map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(summaries.unwrap_or_default())
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_terminal_spawn" => {
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
+                    let shell = args
+                        .get("shell")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let cols = args
+                        .get("cols")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(120);
+                    let rows = args
+                        .get("rows")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(36);
+                    let resp = daemon
+                        .send_request(DaemonRequest::Spawn {
+                            client_request_id: uuid::Uuid::new_v4().to_string(),
+                            workspace_id,
+                            worktree: None,
+                            cwd,
+                            cols,
+                            rows,
+                            shell,
+                            startup: None,
+                            local_split: None,
+                            session_id: None,
+                        })
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    match resp {
+                        DaemonResponse::SpawnOk {
+                            session_id,
+                            epoch,
+                            session,
+                        } => Ok(McpToolCallResult::ok_json(&json!({
+                            "sessionId": session_id,
+                            "epoch": epoch,
+                            "session": session
+                        }))),
+                        DaemonResponse::Error { message, .. } => {
+                            Err(McpToolError::internal("DAEMON_ERROR", message))
+                        }
+                        _ => Err(McpToolError::internal(
+                            "UNEXPECTED_RESPONSE",
+                            "unexpected daemon response for Spawn",
+                        )),
+                    }
+                }
+                "ferryx_terminal_write" => {
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let data = args
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    daemon
+                        .write_terminal(&session_id, data.into_bytes())
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    Ok(McpToolCallResult::ok_json(&json!({ "ok": true })))
+                }
+                "ferryx_terminal_read_snapshot" => {
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let attachment = daemon.attach(&session_id, None).await.map_err(ipc_to_mcp)?;
+                    let history = String::from_utf8_lossy(&attachment.history).into_owned();
+                    attachment.stream_task.abort();
+                    Ok(McpToolCallResult::ok_text(history))
+                }
+                "ferryx_terminal_resize" => {
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
+                    let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(36) as u16;
+                    daemon
+                        .resize_terminal(&session_id, cols, rows)
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    Ok(McpToolCallResult::ok_json(&json!({ "ok": true })))
+                }
+                "ferryx_terminal_signal" => {
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let signal_str = args
+                        .get("signal")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let signal = parse_signal(signal_str)?;
+                    daemon
+                        .signal_terminal(&session_id, signal)
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    Ok(McpToolCallResult::ok_json(&json!({ "ok": true })))
+                }
+                "ferryx_terminal_close" => {
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    crate::ipc::terminal::invalidate_cached_cwd(&session_id);
+                    daemon
+                        .close_terminal(&session_id)
+                        .await
+                        .map_err(ipc_to_mcp)?;
+                    Ok(McpToolCallResult::ok_json(&json!({ "closed": true })))
+                }
+
+                // --- Embedded Browser ---
+                "ferryx_browser_list" => {
+                    let sessions = browser_manager.list_sessions();
+                    let value = serde_json::to_value(sessions)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_browser_create" => {
+                    let url = args
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let worktree_path = args
+                        .get("worktreePath")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let request = CreateBrowserRequest {
+                        browser_id: None,
+                        workspace_id,
+                        worktree_path,
+                        url,
+                        profile: None,
+                        zoom_factor: None,
+                        bounds: None,
+                        visible: None,
+                    };
+                    let state = crate::ipc::browser::create_browser_session(
+                        &app,
+                        &browser_manager,
+                        request,
+                    )
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(state)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_browser_navigate" => {
+                    let browser_id = args
+                        .get("browserId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let url = args.get("url").and_then(Value::as_str).unwrap_or_default();
+                    crate::ipc::browser::navigate_browser_session(
+                        &app,
+                        &browser_manager,
+                        browser_id,
+                        url,
+                    )
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    Ok(McpToolCallResult::ok_json(&json!({ "ok": true })))
+                }
+                "ferryx_browser_snapshot" => {
+                    let browser_id = args
+                        .get("browserId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let snap = crate::ipc::browser::browser_automation_snapshot(
+                        app,
+                        &browser_manager,
+                        browser_id,
+                    )
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(snap)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_browser_act" => {
+                    let browser_id = args
+                        .get("browserId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let action: BrowserAutomationAction =
+                        serde_json::from_value(args.get("action").cloned().unwrap_or(Value::Null))
+                            .map_err(|e| {
+                                McpToolError::invalid_params(
+                                    "INVALID_ACTION",
+                                    format!("bad action: {e}"),
+                                )
+                            })?;
+                    let postcondition = args
+                        .get("postcondition")
+                        .cloned()
+                        .filter(|v| !v.is_null())
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|e| {
+                            McpToolError::invalid_params(
+                                "INVALID_POSTCONDITION",
+                                format!("bad postcondition: {e}"),
+                            )
+                        })?;
+                    let generation = args.get("generation").and_then(Value::as_u64).unwrap_or(0);
+                    let outcome = crate::ipc::browser::browser_automation_act(
+                        app,
+                        &browser_manager,
+                        BrowserAutomationRequest {
+                            browser_id,
+                            generation,
+                            action,
+                            postcondition,
+                        },
+                    )
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(outcome)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+                "ferryx_browser_close" => {
+                    let browser_id = args
+                        .get("browserId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    crate::ipc::browser::close_browser_session(
+                        &app,
+                        &browser_manager,
+                        browser_id,
+                        None,
+                    )
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    Ok(McpToolCallResult::ok_json(&json!({ "closed": true })))
+                }
+
+                // --- Notifications ---
+                "ferryx_notification_send" => {
+                    let title = args
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let body = args
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let session_id = args
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("mcp")
+                        .to_string();
+                    let workspace_id = args
+                        .get("workspaceId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("mcp")
+                        .to_string();
+                    let request: DispatchNotificationRequest = DispatchNotificationRequest {
+                        source: crate::notification::model::NotificationSource::AgentTaskComplete,
+                        sound: crate::notification::model::NotificationSound::System,
+                        attention_reason:
+                            crate::notification::model::NotificationAttentionReason::Done,
+                        workspace_label: Some(workspace_id.clone()),
+                        worktree_label: body,
+                        terminal_title: title,
+                        agent_label: Some("MCP".to_string()),
+                        target: Some(crate::notification::model::NotificationTarget {
+                            workspace_id,
+                            session_id,
+                            mail: None,
+                        }),
+                        ..Default::default()
+                    };
+                    let seq = crate::ipc::notifications::notification_order_fence().next_seq();
+                    let result = run_blocking(move || {
+                        Ok(
+                            crate::ipc::notifications::service_for(&app).dispatch_sequenced(
+                                &request,
+                                crate::ipc::notifications::notification_order_fence(),
+                                seq,
+                            ),
+                        )
+                    })
+                    .await
+                    .map_err(ipc_to_mcp)?;
+                    let value = serde_json::to_value(result)
+                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    Ok(McpToolCallResult::ok_json(&value))
+                }
+
+                other => Err(McpToolError::not_found(other)),
+            }
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn cmd_mcp_status(manager: State<'_, McpManager>) -> Result<McpStatusDto, IpcError> {
+    Ok(manager.status().await)
+}
+
+#[tauri::command]
+pub async fn cmd_mcp_set_enabled<R: Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, McpManager>,
+    enabled: bool,
+) -> Result<McpStatusDto, IpcError> {
+    if app
+        .try_state::<crate::DemoModeState>()
+        .map(|s| s.is_demo())
+        .unwrap_or(false)
+    {
+        return Err(IpcError::internal(
+            "MCP server cannot be modified in demo mode",
+        ));
+    }
+    manager
+        .set_enabled(enabled)
+        .await
+        .map_err(IpcError::internal)
+}
+
+#[tauri::command]
+pub async fn cmd_mcp_rotate_token<R: Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, McpManager>,
+) -> Result<McpRotateTokenDto, IpcError> {
+    if app
+        .try_state::<crate::DemoModeState>()
+        .map(|s| s.is_demo())
+        .unwrap_or(false)
+    {
+        return Err(IpcError::internal(
+            "MCP server cannot be modified in demo mode",
+        ));
+    }
+    manager.rotate_token().await.map_err(IpcError::internal)
+}
+
+#[tauri::command]
+pub async fn cmd_mcp_get_client_snippets(
+    manager: State<'_, McpManager>,
+) -> Result<McpClientSnippetsDto, IpcError> {
+    Ok(manager.client_snippets().await)
+}
+
+#[tauri::command]
+pub async fn cmd_mcp_audit_list(
+    manager: State<'_, McpManager>,
+    limit: Option<usize>,
+) -> Result<Vec<McpAuditEntry>, IpcError> {
+    Ok(manager.audit_list(limit))
+}
+
+#[tauri::command]
+pub async fn cmd_mcp_audit_clear(manager: State<'_, McpManager>) -> Result<(), IpcError> {
+    manager.audit_clear();
+    Ok(())
+}

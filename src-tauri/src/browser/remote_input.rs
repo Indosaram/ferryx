@@ -617,6 +617,20 @@ pub fn build_point_click_script(x: f64, y: f64) -> String {
             if (tag === "IFRAME" || tag === "FRAME") return JSON.stringify({{ ok: false, refused: "{}" }});
             if (tag === "CANVAS") return JSON.stringify({{ ok: false, refused: "{}" }});
             if (el.closest && el.closest("dialog[open]")) return JSON.stringify({{ ok: false, refused: "{}" }});
+            const press = (Type, name, buttons) => el.dispatchEvent(new Type(name, {{
+                bubbles: true, cancelable: true, composed: true, view: window,
+                clientX: {}, clientY: {}, button: 0, buttons, detail: 1,
+                pointerId: 1, pointerType: "mouse", isPrimary: true,
+            }}));
+            press(PointerEvent, "pointerdown", 1);
+            // click() alone never moves focus, and typed text goes to the focused element.
+            if (press(MouseEvent, "mousedown", 1)) {{
+                const field = el.closest("input,textarea,select,button,a[href],[tabindex],[contenteditable]");
+                if (field) field.focus({{ preventScroll: true }});
+                else if (document.activeElement) document.activeElement.blur();
+            }}
+            press(PointerEvent, "pointerup", 0);
+            press(MouseEvent, "mouseup", 0);
             el.click();
             return JSON.stringify({{ ok: true }});
         }})()"#,
@@ -625,7 +639,164 @@ pub fn build_point_click_script(x: f64, y: f64) -> String {
         RefusedInputToken::Iframe.as_token(),
         RefusedInputToken::Canvas.as_token(),
         RefusedInputToken::Dialog.as_token(),
+        x,
+        y,
     )
+}
+
+/// Longest run of one key a single `keypress` may repeat.
+const MAX_KEY_REPEAT: u64 = 50;
+/// Largest scroll step of one `scroll`, in CSS pixels.
+const MAX_SCROLL_DELTA: f64 = 10_000.0;
+
+/// The page script of a `scroll`, `insertText` or `keypress` command.
+pub fn build_input_script(
+    command: &str,
+    params: &serde_json::Value,
+) -> Result<String, RemoteInputError> {
+    let number = |name: &str| params.get(name).and_then(serde_json::Value::as_f64);
+    match command {
+        "scroll" => {
+            let (u, v) = (number("u").unwrap_or(0.5), number("v").unwrap_or(0.5));
+            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                return Err(RemoteInputError::OutOfBounds { u, v });
+            }
+            let delta = |name| {
+                number(name)
+                    .unwrap_or(0.0)
+                    .clamp(-MAX_SCROLL_DELTA, MAX_SCROLL_DELTA)
+            };
+            Ok(build_scroll_script(u, v, delta("deltaX"), delta("deltaY")))
+        }
+        "insertText" => {
+            let text = params
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            validate_fill("active", text)?;
+            Ok(build_insert_text_script(text))
+        }
+        "keypress" => {
+            let key = params
+                .get("key")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let repeat = params
+                .get("repeat")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, MAX_KEY_REPEAT);
+            build_keypress_script(key, repeat)
+        }
+        _ => Err(RemoteInputError::Unsupported("unknown input command")),
+    }
+}
+
+/// Scrolls what a wheel at `(u, v)` of the viewport would: the page first sees the wheel event,
+/// then the nearest ancestor with room left in that direction moves.
+fn build_scroll_script(u: f64, v: f64, delta_x: f64, delta_y: f64) -> String {
+    format!(
+        r#"(function() {{
+            const x = {u} * innerWidth, y = {v} * innerHeight, dx = {delta_x}, dy = {delta_y};
+            const target = document.elementFromPoint(x, y) || document.documentElement;
+            const wheel = new WheelEvent("wheel", {{ bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, deltaX: dx, deltaY: dy }});
+            if (!target.dispatchEvent(wheel)) return JSON.stringify({{ ok: true }});
+            const room = (at, size, view, delta) => delta < 0 ? at > 0 : delta > 0 && at + view < size - 1;
+            const root = document.scrollingElement || document.documentElement;
+            for (let el = target; el && el !== root && el !== document.body; el = el.parentElement) {{
+                const style = getComputedStyle(el);
+                const scrolls = (overflow) => overflow === "auto" || overflow === "scroll";
+                if ((scrolls(style.overflowY) && room(el.scrollTop, el.scrollHeight, el.clientHeight, dy))
+                    || (scrolls(style.overflowX) && room(el.scrollLeft, el.scrollWidth, el.clientWidth, dx))) {{
+                    el.scrollBy({{ left: dx, top: dy, behavior: "instant" }});
+                    return JSON.stringify({{ ok: true }});
+                }}
+            }}
+            root.scrollBy({{ left: dx, top: dy, behavior: "instant" }});
+            return JSON.stringify({{ ok: true }});
+        }})()"#
+    )
+}
+
+/// Page helpers of the typing scripts. `edit` runs an editing command so the page gets the
+/// `beforeinput`/`input` events and undo steps of real typing.
+const TYPING_HELPERS: &str = r#"
+            const active = () => document.activeElement || document.body;
+            const isField = (el) => el.tagName === "INPUT" || el.tagName === "TEXTAREA";
+            const editable = (el) => isField(el) || el.isContentEditable;
+            const edit = (name, text) => document.execCommand(name, false, text);
+            const key = (type, key) => active().dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true }));
+"#;
+
+/// Types `text` into the focused element. Short text is typed character by character so page
+/// shortcuts and key handlers see it; a longer paste goes in as one edit.
+fn build_insert_text_script(text: &str) -> String {
+    let text_json = serde_json::Value::from(text);
+    format!(
+        r#"(function() {{{TYPING_HELPERS}
+            const text = {text_json};
+            const insert = (part) => {{
+                const el = active();
+                if (!editable(el) || edit("insertText", part) || !isField(el) || el.readOnly || el.disabled) return;
+                el.setRangeText(part, el.selectionStart, el.selectionEnd, "end");
+                el.dispatchEvent(new InputEvent("input", {{ bubbles: true, data: part, inputType: "insertText" }}));
+            }};
+            const parts = Array.from(text);
+            if (parts.length > 32) insert(text);
+            else for (const part of parts) {{
+                if (key("keydown", part)) insert(part);
+                key("keyup", part);
+            }}
+            return JSON.stringify({{ ok: true }});
+        }})()"#
+    )
+}
+
+/// Presses a page key `repeat` times. A synthetic key event has no default action, so the script
+/// performs the one a real key would: editing, caret movement, submit, focus or scrolling.
+fn build_keypress_script(key: &str, repeat: u64) -> Result<String, RemoteInputError> {
+    let key_json = serde_json::Value::from(validate_page_key(key)?);
+    Ok(format!(
+        r#"(function() {{{TYPING_HELPERS}
+            const name = {key_json};
+            const submit = (el) => {{
+                if (el.tagName === "TEXTAREA") return edit("insertText", "\n");
+                if (el.isContentEditable) return edit("insertParagraph");
+                if (el.tagName === "INPUT" && el.form) return el.form.requestSubmit();
+                if (el.matches("button,a[href],summary")) return el.click();
+            }};
+            const focusNext = () => {{
+                const all = Array.from(document.querySelectorAll("a[href],button,input,select,textarea,[tabindex],[contenteditable]"))
+                    .filter((el) => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0);
+                const next = all[all.indexOf(document.activeElement) + 1] || all[0];
+                if (next) next.focus();
+            }};
+            const move = (el, direction, unit, dy) => {{
+                if (editable(el)) getSelection().modify("move", direction, unit);
+                else scrollBy({{ top: dy, behavior: "instant" }});
+            }};
+            const page = innerHeight * 0.9, whole = document.documentElement.scrollHeight;
+            const act = {{
+                Enter: submit,
+                Backspace: () => edit("delete"),
+                Delete: () => edit("forwardDelete"),
+                Tab: focusNext,
+                ArrowLeft: (el) => move(el, "left", "character", 0),
+                ArrowRight: (el) => move(el, "right", "character", 0),
+                ArrowUp: (el) => move(el, "backward", "line", -40),
+                ArrowDown: (el) => move(el, "forward", "line", 40),
+                Home: (el) => move(el, "backward", "lineboundary", -whole),
+                End: (el) => move(el, "forward", "lineboundary", whole),
+                PageUp: () => scrollBy({{ top: -page, behavior: "instant" }}),
+                PageDown: () => scrollBy({{ top: page, behavior: "instant" }}),
+            }}[name];
+            for (let i = 0; i < {repeat}; i += 1) {{
+                if (key("keydown", name) && act) act(active());
+                key("keyup", name);
+            }}
+            return JSON.stringify({{ ok: true }});
+        }})()"#
+    ))
 }
 
 /// Builds the page-side selector-click script executed in the target webview.
@@ -1017,6 +1188,47 @@ mod tests {
         assert!(matches!(
             decode_action_result("not json"),
             Err(ActionDecodeError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn input_scripts_carry_only_validated_parameters() {
+        let script = |command: &str, params| build_input_script(command, &params);
+        let scroll = script(
+            "scroll",
+            serde_json::json!({ "u": 0.5, "v": 0.25, "deltaY": 1e9 }),
+        )
+        .expect("a scroll inside the viewport is accepted");
+        assert!(scroll.contains("dy = 10000;"), "{scroll}");
+        assert!(matches!(
+            script("scroll", serde_json::json!({ "u": 1.5, "v": 0.5 })),
+            Err(RemoteInputError::OutOfBounds { .. })
+        ));
+        let typed = script(
+            "insertText",
+            serde_json::json!({ "text": "\"); alert(1);//" }),
+        )
+        .expect("short text is accepted");
+        assert!(
+            typed.contains(r#"const text = "\"); alert(1);//";"#),
+            "{typed}"
+        );
+        assert!(matches!(
+            script(
+                "insertText",
+                serde_json::json!({ "text": "a".repeat(MAX_FILL_BYTES + 1) })
+            ),
+            Err(RemoteInputError::FillTooLarge { .. })
+        ));
+        let key = script(
+            "keypress",
+            serde_json::json!({ "key": "Backspace", "repeat": 1000 }),
+        )
+        .expect("a page key is accepted");
+        assert!(key.contains("i < 50;"), "{key}");
+        assert!(matches!(
+            script("keypress", serde_json::json!({ "key": "cmd+q" })),
+            Err(RemoteInputError::KeyNotAllowed(_))
         ));
     }
 

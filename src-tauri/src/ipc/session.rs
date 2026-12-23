@@ -62,12 +62,25 @@ pub(crate) fn get_window_session_file_path<R: Runtime>(
     session_path_for_window(&primary, label)
 }
 
+/// Pure helper so unit tests can assert that isolated `--demo` mode never persists or clears
+/// real `session_state.json` files.
+pub(crate) fn should_skip_session_write(demo: bool) -> bool {
+    demo
+}
+
 #[tauri::command]
 pub async fn cmd_session_save<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
     session: PersistedWorkspaceSession,
 ) -> Result<(), IpcError> {
+    if should_skip_session_write(
+        app.try_state::<crate::DemoModeState>()
+            .map(|state| state.is_demo())
+            .unwrap_or(false),
+    ) {
+        return Ok(());
+    }
     let path = get_window_session_file_path(&app, window.label())?;
     // The entry point takes the gate itself; wrapping it again here would only add a second
     // (reentrant, but panicking) admission on the same key.
@@ -83,6 +96,13 @@ pub async fn cmd_session_load<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
 ) -> Result<Option<PersistedWorkspaceSession>, IpcError> {
+    if should_skip_session_write(
+        app.try_state::<crate::DemoModeState>()
+            .map(|state| state.is_demo())
+            .unwrap_or(false),
+    ) {
+        return Ok(None);
+    }
     let path = get_window_session_file_path(&app, window.label())?;
     let (session, quarantined) =
         run_blocking(move || load_session_reporting_corruption(&path)).await?;
@@ -103,6 +123,13 @@ pub async fn cmd_session_clear<R: Runtime>(
     app: AppHandle<R>,
     window: Window<R>,
 ) -> Result<(), IpcError> {
+    if should_skip_session_write(
+        app.try_state::<crate::DemoModeState>()
+            .map(|state| state.is_demo())
+            .unwrap_or(false),
+    ) {
+        return Ok(());
+    }
     let path = get_window_session_file_path(&app, window.label())?;
     run_blocking(move || clear_session_from_path(&path)).await
 }
@@ -115,6 +142,13 @@ pub(crate) async fn clone_window_session<R: Runtime>(
     source_label: &str,
     target_label: &str,
 ) -> Result<(), IpcError> {
+    if should_skip_session_write(
+        app.try_state::<crate::DemoModeState>()
+            .map(|state| state.is_demo())
+            .unwrap_or(false),
+    ) {
+        return Ok(());
+    }
     let source = get_window_session_file_path(app, source_label)?;
     let target = get_window_session_file_path(app, target_label)?;
     run_blocking(move || clone_session_file(&source, &target)).await
@@ -137,6 +171,13 @@ pub async fn cmd_session_discard_window<R: Runtime>(
     app: AppHandle<R>,
     label: String,
 ) -> Result<(), IpcError> {
+    if should_skip_session_write(
+        app.try_state::<crate::DemoModeState>()
+            .map(|state| state.is_demo())
+            .unwrap_or(false),
+    ) {
+        return Ok(());
+    }
     if label == PRIMARY_SESSION_WINDOW_LABEL {
         return Err(IpcError::new(
             IpcErrorCode::InvalidArgument,
@@ -242,5 +283,11 @@ mod tests {
         clone_session_file(&source, &target).unwrap();
 
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn demo_mode_skips_session_save_and_clear_writes() {
+        assert!(should_skip_session_write(true));
+        assert!(!should_skip_session_write(false));
     }
 }

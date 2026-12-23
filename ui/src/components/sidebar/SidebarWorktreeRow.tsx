@@ -68,6 +68,7 @@ export function SidebarWorktreeRow({
   return (
     <div
       data-thread-item=""
+      data-sidebar-row=""
       data-active={live.active ? "true" : undefined}
       data-stale={node.stale ? "true" : undefined}
       data-disabled={disabled ? "true" : undefined}
@@ -95,6 +96,7 @@ export function SidebarWorktreeRow({
         type="button"
         {...hoverProps}
         onClick={onSelect}
+        data-slot="sidebar-menu-button"
         data-shortcut-worktree-path={node.path}
         data-shortcut-workspace-id={shortcutWorkspaceId}
         aria-current={live.active ? "true" : undefined}

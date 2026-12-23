@@ -79,9 +79,8 @@ impl Leased {
         assert_eq!(hosted_state(), HostedBot::Bot(bot("work")));
         let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, &bot("work"));
         let config = HubConfig::load_for(&bot_home, &bot("work")).unwrap();
-        bots::open(Arc::clone(&self.machine.server), config)
-            .await
-            .unwrap();
+        let open = bots::open(Arc::clone(&self.machine.server), config);
+        within("the hub opens after a restart", open).await.unwrap();
         let mut followed = lifecycle::lease_followed().subscribe();
         let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| *followed))
             .await
@@ -148,6 +147,31 @@ async fn a_bot_given_up_during_its_import_is_handed_on_as_it_was_received() {
     }
 }
 
+/// The relay's grant arrives before the hub's start looks at the lease. The import still does not
+/// hold the switch up: another bot is hosted while it runs, and the bot goes on as it was received.
+#[tokio::test]
+async fn an_import_granted_before_the_hub_opened_does_not_block_the_next_switch() {
+    for at in ["import", "staged"] {
+        let leased = Leased::start().await;
+        let b = tempfile::tempdir().unwrap();
+        let received = leased.hand_over_to(b.path(), true).await;
+        GRANT_FIRST.set(true);
+        let stop = stop_takeover(at);
+        leased.host_until(&stop).await;
+        // The import never goes on: only a switch that does not wait for it is answered.
+        let hosted = leased.host("ops").await.unwrap();
+        assert_eq!(hosted["holder"]["machineId"], "second-machine", "{hosted}");
+        stop_no_takeover();
+        assert_eq!(
+            leased.last_release_of_b().checkpoint_id,
+            Some(received),
+            "{at}"
+        );
+        let (ran, reason) = leased.next_machine_runs(b.path()).await;
+        assert_eq!(ran.as_deref(), Some("machine A"), "{at}: {reason}");
+    }
+}
+
 /// The staged state cannot be opened: B says so and runs nothing. Doing what the message advises
 /// neither hands B's older copy on nor leaves B stuck on the unusable file.
 #[tokio::test]
@@ -195,20 +219,20 @@ async fn a_takeover_cut_short_by_a_kill_is_finished_after_the_restart() {
             .become_machine(&leased.relay, &leased.a_home(), Arc::new(from_b))
             .await;
         leased.host("work").await.unwrap();
-        control_reply(Ok(ferryx_hub::control::ControlOp::Stop)).await;
+        stop_hub().await;
         leased
             .become_machine(&leased.other, b.path(), leased.a_disk())
             .await;
         let stop = stop_takeover(at);
         leased.host_until(&stop).await;
-        die_for_test().await;
+        within("the daemon dies", die_for_test()).await;
         stop_no_takeover();
 
         leased.start_again(b.path()).await;
         assert_eq!(ran_on(b.path()).as_deref(), Some("machine A"), "{at}");
         mark_as(&work_database(b.path()), "machine B, later");
         // A second restart does not import again over what B wrote since.
-        die_for_test().await;
+        within("the daemon dies", die_for_test()).await;
         leased.start_again(b.path()).await;
         assert_eq!(
             ran_on(b.path()).as_deref(),
@@ -240,7 +264,7 @@ async fn a_takeover_with_the_own_copy_on_purpose_hands_that_copy_on() {
     assert_eq!(hosted["reason"]["code"], refusal, "{hosted}");
     mark_as(&work_database(b.path()), "machine B");
 
-    die_for_test().await;
+    within("the daemon dies", die_for_test()).await;
     leased.start_again(b.path()).await;
     assert_eq!(leased.listed("work").await["warning"]["code"], refusal);
     let (ran, reason) = leased.next_machine_runs(b.path()).await;

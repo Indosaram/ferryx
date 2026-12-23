@@ -4,6 +4,8 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, useMemo } from "react";
 
 import { SUPERVISOR_BOT_STORAGE_KEY } from "./storageKeys";
+import type { PanelSnapshot } from "./supervisorPanel/contract";
+import { buildPanelView, needsYouCount } from "./supervisorPanel/model";
 
 export const DEFAULT_BOT_ID = "default";
 
@@ -48,12 +50,24 @@ export type BotOutcome =
 
 export type BotMachine = { readonly id: string; readonly label: string };
 
+/** What a bot's own panel counts: agents running, and how much waits for the owner. */
+export type BotWork = { readonly running: number; readonly waiting: number };
+
+/** The counts of a bot's panel, by the panel's own rules; null while its supervisor is off. */
+export function botWorkOf(snapshot: PanelSnapshot, nowMs: number): BotWork | null {
+  if (snapshot.setupRequired) return null;
+  const view = buildPanelView(snapshot, { nowMs });
+  return { running: view.runningCount, waiting: needsYouCount(view) };
+}
+
 export interface BotDirectory {
   /** Null when this backend has no supervisor bots. */
   list(): Promise<BotsView | null>;
   run(action: BotAction): Promise<BotOutcome>;
   /** Machines a bot can be moved to, the answering one included. */
   machines(): Promise<readonly BotMachine[]>;
+  /** What `bot`'s panel counts now, read where the bot runs; null when it cannot be read. */
+  work(bot: SupervisorBot): Promise<BotWork | null>;
   /** Calls `onChange` when the list may have changed; returns the unsubscribe. */
   subscribe(onChange: () => void): () => void;
 }
@@ -255,6 +269,44 @@ function subscribeSelection(listener: () => void) {
 
 export function useSelectedBot(): string | null {
   return useSyncExternalStore(subscribeSelection, selectionSnapshot, selectionSnapshot);
+}
+
+/** How often the open bot list reads the counts again. */
+const BOT_WORK_REFRESH_MS = 5_000;
+
+/**
+ * The counts of every bot that runs somewhere, read while `open`. A bot has no entry until its
+ * own panel answered, and loses it when a read fails or the bot moves: a count is true or absent.
+ */
+export function useBotWork(open: boolean, view: BotsView, directory: BotDirectory): ReadonlyMap<string, BotWork> {
+  const [work, setWork] = useState<ReadonlyMap<string, BotWork>>(new Map());
+  const bots = useRef(view.bots);
+  bots.current = view.bots;
+  const running = (bot: SupervisorBot) => !bot.deleted && (bot.hostedHere || bot.holder !== null);
+  const places = view.bots.filter(running).map((bot) => `${bot.id}@${bot.holder?.machineId ?? ""}`).join("\n");
+  useEffect(() => {
+    setWork(new Map());
+    if (!open) return;
+    let disposed = false;
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const follow = async (bot: SupervisorBot) => {
+      const counts = await directory.work(bot).catch(() => null);
+      if (disposed) return;
+      setWork((current) => {
+        const next = new Map(current);
+        if (counts) next.set(bot.id, counts);
+        else next.delete(bot.id);
+        return next;
+      });
+      timers.set(bot.id, setTimeout(() => void follow(bot), BOT_WORK_REFRESH_MS));
+    };
+    for (const bot of bots.current.filter(running)) void follow(bot);
+    return () => {
+      disposed = true;
+      timers.forEach((timer) => clearTimeout(timer));
+    };
+  }, [open, places, directory]);
+  return work;
 }
 
 export type SupervisorBots = {

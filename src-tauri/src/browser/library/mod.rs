@@ -1,10 +1,10 @@
 //! The browser library: bookmarks, history and omnibox suggestions, shared by both engines.
 //! Stores live under `<data>/browser/`; see each module for the bulk-insert API importers use.
 
-pub mod bookmarks;
-pub mod history;
+pub use ferryx_browser::browser::library::bookmarks;
+pub use ferryx_browser::browser::library::history;
 pub mod recorder;
-pub mod suggest;
+pub use ferryx_browser::browser::library::suggest;
 #[cfg(test)]
 mod tests;
 

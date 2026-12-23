@@ -219,6 +219,12 @@ parser only accepts `buildRoot` with it, and preflight still probes the build ho
 the build host must also be reachable over SSH: the relay path does not serve a host reachable
 only through the relay.
 
+On maho-mac `scripts/lib/cargo-host-lock.pl` is installed as `~/.cargo/bin/cargo`: one Ferryx build
+runs there at a time, whether it came from a release, `scripts/build-remote.sh`, ssh or
+`ferryx-cli exec`. The macOS release script holds that lock from before its first compile until it
+exits. It waits `FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES` for another Ferryx build and then
+fails; it does not compile alongside it. `ferryx-build-lock status` on the host names the owner.
+
 Every generated remote build script (Linux, Windows, and the macOS build-host script) first takes
 the host's cargo-target lock (`<root>/cargo-target.lock`, or `<buildRoot>/cargo-target.lock` for
 the macOS build host) and holds it until the script exits, so two releases never share one target

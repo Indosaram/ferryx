@@ -21,12 +21,12 @@ import {
 } from "../lib/gitWriteTypes";
 import type { GitWriteReceipt } from "../lib/scopedContracts";
 import { MobileSheet } from "./chat/MobileSheet";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { OPERATION_OUTCOME_UNKNOWN } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
 import type { StructuredIpcError } from "../lib/types";
 import { GitWriteOutcomeView, GitWritePhaseNotice, GitWriteSummary, useGitWriteAttempt } from "./gitWriteViews";
 import { E2E_CHANNEL_REQUIRED, relayE2EFor, remoteFetchE2E } from "./relayE2E";
+import { HOST_UNKNOWN, isHostUnknownError, userFacingError } from "./userFacingError";
 
 /** The host routes; each is E2E-only on the relay (`E2E_ONLY_ROUTES`). */
 export const REMOTE_GIT_WRITE_PATH: Record<GitLandingAction, string> = {
@@ -147,14 +147,16 @@ function errorFromBody(data: unknown, status: number): StructuredIpcError {
     const record = data as { code?: unknown; message?: unknown; error?: { code?: unknown; message?: unknown } };
     const source = typeof record.code === "string" ? record : record.error && typeof record.error === "object" ? record.error : null;
     if (source && typeof source.code === "string") {
-      return structured(source.code, typeof source.message === "string" ? source.message : source.code);
+      const message = typeof source.message === "string" ? source.message : source.code;
+      if (isHostUnknownError({ code: source.code, message, status })) return structured(HOST_UNKNOWN, userFacingError({ code: HOST_UNKNOWN }));
+      return structured(source.code, message);
     }
   }
   // A gateway that dropped the computer's reply cannot say whether the write ran.
   if (status === 502 || status === 504) {
     return structured(OPERATION_OUTCOME_UNKNOWN, "The computer's reply was lost; the write may have happened.");
   }
-  return structured(`HTTP_${status}`, `The computer refused the write (HTTP ${status}).`);
+  return structured(`HTTP_${status}`, "The computer refused the write.");
 }
 
 function outcomeFromReceipt(action: "commit" | "push", receipt: GitWriteReceipt): GitWriteOutcome {
@@ -274,7 +276,8 @@ export function RemoteGitConfirmSheet({
       setHead(await refreshGitState());
       setRefreshError(null);
     } catch (error) {
-      setRefreshError(error instanceof Error ? error.message : "The git state could not be read.");
+      console.warn("git sheet: the git state could not be read", error);
+      setRefreshError(userFacingError(error, { action: "read the git state" }));
     } finally {
       setRefreshing(false);
     }
@@ -345,9 +348,6 @@ export function RemoteGitConfirmSheet({
 
   const label = GIT_ACTION_LABEL[action];
   const submitting = phase.kind === "submitting";
-  useOverlayHistory(true, () => {
-    if (!submitting) onClose();
-  });
   return (
     <MobileSheet
       open

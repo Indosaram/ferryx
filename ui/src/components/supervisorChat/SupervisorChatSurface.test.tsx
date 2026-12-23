@@ -2,15 +2,21 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { polledChatTransport } from "../../lib/supervisorDesktopBot";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
 import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
+import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
+import { createApprovalShelfItem, createGoalContractShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
 const AT = "2026-12-16T00:00:00Z";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
 
 const STAMP: RuntimeStamp = {
   stampId: "stamp-1",
@@ -564,5 +570,207 @@ describe("SupervisorChatSurface", () => {
     const list = await screen.findByTestId("chat-thread-list-panel");
     fireEvent.click(within(list).getByTestId("chat-memory-button"));
     expect(await screen.findByTestId("synced-memory-drawer")).toHaveAttribute("data-variant", "mobile");
+  });
+
+  it("reads everything again once the holder is back", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    let away = true;
+    const run: FakeChatTransport["run"] = async (op) =>
+      away
+        ? { ok: false, error: { code: "OFFLINE", message: "Could not reach the supervisor.", status: null, holderMachineId: null, holderLabel: null } }
+        : fake.run(op);
+    const client = createSupervisorChatClient({ ...fake, run });
+    const { rerender } = render(<SupervisorChatSurface client={client} variant="mobile" holderUnavailableReason="Studio is unreachable." />);
+    await screen.findByTestId("chat-threads-error");
+
+    away = false;
+    rerender(<SupervisorChatSurface client={client} variant="mobile" holderUnavailableReason={null} />);
+    expect(await screen.findByTestId("chat-back-to-threads")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-threads-error")).toBeNull();
+    expect(screen.queryByTestId("chat-harness-error")).toBeNull();
+  });
+
+  it("renders on the shared chat workspace with matching density and t3code theme hooks", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.turns.push(
+      turn({ turnId: "turn-u1", threadId: "thr-a", role: "user", content: "status?" }),
+      turn({ turnId: "turn-a1", threadId: "thr-a", role: "assistant", content: "All **green**." }),
+    );
+    const { container } = render(
+      <SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />,
+    );
+
+    await screen.findByText("status?");
+    expect(screen.getByTestId("mobile-chat-workspace")).toHaveAttribute("data-chat-density", "desktop");
+    expect(screen.getByTestId("mobile-chat-composer")).toBeInTheDocument();
+    expect(assertChatThemeHooks(container)).toEqual([]);
+  });
+
+  it("morphs the primary composer slot between live voice action and send", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        threadId="thr-a"
+        composerActions={<button type="button" data-testid="live-voice-btn">Live</button>}
+      />,
+    );
+    await screen.findByTestId("chat-turns-empty");
+
+    expect(screen.getByTestId("live-voice-btn")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-send")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "hello" } });
+    expect(screen.queryByTestId("live-voice-btn")).toBeNull();
+    expect(screen.getByTestId("chat-send")).toBeEnabled();
+  });
+
+  // The holder of a bot elsewhere sends this machine no live events: the reply is stopped by the
+  // request id of the send, not by a stream.
+  it("stops the reply it sent to a bot on another computer", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    let settle!: (value: unknown) => void;
+    const answer = new Promise((resolve) => {
+      settle = resolve;
+    });
+    const transport = polledChatTransport({
+      ...fake,
+      run: (op) => (op.op === "sendTurn" ? (fake.calls.push(op), answer) : fake.run(op)) as never,
+    });
+    render(<SupervisorChatSurface client={{ ...createSupervisorChatClient(transport), botId: "work", computer: "omarchy" }} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    expect(screen.queryByTestId("chat-stop")).toBeNull();
+    typeAndSend("a long job");
+    fireEvent.click(await screen.findByTestId("chat-stop"));
+    await waitFor(() => expect(fake.calls.filter((op) => op.op === "cancelTurn")).toHaveLength(1));
+    const [sent] = sends(fake);
+    expect(fake.calls.find((op) => op.op === "cancelTurn")).toEqual({ op: "cancelTurn", threadId: "thr-a", requestId: sent!.input.requestId });
+    await act(async () => settle({ ok: false, error: { code: "INTERNAL", message: "over", status: null, holderMachineId: null, holderLabel: null } }));
+    expect(screen.queryByTestId("chat-stop")).toBeNull();
+  });
+
+  it("says that the reply goes on when its computer cannot stop it", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    const never = new Promise(() => undefined);
+    const run = (op: ChatOp) =>
+      op.op === "sendTurn"
+        ? never
+        : op.op === "cancelTurn"
+          ? Promise.resolve({ ok: false, error: { code: "HTTP_404", message: "x", status: 404, holderMachineId: null, holderLabel: null } })
+          : fake.run(op);
+    render(<SupervisorChatSurface client={createSupervisorChatClient({ ...fake, run: run as FakeChatTransport["run"] })} variant="mobile" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    typeAndSend("a long job");
+    fireEvent.click(await screen.findByTestId("chat-stop"));
+    expect(await screen.findByTestId("chat-stop-error")).toHaveTextContent("older Ferryx");
+    expect(screen.getByTestId("chat-stop")).toBeInTheDocument();
+  });
+
+  // The hosts mount one surface per bot: a draft for one bot must not be sent to another.
+  it("keeps a draft with the bot it was typed for", async () => {
+    const open = (botId: string) => (
+      <SupervisorChatSurface key={botId} client={{ ...createSupervisorChatClient(createFakeChatTransport()), botId }} variant="desktop" />
+    );
+    const view = render(open("default"));
+    const input = () => screen.getByTestId<HTMLTextAreaElement>("chat-composer-input");
+    await waitFor(() => expect(input()).toBeEnabled());
+    fireEvent.change(input(), { target: { value: "only for default" } });
+    view.rerender(open("work"));
+    await waitFor(() => expect(input().value).toBe(""));
+    view.rerender(open("default"));
+    await waitFor(() => expect(input().value).toBe("only for default"));
+  });
+
+  // The hub refuses any attachment that is not an image, so a long pasted text goes in the message.
+  it("puts an attached text file in the message and stages only images", async () => {
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [harnessView("mhc", "MHC", "opus", [{ id: "opus", name: "Opus", images: true }])];
+    await seedThread(fake, "thr-a", "Release plan");
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="mobile" threadId="thr-a" />);
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+    const input = screen.getByTestId<HTMLInputElement>("chat-composer-file-input");
+    expect(input.accept).not.toContain("pdf");
+    fireEvent.change(input, { target: { files: [new File(["pasted log"], "pasted.txt", { type: "text/plain" })] } });
+    await waitFor(() => expect(screen.getByTestId<HTMLTextAreaElement>("chat-composer-input").value).toBe("pasted log"));
+    expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
+    fireEvent.change(input, { target: { files: [new File(["%PDF"], "plan.pdf", { type: "application/pdf" })] } });
+    expect(await screen.findByTestId("chat-composer-attach-note")).toHaveTextContent("plan.pdf was not attached");
+    expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
+  });
+
+  it("pins Goal Contract and approval shelf above composer outside scrollable feed and guards composer digits", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    const onGoal = vi.fn();
+    const onApproval = vi.fn();
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        threadId="thr-a"
+        decisionItems={[
+          createGoalContractShelfItem("gc-1", "Approve contract", { summary: "Ship T5", onAction: onGoal }),
+          createApprovalShelfItem("ap-1", "Allow push?", { onAction: onApproval }),
+        ]}
+      />,
+    );
+
+    const dock = await screen.findByTestId("decision-shelf");
+    const feed = screen.getByTestId("chat-feed");
+    expect(feed.contains(dock)).toBe(false);
+    expect(screen.getByTestId("decision-goal-contract-card")).toBeInTheDocument();
+
+    // Typing digits in the composer must NOT trigger decision shortcuts.
+    const composer = screen.getByTestId("chat-composer-input");
+    fireEvent.keyDown(composer, { key: "1" });
+    expect(onGoal).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("decision-goal-approve"));
+    expect(onGoal).toHaveBeenCalledWith("approve");
+  });
+
+  it("shows CHAT_OUTBOX_FULL banner with count/200 and discards oldest/failed entry in one tap", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.outbox = [
+      { ...outboxEntry("req-old-q", "queued"), createdAt: "2026-12-16T00:00:00Z" },
+      { ...outboxEntry("req-old-f", "failed", "boom"), createdAt: "2026-12-16T00:05:00Z" },
+    ];
+    fake.failNext("sendTurn", { code: "CHAT_OUTBOX_FULL", message: "outbox full" });
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-queued-turn");
+
+    typeAndSend("overflow message");
+
+    const banner = await screen.findByTestId("chat-outbox-full-banner");
+    expect(banner).toHaveTextContent("2 / 200");
+    fireEvent.click(screen.getByTestId("chat-outbox-discard-oldest"));
+
+    await waitFor(() => expect(fake.calls).toContainEqual({ op: "outboxDiscard", requestId: "req-old-f" }));
+  });
+
+  it("explains 0 threads + holder unreachable while keeping synced memory accessible", async () => {
+    const fake = createFakeChatTransport();
+    fake.state.memories = [memory("mem-1", "Keep memory usable")];
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        holderUnavailableReason="Studio is unreachable."
+      />,
+    );
+
+    expect(await screen.findByTestId("chat-empty-holder-unreachable")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
+    expect(screen.getByTestId("chat-no-thread-unreachable")).toHaveTextContent("holder unreachable");
+
+    fireEvent.click(screen.getByTestId("chat-empty-open-memory"));
+    expect(await screen.findByTestId("memory-row")).toHaveTextContent("Keep memory usable");
   });
 });

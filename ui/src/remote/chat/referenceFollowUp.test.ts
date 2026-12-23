@@ -125,4 +125,26 @@ describe("reference follow-up queue", () => {
     expect(queue.read(target({ ownerId: "owner-b" })).map((row) => row.text)).toEqual(["kept"]);
     expect(queue.dropStale(target({ ownerId: "owner-b", epoch: "2" })).map((row) => row.text)).toEqual(["kept"]);
   });
+
+  it("persists requireExplicitIdle for freshly launched panes and clears it once delivered or completed", () => {
+    const { queue, storage } = fixture();
+    const pane = target();
+    expect(queue.requiresExplicitIdle(pane)).toBe(false);
+
+    const row = queue.admit(pane, "first launch prompt", { requireExplicitIdle: true });
+    expect(row.requireExplicitIdle).toBe(true);
+    expect(queue.requiresExplicitIdle(pane)).toBe(true);
+
+    const reloaded = new ReferenceFollowUpStore(() => storage);
+    expect(reloaded.requiresExplicitIdle(pane)).toBe(true);
+    expect(reloaded.read(pane)[0]?.requireExplicitIdle).toBe(true);
+
+    const started = reloaded.beginDelivery(pane, () => "req-launch-1");
+    expect(started?.requestId).toBe("req-launch-1");
+    expect(reloaded.requiresExplicitIdle(pane)).toBe(false);
+
+    reloaded.complete(pane, started!.id);
+    expect(reloaded.requiresExplicitIdle(pane)).toBe(false);
+    expect(reloaded.read(pane)).toEqual([]);
+  });
 });

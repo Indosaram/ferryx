@@ -1210,4 +1210,91 @@ mod tests {
         assert_eq!(resume_text("codex"), Some("continue"));
         assert_eq!(resume_text("omo"), None);
     }
+
+    /// Drives `attention_group` and `effective_attention_group` through one session's life.
+    /// With `FERRYX_TRACE_OUT_DIR` set it writes the judgments for
+    /// `specs/AttentionGroupTrace.tla`, plus one mutated copy per invariant, named after the
+    /// invariant the trace spec must report.
+    #[test]
+    fn trace_export_attention_group() {
+        // demand activity completion read ownership episode settled snoozed group effective
+        let steps = [
+            "none stopped none read owner 1 false false seen seen",
+            "none working none read owner 1 false false working working",
+            // A completion opens episode 2, unread; triage settles only the effective group.
+            "none stopped reported unread owner 2 false false unread unread",
+            // A new turn keeps the reported completion until the next episode: still working.
+            "none working reported unread owner 2 false false working working",
+            "none stopped reported unread owner 2 false false unread unread",
+            "none stopped reported unread owner 2 false true unread seen",
+            "none stopped reported unread owner 2 true false unread seen",
+            "none stopped reported read owner 2 true false seen seen",
+            // A question opens episode 3; triage never hides a demand.
+            "question stopped reported unread owner 3 false false needsYou needsYou",
+            "question stopped reported unread owner 3 true true needsYou needsYou",
+            // The supervisor takes the session over, then hands it back.
+            "question stopped reported unread supervisor 3 false false seen needsYou",
+            "question working reported unread supervisor 3 false false working needsYou",
+            "question stopped reported unread owner 3 false false needsYou needsYou",
+            // Read leaves needsYou; the open demand still wakes the effective group.
+            "question stopped reported read owner 3 false false seen needsYou",
+            // Answered: the delegated pane works again.
+            "none working none read delegated 3 false false working working",
+            // An approval opens episode 4 and is answered.
+            "approval unknown none unread delegated 4 false false needsYou needsYou",
+            "none unknown none unread delegated 4 false false seen seen",
+            // The agent died mid-turn: an error demand opens episode 5.
+            "error stopped reported unread owner 5 false true needsYou needsYou",
+        ];
+        let word = |value: &str| serde_json::Value::String(value.to_owned());
+        let mut lines = Vec::new();
+        for (index, step) in steps.iter().enumerate() {
+            let fields: Vec<&str> = step.split_whitespace().collect();
+            let axes = AttentionAxes {
+                demand: serde_json::from_value(word(fields[0])).unwrap(),
+                activity: serde_json::from_value(word(fields[1])).unwrap(),
+                completion: serde_json::from_value(word(fields[2])).unwrap(),
+                read: serde_json::from_value(word(fields[3])).unwrap(),
+                ownership: serde_json::from_value(word(fields[4])).unwrap(),
+            };
+            let episode: u64 = fields[5].parse().unwrap();
+            let (settled, snoozed) = (fields[6] == "true", fields[7] == "true");
+            let group = attention_group(&axes);
+            let effective = effective_attention_group(&axes, settled, snoozed);
+            assert_eq!(json!(group), word(fields[8]), "{step}");
+            assert_eq!(json!(effective), word(fields[9]), "{step}");
+            lines.push(json!({
+                "step": index + 1, "kind": "daemon",
+                "demand": axes.demand, "activity": axes.activity, "completion": axes.completion,
+                "read": axes.read, "ownership": axes.ownership, "episode": episode,
+                "settled": settled, "snoozed": snoozed, "group": group, "effective": effective
+            }));
+        }
+        let Some(dir) = std::env::var_os("FERRYX_TRACE_OUT_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, lines: &[serde_json::Value]| {
+            let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(dir.join(name), body).unwrap();
+        };
+        write("attention_group.rust.valid.ndjson", &lines);
+        let mutants = [
+            ("SupervisorOwnedNeverNeedsYou", 10, "group", "needsYou"),
+            ("DemandWakes", 13, "effective", "seen"),
+            ("TriageHidesOnlyUnread", 5, "effective", "unread"),
+            ("RunningTurnIsWorking", 3, "group", "unread"),
+            ("NeedsYouLeavesOnlyByResolution", 9, "group", "seen"),
+            ("JudgmentsMatchModel", 7, "read", "unread"),
+        ];
+        for (invariant, index, field, value) in mutants {
+            let mut negative = lines.clone();
+            negative[index][field] = json!(value);
+            write(
+                &format!("attention_group.rust.negative.{invariant}.ndjson"),
+                &negative,
+            );
+        }
+    }
 }

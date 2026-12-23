@@ -12,11 +12,11 @@
 //! Everything here blocks (SQLite, keystore, HTTP through a runtime handle): call it through
 //! `crate::ipc::run_blocking`.
 
-pub mod crypto;
+pub use ferryx_browser::browser::sync::crypto;
 pub mod engine;
 pub mod keys;
-pub mod merge;
-pub mod model;
+pub use ferryx_browser::browser::sync::merge;
+pub use ferryx_browser::browser::sync::model;
 pub mod state;
 pub mod transport;
 
