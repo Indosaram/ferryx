@@ -220,6 +220,26 @@ async fn a_recovery_card_answer_for_a_bot_held_elsewhere_reaches_its_holder() {
         matches!(answer, Some(DaemonResponse::AgentControlOk { .. })),
         "{answer:?}"
     );
+
+    // A standby of the bot sends the same owner answer to the holder, not to its own scheduler.
+    let holder = resolve_holder(&lookup, &relay, &work).await.unwrap();
+    let link = HolderLink::new();
+    let route = crate::hub_runtime::holder_forward::HolderRoute {
+        link: &link,
+        holder: &holder,
+        hosts: &hosts,
+        account: &account,
+    };
+    hosts.hosts.replies.lock().push_back(Ok(json!({})));
+    hosts.hosts.replies.lock().push_back(Ok(json!({})));
+    let standby = crate::hub_runtime::holder_forward::holder_response_via(
+        &route, &state, &request, false,
+    )
+    .await;
+    assert!(
+        matches!(standby, Some(DaemonResponse::AgentControlOk { .. })),
+        "{standby:?}"
+    );
 }
 
 /// The desktop's request for a bot held elsewhere is sent to its holder naming that bot, and the
