@@ -76,7 +76,10 @@ const MIC_UNINSTALL: MicDriverStep = {
 /** Which installer buttons the microphone state offers: one primary step and an optional removal. */
 export function micDriverSteps(mic: RdHostMicState): { primary: MicDriverStep | null; uninstall: boolean } {
   if (!mic.installable) return { primary: null, uninstall: false };
-  const installed = mic.installedVersion !== null || mic.sink === "ready" || mic.sink === "needsUpdate";
+  // The status line shows `sink`, the host's last probe, while `installedVersion` is read at request
+  // time, so the buttons follow `sink` too. Only a failed sink leaves open whether a driver is there.
+  const installed =
+    mic.sink === "ready" || mic.sink === "needsUpdate" || (mic.sink === "failed" && mic.installedVersion !== null);
   if (!installed) return { primary: MIC_INSTALL, uninstall: false };
   const outdated =
     mic.sink === "needsUpdate" ||
@@ -286,8 +289,11 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         {TOGGLES.map(({ key, label, description }) => {
           const id = `remote-desktop-host-${key}`;
           const dependent = key !== "enabled";
-          // The grant needs a background service that knows it; an older one would drop it.
-          const unavailable = key === "allowMicrophone" && (!state?.mic || state.mic.daemonOutdated);
+          // The grant needs a background service that knows it; an older one would drop it. A host
+          // without a virtual microphone takes no new grant, but a saved one can still be revoked.
+          const unavailable =
+            key === "allowMicrophone" &&
+            (!state?.mic || state.mic.daemonOutdated || (state.mic.sink === "unsupported" && !state.allowMicrophone));
           return (
             <div key={key} className="flex items-center justify-between gap-3 py-3">
               <div className="min-w-0">
@@ -542,7 +548,8 @@ function RemoteDesktopHostMicrophone({
           </span>
         ) : null}
       </div>
-      {mic.daemonOutdated ? null : (
+      {/* A notice says why there is no virtual microphone, so it stands alone. */}
+      {mic.sink === "unsupported" && mic.notice ? null : (
         <p className="text-[12.5px] text-muted-foreground" data-testid="rd-host-mic-sink" data-sink={mic.sink}>
           {MIC_SINK_TEXT[mic.sink]}
         </p>
@@ -556,8 +563,8 @@ function RemoteDesktopHostMicrophone({
           <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-warning" />
           <span className="truncate">Microphone in use by {mic.activeGuests.join(", ")}</span>
         </p>
-      ) : granted ? null : (
-        <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground">
+      ) : granted || mic.sink === "unsupported" ? null : (
+        <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground" data-testid="rd-host-mic-grant-hint">
           Viewers cannot talk into this machine until you allow the microphone.
         </p>
       )}
