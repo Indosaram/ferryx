@@ -886,6 +886,14 @@ pub(super) fn lease_status_with(
         checkpoint_age,
         promotion_block_reason,
         observe_dropped: observe_dropped(),
+        chat_problems: ferryx_hub::chat_gate::gate()
+            .current(ferryx_hub::config::configured_secret)
+            .into_iter()
+            .map(|reason| ferryx_hub::control::PromotionBlock {
+                code: reason.code.to_owned(),
+                message: reason.message,
+            })
+            .collect(),
         ..LiveLease::default()
     };
     let Some(gate) = gate else {
