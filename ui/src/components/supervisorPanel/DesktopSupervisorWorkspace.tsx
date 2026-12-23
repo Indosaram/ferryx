@@ -657,17 +657,18 @@ export function DesktopSupervisorWorkspace({
 
     const sidebarHeader = (
       <div data-testid="supervisor-status-line" className="flex flex-col gap-1 pb-1">
-        <div className="flex h-8 items-center gap-2">
+        {/* The switcher sits beside the title when it fits there and takes its own line when not. */}
+        <div className="relative flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 pr-4">
           <SupervisorMark className="size-6 rounded-lg" />
-          <h1 className="shrink-0 text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
-          {switcher ? <div className="flex min-w-0 flex-1">{switcher}</div> : null}
+          <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
+          {switcher ? <div className="flex min-w-0 max-w-full">{switcher}</div> : null}
           <span
             data-testid="supervisor-connection"
             data-state={connection?.error ? "error" : "live"}
             role="img"
             aria-label={status ?? (readOnly ? "Supervisor unreachable" : "Supervisor connected")}
             title={status ?? undefined}
-            className={cn("ml-auto size-2 shrink-0 rounded-full", connection?.error || readOnly ? "bg-status-warning" : view.paused ? "bg-muted-foreground" : "bg-status-success")}
+            className={cn("absolute right-0 top-3 size-2 rounded-full", connection?.error || readOnly ? "bg-status-warning" : view.paused ? "bg-muted-foreground" : "bg-status-success")}
           />
         </div>
         {connection?.error ? (
