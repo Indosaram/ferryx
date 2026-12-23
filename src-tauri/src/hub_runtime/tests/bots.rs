@@ -45,6 +45,29 @@ struct Machine {
 
 type Opened = futures_util::future::BoxFuture<'static, Result<(), String>>;
 
+/// Longest one step of these tests takes, on a loaded machine too: the daemon's own waits in a
+/// switch add up to less than half of it.
+const STEP_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Awaits `step`, or fails naming it: a stuck step never blocks the whole test run.
+async fn within<T>(name: &str, step: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(STEP_LIMIT, step).await {
+        Ok(done) => done,
+        Err(_) => panic!("stuck for {STEP_LIMIT:?}: {name}"),
+    }
+}
+
+/// `hub stop`.
+async fn stop_hub() -> String {
+    let stop = control_reply(Ok(ferryx_hub::control::ControlOp::Stop));
+    within("the hub stops", stop).await
+}
+
+thread_local! {
+    /// The relay grants the lease before the hub's start looks at it, whatever the scheduler does.
+    static GRANT_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Opens the hub `config` names the way the daemon does (`open_booted`), with a real lease client
 /// over `relay` and counted effects in place of Slack and the panes. `sync` reaches the other
 /// machine of the account.
@@ -81,7 +104,17 @@ fn open_leased(
                     recorded_sync: sync.clone(),
                     ..LeaseClientConfig::system_for(machine, Some("acct".into()), leased.clone())
                 };
-                bind_lease_client(config, relay, wanted, Arc::clone(&handover))
+                let handover = Arc::clone(&handover);
+                async move {
+                    let bound = bind_lease_client(config, relay, wanted, handover).await;
+                    if GRANT_FIRST.get() {
+                        let mut roles = lease_handle().expect("a lease client").subscribe();
+                        within("the relay grants", roles.wait_for(|role| role.runs_hub()))
+                            .await
+                            .unwrap();
+                    }
+                    bound
+                }
             },
             |_, _| (),
         )
@@ -168,6 +201,7 @@ impl Leased {
 impl Drop for Leased {
     fn drop(&mut self) {
         TAKEOVER_STOP.with(|stop| *stop.borrow_mut() = None);
+        GRANT_FIRST.set(false);
         BOOT_TASKS.abort_all();
         LEASE_CLIENT.abort_all();
         slot_set(&LEASE_HANDLE, None);
@@ -267,7 +301,7 @@ async fn a_bot_hosted_with_a_stopped_hub_is_deleted_only_after_unhost() {
     let leased = Leased::start().await;
     leased.create("work").await;
     leased.host("work").await.unwrap();
-    let stopped = control_reply(Ok(ferryx_hub::control::ControlOp::Stop)).await;
+    let stopped = stop_hub().await;
     assert!(stopped.contains("ok"), "{stopped}");
     let work = leased.listed("work").await;
     assert_eq!(work["holder"], Value::Null);
@@ -776,7 +810,7 @@ async fn a_bot_whose_hub_was_stopped_runs_where_it_is_hosted_next() {
     for moving in [false, true] {
         let leased = Leased::start().await;
         leased.run_work_on_a().await;
-        let stopped = control_reply(Ok(ferryx_hub::control::ControlOp::Stop)).await;
+        let stopped = stop_hub().await;
         assert!(stopped.contains("ok"), "{stopped}");
         let a = leased.first_machine();
         let home = leased.become_b(a).await;
@@ -1015,6 +1049,15 @@ impl Machine {
     }
 
     async fn ask_as(&self, origin: PeerOrigin, request: Value) -> Result<Value, (String, String)> {
+        let name = format!("the daemon answers {request}");
+        within(&name, self.ask_unbounded(origin, request)).await
+    }
+
+    async fn ask_unbounded(
+        &self,
+        origin: PeerOrigin,
+        request: Value,
+    ) -> Result<Value, (String, String)> {
         let (client, server_side) = tokio::io::duplex(64 * 1024);
         let server = Arc::clone(&self.server);
         let serving =
@@ -1213,7 +1256,7 @@ async fn a_caller_that_hangs_up_does_not_stop_the_switch() {
         )
         .await
         .unwrap();
-    entered.recv().await.unwrap();
+    within("the new hub opens", entered.recv()).await.unwrap();
     drop(client);
     serving.abort();
     assert!(serving.await.unwrap_err().is_cancelled());
@@ -1264,7 +1307,8 @@ async fn a_switch_runs_outside_the_callers_admission() {
     );
     let (answer, _) = with_admitted(Some(bot("home")), host).await;
     answer.unwrap();
-    assert_eq!(seen.recv().await, Some((None, true)));
+    let seen = within("the switch is seen", seen.recv()).await;
+    assert_eq!(seen, Some((None, true)));
 }
 
 /// A move hosts the bot and then takes its lease; when the lease cannot be taken the machine
