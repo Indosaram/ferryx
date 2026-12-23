@@ -442,12 +442,13 @@ describe("SupervisorChatSurface", () => {
   });
 
   it("names what a Claude Code project needs", async () => {
-    const identityErrors = { long: "INDEX_OVER_CAP: long", twice: "OTHER_CHECKOUT: two", odd: "UNSUPPORTED_PATH: odd" };
+    const identityErrors = { long: "INDEX_OVER_CAP: long\nOTHER_CHECKOUT: two", away: "CHECKOUT_AWAY: disk", twice: "OTHER_CHECKOUT: two", odd: "UNSUPPORTED_PATH: odd" };
     await openMemoryWith(memorySync({ harnesses: [syncHarness({ harness: "claude_code", identityErrors })] }));
     expect(screen.getByTestId("memory-sync")).toHaveAttribute("open");
     const lines = screen.getAllByTestId("memory-sync-identity").map((line) => line.textContent);
     expect(lines).toEqual([
-      "long · Claude CodeMEMORY.md is too long: a session reads only its first 200 lines or 25 KB",
+      "long · Claude CodeMEMORY.md is too long: a session reads only its first 200 lines or 25 KB · Another checkout of this project keeps its own memory, which does not sync",
+      "away · Claude CodeWaiting: the disk with this project is not connected",
       "twice · Claude CodeAnother checkout of this project keeps its own memory, which does not sync",
       "odd · Claude CodeNot synced: its memory folder on this computer is not known",
     ]);

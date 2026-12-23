@@ -5,14 +5,16 @@
 //! - Out go the notes the owner or Codex added on this machine (`extensions/ad_hoc/notes`) and the
 //!   summaries of its sessions (`rollout_summaries`). Codex writes a summary only from a rollout of
 //!   its own thread database, so it is this machine's knowledge. A summary that disappears was
-//!   pruned by Codex; that deletes nothing elsewhere.
+//!   pruned by Codex; that deletes nothing elsewhere. One of a session that went on replaces the
+//!   older one, whatever Codex names it now.
 //! - In come notes: what a peer has is written as a new ad-hoc note, the input Codex documents for
 //!   others. Its next consolidation takes it up.
 //! - Every note written here is in a ledger and is never exported, and neither is a consolidated
 //!   file: what came from a peer goes nowhere from here.
 //! - The key of a row starts with the machine it came from, so only that machine writes new
-//!   versions of it and nothing here can conflict.
+//!   versions of it. One that does not follow the version here is written as a note of its own.
 //! - Only a note this sync wrote, and that nobody edited, is ever replaced or removed.
+//! - When Codex's memory was cleared, the peers' notes come back, and so do this machine's own.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +29,8 @@ use serde::{Deserialize, Serialize};
 use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
 use super::agent_memory_files::{
     blocking, config_dir, create_dirs, listing_version, load, names_in, portable, portable_name,
-    read_text, real_dir, save, shareable, slot, swap, sweep, ExportOf, FileError, Item, SyncState,
+    read_text, real_dir, save, shareable, slot, swap, sweep, ExportOf, FileError, Folder, Item,
+    Known, SyncState,
 };
 
 /// The one identity; which group's it is, the store says.
@@ -42,7 +45,7 @@ const NEVER: RowOutcome = RowOutcome::Refused { permanent: true };
 /// A note this sync wrote.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Written {
-    /// Empty when the same text is here already.
+    /// Empty when the same text is here already or the owner removed the note.
     name: String,
     sha: String,
     hlc: String,
@@ -113,14 +116,18 @@ impl AgentMemoryPort for CodexPort {
     }
 }
 
-/// A session summary without what names a file or a thread of its own machine.
+/// The header fields of a session summary that mean something on its own machine only.
+const LOCAL_FIELDS: [&str; 4] = ["thread_id", "rollout_path", "cwd", "git_branch"];
+
+/// A session summary without [`LOCAL_FIELDS`].
 fn portable_summary(text: &str) -> String {
     let mut header = true;
     portable(text)
         .split_inclusive('\n')
         .filter(|line| {
             header &= !line.trim().is_empty();
-            !(header && (line.starts_with("rollout_path:") || line.starts_with("thread_id:")))
+            let field = line.split(':').next().unwrap_or_default();
+            !(header && LOCAL_FIELDS.contains(&field))
         })
         .collect()
 }
@@ -136,6 +143,17 @@ fn name_time(name: &str) -> Option<&str> {
             shape => b == *shape,
         });
     (shaped && name[19..].starts_with('-')).then_some(time)
+}
+
+/// What the summaries of one session are known by. Codex names the file by the session's start, four
+/// characters of its id and a title that may change when the session goes on.
+fn summary_key(name: &str) -> String {
+    let session = name.get(..24).filter(|session| {
+        name_time(name).is_some()
+            && session[20..].bytes().all(|b| b.is_ascii_alphanumeric())
+            && name[24..].starts_with(['-', '.'])
+    });
+    session.map_or_else(|| name.to_owned(), |session| format!("{session}.md"))
 }
 
 /// The time of an hlc in the form of a note name.
@@ -204,9 +222,21 @@ impl Files {
         self.root().join("rollout_summaries")
     }
 
+    /// One, whichever home Codex has: a change of it has to be seen as one.
     fn state_path(&self) -> PathBuf {
-        let id = sha256_hex(&self.home.display().to_string());
-        self.states.join(format!("codex-{}.json", &id[..32]))
+        self.states.join("codex.json")
+    }
+
+    /// The note files `state` knows: this machine's own and those written here.
+    fn tracked(&self, state: &State) -> BTreeSet<String> {
+        let mut files = state.files(&slot(NOTE_KIND, &format!("{}/", self.machine)));
+        let written = state.own.notes.values();
+        files.extend(
+            written
+                .filter(|note| !note.deleted && !note.name.is_empty())
+                .map(|note| note.name.clone()),
+        );
+        files
     }
 
     fn check(&self) -> Result<(), PortError> {
@@ -231,10 +261,14 @@ impl Files {
     fn identities(&self) -> Result<PortIdentities, PortError> {
         self.check()?;
         let dirs = [self.notes(), self.summaries()];
+        let version = listing_version(&[&dirs[0], &dirs[1]])?;
+        let folder = Folder::at(&dirs[0])?;
+        // A missing note is looked for once more.
+        let waiting = load::<State>(&self.state_path()).is_waiting();
         Ok(PortIdentities {
             identities: vec![PortIdentity {
                 key: IDENTITY.to_owned(),
-                version: Some(listing_version(&[&dirs[0], &dirs[1]])?),
+                version: (!waiting).then(|| format!("{version} {}", folder.id)),
                 watch: dirs.into_iter().filter(|dir| dir.is_dir()).collect(),
             }],
             ..PortIdentities::default()
@@ -244,8 +278,10 @@ impl Files {
     /// The notes and summaries of this machine that may be shared, and how many are not. An item's
     /// key is a file name here.
     fn own_items(&self, state: &State) -> Result<(Vec<Item>, usize), PortError> {
-        let mut items = Vec::new();
+        let mut items: Vec<Item> = Vec::new();
         let mut left_out = 0;
+        // Of the last summary: Codex may still have an older one of the same session.
+        let mut written = None;
         for (kind, dir) in [(NOTE_KIND, self.notes()), (SUMMARY_KIND, self.summaries())] {
             for name in names_in(&dir)? {
                 if !name.ends_with(".md") || state.own.names.contains(&name) {
@@ -273,16 +309,31 @@ impl Files {
                 if text.trim().is_empty() {
                     continue;
                 }
-                if portable_name(&name) && shareable(&name, &text) {
-                    items.push(Item {
-                        kind,
-                        key: format!("{}/{name}", self.machine),
-                        same: sha256_hex(&text),
-                        text,
-                    });
-                } else {
+                if !portable_name(&name) || !shareable(&name, &text) {
                     left_out += 1;
+                    continue;
                 }
+                let known_by = match kind {
+                    SUMMARY_KIND => summary_key(&name),
+                    _ => name.clone(),
+                };
+                let key = format!("{}/{known_by}", self.machine);
+                let modified = std::fs::symlink_metadata(dir.join(&name))
+                    .and_then(|metadata| metadata.modified())
+                    .ok();
+                if items.last().is_some_and(|last| last.kind == kind && last.key == key) {
+                    if modified < written {
+                        continue;
+                    }
+                    items.pop();
+                }
+                written = modified;
+                items.push(Item {
+                    kind,
+                    key,
+                    same: sha256_hex(&text),
+                    text,
+                });
             }
         }
         Ok((items, left_out))
@@ -292,18 +343,32 @@ impl Files {
         let path = self.state_path();
         let mut state = load::<State>(&path);
         let notes = self.notes();
+        let folder = Folder::at(&notes)?;
         sweep(&notes)?;
-        let has_notes = real_dir(&notes)?;
-        let (items, left_out) = self.own_items(&state)?;
         let names = names_in(&notes)?;
-        // Only a note of this machine whose folder is still there was deleted by someone.
+        let tracked = self.tracked(&state);
+        let deleted = match state.look(folder, &names, &tracked) {
+            Some(deleted) => deleted,
+            None => {
+                // They are offered again. The names stay: what is still here is no memory of this
+                // machine.
+                state.own.notes.clear();
+                BTreeSet::new()
+            }
+        };
+        // A peer's note the owner removed stays away.
+        for note in state.own.notes.values_mut() {
+            if deleted.contains(&note.name) {
+                note.name.clear();
+            }
+        }
+        let (items, left_out) = self.own_items(&state)?;
         let gone = |kind: &str, key: &str| {
             kind == NOTE_KIND
-                && has_notes
                 && key
                     .strip_prefix(&self.machine)
                     .and_then(|rest| rest.strip_prefix('/'))
-                    .is_some_and(|name| !names.iter().any(|there| there == name))
+                    .is_some_and(|name| deleted.contains(name))
         };
         let of = ExportOf {
             identity: IDENTITY,
@@ -320,7 +385,13 @@ impl Files {
         let path = self.state_path();
         let mut state = load::<State>(&path);
         let notes = self.notes();
+        state.check_same(
+            &Folder::at(&notes)?,
+            &names_in(&notes)?,
+            &self.tracked(&state),
+        )?;
         create_dirs(&self.root(), &notes)?;
+        state.folder = Folder::at(&notes)?;
         let own: BTreeMap<String, String> = self
             .own_items(&state)?
             .0
@@ -357,14 +428,22 @@ impl Files {
             })
         };
         let slot = slot(&row.id.kind, &row.id.key);
-        let from_here = row
+        let own_name = row
             .id
             .key
             .strip_prefix(&self.machine)
-            .is_some_and(|rest| rest.starts_with('/'));
-        if from_here {
-            // This machine's own memory is never written back as a note.
+            .and_then(|rest| rest.strip_prefix('/'));
+        if let Some(name) = own_name {
             let here = own.iter().find(|(_, at)| **at == slot).map(|(sha, _)| sha);
+            if here.is_none() && !row.deleted && row.id.kind == NOTE_KIND {
+                match state.known.get(&slot) {
+                    // Deleted since the last export, which has to say so first.
+                    Some(known) if !known.deleted => return Ok(RETRY),
+                    Some(_) => return landed(None, false),
+                    None => return restore(notes, state, slot, name, row),
+                }
+            }
+            // A summary is Codex's to write; one it pruned stays with the peers.
             let contains = match here {
                 Some(sha) => !row.deleted && *sha == row.content_sha256,
                 None => row.deleted,
@@ -377,6 +456,9 @@ impl Files {
             if let Some(old) = live {
                 if old.hlc > row.hlc {
                     return landed(Some(&old.sha), true);
+                }
+                if old.sha != row.content_sha256 {
+                    return landed(Some(&old.sha), false);
                 }
                 release(notes, state, &slot, old)?;
             }
@@ -397,9 +479,11 @@ impl Files {
         }) else {
             return Ok(NEVER);
         };
-        // Already applied, or replaced or deleted since. A note the owner removed stays away.
-        let applied =
-            |old: &Written| old.hlc >= row.hlc || (!old.deleted && old.sha == row.content_sha256);
+        // Already applied, or deleted since. A note the owner removed stays away.
+        let applied = |old: &Written| match old.deleted {
+            true => old.hlc >= row.hlc,
+            false => old.sha == row.content_sha256,
+        };
         if old.as_ref().is_some_and(applied) {
             return landed(live.map(|old| &old.sha), true);
         }
@@ -411,13 +495,17 @@ impl Files {
         if !elsewhere {
             let path = notes.join(&name);
             match swap(&path, None, Some(&row.content)) {
-                // Written by an apply whose end was lost.
-                Err(FileError::Changed)
-                    if read_text(&path)?.as_deref() == Some(row.content.as_str()) => {}
+                // Written earlier: the name ends with the hash of this text. What the owner made of
+                // the note since stays.
+                Err(FileError::Changed) => {}
                 done => done?,
             }
         }
         if let Some(old) = live {
+            if row.parent_sha256.as_ref() != Some(&old.sha) {
+                // It does not come after the one here: both stay.
+                return landed(Some(&old.sha), false);
+            }
             // The new note is there; one that cannot be removed only says the old thing twice.
             if release(notes, state, &slot, old).is_err() {
                 tracing::debug!("a replaced Codex note stays");
@@ -434,6 +522,34 @@ impl Files {
         );
         landed(Some(&row.content_sha256), true)
     }
+}
+
+/// Puts a note of this machine back that went when Codex's memory was cleared.
+fn restore(
+    notes: &Path,
+    state: &mut State,
+    slot: String,
+    name: &str,
+    row: &AgentMemoryRow,
+) -> Result<RowOutcome, FileError> {
+    if !portable_name(name) || !shareable(name, &row.content) {
+        return Ok(NEVER);
+    }
+    swap(&notes.join(name), None, Some(&row.content))?;
+    let sha = &row.content_sha256;
+    state.known.insert(
+        slot,
+        Known {
+            sha: sha.clone(),
+            same: sha.clone(),
+            hlc: row.hlc.clone(),
+            deleted: false,
+        },
+    );
+    Ok(RowOutcome::Landed {
+        holds: Some(sha.clone()),
+        contains: true,
+    })
 }
 
 /// Removes the note of the row `slot`, unless another row has the same text and needs it. One that

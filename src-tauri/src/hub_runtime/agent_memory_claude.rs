@@ -6,14 +6,18 @@
 //!   names that folder after the checkout's path; the rule is known only for plain paths
 //!   ([`folder_name`]). For others the folder must exist already: one with a session recorded there.
 //! - Two clones of one repository have two memory folders. One of them syncs, and stays the one;
-//!   the other is reported.
+//!   the other is reported. While the disk with its checkout is away nothing syncs, for
+//!   [`AWAY_MAX_MS`] at most; a checkout that was deleted makes room for the other at once.
 //! - The index is never replaced. Each of its lines that links one topic is a memory of its own
 //!   (kind `index`, keyed by the topic): Claude Code reads only the index at the start of a
 //!   session, so every topic that arrives gets a line, its peer's or one made from its header.
 //!   What else is in the index stays on its machine, and so does the removal of a line.
-//! - A topic changed on both sides keeps the own text; the peer's is put beside it as
-//!   `<topic>.sync-conflict-<date>-<machine>.md`, which is not linked. Removing that file settles it.
+//! - A line whose topic is not here yet is refused, and so offered again, until the topic is.
+//! - A topic or line changed on both sides keeps the own text; the peer's is put beside it as
+//!   `<topic>.sync-conflict-<date>-<machine>.md` (`MEMORY.<topic>.sync-conflict-…` for a line), which
+//!   is not linked. Removing that file settles it.
 //! - `metadata.modified` alone makes no new version: Claude Code stamps it on every write.
+//!   `originSessionId` names a session of one machine and stays there.
 //! - Claude Code deletes old sessions and keeps the memory, so where the sessions of a folder were
 //!   started is remembered.
 //! - Of a session file only `cwd` is read. Settings, credentials, transcripts and instruction files
@@ -32,15 +36,21 @@ use serde::{Deserialize, Serialize};
 
 use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
 use super::agent_memory_files::{
-    blocking, config_dir, create_dirs, listing_version, load, names_in, portable, portable_name,
-    read_text, real_dir, save, shareable, slot, swap, sweep, Beside, ExportOf, FileError, Item,
-    Known, SyncState, CONFLICT_MARK,
+    blocking, config_dir, create_dirs, listing_version, load, names_in, now_ms, portable,
+    portable_name, read_text, real_dir, save, shareable, slot, swap, sweep, Beside, ExportOf,
+    FileError, Folder, Item, Known, SyncState, CONFLICT_MARK,
 };
-use super::agent_memory_project::repository;
+use super::agent_memory_project::{repository, Repository};
 
 const INDEX: &str = "MEMORY.md";
 const TOPIC_KIND: &str = "topic";
 const INDEX_KIND: &str = "index";
+/// What the slots of topics start with.
+const TOPICS: &str = "topic/";
+/// How long the memory of a checkout whose disk is away keeps its place.
+const AWAY_MAX_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Most bytes of a topic's name in the name of a copy.
+const COPY_STEM_MAX: usize = 120;
 /// Files Claude Code reads as the owner's instructions; never memory.
 const INSTRUCTIONS: [&str; 3] = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"];
 /// What Claude Code reads of the index at the start of a session.
@@ -60,8 +70,8 @@ const NEVER: RowOutcome = RowOutcome::Refused { permanent: true };
 /// The adapter's part of the state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Own {
-    /// The memory folder that syncs.
-    folder: PathBuf,
+    /// Since when the disk with the checkout that syncs is away.
+    away_since: Option<u64>,
     /// Index lines made here for topics that came without one, by topic.
     made: BTreeMap<String, String>,
     /// Topics that arrived and whose index line is not checked yet.
@@ -69,6 +79,9 @@ struct Own {
 }
 
 type State = SyncState<Own>;
+
+/// Where the sessions of a project folder were started, with the repository last seen there.
+type Started = BTreeMap<PathBuf, Option<Repository>>;
 
 pub(super) struct ClaudePort(Arc<Files>);
 
@@ -94,6 +107,19 @@ struct Project {
     memories: BTreeSet<PathBuf>,
     /// Where one may be created.
     places: BTreeSet<PathBuf>,
+    /// Of checkouts whose disk is away.
+    away: BTreeSet<PathBuf>,
+}
+
+/// Whether the checkout `root`, which cannot be read now, is on a disk that is away: its mount point
+/// went with it or is empty. Next to other files it was deleted.
+fn is_away(root: &Path) -> bool {
+    let empty = |dir: &Path| std::fs::read_dir(dir).is_ok_and(|mut all| all.next().is_none());
+    if root.is_dir() {
+        return empty(root);
+    }
+    root.parent()
+        .is_none_or(|parent| !parent.is_dir() || empty(parent))
 }
 
 /// The name Claude Code gives the project folder of `path`; `None` where its rule is not known:
@@ -131,32 +157,40 @@ fn is_topic(name: &str) -> bool {
             .any(|other| name.eq_ignore_ascii_case(other))
 }
 
-/// The hash of a topic without its `metadata.modified`.
-fn topic_hash(text: &str) -> String {
-    let Some(header) = text
+/// `text` without the header lines of the `metadata` fields `left_out`.
+fn without_fields(text: &str, left_out: &[&str]) -> String {
+    let Some((header, rest)) = text
         .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---").map(|(header, _)| header))
+        .and_then(|text| Some(text.split_at(text.find("\n---")?)))
     else {
-        return sha256_hex(text);
+        return text.to_owned();
     };
     let mut in_metadata = false;
     let kept: Vec<&str> = header
-        .lines()
+        .split('\n')
         .filter(|line| {
             let nested = line.starts_with([' ', '\t']);
             if !nested {
                 in_metadata = line.trim_end() == "metadata:";
             }
-            !(nested && in_metadata && line.trim_start().starts_with("modified:"))
+            let field = line.trim_start().split(':').next().unwrap_or_default();
+            !(nested && in_metadata && left_out.contains(&field))
         })
         .collect();
-    sha256_hex(&format!(
-        "{}\n{}",
-        kept.join("\n"),
-        &text["---\n".len() + header.len()..]
-    ))
+    format!("---\n{}{rest}", kept.join("\n"))
 }
 
+/// A topic as it is shared.
+fn shared(text: &str) -> String {
+    without_fields(&portable(text), &["originSessionId"])
+}
+
+/// The hash of a topic without what changes with every write.
+fn topic_hash(text: &str) -> String {
+    sha256_hex(&without_fields(&shared(text), &["modified"]))
+}
+
+/// `text` is what [`shared`] made of the file.
 fn topic_item(key: &str, text: String) -> Item {
     Item {
         kind: TOPIC_KIND,
@@ -207,24 +241,20 @@ fn entry_line<'a>(index: &'a str, topic: &str) -> Option<&'a str> {
         .find(|line| entry_of(line).as_deref() == Some(topic))
 }
 
-/// `index` with `line` as the entry of `topic`, or without one. Every other byte stays.
-fn with_entry(index: &str, topic: &str, line: Option<&str>) -> String {
+/// `index` with `line` as the entry of `topic`. Every other byte stays.
+fn with_entry(index: &str, topic: &str, line: &str) -> String {
     let end = if index.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = String::with_capacity(index.len() + ENTRY_MAX_BYTES);
-    let removes = line.is_none();
-    let mut line = line;
+    let mut line = Some(line);
     for old in index.split_inclusive('\n') {
         let text = old.trim_end_matches(['\n', '\r']);
-        if entry_of(text).as_deref() != Some(topic) {
-            out.push_str(old);
-            continue;
-        }
-        if let Some(line) = line.take() {
-            out.push_str(line);
-            out.push_str(&old[text.len()..]);
-        } else if !removes {
-            // The owner has it twice.
-            out.push_str(old);
+        // The owner may have it twice; the first one is the entry.
+        match line.take_if(|_| entry_of(text).as_deref() == Some(topic)) {
+            Some(line) => {
+                out.push_str(line);
+                out.push_str(&old[text.len()..]);
+            }
+            None => out.push_str(old),
         }
     }
     if let Some(line) = line {
@@ -237,7 +267,18 @@ fn with_entry(index: &str, topic: &str, line: Option<&str>) -> String {
     out
 }
 
-/// An index line for a topic that came without one.
+/// `index` without the entries of `topic` that `which` names.
+fn without_entry(index: &str, topic: &str, which: impl Fn(&str) -> bool) -> String {
+    index
+        .split_inclusive('\n')
+        .filter(|line| {
+            let line = line.trim_end_matches(['\n', '\r']);
+            !(entry_of(line).as_deref() == Some(topic) && which(line))
+        })
+        .collect()
+}
+
+/// An index line for a topic that came without one. `text` is the topic as it is shared.
 fn made_entry(topic: &str, text: &str) -> String {
     let header = text
         .strip_prefix("---\n")
@@ -403,8 +444,8 @@ impl Files {
         let mut projects: BTreeMap<String, Project> = BTreeMap::new();
         // Where sessions were started, by project folder.
         let _held = self.remembered.lock().unwrap_or_else(|e| e.into_inner());
-        let started_path = self.state_path("");
-        let before: BTreeMap<String, BTreeSet<PathBuf>> = load(&started_path);
+        let started_path = self.started_path();
+        let before: BTreeMap<String, Started> = load(&started_path);
         let mut started = BTreeMap::new();
         // Two paths may give one folder name; whose memory is in it then is unknown.
         let mut owners: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
@@ -414,16 +455,32 @@ impl Files {
                 continue;
             }
             let mut from = before.get(&name).cloned().unwrap_or_default();
-            from.extend(self.started_in(&folder)?);
-            for cwd in from.clone() {
+            for cwd in self.started_in(&folder)? {
+                from.entry(cwd).or_default();
+            }
+            for (cwd, seen) in &mut from {
                 // A session may move on to other folders; its file stays with the first.
-                let elsewhere = folder_name(&cwd).is_some_and(|expected| expected != name);
-                if elsewhere || !cwd.is_dir() {
+                if folder_name(cwd).is_some_and(|expected| expected != name) {
                     continue;
                 }
-                let Some(repository) = repository(&cwd) else {
-                    let nobody = owners.entry(folder.join("memory")).or_default();
-                    nobody.insert(String::new());
+                let root = seen.as_ref().and_then(|seen| seen.root.clone());
+                let found = match &root {
+                    _ if cwd.is_dir() => repository(cwd),
+                    // A worktree or subfolder that is gone; its checkout may still be there.
+                    Some(root) if root.join(".git").exists() => repository(root),
+                    _ => None,
+                };
+                let away = found.is_none() && root.is_some_and(|root| is_away(&root));
+                if found.is_some() {
+                    seen.clone_from(&found);
+                } else if !away {
+                    if cwd.is_dir() {
+                        let nobody = owners.entry(folder.join("memory")).or_default();
+                        nobody.insert(String::new());
+                    }
+                    continue;
+                }
+                let Some(repository) = seen.clone() else {
                     continue;
                 };
                 let project = projects.entry(repository.key.clone()).or_default();
@@ -437,15 +494,18 @@ impl Files {
                     };
                     let place = match folder_name(root) {
                         Some(name) => Some(base.join(name)),
-                        None => same(root, &cwd).then(|| folder.clone()),
+                        None => same(root, cwd).then(|| folder.clone()),
                     };
-                    candidates.extend(place.iter().map(|place| place.join("memory")));
-                    project
-                        .places
-                        .extend(place.map(|place| place.join("memory")));
+                    let place = place.map(|place| place.join("memory"));
+                    candidates.extend(place.clone());
+                    if !away {
+                        project.places.extend(place);
+                    }
                 }
                 for memory in candidates {
-                    if std::fs::symlink_metadata(&memory).is_ok() {
+                    if away {
+                        project.away.insert(memory.clone());
+                    } else if std::fs::symlink_metadata(&memory).is_ok() {
                         project.memories.insert(memory.clone());
                     }
                     owners
@@ -467,10 +527,17 @@ impl Files {
         Ok(projects)
     }
 
+    /// One for a project, whichever config folder and checkout it is in: a change of either has to
+    /// be seen as one.
     fn state_path(&self, identity: &str) -> PathBuf {
-        // Another config folder is another memory.
-        let id = sha256_hex(&format!("{}\0{identity}", self.config.display()));
+        let id = sha256_hex(identity);
         self.states.join(format!("claude-code-{}.json", &id[..32]))
+    }
+
+    fn started_path(&self) -> PathBuf {
+        let id = sha256_hex(&self.config.display().to_string());
+        let name = format!("claude-code-sessions-{}.json", &id[..32]);
+        self.states.join(name)
     }
 
     fn identities(&self) -> Result<PortIdentities, PortError> {
@@ -478,14 +545,36 @@ impl Files {
         let mut listed = PortIdentities::default();
         let mut folders = BTreeMap::new();
         for (key, project) in self.projects()? {
-            let state = load::<State>(&self.state_path(&key));
+            let path = self.state_path(&key);
+            let mut state = load::<State>(&path);
+            let own = &state.folder.path;
+            let (here, elsewhere) = (
+                project.memories.get(own).or_else(|| project.places.get(own)),
+                !project.memories.is_empty() || !project.places.is_empty(),
+            );
+            let away = here.is_none() && project.away.contains(own);
+            if away != state.own.away_since.is_some() {
+                state.own.away_since = away.then(now_ms);
+                save(&path, &state)?;
+            }
+            let since = state.own.away_since;
+            if since.is_some_and(|since| now_ms().saturating_sub(since) < AWAY_MAX_MS) {
+                if elsewhere {
+                    listed.unreadable.insert(
+                        key,
+                        "CHECKOUT_AWAY: the disk with the checkout that syncs is away".into(),
+                    );
+                }
+                continue;
+            }
+            if !elsewhere && !project.away.is_empty() {
+                continue;
+            }
             let count = |memory: &PathBuf| {
                 let names = names_in(memory).unwrap_or_default();
                 names.iter().filter(|name| is_topic(name)).count()
             };
-            let chosen = project
-                .memories
-                .get(&state.own.folder)
+            let chosen = here
                 .or_else(|| {
                     let by_size =
                         |a: &&PathBuf, b: &&PathBuf| count(a).cmp(&count(b)).then(b.cmp(a));
@@ -499,43 +588,40 @@ impl Files {
                 );
                 continue;
             };
-            let readable = memory
+            let found = memory
                 .parent()
                 .map_or(Ok(false), real_dir)
-                .and_then(|_| real_dir(memory));
-            let version = match readable.and_then(|_| listing_version(&[memory])) {
+                .and_then(|_| Folder::at(memory))
+                .and_then(|folder| Ok(format!("{} {}", listing_version(&[memory])?, folder.id)));
+            let version = match found {
                 Ok(version) => version,
                 Err(error) => {
                     listed.unreadable.insert(key, error.to_string());
                     continue;
                 }
             };
+            let mut problems = Vec::new();
             match read_text(&memory.join(INDEX)) {
                 Ok(index) if index.as_deref().is_some_and(over_cap) => {
-                    listed.unreadable.insert(
-                        key.clone(),
-                        "INDEX_OVER_CAP: MEMORY.md is longer than what a session reads".into(),
-                    );
+                    problems.push("INDEX_OVER_CAP: MEMORY.md is longer than what a session reads");
                 }
                 Err(FileError::Unfit) => {
-                    listed.unreadable.insert(
-                        key.clone(),
-                        "UNREADABLE: MEMORY.md is a link or no text file".into(),
-                    );
-                }
-                _ if project.memories.len() > 1 => {
-                    listed.unreadable.insert(
-                        key.clone(),
-                        "OTHER_CHECKOUT: another checkout has a memory of its own".into(),
-                    );
+                    problems.push("UNREADABLE: MEMORY.md is a link or no text file");
                 }
                 _ => {}
+            }
+            if project.memories.len() > 1 {
+                problems.push("OTHER_CHECKOUT: another checkout has a memory of its own");
+            }
+            if !problems.is_empty() {
+                listed.unreadable.insert(key.clone(), problems.join("\n"));
             }
             folders.insert(key.clone(), memory.clone());
             listed.identities.push(PortIdentity {
                 key,
-                // Index lines that are still to be written are tried again in every round.
-                version: state.own.unlinked.is_empty().then_some(version),
+                // Index lines that are still to be written are tried again in every round, and a
+                // missing file is looked for once more.
+                version: (state.own.unlinked.is_empty() && !state.is_waiting()).then_some(version),
                 watch: if memory.is_dir() {
                     vec![memory.clone()]
                 } else {
@@ -557,22 +643,18 @@ impl Files {
             .cloned()
             .ok_or_else(|| PortError::new("UNKNOWN_IDENTITY", "this project is not here"))?;
         let path = self.state_path(identity);
-        let mut state = load::<State>(&path);
-        // A folder that is another one or was removed as a whole says nothing about its memories.
-        if state.own.folder != folder || !real_dir(&folder)? {
-            if !state.known.is_empty() {
-                state.restart();
-            }
-            state.own.folder.clone_from(&folder);
-        }
+        let state = load::<State>(&path);
         Ok((folder, path, state))
     }
 
     fn export(&self, identity: &str, cursor: Option<&str>) -> Result<PortExport, PortError> {
         let (dir, path, mut state) = self.open(identity)?;
+        let folder = Folder::at(&dir)?;
         sweep(&dir)?;
-        self.link(&dir, &mut state);
         let names = names_in(&dir)?;
+        let tracked = state.files(TOPICS);
+        let gone = state.look(folder, &names, &tracked).unwrap_or_default();
+        self.link(&dir, &mut state);
         let mut left_out = 0;
         let mut items = Vec::new();
         for name in names.iter().filter(|name| name.ends_with(".md")) {
@@ -580,8 +662,8 @@ impl Files {
                 continue;
             }
             match read_text(&dir.join(name)) {
-                Ok(Some(text)) if is_topic(name) && shareable(name, &portable(&text)) => {
-                    items.push(topic_item(name, portable(&text)));
+                Ok(Some(text)) if is_topic(name) && shareable(name, &shared(&text)) => {
+                    items.push(topic_item(name, shared(&text)));
                 }
                 // Deleted since the listing: the next one says so.
                 Ok(None) => {}
@@ -591,47 +673,54 @@ impl Files {
                 _ => left_out += 1,
             }
         }
-        let topics: BTreeSet<String> = items.iter().map(|item| item.key.clone()).collect();
+        let topics: BTreeMap<String, String> = items
+            .iter()
+            .map(|item| (item.key.clone(), made_entry(&item.key, &item.text)))
+            .collect();
         let index = read_text(&dir.join(INDEX))
             .ok()
             .flatten()
             .unwrap_or_default();
         let mut entries = BTreeSet::new();
         for line in index.lines() {
-            let Some(topic) = entry_of(line).filter(|topic| topics.contains(topic)) else {
+            let Some((topic, made)) = entry_of(line).and_then(|topic| topics.get_key_value(&topic))
+            else {
                 continue;
             };
-            if state.own.made.get(&topic).is_some_and(|made| made == line)
-                || !entries.insert(topic.clone())
-            {
+            // Any line after the first is the owner's second one, or was made here.
+            if state.is_made(topic, line, made) || !entries.insert(topic.clone()) {
                 continue;
             }
-            if line.len() <= ENTRY_MAX_BYTES && shareable(&topic, line) {
-                items.push(entry_item(&topic, line));
+            if line.len() <= ENTRY_MAX_BYTES && shareable(topic, line) {
+                items.push(entry_item(topic, line));
             } else {
                 left_out += 1;
             }
         }
-        let gone = |name: &str| names.binary_search_by(|n| n.as_str().cmp(name)).is_err();
-        // Removing a line is a choice of this index; a deleted topic takes its line along.
+        // Removing a line is a choice of this index; the line of a deleted topic goes with it.
         state.known.retain(|slot, _| {
-            slot.strip_prefix("index/")
-                .is_none_or(|topic| entries.contains(topic))
+            slot.strip_prefix("index/").is_none_or(|topic| {
+                entries.contains(topic) || !names.iter().any(|name| name == topic)
+            })
         });
-        let settled = state.settle(|copy| gone(&copy.file));
+        let settled = state.settle(|copy| gone.contains(&copy.file));
         let of = ExportOf {
             identity,
             machine: &self.machine,
             cursor,
         };
-        let export = state.export(&of, items, &settled, |_, key| gone(key));
+        let mut export = state.export(&of, items, &settled, |_, key| gone.contains(key));
+        // A line, or its end, means nothing to a peer before its topic does.
+        export.rows.sort_by_key(|row| row.id.kind != TOPIC_KIND);
         save(&path, &state)?;
         Ok(PortExport { export, left_out })
     }
 
     fn apply(&self, identity: &str, rows: &[AgentMemoryRow]) -> Result<Vec<RowOutcome>, PortError> {
         let (dir, path, mut state) = self.open(identity)?;
+        state.check_same(&Folder::at(&dir)?, &names_in(&dir)?, &state.files(TOPICS))?;
         create_dirs(&self.config, &dir)?;
+        state.folder = Folder::at(&dir)?;
         // Said before anything is written: an apply that is killed still links what it wrote.
         for row in rows {
             if row.id.kind == TOPIC_KIND && !row.deleted && is_topic(&row.id.key) {
@@ -639,8 +728,12 @@ impl Files {
             }
         }
         save(&path, &state)?;
-        let mut outcomes = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut outcomes = vec![RETRY; rows.len()];
+        // A line needs its topic.
+        let (topics, others): (Vec<usize>, Vec<usize>) =
+            (0..rows.len()).partition(|at| rows[*at].id.kind == TOPIC_KIND);
+        for at in topics.into_iter().chain(others) {
+            let row = &rows[at];
             state.observe(&row.hlc);
             let outcome = if !is_topic(&row.id.key) || !shareable(&row.id.key, &row.content) {
                 Ok(NEVER)
@@ -657,7 +750,7 @@ impl Files {
             if row.id.kind == TOPIC_KIND && !written {
                 state.own.unlinked.remove(&row.id.key);
             }
-            outcomes.push(outcome);
+            outcomes[at] = outcome;
         }
         self.link(&dir, &mut state);
         save(&path, &state)?;
@@ -668,7 +761,7 @@ impl Files {
     fn link(&self, dir: &Path, state: &mut State) {
         for topic in std::mem::take(&mut state.own.unlinked) {
             let text = match read_text(&dir.join(&topic)) {
-                Ok(Some(text)) => portable(&text),
+                Ok(Some(text)) => shared(&text),
                 Ok(None) | Err(FileError::Unfit) => continue,
                 Err(_) => {
                     state.own.unlinked.insert(topic);
@@ -685,7 +778,7 @@ impl Files {
                 if linked(index) {
                     index.to_owned()
                 } else {
-                    with_entry(index, &topic, Some(&made))
+                    with_entry(index, &topic, &made)
                 }
             });
             match result {
@@ -703,6 +796,14 @@ impl Files {
                 }
             }
         }
+    }
+}
+
+impl State {
+    /// Whether `line` was made here for `topic`, or is what would be made now (`made`): it says
+    /// nothing the topic does not.
+    fn is_made(&self, topic: &str, line: &str, made: &str) -> bool {
+        line == made || self.own.made.get(topic).is_some_and(|made| made == line)
     }
 }
 
@@ -733,29 +834,36 @@ fn apply_topic(
         true => read_text(&path)?,
         false => None,
     };
-    let here = found.as_deref().map(|text| topic_item(key, portable(text)));
+    let here = found.as_deref().map(|text| topic_item(key, shared(text)));
     let holds = here.as_ref().map(|item| state.held(item));
     if row.deleted {
-        return match (&here, &holds) {
+        return match (here, &holds) {
             (None, _) => {
                 state.known.insert(slot, known_of(row, String::new()));
                 Ok(landed(None, true))
             }
-            (Some(_), Some(held)) if *held == row.content_sha256 => {
+            (here @ Some(_), Some(held)) if *held == row.content_sha256 => {
                 swap(&path, found.as_deref(), None)?;
                 state.known.insert(slot, known_of(row, String::new()));
-                state.own.made.remove(key);
-                // A line that stays leads nowhere and is gone with the next edit; the topic is not.
-                if edit_index(dir, |index| with_entry(index, key, None)).is_err() {
+                let made = here.map(|item| made_entry(key, &item.text)).unwrap_or_default();
+                let known = state.known.get(&self::slot(INDEX_KIND, key));
+                // One that was edited since is the owner's.
+                let unedited = |line: &str| {
+                    state.is_made(key, line, &made)
+                        || known.is_some_and(|known| known.sha == sha256_hex(line))
+                };
+                // A line that stays leads nowhere; the topic is gone all the same.
+                if edit_index(dir, |index| without_entry(index, key, &unedited)).is_err() {
                     tracing::debug!("the index line of a deleted memory stays");
                 }
+                state.own.made.remove(key);
                 Ok(landed(None, true))
             }
             _ => Ok(landed(holds, false)),
         };
     }
     drop_replaced(dir, state, row);
-    let same = topic_hash(&portable(&row.content));
+    let same = topic_hash(&row.content);
     let Some(here) = here else {
         match state.known.get(&slot) {
             // Deleted since the last export, which has to say so first.
@@ -785,21 +893,25 @@ fn apply_topic(
         drop_copies(dir, state, row, |copy| copy.sha == row.content_sha256);
         return Ok(landed(Some(row.content_sha256.clone()), true));
     }
-    let kept = state
-        .beside
-        .iter()
-        .any(|copy| copy.key == *key && copy.sha == row.content_sha256);
+    put_beside(dir, state, row)?;
+    Ok(landed(holds, false))
+}
+
+/// Keeps the version of `row` as a copy the owner sees, once.
+fn put_beside(dir: &Path, state: &mut State, row: &AgentMemoryRow) -> Result<(), FileError> {
+    let kept = state.beside.iter().any(|copy| {
+        copy.kind == row.id.kind && copy.key == row.id.key && copy.sha == row.content_sha256
+    });
     if !kept {
-        let file = keep_beside(dir, row)?;
         state.beside.push(Beside {
-            kind: TOPIC_KIND.to_owned(),
-            key: key.clone(),
-            file,
+            kind: row.id.kind.clone(),
+            key: row.id.key.clone(),
+            file: keep_beside(dir, row)?,
             sha: row.content_sha256.clone(),
             hlc: row.hlc.clone(),
         });
     }
-    Ok(landed(holds, false))
+    Ok(())
 }
 
 /// Removes copies of versions that `row` replaces.
@@ -814,7 +926,7 @@ fn drop_replaced(dir: &Path, state: &mut State, row: &AgentMemoryRow) {
     });
 }
 
-/// Removes the copies of the topic of `row` that `which` names, unless the owner wrote in them.
+/// Removes the copies of the memory of `row` that `which` names, unless the owner wrote in them.
 fn drop_copies(
     dir: &Path,
     state: &mut State,
@@ -822,7 +934,7 @@ fn drop_copies(
     which: impl Fn(&Beside) -> bool,
 ) {
     state.beside.retain(|copy| {
-        if copy.key != row.id.key || !which(copy) {
+        if copy.kind != row.id.kind || copy.key != row.id.key || !which(copy) {
             return true;
         }
         let path = dir.join(&copy.file);
@@ -835,7 +947,7 @@ fn drop_copies(
     });
 }
 
-/// Writes the version of `row` beside its topic; returns the file name.
+/// Writes the version of `row` beside its topic or the index; returns the file name.
 fn keep_beside(dir: &Path, row: &AgentMemoryRow) -> Result<String, FileError> {
     let today = time::OffsetDateTime::now_utc().date();
     let machine: String = row
@@ -844,9 +956,17 @@ fn keep_beside(dir: &Path, row: &AgentMemoryRow) -> Result<String, FileError> {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(32)
         .collect();
+    let mut topic = row.id.key.trim_end_matches(".md");
+    while topic.len() > COPY_STEM_MAX {
+        topic = &topic[..topic.char_indices().next_back().map_or(0, |(at, _)| at)];
+    }
+    let of = if row.id.kind == INDEX_KIND {
+        "MEMORY."
+    } else {
+        ""
+    };
     let stem = format!(
-        "{}{CONFLICT_MARK}{:04}{:02}{:02}-{machine}",
-        row.id.key.trim_end_matches(".md"),
+        "{of}{topic}{CONFLICT_MARK}{:04}{:02}{:02}-{machine}",
         today.year(),
         u8::from(today.month()),
         today.day()
@@ -856,8 +976,14 @@ fn keep_beside(dir: &Path, row: &AgentMemoryRow) -> Result<String, FileError> {
             1 => format!("{stem}.md"),
             number => format!("{stem}-{number}.md"),
         };
-        match swap(&dir.join(&file), None, Some(&row.content)) {
-            Err(FileError::Changed) => {}
+        let path = dir.join(&file);
+        match swap(&path, None, Some(&row.content)) {
+            Err(FileError::Changed) => {
+                // From before the view started over.
+                if read_text(&path).is_ok_and(|text| text.as_ref() == Some(&row.content)) {
+                    return Ok(file);
+                }
+            }
             done => return done.map(|()| file),
         }
     }
@@ -870,13 +996,38 @@ fn apply_entry(
     row: &AgentMemoryRow,
 ) -> Result<RowOutcome, FileError> {
     let (topic, line) = (&row.id.key, row.content.as_str());
+    let slot = slot(INDEX_KIND, topic);
     let index = read_text(&dir.join(INDEX))?.unwrap_or_default();
-    let made = state.own.made.get(topic).cloned();
+    let names = names_in(dir).map_err(|_| FileError::Io)?;
+    let text = match names.contains(topic) {
+        true => read_text(&dir.join(topic))?,
+        false => None,
+    };
+    let made = text.as_ref().map(|text| made_entry(topic, &shared(text)));
+    let found = entry_line(&index, topic);
     // A line made here is nobody's: the peer's takes its place.
-    let here = entry_line(&index, topic).filter(|line| made.as_deref() != Some(*line));
+    let here = found.filter(|line| !state.is_made(topic, line, made.as_deref().unwrap_or_default()));
     let holds = here.map(|line| state.held(&entry_item(topic, line)));
     if row.deleted {
-        return Ok(landed(holds.clone(), holds.is_none()));
+        // Goes out with a deleted topic. A topic that is here, edited since, keeps its line and
+        // says so with the next export.
+        return match (here, &text) {
+            (Some(_), Some(_)) => {
+                state.known.remove(&slot);
+                state.own.unlinked.insert(topic.clone());
+                Ok(landed(holds, false))
+            }
+            (Some(line), None) if holds.as_ref() == Some(&row.content_sha256) => {
+                edit_index(dir, |index| without_entry(index, topic, |old| old == line))?;
+                state.known.insert(slot, known_of(row, String::new()));
+                Ok(landed(None, true))
+            }
+            (Some(_), None) => Ok(landed(holds, false)),
+            (None, _) => {
+                state.known.insert(slot, known_of(row, String::new()));
+                Ok(landed(None, true))
+            }
+        };
     }
     if entry_of(line).as_ref() != Some(topic)
         || line.contains(['\n', '\r'])
@@ -884,23 +1035,21 @@ fn apply_entry(
     {
         return Ok(NEVER);
     }
-    if here == Some(line) {
+    if text.is_none() {
+        // Its topic is on the way.
+        return Ok(RETRY);
+    }
+    drop_replaced(dir, state, row);
+    if here == Some(line) || (here.is_some() && state.settled(row)) {
+        drop_copies(dir, state, row, |copy| copy.sha == row.content_sha256);
         return Ok(landed(holds, true));
     }
     if here.is_some() && holds != row.parent_sha256 {
-        // Both describe the same topic; the own line stays.
-        return Ok(landed(holds, true));
-    }
-    let elsewhere = index
-        .lines()
-        .any(|other| linked_topics(other).len() > 1 && linked_topics(other).contains(topic));
-    let names = names_in(dir).map_err(|_| FileError::Io)?;
-    if !names.contains(topic) || (here.is_none() && elsewhere) {
+        put_beside(dir, state, row)?;
         return Ok(landed(holds, false));
     }
-    let seen = here.map(str::to_owned).or(made);
     edit_index(dir, |index| match entry_line(index, topic) {
-        now if now == seen.as_deref() || now.is_none() => with_entry(index, topic, Some(line)),
+        now if now == found || now.is_none() => with_entry(index, topic, line),
         _ => index.to_owned(),
     })?;
     let index = read_text(&dir.join(INDEX))?.unwrap_or_default();
@@ -908,9 +1057,8 @@ fn apply_entry(
         return Ok(RETRY);
     }
     state.own.made.remove(topic);
-    state
-        .known
-        .insert(slot(INDEX_KIND, topic), known_of(row, sha256_hex(line)));
+    state.known.insert(slot, known_of(row, sha256_hex(line)));
+    drop_copies(dir, state, row, |copy| copy.sha == row.content_sha256);
     Ok(landed(Some(row.content_sha256.clone()), true))
 }
 

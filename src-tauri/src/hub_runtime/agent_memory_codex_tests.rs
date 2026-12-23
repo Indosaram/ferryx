@@ -134,7 +134,7 @@ fn what_arrives_becomes_a_new_note_that_never_goes_out_again() {
 #[test]
 fn own_notes_and_summaries_go_out_and_a_pruned_summary_deletes_nothing() {
     let b = Fixture::new();
-    let summary = "thread_id: 1\nupdated_at: now\nrollout_path: /home/me/r.jsonl\ncwd: /work\n\nrollout_path: is a field\n";
+    let summary = "thread_id: 1\nupdated_at: now\nrollout_path: /home/me/r.jsonl\ncwd: /work\ngit_branch: main\n\nrollout_path: is a field\n";
     put(&b.files.notes(), NOTE, "use zig cc\r\n");
     put(&b.files.summaries(), "2026-12-21T01-02-03-aB9z.md", summary);
     put(&b.files.root(), "MEMORY.md", "consolidated");
@@ -152,7 +152,7 @@ fn own_notes_and_summaries_go_out_and_a_pruned_summary_deletes_nothing() {
             ("b/2026-12-20T10-11-12-use-zig-cc.md", "use zig cc\n"),
             (
                 "b/2026-12-21T01-02-03-aB9z.md",
-                "updated_at: now\ncwd: /work\n\nrollout_path: is a field\n"
+                "updated_at: now\n\nrollout_path: is a field\n"
             ),
         ]
     );
@@ -163,32 +163,74 @@ fn own_notes_and_summaries_go_out_and_a_pruned_summary_deletes_nothing() {
 
     std::fs::remove_dir_all(b.files.summaries()).unwrap();
     assert!(b.export(&mut cursor).export.rows.is_empty());
+    put(&b.files.notes(), "2026-12-20T10-11-13-other.md", "other\n");
+    b.export(&mut cursor);
     std::fs::remove_file(b.files.notes().join(NOTE)).unwrap();
+    assert!(b.export(&mut cursor).export.rows.is_empty());
+    let version = b.files.identities().unwrap().identities[0].version.clone();
+    assert_eq!(version, None, "looked at again");
     let rows = b.export(&mut cursor).export.rows;
     assert_eq!(rows.len(), 1);
     assert!(rows[0].deleted && rows[0].id.kind == NOTE_KIND);
 }
 
 #[test]
-fn clearing_the_whole_memory_deletes_nothing_elsewhere() {
+fn the_summary_of_a_session_that_went_on_replaces_the_older_one() {
     let b = Fixture::new();
-    put(&b.files.notes(), NOTE, "use zig cc\n");
+    let summaries = b.files.summaries();
+    put(&summaries, "2026-12-21T01-02-03-aB9z-first_title.md", "one\n");
     let mut cursor = None;
-    b.export(&mut cursor);
-    std::fs::remove_dir_all(b.files.root().join("extensions")).unwrap();
-    assert!(b.export(&mut cursor).export.rows.is_empty());
+    let first = b.export(&mut cursor).export.rows;
+    std::fs::remove_dir_all(&summaries).unwrap();
+    put(&summaries, "2026-12-21T01-02-03-aB9z-a_title.md", "one, two\n");
+
+    let next = b.export(&mut cursor).export.rows;
+
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].id, first[0].id);
+    assert_eq!(next[0].parent_sha256.as_ref(), Some(&first[0].content_sha256));
+    // Another session of the same second is another memory.
+    put(&summaries, "2026-12-21T01-02-03-aB9y-a_title.md", "x\n");
+    assert_ne!(b.export(&mut cursor).export.rows[0].id, first[0].id);
+}
+
+#[test]
+fn a_version_that_does_not_follow_the_one_here_is_kept_as_well() {
+    let b = Fixture::new();
+    b.files.apply(&[row(NOTE_KIND, NOTE, "one\n", 1)]).unwrap();
+    for (text, at) in [("later\n", 2), ("earlier\n", 0)] {
+        let outcomes = b.files.apply(&[row(NOTE_KIND, NOTE, text, at)]).unwrap();
+        assert_eq!(outcomes, [landed(Some("one\n"), false)]);
+    }
+    let texts: BTreeSet<String> = b.notes().iter().map(|name| b.read(name)).collect();
+    assert_eq!(texts, ["earlier\n", "later\n", "one\n"].map(str::to_owned).into());
+    // Nor does the delete of a version that is not here remove the one that is.
+    let gone = AgentMemoryRow {
+        content: String::new(),
+        deleted: true,
+        ..row(NOTE_KIND, NOTE, "later\n", 3)
+    };
+    let outcomes = b.files.apply(&[gone]).unwrap();
+    assert_eq!(outcomes, [landed(Some("one\n"), false)]);
+    assert_eq!(b.notes().len(), 3);
 }
 
 #[test]
 fn only_an_unedited_note_of_this_sync_is_replaced_or_removed() {
     let b = Fixture::new();
+    let mut cursor = None;
+    b.export(&mut cursor);
     let gone = |text: &str, at| AgentMemoryRow {
         content: String::new(),
         deleted: true,
         ..row(NOTE_KIND, NOTE, text, at)
     };
     b.files.apply(&[row(NOTE_KIND, NOTE, "one\n", 1)]).unwrap();
-    b.files.apply(&[row(NOTE_KIND, NOTE, "two\n", 2)]).unwrap();
+    let two = AgentMemoryRow {
+        parent_sha256: Some(sha256_hex("one\n")),
+        ..row(NOTE_KIND, NOTE, "two\n", 2)
+    };
+    b.files.apply(&[two]).unwrap();
     let notes = b.notes();
     assert_eq!(notes.len(), 1);
     assert_eq!(b.read(&notes[0]), "two\n");
@@ -208,10 +250,16 @@ fn only_an_unedited_note_of_this_sync_is_replaced_or_removed() {
 
     // One the owner deleted is not written again.
     b.files
-        .apply(&[row(NOTE_KIND, "x.md", "six\n", 6)])
+        .apply(&[
+            row(NOTE_KIND, "x.md", "six\n", 6),
+            row(NOTE_KIND, "y.md", "stays\n", 6),
+        ])
         .unwrap();
     let written = b.notes().into_iter().find(|n| n.contains("-x-")).unwrap();
     std::fs::remove_file(b.files.notes().join(&written)).unwrap();
+    for _ in 0..2 {
+        assert!(b.export(&mut cursor).export.rows.is_empty());
+    }
     b.files
         .apply(&[row(NOTE_KIND, "x.md", "six\n", 6)])
         .unwrap();

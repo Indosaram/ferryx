@@ -23,6 +23,9 @@
 //!   conflict, never replaced.
 //! - Echoes: a version already stored is not taken again, takes no new revision, and is never
 //!   sent back to the machine it came from.
+//! - A harness whose view of an identity started over ([`AgentExport::restarted`]) joins again like a
+//!   new machine: nothing it held before is an ancestor of what it has now, and it is given every
+//!   version of the group once more.
 //! - A machine that changes its group keeps what it shared before apart ([`ForeignMemory`]).
 //! - Size: a row holds up to [`AGENT_ROW_MAX_BYTES`] and travels whole. Agent rows fill what the
 //!   supervisor rows of the same page leave free of `EXCHANGE_PAGE_BYTES`, so an exchange body keeps
@@ -246,8 +249,8 @@ impl AgentMemoryAnswer {
 /// Where rows come from.
 #[derive(Clone, Copy)]
 enum Source<'a> {
-    /// This machine's harness, whose current content they are.
-    Harness,
+    /// This machine's harness, whose current content they are; see [`AgentExport::restarted`].
+    Harness { restarted: bool },
     Peer(&'a str),
 }
 
@@ -515,7 +518,8 @@ async fn merge_version(
     let versions = versions_of(tx, scope, &row.id).await?;
     let lineage = lineage_of(tx, scope, &row.id).await?;
     let local = local_of(tx, scope, &row.id).await?;
-    let exported = matches!(source, Source::Harness);
+    let exported = matches!(source, Source::Harness { .. });
+    let restarted = matches!(source, Source::Harness { restarted: true });
     let me = row.version();
 
     // What this version descends from.
@@ -552,7 +556,7 @@ async fn merge_version(
     // first wrote it down. A deleted memory is not brought down to that: the live copy wins.
     let earlier_state = parent.is_none()
         && ancestors.is_empty()
-        && (local.is_none() || holds_me)
+        && (local.is_none() || holds_me || restarted)
         && lineage.iter().any(|old| old.names(&me))
         && versions.iter().any(|v| !v.id.deleted);
     if same.is_none() && (earlier_state || covers(&lineage, &me, &ancestors)) {
@@ -800,6 +804,9 @@ pub struct AgentExport {
     pub rows: Vec<AgentMemoryRow>,
     /// Rows whose memory came from, or is shared with, other identities on this machine.
     pub shared_with: BTreeMap<AgentMemoryKey, Vec<String>>,
+    /// The harness knows nothing of what it held of this identity before: its memory was replaced as
+    /// a whole, or its records of it were lost. `rows` is all it has now.
+    pub restarted: bool,
 }
 
 /// What [`append_export`] did with the rows.
@@ -862,6 +869,12 @@ pub async fn append_export(
     let foreign_epoch = foreign.epoch(harness, identity);
     let from_another_group = foreign_epoch > epoch;
     let mut withheld = withheld_keys(&mut tx, scope).await?;
+    if export.restarted {
+        forget_local(&mut tx, scope, identity).await?;
+    }
+    let source = Source::Harness {
+        restarted: export.restarted,
+    };
     for row in &export.rows {
         if row.id.identity_key != identity || row.check().is_err() {
             report.refused += 1;
@@ -900,7 +913,7 @@ pub async fn append_export(
             report.withheld += 1;
             continue;
         }
-        match merge_version(&mut tx, scope, Source::Harness, row).await? {
+        match merge_version(&mut tx, scope, source, row).await? {
             Merged::Stored => report.stored += 1,
             Merged::Unchanged => report.unchanged += 1,
         }
@@ -923,6 +936,25 @@ pub async fn append_export(
     .await?;
     tx.commit().await?;
     Ok(report)
+}
+
+/// Forgets what the harness held of `identity` and offers it every version again. The memories stay
+/// known as this group's; see [`ForeignMemory`].
+async fn forget_local(tx: &mut Tx, scope: Scope<'_>, identity: &str) -> Result<()> {
+    for statement in [
+        "UPDATE agent_memory_local SET holds_sha256 = NULL, contained = '[]'
+          WHERE group_id = ? AND harness = ? AND identity_key = ?",
+        "UPDATE agent_memory SET local_state = 'pending'
+          WHERE group_id = ? AND harness = ? AND identity_key = ?",
+    ] {
+        sqlx::query(statement)
+            .bind(scope.group)
+            .bind(scope.harness)
+            .bind(identity)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn withheld_keys(tx: &mut Tx, scope: Scope<'_>) -> Result<BTreeSet<AgentMemoryKey>> {

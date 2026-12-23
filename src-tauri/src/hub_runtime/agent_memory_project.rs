@@ -4,11 +4,13 @@
 //! mhc's `remote_identity.rs` defines the form; a project must get the same key from both.
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// Most characters of the slug in a key.
 const SLUG_MAX: usize = 48;
 
 /// The repository a folder is in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Repository {
     /// Its identity; never a path.
     pub key: String,

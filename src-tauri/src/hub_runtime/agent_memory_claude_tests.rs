@@ -75,6 +75,13 @@ impl Fixture {
         export
     }
 
+    /// What goes out once a missing file was missed twice.
+    fn exports_after_two_looks(&self, cursor: &mut Option<String>) -> Vec<AgentMemoryRow> {
+        assert!(self.export(cursor).export.rows.is_empty());
+        assert_eq!(self.list().identities[0].version, None, "looked at again");
+        self.export(cursor).export.rows
+    }
+
     fn apply(&self, rows: &[AgentMemoryRow]) -> Vec<RowOutcome> {
         self.list();
         self.files.apply(PROJECT, rows).unwrap()
@@ -197,7 +204,7 @@ fn a_topic_changed_on_both_sides_keeps_both_until_the_copy_is_removed() {
     );
 
     std::fs::remove_file(b.memory.join(&copies[0])).unwrap();
-    let rows = b.export(&mut cursor).export.rows;
+    let rows = b.exports_after_two_looks(&mut cursor);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].content, "ours\n");
     let settled = Ancestor {
@@ -271,21 +278,166 @@ fn a_tombstone_removes_only_the_version_it_names_and_its_line() {
 }
 
 #[test]
-fn a_deleted_topic_goes_out_once_and_a_removed_folder_deletes_nothing() {
+fn a_deleted_topic_goes_out_once_with_its_line() {
+    let b = Fixture::new();
+    b.write(TOPIC, "text\n");
+    b.write("kept.md", "kept\n");
+    b.write(INDEX, "- [Deploy](deploy.md) - x\n");
+    let mut cursor = None;
+    b.export(&mut cursor);
+    std::fs::remove_file(b.memory.join(TOPIC)).unwrap();
+
+    let rows = b.exports_after_two_looks(&mut cursor);
+
+    let gone: Vec<_> = rows.iter().map(|r| (r.id.kind.as_str(), r.deleted)).collect();
+    assert_eq!(gone, [(TOPIC_KIND, true), (INDEX_KIND, true)]);
+    assert_eq!(Some(rows[0].content_sha256.clone()), holds("text\n"));
+    assert!(b.export(&mut cursor).export.rows.is_empty());
+
+    // One that is back at the second look was never deleted.
+    std::fs::remove_file(b.memory.join("kept.md")).unwrap();
+    b.write(TOPIC, "text\n");
+    b.export(&mut cursor);
+    b.write("kept.md", "kept\n");
+    assert!(b.export(&mut cursor).export.rows.is_empty());
+}
+
+#[test]
+fn files_missing_from_another_or_a_cleared_folder_are_no_deletions() {
+    let elsewhere = |b: &Fixture| b.dir.path().join("elsewhere");
+    // What happened to the folder, and how many of its four topics are left.
+    let cases: [(&str, &dyn Fn(&Fixture), usize); 4] = [
+        (
+            "mostly emptied",
+            &|b| {
+                for name in ["1.md", "2.md", "3.md"] {
+                    std::fs::remove_file(b.memory.join(name)).unwrap();
+                }
+            },
+            1,
+        ),
+        ("removed", &|b| std::fs::remove_dir_all(&b.memory).unwrap(), 0),
+        (
+            "made again, empty",
+            &|b| {
+                std::fs::rename(&b.memory, elsewhere(b)).unwrap();
+                std::fs::create_dir(&b.memory).unwrap();
+            },
+            0,
+        ),
+        (
+            "restored from before the last topic",
+            &|b| {
+                std::fs::rename(&b.memory, elsewhere(b)).unwrap();
+                for name in ["1.md", "2.md", "3.md"] {
+                    b.write(name, name);
+                }
+            },
+            3,
+        ),
+    ];
+    for (what, happens, left) in cases {
+        let b = Fixture::new();
+        for name in ["1.md", "2.md", "3.md", "4.md"] {
+            b.write(name, name);
+        }
+        let mut cursor = None;
+        assert!(!b.export(&mut cursor).export.restarted);
+        happens(&b);
+
+        // Nothing of a peer is written on top before the change was taken in.
+        b.list();
+        let error = b.files.apply(PROJECT, &[]).unwrap_err();
+        assert_eq!(error.code, "CHANGED", "{what}");
+        let export = b.export(&mut cursor).export;
+        assert!(export.restarted, "{what}");
+        assert_eq!(export.rows.len(), left, "{what}");
+        assert!(export.rows.iter().all(|r| !r.deleted && r.parent_sha256.is_none()));
+
+        let next = b.export(&mut cursor).export;
+        assert!(!next.restarted && next.rows.is_empty(), "{what}");
+    }
+}
+
+#[test]
+fn a_lost_state_is_a_start_over() {
     let b = Fixture::new();
     b.write(TOPIC, "text\n");
     let mut cursor = None;
     b.export(&mut cursor);
-    std::fs::remove_file(b.memory.join(TOPIC)).unwrap();
-    let rows = b.export(&mut cursor).export.rows;
-    assert_eq!(rows.len(), 1);
-    assert!(rows[0].deleted && Some(rows[0].content_sha256.clone()) == holds("text\n"));
-    assert!(b.export(&mut cursor).export.rows.is_empty());
+    std::fs::remove_file(b.files.state_path(PROJECT)).unwrap();
+    let export = b.export(&mut cursor).export;
+    assert!(export.restarted);
+    assert_eq!(export.rows.len(), 1);
+}
 
+#[test]
+fn a_line_waits_for_its_topic_and_two_different_lines_are_a_conflict() {
+    let b = Fixture::new();
+    let line = "- [Deploy](deploy.md) — read first";
+    assert_eq!(b.apply(&[row(INDEX_KIND, TOPIC, line, 1)]), [RETRY]);
+    // In one batch the topic goes first, whatever the order.
+    let rows = [
+        row(INDEX_KIND, TOPIC, line, 1),
+        row(TOPIC_KIND, TOPIC, "text\n", 2),
+    ];
+    let outcomes = b.apply(&rows);
+    assert_eq!(
+        outcomes,
+        [landed(holds(line), true), landed(holds("text\n"), true)]
+    );
+    assert_eq!(b.read(INDEX).unwrap(), format!("{line}\n"));
+
+    let theirs = row(INDEX_KIND, TOPIC, "- [Deploy](deploy.md) — read last", 3);
+    for _ in 0..2 {
+        let outcomes = b.apply(std::slice::from_ref(&theirs));
+        assert_eq!(outcomes, [landed(holds(line), false)]);
+    }
+    assert_eq!(b.read(INDEX).unwrap(), format!("{line}\n"));
+    let names = b.names();
+    let copies: Vec<_> = names.iter().filter(|n| n.contains(CONFLICT_MARK)).collect();
+    assert_eq!(copies.len(), 1, "{names:?}");
+    assert!(copies[0].starts_with("MEMORY.deploy.sync-conflict-"));
+    assert_eq!(b.read(copies[0]).as_ref(), Some(&theirs.content));
+}
+
+#[test]
+fn a_tombstone_leaves_a_line_that_was_edited() {
+    let b = Fixture::new();
     b.write(TOPIC, "text\n");
-    assert_eq!(b.export(&mut cursor).export.rows.len(), 1);
-    std::fs::remove_dir_all(&b.memory).unwrap();
-    assert!(b.export(&mut cursor).export.rows.is_empty());
+    b.write("kept.md", "text\n");
+    b.write(INDEX, "- [Deploy](deploy.md) - old\n");
+    b.export(&mut None);
+    b.write(INDEX, "- [Deploy](deploy.md) - what only this line says\n");
+    let gone = |kind: &str, text: &str| AgentMemoryRow {
+        content: String::new(),
+        deleted: true,
+        ..row(kind, TOPIC, text, 5)
+    };
+
+    b.apply(&[
+        gone(TOPIC_KIND, "text\n"),
+        gone(INDEX_KIND, "- [Deploy](deploy.md) - old"),
+    ]);
+
+    assert_eq!(b.read(TOPIC), None);
+    assert!(b.read(INDEX).unwrap().contains("what only this line says"));
+}
+
+#[test]
+fn the_session_a_topic_came_from_stays_here() {
+    let b = Fixture::new();
+    let text = "---\nname: x\nmetadata:\n  type: project\n  originSessionId: 1-2-3\n---\noriginSessionId: text\n";
+    b.write(TOPIC, text);
+    let rows = b.export(&mut None).export.rows;
+    let sent = text.replace("  originSessionId: 1-2-3\n", "");
+    assert_eq!(rows[0].content, sent);
+    // What went out is what is here: the peer's next version replaces it.
+    let next = AgentMemoryRow {
+        parent_sha256: holds(&sent),
+        ..row(TOPIC_KIND, TOPIC, "next\n", 3)
+    };
+    assert_eq!(b.apply(&[next]), [landed(holds("next\n"), true)]);
 }
 
 #[test]
@@ -318,6 +470,7 @@ fn a_new_time_stamp_or_other_line_endings_are_no_new_version() {
 fn an_edit_saved_before_the_apply_is_never_overwritten() {
     let b = Fixture::new();
     b.write(TOPIC, "old\n");
+    b.write("other.md", "other\n");
     b.export(&mut None);
     b.write(TOPIC, "a session wrote this\n");
     let next = AgentMemoryRow {
@@ -527,11 +680,11 @@ fn index_lines_are_found_by_what_they_link() {
     }
     let index = "[A](a.md) and [B](b.md)\n- [A](a.md)\n- [A](a.md) again\nend";
     assert_eq!(
-        with_entry(index, "a.md", None),
+        without_entry(index, "a.md", |_| true),
         "[A](a.md) and [B](b.md)\nend"
     );
     assert_eq!(
-        with_entry(index, "a.md", Some("- [New](a.md)")),
+        with_entry(index, "a.md", "- [New](a.md)"),
         "[A](a.md) and [B](b.md)\n- [New](a.md)\n- [A](a.md) again\nend"
     );
 }

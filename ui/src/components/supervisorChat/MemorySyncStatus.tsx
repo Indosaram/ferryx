@@ -46,6 +46,7 @@ function absencesOf({ status, agentMemory = [] }: MemorySync): string[] {
 
 function identityProblem(error: string): string {
   const code = codeOf(error);
+  if (code === "CHECKOUT_AWAY") return COPY.checkoutAway;
   if (code === "UNSUPPORTED_PATH") return COPY.unknownFolder;
   if (code === "INDEX_OVER_CAP") return COPY.indexOverCap;
   if (code === "OTHER_CHECKOUT") return COPY.otherCheckout;
@@ -89,7 +90,8 @@ function linesOf({ status, agentMemory = [] }: MemorySync): IdentityLine[] {
     // Nothing of the group waits for a project only this computer has.
     const quiet = error !== undefined && codeOf(error) === "UNSUPPORTED_PATH" && !counted.has(key);
     const problems = [
-      ...(error ? [identityProblem(error)] : []),
+      // One problem a line.
+      ...(error?.split("\n").map(identityProblem) ?? []),
       ...(counts.conflicts ? [COPY.conflicts(counts.conflicts)] : []),
       ...(counts.refused ? [COPY.refused(counts.refused)] : []),
       ...(counts.withheld ? [COPY.withheld(counts.withheld)] : []),

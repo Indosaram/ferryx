@@ -47,6 +47,7 @@ export const MEMORY_SYNC_COPY = {
   unknownFolder: 'Not synced: its memory folder on this computer is not known',
   indexOverCap: 'MEMORY.md is too long: a session reads only its first 200 lines or 25 KB',
   otherCheckout: 'Another checkout of this project keeps its own memory, which does not sync',
+  checkoutAway: 'Waiting: the disk with this project is not connected',
   harnessTooOld: (harness: string) => `Update ${harness} to sync its memory.`,
   harnessMissing: (harness: string) => `${harness} is not installed on this computer.`,
   harnessWithoutMemory: (harness: string) => `${harness} keeps no memory on this computer.`,
