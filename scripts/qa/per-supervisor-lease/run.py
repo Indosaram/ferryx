@@ -30,6 +30,8 @@ from rig import Failed, NotRun, Rig, load_config, need  # noqa: E402
 KEY = "alpha-" + hashlib.sha256(b"github.com/psl-qa/alpha").hexdigest()[:8]
 WORK = "work"
 SYNC = 90
+# A file that is gone counts as deleted from the second look on.
+GONE = 240
 SLACK = {"a": ("xapp-psl-home", "xoxb-psl-home"), "b": ("xapp-psl-work", "xoxb-psl-work")}
 TELEGRAM = "7000000001:AAHpsl-qa-made-up-token-0000000000"
 
@@ -152,7 +154,7 @@ def arrives(rig, machine, harness, text, what, timeout=SYNC):
     return done["path"]
 
 
-def leaves(rig, machine, harness, text, what, timeout=SYNC):
+def leaves(rig, machine, harness, text, what, timeout=GONE):
     done = machine.wait(harness.folder + "/*.md", text, timeout, absent=True)
     rig.measured("%s on %s" % (what, machine.name), "%s after %s s" % ("gone" if done["ok"] else "STILL there", done["seconds"]))
     need(done["ok"], "%s is still on %s after %d s (%s); its sync says %s" % (what, machine.name, timeout, done["path"], sync_line(machine)))
@@ -191,8 +193,9 @@ def projects(snapshot):
     return [one["name"] for one in ((snapshot.get("snapshot") or {}).get("supervisor") or {}).get("projects", [])]
 
 
-def setup_project(machine, name):
-    return machine.cli("supervisor", "setup", "--owner", "psl", "--project", name, "--repo-identity", "github.com/psl-qa/" + name.lower(), "--host", "local", "--git-common-dir", machine.dir + "/home/code/alpha/.git", "--json")
+def setup_project(machine, name, checkout="alpha"):
+    machine.git("home", "init", "-q", "code/" + checkout)
+    return machine.cli("supervisor", "setup", "--owner", "psl", "--project", name, "--repo-identity", "github.com/psl-qa/" + name.lower(), "--host", "local", "--git-common-dir", "%s/home/code/%s/.git" % (machine.dir, checkout), "--json")
 
 
 def holder(machine, bot):
@@ -575,7 +578,9 @@ def steps(rig):
         try:
             def refused():
                 answer = a.ask({"type": "supervisorBots", "request": {"action": "forward", "supervisorId": WORK, "request": {"type": "supervisorSnapshot", "supervisorId": WORK}}})
-                return answer if answer["type"] == "error" or (answer.get("result") or {}).get("type") == "error" or "SUPERVISOR_HOLDER_UNREACHABLE" in json.dumps(answer) else None
+                # Until its lease runs out, the last read of work is answered with the error beside it.
+                view = ((((answer.get("result") or {}).get("snapshot") or {}).get("hub") or {}).get("holderView") or {}).get("error")
+                return answer if answer["type"] == "error" else view
 
             said, _ = rig.until("a is told that work is not reachable", refused, 200)
             rig.measured("answer", said)
@@ -584,7 +589,7 @@ def steps(rig):
             need(shown["_rc"] != 0 and shown.get("code") != "NOT_FOUND", "work still answers")
             need(role(a) == ("holder", True), "default stopped too: %s" % (role(a),))
             need(slack_ready(a), "the chat of default stopped too")
-            setup_project(a, "PSLALONE")
+            setup_project(a, "PSLALONE", "alone")
             rig.until("the lease of work ran out", lambda: holder(a, WORK) is None, 200)
             rig.measured("work as a lists it", a.bot(WORK))
             browse(rig, "work-down", {"default": "Runs on", WORK: "not running"})
@@ -680,6 +685,9 @@ def settle(rig, name, topic, texts, machines):
             seen[machine.name] = {"head": next((text for text in texts if text in head), head[-120:]), "copies": {path.rsplit("/", 1)[1]: next((text for text in texts if text in (machine.read(path) or "")), "?") for path in copies}}
         return seen
 
+    def agreed(seen):
+        return not any(one["copies"] for one in seen.values()) and len({one["head"] for one in seen.values()}) == 1
+
     rig.until("%s: a copy beside the note" % name, lambda: any(one["copies"] for one in view().values()), SYNC, every=3)
     settled_everywhere(rig, name, machines)
     seen = view()
@@ -697,11 +705,17 @@ def settle(rig, name, topic, texts, machines):
         for path in [path for where, path in copies if where is machine]:
             own[machine.name].drop(machine, path)
             rig.measured("%s: removed by hand, turn %d" % (name, turn), "%s on %s" % (path.rsplit("/", 1)[1], machine.name))
-        settled_everywhere(rig, name, machines)
+        # A removal counts from the second look on (one a minute), and the peers hear of it after that.
+        # Removing the copy of another machine before that would settle it twice, differently.
+        try:
+            rig.until("%s: every machine has one text and no copy" % name, lambda: agreed(view()), GONE, every=5)
+            break
+        except Failed as late:
+            rig.measured("%s: turn %d did not settle it" % (name, turn), str(late))
+    settled_everywhere(rig, name, machines)
     seen = view()
     rig.measured("%s: after removing the copies" % name, seen)
-    need(not any(one["copies"] for one in seen.values()), "%s: copies are left: %s" % (name, seen))
-    need(len({one["head"] for one in seen.values()}) == 1, "%s: the machines differ: %s" % (name, seen))
+    need(agreed(seen), "%s: it is not settled: %s" % (name, seen))
     counted = {machine.name: conflicts(machine, own[machine.name]) for machine in machines}
     need(not any(counted.values()), "%s: conflicts are still reported: %s" % (name, counted))
 

@@ -72,6 +72,7 @@ try {
         await page.locator(`[data-testid="supervisor-bot-switcher"][data-bot="${bot}"]`).first().waitFor({ state: "visible", timeout: WAIT });
         await page.waitForLoadState("networkidle").catch(() => undefined);
         const broken = page.getByText("Couldn't read the supervisor panel");
+        await page.getByText("Checking your computers").first().waitFor({ state: "hidden", timeout: WAIT });
         const readable = says.startsWith("Runs on");
         if (readable) await broken.first().waitFor({ state: "hidden", timeout: WAIT }).catch(() => undefined);
         await shot(`${bot}-opened`);

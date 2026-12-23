@@ -405,8 +405,21 @@ def files_with(base, marker):
     return sorted(found)
 
 
+def isolated(pid):
+    """Whether a process has a runtime folder of its own: another test's daemon, not the owner's."""
+    if WINDOWS:
+        return False
+    if os.path.isdir("/proc/self"):
+        try:
+            with open("/proc/%d/environ" % pid, "rb") as file:
+                return b"FERRYX_RUNTIME_DIR=" in file.read()
+        except OSError:
+            return False
+    return " FERRYX_RUNTIME_DIR=" in subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+
+
 def production(root):
-    """The Ferryx daemons and gateways of this host that are not this run's, by pid and start time."""
+    """The owner's Ferryx daemons and gateways on this host, by pid and start time."""
     ours = {proc["pid"] for proc in Procs(root).read().values()}
     if WINDOWS:
         out = powershell("Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'ferryx*' } | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }")
@@ -418,7 +431,7 @@ def production(root):
         if not pid.isdigit() or int(pid) in ours or root in command:
             continue
         program = command.split(" --", 1)[0]
-        if re.search(r"ferryx[^/\\]*(\.exe)?\"?$", program) and (" --daemon" in command or "ferryx-relay" in program):
+        if re.search(r"ferryx[^/\\]*(\.exe)?\"?$", program) and (" --daemon" in command or "ferryx-relay" in program) and not isolated(int(pid)):
             started = started_at(int(pid))
             if started:
                 daemons[pid] = {"started": started, "command": command[:160]}
