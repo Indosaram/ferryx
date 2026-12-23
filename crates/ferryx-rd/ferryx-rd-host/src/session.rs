@@ -47,13 +47,11 @@ use crate::display_mode::{DisplayModeError, DisplayModeRegistry, UnsupportedBack
 use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
-use crate::audio_stall::{AudioStall, StallAction};
+use crate::audio_stall;
 #[cfg(target_os = "linux")]
 use crate::capture_linux::{CaptureConfig as LinuxCaptureConfig, LinuxCapture};
 #[cfg(target_os = "macos")]
-use crate::capture_macos::{
-    CaptureConfig, CaptureEvent, CaptureFrame, CaptureOutputs, ScreenCapture,
-};
+use crate::capture_macos::{CaptureConfig, CaptureEvent, CaptureFrame, ScreenCapture};
 #[cfg(target_os = "windows")]
 use crate::capture_windows::{CaptureError, WindowsCapture};
 #[cfg(target_os = "linux")]
@@ -2111,6 +2109,22 @@ impl Drop for MacCaptureOwner {
     }
 }
 
+/// See [`audio_stall::run`]: one audio restart at a time in this process.
+#[cfg(target_os = "macos")]
+static MAC_AUDIO_RESTARTING: AtomicBool = AtomicBool::new(false);
+
+/// The capture that stands in for lost audio; dropping it stops it.
+#[cfg(target_os = "macos")]
+struct MacStandInCapture {
+    _capture: ScreenCapture,
+}
+
+// SAFETY: it moves from the thread that started it to the one that keeps it, and only one of them
+// ever has it. ScreenCaptureKit itself hands it over from its own queue when the start completes,
+// and stopping it is a message to the stream that may come from any thread.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacStandInCapture {}
+
 #[cfg(target_os = "macos")]
 impl MacMediaHandle {
     fn spawn(
@@ -2265,58 +2279,44 @@ impl MediaSource for MacMediaSource {
                 .name("ferryx-rd-host-macos-audio".into())
                 .spawn(move || {
                     let slot = Arc::new(MacAudioSlot::default());
-                    let mut stall = AudioStall::default();
-                    // The stream that took over the audio once the main one lost it.
-                    let mut replacement: Option<(ScreenCapture, CaptureOutputs)> = None;
-                    while !audio_state.is_cancelled()
-                        && !audio_stopped.load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        match stall.poll(Instant::now()) {
-                            StallAction::Wait => {}
-                            StallAction::Restart(attempt) => {
-                                warn!(attempt, "host audio capture stopped; restarting it");
-                                replacement = None;
-                                match ScreenCapture::start_audio_cancellable(
-                                    config.display_id,
-                                    &audio_stopped,
-                                    // Starting waits for a coreaudiod that is still coming up.
-                                    Instant::now() + Duration::from_secs(10),
-                                ) {
-                                    Ok(started) => replacement = Some(started),
-                                    Err(error) => warn!(%error, "host audio restart failed"),
-                                }
-                                stall.attempted(Instant::now());
-                            }
-                            StallAction::GiveUp => {
-                                warn!("host audio did not come back; the session goes on silent")
-                            }
-                        }
-                        let audio = match &replacement {
-                            Some((_, outputs)) => &outputs.audio,
-                            None => &capture_rx.audio,
-                        };
-                        match audio.recv_timeout(stall.poll_interval()) {
-                            Ok(CaptureEvent::Audio {
+                    let restart_stop = Arc::clone(&audio_stopped);
+                    audio_stall::run(
+                        &capture_rx.audio,
+                        &MAC_AUDIO_RESTARTING,
+                        Instant::now,
+                        || {
+                            audio_state.is_cancelled()
+                                || audio_stopped.load(std::sync::atomic::Ordering::Acquire)
+                        },
+                        move || {
+                            let (capture, outputs) = ScreenCapture::start_audio_cancellable(
+                                config.display_id,
+                                &restart_stop,
+                                // Starting waits for a coreaudiod that is still coming up.
+                                Instant::now() + Duration::from_secs(10),
+                            )?;
+                            let capture = MacStandInCapture { _capture: capture };
+                            Ok::<_, crate::capture_macos::CaptureError>((capture, outputs.audio))
+                        },
+                        |event| {
+                            // The capture callback puts nothing else into the audio queue.
+                            let CaptureEvent::Audio {
                                 pcm_f32_le,
                                 captured_at,
-                            }) => {
-                                if stall.on_audio(Instant::now()) {
-                                    info!("host audio capture is back");
-                                }
-                                if !audio_ready.load(std::sync::atomic::Ordering::Acquire) {
-                                    continue;
-                                }
-                                slot.publish(captured_at, pcm_f32_le, Instant::now());
-                                match audio_sender.try_send(MediaEvent::MacAudio(Arc::clone(&slot)))
-                                {
-                                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                                    Err(mpsc::TrySendError::Disconnected(_)) => break,
-                                }
+                            } = event
+                            else {
+                                return true;
+                            };
+                            if !audio_ready.load(std::sync::atomic::Ordering::Acquire) {
+                                return true;
                             }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) | Ok(_) => {}
-                        }
-                    }
+                            slot.publish(captured_at, pcm_f32_le, Instant::now());
+                            !matches!(
+                                audio_sender.try_send(MediaEvent::MacAudio(Arc::clone(&slot))),
+                                Err(mpsc::TrySendError::Disconnected(_))
+                            )
+                        },
+                    );
                 })?;
             let mut awaiting_keyframe = true;
             let deadline = Instant::now() + Duration::from_secs(15);
