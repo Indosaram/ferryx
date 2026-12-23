@@ -61,7 +61,10 @@ struct RegistryState {
 }
 
 fn expire_early_stops_locked(state: &mut RegistryState) {
-    while state.early_stops.front().is_some_and(|(_, at)| at.elapsed() >= EARLY_STOP_TTL)
+    while state
+        .early_stops
+        .front()
+        .is_some_and(|(_, at)| at.elapsed() >= EARLY_STOP_TTL)
         || state.early_stops.len() > MAX_EARLY_STOPS
     {
         state.early_stops.pop_front();
@@ -206,7 +209,11 @@ impl TurnCancellationRegistry {
         };
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         expire_early_stops_locked(&mut state);
-        if let Some(index) = state.early_stops.iter().position(|(stopped, _)| *stopped == key) {
+        if let Some(index) = state
+            .early_stops
+            .iter()
+            .position(|(stopped, _)| *stopped == key)
+        {
             state.early_stops.remove(index);
             entry.lifecycle = TurnLifecycle::Cancelling;
             flag.store(true, Ordering::SeqCst);
