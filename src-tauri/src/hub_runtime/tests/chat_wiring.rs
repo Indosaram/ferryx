@@ -44,6 +44,12 @@ fn in_child_with(name: &str, vars: &[(&str, &str)]) -> bool {
         .env("DISCORD_BOT_TOKEN", DISCORD)
         .env("FERRYX_HUB_DISCORD", "1")
         .env(WIRING_CHILD, "1");
+    // Cargo's loader path for the build's dynamic libraries (libghostty-vt) survives the clearing.
+    for key in ["DYLD_FALLBACK_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"] {
+        if let Some(value) = std::env::var_os(key) {
+            child.env(key, value);
+        }
+    }
     for (key, value) in vars {
         if value.is_empty() {
             child.env_remove(key);
