@@ -109,7 +109,9 @@ pub(crate) fn note_lane_keystrokes(session_id: &str, now_ms: u64) {
     let pool = hub.pool.clone();
     let session_id = session_id.to_owned();
     ferryx_hub::running_bot::spawn(async move {
-        if let Err(error) = record_human_keystrokes(&pool, &KEYSTROKE_BURSTS, &session_id, now_ms).await {
+        if let Err(error) =
+            record_human_keystrokes(&pool, &KEYSTROKE_BURSTS, &session_id, now_ms).await
+        {
             tracing::warn!(%error, session_id = %session_id, "a human typing turn was not recorded");
         }
     });

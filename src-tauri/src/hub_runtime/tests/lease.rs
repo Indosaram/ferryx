@@ -1641,10 +1641,16 @@ async fn switch_hosted_bot_in_replaces_bot_without_touching_daemon_or_reopening_
 
     // Unhost parks without calling open and keeps hub_parked() false so ensure_open stays inert.
     let opened_unhost = Arc::clone(&opened);
-    switch_hosted_bot_in(home.path(), Arc::clone(&server), None, None, move |_, cfg| {
-        opened_unhost.lock().unwrap().push(cfg.database_path);
-        async { Ok(()) }
-    })
+    switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        None,
+        None,
+        move |_, cfg| {
+            opened_unhost.lock().unwrap().push(cfg.database_path);
+            async { Ok(()) }
+        },
+    )
     .await
     .expect("unhost");
 
@@ -1688,10 +1694,16 @@ async fn switch_hosted_bot_in_refuses_an_invalid_bot_config_and_keeps_the_old_bo
     std::fs::write(ops_home.join("config.json"), "{not json").unwrap();
     let opened = Arc::new(AtomicBool::new(false));
     let opened_ops = Arc::clone(&opened);
-    let refused = switch_hosted_bot_in(home.path(), Arc::clone(&server), None, Some(ops), move |_, _| {
-        opened_ops.store(true, Ordering::SeqCst);
-        async { Ok(()) }
-    })
+    let refused = switch_hosted_bot_in(
+        home.path(),
+        Arc::clone(&server),
+        None,
+        Some(ops),
+        move |_, _| {
+            opened_ops.store(true, Ordering::SeqCst);
+            async { Ok(()) }
+        },
+    )
     .await;
 
     assert!(refused.is_err());

@@ -143,7 +143,9 @@ pub async fn snapshot_all(
         let mut set = tokio::task::JoinSet::new();
         for (index, host) in hosts.iter().enumerate() {
             let host = host.clone();
-            set.spawn(crate::running_bot::carry(async move { (index, snapshot_remote(&host, TEXT_LIMIT).await) }));
+            set.spawn(crate::running_bot::carry(async move {
+                (index, snapshot_remote(&host, TEXT_LIMIT).await)
+            }));
         }
         let mut results: Vec<Option<Result<MachineSnapshot, String>>> = vec![None; hosts.len()];
         while let Some(joined) = set.join_next().await {

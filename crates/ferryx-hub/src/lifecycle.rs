@@ -250,7 +250,8 @@ pub async fn serve_native_socket_with_retry(
     let mut attempts = 0_u32;
     loop {
         let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        match crate::schedule::serve_native_socket(path.clone(), pool.clone(), runs, stop_rx).await {
+        match crate::schedule::serve_native_socket(path.clone(), pool.clone(), runs, stop_rx).await
+        {
             Ok(()) => return,
             Err(error) => {
                 if attempts == 0 {

@@ -52,7 +52,11 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         let bot = SupervisorId::parse(name).unwrap();
         let bot_home = supervisor_home_in(&home, &bot);
         std::fs::create_dir_all(&bot_home).unwrap();
-        std::fs::write(bot_home.join("env"), format!("SLACK_HOME_CHANNEL=of-{name}\n")).unwrap();
+        std::fs::write(
+            bot_home.join("env"),
+            format!("SLACK_HOME_CHANNEL=of-{name}\n"),
+        )
+        .unwrap();
         bot
     });
     let payload = serde_json::json!({
@@ -64,11 +68,13 @@ fn a_run_now_ends_at_the_switch_and_never_starts_its_model_step_as_the_next_bot(
         let mut started = BufReader::new(open_fifo(&started));
         set_active_bot(bots[0].clone());
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json) VALUES('job','every 1d',?)")
-            .bind(payload.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json) VALUES('job','every 1d',?)",
+        )
+        .bind(payload.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
         let runs: &'static Runs = Box::leak(Box::default());
         let socket = home.join("run.sock");
         let (_stop, stopped) = tokio::sync::watch::channel(false);

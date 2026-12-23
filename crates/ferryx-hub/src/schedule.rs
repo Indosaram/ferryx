@@ -4065,7 +4065,12 @@ mod tests {
         let path = dir.join("run.sock");
         let (tx, rx) = tokio::sync::watch::channel(false);
         drop(tx);
-        let server = tokio::spawn(serve_native_socket(path.clone(), pool, Box::leak(Box::default()), rx));
+        let server = tokio::spawn(serve_native_socket(
+            path.clone(),
+            pool,
+            Box::leak(Box::default()),
+            rx,
+        ));
         let finished = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
         assert!(
             matches!(finished, Ok(Ok(Ok(())))),
@@ -4081,7 +4086,12 @@ mod tests {
         let dir = crate::test_dirs::ShortDir::new("cron-stop");
         let path = dir.join("run.sock");
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let server = tokio::spawn(serve_native_socket(path.clone(), pool, Box::leak(Box::default()), rx));
+        let server = tokio::spawn(serve_native_socket(
+            path.clone(),
+            pool,
+            Box::leak(Box::default()),
+            rx,
+        ));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !path.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;

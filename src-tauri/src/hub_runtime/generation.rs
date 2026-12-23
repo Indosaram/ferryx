@@ -1248,7 +1248,11 @@ pub(super) async fn spawn_generation(
 /// supervisor switch stamps it ([`ferryx_hub::supervisor::settings::current_owner_home`]); it
 /// reads the hub env file, so off the async runtime threads.
 async fn assistant_owner_home() -> Option<String> {
-    match ferryx_hub::running_bot::spawn_blocking(ferryx_hub::supervisor::settings::current_owner_home).await {
+    match ferryx_hub::running_bot::spawn_blocking(
+        ferryx_hub::supervisor::settings::current_owner_home,
+    )
+    .await
+    {
         Ok(home) => home,
         Err(error) => {
             tracing::warn!(%error, "the owner home was not read; the project assistant stays off");

@@ -502,8 +502,10 @@ impl Inner {
                 // for an engine that sends `correct`.
                 let profile = self.profile.clone();
                 let advertised = info.capabilities.clone();
-                match crate::running_bot::spawn_blocking(move || profile.write_instructions(&advertised))
-                    .await
+                match crate::running_bot::spawn_blocking(move || {
+                    profile.write_instructions(&advertised)
+                })
+                .await
                 {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {

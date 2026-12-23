@@ -280,7 +280,11 @@ async fn a_switch_ends_and_records_a_running_cron_job() {
     leased.create("home").await;
     leased.create("work").await;
     leased.host("home").await.unwrap();
-    let database = leased.machine.home.path().join(".ferryx/hubs/home/hub.sqlite");
+    let database = leased
+        .machine
+        .home
+        .path()
+        .join(".ferryx/hubs/home/hub.sqlite");
     rusqlite::Connection::open(&database)
         .unwrap()
         .execute(
@@ -299,9 +303,11 @@ async fn a_switch_ends_and_records_a_running_cron_job() {
     within("the run ends", dropped).await.unwrap_err();
     let row: (String, Option<String>) = rusqlite::Connection::open(&database)
         .unwrap()
-        .query_row("SELECT status, error FROM cron_runs WHERE id = 'r'", [], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
+        .query_row(
+            "SELECT status, error FROM cron_runs WHERE id = 'r'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .unwrap();
     assert_eq!(row.0, "failed");
     assert_eq!(

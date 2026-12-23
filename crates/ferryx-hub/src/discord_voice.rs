@@ -601,7 +601,9 @@ mod tests {
     /// A call whose driver never lets go of its lock does not hold up the hub that closes.
     #[tokio::test(start_paused = true)]
     async fn a_stuck_driver_does_not_hold_up_the_end_of_the_calls() {
-        let driver = Arc::new(Mutex::new(songbird::Driver::new(songbird::Config::default())));
+        let driver = Arc::new(Mutex::new(songbird::Driver::new(
+            songbird::Config::default(),
+        )));
         let _stuck = driver.lock().await;
         let (stop, stopped) = watch::channel(false);
         let call = LiveCall {

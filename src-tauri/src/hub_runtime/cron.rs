@@ -656,9 +656,12 @@ pub(super) async fn run_pass(
             match ferryx_hub::schedule::execute_claimed_now(&pool, job).await {
                 Ok(Some(item)) => {
                     let error = post_cron_delivery(&item).await;
-                    if let Err(error) =
-                        ferryx_hub::schedule::remember_delivery(&pool, &item.job_id, error.as_deref())
-                            .await
+                    if let Err(error) = ferryx_hub::schedule::remember_delivery(
+                        &pool,
+                        &item.job_id,
+                        error.as_deref(),
+                    )
+                    .await
                     {
                         tracing::warn!(%error, job_id = %item.job_id, "cron delivery was not recorded");
                     }

@@ -6,7 +6,11 @@ use std::path::Path;
 
 /// Bare spawns outside tests, as (file, text of the line, why it may stay).
 const EXCEPTIONS: &[(&str, &str, &str)] = &[
-    ("running_bot.rs", "tokio::spawn(carry(future))", "the helper"),
+    (
+        "running_bot.rs",
+        "tokio::spawn(carry(future))",
+        "the helper",
+    ),
     (
         "running_bot.rs",
         "tokio::task::spawn_blocking(carry_blocking(work))",
@@ -116,7 +120,10 @@ fn every_spawn_of_the_hub_keeps_its_bot() {
         "use crate::running_bot::spawn, or give a reason in EXCEPTIONS:\n{}",
         bare.join("\n")
     );
-    assert!(used.iter().all(|used| *used), "an exception is gone: {used:?}");
+    assert!(
+        used.iter().all(|used| *used),
+        "an exception is gone: {used:?}"
+    );
 }
 
 #[test]

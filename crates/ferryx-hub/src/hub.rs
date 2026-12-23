@@ -268,13 +268,14 @@ impl Hub {
         let message_count = observation.message_count;
         crate::running_bot::spawn(async move {
             // The switch is read fresh from the hub env file, so it is read off the runtime.
-            let config = match crate::running_bot::spawn_blocking(|| SummaryConfig::from_env(None)).await {
-                Ok(config) => config,
-                Err(error) => {
-                    tracing::warn!(%error, "session summary settings were not read");
-                    return;
-                }
-            };
+            let config =
+                match crate::running_bot::spawn_blocking(|| SummaryConfig::from_env(None)).await {
+                    Ok(config) => config,
+                    Err(error) => {
+                        tracing::warn!(%error, "session summary settings were not read");
+                        return;
+                    }
+                };
             if !config.enabled {
                 return;
             }

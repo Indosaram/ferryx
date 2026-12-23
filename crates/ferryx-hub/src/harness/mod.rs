@@ -384,7 +384,9 @@ impl Drop for TurnImageDir {
         let dir = std::mem::take(&mut self.dir);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(crate::running_bot::carry_blocking(move || remove_image_dir(&dir)));
+                runtime.spawn_blocking(crate::running_bot::carry_blocking(move || {
+                    remove_image_dir(&dir)
+                }));
             }
             Err(_) => remove_image_dir(&dir),
         }

@@ -1005,7 +1005,9 @@ async fn run_collectors<F, Fut, I, IFut, M, MFut>(
     }));
     let timer_events = events.clone();
     let timer_shutdown = shutdown_rx.clone();
-    children.spawn(crate::running_bot::carry(async move { run_source_timers(timer_events, timer_shutdown).await }));
+    children.spawn(crate::running_bot::carry(async move {
+        run_source_timers(timer_events, timer_shutdown).await
+    }));
     let imsg_pool = pool.clone();
     let imsg_events = events.clone();
     let imsg_shutdown = shutdown_rx.clone();

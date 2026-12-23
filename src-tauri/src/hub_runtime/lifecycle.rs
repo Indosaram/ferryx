@@ -863,7 +863,9 @@ where
     if let Some(expected) = expected.filter(|bot| hosted_state().bot() != Some(bot)) {
         return Err(RequestFailure::new(
             super::SUPERVISOR_NOT_HOSTED,
-            format!("this machine no longer hosts supervisor bot '{expected}'; nothing was stopped"),
+            format!(
+                "this machine no longer hosts supervisor bot '{expected}'; nothing was stopped"
+            ),
         ));
     }
     // The new bot's config is loaded before anything changes: a bad one refuses the switch and
