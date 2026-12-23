@@ -343,4 +343,15 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(panel).toHaveAttribute("data-variant", "wide");
     expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-9");
   });
+
+  it("never shows a relay's 'unknown host' text, on the phone or the wide panel", () => {
+    const state = { kind: "error", message: "HTTP 400: unknown host: foo" } as const;
+    const { unmount } = renderHome({ state });
+    const phone = screen.getByTestId("phone-panel-error");
+    expect(phone).toHaveTextContent("This computer is no longer connected to your account.");
+    expect(phone.textContent).not.toMatch(/HTTP|unknown host/i);
+    unmount();
+    render(<WidePanel state={state} now={NOW} actions={actionsMock()} />);
+    expect(screen.getByTestId("wide-panel-status").textContent).not.toMatch(/HTTP|unknown host/i);
+  });
 });

@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
-import { useChatDensity } from "./ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import type { ReferencePart, ReferencePayloadRef, ReferenceTaskResult, ReferenceTurnMeta } from "./referenceTypes";
 
 export interface ReferenceWorkMember {
@@ -289,6 +289,47 @@ export function referenceTurnUsageText(meta: ReferenceTurnMeta | null | undefine
   return bits.length === 0 ? null : bits.join(" · ");
 }
 
+export interface ReferenceTokenSummary {
+  readonly totalTokens: number;
+  readonly compactLabel: string;
+  readonly detailLabel: string;
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}M tok`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, "")}k tok`;
+  return `${tokens} tok`;
+}
+
+/**
+ * Latest recorded token usage from transcript metadata (`ReferenceTurnMeta.usage`).
+ * Returns null when no turn recorded positive token counts; never guesses a context window.
+ */
+export function latestReferenceTokenUsage(
+  turns: readonly { readonly referenceMeta?: ReferenceTurnMeta | null }[],
+): ReferenceTokenSummary | null {
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const meta = turns[index]?.referenceMeta;
+    const usage = meta?.usage;
+    if (!meta || !usage) continue;
+    const input = typeof usage.inputTokens === "number" && usage.inputTokens > 0 ? usage.inputTokens : 0;
+    const output = typeof usage.outputTokens === "number" && usage.outputTokens > 0 ? usage.outputTokens : 0;
+    const cacheRead =
+      typeof usage.cacheReadTokens === "number" && usage.cacheReadTokens > 0 ? usage.cacheReadTokens : 0;
+    const cacheWrite =
+      typeof usage.cacheWriteTokens === "number" && usage.cacheWriteTokens > 0 ? usage.cacheWriteTokens : 0;
+    const totalTokens = input + output + cacheRead + cacheWrite;
+    if (totalTokens <= 0) continue;
+    const detailLabel = referenceTurnUsageText(meta) ?? `${totalTokens} tokens`;
+    return {
+      totalTokens,
+      compactLabel: formatCompactTokens(totalTokens),
+      detailLabel,
+    };
+  }
+  return null;
+}
+
 export function ReferenceStatusBadge({ status }: { status: string }) {
   return (
     <span
@@ -338,7 +379,7 @@ export function ReferenceWorkGroup({
   status?: string | null;
   children: React.ReactNode;
 }) {
-  const density = useChatDensity();
+  const dc = chatDensityClasses(useChatDensity());
   const [expanded, setExpanded] = useState(() => running || !completed);
   const wasRunning = useRef(running);
   const bodyId = `${useId()}-work-group`;
@@ -362,7 +403,7 @@ export function ReferenceWorkGroup({
         onClick={() => setExpanded((prev) => !prev)}
         className={cn(
           "flex w-full items-center gap-2 px-0 text-left text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          density === "desktop" ? "min-h-8 py-1 text-[13px]" : "min-h-11 py-1 text-sm",
+          dc.workGroupToggle,
         )}
       >
         <ChevronRight
@@ -397,7 +438,7 @@ export function ReferenceWorkGroup({
         id={bodyId}
         hidden={!expanded}
         data-testid="reference-work-group-body"
-        className={cn("flex flex-col", density === "desktop" ? "gap-0.5" : "gap-1")}
+        className={cn("flex flex-col", dc.workGroupBody)}
       >
         {children}
       </div>

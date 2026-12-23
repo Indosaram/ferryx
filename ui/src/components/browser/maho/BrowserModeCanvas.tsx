@@ -32,20 +32,26 @@ import { ArrowLeftRight, CircleAlert, Columns2, GripVertical, RefreshCw, Search,
 
 import {
   browserStore,
+  selectFocusedBrowserId,
+  selectSplitCandidate,
+  selectSplitSecondaryId,
   useBrowserStore,
   type BrowserStore,
   type BrowserStoreState,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
 import { browserErrorText } from "../../../lib/browserErrorText";
+import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
-import type { BrowserReloadOptions } from "../../../lib/browserTauri";
+import { onBrowserPageFocused, type BrowserReloadOptions } from "../../../lib/browserTauri";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import { NativeTerminalVisibilityProvider } from "../../../lib/nativeTerminalVisibility";
 import type { BrowserTab } from "../../../lib/types";
 import { BrowserPane } from "../../BrowserPane";
 import { MahoContentsHeader, MAHO_SEARCH_PLACEHOLDER } from "./MahoContentsHeader";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
 import "./maho.css";
+import "./maho-split.css";
 
 /** Divider limits: neither pane may shrink below a quarter of the canvas. */
 export const MIN_SPLIT_RATIO = 0.25;
@@ -96,6 +102,8 @@ export function storeSplitRatio(ratio: number, storage: Storage | null = default
 
 /** The pane model `BrowserPane` expects, derived from the store's tab record. */
 export function toBrowserPaneTab(tab: BrowserStoreTab): BrowserTab {
+  const isPrivate = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
+  const profileId = isPrivate ? PRIVATE_BROWSER_PROFILE.id : tab.profileId;
   const pane: BrowserTab = {
     kind: "browser",
     id: tab.browserId,
@@ -103,8 +111,14 @@ export function toBrowserPaneTab(tab: BrowserStoreTab): BrowserTab {
     browserId: tab.browserId,
     url: tab.url,
     title: tab.title || null,
+    ...(typeof tab.loading === "boolean" ? { loading: tab.loading } : {}),
+    ...(typeof tab.canGoBack === "boolean" ? { canGoBack: tab.canGoBack } : {}),
+    ...(typeof tab.canGoForward === "boolean" ? { canGoForward: tab.canGoForward } : {}),
+    ...(profileId ? { profileId } : {}),
+    ...(tab.worktreeTag?.worktreePath ? { worktreePath: tab.worktreeTag.worktreePath } : {}),
+    ...(tab.worktreeTag?.label ? { worktreeLabel: tab.worktreeTag.label } : {}),
+    ...(tab.engine ? { engine: tab.engine } : {}),
   };
-  if (tab.engine) pane.engine = tab.engine;
   return pane;
 }
 
@@ -185,7 +199,6 @@ export function BrowserModeCanvas({
     [scheme, spaceColor],
   );
 
-  const [secondaryBrowserId, setSecondaryBrowserId] = useState<string | null>(null);
   const [ratio, setRatio] = useState<number>(() => readStoredSplitRatio());
   const splitRowRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
@@ -194,30 +207,62 @@ export function BrowserModeCanvas({
   // split and could take the pointer from the drag.
   const [dividerDragging, setDividerDragging] = useState(false);
 
+  const secondaryBrowserId = selectSplitSecondaryId(state, targetSpaceId);
+  const focusedBrowserId = selectFocusedBrowserId(state, targetSpaceId);
   const secondaryTab = secondaryBrowserId ? state.tabs[secondaryBrowserId] ?? null : null;
   const secondaryPane = secondaryTab && secondaryTab.spaceId === targetSpaceId && secondaryTab.browserId !== activeTab?.browserId
     ? secondaryTab
     : null;
 
-  // A closed or moved secondary tab (or the active tab taking its place) collapses the split:
-  // a pane pointing at a tab that is gone would claim a surface nothing renders.
+  const visibleSplitRef = useRef<{ primaryId: string; secondaryId: string } | null>(null);
+  visibleSplitRef.current =
+    active && activeTab && secondaryPane
+      ? { primaryId: activeTab.browserId, secondaryId: secondaryPane.browserId }
+      : null;
+
+  // Native page clicks/focuses do not pass through the React pane wrapper, so mirror native
+  // `browser_page_focused` into the visible 2-pane split without touching unrelated or mini tabs.
   useEffect(() => {
-    if (secondaryBrowserId === null) return;
-    if (!secondaryPane) setSecondaryBrowserId(null);
-  }, [secondaryBrowserId, secondaryPane]);
+    if (!active) return;
+    let cancelled = false;
+    let unlisten: UnlistenFn | null = null;
+    void onBrowserPageFocused((payload) => {
+      if (cancelled) return;
+      const split = visibleSplitRef.current;
+      if (!split) return;
+      if (payload.browserId !== split.primaryId && payload.browserId !== split.secondaryId) {
+        return;
+      }
+      store.focusSplitPane(payload.browserId);
+    }).then(
+      (dispose) => {
+        if (cancelled) {
+          dispose();
+        } else {
+          unlisten = dispose;
+        }
+      },
+      (error: unknown) => console.warn("[browser] split focus updates could not start", error),
+    );
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [active, store]);
 
   // Closing the active tab leaves the Space without one; claim the next most-recently-used tab
   // instead of leaving the canvas blank. An empty Space is handled by the empty state below.
   useEffect(() => {
     if (!active || activeTab) return;
-    const next = mruTabs[0];
+    // The mini page is on its own card; it must not be mounted here as well.
+    const next = mruTabs.find((tab) => tab.browserId !== state.miniBrowserId);
     if (!next) return;
     store.touch(next.browserId);
-  }, [active, activeTab, mruTabs, store]);
+  }, [active, activeTab, mruTabs, state.miniBrowserId, store]);
 
   const splitCandidate = useMemo(
-    () => mruTabs.find((tab) => tab.browserId !== activeTab?.browserId && tab.browserId !== secondaryBrowserId) ?? null,
-    [mruTabs, activeTab, secondaryBrowserId],
+    () => selectSplitCandidate(state, targetSpaceId),
+    [state, targetSpaceId],
   );
 
   const applyRatio = useCallback((next: number) => {
@@ -263,14 +308,15 @@ export function BrowserModeCanvas({
   };
 
   const startSplit = () => {
-    if (!splitCandidate) return;
-    setSecondaryBrowserId(splitCandidate.browserId);
+    store.openSplit(targetSpaceId);
   };
 
   const swapPanes = () => {
-    if (!secondaryPane || !activeTab) return;
-    setSecondaryBrowserId(activeTab.browserId);
-    store.touch(secondaryPane.browserId);
+    store.swapSplit(targetSpaceId);
+  };
+
+  const closeSplit = () => {
+    store.closeSplit(targetSpaceId);
   };
 
   const banner = bannerSlot ? (
@@ -295,7 +341,8 @@ export function BrowserModeCanvas({
     );
   }
 
-  if (!activeTab && spaceTabs.length === 0) {
+  // The mini page has its own card, so a Space holding only that one is empty here too.
+  if (!activeTab && spaceTabs.every((tab) => tab.browserId === state.miniBrowserId)) {
     return (
       <section
         data-testid="browser-mode-canvas"
@@ -340,7 +387,29 @@ export function BrowserModeCanvas({
   const paneStyle = (index: number): CSSProperties =>
     panes.length === 1 || index > 0
       ? { flex: "1 1 0%" }
-      : { flex: `0 0 ${(ratio * 100).toFixed(4)}%` };
+      : { flex: `0 0 calc((100% - var(--maho-rail-inset-right, 6px)) * ${ratio.toFixed(4)})` };
+
+  const divider = panes.length === 2 ? (
+    <div
+      key="split-divider"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize split"
+      aria-valuemin={Math.round(MIN_SPLIT_RATIO * 100)}
+      aria-valuemax={Math.round(MAX_SPLIT_RATIO * 100)}
+      aria-valuenow={Math.round(ratio * 100)}
+      tabIndex={0}
+      data-testid="browser-canvas-divider"
+      className="maho-canvas__divider group"
+      onPointerDown={handleDividerPointerDown}
+      onPointerMove={handleDividerPointerMove}
+      onPointerUp={endDividerDrag}
+      onPointerCancel={endDividerDrag}
+      onKeyDown={handleDividerKeyDown}
+    >
+      <GripVertical className="size-3 opacity-0 group-hover:opacity-100" aria-hidden="true" />
+    </div>
+  ) : null;
 
   return (
     <section
@@ -355,124 +424,116 @@ export function BrowserModeCanvas({
     >
       {banner}
       <div className="flex min-h-0 flex-1">
-        <div ref={splitRowRef} className="flex min-h-0 min-w-0 flex-1" data-testid="browser-canvas-panes">
-          {panes.map((pane, index) => (
-            <div
-              // Keyed by the browser it draws, never by the pane slot: swapping the panes then
-              // moves two mounted `BrowserPane`s instead of unmounting both, and an unmount
-              // would release (hide) the surfaces the swap is supposed to keep on screen.
-              key={pane.tab.browserId}
-              data-testid="browser-canvas-pane"
-              data-role={pane.role}
-              data-browser-id={pane.tab.browserId}
-              data-engine={pane.tab.engine ?? "system"}
-              data-visible="true"
-              className="flex h-full min-h-0 min-w-0 flex-col"
-              style={paneStyle(index)}
-            >
-              <MahoContentsHeader
-                tab={pane.tab}
-                active={pane.role === "primary"}
-                onBack={() => onBack?.(pane.tab.browserId)}
-                onForward={() => onForward?.(pane.tab.browserId)}
-                onReload={() => onReload?.(pane.tab.browserId)}
-                onOpenAddress={() => onOpenAddress?.(pane.tab.browserId)}
-                onCopyUrl={onCopyUrl}
-                trailing={
-                  pane.role === "primary"
-                    ? (
-                      <>
+        <div
+          ref={splitRowRef}
+          className="maho-canvas__panes"
+          data-testid="browser-canvas-panes"
+        >
+          {panes.flatMap((pane, index) => {
+            const isFocused = pane.tab.browserId === focusedBrowserId;
+            const paneElement = (
+              <div
+                // Keyed by the browser it draws, never by the pane slot: swapping the panes then
+                // moves two mounted `BrowserPane`s instead of unmounting both, and an unmount
+                // would release (hide) the surfaces the swap is supposed to keep on screen.
+                key={pane.tab.browserId}
+                data-testid="browser-canvas-pane"
+                data-role={pane.role}
+                data-browser-id={pane.tab.browserId}
+                data-focused={isFocused ? "true" : "false"}
+                data-engine={pane.tab.engine ?? "system"}
+                data-visible="true"
+                className="maho-canvas__pane"
+                style={paneStyle(index)}
+                onPointerDownCapture={() => store.focusSplitPane(pane.tab.browserId)}
+                onFocusCapture={() => store.focusSplitPane(pane.tab.browserId)}
+              >
+                <MahoContentsHeader
+                  tab={pane.tab}
+                  active={isFocused}
+                  onActivate={() => store.focusSplitPane(pane.tab.browserId)}
+                  onBack={() => onBack?.(pane.tab.browserId)}
+                  onForward={() => onForward?.(pane.tab.browserId)}
+                  onReload={() => onReload?.(pane.tab.browserId)}
+                  onOpenAddress={() => onOpenAddress?.(pane.tab.browserId)}
+                  onCopyUrl={onCopyUrl}
+                  trailing={
+                    pane.role === "primary"
+                      ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={startSplit}
+                            disabled={Boolean(secondaryPane) || !splitCandidate}
+                            aria-label="Split view"
+                            title={secondaryPane || splitCandidate ? "Split view" : "Open another tab to split"}
+                            aria-pressed={secondaryPane ? "true" : "false"}
+                            className="maho-contents-header__button"
+                          >
+                            <Columns2 aria-hidden="true" />
+                          </button>
+                          {secondaryPane ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={swapPanes}
+                                aria-label="Swap split panes"
+                                title="Swap panes"
+                                className="maho-contents-header__button"
+                              >
+                                <ArrowLeftRight aria-hidden="true" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={closeSplit}
+                                aria-label="Close split pane"
+                                title="Close split pane"
+                                className="maho-contents-header__button"
+                              >
+                                <X aria-hidden="true" />
+                              </button>
+                            </>
+                          ) : null}
+                        </>
+                      )
+                      : null
+                  }
+                />
+                <div className="maho-canvas__page">
+                  {pane.tab.hydrationError ? (
+                    // No live session backs this tab, so a mounted BrowserPane would claim a surface
+                    // nothing draws; offer the same recreate a click on its row performs instead.
+                    <div className="maho-canvas__empty" role="alert" data-testid="browser-canvas-session-error" data-error-code={pane.tab.hydrationError}>
+                      <div className="maho-canvas__session-error">
+                        <CircleAlert aria-hidden="true" />
+                        <span>{browserErrorText(pane.tab.hydrationError)}</span>
                         <button
                           type="button"
-                          onClick={startSplit}
-                          disabled={!splitCandidate}
-                          aria-label="Split view"
-                          title={splitCandidate ? "Split view" : "Open another tab to split"}
-                          aria-pressed={secondaryPane ? "true" : "false"}
-                          className="maho-contents-header__button"
+                          className="maho-search-pill"
+                          onClick={() => onRetrySession?.(pane.tab.browserId)}
                         >
-                          <Columns2 aria-hidden="true" />
+                          <RefreshCw aria-hidden="true" />
+                          <span>Reopen tab</span>
                         </button>
-                        {secondaryPane ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={swapPanes}
-                              aria-label="Swap split panes"
-                              title="Swap panes"
-                              className="maho-contents-header__button"
-                            >
-                              <ArrowLeftRight aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setSecondaryBrowserId(null)}
-                              aria-label="Close split pane"
-                              title="Close split pane"
-                              className="maho-contents-header__button"
-                            >
-                              <X aria-hidden="true" />
-                            </button>
-                          </>
-                        ) : null}
-                      </>
-                    )
-                    : null
-                }
-              />
-              <div className="maho-canvas__page">
-                {pane.tab.hydrationError ? (
-                  // No live session backs this tab, so a mounted BrowserPane would claim a surface
-                  // nothing draws; offer the same recreate a click on its row performs instead.
-                  <div className="maho-canvas__empty" role="alert" data-testid="browser-canvas-session-error" data-error-code={pane.tab.hydrationError}>
-                    <div className="maho-canvas__session-error">
-                      <CircleAlert aria-hidden="true" />
-                      <span>{browserErrorText(pane.tab.hydrationError)}</span>
-                      <button
-                        type="button"
-                        className="maho-search-pill"
-                        onClick={() => onRetrySession?.(pane.tab.browserId)}
-                      >
-                        <RefreshCw aria-hidden="true" />
-                        <span>Reopen tab</span>
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                ) : (
-                  <NativeTerminalVisibilityProvider visible occluded={dividerDragging}>
-                    <BrowserPane
-                      tab={toBrowserPaneTab(pane.tab)}
-                      visible
-                      chromeMode="maho-minimal"
-                      surfacePriority={pane.role === "primary" ? 1 : 0}
-                      onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
-                      onReload={(options) => onReload?.(pane.tab.browserId, options)}
-                    />
-                  </NativeTerminalVisibilityProvider>
-                )}
+                  ) : (
+                    <NativeTerminalVisibilityProvider visible occluded={dividerDragging}>
+                      <BrowserPane
+                        tab={toBrowserPaneTab(pane.tab)}
+                        visible
+                        chromeMode="maho-minimal"
+                        surfacePriority={isFocused ? 1 : 0}
+                        onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
+                        onReload={(options) => onReload?.(pane.tab.browserId, options)}
+                      />
+                    </NativeTerminalVisibilityProvider>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
-          {panes.length === 2 ? (
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize split"
-              aria-valuemin={Math.round(MIN_SPLIT_RATIO * 100)}
-              aria-valuemax={Math.round(MAX_SPLIT_RATIO * 100)}
-              aria-valuenow={Math.round(ratio * 100)}
-              tabIndex={0}
-              data-testid="browser-canvas-divider"
-              className="maho-canvas__divider group"
-              onPointerDown={handleDividerPointerDown}
-              onPointerMove={handleDividerPointerMove}
-              onPointerUp={endDividerDrag}
-              onPointerCancel={endDividerDrag}
-              onKeyDown={handleDividerKeyDown}
-            >
-              <GripVertical className="size-3 opacity-0 group-hover:opacity-100" aria-hidden="true" />
-            </div>
-          ) : null}
+            );
+            return index === 0 && divider ? [paneElement, divider] : [paneElement];
+          })}
         </div>
         {rightOverlayPane ? (
           <div className="maho-canvas__overlay" data-testid="browser-canvas-right-overlay">

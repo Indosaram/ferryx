@@ -17,6 +17,7 @@ import type {
   BrowserStateMessage,
   BrowserSubscribeOptions,
 } from "./browserProtocol";
+import type { TunnelWebSocket } from "./attachTunnel";
 import { remoteSocketTarget } from "./remoteClient";
 
 export type RemoteBrowserStatus =
@@ -34,6 +35,8 @@ export interface UseRemoteBrowserOptions {
   options?: BrowserSubscribeOptions;
   enabled?: boolean;
   host?: HostEndpoint | null;
+  /** Opens the tab's socket instead of dialing `baseUrl`. */
+  openSocket?: () => Promise<TunnelWebSocket>;
 }
 
 export interface UseRemoteBrowserResult {
@@ -58,6 +61,7 @@ export function useRemoteBrowser({
   options,
   enabled = true,
   host = null,
+  openSocket,
 }: UseRemoteBrowserOptions): UseRemoteBrowserResult {
   const [status, setStatus] = useState<RemoteBrowserStatus>(
     enabled && browserId ? "opening" : "closed",
@@ -193,7 +197,9 @@ export function useRemoteBrowser({
         const target = `/api/v1/browser/${encodeURIComponent(browserId!)}`;
         // Inside the encrypted tunnel when the base has one, else a target-bound single-use ticket.
         // A ticketed URL is dialed by BrowserClient itself so its handlers attach before any frame.
-        const socket = await remoteSocketTarget(baseUrl, target, deviceToken, abortController.signal);
+        const socket = openSocket
+          ? await openSocket()
+          : await remoteSocketTarget(baseUrl, target, deviceToken, abortController.signal);
         if (cancelled) {
           if (typeof socket !== "string") socket.close();
           return;
@@ -327,6 +333,7 @@ export function useRemoteBrowser({
     baseUrl,
     browserId,
     deviceToken,
+    openSocket,
     enabled,
     host,
     format,
@@ -339,27 +346,34 @@ export function useRemoteBrowser({
   ]);
 
   // Viewer heartbeat loop: emit heartbeats independently of driver ownership while actively connected (R4-13).
-  // Skips heartbeat while paused (e.g. backgrounded tab) so hidden viewers stay quiet.
+  // Skips heartbeat while this viewer is backgrounded. A page hidden on the host still needs it:
+  // no frame arrives then, so only the heartbeat tells that the host closed or replaced the tab.
+  const hiddenOnHost = status === "paused" && browserState?.pauseReason === "hidden";
   useEffect(() => {
-    if (!clientRef.current || (status !== "streaming" && status !== "ready")) {
+    if (!clientRef.current || (status !== "streaming" && status !== "ready" && !hiddenOnHost)) {
       return;
     }
 
+    let stopped = false;
     const timer = setInterval(async () => {
       if (clientRef.current) {
         try {
           await clientRef.current.heartbeat();
-        } catch {
-          // If viewer heartbeat fails, teardown socket
-          if (clientRef.current) {
-            clientRef.current.close();
-          }
+        } catch (err) {
+          if (stopped) return;
+          // Closing here fires no close event, so the viewer has to be told as well.
+          clientRef.current?.close();
+          setError(err instanceof Error ? err : new Error(String(err)));
+          setStatus("closed");
         }
       }
     }, 5000);
 
-    return () => clearInterval(timer);
-  }, [status]);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [status, hiddenOnHost]);
 
   // Live readiness deadline timer: tears down stalled connection if status does not reach streaming (R4-13)
   useEffect(() => {

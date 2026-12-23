@@ -336,6 +336,37 @@ pub fn normalize_client_coordinates(
     (x, y)
 }
 
+/// Spots a pointer that jumps to its vertical mirror image between two events.
+/// Diagnostic only: comparing the viewer's and the host's reports tells which side flipped.
+#[derive(Debug, Default)]
+pub struct PointerMirrorDetector {
+    last: Option<(f32, f32, std::time::Instant)>,
+}
+
+impl PointerMirrorDetector {
+    /// Returns the previous position when `event` mirrors it.
+    pub fn observe(&mut self, event: &InputEvent, now: std::time::Instant) -> Option<(f32, f32)> {
+        if !matches!(
+            event.event_type,
+            InputEventType::MouseMove
+                | InputEventType::LeftMouseDragged
+                | InputEventType::RightMouseDragged
+                | InputEventType::LeftMouseDown
+                | InputEventType::LeftMouseUp
+                | InputEventType::RightMouseDown
+                | InputEventType::RightMouseUp
+        ) {
+            return None;
+        }
+        let (x, y, at) = self.last.replace((event.x, event.y, now))?;
+        let mirrored = now.saturating_duration_since(at) <= std::time::Duration::from_millis(100)
+            && (event.x - x).abs() < 0.02
+            && (event.y - (1.0 - y)).abs() < 0.02
+            && (event.y - y).abs() > 0.2;
+        mirrored.then_some((x, y))
+    }
+}
+
 /// Maps normalized wire coordinates into host logical pixels.
 pub fn map_to_host_pixels(
     normalized_x: f32,
@@ -349,6 +380,20 @@ pub fn map_to_host_pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_detector_reports_only_a_vertical_flip() {
+        let now = std::time::Instant::now();
+        let at = |x, y| InputEvent {
+            event_type: InputEventType::MouseMove,
+            ..InputEvent::unicode_char(0, x, y)
+        };
+        let mut detector = PointerMirrorDetector::default();
+        assert_eq!(detector.observe(&at(0.4, 0.9), now), None);
+        assert_eq!(detector.observe(&at(0.4, 0.88), now), None);
+        assert_eq!(detector.observe(&at(0.4, 0.12), now), Some((0.4, 0.88)));
+        assert_eq!(detector.observe(&at(0.8, 0.88), now), None);
+    }
 
     #[test]
     fn encodes_and_decodes_unicode_char_event() {

@@ -400,3 +400,62 @@ fn apply_replaces_staged_counts_with_stored_counts_and_appends_leftovers() {
     assert_eq!(wire["duplicates"], 2);
     assert_eq!(serde_json::to_value(&results[1]).unwrap()["conflicts"], 3);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_partial_file_of_a_live_peer_process_is_not_shredded() {
+    let fixture = Fixture::new();
+    let vault = TestVault::new();
+    std::fs::create_dir_all(&fixture.pending).unwrap();
+
+    let mut peer = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn live peer process");
+    let peer_pid = peer.id();
+    assert_ne!(peer_pid, std::process::id());
+
+    let peer_partial = fixture
+        .pending
+        .join(format!("passwords-1-00000000-{peer_pid}.jsonl.partial"));
+    let body = "{\"source\":\"Chrome\",\"password\":\"IN-PROGRESS\"}\n";
+    std::fs::write(&peer_partial, body).unwrap();
+
+    let outcomes = ingest_pending(&fixture.pending, &fixture.library, &vault);
+    let kept = peer_partial.exists();
+    let kept_body = std::fs::read_to_string(&peer_partial).ok();
+
+    let _ = peer.kill();
+    let _ = peer.wait();
+
+    assert!(outcomes.is_empty());
+    assert!(kept, "live peer .partial file must not be shredded");
+    assert_eq!(kept_body.as_deref(), Some(body));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_file_of_a_dead_peer_process_is_shredded() {
+    let fixture = Fixture::new();
+    let vault = TestVault::new();
+    std::fs::create_dir_all(&fixture.pending).unwrap();
+
+    let mut peer = std::process::Command::new("true")
+        .spawn()
+        .expect("spawn short-lived peer process");
+    let dead_pid = peer.id();
+    peer.wait().expect("reap short-lived peer process");
+    assert_ne!(dead_pid, std::process::id());
+
+    let stale = fixture
+        .pending
+        .join(format!("passwords-1-00000000-{dead_pid}.jsonl.partial"));
+    std::fs::write(&stale, "{\"source\":\"Chrome\",\"password\":\"ORPHAN\"}\n").unwrap();
+
+    let outcomes = ingest_pending(&fixture.pending, &fixture.library, &vault);
+    assert!(outcomes.is_empty());
+    assert!(
+        !stale.exists(),
+        "dead peer .partial file should be shredded"
+    );
+}

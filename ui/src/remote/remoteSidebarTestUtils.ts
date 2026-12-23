@@ -115,8 +115,7 @@ export function requireSidebarRow(workspaceId: string, slug: string | null, root
 /** The worktree row whose name matches, not one of the session rows listed under it. */
 export function queryWorktreeOption(container: HTMLElement, name: RegExp): HTMLElement | null {
   return within(container).queryAllByRole("button", { name }).find((button) =>
-    button.closest('[data-testid="remote-sidebar-session-row"]') === null
-    && button.getAttribute("data-testid") !== "remote-sidebar-sessions-expand") ?? null;
+    button.closest('[data-testid="remote-sidebar-session-row"]') === null) ?? null;
 }
 
 export function findSidebarRow(workspaceId: string, slug: string | null): Promise<HTMLElement> {

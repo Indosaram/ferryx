@@ -580,6 +580,7 @@ pub mod wire {
         host_os: Option<&'static str>,
         supports_wheel_unit: bool,
         local_is_macos: bool,
+        mirror: ferryx_rd_proto::PointerMirrorDetector,
     }
 
     impl Default for InputMapper {
@@ -595,6 +596,7 @@ pub mod wire {
                 host_os: None,
                 supports_wheel_unit: false,
                 local_is_macos: cfg!(target_os = "macos"),
+                mirror: Default::default(),
             }
         }
     }
@@ -873,7 +875,17 @@ pub mod wire {
                     } else {
                         InputEventType::MouseMove
                     };
-                    vec![self.event(event_type, 0, 0.0, 0.0)]
+                    let event = self.event(event_type, 0, 0.0, 0.0);
+                    if let Some((x, y)) = self.mirror.observe(&event, std::time::Instant::now()) {
+                        tracing::warn!(
+                            from_x = x,
+                            from_y = y,
+                            to_x = event.x,
+                            to_y = event.y,
+                            "remote desktop viewer sent a vertically mirrored pointer"
+                        );
+                    }
+                    vec![event]
                 }
                 RdInputEvent::MouseButton { button, down } => {
                     let event_type = match (button, down) {

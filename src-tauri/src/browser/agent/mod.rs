@@ -36,7 +36,7 @@ pub mod client;
 ))]
 mod fake_cdp;
 pub mod grants;
-pub mod limits;
+pub use ferryx_browser::browser::agent::limits;
 pub mod mcp;
 pub mod mcp_registration;
 #[cfg(feature = "desktop")]
@@ -47,7 +47,7 @@ pub mod pipe;
 pub(crate) mod platform;
 mod policy;
 mod protocol;
-pub mod redact;
+pub use ferryx_browser::browser::agent::redact;
 pub mod repl;
 #[cfg(feature = "desktop")]
 pub mod service;

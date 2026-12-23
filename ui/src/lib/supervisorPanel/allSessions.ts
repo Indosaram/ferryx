@@ -1,4 +1,4 @@
-import { groupOf } from "../attentionGroup";
+import { groupOf, isDemandLive } from "../attentionGroup";
 import type { FleetSession, PanelSnapshot, SessionRef } from "./contract";
 import type { PanelView } from "./model";
 import { elapsedSince } from "./timeFormat";
@@ -28,6 +28,11 @@ function shortPathTail(cwd: string): string {
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 }
 
+/** Many rows share a title, so what tells them apart comes before the computer name a phone cuts off. */
+function rowDetail(hostLabel: string, pathTail: string, age: string | null): string {
+  return [pathTail, age, hostLabel].filter(Boolean).join(" · ");
+}
+
 export function buildAllSessionsList(
   snapshot: PanelSnapshot,
   view: PanelView,
@@ -48,13 +53,13 @@ export function buildAllSessionsList(
     const age = shortAge(session.stateSinceMs, nowMs);
     const pathTail = shortPathTail(session.cwd);
 
-    if (hasDecision || session.health?.type === "failed" || viewRow?.glyph === "needsYou" || viewRow?.glyph === "failed") {
+    if (hasDecision || (session.health?.type === "failed" && isDemandLive(session, nowMs)) || viewRow?.waiting) {
       const failed = session.health?.type === "failed" || viewRow?.glyph === "failed";
       return {
         sessionRef: session.sessionRef,
         title: session.title,
         hostLabel: session.hostLabel,
-        detail: [session.hostLabel, pathTail, age].filter(Boolean).join(" · "),
+        detail: rowDetail(session.hostLabel, pathTail, age),
         statusLabel: failed ? "Failed" : "Waiting",
         glyph: failed ? "failed" : "needs",
         bucket: "waiting",
@@ -83,7 +88,7 @@ export function buildAllSessionsList(
         sessionRef: session.sessionRef,
         title: session.title,
         hostLabel: session.hostLabel,
-        detail: [session.hostLabel, pathTail, age].filter(Boolean).join(" · "),
+        detail: rowDetail(session.hostLabel, pathTail, age),
         statusLabel: null,
         glyph: "working",
         bucket: "running",
@@ -100,7 +105,7 @@ export function buildAllSessionsList(
       hostLabel: session.hostLabel,
       detail: isUnknown
         ? `${session.hostLabel} · status unknown`
-        : [session.hostLabel, pathTail, age].filter(Boolean).join(" · "),
+        : rowDetail(session.hostLabel, pathTail, age),
       statusLabel: null,
       glyph,
       bucket: "finished",

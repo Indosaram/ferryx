@@ -357,6 +357,31 @@ pub(crate) async fn http_send_turn(
     respond(&state, &headers, true, bot_id, op).await
 }
 
+/// `POST /api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel`: idempotently requests
+/// cancellation of an in-flight turn.
+pub(crate) async fn http_cancel_turn(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath((thread_id, request_id)): AxumPath<(String, String)>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
+    let op = if thread_id.trim().is_empty() {
+        Err("a cancel needs its threadId")
+    } else if request_id.trim().is_empty() {
+        Err("a cancel needs its requestId")
+    } else {
+        Ok(ChatOp::CancelTurn {
+            thread_id,
+            request_id,
+        })
+    };
+    respond(&state, &headers, true, bot_id, op).await
+}
+
 /// `GET /api/v1/supervisor/harnesses`: the holder's harness list (env var names and
 /// `configured` only, never a secret).
 pub(crate) async fn http_list_harnesses(
@@ -517,6 +542,77 @@ pub(crate) async fn http_outbox_discard(
         Ok(ChatOp::OutboxDiscard { request_id }),
     )
     .await
+}
+
+/// Maps a structured attachment staging error to its HTTP status and JSON error envelope.
+pub(crate) fn attachment_error_response(
+    error: &crate::hub_runtime::chat_attachments::AttachmentStageError,
+) -> Response {
+    let status = StatusCode::from_u16(error.http_status())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "error": {
+                "code": error.code(),
+                "message": error.message(),
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /api/v1/supervisor/chat/attachments`: stages one attachment outside `hub.sqlite`
+/// and returns its verified `AttachmentRef` receipt (`sha256`, `sizeBytes`).
+pub(crate) async fn http_stage_attachment(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+    body: Result<Json<serde_json::Value>, JsonRejection>,
+) -> Response {
+    if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
+        return response;
+    }
+    let (bot_id, parsed) = parse_bot_and_body::<
+        crate::hub_runtime::chat_attachments::StageAttachmentRequest,
+    >(
+        bot,
+        body,
+        "the body must be {name, mediaType, data, ...}",
+    );
+    let supervisor_id = match bot_id {
+        Ok(id) => id,
+        Err(()) => return invalid("supervisorId must be a string"),
+    };
+    if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
+        Some(&state),
+        supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return service_refusal(&failure);
+    }
+    if let Some(refusal) = crate::hub_runtime::standby_refusal() {
+        return service_refusal(&refusal);
+    }
+    let request = match parsed {
+        Ok(request) => request,
+        Err(message) => return invalid(message),
+    };
+    match crate::hub_runtime::chat_attachments::stage_attachment(request).await {
+        Ok(receipt) => match serde_json::to_value(receipt) {
+            Ok(value) => no_store(value),
+            Err(error) => crate::remote::server::machine_error_with_details(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL",
+                &format!("failed to serialize attachment receipt: {error}"),
+                serde_json::Map::new(),
+            ),
+        },
+        Err(error) => attachment_error_response(&error),
+    }
 }
 
 fn parse_bot_and_body<T: serde::de::DeserializeOwned>(

@@ -1,0 +1,2 @@
+# Same rule src-tauri applies: the word list is embedded with include_str!.
+src/browser/vault/wordlist.txt text eol=lf

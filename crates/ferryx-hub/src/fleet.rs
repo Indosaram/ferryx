@@ -1198,6 +1198,11 @@ mod tests {
         };
         let panel = assemble_panel(&sources, sessions(), false, true, 0).await;
         let s1 = panel.sessions[0].attention.unwrap();
+        assert_eq!(
+            panel.sessions[0].updated_at_ms,
+            sessions()[0].updated_at_ms,
+            "a hand-over keeps the read's stamp, so the owner row read with it replaces it again"
+        );
         assert_eq!(s1.axes.ownership, AttentionOwnership::Supervisor);
         assert_eq!(s1.group, AttentionGroup::Seen);
         let s2 = panel.sessions[1].attention.unwrap();

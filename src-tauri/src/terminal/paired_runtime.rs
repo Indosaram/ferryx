@@ -211,10 +211,8 @@ struct Owner {
     task: tokio::task::JoinHandle<()>,
     identity: Arc<()>,
     target: crate::remote::machine_protocol::RemoteTerminalTarget,
-    /// Lifetime incarnation of this proxy actor, minted by the runtime at install time.
-    ///
-    /// Constant for as long as this actor owns the id; a replacement actor (a reattach, or a
-    /// reincarnation after the previous actor died) mints a different one.
+    /// Identity of the remote session behind this proxy (`proxy_incarnation`). A replacement actor
+    /// reports the same one; `identity` is what tells two actors of one session apart.
     incarnation: String,
     /// Live identity the actor republishes on every loop turn.
     live: Arc<Mutex<super::paired_daemon::PairedLive>>,
@@ -542,6 +540,79 @@ pub struct PairedRecoveryOutcome {
     pub exit_code: Option<i32>,
 }
 
+impl PairedRecoveryOutcome {
+    /// This outcome in the connection terms SSH panes report.
+    pub(crate) fn connection(
+        &self,
+    ) -> (
+        super::remote::RemoteConnectionState,
+        Option<super::remote::RemoteFailure>,
+    ) {
+        use super::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        let state = match self.state.as_str() {
+            "proxy_attached" => RemoteConnectionState::Connected,
+            "affirmative_exit" => RemoteConnectionState::Expired,
+            "blocked" => RemoteConnectionState::Disconnected,
+            _ => RemoteConnectionState::Reconnecting,
+        };
+        let reason = self
+            .blocked_reason
+            .clone()
+            .or_else(|| (self.state == "blocked").then(|| "blocked".to_owned()));
+        let failure = reason.map(|message| RemoteFailure {
+            kind: RemoteFailureKind::Disconnected,
+            message,
+        });
+        (state, failure)
+    }
+}
+
+/// Connection status of a paired proxy, as `RemoteSessionDetails` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedSessionStatus {
+    pub state: super::remote::RemoteConnectionState,
+    pub generation: u64,
+    pub failure: Option<super::remote::RemoteFailure>,
+}
+
+impl PairedSessionStatus {
+    /// The target's daemon is known but no proxy runs for it here; a retry installs one.
+    pub(crate) fn owner_unavailable() -> Self {
+        Self {
+            state: super::remote::RemoteConnectionState::Disconnected,
+            generation: 0,
+            failure: Some(super::remote::RemoteFailure {
+                kind: super::remote::RemoteFailureKind::Disconnected,
+                message: "OWNER_UNAVAILABLE".into(),
+            }),
+        }
+    }
+}
+
+impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
+    fn from(outcome: &PairedRecoveryOutcome) -> Self {
+        use super::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        let (mut state, mut failure) = outcome.connection();
+        if state == RemoteConnectionState::Connected && outcome.generation.is_none() {
+            state = RemoteConnectionState::Reconnecting;
+        }
+        // The target's daemon says this exact session is gone, so no retry can reach it.
+        if outcome.blocked_reason.as_deref() == Some("SESSION_EXPIRED") {
+            state = RemoteConnectionState::Expired;
+            failure = Some(RemoteFailure {
+                kind: RemoteFailureKind::Expired,
+                message: "SESSION_EXPIRED".into(),
+            });
+        }
+        Self {
+            state,
+            generation: outcome.generation.unwrap_or(0),
+            failure,
+        }
+    }
+}
+
 /// Publishes `next` only when it differs from the current outcome, so a subscriber wakes once
 /// per real change and never for a republish of the same tuple.
 fn publish_outcome(
@@ -630,7 +701,7 @@ impl RetryOwnedResult {
             blocked_code: None,
         }
     }
-    fn owner_unavailable() -> Self {
+    pub(crate) fn owner_unavailable() -> Self {
         Self {
             admitted: false,
             owner_unavailable: true,
@@ -650,7 +721,7 @@ impl RetryOwnedResult {
             blocked_code: None,
         }
     }
-    fn blocked(code: &str) -> Self {
+    pub(crate) fn blocked(code: &str) -> Self {
         Self {
             admitted: false,
             owner_unavailable: false,
@@ -1004,10 +1075,10 @@ impl Runtime {
             .map_err(|code| crate::paired_host::client::ClientError::local(&code))?;
         Ok((id, Epoch(0)))
     }
-    /// Lifetime incarnation of the proxy actor that currently owns `id`.
+    /// Incarnation of the session `id`, reported by the proxy actor that currently owns it.
     ///
     /// `None` once no live actor owns the id: a session cannot be attached through a proxy that
-    /// is gone, and the next reattach installs a new incarnation the caller must re-bind to.
+    /// is gone. The next reattach installs an actor that reports the same incarnation again.
     pub fn session_incarnation(&self, id: &str) -> Option<String> {
         self.owners
             .lock()
@@ -1104,7 +1175,7 @@ impl Runtime {
         self.descriptors.lock().remove(id);
         self.persister.schedule_immediate();
     }
-    async fn flush_descriptors(&self) -> Result<(), String> {
+    pub(crate) async fn flush_descriptors(&self) -> Result<(), String> {
         let descriptors = self.descriptors.clone();
         let path = self.store_path.clone();
         tokio::task::spawn_blocking(move || {
@@ -1146,9 +1217,7 @@ impl Runtime {
         #[cfg(any(test, feature = "local-split-qa"))]
         let status_events = self.status_events.clone();
         let identity = Arc::new(());
-        // The session's lifetime incarnation, minted by this runtime: it stays constant for as
-        // long as this actor owns the id, and every replacement actor mints a different one.
-        let incarnation = uuid::Uuid::new_v4().to_string();
+        let incarnation = crate::remote::machine_protocol::proxy_incarnation(&id);
         let actor_incarnation = incarnation.clone();
         let (outcome_tx, outcome_rx) = tokio::sync::watch::channel(PairedRecoveryOutcome {
             backend_session_id: id.clone(),
@@ -1197,7 +1266,9 @@ impl Runtime {
             tokio::select! { biased;
                 _ = cancelled.wait_for(|cancelled| *cancelled) => {},
                 _ = async {
-            let mut keepalive = tokio::time::interval(Duration::from_secs(5));
+            // 15s cadence keeps 3 full outbound pings inside the host's 60s read watchdog
+            // (remote/server.rs) while avoiding control-channel pressure during bursts.
+            let mut keepalive = tokio::time::interval(Duration::from_secs(15));
             keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             keepalive.tick().await;
             #[cfg(test)]
@@ -1574,7 +1645,8 @@ impl Runtime {
                 result = proxy.receive(), if proxy.controller().is_some() => {
                         match result {
                             Ok(_) => {
-                                keepalive.reset();
+                                // Do not reset outbound keepalive on receive: host->client output
+                                // does not satisfy the host's 60s client->host read watchdog.
                             }
                             Err(failure) => {
                                 proxy.recovery_failed(&failure);
@@ -2047,6 +2119,13 @@ mod tests {
             },
             after_sequence: Some(Epoch(42)),
         };
+        hub.register_session(
+            &crate::remote::machine_protocol::proxy_backend_id(
+                &descriptor.host_id,
+                &descriptor.target,
+            )
+            .unwrap(),
+        );
         let proxy = Proxy::new(descriptor.clone(), hub.clone()).unwrap();
         let id = runtime.install(proxy).unwrap();
 
@@ -2087,6 +2166,13 @@ mod tests {
         let id = {
             let runtime = Runtime::new(Some(store_path.clone()));
             let hub = Arc::new(TerminalOutputHub::new(32));
+            hub.register_session(
+                &crate::remote::machine_protocol::proxy_backend_id(
+                    &descriptor.host_id,
+                    &descriptor.target,
+                )
+                .unwrap(),
+            );
             let proxy = Proxy::new(descriptor.clone(), hub).unwrap();
             let id = runtime.install(proxy).unwrap();
             runtime.flush_descriptors().await.unwrap();
@@ -2105,6 +2191,31 @@ mod tests {
         assert_eq!(recovered.generation, descriptor.generation);
         assert_eq!(recovered.target, descriptor.target);
         assert_eq!(recovered.after_sequence, Some(Epoch(100)));
+    }
+
+    #[test]
+    fn paired_fresh_hub_requests_full_history() {
+        let descriptor = Descriptor {
+            host_id: "https://relay.example.com".into(),
+            generation: Epoch(1),
+            target: RemoteTerminalTarget {
+                machine_id: "history-machine".into(),
+                daemon_epoch: Epoch(10),
+                session_id: "history-session".into(),
+            },
+            after_sequence: Some(Epoch(42)),
+        };
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let fresh = Proxy::new(descriptor.clone(), hub.clone()).unwrap();
+        assert_eq!(
+            fresh.descriptor().after_sequence,
+            None,
+            "a hub without the earlier output must ask the host for all of it"
+        );
+        drop(fresh);
+        // The hub entry outlives a proxy that ended without a confirmed exit.
+        let retained = Proxy::new(descriptor, hub).unwrap();
+        assert_eq!(retained.descriptor().after_sequence, Some(Epoch(42)));
     }
 
     #[tokio::test]
@@ -2692,6 +2803,13 @@ mod tests {
             after_sequence: Some(Epoch(31)),
         };
         let hub = Arc::new(TerminalOutputHub::new(32));
+        hub.register_session(
+            &crate::remote::machine_protocol::proxy_backend_id(
+                &descriptor.host_id,
+                &descriptor.target,
+            )
+            .unwrap(),
+        );
         let mut proxy = Proxy::new(descriptor.clone(), hub).unwrap();
         proxy.set_recovery(PairedHostService::open_test_loopback(
             root.path().join("authority"),
@@ -3681,7 +3799,7 @@ mod tests {
     /// The identity the attach fence proves for a paired session: minted by the runtime per
     /// actor, constant for that actor's life, and never reused by a replacement actor.
     #[tokio::test]
-    async fn paired_session_incarnation_is_stable_per_actor_and_distinct_across_reincarnation() {
+    async fn paired_session_incarnation_survives_actor_replacement_and_names_one_session() {
         let runtime = Runtime::default();
         let descriptor = Descriptor {
             host_id: "https://relay.example.com".into(),
@@ -3721,7 +3839,7 @@ mod tests {
         );
         let second = runtime
             .install(
-                Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32)))
+                Proxy::new(descriptor.clone(), Arc::new(TerminalOutputHub::new(32)))
                     .expect("proxy construction"),
             )
             .expect("install replacement proxy");
@@ -3729,11 +3847,33 @@ mod tests {
             second, first,
             "the same descriptor names the same paired session id"
         );
-        assert_ne!(
+        assert_eq!(
             runtime.session_incarnation(&second).as_deref(),
             Some(incarnation.as_str()),
-            "a replacement actor must not reuse the previous incarnation"
+            "a replacement actor serves the same remote session"
         );
+        assert_eq!(
+            runtime
+                .retry_owned(&second, "10", &incarnation)
+                .await
+                .unwrap(),
+            RetryOwnedResult::admitted(),
+            "a binding saved under the previous actor must be admitted"
+        );
+
+        let mut other_session = descriptor.clone();
+        other_session.target.session_id = "another-session".into();
+        let mut other_epoch = descriptor;
+        other_epoch.target.daemon_epoch = Epoch(11);
+        for other in [other_session, other_epoch] {
+            let id = runtime
+                .install(Proxy::new(other, Arc::new(TerminalOutputHub::new(32))).unwrap())
+                .unwrap();
+            assert_ne!(
+                runtime.session_incarnation(&id).as_deref(),
+                Some(incarnation.as_str())
+            );
+        }
     }
 
     #[tokio::test]

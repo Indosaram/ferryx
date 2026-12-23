@@ -235,6 +235,16 @@ struct BridgeRegistry {
     /// Native new-window tab ids whose page handle was closed before the tab was created; see
     /// [`BrowserManager::mark_closed_before_create`]. Oldest first, capped.
     closed_before_create: Vec<String>,
+    /// Per-window native page focus state (keyed by window label, or `""` when unattached).
+    page_focus: HashMap<String, WindowPageFocusState>,
+}
+
+const PROGRAMMATIC_PAGE_FOCUS_SUPPRESSION: Duration = Duration::from_millis(300);
+
+#[derive(Default)]
+struct WindowPageFocusState {
+    focused_page: Option<String>,
+    suppressed_until: HashMap<String, Instant>,
 }
 
 #[derive(Default, Clone)]
@@ -1415,6 +1425,15 @@ impl BrowserManager {
             bridge.popup_claims.remove(browser_id);
             bridge.pending_offers.remove(browser_id);
             bridge.scripted_opens.remove(browser_id);
+            for state in bridge.page_focus.values_mut() {
+                if state.focused_page.as_deref() == Some(browser_id) {
+                    state.focused_page = None;
+                }
+                state.suppressed_until.remove(browser_id);
+            }
+            bridge.page_focus.retain(|_, state| {
+                state.focused_page.is_some() || !state.suppressed_until.is_empty()
+            });
         }
         #[cfg(all(feature = "desktop", target_os = "windows"))]
         if let Some(session) = removed.as_ref() {
@@ -1710,6 +1729,137 @@ impl BrowserManager {
     /// Cheap pre-check for key monitors: no registered guest view means no guest focus.
     pub fn has_guest_views(&self) -> bool {
         !self.bridge.lock().guest_views.is_empty()
+    }
+
+    /// Marks an upcoming programmatic focus/creation/show transition on `browser_id` so the
+    /// resulting OS focus callback does not bounce focus back to a pane the user did not click.
+    pub fn begin_programmatic_page_focus(
+        &self,
+        window_label: Option<&str>,
+        browser_id: &str,
+        set_focused: bool,
+    ) {
+        self.begin_programmatic_page_focus_for(
+            window_label,
+            browser_id,
+            PROGRAMMATIC_PAGE_FOCUS_SUPPRESSION,
+            set_focused,
+        );
+    }
+
+    pub fn begin_programmatic_page_focus_for(
+        &self,
+        window_label: Option<&str>,
+        browser_id: &str,
+        duration: Duration,
+        set_focused: bool,
+    ) {
+        self.begin_programmatic_page_focus_at(
+            window_label,
+            browser_id,
+            Instant::now() + duration,
+            set_focused,
+        );
+    }
+
+    pub(crate) fn begin_programmatic_page_focus_at(
+        &self,
+        window_label: Option<&str>,
+        browser_id: &str,
+        until: Instant,
+        set_focused: bool,
+    ) {
+        if browser_id.trim().is_empty() {
+            return;
+        }
+        let mut bridge = self.bridge.lock();
+        let entry = bridge
+            .page_focus
+            .entry(window_label.unwrap_or_default().to_string())
+            .or_default();
+        let slot = entry
+            .suppressed_until
+            .entry(browser_id.to_string())
+            .or_insert(until);
+        if *slot < until {
+            *slot = until;
+        }
+        if set_focused {
+            entry.focused_page = Some(browser_id.to_string());
+        }
+    }
+
+    /// Prepares for a mouse press inside `browser_id`: the next focus record counts as the user's.
+    /// It drops a pending programmatic window, and also the current record, because AppKit does
+    /// not report a page focused by code (a page created shown), so the record can be stale.
+    pub fn expect_user_page_focus(&self, window_label: Option<&str>, browser_id: &str) {
+        let mut bridge = self.bridge.lock();
+        if let Some(entry) = bridge.page_focus.get_mut(window_label.unwrap_or_default()) {
+            entry.suppressed_until.remove(browser_id);
+            entry.focused_page = None;
+        }
+    }
+
+    /// Records that native focus entered `browser_id` in `window_label`. Returns `true` only on
+    /// an actual change that is not suppressed by a recent programmatic focus.
+    pub fn record_user_page_focus(&self, window_label: Option<&str>, browser_id: &str) -> bool {
+        self.record_user_page_focus_at(window_label, browser_id, Instant::now())
+    }
+
+    pub(crate) fn record_user_page_focus_at(
+        &self,
+        window_label: Option<&str>,
+        browser_id: &str,
+        now: Instant,
+    ) -> bool {
+        if browser_id.trim().is_empty() {
+            return false;
+        }
+        let mut bridge = self.bridge.lock();
+        let entry = bridge
+            .page_focus
+            .entry(window_label.unwrap_or_default().to_string())
+            .or_default();
+        entry.suppressed_until.retain(|_, deadline| *deadline > now);
+        if entry.suppressed_until.contains_key(browser_id) {
+            // Focus did move, only not by the user: a click back into the page focused before
+            // must count as a change (a Chromium tab never reports losing focus).
+            entry.focused_page = Some(browser_id.to_string());
+            return false;
+        }
+        if entry.focused_page.as_deref() == Some(browser_id) {
+            return false;
+        }
+        entry.focused_page = Some(browser_id.to_string());
+        true
+    }
+
+    /// Clears the window's tracked focused page when native focus moves back to the app DOM or
+    /// away from all guest pages, so clicking the same page again re-emits `browser_page_focused`.
+    pub fn clear_user_page_focus(&self, window_label: Option<&str>) {
+        let key = window_label.unwrap_or_default();
+        let mut bridge = self.bridge.lock();
+        if let Some(entry) = bridge.page_focus.get_mut(key) {
+            entry.focused_page = None;
+            if entry.suppressed_until.is_empty() {
+                bridge.page_focus.remove(key);
+            }
+        }
+    }
+
+    /// Clears the window's tracked focused page only if `browser_id` is currently recorded as
+    /// focused, so a delayed blur from an earlier pane cannot erase a newer pane's focus.
+    pub fn clear_user_page_focus_if(&self, window_label: Option<&str>, browser_id: &str) {
+        let key = window_label.unwrap_or_default();
+        let mut bridge = self.bridge.lock();
+        if let Some(entry) = bridge.page_focus.get_mut(key) {
+            if entry.focused_page.as_deref() == Some(browser_id) {
+                entry.focused_page = None;
+                if entry.suppressed_until.is_empty() {
+                    bridge.page_focus.remove(key);
+                }
+            }
+        }
     }
 
     pub fn list_sessions(&self) -> Vec<BrowserSessionSummary> {
@@ -3242,5 +3392,113 @@ mod tests {
             !cfg!(target_os = "macos"),
         );
         assert!(manager.accepts_certificate("cert-ending-normal", "ending.cert-manager.test"));
+    }
+
+    #[test]
+    fn page_focus_emits_on_change_clears_on_dom_focus_and_blocks_programmatic_bounce() {
+        let manager = watchdog_manager("page-a");
+        manager
+            .register_session(create_request("page-b"))
+            .expect("register b");
+        let start = Instant::now();
+
+        // First user focus emits once; repeated focus on the same page is deduplicated.
+        assert!(manager.record_user_page_focus_at(Some("main"), "page-a", start));
+        assert!(!manager.record_user_page_focus_at(
+            Some("main"),
+            "page-a",
+            start + Duration::from_millis(10)
+        ));
+
+        // Switching to pane B emits for B; a late blur from A must not erase B.
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(20)
+        ));
+        manager.clear_user_page_focus_if(Some("main"), "page-a");
+        assert!(!manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(30)
+        ));
+
+        // Moving focus to the app DOM clears the tracked page so clicking B again emits.
+        manager.clear_user_page_focus(Some("main"));
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(40)
+        ));
+
+        // Programmatic focus on A suppresses its own OS focus echo, then allows A->B afterwards.
+        manager.begin_programmatic_page_focus_at(
+            Some("main"),
+            "page-a",
+            start + Duration::from_millis(340),
+            true,
+        );
+        assert!(!manager.record_user_page_focus_at(
+            Some("main"),
+            "page-a",
+            start + Duration::from_millis(100)
+        ));
+        // A mouse press inside a page that was just shown is the user's and is not swallowed.
+        manager.begin_programmatic_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(340),
+            false,
+        );
+        manager.expect_user_page_focus(Some("main"), "page-b");
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(100)
+        ));
+        // Code may have focused another page unreported since, so a press always reports.
+        manager.expect_user_page_focus(Some("main"), "page-b");
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(110)
+        ));
+        // Secondary window state stays isolated from main.
+        assert!(manager.record_user_page_focus_at(
+            Some("ws-2"),
+            "page-a",
+            start + Duration::from_millis(100)
+        ));
+        // The echo of a page shown without taking the record is dropped, a click back into the
+        // earlier page still counts, and the shown page reports again once its window is over.
+        manager.begin_programmatic_page_focus_at(
+            Some("main"),
+            "page-c",
+            start + Duration::from_millis(340),
+            false,
+        );
+        assert!(!manager.record_user_page_focus_at(
+            Some("main"),
+            "page-c",
+            start + Duration::from_millis(200)
+        ));
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(210)
+        ));
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-c",
+            start + Duration::from_millis(350)
+        ));
+        // Removing the session clears its focus record in main.
+        manager.remove_session("page-a");
+        manager.clear_user_page_focus(Some("main"));
+        assert!(manager.record_user_page_focus_at(
+            Some("main"),
+            "page-b",
+            start + Duration::from_millis(400)
+        ));
     }
 }

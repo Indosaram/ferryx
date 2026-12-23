@@ -52,12 +52,13 @@ import {
   type ReferenceWorkNesting,
 } from "./referenceWorkGroup";
 import { ChatCodeBlock } from "./messages/ChatCodeBlock";
-import { useChatDensity } from "./ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { formatDurationCompact, useLiveStopwatch } from "./useLiveStopwatch";
 import { ThinkingLoader, ThinkingRays } from "./ThinkingLoader";
 import { MermaidCodeBlock } from "./messages/mermaidBlock";
 import { ZoomableImage } from "./messages/imageLightbox";
 import { MarkdownLink } from "./messages/markdownLinks";
+import { AGENT_FAILURE_SOURCE, agentFailureLabel } from "./agentFailure";
 import { MarkdownTable } from "./messages/markdownTable";
 import { ProposedPlanCard } from "./messages/planCard";
 import { HtmlRenderFrame } from "./messages/htmlRenderFrame";
@@ -244,10 +245,10 @@ export const WorkRow: React.FC<WorkRowProps> = ({
   trailing,
   partKey,
 }) => {
-  const density = useChatDensity();
+  const dc = chatDensityClasses(useChatDensity());
   const rowClass = cn(
     "group flex w-full items-center gap-2 px-0 text-left transition-colors",
-    density === "desktop" ? "min-h-7 py-0.5" : "min-h-11 py-1",
+    dc.row,
     isError ? "text-chat-danger" : "text-chat-foreground-secondary",
   );
   const rowContent = (
@@ -256,15 +257,15 @@ export const WorkRow: React.FC<WorkRowProps> = ({
         aria-hidden="true"
         className={cn(
           "size-3.5 shrink-0 self-start text-chat-foreground-tertiary transition-transform duration-200",
-          density === "desktop" ? "mt-[3px]" : "mt-1",
+          dc.workChevronOffset,
           expanded && "rotate-90",
           !canExpand && "opacity-40",
         )}
       />
       <div
         className={cn(
-          "min-w-0 flex-1 line-clamp-2 break-words leading-snug",
-          density === "desktop" ? "text-[13px]" : "text-sm",
+          "min-w-0 flex-1 line-clamp-2 break-words",
+          dc.workRowText,
           isError ? "text-chat-danger" : isRunning ? "work-shimmer-text" : "text-chat-foreground-secondary",
         )}
       >
@@ -322,6 +323,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   className,
   workKey: _workKey,
 }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const [expanded, setExpanded] = useState(false);
   const canExpand = Boolean(command || output);
   const isError = status === "error";
@@ -345,7 +347,12 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   );
 
   const expandedPanel = (
-    <div className="ml-[1.375rem] mt-1 mb-1.5 max-h-72 space-y-1.5 overflow-y-auto rounded-lg border border-chat-border bg-chat-surface px-3 py-2 scrollbar-sleek">
+    <div
+      className={cn(
+        "ml-[1.375rem] mt-1 mb-1.5 max-h-72 space-y-1.5 overflow-y-auto scrollbar-sleek",
+        dc.toolCallBody,
+      )}
+    >
       {command && (
         <pre
           data-testid="tool-call-input"
@@ -678,8 +685,9 @@ export const REFERENCE_ABANDONED_NOTE =
   "The agent kept them in the session file but answers from the branch you chose. Use /tree in the terminal to go back.";
 
 /** What a runtime notice was: a background result by name, anything else by its first line. */
-export function referenceNoticeLabel(notice: { text: string; source?: string | null }): string {
+export function referenceNoticeLabel(notice: { text: string; source?: string | null; attempts?: number }): string {
   const source = notice.source;
+  if (source === AGENT_FAILURE_SOURCE) return agentFailureLabel(notice.text, notice.attempts);
   if (source === undefined || source === null || source === "" || source === "async-result") {
     return "Background result delivered";
   }
@@ -1067,6 +1075,7 @@ export const ReferenceCompactionDisclosure: React.FC<{
   timestamp?: string | number | null;
   className?: string;
 }> = ({ text, timestamp, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const time = formatReferenceTimestamp(timestamp);
   return (
     <details
@@ -1076,7 +1085,7 @@ export const ReferenceCompactionDisclosure: React.FC<{
         className,
       )}
     >
-      <summary className="flex min-h-11 items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+      <summary className={cn("flex items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.disclosureSummary)}>
         <CircleSlash aria-hidden="true" className="size-3.5 shrink-0" />
         <span>Conversation compacted</span>
         {time && (
@@ -1099,7 +1108,9 @@ export const ReferenceCompactionDisclosure: React.FC<{
 export const ReferenceAbandonedBranchDisclosure: React.FC<{
   abandoned: ReferenceAbandonedBranch;
   className?: string;
-}> = ({ abandoned, className }) => (
+}> = ({ abandoned, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
+  return (
   <details
     data-testid="reference-abandoned"
     className={cn(
@@ -1107,7 +1118,7 @@ export const ReferenceAbandonedBranchDisclosure: React.FC<{
       className,
     )}
   >
-    <summary className="flex min-h-11 items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+    <summary className={cn("flex items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.disclosureSummary)}>
       <Layers aria-hidden="true" className="size-3.5 shrink-0" />
       <span className="min-w-0">{referenceAbandonedSummary(abandoned)}</span>
     </summary>
@@ -1119,32 +1130,41 @@ export const ReferenceAbandonedBranchDisclosure: React.FC<{
       <p className="pb-2 text-xs text-chat-foreground-secondary">{REFERENCE_ABANDONED_NOTE}</p>
     )}
   </details>
-);
+  );
+};
 
 /** The runtime spoke, not the user: a quiet divider, its text on request. */
 export const ReferenceNoticeDisclosure: React.FC<{
   text: string;
   source?: string | null;
+  attempts?: number;
   timestamp?: string | number | null;
   className?: string;
-}> = ({ text, source, timestamp, className }) => {
+}> = ({ text, source, attempts, timestamp, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const time = formatReferenceTimestamp(timestamp);
+  const agentFailure = source === AGENT_FAILURE_SOURCE;
   return (
     <details
-      data-testid="reference-notice"
+      data-testid={agentFailure ? "reference-agent-failure" : "reference-notice"}
       className={cn(
         "rounded-lg border border-chat-border bg-chat-surface px-3 my-1.5",
         className,
       )}
     >
-      <summary className="flex min-h-11 items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
-        <Info aria-hidden="true" className="size-3.5 shrink-0" />
-        <span className="min-w-0 truncate">{referenceNoticeLabel({ text, source })}</span>
+      <summary className={cn("flex items-center gap-1.5 cursor-pointer rounded text-xs font-medium text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.disclosureSummary)}>
+        {agentFailure ? (
+          <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />
+        ) : (
+          <Info aria-hidden="true" className="size-3.5 shrink-0" />
+        )}
+        <span className="min-w-0 truncate">{referenceNoticeLabel({ text, source, attempts })}</span>
         {time && (
           <span className="ml-auto shrink-0 font-mono text-xs text-chat-foreground-secondary">
             {time}
           </span>
         )}
+        {agentFailure && <span className={cn("shrink-0", !time && "ml-auto")}>Details</span>}
       </summary>
       <pre className="pb-2 whitespace-pre-wrap break-words font-mono text-[0.8125rem] text-chat-foreground select-text">
         {text}
@@ -1157,7 +1177,9 @@ export const ReferenceNoticeDisclosure: React.FC<{
 export const ReferenceSkillEvidence: React.FC<{
   skill: ReferenceSkillActivity;
   className?: string;
-}> = ({ skill, className }) => (
+}> = ({ skill, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
+  return (
   <details
     data-testid="reference-skill"
     className={cn(
@@ -1165,7 +1187,7 @@ export const ReferenceSkillEvidence: React.FC<{
       className,
     )}
   >
-    <summary className="flex min-h-11 items-center gap-1.5 cursor-pointer rounded text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+    <summary className={cn("flex items-center gap-1.5 cursor-pointer rounded text-chat-foreground-secondary select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.disclosureSummary)}>
       <BookOpen aria-hidden="true" className="size-3.5 shrink-0" />
       <span className="min-w-0 truncate">{skill.name}</span>
       <span
@@ -1182,21 +1204,23 @@ export const ReferenceSkillEvidence: React.FC<{
       {skill.path && <code className="block truncate font-mono">{skill.path}</code>}
     </div>
   </details>
-);
+  );
+};
 
 /** One background task that ended: what it was, how it went, and what it found. */
 export const ReferenceTaskResultRow: React.FC<{
   task: ReferenceTaskResult;
   className?: string;
 }> = ({ task, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const Icon = REFERENCE_TASK_STATUS_ICONS[task.status];
   const meta = referenceTaskResultMeta(task);
   return (
     <details
       data-testid="reference-task-result"
-      className={cn("rounded-lg border border-chat-border bg-chat-surface", className)}
+      className={cn(dc.taskResultCard, className)}
     >
-      <summary className="flex min-h-11 items-center gap-2 px-2.5 py-1.5 cursor-pointer rounded-lg text-sm select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+      <summary className={cn("flex items-center gap-2 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", dc.taskResultSummary)}>
         <Icon
           aria-hidden="true"
           className={cn(
@@ -1227,7 +1251,7 @@ export const ReferenceTaskResultRow: React.FC<{
         </span>
         <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-secondary" />
       </summary>
-      <div className="border-t border-chat-border px-2.5 py-2">
+      <div className={dc.taskResultBody}>
         {task.result.trim().length > 0 ? (
           <ReferenceProse text={task.result} />
         ) : (
@@ -1320,6 +1344,7 @@ export const ReferenceToolPartCard: React.FC<{
   className?: string;
   partKey?: string;
 }> = ({ part, context, className, partKey }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const [expanded, setExpanded] = useState(false);
   const images = part.images ?? [];
   const outputRef = part.outputRef ?? null;
@@ -1402,7 +1427,10 @@ export const ReferenceToolPartCard: React.FC<{
           data-testid="reference-tool-whole-output"
           disabled={loading}
           onClick={() => onRequestWholeOutput(outputRef)}
-          className="min-h-11 rounded-md border border-chat-border bg-chat-surface-raised px-3 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            "rounded-md border border-chat-border bg-chat-surface-raised px-3 text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            dc.trayActionButton,
+          )}
         >
           {loading
             ? "Loading the whole output…"
@@ -1418,7 +1446,10 @@ export const ReferenceToolPartCard: React.FC<{
           onClick={() => {
             if (payloadRef !== null && onLoadPayload) onLoadPayload(payloadRef);
           }}
-          className="min-h-11 rounded-md border border-chat-border bg-chat-surface-raised px-3 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            "rounded-md border border-chat-border bg-chat-surface-raised px-3 text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            dc.trayActionButton,
+          )}
         >
           {loadingPayload ? "Loading details…" : "Load details"}
         </button>
@@ -1511,13 +1542,15 @@ export const ReferencePartView: React.FC<{
   /** This thinking part is the one the agent is writing right now. */
   live?: boolean;
 }> = ({ part, context, timestamp, className, mathInProse = false, highlightProse = null, live = false }) => {
+  const dc = chatDensityClasses(useChatDensity());
   switch (part.kind) {
     case "text":
       if (highlightProse) {
         return (
           <p
             className={cn(
-              "whitespace-pre-wrap text-base leading-relaxed text-chat-foreground break-words select-text",
+              "whitespace-pre-wrap text-chat-foreground break-words select-text",
+              dc.proseHighlight,
               className,
             )}
           >
@@ -1525,13 +1558,13 @@ export const ReferencePartView: React.FC<{
           </p>
         );
       }
-      // Turn body prose matches the user bubble and plain assistant body (16px, primary color);
+      // Turn body prose matches the user bubble and plain assistant body via chatDensityClasses;
       // ReferenceProse's smaller secondary style stays for summaries and task results.
       return (
         <ReferenceProse
           text={part.text}
           assistant={mathInProse}
-          className={cn("text-base leading-[1.6] text-chat-foreground", className)}
+          className={cn(dc.prose, "text-chat-foreground", className)}
         />
       );
     case "thinking":
@@ -1553,6 +1586,7 @@ export const ReferencePartView: React.FC<{
         <ReferenceNoticeDisclosure
           text={part.text}
           source={part.source}
+          attempts={part.attempts}
           timestamp={timestamp}
           className={className}
         />
@@ -1715,6 +1749,7 @@ export const ReferenceOlderPageControl: React.FC<{
   onLoadOlder?: () => void;
   className?: string;
 }> = ({ hasOlder, loadedOlder = false, state = "idle", onLoadOlder, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
   if (hasOlder) {
     return (
       <div className={cn("flex justify-center my-2", className)}>
@@ -1723,7 +1758,10 @@ export const ReferenceOlderPageControl: React.FC<{
           data-testid="reference-older-button"
           disabled={state === "loading"}
           onClick={() => onLoadOlder?.()}
-          className="flex min-h-11 items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-4 text-sm text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            "flex items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            dc.scrollPill,
+          )}
         >
           <ArrowUp aria-hidden="true" className="size-3.5" />
           <span>{referenceOlderControlLabel(state)}</span>

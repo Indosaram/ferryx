@@ -8,30 +8,6 @@ beforeEach(cleanup);
 afterEach(cleanup);
 
 describe("MobileOverflowSheet", () => {
-  it("switches the chat kind from the sheet and closes it", () => {
-    const onSelect = vi.fn();
-    const onOpenChange = vi.fn();
-    render(
-      <MobileOverflowSheet
-        open
-        onOpenChange={onOpenChange}
-        structuredChat={{ label: "Use structured chat", disabled: false, onSelect }}
-      />,
-    );
-
-    fireEvent.click(screen.getByTestId("overflow-action-structured-chat"));
-
-    expect(onSelect).toHaveBeenCalledTimes(1);
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  it("keeps the chat kind switch disabled while a structured session opens", () => {
-    render(
-      <MobileOverflowSheet open onOpenChange={vi.fn()} structuredChat={{ label: "Opening…", disabled: true, onSelect: vi.fn() }} />,
-    );
-
-    expect(screen.getByTestId("overflow-action-structured-chat")).toBeDisabled();
-  });
   it("renders closed when open is false", () => {
     render(
       <MobileOverflowSheet

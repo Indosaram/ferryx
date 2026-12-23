@@ -2027,6 +2027,11 @@ git -C "$source_dir/src-tauri/vendor/ghostty" checkout --quiet --detach ${quoteS
 actual_ghostty="$(git -C "$source_dir/src-tauri/vendor/ghostty" rev-parse HEAD)"
 expected_ghostty="$(sed -n 's/.*EXPECTED_GHOSTTY_SHA:.*"\\([0-9a-f]\\{40\\}\\)".*/\\1/p' "$source_dir/src-tauri/native_terminal/build_ghostty.rs")"
 test "$actual_ghostty" = "$expected_ghostty"
+# Hold the host's build lock (scripts/lib/cargo-host-lock.pl) until this script ends. Unlike the
+# foreign-build wait below it never compiles alongside another Ferryx build: past the cap it fails.
+if [ -x "$HOME/.local/bin/ferryx-build-lock" ]; then
+  FERRYX_BUILD_LOCK_WAIT=${waitSeconds} "$HOME/.local/bin/ferryx-build-lock" hold $$
+fi
 ${targetLock}${foreignWait}cd "$source_dir"
 CARGO_TARGET_DIR=${quoteSh(`${hostConfig.buildRoot}/cargo-target`)} FERRYX_FFMPEG_CACHE=${quoteSh(`${hostConfig.buildRoot}/ffmpeg-cache`)} \\
   bash scripts/release-macos-prebuilt.sh ${quoteSh(plan.commitSha)} ${quoteSh(plan.tag)} ${quoteSh(String(plan.sourceDateEpoch))} "$workspace/prebuilt"

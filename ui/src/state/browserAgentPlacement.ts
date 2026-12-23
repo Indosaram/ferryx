@@ -2,6 +2,7 @@
 // browser, adopting the live backend session the spawn created (nothing is spawned or closed
 // here). Pure functions over the workspace state; `App.tsx` dispatches the result.
 
+import { isPairedProxySessionId } from "../lib/remoteProject";
 import type { LayoutState, TerminalSession, WorktreeIdentity } from "../lib/types";
 import { collectLeafIds } from "./paneTree";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
@@ -28,6 +29,7 @@ export type AttachedAgentPlacementInput = {
   workspaceId: string;
   /** From `describeTerminal`, when known. */
   incarnation?: string | null;
+  targetEpoch?: string | null;
   worktree?: WorktreeIdentity | null;
 };
 
@@ -46,6 +48,8 @@ export function planAttachedAgentSplit(
   if (!state.layout.tabs.some((tab) => tab.id === target.tabId)) return null;
   // A pane of the same worktree supplies the identity the new pane shares with it.
   const sibling = sessions.find((session) => (session.worktreePath ?? session.cwd) === input.cwd) ?? null;
+  // A sibling's epoch may name another daemon than the paired machine a proxy pane is bound to.
+  const daemonEpoch = isPairedProxySessionId(input.backendSessionId) ? input.targetEpoch : sibling?.daemonEpoch;
   const session: TerminalSession = {
     id: identity.frontendSessionId,
     cwd: input.cwd,
@@ -54,7 +58,7 @@ export function planAttachedAgentSplit(
     worktree: input.worktree ?? sibling?.worktree ?? null,
     backendSessionId: input.backendSessionId,
     agentType: input.agent,
-    ...(sibling?.daemonEpoch ? { daemonEpoch: sibling.daemonEpoch } : {}),
+    ...(daemonEpoch ? { daemonEpoch } : {}),
     ...(input.incarnation ? { incarnation: input.incarnation } : {}),
     lifecycle: "working",
   };

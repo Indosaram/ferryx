@@ -622,13 +622,7 @@ fn remote_terminal_tab_label(label: String) -> String {
 }
 
 fn sanitize_activity_state(state: Option<String>) -> Option<String> {
-    let s = state?;
-    match s.trim().to_ascii_lowercase().as_str() {
-        "working" => Some("working".to_string()),
-        "waiting" | "blocked" => Some("waiting".to_string()),
-        "done" => Some("done".to_string()),
-        _ => None,
-    }
+    ferryx_core::protocol_kernels::sanitize_activity_state(&state?).map(str::to_string)
 }
 
 fn sanitize_agent_type(agent_type: Option<String>) -> Option<String> {

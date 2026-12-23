@@ -510,6 +510,16 @@ impl RemoteBrowserBackend for FakeDesktop {
         })
     }
 
+    fn heartbeat_driver<'a>(
+        &'a self,
+        _device_id: &'a str,
+        _connection_id: &'a str,
+        _subscription_id: &'a str,
+        _lease_epoch: u64,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move { Err(RemoteBrowserError::Unavailable("no app".into())) })
+    }
+
     fn capabilities(&self) -> BoxFuture<'_, BrowserCapabilities> {
         let available = self.available;
         Box::pin(async move {
@@ -592,6 +602,32 @@ async fn the_daemon_serves_the_desktop_browser_while_attached_and_headless_tabs_
         .execute_command(get_state(&tab.browser_id))
         .await
         .is_ok());
+}
+
+/// The socket names its own subscription id when it claims and renews, not the one the backend
+/// gave the viewer, so the claim is what ties that id to a headless tab.
+#[tokio::test]
+async fn a_headless_tab_lease_is_renewed_without_a_desktop_app() {
+    let headless = HeadlessBrowserBackend::new(FakeEngine::ready());
+    let lease = ActivityLease::new();
+    let tab = headless
+        .open_tab("https://example.com", DEFAULT_VIEWPORT, Some(&lease))
+        .await
+        .unwrap();
+    let detached = DaemonBrowserBackend::new(
+        Arc::new(FakeDesktop { available: false }),
+        Arc::clone(&headless),
+    );
+    detached
+        .claim_driver(&tab.browser_id, "device", "connection", "socket-sub", 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        detached
+            .heartbeat_driver("device", "connection", "socket-sub", 1)
+            .await,
+        Ok(())
+    );
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ export type SectionId =
   | "vault"
   | "notifications"
   | "remote"
+  | "mcp"
   | "plan"
   | "permissions"
   | "ssh"

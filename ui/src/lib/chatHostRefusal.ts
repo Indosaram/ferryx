@@ -1,11 +1,11 @@
 /**
  * A paired host's refusal to serve chat, named.
  *
- * The daemon's forward lanes (`remote/reference_chat/paired_forward.rs` and
- * `remote/structured_chat_forward.rs`) attach `details: { hostId, hostLabel, cause }` to every
- * refusal whose cause they know. This reads that structured shape, never the message text, and
- * words the one sentence a chat pane shows for it. `localDaemonTooOld` is the one cause this
- * computer names about itself: its own daemon predates the forward and was never sent it.
+ * The daemon's forward lane (`remote/reference_chat/paired_forward.rs`) attaches
+ * `details: { hostId, hostLabel, cause }` to every refusal whose cause it knows. This reads that
+ * structured shape, never the message text, and words the one sentence a chat pane shows for it.
+ * `localDaemonTooOld` is the one cause this computer names about itself: its own daemon predates
+ * the forward and was never sent it.
  */
 
 export type ChatHostRefusalCause = "ownerTooOld" | "unreachable" | "repairRequired" | "expired" | "localDaemonTooOld";

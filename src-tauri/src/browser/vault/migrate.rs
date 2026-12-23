@@ -28,6 +28,8 @@ use super::store::{validate, NewLogin, VaultError, VaultStore, STORE_FILE};
 /// Stable error code reported whenever migration aborts and falls back to the legacy store.
 pub const MIGRATION_FAILED: &str = "MIGRATION_FAILED";
 
+const MIGRATION_LOCK_FILE: &str = "vault.json.migrate.lock";
+
 /// Outcome of opening the browser vault with first-open migration support.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrationStatus {
@@ -66,6 +68,19 @@ pub fn open_or_migrate_with_owner(
 ) -> Result<MigrationOutcome, VaultError> {
     let store = VaultStore::connect(owner)?;
     let legacy_path = legacy_dir.join(STORE_FILE);
+    if !legacy_path.exists() {
+        return Ok(MigrationOutcome {
+            store,
+            status: MigrationStatus::NoLegacyStore,
+        });
+    }
+
+    let _migration_lock = match acquire_migration_lock(legacy_dir) {
+        Ok(lock) => lock,
+        Err(error) => return abort_to_legacy_fallback(legacy_dir, legacy_keystore, error),
+    };
+    // Re-check under the lock: a concurrent caller may have finished migrating and renamed
+    // `vault.json` while this caller was waiting.
     if !legacy_path.exists() {
         return Ok(MigrationOutcome {
             store,
@@ -154,6 +169,21 @@ fn abort_to_legacy_fallback(
             "{MIGRATION_FAILED}: {reason}"
         ))),
     }
+}
+
+fn acquire_migration_lock(legacy_dir: &Path) -> Result<std::fs::File, VaultError> {
+    let lock_path = legacy_dir.join(MIGRATION_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    // OS file lock (`flock` on Unix, `LockFileEx` on Windows) serializes concurrent threads and
+    // processes migrating the same directory; released automatically when `file` drops. The lock
+    // file is intentionally never unlinked so waiters never lock a stale inode.
+    file.lock()?;
+    Ok(file)
 }
 
 fn now_secs() -> u64 {

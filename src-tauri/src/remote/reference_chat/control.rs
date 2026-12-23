@@ -20,7 +20,7 @@ use super::model_discovery::{
     self, DiscoveredModels, DiscoveryError, CLAUDE_PROBE_ARGS, CLAUDE_PROBE_PROGRAM,
     CODEX_PROBE_ARGS, CODEX_PROBE_PROGRAM, DISCOVERY_PROBE_TIMEOUT, DISCOVERY_STDOUT_LIMIT,
     GROK_PROBE_ARGS, GROK_PROBE_PROGRAM, MAHO_PROBE_ARGS, MAHO_PROBE_PROGRAM, OMO_PROBE_ARGS,
-    OMO_PROBE_PROGRAM, OPENCODE_PROBE_ARGS, OPENCODE_PROBE_PROGRAM,
+    OMO_PROBE_PROGRAM, OPENCODE_PROBE_ARGS, OPENCODE_PROBE_PROGRAM, TABLE_DISCOVERY_STDOUT_LIMIT,
 };
 use super::prompt_codex::{
     parse_reference_codex_prompt, ReferenceCodexPrompt, ReferenceCodexResponder,
@@ -99,6 +99,7 @@ pub struct ProbeSpec {
     pub args: &'static [&'static str],
     pub stdin: String,
     pub cwd: Option<String>,
+    pub stdout_limit: usize,
 }
 
 /// Bounded probe result. Parsers never see [`ProbeRaw::Oversized`].
@@ -352,9 +353,19 @@ impl CliIdentityLookup for SystemCliIdentity {
         let provider = provider.to_string();
         let launch_program = launch_program.map(str::to_string);
         Box::pin(async move {
-            let search = std::env::var_os("PATH")
+            let mut search = std::env::var_os("PATH")
                 .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
                 .unwrap_or_default();
+            if launch_program.is_none() {
+                crate::ipc::agents::await_search_paths(Duration::from_secs(2)).await;
+                if let Some(extra) = crate::ipc::agents::resolved_search_paths() {
+                    for dir in extra {
+                        if !search.contains(dir) {
+                            search.push(dir.clone());
+                        }
+                    }
+                }
+            }
             let identity: Option<CliIdentity> = crate::ipc::run_blocking(move || {
                 Ok(verified_cli_identity(
                     &provider,
@@ -397,36 +408,42 @@ pub fn probe_spec_for(provider: &str, cwd: Option<&str>) -> Option<ProbeSpec> {
             args: CLAUDE_PROBE_ARGS,
             stdin: model_discovery::claude_probe_stdin(),
             cwd,
+            stdout_limit: DISCOVERY_STDOUT_LIMIT,
         }),
         "codex" => Some(ProbeSpec {
             program: CODEX_PROBE_PROGRAM,
             args: CODEX_PROBE_ARGS,
             stdin: model_discovery::codex_probe_stdin(),
             cwd,
+            stdout_limit: DISCOVERY_STDOUT_LIMIT,
         }),
         "grok" => Some(ProbeSpec {
             program: GROK_PROBE_PROGRAM,
             args: GROK_PROBE_ARGS,
             stdin: String::new(),
             cwd,
+            stdout_limit: DISCOVERY_STDOUT_LIMIT,
         }),
         "maho" => Some(ProbeSpec {
             program: MAHO_PROBE_PROGRAM,
             args: MAHO_PROBE_ARGS,
             stdin: String::new(),
             cwd,
+            stdout_limit: TABLE_DISCOVERY_STDOUT_LIMIT,
         }),
         "omo" => Some(ProbeSpec {
             program: OMO_PROBE_PROGRAM,
             args: OMO_PROBE_ARGS,
             stdin: String::new(),
             cwd,
+            stdout_limit: TABLE_DISCOVERY_STDOUT_LIMIT,
         }),
         "opencode" => Some(ProbeSpec {
             program: OPENCODE_PROBE_PROGRAM,
             args: OPENCODE_PROBE_ARGS,
             stdin: String::new(),
             cwd,
+            stdout_limit: TABLE_DISCOVERY_STDOUT_LIMIT,
         }),
         _ => None,
     }
@@ -464,13 +481,18 @@ pub fn composer_from_models(
     } else {
         ReferenceComposerOptionApply::Command
     };
+    let omit_choice_efforts = matches!(provider, "maho" | "omo");
     let choices = models
         .models
         .iter()
         .map(|model| ReferenceComposerModelChoice {
             id: model.id.clone(),
             label: model.label.clone(),
-            efforts: model.efforts.clone(),
+            efforts: if omit_choice_efforts {
+                Vec::new()
+            } else {
+                model.efforts.clone()
+            },
         })
         .collect();
     let effort_values = models
@@ -1478,8 +1500,31 @@ async fn discover(provider: &str, cwd: Option<&str>, probe: &dyn DiscoveryProbe)
     }
 }
 
+fn provider_command(program: &str) -> tokio::process::Command {
+    provider_command_in(program, crate::ipc::agents::resolved_search_paths())
+}
+
+fn provider_command_in(program: &str, dirs: Option<&[PathBuf]>) -> tokio::process::Command {
+    let Some(dirs) = dirs else {
+        return tokio::process::Command::new(program);
+    };
+    let mut command = match crate::ipc::agents::resolve_binary(program, dirs) {
+        Some(path) => tokio::process::Command::new(path),
+        None => tokio::process::Command::new(program),
+    };
+    if let Ok(path) = std::env::join_paths(dirs) {
+        command.env("PATH", path);
+    }
+    command
+}
+
+async fn await_provider_path() {
+    crate::ipc::agents::await_search_paths(Duration::from_secs(2)).await;
+}
+
 async fn run_host_probe(spec: ProbeSpec) -> ProbeRaw {
-    let mut command = tokio::process::Command::new(spec.program);
+    await_provider_path().await;
+    let mut command = provider_command(spec.program);
     command
         .args(spec.args)
         .stdin(std::process::Stdio::piped())
@@ -1499,6 +1544,7 @@ async fn run_host_probe(spec: ProbeSpec) -> ProbeRaw {
         let _ = stdin.shutdown().await;
     }
     let mut stdout = child.stdout.take();
+    let stdout_limit = spec.stdout_limit;
     let read = async {
         let Some(stdout) = stdout.as_mut() else {
             return ProbeRaw::Stdout(String::new());
@@ -1510,15 +1556,13 @@ async fn run_host_probe(spec: ProbeSpec) -> ProbeRaw {
             match stdout.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    let room = DISCOVERY_STDOUT_LIMIT
-                        .saturating_add(1)
-                        .saturating_sub(buf.len());
+                    let room = stdout_limit.saturating_add(1).saturating_sub(buf.len());
                     if room == 0 {
                         return ProbeRaw::Oversized;
                     }
                     let take = n.min(room);
                     buf.extend_from_slice(&chunk[..take]);
-                    if buf.len() > DISCOVERY_STDOUT_LIMIT {
+                    if buf.len() > stdout_limit {
                         return ProbeRaw::Oversized;
                     }
                 }
@@ -1559,6 +1603,8 @@ pub fn probed_kind(registry_id: &str) -> Option<ReferenceNativeHistoryKind> {
         ReferenceNativeHistoryKind::Claude => Some(ReferenceNativeHistoryKind::Claude),
         ReferenceNativeHistoryKind::Codex => Some(ReferenceNativeHistoryKind::Codex),
         ReferenceNativeHistoryKind::Grok => Some(ReferenceNativeHistoryKind::Grok),
+        ReferenceNativeHistoryKind::Omo => Some(ReferenceNativeHistoryKind::Omo),
+        ReferenceNativeHistoryKind::Opencode => Some(ReferenceNativeHistoryKind::Opencode),
         _ => None,
     }
 }
@@ -2164,6 +2210,7 @@ mod tests {
             args: &[],
             stdin: String::new(),
             cwd: None,
+            stdout_limit: DISCOVERY_STDOUT_LIMIT,
         })
         .await;
         assert_eq!(raw, ProbeRaw::SpawnFailed);
@@ -2393,7 +2440,9 @@ mod tests {
         let host = scripted_host();
         let clock = ManualClock(AtomicUsize::new(10));
         seed_codex(&host, 10);
-        let menu = include_str!("fixtures/codex/model-list.txt").to_string();
+        let menu =
+            include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-list.txt")
+                .to_string();
         let pane = SeqPane {
             screens: vec![
                 String::new(),
@@ -2443,7 +2492,10 @@ mod tests {
         let host = scripted_host();
         let clock = ManualClock(AtomicUsize::new(10));
         seed_codex(&host, 10);
-        let levels = include_str!("fixtures/codex/model-levels.txt").to_string();
+        let levels = include_str!(
+            "../../../../crates/ferryx-remote-chat/src/fixtures/codex/model-levels.txt"
+        )
+        .to_string();
         let pane = SeqPane {
             screens: vec![
                 String::new(),
@@ -2607,6 +2659,12 @@ mod tests {
         assert!(!launch_maps_to_verified_cli("maho", Some("wrapper-script")));
         assert!(!launch_maps_to_verified_cli("pi", None));
 
+        assert_eq!(probed_kind("maho"), Some(ReferenceNativeHistoryKind::Omo));
+        assert_eq!(probed_kind("omo"), Some(ReferenceNativeHistoryKind::Omo));
+        assert_eq!(
+            probed_kind("opencode"),
+            Some(ReferenceNativeHistoryKind::Opencode)
+        );
         assert_eq!(probe_spec_for("maho", None).map(|s| s.program), Some("mhc"));
         assert_eq!(probe_spec_for("omo", None).map(|s| s.program), Some("omo"));
         assert_eq!(
@@ -2735,5 +2793,126 @@ mod tests {
             );
         }
         drop(held_gate);
+    }
+
+    #[tokio::test]
+    async fn maho_composer_host_loads_over_256kib_table_cuts_per_choice_efforts_and_refuses_past_table_cap(
+    ) {
+        let mut large_maho = String::from(
+            "provider                    model                                                           context  max-out  thinking  images\n",
+        );
+        for i in 0..2200 {
+            large_maho.push_str(&format!(
+                "alibaba-token-plan          model-catalog-entry-{i:04}-long-name-for-size-check               1M       131.1K   yes       yes   \n"
+            ));
+        }
+        assert!(large_maho.len() > DISCOVERY_STDOUT_LIMIT);
+        assert!(large_maho.len() <= TABLE_DISCOVERY_STDOUT_LIMIT);
+
+        let host = scripted_host();
+        let probe = ScriptProbe {
+            raw: Mutex::new(ProbeRaw::Stdout(large_maho)),
+            calls: AtomicUsize::new(0),
+        };
+        let clock = ManualClock(AtomicUsize::new(10_000));
+        let caps = host
+            .composer_for(
+                "maho",
+                Some("/work/maho"),
+                Some("/home"),
+                None,
+                &probe,
+                &clock,
+            )
+            .await
+            .expect("maho composer");
+        let models = caps.models.as_ref().expect("maho models");
+        assert_eq!(models.choices.len(), 2200);
+        assert!(
+            models.choices.iter().all(|c| c.efforts.is_empty()),
+            "maho per-choice efforts must be omitted in favor of the single Thinking option"
+        );
+        assert!(
+            caps.options
+                .iter()
+                .any(|o| o.id == CONTROL_EFFORT_ID && o.label == "Thinking" && o.values.len() == 7),
+            "generic Thinking option must remain present"
+        );
+
+        let serialized = serde_json::to_vec(&caps).expect("serialize maho composer");
+        let with_efforts_len = {
+            let mut inflated = caps.clone();
+            if let Some(m) = inflated.models.as_mut() {
+                let eff: Vec<String> = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect();
+                for c in &mut m.choices {
+                    c.efforts = eff.clone();
+                }
+            }
+            serde_json::to_vec(&inflated)
+                .expect("serialize inflated")
+                .len()
+        };
+        assert!(
+            serialized.len() + 100_000 < with_efforts_len,
+            "omitting per-choice efforts must save >100 KiB (got {} vs {})",
+            serialized.len(),
+            with_efforts_len
+        );
+
+        let oversized_host = scripted_host();
+        let oversized_probe = ScriptProbe {
+            raw: Mutex::new(ProbeRaw::Stdout(
+                "x".repeat(TABLE_DISCOVERY_STDOUT_LIMIT + 1),
+            )),
+            calls: AtomicUsize::new(0),
+        };
+        let refused = oversized_host
+            .composer_for(
+                "maho",
+                Some("/work/maho-oversized"),
+                Some("/home"),
+                None,
+                &oversized_probe,
+                &clock,
+            )
+            .await;
+        assert!(
+            refused.is_none(),
+            "output beyond TABLE_DISCOVERY_STDOUT_LIMIT must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_runs_from_the_login_search_path_and_passes_it_on() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let empty = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let program = bin.path().join("fake-provider");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dirs = vec![empty.path().to_path_buf(), bin.path().to_path_buf()];
+
+        let command = provider_command_in("fake-provider", Some(&dirs));
+        let spawned = command.as_std();
+        assert_eq!(spawned.get_program(), program.as_os_str());
+        let path = spawned
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value)
+            .expect("PATH is set");
+        assert_eq!(std::env::split_paths(path).collect::<Vec<_>>(), dirs);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn before_the_login_shell_answers_the_process_path_decides() {
+        let command = provider_command_in("fake-provider", None);
+        assert_eq!(command.as_std().get_program(), "fake-provider");
+        assert!(command.as_std().get_envs().all(|(key, _)| key != "PATH"));
     }
 }

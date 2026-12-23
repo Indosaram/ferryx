@@ -11,10 +11,9 @@ src-tauri/src/remote/reference_chat/fixtures/** text eol=lf
 # Signed engine manifest fixtures (current and previous release): the signatures cover these exact
 # bytes, so never convert them.
 src-tauri/src/browser/fixtures/engine-release*/** -text
-# Page scripts and word lists the browser host embeds with include_str!: tests and injected
+# Page scripts the browser host embeds with include_str!: tests and injected
 # scripts compare their text, so a CRLF checkout (core.autocrlf on Windows) must not change it.
 src-tauri/src/browser/**/*.js text eol=lf
 src-tauri/src/browser/**/*.css text eol=lf
 src-tauri/src/browser/**/*.html text eol=lf
-src-tauri/src/browser/vault/wordlist.txt text eol=lf
 crates/browser-engine-protocol/src/*.js text eol=lf

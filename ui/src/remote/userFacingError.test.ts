@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { TunnelError } from "./attachTunnel";
-import { userFacingCode, userFacingError } from "./userFacingError";
+import { isHostUnknownError, userFacingCode, userFacingError } from "./userFacingError";
 
 class Coded extends Error {
   constructor(readonly code: string, message: string, readonly status?: number) {
@@ -67,5 +67,21 @@ describe("userFacingError", () => {
       "This terminal is open on another device. Take it over here, or close it there first.",
     );
     expect(userFacingError(expired)).not.toBe(userFacingError(conflict));
+  });
+
+  it("never echoes a raw relay refusal, whatever its code", () => {
+    const text = userFacingError({ code: "WEIRD", message: "HTTP 400: unknown host" }, { action: "load the worktrees" });
+    expect(text).not.toMatch(/HTTP|unknown host/i);
+    expect(userFacingError(new Coded("WEIRD", 'HTTP 502: {"error":"bad gateway"}'))).toBe("Something went wrong. Try again.");
+  });
+
+  it("words a computer the relay no longer knows as removed from the account", () => {
+    const removed = "This computer is no longer connected to your account.";
+    expect(userFacingError({ code: "HOST_UNKNOWN" })).toBe(removed);
+    expect(userFacingCode(new Coded("MACHINE_NOT_FOUND", "no such machine on this account", 404))).toBe("HOST_UNKNOWN");
+    expect(userFacingCode(new Coded("BAD_REQUEST", "unknown host: Indoui-MacBookPro-3.local", 400))).toBe("HOST_UNKNOWN");
+    expect(userFacingCode({ code: "WEIRD", message: "HTTP 400: unknown host" })).toBe("HOST_UNKNOWN");
+    expect(isHostUnknownError(new Coded("SERVER", "unknown host", 500))).toBe(false);
+    expect(isHostUnknownError(new Coded("NOT_FOUND", "no such worktree", 404))).toBe(false);
   });
 });

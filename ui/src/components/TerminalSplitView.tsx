@@ -62,11 +62,13 @@ import {
 } from "../state/paneTree";
 import { BrowserPane } from "./BrowserPane";
 import { FilePreviewPane } from "./FilePreviewPane";
+import { RemoteBrowserPane } from "./RemoteBrowserPane";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
 import { TabBar } from "./TabBar";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
+import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
 import { isChatSupportedAgent } from "../lib/paneChatPreferences";
 import { useAttentionFrameEnabled } from "../lib/notificationSettings";
@@ -257,6 +259,8 @@ type TerminalSplitViewProps = {
   /** Multi-window: omit to hide the "Move to Window" tab menu entries. */
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
+  /** Opens the picker of browser tabs on paired machines. Omit to hide its menu entry. */
+  onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab?: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -268,7 +272,7 @@ type TerminalSplitViewProps = {
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
   onNavigateBrowserTab?: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab?: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab?: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane?: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   /** Places a fresh browser surface beside this pane instead of in its own tab. */
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -346,6 +350,7 @@ export function TerminalSplitView({
   onMoveTabToWindow,
   listOtherWindows,
   onAddBrowserTab = NOOP,
+  onAddRemoteBrowserTab,
   onDuplicateBrowserTab = NOOP,
   onAddMarkdown,
   onAddMobileEmulator,
@@ -658,6 +663,7 @@ export function TerminalSplitView({
     onMoveTabToWindow,
     listOtherWindows,
     onAddBrowserTab,
+    onAddRemoteBrowserTab,
     onDuplicateBrowserTab,
     onAddMarkdown,
     onAddMobileEmulator,
@@ -753,6 +759,7 @@ export function TerminalSplitView({
             onClose={onCloseTab}
             onAdd={onAddTab}
             onAddBrowser={onAddBrowserTab}
+            onAddRemoteBrowser={onAddRemoteBrowserTab}
             onDuplicateBrowser={onDuplicateBrowserTab}
             onAddMarkdown={onAddMarkdown}
             onAddMobileEmulator={onAddMobileEmulator}
@@ -903,6 +910,7 @@ type TabGroupViewProps = {
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
   onAddBrowserTab: (url?: string, profileId?: string) => void;
+  onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -913,7 +921,7 @@ type TabGroupViewProps = {
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   onMoveTabToSplit?: (
     tabId: string,
@@ -989,6 +997,7 @@ function TabGroupView({
   onMoveTabToWindow,
   listOtherWindows,
   onAddBrowserTab,
+  onAddRemoteBrowserTab,
   onAddMarkdown,
   onDuplicateBrowserTab,
   onAddMobileEmulator,
@@ -1180,6 +1189,14 @@ function TabGroupView({
           focusGroup();
           onAddBrowserTab(url, profileId);
         }}
+        onAddRemoteBrowser={
+          onAddRemoteBrowserTab
+            ? () => {
+                focusGroup();
+                onAddRemoteBrowserTab();
+              }
+            : undefined
+        }
         onDuplicateBrowser={onDuplicateBrowserTab}
         onAddMarkdown={
           onAddMarkdown
@@ -1340,7 +1357,7 @@ type PaneRendererProps = {
     bindingKey?: string | null,
   ) => void;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   /** Places a browser surface beside this leaf instead of in its own tab. */
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -1421,6 +1438,8 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
       return b.kind === "terminal" && a.sessionId === b.sessionId;
     case "remoteDesktop":
       return b.kind === "remoteDesktop" && a.hostId === b.hostId;
+    case "remoteBrowser":
+      return b.kind === "remoteBrowser" && a.hostId === b.hostId && a.browserId === b.browserId;
     case "mail":
       return b.kind === "mail";
     case "dag":
@@ -1654,7 +1673,7 @@ type PaneLeafViewProps = {
     bindingKey?: string | null,
   ) => void;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -1769,6 +1788,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const broadcastSelected = broadcastSelection.has(leafId);
   const [browserMenu, setBrowserMenu] = React.useState<BrowserPaneMenuState>(null);
   const [isFocusedWithin, setIsFocusedWithin] = React.useState(false);
+  const advancedFeatures = useAdvancedFeatures();
   // A pointer press focuses the drag handle (browser panes have no terminal focus sink to take
   // it back); Enter/Space typed afterwards belongs to the page, not to a keyboard pane drag.
   const handleFocusedByPointerRef = React.useRef(false);
@@ -1889,6 +1909,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
     void Promise.resolve(onRestartPane(session.id)).then(
       () => setRestartError(null),
       (error: unknown) => {
+        // A pane without a process shows the failed start in its own status bar.
+        if (session.backendSessionId === null) return;
         // The pane keeps its original process: surface the failure here instead of closing it.
         // The restart path rejects with the structured { code, message, details } shape, which is
         // not an Error instance, so read the message through the shared parser rather than
@@ -2216,7 +2238,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
           >
             <Rows2 className="size-3" />
           </IconButton>
-          {onSplitWithBrowser ? (
+          {advancedFeatures && onSplitWithBrowser ? (
             <IconButton
               label="Split pane right with browser"
               data-testid="pane-split-browser"
@@ -2341,7 +2363,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
         <div
           data-testid="pane-restart-error"
           role="alert"
-          className="absolute inset-x-0 top-5 z-30 flex items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive"
+          className="absolute inset-x-0 top-5 z-30 flex items-center gap-2 border-b border-destructive/40 bg-card px-2 py-1 text-[11px] text-destructive"
         >
           <span className="min-w-0 flex-1 truncate">{restartError}</span>
           <button type="button" className="rounded px-1.5 py-0.5 underline hover:bg-destructive/20" onClick={() => { setRestartError(null); runRestart(); }}>
@@ -2496,6 +2518,14 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   label={tab.label}
                   visible={tabVisible && !hiddenByZoom}
                   occluded={showsDropFeedback}
+                />
+              );
+            case "remoteBrowser":
+              return (
+                <RemoteBrowserPane
+                  hostId={content.hostId}
+                  browserId={content.browserId}
+                  visible={tabVisible && !hiddenByZoom}
                 />
               );
             case "dag": {

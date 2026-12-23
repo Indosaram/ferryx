@@ -1,6 +1,7 @@
 import type React from "react";
 import type { DesktopChatSendChoice } from "../../../lib/desktopChat";
 import type { SendMode } from "../../../lib/scopedContracts";
+import type { AttachmentRef } from "../../../lib/supervisorChatTypes";
 import type { VoiceConversationProps } from "../../../components/supervisor/VoiceConversationButton";
 import type { HeldMessage } from "../referenceQueue";
 import type { FollowUpMessage } from "../referenceFollowUp";
@@ -114,7 +115,9 @@ export interface MobileChatComposerProps {
   /** One thing the user can do about the warning (retry, reconnect), drawn beside it. */
   readonly warningAction?: { readonly label: string; readonly onAction: () => void } | null;
   /** Send the draft. `false` means the owner kept it (held, refused) and the box must not clear. */
-  readonly onSend: (text: string) => boolean | void;
+  readonly onSend: (text: string, stagedAttachments?: readonly AttachmentRef[]) => boolean | void;
+  /** True while a turn cancel request is in flight (shows spinner on Stop button). */
+  readonly stopping?: boolean;
   /**
    * Free-form voice for this conversation. Present, the composer draws a talk button beside
    * dictation and sends what was said through this same `onSend`, so a voice turn is a normal turn.
@@ -183,5 +186,31 @@ export interface MobileChatComposerProps {
   readonly showDictionaryHints?: boolean;
   /** Compact harness/model trigger rendered beside mic/send inside the composer pill. */
   readonly harnessTrigger?: React.ReactNode;
+  /** Extra controls placed on the left side of the toolbar, right beside the attach button. */
+  readonly leftControls?: React.ReactNode;
+  /** Optional header rendered inside the composer card above the textarea (e.g. staged image chips). */
+  readonly cardHeader?: React.ReactNode;
+  /** Optional status notice rendered inside the composer card below the textarea. */
+  readonly cardNotice?: React.ReactNode;
+  /** Optional popover/overlay anchored to the composer card container. */
+  readonly cardOverlay?: React.ReactNode;
+  /** Extra disabled guard for the attach button without disabling the whole composer. */
+  readonly attachDisabled?: boolean;
+  /** Custom tooltip/label for the attach button. */
+  readonly attachTitle?: string;
+  /** Optional file `accept` filter for the hidden file input (e.g. `"image/*"`). */
+  readonly attachAccept?: string;
+  /** Disable only submission while keeping the draft editable. */
+  readonly submitDisabled?: boolean;
+  /** Show a loading spinner in the primary submit slot while a send is in flight. */
+  readonly submitting?: boolean;
+  /** Optional primary control rendered in place of Send while the draft is empty (e.g. Live voice). */
+  readonly emptyPrimaryAction?: React.ReactNode;
+  /** Override test ids when a host surface keeps an existing DOM contract. */
+  readonly inputTestId?: string;
+  readonly sendTestId?: string;
+  readonly stopTestId?: string;
+  readonly attachTestId?: string;
+  readonly fileInputTestId?: string;
 }
 

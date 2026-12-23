@@ -1,7 +1,14 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { listBrowsers } from "../../lib/browserTauri";
 import { BrowserSection } from "./BrowserSection";
+
+const library = vi.hoisted(() => ({ clearAllBrowserHistory: vi.fn(async () => undefined) }));
+vi.mock("../../lib/browserLibrary", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../lib/browserLibrary")>()),
+  clearAllBrowserHistory: library.clearAllBrowserHistory,
+}));
 
 vi.mock("./SiteSettingsGroup", () => ({ SiteSettingsGroup: () => null }));
 vi.mock("./CodecPinnedSitesGroup", () => ({ CodecPinnedSitesGroup: () => null }));
@@ -52,7 +59,19 @@ describe("BrowserSection failure handling", () => {
     fireEvent.click(focusBtn);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Focus failed: BROWSER_NOT_FOUND");
+    expect(alert).toHaveTextContent("Focus failed: This tab is no longer open.");
+    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
+  });
+
+  it("keeps one action's failure when another action succeeds", async () => {
+    vi.mocked(listBrowsers).mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "boom" });
+    render(<BrowserSection />);
+    expect(await screen.findByTestId("browser-settings-error")).toHaveTextContent("List browser tabs failed");
+
+    fireEvent.click(screen.getByRole("switch", { name: "Remember browsing history" }));
+    await waitFor(() => expect(library.clearAllBrowserHistory).toHaveBeenCalledTimes(1));
+    await act(async () => {});
+    expect(screen.getByTestId("browser-settings-error")).toHaveTextContent("List browser tabs failed");
   });
 
   it("shows an error alert when resetting settings fails to apply zoom to open tabs", async () => {

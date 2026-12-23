@@ -21,6 +21,7 @@ import {
   type RunSetupOptions,
   type SetupCallResult,
 } from "../lib/supervisorSetupModel";
+import { HOST_UNKNOWN, isHostUnknownError, userFacingError } from "./userFacingError";
 
 export const SUPERVISOR_CAPABILITY = "supervisorV1";
 export const SUPERVISOR_CHANGED_FRAME = "supervisorChanged";
@@ -70,12 +71,24 @@ function objectOf(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
+/**
+ * A computer the relay or hub no longer knows ("unknown host") is HOST_UNKNOWN, carrying the copy
+ * a phone shows; the raw text stays in the console for diagnostics.
+ */
+function hostUnknown(raw: unknown): { code: string; message: string } {
+  console.warn("supervisor: this computer is no longer known to the relay", raw);
+  return { code: HOST_UNKNOWN, message: userFacingError({ code: HOST_UNKNOWN }) };
+}
+
 function errorOf(res: SupervisorHttpResponse): { code: string; message: string } {
   const data = objectOf(decodeJson(res.body));
   // The machine API answers `{error: {code, message}}`; older routes answered `{code, message}`.
   const envelope = objectOf(data?.error) ?? data;
   const code = typeof envelope?.code === "string" && envelope.code ? envelope.code : (STATUS_CODES[res.status] ?? "HTTP_ERROR");
   const message = typeof envelope?.message === "string" && envelope.message ? envelope.message : `Supervisor request failed (${res.status})`;
+  // A relay that no longer knows the computer answers in plain text, not the API envelope.
+  const text = envelope ? message : typeof res.body === "string" ? res.body : new TextDecoder().decode(res.body);
+  if (isHostUnknownError({ code, message: text, status: res.status })) return hostUnknown({ code, status: res.status, message: text });
   return { code, message };
 }
 
@@ -94,6 +107,7 @@ export function standbyHolderOf(res: SupervisorHttpResponse): StandbyHolder | nu
 }
 
 function offline(err: unknown): { code: string; message: string } {
+  if (isHostUnknownError(err)) return hostUnknown(err);
   return { code: SUPERVISOR_OFFLINE, message: err instanceof Error ? err.message : String(err) };
 }
 
@@ -357,7 +371,7 @@ function settle(result: SupervisorSnapshotResult): Settled {
     case "unsupported":
       return { state: "unsupported", snapshot: null, error: null };
     case "error":
-      return { state: result.code === SUPERVISOR_OFFLINE ? "offline" : "error", snapshot: null, error: result };
+      return { state: result.code === SUPERVISOR_OFFLINE || result.code === HOST_UNKNOWN ? "offline" : "error", snapshot: null, error: result };
     default: {
       const unreachable: never = result;
       return unreachable;

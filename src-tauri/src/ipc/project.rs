@@ -137,7 +137,7 @@ pub fn initial_project_from_path(
 /// to that existing project instead of gaining a second alias, so the registry
 /// holds at most one ID per repository root. When `preferred_id` is `None` the
 /// ID is derived from the root's folder name.
-fn register_canonical_project(
+pub(crate) fn register_canonical_project(
     registry: &WorkspaceRegistry,
     repo_path: &Path,
     preferred_id: Option<&str>,

@@ -29,6 +29,7 @@
 //! | `forgetMemory` | `{forgotten: true, memoryId}` (`NOT_FOUND` when unknown) |
 //! | `outboxList` | [`OutboxList`] (daemon only) |
 //! | `outboxDiscard` | `{discarded, requestId}` (daemon only) |
+//! | `cancelTurn` | [`CancelTurnResult`] (handled by the daemon's live cancellation registry) |
 use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,11 @@ pub enum ChatOp {
     OutboxDiscard {
         request_id: String,
     },
+    /// Cancels an in-flight turn on the holder.
+    CancelTurn {
+        thread_id: String,
+        request_id: String,
+    },
 }
 
 impl ChatOp {
@@ -141,6 +147,7 @@ impl ChatOp {
             Self::ForgetMemory { .. } => "forgetMemory",
             Self::OutboxList {} => "outboxList",
             Self::OutboxDiscard { .. } => "outboxDiscard",
+            Self::CancelTurn { .. } => "cancelTurn",
         }
     }
 
@@ -156,6 +163,7 @@ impl ChatOp {
                 | Self::PutMemory { .. }
                 | Self::ForgetMemory { .. }
                 | Self::OutboxDiscard { .. }
+                | Self::CancelTurn { .. }
         )
     }
 
@@ -172,10 +180,11 @@ impl ChatOp {
         matches!(self, Self::OutboxList {} | Self::OutboxDiscard { .. })
     }
 
-    /// The caller's `requestId` of a `sendTurn`, when it named one.
+    /// The caller's `requestId` of a `sendTurn` or `cancelTurn`, when it named one.
     pub fn request_id(&self) -> Option<&str> {
         match self {
             Self::SendTurn { input, .. } => input.request_id.as_deref(),
+            Self::CancelTurn { request_id, .. } => Some(request_id.as_str()),
             _ => None,
         }
     }
@@ -238,7 +247,18 @@ impl TurnStatus {
     }
 }
 
+pub use super::cancel::CancelTurnResult;
 pub use super::SendTurnResult;
+
+/// Activity state of an in-flight supervisor chat turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityState {
+    Thinking,
+    RunningTool,
+    WaitingForInput,
+    Idle,
+}
 
 /// A `sendTurn` answered without its result: queued in a standby's outbox (holder unreachable,
 /// or no holder known), or still running on the holder after the device route's bounded wait.
@@ -350,6 +370,20 @@ pub enum ChatEvent {
     },
     MemoryChanged {
         applied: u32,
+    },
+    TurnDelta {
+        thread_id: String,
+        turn_id: String,
+        request_id: String,
+        delta: String,
+        seq: u64,
+    },
+    ActivityChanged {
+        thread_id: String,
+        turn_id: String,
+        state: ActivityState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
 }
 
@@ -577,6 +611,10 @@ pub async fn run_op(
             "INVALID_REQUEST",
             "the chat outbox is a daemon's own; a hub does not serve it",
         )),
+        ChatOp::CancelTurn { .. } => Err(RequestFailure::new(
+            "NOT_IMPLEMENTED",
+            "turn cancellation is not yet implemented",
+        )),
     }
 }
 
@@ -752,6 +790,11 @@ mod tests {
                 true,
             ),
             (
+                json!({"op": "cancelTurn", "threadId": "t", "requestId": "r"}),
+                "cancelTurn",
+                true,
+            ),
+            (
                 json!({"op": "forgetMemory", "memoryId": "m"}),
                 "forgetMemory",
                 true,
@@ -800,6 +843,52 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
             json!({"kind": "outboxChanged", "machineId": "m", "queued": 1, "failed": 0})
+        );
+        let delta = ChatEvent::TurnDelta {
+            thread_id: "thr-1".into(),
+            turn_id: "turn-1".into(),
+            request_id: "req-1".into(),
+            delta: "hi".into(),
+            seq: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(&delta).unwrap(),
+            json!({
+                "kind": "turnDelta",
+                "threadId": "thr-1",
+                "turnId": "turn-1",
+                "requestId": "req-1",
+                "delta": "hi",
+                "seq": 2
+            })
+        );
+        let activity = ChatEvent::ActivityChanged {
+            thread_id: "thr-1".into(),
+            turn_id: "turn-1".into(),
+            state: ActivityState::RunningTool,
+            label: Some("bash".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&activity).unwrap(),
+            json!({
+                "kind": "activityChanged",
+                "threadId": "thr-1",
+                "turnId": "turn-1",
+                "state": "running_tool",
+                "label": "bash"
+            })
+        );
+        let cancel_op: ChatOp =
+            serde_json::from_value(json!({"op": "cancelTurn", "threadId": "t", "requestId": "r"}))
+                .unwrap();
+        assert_eq!(cancel_op.request_id(), Some("r"));
+        let cancel_res = CancelTurnResult {
+            cancelled: false,
+            status: "not_running".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&cancel_res).unwrap(),
+            json!({"cancelled": false, "status": "not_running"})
         );
         assert_eq!(
             crate::supervisor::request::status_for_code(TURN_IN_PROGRESS),

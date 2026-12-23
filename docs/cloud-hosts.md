@@ -48,6 +48,90 @@ GitHub must also be able to bill the owner for the machine:
 
 A refused create reports **every** meaningful line of `gh`'s output, because `gh` prints the billing assurance `Codespaces usage for this repository is paid for by <owner>` *before* the real error. A spending-limit, payment-required or Codespaces-not-enabled refusal is a `config` error (fix the account; a retry cannot help); an account already at its codespace maximum is a `conflict` error.
 
+## Profiles
+
+`cloud create --profile` picks what goes on the box. `omo` (the default) is everything described above.
+`bare` installs nothing, pushes no credential and uses no relay slot; it only runs commands.
+`acquire` never returns a bare box, and `socket` and `mhc` refuse one with `BARE_MACHINE`.
+
+## Running a command with credentials that stay on this host
+
+```bash
+# Create a box, sync a workspace in, run, write the changes as a patch, delete the box
+ferryx-cli cloud run --sync . --patch-out ./changes.patch --secret openai --secret github -- <cmd...>
+
+# The same on a box you keep
+ferryx-cli cloud create --provider daytona --name work --profile bare
+ferryx-cli cloud exec work --secret anthropic -- <cmd...>
+ferryx-cli cloud proxy work --secret anthropic   # held open; on the box: . ~/.ferryx-cloud/proxy-env
+ferryx-cli cloud delete work
+```
+
+The command sees each credential variable set to a random placeholder. Its HTTPS traffic goes to a
+loopback proxy on the box. A connection to a bound host is carried to this host over the box's own
+SSH or WebSocket channel, where the real value is put on the request. Any other connection is
+dialled by the box itself, so a box never reaches this host's LAN or Tailnet unless a binding names
+that host and port.
+
+| Option | Source of the value |
+| --- | --- |
+| `--secret anthropic\|openai\|google\|github\|npm\|pypi` | The usual variable of this host (`OPENAI_API_KEY`, `GITHUB_TOKEN`, ...) |
+| `--secret <preset>=vault:<item>`, `--secret ENV@host=vault:<item>` | One vault item, by id or title |
+| `--inject ENV@host[:port][,host][:<shape>]` | `ENV` on this host |
+| `--inject-cmd ENV@host...=<command>` | Output of a command on this host: words split on spaces or a JSON array, never a shell. It prints the value, or `{"value","expiresAt"}` with an RFC 3339 time |
+
+`<shape>` is `<Header>[:<prefix>]`, `basic[:<user>]` or `query:<name>`; the default is
+`Authorization: Bearer <value>`. A host without a port means HTTPS on 443. `--base-url` also sets
+`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` and `GOOGLE_GEMINI_BASE_URL` for clients that ignore proxies.
+
+A vault item is used only when the owner confirms presence, the vault policy has an `allow` rule for
+principal `ferryx:internal:cloud_run` with purpose `http` on that item, and the item names the host
+by its origin or a `cloud-run-host:<host>` tag.
+
+What it guarantees, and what it does not:
+
+- The real value is not in the box's files, environment or argv, nor in the catalog or logs. Echoes
+  of it in replies (plain, base64, URL-encoded, JSON-escaped, Basic) are replaced by the placeholder.
+- A program on the box can still *use* a bound credential for as long as the command runs. Bind only
+  what the command needs.
+- Not supported: request signing (AWS SigV4), mTLS, secrets in request bodies, WebSocket to a bound
+  host, replies compressed although `identity` was requested, and tools that need a login file.
+- Node reads proxy variables only from 22.21 and 24 on. An older Node connects directly and sends the
+  placeholder, so its request is rejected; use `--base-url` or a newer Node.
+- One bound connection carries at most 128 KiB per round trip to this host, about 0.6 MB/s at 200 ms.
+  A large private clone is slow; unbound traffic is not limited this way.
+- Redirects are returned to the client, never followed with a credential attached.
+- Ferryx sets no egress policy; traffic to unbound hosts is the provider's to limit.
+
+A timeout exits 124 and an interrupt 130. Both end the command on the box (signal, then SIGKILL after
+5 s), as does losing the connection. `cloud run` then deletes the box unless `--keep` is given.
+
+### Provider status for `bare`
+
+| Provider | Channel | Live check |
+| --- | --- | --- |
+| `daytona`, `daytona-alt` | SSH | `daytona`: full run passed. `daytona-alt` is the same adapter on another account and was not run |
+| `freestyle` | SSH | full run passed |
+| `blaxel` | WebSocket, private preview | full run passed, with Node and Python (the image has no `curl`) |
+| `e2b` | WebSocket, private port | full run passed with curl, git and Python; its Node 20.9 cannot use the proxy |
+| `codespaces`, `instabox` | none verified | `create --profile bare` is refused with `BARE_UNSUPPORTED` |
+
+A full run is: sync a workspace in, a streamed model call, a private `git clone` and API calls with
+bound credentials, an exact non-zero exit code, a patch with a changed, a deleted and a new binary
+file, and no machine left behind.
+
+Wire facts measured on 2026-12-23:
+
+- **Daytona, Freestyle** (`ssh -T`): a 10 MiB echo matches byte for byte, and a session that was silent
+  for 10 minutes still works.
+- **Blaxel**: `POST /sandboxes/{name}/previews` with `spec: {port, public: false}`, then
+  `POST .../previews/{preview}/tokens` with `spec.expiresAt`. The edge answers 401 without
+  `X-Blaxel-Preview-Token`, and drops a WebSocket after 60 s without traffic; a ping every 25 s
+  keeps it open.
+- **E2B**: `network: {allowPublicTraffic: false}` is create-only. Without
+  `e2b-traffic-access-token` the port answers 403. The token is in the create and connect replies,
+  never in `GET /sandboxes/{id}`.
+
 ## CLI usage
 
 ```bash
@@ -90,8 +174,8 @@ ferryx-cli cloud reconcile
 - `0`: success
 - `1`: runtime/provider failure
 - `2`: usage error, invalid machine name, unknown provider, or unknown machine
-- `3`: verb refused in the active dispatch mode (`MODE_A: use ferryx-cli cloud socket`)
-- `4`: `NO_RELAY_SLOT` — all relay machine slots in `~/.ferryx/cloud-slots/` are leased (refused before any billable `create` call)
+- `3`: no cloud machine of that name
+- `4`: refused: the verb is not available in this dispatch mode or for this box's profile, the provider has no verified `bare` channel, or `NO_RELAY_SLOT` — all relay machine slots in `~/.ferryx/cloud-slots/` are leased (refused before any billable `create` call)
 
 ## Cleanup and safety guarantees
 

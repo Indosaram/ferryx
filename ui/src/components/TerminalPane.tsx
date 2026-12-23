@@ -11,7 +11,7 @@ import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
-import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy } from "../lib/recoveryReasonCopy";
+import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
 import { usePageHidden } from "../lib/pageVisibility";
 import { openSettingsSection } from "../lib/browserExtensions";
@@ -181,12 +181,16 @@ export function TerminalPane({
   const isRemoteGone = session.backendUnavailableReason === REMOTE_SESSION_GONE_REASON &&
     isStandbyBackendSessionId(session.backendSessionId);
   const isSpawning = session.reconnectLifecycle === "spawning" || session.reconnectLifecycle === "validating";
-  const sshInstallPhase = useSshInstallPhase(session.workspaceId, isSshSession && isSpawning);
+  const sshInstallPhase = useSshInstallPhase(
+    session.workspaceId,
+    isSshSession && (isSpawning || (pendingLocal && session.recoveryState?.phase === "startFailed")),
+  );
   const remoteState = session.remoteConnectionState;
   const recoveryState = session.recoveryState;
+  const isStartFailed = recoveryState?.phase === "startFailed" && !isSpawning;
   // Automatic SSH recovery gave up after its attempt limit: the pane shows the disconnected branch
   // with an enabled Reconnect instead of a spinner that no longer has a retry behind it.
-  const isSshAutoRetryPaused = isSshSession && session.remoteAutoRetryPaused === true &&
+  const isSshAutoRetryPaused = isSshSession && !isStartFailed && session.remoteAutoRetryPaused === true &&
     recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" &&
     !isSpawning && remoteState !== "connected" && remoteState !== "expired" && remoteState !== "legacyLost";
   const isSshReconnecting = isSshSession && !isSshAutoRetryPaused && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" &&
@@ -195,13 +199,13 @@ export function TerminalPane({
   // still own it, or restore has not completed). That is a recoverable transport-level outage, so
   // it takes the same recoverable branch as `disconnected` and never the terminal expired branch.
   const isSshDisconnected = isSshAutoRetryPaused ||
-    (isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" && !isSpawning && (remoteState === "disconnected" || remoteState === "missing" || (!remoteState && (session.backendSessionId === null || session.lifecycle === "exited"))));
+    (isSshSession && !isStartFailed && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" && !isSpawning && (remoteState === "disconnected" || remoteState === "missing" || (!remoteState && (session.backendSessionId === null || session.lifecycle === "exited"))));
   const isSshExpired = isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && !isSpawning && remoteState === "expired";
   const isSshLegacyLost = isSshSession && recoveryState?.phase !== "recovering" && recoveryState?.phase !== "blocked" && recoveryState?.phase !== "exited" && !isSpawning && remoteState === "legacyLost";
   const isRecoveryRecovering = recoveryState?.phase === "recovering";
   const isRecoveryBlocked = recoveryState?.phase === "blocked";
   const isRecoveryExited = recoveryState?.phase === "exited";
-  const showSshOverlay = isSshSession && (isRecoveryRecovering || isRecoveryBlocked || isRecoveryExited || isSshReconnecting || isSshDisconnected || isSshExpired || isSshLegacyLost);
+  const showSshOverlay = isSshSession && (isStartFailed || isRecoveryRecovering || isRecoveryBlocked || isRecoveryExited || isSshReconnecting || isSshDisconnected || isSshExpired || isSshLegacyLost);
 
   const affordance = getAgentReconnectAffordance(session, sessions);
   // A daemon that has not answered yet is a transport-level outage, not a dead shell. Treat it as
@@ -210,7 +214,7 @@ export function TerminalPane({
   // affordance, so it is excluded here and keeps rendering the disabled retry button.
   const isLocalReconnecting =
     !isSshSession && !affordance.isReconnecting && !isRecoveryBlocked && !isRecoveryExited && (remoteState === "reconnecting" || isSpawning || isRecoveryRecovering);
-  const isLocalDisconnected = !isSshSession && !isRecoveryRecovering && !isRecoveryBlocked && !isSpawning && (remoteState === "disconnected" || remoteState === "missing");
+  const isLocalDisconnected = !isSshSession && !isStartFailed && !isRecoveryRecovering && !isRecoveryBlocked && !isSpawning && (remoteState === "disconnected" || remoteState === "missing");
   const isLocalExited = !isSshSession && (isRecoveryExited || (!isRecoveryBlocked && !isRecoveryRecovering && (splitIntent ? session.lifecycle === "exited" : (
     isLocalReconnecting ||
     isLocalDisconnected ||
@@ -247,6 +251,9 @@ export function TerminalPane({
     isStandbyBackendSessionId(session.backendSessionId) &&
     !isLocalReconnecting &&
     !isLocalDisconnected;
+  // A local agent pane keeps its own reconnect actions; any other pane that never started offers one
+  // action, starting it again.
+  const offersStartRetry = isStartFailed && (isSshSession || !isAgentSession);
   const canReattach = Boolean(
     session.backendSessionId &&
     !isStandbyBackendSessionId(session.backendSessionId) &&
@@ -358,7 +365,7 @@ export function TerminalPane({
     try {
       await onOpenNewShell(session.id);
     } catch (error) {
-      setReplacementError(toIpcError(error).message);
+      setReplacementError(spawnFailureReason(toIpcError(error)));
     } finally {
       setPendingLocal(false);
     }
@@ -514,6 +521,7 @@ export function TerminalPane({
     isStandbyShell,
     isRecoveryBlocked,
     isRecoveryExited,
+    offersStartRetry,
     canRetryRecovery,
     canReattach,
     canReplaceShell,
@@ -742,7 +750,8 @@ export function TerminalPane({
           style={topDocked ? { top: dockSearch ? TERMINAL_SEARCH_DOCK_HEIGHT : 0 } : undefined}
           className={cn(
             "absolute inset-x-0 z-20 border-border bg-card px-3 py-1.5 text-left",
-            topDocked ? "border-b" : "bottom-0 border-t",
+            // The pane toolbar (h-5) appears over the pane's top edge; keep the text and actions below it.
+            topDocked ? cn("border-b", !dockSearch && "pt-[26px]") : "bottom-0 border-t",
             statusBarHidden && "sr-only",
           )}
         >
@@ -766,7 +775,11 @@ export function TerminalPane({
             )}
 
             <h2 id={titleId} className="min-w-[4rem] shrink-0 text-[12px] font-medium text-foreground">
-              {isSshSession
+              {isStartFailed
+                ? pendingLocal
+                  ? sshInstallTitle(sshInstallPhase) ?? (isSshSession ? "Starting remote session..." : "Starting session...")
+                  : isSshSession ? "Couldn't start remote session" : "Couldn't start session"
+                : isSshSession
                 ? isRecoveryBlocked
                   ? "Session recovery blocked"
                   : isRecoveryExited
@@ -821,7 +834,22 @@ export function TerminalPane({
               </p>
             ) : null}
 
-            {isSshSession ? (
+            {offersStartRetry ? (
+              onOpenNewShell && canReplaceShell ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={isPending}
+                  aria-busy={isPending}
+                  onClick={handleOpenNewShell}
+                  className="ml-auto h-7 shrink-0 text-[11px]"
+                >
+                  {isPending ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
+                  <span>{isAgentSession ? "Open new shell" : "Retry"}</span>
+                </Button>
+              ) : null
+            ) : isSshSession ? (
               <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2">
                 {isRecoveryBlocked ? (
                   <>
@@ -862,11 +890,12 @@ export function TerminalPane({
                 ) : isRecoveryExited ? (
                   <>
                     <p role="status" className="min-w-0 break-words text-[12px] text-muted-foreground">The remote owner confirmed this session exited.</p>
-                    {onOpenNewShell && canReplaceShellSession(session) ? (
+                    {onOpenNewShell && (canReplaceShellSession(session) || session.backendSessionId === null) ? (
                       <Button
                         type="button"
                         size="sm"
                         variant="secondary"
+                        disabled={pendingLocal}
                         aria-label={confirmReplace ? "Confirm replacing running session" : "Open new shell"}
                         onClick={handleOpenNewShell}
                         className="h-7 shrink-0 text-[11px]"

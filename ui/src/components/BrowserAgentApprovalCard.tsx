@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
-import { ShieldAlert, ShieldQuestion } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ShieldAlert, ShieldQuestion, X } from "lucide-react";
+import { toast } from "sonner";
 
-import { extractBrowserErrorCode } from "../lib/browserTauri";
+import { describeBrowserError } from "../lib/browserErrorText";
 import {
   controllerName,
   describeGrantTarget,
@@ -28,7 +29,9 @@ export function BrowserAgentApprovalCard() {
   // Scripts on every website: Approve stays off until the user ticks the acknowledgement.
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // `requestId` names the request a failed answer was for; a failed refresh has none.
+  const [error, setError] = useState<{ requestId: string | null; message: string } | null>(null);
+  const refreshSeqRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -37,17 +40,22 @@ export function BrowserAgentApprovalCard() {
     // every pending card until the next change (F3 r3b, todo 76: six grant requests pending,
     // no card). Every wake-up and the mount re-read the authoritative overview, so the card
     // tracks the backend's pending list no matter which events arrived.
-    const refresh = () =>
-      getBrowserAgentOverview().then(
+    const refresh = () => {
+      const seq = ++refreshSeqRef.current;
+      return getBrowserAgentOverview().then(
         (overview) => {
           if (cancelled || !overview) return;
           setPending(overview.pending);
           setControllers(overview.controllers);
+          setError((shown) => (shown?.requestId ? shown : null));
         },
         (failure: unknown) => {
-          if (!cancelled) setError(extractBrowserErrorCode(failure));
+          if (!cancelled && seq === refreshSeqRef.current) {
+            setError({ requestId: null, message: describeBrowserError(failure, { context: "Agent approvals" }) });
+          }
         },
       );
+    };
     // Subscribe before the first read so a request arriving in between is not missed.
     const unlisten = onBrowserAgentApprovals(() => {
       if (cancelled) return;
@@ -64,19 +72,30 @@ export function BrowserAgentApprovalCard() {
   useEffect(() => {
     setRemember(false);
     setAcknowledged(false);
-    setError(null);
   }, [current?.id]);
+  // A failed answer whose card is gone is told in a toast, never under the next request's title.
+  useEffect(() => {
+    if (!error?.requestId || error.requestId === current?.id) return;
+    toast.error(error.message);
+    setError(null);
+  }, [current?.id, error]);
 
   if (!current) return null;
 
   const resolve = (resolution: ApprovalResolution) => {
+    // Answers cannot overlap (the buttons are busy), so a failed one is always reported, even when
+    // another request's event refreshed the list meanwhile.
     setBusy(true);
-    setError(null);
     void resolveBrowserAgentApproval(current.id, resolution)
       .then(
         // The backend's changed event normally replaces the list; drop the card at once anyway.
-        () => setPending((list) => list.filter((item) => item.id !== current.id)),
-        (failure: unknown) => setError(extractBrowserErrorCode(failure)),
+        () => {
+          setError(null);
+          setPending((list) => list.filter((item) => item.id !== current.id));
+        },
+        (failure: unknown) => {
+          setError({ requestId: current.id, message: describeBrowserError(failure, { context: "Agent approval response" }) });
+        },
       )
       .finally(() => setBusy(false));
   };
@@ -156,10 +175,18 @@ export function BrowserAgentApprovalCard() {
           {pending.length > 1 ? (
             <p className="mt-1 text-[11px] text-muted-foreground">{pending.length - 1} more waiting</p>
           ) : null}
-          {error ? (
-            <p role="alert" className="mt-1 text-[11px] text-destructive">
-              {error}
-            </p>
+          {error && (error.requestId === null || error.requestId === current.id) ? (
+            <div role="alert" className="mt-1 flex items-center justify-between gap-2 text-[11px] text-destructive">
+              <span className="min-w-0 flex-1 truncate">{error.message}</span>
+              <button
+                type="button"
+                aria-label="Dismiss"
+                onClick={() => setError(null)}
+                className="shrink-0 rounded p-0.5 text-destructive/80 hover:bg-destructive/10 hover:text-destructive"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            </div>
           ) : null}
           <div className="mt-3 flex justify-end gap-2">
             <Button

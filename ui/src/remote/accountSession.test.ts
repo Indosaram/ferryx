@@ -398,6 +398,25 @@ describe("accountSession client module", () => {
     }
   });
 
+  it("requestGrant and allocateSession read a plain-text 'unknown host' refusal as HOST_UNKNOWN", async () => {
+    const staleMachine: AccountMachineView = {
+      machineRecordId: "rec-stale",
+      machineId: "Indoui-MacBookPro-3.local",
+      displayName: "Indoui-MacBookPro-3.local",
+      publicKey: "pub",
+      attachPublicKey: "attach",
+      relayOrigin: origin,
+      platform: "macos",
+      online: true,
+      enrollmentEpoch: "1",
+      lastSeenAt: 0,
+    };
+    globalThis.fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("unknown host", { status: 400 })));
+
+    await expect(requestGrant(origin, sessionToken, staleMachine, "key")).rejects.toMatchObject({ code: "HOST_UNKNOWN", status: 400 });
+    await expect(allocateSession(origin, sessionToken, staleMachine.machineId)).rejects.toMatchObject({ code: "HOST_UNKNOWN", status: 400 });
+  });
+
   it("allocateSession sends POST to /api/v1/attach/session returning sessionId", async () => {
     const alloc = await allocateSession(origin, sessionToken, "mach-uuid-1");
     expect(alloc.sessionId).toBe("sess-alloc-123");

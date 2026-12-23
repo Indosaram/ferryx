@@ -31,6 +31,8 @@ export type SessionAttention = Pick<Attention, "group"> & {
   readonly failed?: boolean;
   readonly outcome?: "done" | "error" | null;
   readonly read?: boolean;
+  /** The timestamps above are a paired host's clock, never comparable with this device's. */
+  readonly pairedClock?: boolean;
   readonly kind?: TerminalActivity["kind"];
   /** Positive process-exit evidence, not inferred from an idle or Seen snapshot. */
   readonly exited?: boolean;
@@ -58,33 +60,61 @@ export type GroupSource = {
   readonly failed?: boolean;
 };
 
+/** Whether a completion has not been looked at; both times must come from one clock. */
+export function completionUnseen(completedAtMs: number, lastSeenAtMs: number | null | undefined): boolean {
+  return lastSeenAtMs == null || completedAtMs > lastSeenAtMs;
+}
+
+/**
+ * Whether the daemon recorded a read after the pane's attention episode began. The pane times its
+ * episode on this device's clock, so a paired host's read time cannot be compared with it.
+ */
+export function readPostdatesEpisode(daemon: SessionAttention, source: GroupSource): boolean {
+  return !daemon.pairedClock && source.episodeAtMs != null && daemon.lastSeenAtMs != null
+    && daemon.lastSeenAtMs >= source.episodeAtMs;
+}
+
 export function groupOf(source: GroupSource): AttentionGroup {
   const daemon = source.attention;
   if (daemon?.group === "needsYou" || daemon?.group === "unread") return daemon.group;
   if (daemon?.group === "working" && (daemon.leaseExpiresAtMs == null || daemon.leaseExpiresAtMs > Date.now())) return "working";
   const hasLocalEvidence = source.source === "screen" || source.source === "title" || source.seen !== undefined;
-  const episodeMatchedRead = daemon?.read === true && daemon.episodeId != null && daemon.episodeId === source.episodeId;
+  // A read the daemon recorded covers the pane's episode when it names the same episode, or (local
+  // entries carry no episode id) when it was made after the pane's attention episode began: the
+  // owner answered or opened it on another device. Rust `attention_group`: a read demand is seen.
+  const episodeMatchedRead = daemon?.read === true && (
+    (daemon.episodeId != null && daemon.episodeId === source.episodeId)
+    || (source.episodeId == null && source.state === "waiting" && readPostdatesEpisode(daemon, source)));
   const daemonSeen = Boolean(daemon?.axes ? (daemon.group === "seen" || daemon.axes.read === "read") : daemon?.read === true);
   const daemonAcknowledged = !hasLocalEvidence && source.state !== "working" && daemonSeen;
   const acknowledged = Boolean(source.seen) || episodeMatchedRead || daemonAcknowledged;
+  // Fresh local work outranks an older seen judgment, including its stale failure or error.
+  const liveLocal = (source.source === "screen" || source.source === "title")
+    && (source.state === "working" || source.state === "waiting") && !source.seen;
+  if (daemon?.group === "seen" && liveLocal && !episodeMatchedRead && !daemon.exited) {
+    return source.state === "working" ? "working" : "needsYou";
+  }
+  // A session the supervisor handles is working or seen, never an owner ping (Rust `attention_group`).
+  if (daemon?.axes?.ownership === "supervisor" && !liveLocal) return "seen";
   if (!acknowledged && (source.failed || source.health?.type === "failed" || source.outcome === "error" || daemon?.failed || daemon?.outcome === "error")) return "needsYou";
   if (daemon) {
-    const liveLocal = (source.source === "screen" || source.source === "title")
-      && (source.state === "working" || source.state === "waiting") && !source.seen;
-    if (daemon.group === "seen" && liveLocal && !episodeMatchedRead && !daemon.exited) {
-      return source.state === "working" ? "working" : "needsYou";
-    }
-    if (daemon.group === "seen" && (daemonAcknowledged || episodeMatchedRead)) return "seen";
-    const completedAtMs = daemon.completedAtMs ?? source.completedAtMs;
-    const lastSeenAtMs = daemon.lastSeenAtMs ?? source.lastSeenAtMs;
-    if (completedAtMs != null) {
-      return lastSeenAtMs == null || completedAtMs > lastSeenAtMs ? "unread" : "seen";
-    }
+    // A judgment that carries its axes already weighed the completion against the read. One without
+    // them (an older daemon) is checked by the timestamps below unless the daemon recorded the read.
+    if (daemon.group === "seen" && (daemon.axes
+      ? acknowledged || (!hasLocalEvidence && daemon.axes.read === "read")
+      : daemonAcknowledged || episodeMatchedRead)) return "seen";
+    // A paired host's times pair only with each other, ours only with ours.
+    const [completedAtMs, lastSeenAtMs] = !daemon.pairedClock
+      ? [daemon.completedAtMs ?? source.completedAtMs, daemon.lastSeenAtMs ?? source.lastSeenAtMs]
+      : daemon.completedAtMs != null
+        ? [daemon.completedAtMs, daemon.lastSeenAtMs]
+        : [source.completedAtMs, source.lastSeenAtMs];
+    if (completedAtMs != null) return completionUnseen(completedAtMs, lastSeenAtMs) ? "unread" : "seen";
     if (daemon.group === "seen") return "seen";
     // An expired working lease is no longer evidence of ongoing work.
   }
   if (source.state !== "working" && source.state !== "waiting" && source.state !== "blocked" && source.completedAtMs != null) {
-    return source.lastSeenAtMs == null || source.completedAtMs > source.lastSeenAtMs ? "unread" : "seen";
+    return completionUnseen(source.completedAtMs, source.lastSeenAtMs) ? "unread" : "seen";
   }
   switch (source.state) {
     case "working":
@@ -158,6 +188,22 @@ export function isPairedSessionStale(session: Pick<FleetSession, "hostId" | "sta
   return !isLocalHostId(session.hostId) && session.stale;
 }
 
+/** A working or needs-you claim whose local lease ran out. */
+export function isSessionLeaseStale(session: FleetSession, nowMs = Date.now()): boolean {
+  const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
+  return leaseExpiresAtMs != null && nowMs > leaseExpiresAtMs;
+}
+
+/**
+ * Whether a fleet session's demand counts on any attention surface (Dock, Inbox, Worktrees rail,
+ * Supervisor screen): the session is still in the fleet, its local working lease has not
+ * expired and its paired host is reachable. A needsYou session or a decision that fails this
+ * counts nowhere; a reported completion (unread) still counts.
+ */
+export function isDemandLive(session: FleetSession | undefined, nowMs: number): session is FleetSession {
+  return session !== undefined && !isSessionLeaseStale(session, nowMs) && !isPairedSessionStale(session);
+}
+
 /** The judged sessions of a panel snapshot, keyed by backend session id. */
 export function attentionBySessionIdOf(sessions: readonly FleetSession[]): AttentionBySessionId {
   const result: Record<string, SessionAttention> = {};
@@ -167,15 +213,36 @@ export function attentionBySessionIdOf(sessions: readonly FleetSession[]): Atten
       const leaseExpiresAtMs = sessionLeaseExpiresAtMs(session);
       result[backendSessionIdOf(session.sessionRef)] = {
         group: session.attention.group,
+        axes: session.attention.axes,
         episodeId, completedAtMs, lastSeenAtMs, leaseExpiresAtMs, outcome,
         ...(session.health?.type === "failed" ? { failed: true } : {}),
         ...(isPairedSessionStale(session) ? { stale: true } : {}),
         read: session.attention.axes?.read === "read",
+        ...(isLocalHostId(session.hostId) ? {} : { pairedClock: true }),
         ...(session.pendingPrompt ? { kind: session.pendingPrompt.kind === "question" ? "question" : "permission" } as const : {}),
       };
     }
   }
   return result;
+}
+
+/** The last-seen time laid over a pane, in the same clock as the completion time beside it. */
+function lastSeenOf(
+  activity: TerminalActivity | undefined,
+  attention: SessionAttention,
+): { readonly lastSeenAtMs?: number | null } {
+  if (attention.pairedClock && attention.completedAtMs != null) {
+    // This pane saw the host's completion: say so in the host's time.
+    return {
+      lastSeenAtMs: activity?.seen
+        ? Math.max(attention.lastSeenAtMs ?? 0, attention.completedAtMs)
+        : attention.lastSeenAtMs ?? null,
+    };
+  }
+  if (attention.pairedClock || attention.lastSeenAtMs == null) return {};
+  return {
+    lastSeenAtMs: activity?.lastSeenAtMs != null ? Math.max(activity.lastSeenAtMs, attention.lastSeenAtMs) : attention.lastSeenAtMs,
+  };
 }
 
 /**
@@ -198,11 +265,7 @@ export function withAttention(
     ...(attention.episodeId !== undefined && !activity ? { episodeId: attention.episodeId } : {}),
     ...(attention.kind !== undefined ? { kind: attention.kind } : {}),
     ...(attention.completedAtMs !== undefined ? { completedAtMs: attention.completedAtMs } : {}),
-    ...(attention.lastSeenAtMs != null
-      ? {
-          lastSeenAtMs: activity?.lastSeenAtMs != null ? Math.max(activity.lastSeenAtMs, attention.lastSeenAtMs) : attention.lastSeenAtMs,
-        }
-      : {}),
+    ...lastSeenOf(activity, attention),
   };
   return { ...(activity ?? { state: state!, title: "", isAgent: true }), ...metadata, attention };
 }

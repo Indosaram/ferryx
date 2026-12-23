@@ -38,11 +38,29 @@ const SSH_ROUTE_COPY: Record<string, string> = {
   SSH_DAEMON_NOT_RUNNING: "Ferryx isn't running on this machine and couldn't be started. Start Ferryx on it, then retry.",
 };
 
+/** What the user can do about each `details.stage` of SSH_NODE_INSTALL_FAILED. */
+const SSH_INSTALL_STAGE_COPY: Record<string, string> = {
+  release: "This Ferryx build isn't published, and no release to install instead could be found. Check this computer's internet connection, then retry.",
+  transport: "The SSH connection failed while installing Ferryx. Check the connection, then retry.",
+  download: "This machine couldn't download Ferryx. Check its internet connection, then retry.",
+  service: "Ferryx was installed on this machine, but its service didn't start.",
+  verify: "Ferryx was installed on this machine, but this app can't use that version.",
+};
+
+function sshInstallFailureReason(details: Record<string, unknown> | undefined): string {
+  const known = typeof details?.stage === "string" ? SSH_INSTALL_STAGE_COPY[details.stage] : undefined;
+  if (known) return known;
+  const stderr = typeof details?.stderrTail === "string" ? details.stderrTail : "";
+  const cause = stderr.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("Error: ")).at(-1);
+  return `Ferryx couldn't be installed on this machine${cause ? `: ${cause.slice("Error: ".length)}` : "."}`;
+}
+
 /**
  * The pane reason for a failed spawn: plain copy for an SSH route code, the error's own message
  * otherwise. An outdated daemon names both versions when the error carries them.
  */
 export function spawnFailureReason(error: { code: string; message: string; details?: Record<string, unknown> }): string {
+  if (error.code === "SSH_NODE_INSTALL_FAILED") return sshInstallFailureReason(error.details);
   const copy = SSH_ROUTE_COPY[error.code];
   if (!copy) return error.message;
   const running = error.details?.runningVersion;

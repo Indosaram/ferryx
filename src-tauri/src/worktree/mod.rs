@@ -8,9 +8,10 @@ pub mod hydrate;
 pub mod land;
 pub mod manager;
 pub mod model;
-pub mod naming;
+pub use ferryx_foundation::worktree_naming as naming;
 pub mod registry;
 pub mod rescan;
+pub(crate) mod temp_index;
 
 #[cfg(test)]
 mod disk_tests;

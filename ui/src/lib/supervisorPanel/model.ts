@@ -2,7 +2,7 @@
 // `applyPanelEvent` folds owner event frames into a PanelSnapshot and
 // `buildPanelView` derives the sections the panel renders. No I/O, no clocks:
 // callers pass `nowMs`.
-import { backendSessionIdOf, effectiveAttentionGroup, groupOf, hostIdOf, type AttentionGroup } from "../attentionGroup";
+import { backendSessionIdOf, effectiveAttentionGroup, groupOf, hostIdOf, isDemandLive, type AttentionGroup } from "../attentionGroup";
 import {
   failedDeliveryState,
   isOutcomeUnknownCode,
@@ -100,6 +100,8 @@ export interface SessionRowView {
   stale: boolean;
   /** Blocked with a prompt the hub has not turned into a decision card (yet). */
   judging: boolean;
+  /** Waiting or failed with live demand (`isDemandLive`): listed under "Needs you" and counted. */
+  waiting: boolean;
   /** Blocked rows are waiting; an inject-now nudge makes sense. */
   injectable: boolean;
   /** ms epoch the session entered its current state (falls back to its last report). */
@@ -201,7 +203,7 @@ function replaceOrAppend<T>(list: T[], match: (item: T) => boolean, next: T): T[
  * - `panel.decision`: `null` removes the session's decision; otherwise it replaces it in place
  *   (new ones append). An older prompt never replaces a newer one, and an escalation that breaks
  *   the contract (no usable recommendation, blank reason) is ignored, never shown.
- * - `panel.session`: upsert by ref; an older report never replaces a newer one.
+ * - `panel.session`: upsert by ref; an older report never replaces a newer one, an equal one does.
  * - `panel.rules`: replaces the list.
  */
 export function applyPanelEvent(
@@ -244,6 +246,8 @@ export function applyPanelEvent(
     case "panel.session": {
       const { session } = event;
       const current = snapshot.sessions.find((item) => item.sessionRef === session.sessionRef);
+      // The daemon stamps every read uniquely (`observedAt`), so an equal stamp is the held read
+      // announced again with what changed around it: `stale`, or who handles it.
       if (current && session.updatedAtMs < current.updatedAtMs) return snapshot;
       return {
         ...snapshot,
@@ -492,6 +496,7 @@ function sessionRow(
     why: session.state === "unknown" ? "status unknown" : (session.lastAssistantLine ?? ""),
     stale: session.stale,
     judging,
+    waiting: (glyph === "needsYou" || glyph === "failed") && isDemandLive(session, nowMs),
     injectable: session.state === "blocked",
     changedAtMs: session.stateSinceMs ?? session.updatedAtMs,
     ...triageFields(session, group, nowMs),
@@ -549,7 +554,7 @@ function blockerLines(decisions: DecisionView[], sessions: SessionRowView[]): Bl
   });
   for (const row of sessions) {
     const kind: BlockerKind | null =
-      row.glyph === "failed" ? "failed" : row.glyph === "needsYou" ? "waiting" : row.stalled ? "stalled" : null;
+      row.waiting ? (row.glyph === "failed" ? "failed" : "waiting") : row.stalled ? "stalled" : null;
     if (kind === null) continue;
     const fallback = kind === "failed" ? "the agent stopped" : (row.age ?? "waiting for you");
     atMs.set(row.sessionRef, row.changedAtMs);
@@ -614,17 +619,20 @@ export function buildPanelView(
       rejected.push({ sessionRef: escalation.sessionRef, reason: problem });
       continue;
     }
+    // A decision on a stale, departed or working session is not a card and hides nothing.
+    const session = fleet.get(escalation.sessionRef);
+    if (!isDemandLive(session, nowMs) || groupOf(session) === "working") continue;
     const prev = decisionByRef.get(escalation.sessionRef);
     if (!prev || escalation.createdAtMs >= prev.createdAtMs) {
       decisionByRef.set(escalation.sessionRef, escalation);
     }
   }
   const decisions: DecisionView[] = [...decisionByRef.values()].map((escalation) => {
-    const session = fleet.get(escalation.sessionRef);
+    const session = fleet.get(escalation.sessionRef)!;
     return {
       sessionRef: escalation.sessionRef,
-      sessionTitle: session?.title ?? escalation.sessionRef,
-      hostLabel: session?.hostLabel ?? null,
+      sessionTitle: session.title,
+      hostLabel: session.hostLabel,
       promptId: escalation.prompt.promptId,
       screenRevision: escalation.prompt.screenRevision,
       question: escalation.prompt.question,
@@ -680,9 +688,7 @@ export function buildPanelView(
     (session) => groupOf({ attention: session.attention, state: session.state }) === "working",
   ).length;
 
-  const waitingCount = sessions.filter(
-    (row) => row.glyph === "needsYou" || row.glyph === "failed",
-  ).length;
+  const waitingCount = sessions.filter((row) => row.waiting).length;
   const judgingCount = sessions.filter((row) => row.judging).length;
   const blockers = blockerLines(decisions, sessions);
 

@@ -315,6 +315,12 @@ async fn observe_entry(
     session_id: &str,
     with_last_line: bool,
 ) -> Result<Observed, ScopeError> {
+    // One state reading of a session at a time: a stalled older read must not take a newer stamp.
+    let observing = state
+        .agent_events
+        .observation_lock(session_id)
+        .lock_owned()
+        .await;
     let details = state
         .session_backend
         .describe_session(session_id)
@@ -420,29 +426,15 @@ async fn observe_entry(
             .filter(|seen| seen.state == status.state)
             .and_then(|seen| seen.state_since_ms);
     }
-    let last_assistant_line = match &agent {
-        Some(agent) if with_last_line => {
-            let identity = reference_chat_identity(state, &target, Some(agent)).await;
-            last_assistant_line(state, session_id, identity).await
-        }
-        _ => None,
-    };
-    // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
-    let local_pty = state
-        .machine_services
-        .as_ref()
-        .is_some_and(|services| services.sessions.machine_pty(session_id).is_some());
-    let branch = match (&details.worktree_path, with_last_line && local_pty) {
-        (Some(path), true) => WORKTREE_BRANCHES.branch(path, worktree_branch).await,
-        _ => None,
-    };
     let failed = state
         .machine_services
         .as_ref()
         .is_some_and(|services| services.sessions.agent_control_failed(session_id));
-    let completed_at_ms = state
-        .agent_events
-        .completed_at_ms(session_id)
+    // Episode, completion, read state and the frame's stamp come from one reading of the bus,
+    // so a frame never claims a later observedAt than a frame whose contents are newer.
+    let record = state.agent_events.attention_record(session_id);
+    let completed_at_ms = record
+        .completed_at_ms
         .or_else(|| failed.then_some(state_since).flatten());
     // Only the observer renews leases after verifying activity. A passive read must retain
     // the stored deadline, even after it expired, rather than manufacture fresh liveness.
@@ -458,15 +450,55 @@ async fn observe_entry(
         Some(crate::daemon::protocol::AgentOutcome::Done) => Some("done"),
         _ => None,
     };
+    // Everything else that describes this reading is taken with its stamp, under the lock.
+    let lineage = state
+        .machine_services
+        .as_ref()
+        .and_then(|services| services.sessions.lineage_for(session_id));
+    // A provider's own reading on this run's bus is an agent signal even when the screen has
+    // moved on since (hook readings carry no screen revision, so `status` cannot adopt them).
+    // Persisted seeds never reach `latest`, so an empty shell from a previous run still has none.
+    let provider_reported = state
+        .agent_events
+        .latest(session_id)
+        .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
+    let completion_reported = state.agent_events.completion(session_id).is_some();
+    let inbox =
+        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied());
+    // The transcript and branch reads have no timeout and decide nothing about the state, so no
+    // other observer of this session waits for them.
+    drop(observing);
+    if let Some(agent) = agent.as_ref().filter(|_| with_last_line) {
+        let ticket = state.agent_events.begin_line_read();
+        let identity = reference_chat_identity(state, &target, Some(agent)).await;
+        let line = last_assistant_line(state, session_id, identity).await;
+        state
+            .agent_events
+            .finish_line_read(session_id, ticket, line);
+    }
+    // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
+    let local_pty = state
+        .machine_services
+        .as_ref()
+        .is_some_and(|services| services.sessions.machine_pty(session_id).is_some());
+    let branch = match (&details.worktree_path, with_last_line && local_pty) {
+        (Some(path), true) => WORKTREE_BRANCHES.branch(path, worktree_branch).await,
+        _ => None,
+    };
+    // Taken after the last await: a slow read never carries an older line past a newer one.
+    let last_assistant_line = agent
+        .as_ref()
+        .filter(|_| with_last_line)
+        .and_then(|_| state.agent_events.last_line(session_id));
     let mut entry = serde_json::json!({
         "sessionId": session_id,
         "running": details.running,
         "cols": details.cols,
         "rows": details.rows,
         "workspaceId": details.workspace_id,
-        "episodeId": state.agent_events.episode_id(session_id),
+        "episodeId": record.episode_id,
         "completedAtMs": completed_at_ms,
-        "lastSeenAtMs": state.agent_events.last_seen_at_ms(session_id),
+        "lastSeenAtMs": record.last_seen_at_ms,
         "leaseExpiresAtMs": lease_expires_at_ms,
         "outcome": outcome,
         "cwd": details.worktree_path.map(|path| path.to_string_lossy().into_owned()),
@@ -481,17 +513,13 @@ async fn observe_entry(
         "screenChangedAt": screen_changed_at,
         "screenReadable": readable,
         // When this entry was read, so a hub that caches a list can show how old it is.
-        "observedAt": now_ms,
+        "observedAt": record.observed_at_ms,
     });
     if let Some(branch) = branch {
         entry["branch"] = serde_json::json!(branch);
     }
     // A pane agent control spawned as another pane's child names its parent and depth, and is
     // delegated; every other pane is the person's own (depth 0).
-    let lineage = state
-        .machine_services
-        .as_ref()
-        .and_then(|services| services.sessions.lineage_for(session_id));
     entry["parent"] = serde_json::json!(lineage.as_ref().map(|lineage| lineage.parent.clone()));
     entry["depth"] = serde_json::json!(lineage.as_ref().map_or(0, |lineage| lineage.depth));
     entry["ownership"] = serde_json::json!(if lineage.is_some() {
@@ -502,14 +530,6 @@ async fn observe_entry(
     if failed {
         entry["health"] = serde_json::json!({ "type": "failed", "reason": "the agent exited in the middle of a turn" });
     }
-    // A provider's own reading on this run's bus is an agent signal even when the screen has
-    // moved on since (hook readings carry no screen revision, so `status` cannot adopt them).
-    // Persisted seeds never reach `latest`, so an empty shell from a previous run still has none.
-    let provider_reported = state
-        .agent_events
-        .latest(session_id)
-        .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
-    let completion_reported = state.agent_events.completion(session_id).is_some();
     let has_agent_signal = agent.is_some()
         || provider_outcome.is_some()
         || completion_reported
@@ -546,9 +566,13 @@ async fn observe_entry(
         pending.as_ref().map(|prompt| prompt.kind),
         failed,
         completed,
-        read_for(state, session_id),
+        if record.read {
+            ferryx_hub::supervisor::panel_contract::AttentionRead::Read
+        } else {
+            ferryx_hub::supervisor::panel_contract::AttentionRead::Unread
+        },
         ownership_for(lineage.is_some()),
-        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied()),
+        inbox,
     );
     entry["attention"] =
         serde_json::json!(ferryx_hub::supervisor::panel_contract::Attention::of(axes));
@@ -795,20 +819,6 @@ fn stop_cause(state: AgentControlState, failed: bool, completed: bool) -> Option
             Some("Finished its turn")
         }
         _ => None,
-    }
-}
-
-/// Whether the owner acknowledged the session's current episode, from the daemon's read store.
-/// A new prompt id or a new completion opens an unread episode there.
-fn read_for(
-    state: &RemoteGatewayState,
-    session_id: &str,
-) -> ferryx_hub::supervisor::panel_contract::AttentionRead {
-    use ferryx_hub::supervisor::panel_contract::AttentionRead;
-    if state.agent_events.read_state(session_id) {
-        AttentionRead::Read
-    } else {
-        AttentionRead::Unread
     }
 }
 
@@ -1250,7 +1260,16 @@ async fn dispatch(
 }
 
 async fn list_sessions(state: &Arc<RemoteGatewayState>) -> serde_json::Value {
-    let ids = state.session_backend.list_sessions().await;
+    // Paired-host proxy sessions (`daemon-session:*`) mirror panes owned by another
+    // machine that already reports them in the fleet under its own host id; listing
+    // proxies here would surface every paired pane twice in the panel and Inbox.
+    let ids: Vec<String> = state
+        .session_backend
+        .list_sessions()
+        .await
+        .into_iter()
+        .filter(|id| !crate::terminal::paired_runtime::Runtime::owns(id))
+        .collect();
     let entries: Vec<serde_json::Value> = stream::iter(ids)
         .map(|id| async move {
             match observe_with_line(state, &id).await {
@@ -5125,6 +5144,7 @@ pub(crate) async fn http_decision_answer(
 mod tests {
     use super::*;
     include!("agent_control_service_durable_tests.rs");
+    include!("agent_control_service_order_tests.rs");
     use crate::remote::backend::RemoteSessionBackend as _;
     use crate::remote::reference_chat::types::ReferencePromptAnswer;
 
@@ -5132,7 +5152,7 @@ mod tests {
     fn a_multi_select_card_has_no_desktop_view_and_a_single_choice_card_does() {
         let multi = reference_prompts::detect_reference_prompt(
             "claude",
-            include_str!("reference_chat/fixtures/claude/prompt/question-tabs-multiselect.screen"),
+            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question-tabs-multiselect.screen"),
         )
         .expect("the multi-select fixture is a card");
         assert!(multi.multi_select);
@@ -5140,7 +5160,9 @@ mod tests {
 
         let single = reference_prompts::detect_reference_prompt(
             "claude",
-            include_str!("reference_chat/fixtures/claude/prompt/question.screen"),
+            include_str!(
+                "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+            ),
         )
         .expect("the question fixture is a card");
         assert!(!single.multi_select);
@@ -5840,6 +5862,29 @@ mod tests {
         .await
         .expect("read");
         assert!(read["session"].get("lastAssistantLine").is_some(), "{read}");
+    }
+
+    #[tokio::test]
+    async fn list_excludes_paired_proxy_sessions() {
+        let proxy_id = "daemon-session:paired-proxy-1";
+        let (_proxy_backend, proxy_state) = pane(proxy_id, CLAUDE_APPROVAL);
+        let listed_proxy = handle(&proxy_state, AgentControlOp::List)
+            .await
+            .expect("list");
+        let proxy_sessions = listed_proxy["sessions"].as_array().expect("sessions array");
+        assert!(
+            proxy_sessions.is_empty(),
+            "paired proxy sessions must not appear in local AgentControlOp::List: {listed_proxy}"
+        );
+
+        let local_id = "local-pane-1";
+        let (_local_backend, local_state) = pane(local_id, CLAUDE_APPROVAL);
+        let listed_local = handle(&local_state, AgentControlOp::List)
+            .await
+            .expect("list");
+        let local_sessions = listed_local["sessions"].as_array().expect("sessions array");
+        assert_eq!(local_sessions.len(), 1, "{listed_local}");
+        assert_eq!(local_sessions[0]["sessionId"], local_id);
     }
 
     fn reading(
@@ -7136,8 +7181,9 @@ mod tests {
         }
     }
 
-    const CLAUDE_APPROVAL: &str =
-        include_str!("reference_chat/fixtures/claude/prompt/approval-command.screen");
+    const CLAUDE_APPROVAL: &str = include_str!(
+        "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     /// A finished Claude turn that fits the 100x30 test pane whole: user echo, reply, timing line,
     /// input box and footer.
     const CLAUDE_TURN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
@@ -8668,7 +8714,8 @@ mod tests {
         assert!(!tail["events"].as_array().unwrap().is_empty());
     }
 
-    const CODEX_APPROVAL: &str = include_str!("reference_chat/fixtures/codex/approval-command.txt");
+    const CODEX_APPROVAL: &str =
+        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/approval-command.txt");
 
     /// A Slack approval click answers the card that is on the pane. The click carries the
     /// prompt id and the screen revision the owner saw, and the answer goes through the
@@ -8718,7 +8765,8 @@ mod tests {
         }
     }
 
-    const CODEX_MENU: &str = include_str!("reference_chat/fixtures/codex/menu.txt");
+    const CODEX_MENU: &str =
+        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/menu.txt");
 
     async fn desktop_prompt(
         state: &Arc<RemoteGatewayState>,
@@ -9378,8 +9426,9 @@ mod tests {
         );
     }
 
-    const CLAUDE_QUESTION: &str =
-        include_str!("reference_chat/fixtures/claude/prompt/question.screen");
+    const CLAUDE_QUESTION: &str = include_str!(
+        "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+    );
 
     /// Answer the claude question card, which takes typed text on its "Type something." row,
     /// with `text`. Each call is its own pane, so the single-use ledger never decides it.

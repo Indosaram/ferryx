@@ -157,7 +157,7 @@ async fn provider_resume_uses_only_remote_validated_identity() {
         child.kill().await.unwrap();
         child.wait().await.unwrap();
     }
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     assert!(result.unwrap().unwrap().success());
@@ -167,6 +167,9 @@ async fn provider_resume_uses_only_remote_validated_identity() {
 /// The conversation id both store files below name; the pane's own session id is unrelated.
 #[cfg(unix)]
 const PATH_PROBE_ID: &str = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+/// A conversation kept in the home directory's omo store, not under an override.
+#[cfg(unix)]
+const HOME_STORE_ID: &str = "01a221fd-9b70-7170-860b-44b73e550dd3";
 
 /// Clause 12 of the identity plan: on an `mhc`-owned pane a path-bearing report is admitted only
 /// after the path is stripped and the id is proven against the pane's own cwd, so the claimed path
@@ -220,7 +223,7 @@ async fn an_mhc_owned_pane_never_opens_the_path_a_report_claims() {
         child.kill().await.unwrap();
         child.wait().await.unwrap();
     }
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     assert!(result.unwrap().unwrap().success());
@@ -281,8 +284,18 @@ async fn path_bearing_report_child() {
         last_action: None,
         degraded_policy_reason: None,
     };
+    let discovered = crate::daemon::protocol::AgentStateReport {
+        agent: Some("maho".into()),
+        provider_session: Some(crate::daemon::protocol::AgentProviderSession {
+            launcher: None,
+            key: crate::daemon::protocol::AgentProviderSessionKey::SessionId,
+            id: HOME_STORE_ID.into(),
+            transcript_path: None,
+        }),
+        ..report.clone()
+    };
     let admitted = service
-        .validate_machine_agent_report(target, report)
+        .validate_machine_agent_report(target.clone(), report)
         .await
         .expect("an mhc-owned pane admits the report");
     assert_eq!(admitted.agent_type.as_deref(), Some("omo"));
@@ -295,6 +308,24 @@ async fn path_bearing_report_child() {
     assert!(
         provider.transcript_path.is_none(),
         "the reported path must not survive admission on an mhc-owned pane"
+    );
+    // What the foreground observer reports after a handover: maho, no launcher, and a conversation
+    // that lives in the user's own omo store.
+    let store = root.join(".omo/sessions/project");
+    std::fs::create_dir_all(&store).unwrap();
+    let project = std::fs::canonicalize(root.join("project")).unwrap();
+    std::fs::write(
+        store.join(format!("fixture_{HOME_STORE_ID}.jsonl")),
+        serde_json::json!({"type":"session","id":HOME_STORE_ID,"cwd":project}).to_string(),
+    )
+    .unwrap();
+    let admitted = service
+        .validate_machine_agent_report(target, discovered)
+        .await
+        .expect("the pane's mhc owner opens the omo store to a discovered maho conversation");
+    assert_eq!(
+        admitted.provider_session.map(|provider| provider.id),
+        Some(HOME_STORE_ID.to_string())
     );
     for id in service.terminal_service.list_sessions() {
         service.terminal_service.close_session(&id).await.unwrap();
@@ -585,7 +616,7 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
     };
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -633,7 +664,7 @@ async fn a_machine_create_with_a_shell_runs_that_program() {
     service.wait_machine_lifecycle(&id).await.unwrap();
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -713,6 +744,8 @@ async fn recover_keeper_session(
         start_sequence: Epoch(0),
         end_sequence: Epoch(0),
         pid: None,
+        thread_title: None,
+        foreground: None,
     };
     service
         .workspace_service
@@ -846,7 +879,7 @@ async fn a_spawn_beside_a_routing_keeper_is_daemon_owned_and_survives_a_handover
     drop(successor);
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -917,7 +950,7 @@ async fn a_paired_close_of_a_keeper_session_completes_and_ends_its_shell() {
     };
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -976,7 +1009,7 @@ async fn a_keeper_held_session_details_as_running_and_admits_attach() {
     );
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1049,9 +1082,56 @@ async fn a_session_adopted_across_a_rolling_handover_details_as_running() {
         }
         other => panic!("an adopted live session must detail as running, got {other:?}"),
     }
+
+    // The predecessor lets its copy go. That ends its watch over the session, not the session.
+    let mut ended = owner
+        .session_service
+        .machine_lifecycles
+        .lock()
+        .get(&id)
+        .cloned()
+        .expect("the predecessor watches the session it spawned");
+    owner
+        .session_service
+        .terminal_service
+        .pty_manager()
+        .relinquish_transferred_session(&id)
+        .await
+        .expect("the predecessor lets the transferred session go");
+    tokio::time::timeout(Duration::from_secs(10), ended.wait_for(|done| *done))
+        .await
+        .expect("the predecessor's watch ends")
+        .expect("the watch reports its end");
+    let mut record = owner
+        .session_service
+        .workspace_service
+        .journal
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert!(record.exit.is_none(), "a handover recorded an exit");
+    assert!(record.session.running);
+
+    // What an earlier build recorded at that point is undone, for detail and in the journal.
+    record.session.running = false;
+    record.exit = Some(ExitMetadata {
+        code: None,
+        signal: None,
+    });
+    let journal = &successor.session_service.workspace_service.journal;
+    journal.save_session(record).unwrap();
+    let detail = successor
+        .session_service
+        .machine_detail(&id, serving)
+        .unwrap();
+    assert!(
+        matches!(&detail, SessionDetail::Running { session } if session.running),
+        "{detail:?}"
+    );
+    assert!(journal.session(&id).unwrap().unwrap().exit.is_none());
     drop(successor);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1108,7 +1188,7 @@ async fn queued_revocation_rechecks_before_journal_or_pty() {
     let sessions = service.terminal_service.list_sessions();
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     observed.unwrap().unwrap();
@@ -1235,7 +1315,7 @@ async fn dropped_http_reply_replays_original_process_and_controller_fences_close
     drop(state);
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     eprintln!("A09 lost-reply cleanup: listener joined; private PTY reaped; lifecycle writer joined; root removed");
@@ -1280,7 +1360,7 @@ async fn interrupted_spawn_never_repeats_preallocated_intent() {
         }
         drop(service);
         drop(owner);
-        tokio::task::spawn_blocking(move || root.close().unwrap())
+        tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
             .await
             .unwrap();
         eprintln!("A09 interrupted owner cleanup: every owned PTY reaped and private root removed");
@@ -1347,7 +1427,7 @@ async fn machine_mutation_slots_are_shared_and_bounded() {
     drop(slots);
     drop(state);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1410,7 +1490,7 @@ async fn sixty_four_live_machine_sessions_are_the_admission_limit() {
     .await;
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
     for (result, lifecycle, reaped) in results {
@@ -1487,7 +1567,7 @@ async fn closing_a_machine_session_ends_its_reader() {
     drop(service);
     drop(owner);
     // The temp root is removed off the runtime, as every other fixture teardown in this file does.
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1567,7 +1647,7 @@ async fn a_session_has_exactly_one_daemon_engine_after_attach() {
     observers.unwatch(&session_id);
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -1713,7 +1793,7 @@ async fn an_osc_title_reaches_the_metadata_event_within_100ms() {
     service.wait_machine_lifecycle(&session_id).await.unwrap();
     drop(service);
     drop(owner);
-    tokio::task::spawn_blocking(move || root.close().unwrap())
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
         .await
         .unwrap();
 }
@@ -2021,7 +2101,7 @@ async fn projector_child_case(name: &str) {
     let combined = format!("{stdout}{stderr}");
     let stage = projector_child_last_stage(&combined);
     let receipt = root.path().to_owned();
-    root.close().unwrap();
+    crate::test_support::remove_root(root).unwrap();
     let cleanup = match &reaped {
         None => "CLEANUP FAILED: still unreaped after the bounded wait".to_owned(),
         Some(Err(error)) => format!("CLEANUP FAILED: the bounded wait failed: {error}"),
@@ -2533,4 +2613,343 @@ async fn spawn_machine_supports_verified_external_git_worktree_and_refuses_unreg
 
     let _ = service.handle_close(&session_id).await;
     drop(root);
+}
+
+#[test]
+fn agent_launch_create_row_omits_provider_session() {
+    let launch = Startup::AgentLaunch {
+        agent_type: "claude".into(),
+        model: Some("opus".into()),
+        effort: Some("high".into()),
+        permission_mode: Some("auto-accept-edits".into()),
+    };
+    assert_eq!(
+        super::published_create_provider_session_for_startup(&launch),
+        None
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_launch_child() {
+    let Some(root) = std::env::var_os("AGENT_LAUNCH_TEST_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let owner = DaemonServer::new_with_paths(Some(root.join("config")), Some(root.join("auth")));
+    let service = owner.session_service.clone();
+    let repo_root = root.join("project");
+    let ext_wt = root.join("external-wt/lane-launch");
+    let workspace = service
+        .workspace_service
+        .register_machine(repo_root.to_str().unwrap())
+        .unwrap();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let mut root_req = request(workspace.clone());
+        root_req.startup = Startup::AgentLaunch {
+            agent_type: "claude".into(),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            permission_mode: Some("auto-accept-edits".into()),
+        };
+        let root_id = service
+            .spawn_machine(
+                root_req.clone(),
+                "device".into(),
+                "digest-launch-root".into(),
+                target(),
+                Instant::now() + Duration::from_secs(15),
+                Arc::new(|| Ok(())),
+            )
+            .await
+            .expect("root checkout agent launch succeeds");
+
+        let expected_argv =
+            "LAUNCH_ARGV:--model:opus:--effort:high:--permission-mode:acceptEdits:END";
+        let (mut bytes, mut output) = service.terminal_service.attach(&root_id).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !String::from_utf8_lossy(&bytes).contains(expected_argv) {
+                bytes.extend_from_slice(&output.recv().await.unwrap().bytes);
+            }
+        })
+        .await
+        .expect("launched agent receives host-built argv");
+
+        let expected_root = std::fs::canonicalize(&repo_root).unwrap();
+        let root_record = service
+            .workspace_service
+            .journal
+            .session(&root_id)
+            .unwrap()
+            .expect("root launch journal record");
+        assert_eq!(root_record.session.cwd, expected_root.to_string_lossy());
+        assert_eq!(root_record.session.agent_type.as_deref(), Some("claude"));
+        let spawned_agent = service
+            .session_metadata
+            .read()
+            .get(&root_id)
+            .and_then(|meta| meta.spawned_agent.clone());
+        assert_eq!(spawned_agent.as_deref(), Some("claude"));
+
+        let replayed_id = service
+            .spawn_machine(
+                root_req.clone(),
+                "device".into(),
+                "digest-launch-root".into(),
+                target(),
+                Instant::now() + Duration::from_secs(15),
+                Arc::new(|| Ok(())),
+            )
+            .await
+            .expect("request-id replay returns same pane");
+        assert_eq!(replayed_id, root_id);
+        assert_eq!(service.terminal_service.list_sessions().len(), 1);
+
+        let manager = service
+            .workspace_service
+            .worktree_manager(&workspace, false)
+            .unwrap();
+        let managed_path = manager.worktree_path_for(&workspace, "launch-wt").unwrap();
+        manager
+            .create_worktree(crate::worktree::CreateWorktreeOptions::new(
+                &workspace,
+                "launch-wt",
+                &managed_path,
+            ))
+            .unwrap();
+        let mut managed_req = request(workspace.clone());
+        managed_req.worktree = Some(crate::remote::machine_protocol::WorktreeIdentity {
+            ws_id: workspace.clone(),
+            slug: "launch-wt".into(),
+        });
+        managed_req.startup = Startup::AgentLaunch {
+            agent_type: "claude".into(),
+            model: None,
+            effort: None,
+            permission_mode: Some("supervised".into()),
+        };
+        let managed_id = service
+            .spawn_machine(
+                managed_req,
+                "device".into(),
+                "digest-launch-managed".into(),
+                target(),
+                Instant::now() + Duration::from_secs(15),
+                Arc::new(|| Ok(())),
+            )
+            .await
+            .expect("managed worktree agent launch succeeds");
+        let expected_managed = std::fs::canonicalize(&managed_path).unwrap();
+        let managed_record = service
+            .workspace_service
+            .journal
+            .session(&managed_id)
+            .unwrap()
+            .expect("managed launch journal record");
+        assert_eq!(
+            managed_record.session.cwd,
+            expected_managed.to_string_lossy()
+        );
+        assert_eq!(managed_record.session.agent_type.as_deref(), Some("claude"));
+
+        let mut ext_req = request(workspace.clone());
+        ext_req.worktree_path = Some(ext_wt.to_string_lossy().into_owned());
+        ext_req.startup = Startup::AgentLaunch {
+            agent_type: "claude".into(),
+            model: Some("sonnet".into()),
+            effort: None,
+            permission_mode: Some("full-access".into()),
+        };
+        let ext_id = service
+            .spawn_machine(
+                ext_req,
+                "device".into(),
+                "digest-launch-ext".into(),
+                target(),
+                Instant::now() + Duration::from_secs(15),
+                Arc::new(|| Ok(())),
+            )
+            .await
+            .expect("external git worktree agent launch succeeds");
+        let expected_ext = std::fs::canonicalize(&ext_wt).unwrap();
+        let ext_record = service
+            .workspace_service
+            .journal
+            .session(&ext_id)
+            .unwrap()
+            .expect("external launch journal record");
+        assert_eq!(ext_record.session.cwd, expected_ext.to_string_lossy());
+        assert_eq!(ext_record.session.agent_type.as_deref(), Some("claude"));
+
+        let pane_count = service.terminal_service.list_sessions().len();
+        assert_eq!(pane_count, 3);
+
+        let mut unknown_req = request(workspace.clone());
+        unknown_req.startup = Startup::AgentLaunch {
+            agent_type: "not-a-real-agent".into(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+        };
+        assert_eq!(
+            service
+                .spawn_machine(
+                    unknown_req,
+                    "device".into(),
+                    "digest-launch-unknown".into(),
+                    target(),
+                    Instant::now() + Duration::from_secs(10),
+                    Arc::new(|| Ok(())),
+                )
+                .await
+                .unwrap_err(),
+            crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED
+        );
+
+        let mut bad_flag_req = request(workspace.clone());
+        bad_flag_req.startup = Startup::AgentLaunch {
+            agent_type: "codex".into(),
+            model: None,
+            effort: None,
+            permission_mode: Some("auto".into()),
+        };
+        assert_eq!(
+            service
+                .spawn_machine(
+                    bad_flag_req,
+                    "device".into(),
+                    "digest-launch-bad-flag".into(),
+                    target(),
+                    Instant::now() + Duration::from_secs(10),
+                    Arc::new(|| Ok(())),
+                )
+                .await
+                .unwrap_err(),
+            crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED
+        );
+
+        let mut uninstalled_req = request(workspace.clone());
+        uninstalled_req.startup = Startup::AgentLaunch {
+            agent_type: "kimi".into(),
+            model: None,
+            effort: None,
+            permission_mode: None,
+        };
+        let uninstalled_target = target();
+        assert_eq!(
+            service
+                .spawn_machine(
+                    uninstalled_req.clone(),
+                    "device".into(),
+                    "digest-launch-uninstalled".into(),
+                    uninstalled_target.clone(),
+                    Instant::now() + Duration::from_secs(10),
+                    Arc::new(|| Ok(())),
+                )
+                .await
+                .unwrap_err(),
+            crate::terminal::launch_startup::AGENT_NOT_INSTALLED
+        );
+        assert_eq!(service.terminal_service.list_sessions().len(), pane_count);
+        assert!(service
+            .workspace_service
+            .journal
+            .session(&uninstalled_target.session_id)
+            .unwrap()
+            .is_none());
+    })
+    .catch_unwind()
+    .await;
+
+    for id in service.terminal_service.list_sessions() {
+        let _ = service.terminal_service.close_session(&id).await;
+        let _ = service.wait_machine_lifecycle(&id).await;
+    }
+    drop(service);
+    drop(owner);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_machine_agent_launch_covers_checkouts_replay_and_refusals() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tokio::task::spawn_blocking(|| {
+        let root = tempfile::tempdir().unwrap();
+        let repo_root = root.path().join("project");
+        let ext_wt = root.path().join("external-wt/lane-launch");
+        std::fs::create_dir_all(&repo_root).unwrap();
+        std::fs::create_dir_all(ext_wt.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(root.path().join("bin")).unwrap();
+
+        crate::worktree::run_git(&repo_root, &["init"]).unwrap();
+        crate::worktree::run_git(&repo_root, &["config", "user.email", "test@ferryx.dev"]).unwrap();
+        crate::worktree::run_git(&repo_root, &["config", "user.name", "Ferryx Test"]).unwrap();
+        std::fs::write(repo_root.join("README.md"), "hello\n").unwrap();
+        crate::worktree::run_git(&repo_root, &["add", "README.md"]).unwrap();
+        crate::worktree::run_git(&repo_root, &["commit", "-m", "init"]).unwrap();
+        crate::worktree::run_git(
+            &repo_root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane/launch",
+                ext_wt.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let script = root.path().join("bin/claude");
+        std::fs::write(
+            &script,
+            concat!(
+                "#!/bin/sh\n",
+                "printf 'LAUNCH_ARGV:%s:%s:%s:%s:%s:%s:END\\n' ",
+                "\"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\"\n",
+                "exec /bin/cat\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        root
+    })
+    .await
+    .unwrap();
+
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "daemon::session_service::machine_tests::agent_launch_child",
+            "--nocapture",
+        ])
+        .env("AGENT_LAUNCH_TEST_ROOT", root.path())
+        .env("HOME", root.path())
+        // Empty SHELL disables login_shell_path() so macOS path_helper cannot append
+        // /usr/local/bin or /opt/homebrew/bin into the isolated PATH.
+        .env("SHELL", "")
+        .env(
+            "PATH",
+            std::env::join_paths([
+                root.path().join("bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ])
+            .unwrap(),
+        )
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(60), child.wait()).await;
+    if result.is_err() {
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
+    }
+    tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
+        .await
+        .unwrap();
+    assert!(result.unwrap().unwrap().success());
 }

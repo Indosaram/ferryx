@@ -129,8 +129,8 @@ describe("shared sidebar hover card", () => {
     model.projects[0]!.worktrees[0]!.stale = true;
     const onSelect = vi.fn();
     render(<RemoteSidebar density="touch" groupedTouch pending={null} view="worktrees" onSelect={onSelect}
-      sections={[{ machineId: "remote", label: "Remote", platform: "linux", state: "offline", model, signals: {}, error: null }]} />);
-    const row = screen.getByRole("button", { name: /stale Out of date/ });
+      sections={[{ machineId: "remote", label: "Remote", platform: "linux", state: "ok", model, signals: {}, error: null }]} />);
+    const row = screen.getByRole("button", { name: /^stale .*Out of date$/ });
     expect(row).toHaveAttribute("aria-disabled", "true");
     expect(row).not.toBeDisabled();
     keyboardFocus(row);

@@ -665,6 +665,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "terminalStreamV1",
             "externalWorktreeSpawnV1",
             "terminalContinueV1",
+            "sessionAgentLaunchV1",
             "terminalShellPreferenceV1",
             "referenceHistoryDeltaV1",
             "referencePayloadV1",
@@ -684,7 +685,6 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "panelSessionEventsV1",
             "machineEventsHeartbeatV1",
             "browserRemoteV1",
-            "structuredChatV1",
         ];
         // Socket forwarding is advertised only where it is implemented (unix sockets).
         #[cfg(unix)]

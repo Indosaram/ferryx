@@ -15,6 +15,7 @@ import { attentionBySessionIdOf, backendSessionIdOf, isPairedSessionStale, LOCAL
 import { effectiveSessionAttentionGroup, getSessionStatusSnapshot, startSessionStatusStore, subscribeSessionStatusStore, type SessionStatusSnapshot } from "../lib/sessionStatusStore";
 import { agentDisplayNameForType, classifyTerminalTitleActivity, formatTabLabelFromTitle, isBareAgentTitle, normalizeTerminalTitle, parseAgentTitle } from "../lib/agentTitle";
 import { workspaceName } from "../lib/branchFilter";
+import { onPairedBrowserTitle } from "../lib/pairedBrowserTabs";
 import { browserTabIdForBrowserId, closeBrowser, createBrowser, createPopupBrowser, navigateBrowser, onBrowserStateChanged, reloadBrowser, type BrowserReloadOptions, type BrowserSessionCreatedPayload } from "../lib/browserTauri";
 import { browserTabNavigation } from "../lib/browserTabNavigation";
 import { registerWorktreeBrowserTab } from "../lib/worktreeBrowserBridge";
@@ -28,7 +29,7 @@ import { switchDebug } from "../lib/switchDebug";
 import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
-import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
@@ -84,6 +85,7 @@ import type {
   TerminalLifecycle,
   TerminalLifecyclePayload,
   FileTab,
+  RemoteBrowserTab,
   RemoteDesktopTab,
   MailTab,
   SessionRecoveryState,
@@ -120,6 +122,8 @@ export type LocalRecoveryAdmissionResult =
   | { kind: "ready"; session: TerminalSession }
   | { kind: "blocked"; reason: LocalRecoveryBlockReason }
   | { kind: "exited" }
+  /** The session now carries its owner's current identity; the pane re-attaches under that binding. */
+  | { kind: "rebound" }
   | { kind: "cancelled" };
 /**
  * Map an owner's raw block code onto a block reason. A code this build does not know is still a
@@ -962,6 +966,7 @@ export type WorkspaceAction =
   | { type: "UPDATE_FILE_TAB"; tabId: string; line: number | null; col: number | null; path?: string; remote?: FilePreviewOpenRequest["remote"] }
   | { type: "REORDER_TAB"; tabId: string; targetIndex: number }
   | { type: "RENAME_TAB"; tabId: string; label: string }
+  | { type: "SET_REMOTE_BROWSER_TITLE"; hostId: string; browserId: string; title: string }
   | { type: "SET_TAB_PINNED"; tabId: string; pinned: boolean }
   | { type: "SET_LANE_LIFECYCLE_MODEL"; rows: Record<string, LaneLifecycleState>; pinnedTabs: Record<string, string[]>; order: Record<string, string[]>; pullRequests?: Record<string, LanePullRequestView | null>; revisions?: Record<string, number>; frameRevisions?: Record<string, number>; keyFormat?: number }
   | { type: "SET_LANE_OWNERS"; owners: Record<string, LaneOwner> | undefined }
@@ -1230,19 +1235,19 @@ function createMemo<R>(): (deps: readonly unknown[], compute: () => R) => R {
   };
 }
 
-function attentionBySessionIdFor(
+export function attentionBySessionIdFor(
   sessionStatus: SessionStatusSnapshot,
   registeredProjects: readonly RegisteredProject[],
 ): AttentionBySessionId {
   const entries = { ...attentionBySessionIdOf(sessionStatus.sessions) };
   // Keep backend-id entries for callers, but all workspace selectors use scoped entries.
+  // The store's rows are already derived; their group is not judged again here.
   for (const session of sessionStatus.sessions) {
     const backendId = backendSessionIdOf(session.sessionRef);
     const entry = attentionBySessionIdOf([session])[backendId];
     if (!entry) continue;
-    const effectiveEntry = { ...entry, group: effectiveSessionAttentionGroup(session) };
-    entries[backendId] = effectiveEntry;
-    entries[`${session.hostId}\0${backendId}`] = effectiveEntry;
+    entries[backendId] = entry;
+    entries[`${session.hostId}\0${backendId}`] = entry;
   }
   for (const project of registeredProjects) {
     const hostId = workspaceHostId(project.workspaceId, registeredProjects);
@@ -2206,6 +2211,7 @@ function useWorkspaceStoreCore({
       if (disposed || mountedWorkspaceIdRef.current !== workspaceId) return;
       const plan = planSpawnedAgentAdoption(stateRef.current, event, {
         incarnation: described?.incarnation ?? null,
+        targetEpoch: described?.targetEpoch ?? null,
         frontendSessionId: createId("session"),
         newLeafId: createId("pane"),
       });
@@ -3830,6 +3836,29 @@ function useWorkspaceStoreCore({
     [dispatch],
   );
 
+  useEffect(
+    () => onPairedBrowserTitle((page) => dispatch({ type: "SET_REMOTE_BROWSER_TITLE", ...page })),
+    [dispatch],
+  );
+
+  /** Opens (or focuses) the view of one browser tab running on a paired host. */
+  const openRemoteBrowserTab = useCallback(
+    (hostId: string, browserId: string, label: string): string => {
+      const existing = stateRef.current.layout.tabs.find(
+        (tab) => tab.kind === "remoteBrowser" && tab.hostId === hostId && tab.browserId === browserId,
+      );
+      if (existing) {
+        dispatch({ type: "ACTIVATE_TAB", tabId: existing.id });
+        return existing.id;
+      }
+      const tabId = createId("tab");
+      const tab: RemoteBrowserTab = { kind: "remoteBrowser", id: tabId, label, title: label, hostId, browserId, sessionId: "" };
+      dispatch({ type: "ADD_TAB_WITH_SESSION", tab });
+      return tabId;
+    },
+    [dispatch],
+  );
+
   /**
    * Creates a browser session and places it beside `targetLeafId` as a pane of that tab instead of
    * opening a browser tab of its own. The webview is created hidden: `BrowserPane` reveals it once
@@ -4088,6 +4117,7 @@ function useWorkspaceStoreCore({
     createBrowserTab,
     openFilePreviewTab,
     openRemoteDesktopTab,
+    openRemoteBrowserTab,
     openMailTab,
     openBrowserPane,
     adoptBrowserSession,
@@ -5160,6 +5190,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "REORDER_TAB":
       return { ...state, layout: layoutReducer(state.layout, action) };
     case "RENAME_TAB":
+    case "SET_REMOTE_BROWSER_TITLE":
       return { ...state, layout: layoutReducer(state.layout, action) };
     case "SET_TAB_PINNED": {
       const layout = layoutReducer(state.layout, action);
@@ -5599,7 +5630,9 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           changed = true;
           continue;
         }
-        const epochChanged = action.daemonEpoch != null && action.daemonEpoch !== session.daemonEpoch;
+        // The status names the serving daemon, but a proxy pane stores the paired machine's epoch.
+        const daemonEpoch = isPairedProxySessionId(session.backendSessionId) ? null : action.daemonEpoch;
+        const epochChanged = daemonEpoch != null && daemonEpoch !== session.daemonEpoch;
         const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
         const clearsPause = action.status.state === "connected" && session.remoteAutoRetryPaused === true;
         // A repeated status must keep the state identity, or every repeat invalidates the
@@ -5620,7 +5653,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
           lifecycle,
-          ...(action.daemonEpoch != null ? { daemonEpoch: action.daemonEpoch } : {}),
+          ...(daemonEpoch != null ? { daemonEpoch } : {}),
           ...(epochChanged ? { lastOutputSequence: null } : {}),
         };
       }
@@ -5832,7 +5865,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         return settleActivityForDeadSessions({ ...state, sessions: { ...state.sessions, [session.id]: {
           ...session, lifecycle: "exited", reconnectLifecycle: "idle",
           remoteConnectionState: "disconnected", backendUnavailableReason: action.reason ?? null,
-          recoveryState: { phase: "exited", reason: action.reason ?? null },
+          recoveryState: { phase: "startFailed", reason: action.reason },
         } } }, [session.id]);
       }
       if (action.backendSessionId !== null) {
@@ -6098,6 +6131,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
               ...(session.remoteReplayGap != null ? { remoteReplayGap: null } : {}),
             }),
       };
+      if (isSshBackendReplaced || isPairedBackendReplaced) delete nextRebind.remoteAutoRetryPaused;
       if (!isStandbyBackendSessionId(action.backendSessionId)) delete nextRebind.lastBackendSessionId;
       return {
         ...state,
@@ -7041,7 +7075,7 @@ export type SpawnedAgentAdoption =
 export function planSpawnedAgentAdoption(
   state: WorkspaceState,
   event: AgentSpawnedEvent,
-  identity: { incarnation: string | null; frontendSessionId: string; newLeafId: string },
+  identity: { incarnation: string | null; targetEpoch: string | null; frontendSessionId: string; newLeafId: string },
 ): SpawnedAgentAdoption | null {
   if (!event.parentSessionId) return null;
   if (state.workspaceId !== undefined && state.workspaceId !== event.workspaceId) return null;
@@ -7049,10 +7083,12 @@ export function planSpawnedAgentAdoption(
   if (sessions.some((session) => session.backendSessionId === event.sessionId)) return null;
   const parent = sessions.find((session) => session.backendSessionId === event.parentSessionId);
   if (!parent) return null;
+  // The event names the serving daemon; a proxy pane is bound to the paired machine's epoch.
+  const daemonEpoch = isPairedProxySessionId(event.sessionId) ? identity.targetEpoch : event.daemonEpoch;
   const backend: PreSpawnedBackend = {
     sessionId: event.sessionId,
     ...(event.agent ? { agentType: event.agent } : {}),
-    daemonEpoch: event.daemonEpoch,
+    daemonEpoch,
     incarnation: identity.incarnation,
   };
   const placed = locateSessionLeaf(state.layout, parent.id);
@@ -7068,7 +7104,7 @@ export function planSpawnedAgentAdoption(
     worktree: parent.worktree,
     backendSessionId: event.sessionId,
     ...(event.agent ? { agentType: event.agent } : {}),
-    ...(event.daemonEpoch !== null ? { daemonEpoch: event.daemonEpoch } : {}),
+    ...(daemonEpoch !== null ? { daemonEpoch } : {}),
     ...(identity.incarnation !== null ? { incarnation: identity.incarnation } : {}),
     lifecycle: "working",
   };

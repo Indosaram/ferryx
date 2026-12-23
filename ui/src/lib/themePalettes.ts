@@ -96,12 +96,20 @@ export const THEME_COLOR_ROLES = [
 export type ThemeColorRole = (typeof THEME_COLOR_ROLES)[number];
 export type ThemeColors = Readonly<Record<ThemeColorRole, string>>;
 export type ThemeVariants = Readonly<Partial<Record<ThemeAppearance, ThemeColors>>>;
+/** Code colors by Highlights token type, such as `keyword`; `foreground` is unscoped code. */
+export type ThemeSyntax = Readonly<
+  Record<
+    string,
+    Readonly<{ color?: string; font_style?: "italic" | "normal"; font_weight?: 400 | 700 }>
+  >
+>;
 export type ThemeDefinition = Readonly<{
   id: string;
   label: string;
   appearance: ThemeAppearance;
   colors: ThemeColors;
   variants?: ThemeVariants;
+  syntax?: Readonly<Partial<Record<ThemeAppearance, ThemeSyntax>>>;
   collection?: Readonly<{ id: string; label: string }>;
   sidebarArtwork?: boolean;
   managed?: boolean;
@@ -110,6 +118,71 @@ export type ThemeDefinition = Readonly<{
   /** Custom styles for web and desktop. */
   css?: string;
 }>;
+
+/** Exact upstream T3 Code CSS custom property map (packages/shared/src/themePalettes.ts). */
+export const APP_THEME_VARIABLES: Readonly<Record<ThemeColorRole, string>> = {
+  canvas: "--app-theme-canvas",
+  chrome: "--app-theme-chrome",
+  toolbar: "--app-theme-toolbar",
+  toolbarForeground: "--app-theme-toolbar-foreground",
+  toolbarBorder: "--app-theme-toolbar-border",
+  toolbarControl: "--app-theme-toolbar-control",
+  toolbarControlForeground: "--app-theme-toolbar-control-foreground",
+  toolbarControlHover: "--app-theme-toolbar-control-hover",
+  surface: "--app-theme-surface",
+  surfaceRaised: "--app-theme-surface-raised",
+  surfaceOverlay: "--app-theme-surface-overlay",
+  text: "--app-theme-text",
+  textMuted: "--app-theme-text-muted",
+  border: "--app-theme-border",
+  input: "--app-theme-input",
+  focus: "--app-theme-focus",
+  accent: "--app-theme-accent",
+  accentForeground: "--app-theme-accent-foreground",
+  secondary: "--app-theme-secondary",
+  secondaryForeground: "--app-theme-secondary-foreground",
+  muted: "--app-theme-muted",
+  mutedForeground: "--app-theme-muted-foreground",
+  placeholder: "--app-theme-placeholder",
+  secondaryLabel: "--app-theme-secondary-label",
+  iconMuted: "--app-theme-icon-muted",
+  error: "--app-theme-error",
+  errorForeground: "--app-theme-error-foreground",
+  errorSurface: "--app-theme-error-surface",
+  warning: "--app-theme-warning",
+  warningForeground: "--app-theme-warning-foreground",
+  warningSurface: "--app-theme-warning-surface",
+  update: "--app-theme-update",
+  updateForeground: "--app-theme-update-foreground",
+  updateSurface: "--app-theme-update-surface",
+  accentSurface: "--app-theme-accent-surface",
+  accentSurfaceForeground: "--app-theme-accent-surface-foreground",
+  messageSurface: "--app-theme-message-surface",
+  messageForeground: "--app-theme-message-foreground",
+  messageAction: "--app-theme-message-action",
+  messageActionForeground: "--app-theme-message-action-foreground",
+  messageActionHover: "--app-theme-message-action-hover",
+  codeBackground: "--app-theme-code-background",
+  codeForeground: "--app-theme-code-foreground",
+  searchMatchBackground: "--app-theme-search-match-background",
+  searchMatchForeground: "--app-theme-search-match-foreground",
+  searchMatchActiveBackground: "--app-theme-search-match-active-background",
+  searchMatchActiveForeground: "--app-theme-search-match-active-foreground",
+  sidebar: "--app-theme-sidebar",
+  sidebarForeground: "--app-theme-sidebar-foreground",
+  sidebarMutedForeground: "--app-theme-sidebar-muted-foreground",
+  sidebarControlSurface: "--app-theme-sidebar-control-surface",
+  sidebarRowHover: "--app-theme-sidebar-row-hover",
+  sidebarRowActive: "--app-theme-sidebar-row-active",
+  sidebarRowSelected: "--app-theme-sidebar-row-selected",
+  sidebarBorder: "--app-theme-sidebar-border",
+  terminalBackground: "--app-theme-terminal-background",
+  terminalForeground: "--app-theme-terminal-foreground",
+  terminalCursor: "--app-theme-terminal-cursor",
+  terminalSelection: "--app-theme-terminal-selection-background",
+  terminalScrollbar: "--app-theme-terminal-scrollbar",
+  terminalScrollbarHover: "--app-theme-terminal-scrollbar-hover",
+};
 
 export const T3_CODE_LIGHT_THEME_COLORS: ThemeColors = {
   searchMatchBackground: "#ffde8b",
@@ -1478,14 +1551,71 @@ export function themeTokensWithCompanions(tokens: Readonly<Record<string, string
   return result;
 }
 
+function normalizeThemeName(name: string): string {
+  return name.trim().normalize("NFC").toLowerCase();
+}
+
+function themeNameSlug(normalizedName: string): string {
+  return normalizedName.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+const NON_LATIN_LETTER_OR_NUMBER = /(?![\p{Script=Latin}0-9])[\p{L}\p{N}]/u;
+
 export function themeIdFromName(name: string): string {
-  const slug = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return slug || "custom-theme";
+  const label = normalizeThemeName(name);
+  if (!label) return "custom-theme";
+  const slug = themeNameSlug(label);
+  if (slug && !NON_LATIN_LETTER_OR_NUMBER.test(label)) return slug.slice(0, 48);
+
+  // The slug drops other scripts, so these names hash to stay apart. The slug's end survives the
+  // length cut because numbered copies are told apart by it.
+  let hash = 2_166_136_261;
+  for (let index = 0; index < label.length; index += 1) {
+    hash ^= label.charCodeAt(index);
+    hash = Math.imul(hash, 16_777_619);
+  }
+  const hashed = `theme-${(hash >>> 0).toString(36)}`;
+  const tail = slug.slice(hashed.length + 1 - 48).replace(/^-+/, "");
+  return tail ? `${hashed}-${tail}` : hashed;
+}
+
+export function withInstalledThemeId(
+  theme: ThemeDocumentV1,
+  installed: ReadonlyArray<Pick<ThemeDocumentV1, "id" | "name">>,
+): ThemeDocumentV1 {
+  const label = normalizeThemeName(theme.name);
+  const slug = themeNameSlug(label).slice(0, 48);
+  const earlierId = RESERVED_THEME_IDS.has(slug) ? `${slug}-vscode` : slug;
+  if (!earlierId || earlierId === theme.id || theme.id !== themeIdFromName(label)) return theme;
+  if (installed.some((existing) => existing.id === theme.id)) return theme;
+  const earlier = installed.find(
+    (existing) => existing.id === earlierId && normalizeThemeName(existing.name) === label,
+  );
+  return earlier ? { ...theme, id: earlier.id } : theme;
+}
+
+export function parseThemeSyntax(value: unknown): ThemeDefinition["syntax"] {
+  if (!isRecord(value)) return undefined;
+  const syntax: Partial<Record<ThemeAppearance, ThemeSyntax>> = {};
+  for (const appearance of ["light", "dark"] as const) {
+    const styles = value[appearance];
+    if (!isRecord(styles)) continue;
+    const parsed: Record<string, ThemeSyntax[string]> = {};
+    for (const [tokenType, style] of Object.entries(styles)) {
+      if (!isRecord(style)) continue;
+      const { font_style, font_weight } = style;
+      const parsedStyle: ThemeSyntax[string] = {
+        ...(typeof style.color === "string" && /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(style.color)
+          ? { color: style.color }
+          : {}),
+        ...(font_style === "italic" || font_style === "normal" ? { font_style } : {}),
+        ...(font_weight === 700 || font_weight === 400 ? { font_weight } : {}),
+      };
+      if (Object.keys(parsedStyle).length > 0) parsed[tokenType] = parsedStyle;
+    }
+    if (Object.keys(parsed).length > 0) syntax[appearance] = parsed;
+  }
+  return Object.keys(syntax).length > 0 ? syntax : undefined;
 }
 
 export function isValidThemeId(id: unknown): id is string {
@@ -1502,6 +1632,8 @@ export function themeDefinitionToDocument(
     appearance: def.appearance, colors: { ...def.colors },
     ...(def.variants ? { variants: def.variants } : {}),
     ...(def.collection ? { collection: def.collection } : {}),
+    ...(def.managed ? { managed: true } : {}),
+    ...(def.syntax ? { syntax: def.syntax } : {}),
     ...(def.author !== undefined ? { author: def.author } : {}),
     ...(def.description !== undefined ? { description: def.description } : {}),
     ...(seed ? { seed } : {}),
@@ -1572,7 +1704,7 @@ export function parseT3ThemeFile(raw: unknown, options: { allowReservedId?: bool
   if (appearance !== "light" && appearance !== "dark") {
     errors.push({ path: "appearance", message: 'Theme files need an appearance of "light" or "dark".' });
   }
-  const id = raw.id === undefined && isShorthand ? (name ? themeIdFromName(name) : "") : raw.id;
+  const id = raw.id === undefined ? (name ? themeIdFromName(name) : "") : raw.id;
   if (!isValidThemeId(id)) {
     errors.push({ path: "id", message: "Theme ids may only contain 1-48 lowercase letters, numbers, and hyphens." });
   } else if (!options.allowReservedId && RESERVED_THEME_IDS.has(id)) {
@@ -1619,8 +1751,12 @@ export function parseT3ThemeFile(raw: unknown, options: { allowReservedId?: bool
           errors.push({ path: `variants.${mode}`, message: `Variant must not repeat base appearance "${mode}".` });
         } else {
           const vOverrides = parseRoleOverrides(vColors, `variants.${mode}`, errors);
-          const vBase = getDefaultThemeColors(mode);
-          variants[mode] = { ...vBase, ...vOverrides };
+          if (Object.keys(vOverrides).length === 0) {
+            errors.push({ path: `variants.${mode}`, message: "Expected at least one valid color role." });
+          } else {
+            const vBase = getDefaultThemeColors(mode);
+            variants[mode] = { ...vBase, ...vOverrides };
+          }
         }
       }
     }
@@ -1635,6 +1771,8 @@ export function parseT3ThemeFile(raw: unknown, options: { allowReservedId?: bool
     }
   }
 
+  const syntax = parseThemeSyntax(raw.syntax);
+
   for (const key of ["author", "description"] as const) {
     if (raw[key] !== undefined && typeof raw[key] !== "string") errors.push({ path: key, message: "Expected text." });
   }
@@ -1648,6 +1786,8 @@ export function parseT3ThemeFile(raw: unknown, options: { allowReservedId?: bool
     ...(typeof raw.description === "string" ? { description: raw.description } : {}),
     ...(Object.keys(variants).length > 0 ? { variants } : {}),
     ...(collection ? { collection } : {}),
+    ...(raw.managed === true ? { managed: true } : {}),
+    ...(syntax ? { syntax } : {}),
     ...(typeof raw.css === "string" && raw.css.length > 0 ? { css: raw.css } : {}),
   };
   return {
@@ -1659,7 +1799,11 @@ export function parseT3ThemeFile(raw: unknown, options: { allowReservedId?: bool
 
 /** Exports any ThemeDocumentV1 in official T3 Code v1 JSON format. */
 export function serializeToT3ThemeFile(doc: ThemeDocumentV1): string {
-  const colors = resolveDocumentRoles(doc, doc.appearance);
+  const canonicalize = (roles: ThemeColors): ThemeColors =>
+    Object.fromEntries(
+      THEME_COLOR_ROLES.map((role) => [role, toCanonicalThemeColor(roles[role]) ?? roles[role]]),
+    ) as ThemeColors;
+  const colors = canonicalize(resolveDocumentRoles(doc, doc.appearance));
   const other: ThemeAppearance = doc.appearance === "light" ? "dark" : "light";
   const hasOther = Boolean(doc.variants?.[other]);
   const payload: Record<string, unknown> = {
@@ -1668,14 +1812,15 @@ export function serializeToT3ThemeFile(doc: ThemeDocumentV1): string {
     name: doc.name,
     appearance: doc.appearance,
     colors,
-    ...(hasOther ? { variants: { [other]: resolveDocumentRoles(doc, other) } } : {}),
+    ...(hasOther ? { variants: { [other]: canonicalize(resolveDocumentRoles(doc, other)) } } : {}),
     ...(doc.collection ? { collection: doc.collection } : {}),
+    ...(doc.managed ? { managed: true } : {}),
     ...(doc.author !== undefined ? { author: doc.author } : {}),
     ...(doc.description !== undefined ? { description: doc.description } : {}),
-    ...(doc.seed ? { seed: doc.seed } : {}),
     ...(doc.css ? { css: doc.css } : {}),
+    ...(doc.syntax ? { syntax: doc.syntax } : {}),
   };
-  return JSON.stringify(payload, null, 2);
+  return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
 /** T3 Code preview circle gradient specification (packages/shared/src/themePreview.ts parity). */

@@ -261,11 +261,15 @@ async function renderBoth(advancedFeatures: boolean) {
   return { desktop: desktop.container.querySelector("aside") ?? desktop.container, remote: remoteSection };
 }
 
-/** Types into a tree's filter box the way a user does. */
+/** Types into a tree's filter popover the way a user does. */
 function typeFilter(root: Element, query: string) {
-  const box = root.querySelector('[role="searchbox"], input[type="search"]');
+  const trigger = root.querySelector('[data-testid="sidebar-filter-trigger"]');
+  if (!(trigger instanceof HTMLButtonElement)) throw new Error("filter trigger not found");
+  fireEvent.click(trigger);
+  const box = document.querySelector('[data-testid="sidebar-filter-popover"] input[type="search"]');
   if (!(box instanceof HTMLInputElement)) throw new Error("filter box not found");
   fireEvent.change(box, { target: { value: query } });
+  fireEvent.click(trigger);
 }
 
 describe("desktop and remote sidebar parity", () => {

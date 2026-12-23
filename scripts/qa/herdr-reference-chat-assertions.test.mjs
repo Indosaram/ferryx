@@ -389,7 +389,7 @@ const runnerSource = readFile(new URL('./herdr-reference-chat.mjs', import.meta.
 
 /**
  * The five attachment variants the product's stage payload deserializes into
- * (`AttachmentMediaType`, src-tauri/src/scoped_contracts.rs:271-283) - the same set the product's own
+ * (`AttachmentMediaType`, crates/ferryx-foundation/src/scoped_contracts.rs:271-283) - the same set the product's own
  * client derives in `referenceMediaTypeFor` (ui/src/remote/chat/referenceFiles.ts:260-286).
  */
 const PRODUCT_ATTACHMENT_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'text/plain', 'application/pdf'];
@@ -1745,8 +1745,8 @@ test('payloadRefs keeps an outputPayload ref and a diff ref', () => {
 
 test('qa15 fixture keeps existing rows and adds a tool output and a diff above the externalization thresholds', async () => {
   const claude = await readFile(new URL('./fixtures/herdr-reference-chat/qa15-claude.jsonl', import.meta.url), 'utf8');
-  const history = await readFile(new URL('../../src-tauri/src/remote/reference_chat/history_claude.rs', import.meta.url), 'utf8');
-  const parse = await readFile(new URL('../../src-tauri/src/remote/reference_chat/history_parse.rs', import.meta.url), 'utf8');
+  const history = await readFile(new URL('../../crates/ferryx-remote-chat/src/history_claude.rs', import.meta.url), 'utf8');
+  const parse = await readFile(new URL('../../crates/ferryx-remote-chat/src/history_parse.rs', import.meta.url), 'utf8');
   const outputLimit = Number(history.match(/REFERENCE_CLAUDE_TOOL_OUTPUT_CHARS: usize = ([\d_]+)/)[1].replaceAll('_', ''));
   const diffExpr = parse.match(/REFERENCE_NATIVE_DIFF_LIMIT: usize = (\d+) \* (\d+)/);
   const diffLimit = Number(diffExpr[1]) * Number(diffExpr[2]);

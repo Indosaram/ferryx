@@ -20,6 +20,7 @@ import { reportMahoActionFailure } from "./browserModeShortcutEvent";
 
 import {
   selectFavoriteTabs,
+  selectSplitSecondaryId,
   selectTabsInSection,
   type BrowserSection,
   type BrowserStore,
@@ -137,13 +138,28 @@ export async function activateMahoTab(store: BrowserStore, browserId: string, on
   // none: unloaded, restored at launch, or failed (an errored session is adopted if it still lives).
   // A live tab activates in the same tick, as a click on it expects.
   const before = store.getState().tabs[browserId];
+  let restored = false;
   if (browserSessionPendingOnShow(browserId, store) || (before && tabNeedsSession(before))) {
     await ensureBrowserSessionOnShow(browserId, store);
+    restored = true;
   }
   const tab = store.getState().tabs[browserId];
   if (!tab) return;
+  if (restored) {
+    browserTabNavigation.restore(browserId, tab.url, Boolean(tab.canGoBack || tab.canGoForward));
+  }
   if (onActivate) onActivate(browserId);
-  else { store.touch(browserId); store.setActiveSpace(tab.spaceId); }
+  else landOnMahoTab(store, browserId);
+}
+
+/** Shows a tab in its Space: a tab already on screen as the second split pane is focused there. */
+export function landOnMahoTab(store: BrowserStore, browserId: string): void {
+  const state = store.getState();
+  const tab = state.tabs[browserId];
+  if (!tab) return;
+  if (browserId === selectSplitSecondaryId(state, tab.spaceId)) store.focusSplitPane(browserId);
+  else store.touch(browserId);
+  store.setActiveSpace(tab.spaceId);
 }
 
 /** Maho's 4x3 grid holds twelve favorites; the thirteenth add is refused with this toast. */

@@ -14,6 +14,8 @@ use std::path::PathBuf;
 
 /// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
+/// The daemon serves `PairedBrowserAttach`.
+pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
 /// Batched terminal identities for listing without per-session requests.
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
@@ -29,6 +31,9 @@ pub struct SessionSummaryEntry {
     pub running: bool,
     pub daemon_epoch: Option<String>,
     pub incarnation: Option<String>,
+    /// See `DaemonSessionDetails::target_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_epoch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,10 +84,10 @@ pub const AGENT_PROMPT_CAPABILITY: &str = "agentPromptV1";
 /// all. The caller therefore negotiates this name on the very connection that would carry the
 /// request, instead of inferring support from the older name.
 pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveAmbiguousV1";
-/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile` and
-/// `StructuredChatForward`, the requests that forward a pane's chat to the paired host owning it.
+/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile`, the request that
+/// forwards a pane's chat file operations to the paired host owning it.
 ///
-/// A daemon older than the GUI cannot decode either request and answers it with a code-less
+/// A daemon older than the GUI cannot decode the request and answers it with a code-less
 /// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
 pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
@@ -91,8 +96,10 @@ pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
-/// Advertised by a host that accepts `agentContinue` and builds the continuation argv itself.
-pub const TERMINAL_CONTINUE_CAPABILITY: &str = "terminalContinueV1";
+pub use ferryx_foundation::agent_session::{
+    store_semantics, AgentLauncher, AgentProviderSession, AgentProviderSessionKey, StoreSemantics,
+    TERMINAL_CONTINUE_CAPABILITY,
+};
 /// Advertised in `GetCapabilities` by a daemon that honours `Attach { controlOnly: true }`.
 pub const CONTROL_STREAM_CAPABILITY: &str = "controlStreamV1";
 /// Advertised by a daemon that answers `Attach { binaryOutput: true }` with
@@ -437,53 +444,6 @@ pub fn restore_segmented_history(history: &mut Bytes, segments: &mut [HistorySeg
     *history = flat;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentProviderSessionKey {
-    SessionId,
-    ConversationId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentLauncher {
-    Mhc,
-}
-
-/// Which store layout a provider session's record lives in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreSemantics {
-    /// The agent's own store, named by its registry entry.
-    Own,
-    /// The pre-split store `mhc` wrote under omo's roots, which a `maho` pane may still use.
-    OmoCompatible,
-}
-
-/// The store layout `agent`'s provider claims, read off the launcher it names.
-///
-/// The launcher is the only field that survives serialization, so it is what this decision can
-/// consult on every path (a replayed report included). `omo` is the pre-split name of the same
-/// store, so it is compatible with itself; `maho` reaches it only when `mhc` - the binary that
-/// wrote there - is the one hosting the pane.
-pub fn store_semantics(agent: &str, launcher: Option<AgentLauncher>) -> StoreSemantics {
-    if agent == "omo" || (agent == "maho" && launcher == Some(AgentLauncher::Mhc)) {
-        StoreSemantics::OmoCompatible
-    } else {
-        StoreSemantics::Own
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentProviderSession {
-    pub key: AgentProviderSessionKey,
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launcher: Option<AgentLauncher>,
-}
-
 fn deserialize_optional_provider_session<'de, D>(
     deserializer: D,
 ) -> Result<Option<AgentProviderSession>, D::Error>
@@ -672,6 +632,10 @@ pub struct DaemonSessionDetails {
     /// Absent from older daemons and from sessions served by a legacy peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_attachments: Option<StreamAttachmentCounts>,
+    /// For a paired proxy, the epoch of the paired machine's daemon that a pane binding carries.
+    /// The serving daemon's own epoch is a different value and changes when it is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_epoch: Option<String>,
 }
 
 /// Live attach streams of one session as counted by the daemon serving it.
@@ -756,6 +720,7 @@ impl DaemonSessionDetails {
             is_paired_proxy: None,
             generation: None,
             stream_attachments: None,
+            target_epoch: None,
         }
     }
 }
@@ -2226,6 +2191,14 @@ pub enum DaemonRequest {
         host_id: String,
         generation: crate::scoped_contracts::Epoch,
     },
+    /// Turns this connection into the message stream of one browser tab on a paired host
+    /// (`/api/v1/browser/{browserId}`), framed like [`Self::PairedExecAttach`].
+    #[serde(rename_all = "camelCase")]
+    PairedBrowserAttach {
+        host_id: String,
+        generation: crate::scoped_contracts::Epoch,
+        browser_id: String,
+    },
     #[serde(rename_all = "camelCase")]
     PairedTcpForwardAttach {
         host_id: String,
@@ -2584,13 +2557,6 @@ pub enum DaemonRequest {
         session_id: String,
         op: ReferenceChatFileOp,
     },
-    /// One Structured Chat op for a session that runs on a paired host, forwarded to that host's
-    /// own route. Answered with [`DaemonResponse::StructuredChatForwardOk`].
-    #[serde(rename_all = "camelCase")]
-    StructuredChatForward {
-        route: StructuredChatRoute,
-        request: crate::structured_chat::StructuredChatRequest,
-    },
     /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesGet {
@@ -2710,20 +2676,6 @@ fn deserialize_desktop_reference_target<'de, D: serde::Deserializer<'de>>(
 pub struct DesktopReferenceChatReply {
     pub status: u16,
     pub body: serde_json::Value,
-}
-
-/// Which paired host a forwarded Structured Chat op goes to.
-///
-/// `Pane` names a proxy pane and is accepted only for `openForPane`: the host comes from this
-/// daemon's descriptor for the pane, once, when the session opens. Every later op names the
-/// `Host` the open answered, so a session stays drivable after its terminal pane exits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum StructuredChatRoute {
-    #[serde(rename_all = "camelCase")]
-    Pane { backend_session_id: String },
-    #[serde(rename_all = "camelCase")]
-    Host { host_id: String },
 }
 
 /// One chat-file operation the desktop lens asks the daemon to forward for a proxy pane.
@@ -3027,6 +2979,7 @@ pub enum DaemonResponse {
         error: crate::paired_host::client::ClientError,
     },
     PairedExecAttachOk,
+    PairedBrowserAttachOk,
     RemoteSshGrantOk {
         grant: crate::remote::auth::SshLoginGrant,
     },
@@ -3191,6 +3144,10 @@ pub enum DaemonResponse {
     RemoteSessionDetailsOk {
         details: Option<Box<crate::terminal::remote::RemoteSessionDetails>>,
         legacy_direct_ssh: bool,
+        /// Set instead of `details` for a pane that runs on its SSH target's own daemon, reached
+        /// through a paired proxy. Daemons older than this field omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired: Option<crate::terminal::paired_runtime::PairedSessionStatus>,
     },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
@@ -3565,15 +3522,6 @@ pub enum DaemonResponse {
         #[serde(default)]
         reply: Option<DesktopChatFileReply>,
     },
-    /// The owning host's answer to one forwarded Structured Chat op, or this daemon's refusal in
-    /// the same `{ error: { code, message, details } }` shape. `host_id` is empty when no host
-    /// was resolved.
-    #[serde(rename_all = "camelCase")]
-    StructuredChatForwardOk {
-        host_id: String,
-        status: u16,
-        body: serde_json::Value,
-    },
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesOk {
         response: AgentGuardRulesResp,
@@ -3755,125 +3703,10 @@ pub enum DaemonStreamMessage<'a> {
     },
 }
 
-/// Who produced an agent-state frame.
-///
-/// The frame's `state` alone cannot answer "is this session still owned by an agent?": a running
-/// agent reporting `idle` between turns and a daemon releasing a session whose agent process has
-/// exited both look like `idle` on the wire. Consumers that choose between authoritative reports
-/// and screen inference need that distinction, so it travels with the frame.
-///
-/// ROLLING-UPGRADE LIMITATION: this field is new, and the daemon that predates it emitted plain
-/// `idle` frames for BOTH kinds of event — a self-report and a `release_foreground` /
-/// `release_manual` release. A frame arriving without `origin` is therefore genuinely ambiguous,
-/// not provably self-reported. It decodes to [`AgentStateOrigin::Agent`] because that is the
-/// conservative choice for the consumer (it keeps extension ownership rather than handing a live
-/// agent back to screen inference), NOT because the producer is known. While a predecessor daemon
-/// still serves a session, its releases consequently do not re-arm screen inference on this side;
-/// that session recovers when its next origin-carrying frame arrives.
-///
-/// WIRE RULE: older peers decode `origin` with no fallback variant, so an origin they do not know
-/// fails the whole frame. [`AgentStateOrigin::Protocol`] therefore never serializes as itself
-/// (`#[serde(skip)]`): it travels as the omitted wire default plus `stateSource: "protocol"`. An
-/// unknown origin from a newer peer decodes to the default instead of failing the frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentStateOrigin {
-    /// The agent reported its own state through the Ferryx extension. Authoritative.
-    #[default]
-    Agent,
-    /// The daemon observed the agent process leave this PTY; the reported state is a release.
-    ProcessReleased,
-    /// The daemon observed an agent process running in this PTY again. Carries no new activity.
-    ProcessObserved,
-    /// The daemon read this pane's provider session id from the agent process itself (its open
-    /// session file or resume argv) because the agent reports nothing of its own. It names the
-    /// session only; the activity is still the screen's to infer, so it never suppresses inference.
-    ProcessDiscovered,
-    /// The user reset this session's activity by hand.
-    ManualReset,
-    /// The program in the pane reported its state through OSC 7501 (program status). It claims
-    /// the activity like a self-report, but never replaces a live extension report.
-    #[serde(skip)]
-    Protocol,
-}
-
-/// Wire marker for producers that `origin` cannot name compatibly. See [`AgentStateOrigin`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentStateWireSource {
-    Protocol,
-}
-
-/// How a reported turn ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentOutcome {
-    Done,
-    Error,
-}
-
-/// What a blocked session needs from the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentBlockedKind {
-    Permission,
-    Question,
-    Auth,
-}
-
-impl AgentStateOrigin {
-    /// A frame from the agent itself is the wire default, so it is omitted when serializing and
-    /// absence decodes back to it. See the type docs for why absence is ambiguous in practice.
-    pub fn is_self_reported(&self) -> bool {
-        matches!(self, AgentStateOrigin::Agent)
-    }
-
-    /// Origins that serialize as the omitted `origin` field: the self-report, and a protocol
-    /// report, which is marked by `stateSource` instead.
-    pub fn is_wire_default(&self) -> bool {
-        matches!(self, AgentStateOrigin::Agent | AgentStateOrigin::Protocol)
-    }
-
-    /// The `stateSource` marker this origin travels with.
-    pub fn wire_source(&self) -> Option<AgentStateWireSource> {
-        match self {
-            AgentStateOrigin::Protocol => Some(AgentStateWireSource::Protocol),
-            _ => None,
-        }
-    }
-
-    /// Recombines a decoded `origin` with its `stateSource` marker.
-    pub fn from_wire(origin: AgentStateOrigin, source: Option<AgentStateWireSource>) -> Self {
-        match (origin, source) {
-            (AgentStateOrigin::Agent, Some(AgentStateWireSource::Protocol)) => {
-                AgentStateOrigin::Protocol
-            }
-            (origin, _) => origin,
-        }
-    }
-
-    /// Whether the state is the program's own report (extension or OSC 7501), which outranks the
-    /// screen in `derive_status`.
-    pub fn is_provider_report(&self) -> bool {
-        matches!(self, AgentStateOrigin::Agent | AgentStateOrigin::Protocol)
-    }
-
-    /// Whether a frame of this origin claims the session's activity, which suppresses screen
-    /// inference on the consumer: the agent's own report (for as long as it lives) and a process
-    /// release (the exited agent's screen must not resurrect its activity), and a protocol report.
-    /// A process sighting, a discovered provider session and a manual reset carry no activity of
-    /// their own.
-    pub fn claims_activity(&self) -> bool {
-        match self {
-            AgentStateOrigin::Agent
-            | AgentStateOrigin::ProcessReleased
-            | AgentStateOrigin::Protocol => true,
-            AgentStateOrigin::ProcessObserved
-            | AgentStateOrigin::ProcessDiscovered
-            | AgentStateOrigin::ManualReset => false,
-        }
-    }
-}
+/// The agent-state wire types live with the precedence rules that decide them.
+pub use ferryx_core::protocol_kernels::{
+    AgentBlockedKind, AgentOutcome, AgentStateOrigin, AgentStateWireSource,
+};
 
 /// One state report from the Ferryx agent extension running inside a PTY session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4625,6 +4458,7 @@ mod tests {
                 running: true,
                 daemon_epoch: Some("7".into()),
                 incarnation: Some("inc-1".into()),
+                target_epoch: Some("41".into()),
             },
             SessionSummaryEntry {
                 session_id: "legacy".into(),
@@ -4632,6 +4466,7 @@ mod tests {
                 running: false,
                 daemon_epoch: None,
                 incarnation: None,
+                target_epoch: None,
             },
         ];
         let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
@@ -5071,12 +4906,21 @@ mod tests {
         let manifest: toml::Value =
             toml::from_str(include_str!("../../Cargo.toml")).expect("manifest");
         let features = manifest["features"].as_table().expect("features");
+        // It only forwards to the crate that holds the runtime paths, which must not default to it.
         assert_eq!(
-            features["local-split-qa"]
-                .as_array()
-                .expect("QA feature")
-                .len(),
-            0
+            features["local-split-qa"],
+            toml::Value::from(vec!["ferryx-foundation/local-split-qa"])
+        );
+        let foundation: toml::Value =
+            toml::from_str(include_str!("../../../crates/ferryx-foundation/Cargo.toml"))
+                .expect("foundation manifest");
+        assert_eq!(
+            foundation["features"]["default"],
+            toml::Value::Array(vec![])
+        );
+        assert_eq!(
+            foundation["features"]["local-split-qa"],
+            toml::Value::Array(vec![])
         );
         assert!(!features["default"]
             .as_array()
@@ -5754,74 +5598,6 @@ mod tests {
         let bare: DaemonResponse = serde_json::from_value(bare).unwrap();
         let wire = serde_json::to_value(bare).unwrap();
         assert_eq!(wire["reply"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn a_structured_chat_forward_request_and_reply_round_trip_on_the_daemon_wire() {
-        let open: crate::structured_chat::StructuredChatRequest =
-            serde_json::from_value(serde_json::json!({
-                "op": "openForPane",
-                "body": { "provider": "codex" },
-            }))
-            .unwrap();
-        let turn: crate::structured_chat::StructuredChatRequest =
-            serde_json::from_value(serde_json::json!({
-                "op": "turn",
-                "sessionId": "sc-1",
-                "body": { "text": "hi" },
-            }))
-            .unwrap();
-        let requests = [
-            (
-                DaemonRequest::StructuredChatForward {
-                    route: StructuredChatRoute::Pane {
-                        backend_session_id: "daemon-session:abc".into(),
-                    },
-                    request: open,
-                },
-                serde_json::json!({
-                    "type": "structuredChatForward",
-                    "route": { "pane": { "backendSessionId": "daemon-session:abc" } },
-                    "request": { "op": "openForPane", "body": { "provider": "codex" } },
-                }),
-            ),
-            (
-                DaemonRequest::StructuredChatForward {
-                    route: StructuredChatRoute::Host {
-                        host_id: "host-1".into(),
-                    },
-                    request: turn,
-                },
-                serde_json::json!({
-                    "type": "structuredChatForward",
-                    "route": { "host": { "hostId": "host-1" } },
-                    "request": { "op": "turn", "sessionId": "sc-1", "body": { "text": "hi" } },
-                }),
-            ),
-        ];
-        for (request, wire) in requests {
-            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
-            let decoded: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
-        }
-
-        let response = DaemonResponse::StructuredChatForwardOk {
-            host_id: "host-1".into(),
-            status: 410,
-            body: serde_json::json!({ "error": { "code": "TARGET_EXPIRED" } }),
-        };
-        let wire = serde_json::to_value(&response).unwrap();
-        assert_eq!(
-            wire,
-            serde_json::json!({
-                "type": "structuredChatForwardOk",
-                "hostId": "host-1",
-                "status": 410,
-                "body": { "error": { "code": "TARGET_EXPIRED" } },
-            })
-        );
-        let decoded: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
     }
 
     #[test]
@@ -7056,6 +6832,7 @@ mod tests {
                 is_paired_proxy: None,
                 generation: None,
                 stream_attachments: None,
+                target_epoch: None,
             },
         };
         let desc_resp_json = serde_json::to_string(&desc_resp).expect("serialize describe resp");

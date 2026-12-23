@@ -1,40 +1,169 @@
-//! The generation-scoped forwarder of `ferryx_hub::supervisor_chat::chat_bus()`: every turn the
-//! hub stores goes out as one `ops::ChatEvent` ([`publish`]) on the desktop event
-//! `ops::SUPERVISOR_CHAT_EVENT` and, as the frame `{type: ops::SUPERVISOR_CHAT_FRAME, payload}`,
-//! on the owner channel of the `/api/v1/events` machine socket. That channel reaches only a
-//! socket whose device `machine_peer_permitted` admits right now (a same-account standby, or a
-//! phone the agent-control switch allows), so a prompt body never reaches any other device. A
-//! standby's `holder_events` relays these frames to its own desktop as `supervisor_chat_event`.
+//! The generation-scoped forwarder of `ferryx_hub::supervisor_chat::chat_bus()` and
+//! `ferryx_hub::supervisor_chat::cancel::live_bus()`: every turn the hub stores and every
+//! monotonic live delta/activity update goes out as one `ops::ChatEvent` ([`publish`]) on the
+//! desktop event `ops::SUPERVISOR_CHAT_EVENT` and, as the frame
+//! `{type: ops::SUPERVISOR_CHAT_FRAME, payload}`, on the owner channel of the `/api/v1/events`
+//! machine socket. That channel reaches only a socket whose device `machine_peer_permitted`
+//! admits right now (a same-account standby, or a phone the agent-control switch allows), so a
+//! prompt body never reaches any other device. A standby's `holder_events` relays these frames to
+//! its own desktop as `supervisor_chat_event`.
 //!
 //! Opening a generation also wakes the chat outbox driver: this machine runs the hub now, so its
 //! queued sends drain here.
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use ferryx_hub::supervisor_chat::ops::{self, ChatEvent};
+/// Maximum number of active `(thread_id, turn_id)` streams tracked in memory.
+const MAX_TRACKED_TURNS: usize = 2048;
+
+use ferryx_hub::supervisor_chat::ops::{self, ActivityState, ChatEvent};
 use ferryx_hub::supervisor_chat::ChatStreamEvent;
 use serde_json::json;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::remote::state::RemoteGatewayState;
 
+/// Filters live [`ChatEvent::TurnDelta`] and [`ChatEvent::ActivityChanged`] updates so each
+/// `(thread_id, turn_id)` stream forwards strictly monotonic delta `seq` values and suppresses
+/// redundant consecutive activity states.
+#[derive(Debug, Default)]
+pub(crate) struct LiveStreamTracker {
+    last_seq: HashMap<(String, String), u64>,
+    last_activity: HashMap<(String, String), (ActivityState, Option<String>)>,
+    seq_order: VecDeque<(String, String)>,
+    activity_order: VecDeque<(String, String)>,
+}
+
+impl LiveStreamTracker {
+    /// Returns true if `event` should be forwarded downstream.
+    pub(crate) fn accept(&mut self, event: &ChatEvent) -> bool {
+        match event {
+            ChatEvent::TurnDelta {
+                thread_id,
+                turn_id,
+                seq,
+                ..
+            } => {
+                let key = (thread_id.clone(), turn_id.clone());
+                if let Some(&prev) = self.last_seq.get(&key) {
+                    if *seq <= prev {
+                        return false;
+                    }
+                } else {
+                    while self.last_seq.len() >= MAX_TRACKED_TURNS {
+                        let Some(oldest) = self.seq_order.pop_front() else {
+                            break;
+                        };
+                        self.last_seq.remove(&oldest);
+                    }
+                    self.seq_order.push_back(key.clone());
+                }
+                self.last_seq.insert(key, *seq);
+                true
+            }
+            ChatEvent::ActivityChanged {
+                thread_id,
+                turn_id,
+                state,
+                label,
+            } => {
+                let key = (thread_id.clone(), turn_id.clone());
+                let next = (*state, label.clone());
+                if self.last_activity.get(&key) == Some(&next) {
+                    return false;
+                }
+                if *state == ActivityState::Idle {
+                    self.last_activity.remove(&key);
+                } else {
+                    if !self.last_activity.contains_key(&key) {
+                        while self.last_activity.len() >= MAX_TRACKED_TURNS {
+                            let Some(oldest) = self.activity_order.pop_front() else {
+                                break;
+                            };
+                            self.last_activity.remove(&oldest);
+                        }
+                        self.activity_order.push_back(key.clone());
+                    }
+                    self.last_activity.insert(key, next);
+                }
+                true
+            }
+            ChatEvent::TurnAssistant {
+                thread_id, turn_id, ..
+            } => {
+                self.clear_turn(thread_id, turn_id);
+                true
+            }
+            ChatEvent::TurnError {
+                thread_id,
+                turn_id: Some(turn_id),
+                ..
+            } => {
+                self.clear_turn(thread_id, turn_id);
+                true
+            }
+            ChatEvent::TurnError {
+                thread_id,
+                turn_id: None,
+                ..
+            } => {
+                self.clear_thread(thread_id);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    pub(crate) fn clear_turn(&mut self, thread_id: &str, turn_id: &str) {
+        let key = (thread_id.to_owned(), turn_id.to_owned());
+        self.last_seq.remove(&key);
+        self.last_activity.remove(&key);
+    }
+
+    pub(crate) fn clear_thread(&mut self, thread_id: &str) {
+        self.last_seq.retain(|(tid, _), _| tid != thread_id);
+        self.last_activity.retain(|(tid, _), _| tid != thread_id);
+        self.seq_order.retain(|(tid, _)| tid != thread_id);
+        self.activity_order.retain(|(tid, _)| tid != thread_id);
+    }
+}
+
 /// Starts the generation's chat event forwarder; it ends with the generation's tasks.
 pub(crate) fn spawn(state: Arc<RemoteGatewayState>) -> tokio::task::JoinHandle<()> {
     // Subscribed before the task starts, so a turn stored right after the generation opened is
     // not missed.
     let mut events = ferryx_hub::supervisor_chat::chat_bus().subscribe();
+    let mut live = ferryx_hub::supervisor_chat::cancel::live_bus().subscribe();
+    let mut tracker = LiveStreamTracker::default();
     super::chat_outbox::wake();
     tokio::spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(event) => {
-                    if let Some(chat) = chat_event(&event) {
-                        publish(&state, &chat);
+        let mut bus_open = true;
+        let mut live_open = true;
+        while bus_open || live_open {
+            tokio::select! {
+                res = events.recv(), if bus_open => match res {
+                    Ok(event) => {
+                        if let Some(chat) = chat_event(&event) {
+                            tracker.accept(&chat);
+                            publish(&state, &chat);
+                        }
                     }
-                }
-                Err(RecvError::Lagged(skipped)) => {
-                    tracing::debug!(skipped, "supervisor chat events lagged");
-                }
-                Err(RecvError::Closed) => return,
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "supervisor chat events lagged");
+                    }
+                    Err(RecvError::Closed) => bus_open = false,
+                },
+                res = live.recv(), if live_open => match res {
+                    Ok(event) => {
+                        if tracker.accept(&event) {
+                            publish(&state, &event);
+                        }
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "supervisor live chat events lagged");
+                    }
+                    Err(RecvError::Closed) => live_open = false,
+                },
             }
         }
     })
@@ -111,6 +240,30 @@ mod tests {
         }
     }
 
+    fn delta(thread_id: &str, turn_id: &str, seq: u64, text: &str) -> ChatEvent {
+        ChatEvent::TurnDelta {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            request_id: "req-1".to_owned(),
+            delta: text.to_owned(),
+            seq,
+        }
+    }
+
+    fn activity(
+        thread_id: &str,
+        turn_id: &str,
+        state: ActivityState,
+        label: Option<&str>,
+    ) -> ChatEvent {
+        ChatEvent::ActivityChanged {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            state,
+            label: label.map(str::to_owned),
+        }
+    }
+
     #[test]
     fn hub_turns_become_chat_events_and_a_new_thread_is_not_one() {
         let user = chat_event(&stream("turn_user", Some("hello"))).expect("user turn");
@@ -130,6 +283,43 @@ mod tests {
             ChatEvent::TurnError { ref error, .. } if error == "harness exited 1"
         ));
         assert_eq!(chat_event(&stream("thread_created", Some("title"))), None);
+    }
+
+    #[test]
+    fn live_tracker_enforces_monotonic_deltas_and_dedups_activity_states() {
+        let mut tracker = LiveStreamTracker::default();
+
+        assert!(tracker.accept(&delta("thr-1", "turn-1", 0, "he")));
+        assert!(tracker.accept(&delta("thr-1", "turn-1", 1, "llo")));
+        // Duplicate and out-of-order deltas are dropped.
+        assert!(!tracker.accept(&delta("thr-1", "turn-1", 1, "dup")));
+        assert!(!tracker.accept(&delta("thr-1", "turn-1", 0, "old")));
+        // A different turn on the same thread starts independently at seq 0.
+        assert!(tracker.accept(&delta("thr-1", "turn-2", 0, "new")));
+        // A different thread starts independently at seq 0.
+        assert!(tracker.accept(&delta("thr-2", "turn-1", 0, "other")));
+
+        // Activity transitions forward; duplicate consecutive states are suppressed.
+        assert!(tracker.accept(&activity("thr-1", "turn-1", ActivityState::Thinking, None)));
+        assert!(!tracker.accept(&activity("thr-1", "turn-1", ActivityState::Thinking, None)));
+        assert!(tracker.accept(&activity(
+            "thr-1",
+            "turn-1",
+            ActivityState::RunningTool,
+            Some("bash")
+        )));
+        assert!(tracker.accept(&activity(
+            "thr-1",
+            "turn-1",
+            ActivityState::WaitingForInput,
+            Some("approve?")
+        )));
+        assert!(tracker.accept(&activity("thr-1", "turn-1", ActivityState::Idle, None)));
+
+        // Authoritative TurnAssistant clears the turn's tracking entry.
+        let assistant = chat_event(&stream("turn_assistant", Some("hello"))).expect("reply");
+        assert!(tracker.accept(&assistant));
+        assert!(tracker.accept(&delta("thr-1", "turn-1", 0, "restarted")));
     }
 
     #[tokio::test]
@@ -172,5 +362,50 @@ mod tests {
             Some((ops::SUPERVISOR_CHAT_EVENT, json!(marker))),
             "a standby relays the frame to its desktop as a chat event"
         );
+    }
+
+    #[tokio::test]
+    async fn turn_delta_and_activity_frames_reach_owner_channel() {
+        let mut owner_channel = crate::hub_runtime::subscribe_panel_events();
+        let root = tempfile::tempdir().expect("tempdir");
+        let daemon = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let state = daemon.remote_state();
+        let marker = format!("thr-{}", uuid::Uuid::new_v4().simple());
+
+        publish(state, &delta(&marker, "turn-1", 1, "chunk"));
+        publish(
+            state,
+            &activity(&marker, "turn-1", ActivityState::RunningTool, Some("grep")),
+        );
+
+        let mut got_delta = false;
+        let mut got_activity = false;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !(got_delta && got_activity) {
+                let frame = owner_channel.recv().await.expect("owner channel open");
+                if frame["payload"]["threadId"] != marker.as_str() {
+                    continue;
+                }
+                assert_eq!(frame["type"], ops::SUPERVISOR_CHAT_FRAME);
+                match frame["payload"]["kind"].as_str() {
+                    Some("turnDelta") => {
+                        assert_eq!(frame["payload"]["seq"], 1);
+                        assert_eq!(frame["payload"]["delta"], "chunk");
+                        got_delta = true;
+                    }
+                    Some("activityChanged") => {
+                        assert_eq!(frame["payload"]["state"], "running_tool");
+                        assert_eq!(frame["payload"]["label"], "grep");
+                        got_activity = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("both live frames arrive");
     }
 }

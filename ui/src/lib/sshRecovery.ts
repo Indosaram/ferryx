@@ -90,9 +90,11 @@ export function startSshRecovery(options: {
   const toStatus = (sessionId: string, result: RemoteSessionStatusResponse): SshRecoveryStatus =>
     result.details
       ? { sessionId, state: result.details.state, generation: result.details.generation, failure: result.details.failure, replayGap: result.details.replayGap }
-      : { sessionId, state: result.legacyDirectSsh ? "legacyLost" : "missing", generation: 0, failure: null, replayGap: null };
+      : result.paired
+        ? { sessionId, state: result.paired.state, generation: result.paired.generation, failure: result.paired.failure, replayGap: null }
+        : { sessionId, state: result.legacyDirectSsh ? "legacyLost" : "missing", generation: 0, failure: null, replayGap: null };
   const noteProbe = (sessionId: string, result: RemoteSessionStatusResponse) =>
-    noteRecovery(sessionId, "probe", { state: toStatus(sessionId, result).state, failureKind: result.details?.failure?.kind });
+    noteRecovery(sessionId, "probe", { state: toStatus(sessionId, result).state, failureKind: toStatus(sessionId, result).failure?.kind });
 
   const rearms = options.rearms ?? new Map<string, number>();
   const pendingMutationGenerations = new Map<string, number>();
@@ -284,7 +286,7 @@ export function startSshRecovery(options: {
 
           // If first probe shows disconnected or unknown to this daemon without details, rearm within same bounded attempt
           const needsRearm =
-            (!result.details && !result.legacyDirectSsh) ||
+            probedStatus.state === "missing" ||
             probedStatus.state === "disconnected";
 
           if (needsRearm) {
@@ -417,8 +419,10 @@ export function startSshRecovery(options: {
     if (stopped || !ids.has(status.sessionId) || terminalFences.has(status.sessionId)) return;
 
     // 1. Monotonic authority fence: reject stale generation against max observed probe or stream BEFORE publication
+    // A paired proxy between controllers reports generation 0; that is its current state, not an older one.
     const maxObserved = maxObservedGenerations.get(status.sessionId);
-    if (maxObserved !== undefined && status.generation < maxObserved) {
+    const pairedWithoutController = status.generation === 0 && status.descriptor != null && "incarnation" in status.descriptor;
+    if (maxObserved !== undefined && status.generation < maxObserved && !pairedWithoutController) {
       return;
     }
     maxObservedGenerations.set(status.sessionId, Math.max(maxObserved ?? 0, status.generation));
@@ -512,7 +516,9 @@ export function startSshRecovery(options: {
         (probeRes.details
           ? probeRes.details.descriptor.backendSessionId === status.sessionId &&
             probeRes.details.generation === capturedEventGen
-          : probeRes.legacyDirectSsh === true);
+          : probeRes.paired
+            ? probeRes.paired.generation === capturedEventGen
+            : probeRes.legacyDirectSsh === true);
 
       // Verify that describe authority confirms affirmative exit for this exact identity and generation
       if (authorityMatches && (probed.state === "expired" || probed.state === "legacyLost")) {

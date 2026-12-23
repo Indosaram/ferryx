@@ -10,7 +10,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { AlertCircle, Check, Copy, WrapText } from "lucide-react";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { cn } from "../../../lib/cn";
-import { useChatDensity } from "../ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { HighlightedCodeLines } from "./codeHighlight";
 
 /** How long the copy icon stays a check: long enough to see, short enough to copy again. */
@@ -23,7 +23,7 @@ export interface ChatCodeBlockProps {
 }
 
 export const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({ codeText, language, className, ...props }) => {
-  const density = useChatDensity();
+  const dc = chatDensityClasses(useChatDensity());
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
   const [wrap, setWrap] = useState(true);
@@ -63,7 +63,7 @@ export const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({ codeText, language
 
   const control = cn(
     "inline-flex items-center justify-center rounded-md text-chat-foreground-tertiary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-    density === "desktop" ? "size-7" : "size-11",
+    dc.iconButton,
   );
 
   return (
@@ -75,7 +75,7 @@ export const ChatCodeBlock: React.FC<ChatCodeBlockProps> = ({ codeText, language
       <div
         className={cn(
           "flex items-center justify-between gap-2 border-b border-chat-border pl-3.5 pr-1",
-          density === "desktop" ? "h-9" : "h-11",
+          dc.codeBlockHeader,
         )}
       >
         <span className="font-mono text-[12px] text-chat-foreground-tertiary">{language || "code"}</span>

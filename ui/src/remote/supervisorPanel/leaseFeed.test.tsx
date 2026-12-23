@@ -84,7 +84,7 @@ describe("supervisor lease news on the phone", () => {
     renderNotices(list);
     const notice = screen.getByTestId("supervisor-lease-notice");
     expect(notice.dataset.kind).toBe("unmapped");
-    expect(notice).toHaveTextContent("Some goals run on a computer, which MacBook Pro is not paired to. I'm holding those goals until it is paired.");
+    expect(notice).toHaveTextContent("Some goals run on a computer not paired to MacBook Pro. I'm holding those goals until it is paired.");
   });
 
   it("says once that the holder is offline, as a message", () => {

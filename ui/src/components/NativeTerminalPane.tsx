@@ -3525,8 +3525,9 @@ export function NativeTerminalPane({
           if (!isSubscribed || attachmentOwnerRef.current !== owner || !owner?.live) return false;
           if (result.kind !== "ready") {
             // A cancelled admission is transient (the owner was superseded or the recovery
-            // window moved on): let the caller's backoff retry admit again.
-            if (result.kind === "cancelled") return false;
+            // window moved on): let the caller's backoff retry admit again. A rebound session
+            // re-keys this pane's binding, and the attachment for that binding takes over.
+            if (result.kind === "cancelled" || result.kind === "rebound") return false;
             // Blocked and exited are final for this attachment, so the pane must say so with
             // a clickable error instead of sitting blank.
             refreshBlocked = true;
