@@ -290,15 +290,16 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
   const [prevTarget, setPrevTarget] = useState<FileViewerTarget | null>(target);
   const [openCycle, setOpenCycle] = useState(() => (target ? 1 : 0));
   const [attempt, setAttempt] = useState(0);
+  const [settled, setSettled] = useState<SettledView>({ target: null, openCycle: 0, attempt: 0, view: { kind: "loading" } });
+  const [copied, setCopied] = useState(false);
   if (target !== prevTarget) {
     setPrevTarget(target);
+    setCopied(false);
     if (target !== null) {
       setOpenCycle((cycle) => cycle + 1);
       setAttempt(0);
     }
   }
-  const [settled, setSettled] = useState<SettledView>({ target: null, openCycle: 0, attempt: 0, view: { kind: "loading" } });
-  const [copied, setCopied] = useState(false);
   const sendRef = useRef(send);
   sendRef.current = send;
   const targetRef = useRef(target);
@@ -308,7 +309,7 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
   const open = target !== null;
 
   // Back (Android, the browser) and the edge swipe close the sheet, never the session under it.
-  const edgeRef = useEdgeSwipeBack({ enabled: edgeSwipe && open, onBack: onClose });
+  const edgeRef = useEdgeSwipeBack({ enabled: edgeSwipe && open, onBack: onClose, exitOnCommit: true });
 
   const clearCopyTimer = useCallback(() => {
     if (copyTimerRef.current !== null) {
@@ -435,10 +436,15 @@ export function RemoteFileViewerSheet({ target, send, onClose, edgeSwipe }: Remo
       path: activeFile?.relPath ?? target.path,
       line: activeFile ? activeFile.line : validRequestLine(target.line) ?? null,
     };
-    lastOpenRef.current = snapshot;
   } else {
     snapshot = lastOpenRef.current;
   }
+
+  useLayoutEffect(() => {
+    if (target !== null) {
+      lastOpenRef.current = snapshot;
+    }
+  }, [target, snapshot]);
 
   const { view, path: shownPath, line: shownLine } = snapshot;
   const file = view.kind === "ready" ? view.file : null;

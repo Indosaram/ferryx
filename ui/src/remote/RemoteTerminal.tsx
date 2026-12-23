@@ -1363,6 +1363,7 @@ export function RemoteTerminal({
     // A held tail belongs to the session that was on screen; never leak it into the next one.
     stopMomentumScroll();
     clearLongPressTimer();
+    mousePointerDownRef.current = null;
     setSelection(null);
     localScrollPinnedRef.current = false;
     resetSinkState();
@@ -3446,6 +3447,7 @@ export function RemoteTerminal({
         tabIndex={0}
         onPointerDown={(event) => {
           activePointerTypeRef.current = event.pointerType;
+          mousePointerDownRef.current = null;
           if (event.pointerType === "touch") return;
           if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
           if (outcomeVisible || elementOf(event.target)?.closest('button, a, [role="status"]')) return;
@@ -3460,7 +3462,16 @@ export function RemoteTerminal({
           const down = mousePointerDownRef.current;
           if (!down || down.pointerId !== event.pointerId) return;
           mousePointerDownRef.current = null;
-          if (outcomeVisible || Math.abs(event.clientX - down.x) > 8 || Math.abs(event.clientY - down.y) > 8) return;
+          if (
+            outcomeVisible ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.altKey ||
+            Math.abs(event.clientX - down.x) > 8 ||
+            Math.abs(event.clientY - down.y) > 8
+          ) {
+            return;
+          }
           if (!openFileLinkAt(event.clientX, event.clientY, event.target)) focusInput();
         }}
         onPointerCancel={(event) => {

@@ -266,7 +266,7 @@ type TerminalSplitViewProps = {
   onDuplicateBrowserTab?: (tabId: string, profileId?: string) => void;
   onOpenSettings?: () => void;
   onOpenCommandPalette?: () => void;
-  agents?: Array<{ name: string; command: string; args: string }>;
+  agents?: Array<{ name: string; command: string; args: string; enabled?: boolean; available?: boolean }>;
   onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
   accountLaunchAvailable?: boolean;
   onNewChat?: (agent: ChatAgent) => void;
@@ -644,7 +644,13 @@ export function TerminalSplitView({
     accountLaunchAvailable ??
     !(chatRemoteProject || isRemoteWorkspaceId(workspaceId) || isPairedWorkspaceId(workspaceId));
   const hasAccountBackedAgent = useMemo(
-    () => (agents ?? []).some((agent) => accountProviderOf(agent.name) !== null),
+    () =>
+      (agents ?? []).some(
+        (agent) =>
+          agent.enabled !== false &&
+          agent.available !== false &&
+          accountProviderOf(agent.name) !== null,
+      ),
     [agents],
   );
   // Load saved local account profiles once for the whole split view rather than once per TabBar.
@@ -920,7 +926,7 @@ type TabGroupViewProps = {
   onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab: (tabId: string, profileId?: string) => void;
   onOpenSettings?: () => void;
-  agents?: Array<{ name: string; command: string; args: string }>;
+  agents?: Array<{ name: string; command: string; args: string; enabled?: boolean; available?: boolean }>;
   onLaunchAgent?: (agent: { name: string; command: string; args: string }, accountId?: string | null) => void;
   accountLaunchAvailable?: boolean;
   agentAccountProfiles?: readonly AgentAccountProfile[];

@@ -208,4 +208,19 @@ describe("useEdgeSwipeBack", () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps gliding right when exitOnCommit is true and enabled turns false on close", () => {
+    const onBack = vi.fn();
+    function Overlay({ enabled }: { enabled: boolean }) {
+      const ref = useEdgeSwipeBack({ enabled, onBack, exitOnCommit: true });
+      return <div ref={ref} data-testid="overlay" />;
+    }
+    const { getByTestId, rerender } = render(<Overlay enabled />);
+    const overlay = getByTestId("overlay");
+    drag(overlay, 10, 130);
+    expect(onBack).toHaveBeenCalledTimes(1);
+    expect(overlay.style.transform).toBe("translate3d(100%, 0, 0)");
+    rerender(<Overlay enabled={false} />);
+    expect(overlay.style.transform).toBe("translate3d(100%, 0, 0)");
+  });
+
 });

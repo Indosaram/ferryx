@@ -14,6 +14,7 @@ import java from "highlight.js/lib/languages/java";
 import javascript from "highlight.js/lib/languages/javascript";
 import json from "highlight.js/lib/languages/json";
 import kotlin from "highlight.js/lib/languages/kotlin";
+import makefile from "highlight.js/lib/languages/makefile";
 import php from "highlight.js/lib/languages/php";
 import python from "highlight.js/lib/languages/python";
 import ruby from "highlight.js/lib/languages/ruby";
@@ -43,6 +44,7 @@ hljs.registerLanguage("ruby", ruby);
 hljs.registerLanguage("php", php);
 hljs.registerLanguage("swift", swift);
 hljs.registerLanguage("kotlin", kotlin);
+hljs.registerLanguage("makefile", makefile);
 hljs.registerLanguage("ini", ini);
 hljs.registerLanguage("diff", diff);
 hljs.registerLanguage("dockerfile", dockerfile);
@@ -61,11 +63,15 @@ const BASH_BASENAMES = new Set([
 export function languageForPath(name: string): string | null {
   const normalized = name.replace(/\\/g, "/");
   const basename = normalized.split("/").pop() ?? "";
-  if (basename.toLowerCase() === "dockerfile" || basename.startsWith("Dockerfile.")) {
+  const lowerBasename = basename.toLowerCase();
+  if (lowerBasename === "dockerfile" || lowerBasename.startsWith("dockerfile.")) {
     return "dockerfile";
   }
+  if (lowerBasename === "makefile" || lowerBasename === "gnumakefile") {
+    return "makefile";
+  }
 
-  if (BASH_BASENAMES.has(basename.toLowerCase())) {
+  if (BASH_BASENAMES.has(lowerBasename)) {
     return "bash";
   }
 
@@ -92,6 +98,7 @@ export function languageForPath(name: string): string | null {
     case "rs":
       return "rust";
     case "py":
+    case "pyi":
       return "python";
     case "go":
       return "go";

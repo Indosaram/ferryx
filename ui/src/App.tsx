@@ -185,6 +185,7 @@ import { RemoteDesktopActivitySidebar } from "./components/remoteDesktop/RemoteD
 import { remoteDesktopStore } from "./state/remoteDesktopStore";
 import { forwardCapturedRemoteDesktopShortcut } from "./lib/remoteDesktop";
 import { InsecureTransportBanner } from "./components/InsecureTransportBanner";
+import { SETTINGS_NAV_SECTIONS } from "./components/settings/sections";
 import type { SectionId } from "./components/settings/types";
 import type { MachineProjectTarget, RemoteContext } from "./lib/machineNavigation";
 import {
@@ -3196,9 +3197,9 @@ function WorkspaceApp({
     [runPaneRestart],
   );
 
-  const restartFocusedPane = useCallback(() => {
+  const restartFocusedPane = useCallback((targetTabId?: string) => {
     const current = stateRef.current;
-    const tabId = current.layout.activeTabId;
+    const tabId = targetTabId ?? current.layout.activeTabId;
     const candidate = tabId ? current.layout.tabs.find((tab) => tab.id === tabId) : undefined;
     const terminalTab = candidate && isTerminalTab(candidate) ? candidate : null;
     if (!terminalTab) return;
@@ -3549,17 +3550,31 @@ function WorkspaceApp({
 
           const currentGeneration = status.generation;
           if (currentGeneration <= 0 || currentGeneration < (admissionIdentity.generation ?? 0)) return;
-          const current = sessionsOf()[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
+          const currentState = workspaceStateFor(captured.workspaceId);
+          const current = currentState?.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
           if (!current) return;
+          const readySession = {
+            ...current,
+            daemonEpoch: captured.daemonEpoch,
+            incarnation: captured.incarnation,
+            remoteGeneration: currentGeneration,
+            remoteConnectionState: "connected" as const,
+            remoteFailure: null,
+            recoveryState: null,
+            backendUnavailableReason: null,
+            lifecycle: "running" as const,
+            reconnectLifecycle: "idle" as const,
+            reconnectError: null,
+          };
+          if (currentState?.sessions[sessionId]) {
+            dispatchToWorkspace(captured.workspaceId, {
+              type: "RESTORE_WORKSPACE",
+              state: { ...currentState, sessions: { ...currentState.sessions, [sessionId]: readySession } },
+            });
+          }
           settle({
             kind: "ready",
-            session: {
-              ...current,
-              daemonEpoch: captured.daemonEpoch,
-              incarnation: captured.incarnation,
-              remoteGeneration: currentGeneration,
-              remoteConnectionState: "connected",
-            },
+            session: readySession,
           });
         };
 
@@ -3686,7 +3701,21 @@ function WorkspaceApp({
             onResult({ kind: "rebound" });
             return;
           }
-          onResult({ kind: "ready", session: { ...current, remoteConnectionState: "connected", remoteGeneration: status.generation } });
+          dispatchToWorkspace(session.workspaceId, { type: "SESSION_REMOTE_STATUS", status });
+          onResult({
+            kind: "ready",
+            session: {
+              ...current,
+              remoteConnectionState: "connected",
+              remoteGeneration: status.generation,
+              remoteFailure: status.failure,
+              recoveryState: null,
+              backendUnavailableReason: null,
+              lifecycle: "running",
+              reconnectLifecycle: "idle",
+              reconnectError: null,
+            },
+          });
         }).catch(() => { if (live) onResult({ kind: "cancelled" }); });
         return () => { live = false; stopListening(); };
       }
@@ -4834,9 +4863,10 @@ function WorkspaceApp({
     toast.warning(message);
   }, []);
 
-  const handleAddTerminalTab = useCallback((shell?: string) => {
-    // Mail mode hides the worktree layout, so a terminal-tab shortcut must not mutate it invisibly.
-    if (activityModeRef.current === "mail") return;
+  const handleAddTerminalTab = useCallback((shell?: string, targetWorktree?: Worktree) => {
+    // Mail mode hides the worktree layout, so a terminal-tab shortcut must not mutate it invisibly
+    // unless a caller explicitly targeted a worktree (e.g. Command Palette switching to Worktrees).
+    if (!targetWorktree && activityModeRef.current === "mail") return;
     // Every refusal below used to return silently, so a click on "New Terminal" could do nothing
     // with no trace. Say why, and record it so a release log shows which guard fired.
     if (activeRemoteHostRef.current) {
@@ -4854,7 +4884,7 @@ function WorkspaceApp({
       refuseTerminalOpen("project-not-registered", "Terminal was not opened: this project is still connecting.");
       return;
     }
-    const activeWt = activeWorktreeRef.current ?? stateRef.current.worktrees[0];
+    const activeWt = targetWorktree ?? activeWorktreeRef.current ?? stateRef.current.worktrees[0];
     if (!activeWt) {
       refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
       return;
@@ -5653,7 +5683,7 @@ function WorkspaceApp({
     setIsCreateOpen(false);
     setCreateTargetProject(null);
   }, []);
-  const lastPaletteToggleAtRef = useRef(0);
+  const lastPaletteToggleAtRef = useRef(-Infinity);
   const handleOpenCommandPalette = useCallback(() => {
     if (activeRemoteHostRef.current) return;
     const now = performance.now();
@@ -5915,24 +5945,25 @@ function WorkspaceApp({
     preloadSettingsDialog();
     const validSection =
       typeof section === "string" &&
-      [
-        "general",
-        "appearance",
-        "terminal",
-        "shortcuts",
-        "agents",
-        "browser",
-        "notifications",
-        "remote",
-        "ssh",
-        "permissions",
-      ].includes(section)
+      (section === "ssh" || SETTINGS_NAV_SECTIONS.some((entry) => entry.id === section))
         ? (section as SectionId)
         : undefined;
     setSettingsInitialSection(validSection);
     setSettingsRemoteContext(validSection === "remote" ? remoteContext : undefined);
     setIsSettingsOpen(true);
   }, []);
+  const handleOpenResources = useCallback(() => setIsResourcesOpen(true), []);
+  const handleOpenOnboarding = useCallback(() => {
+    window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
+  }, []);
+  const paletteAppearanceProp = useMemo(
+    () => ({
+      settings: paletteAppearance.settings,
+      updateSettings: paletteAppearance.updateSettings,
+      onOpen: () => handleOpenSettings("appearance"),
+    }),
+    [handleOpenSettings, paletteAppearance.settings, paletteAppearance.updateSettings],
+  );
   handleOpenSettingsRef.current = handleOpenSettings;
   const handleOpenSshSettings = useCallback(() => handleOpenSettings("ssh"), [handleOpenSettings]);
   const handleCloseSettings = useCallback(() => {
@@ -8275,8 +8306,9 @@ function WorkspaceApp({
                 activity={activity}
                 inboxItems={unifiedInboxItems}
                 agents={launchableAgents}
+                defaultAgentId={agentSettings.defaultAgentId}
                 chatLaunchAvailable={chatLaunchAvailable}
-                appearance={{ ...paletteAppearance, onOpen: () => handleOpenSettings("appearance") }}
+                appearance={paletteAppearanceProp}
                 shortcutHandlers={shortcutHandlers}
                 shortcutContext={shortcutContext}
                 onSelectProject={handleSelectProject}
@@ -8318,8 +8350,8 @@ function WorkspaceApp({
                 onSplitWithMail={handlePaletteSplitWithMail}
                 onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
                 onOpenSettings={handleOpenSettings}
-                onOpenResources={() => setIsResourcesOpen(true)}
-                onOpenOnboarding={() => window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT))}
+                onOpenResources={handleOpenResources}
+                onOpenOnboarding={handleOpenOnboarding}
                 onClose={handleCloseCommandPalette}
               />
             );

@@ -236,7 +236,7 @@ export const SortableTab = memo(function SortableTab({
               <WifiOff className="size-3 text-status-warning" aria-hidden="true" />
             </span>
           ) : null}
-          {activityIndicator ? (
+          {activityIndicator && !(connectionState === "reconnecting" && activityIndicator === "working") ? (
             <span
               data-testid={activityIndicator === "unread" ? "tab-unread-dot" : `tab-${activityIndicator}-indicator`}
               aria-label={`Agent ${activityIndicator}`}

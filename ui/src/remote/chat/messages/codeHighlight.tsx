@@ -93,6 +93,8 @@ const LANGUAGE_ALIASES: ReadonlyMap<string, string> = new Map([
   ["diff", "diff"],
   ["patch", "diff"],
   ["dockerfile", "dockerfile"],
+  ["makefile", "makefile"],
+  ["mk", "makefile"],
 ]);
 
 export function highlighterLanguageOf(fenceLanguage: string): string | null {

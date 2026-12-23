@@ -167,13 +167,20 @@ export function formatAccountMenuLabel(
   const hints: string[] = [];
   if (isQuotaExhausted(effectiveQuota)) {
     hints.push("Exhausted");
+  } else if (isQuotaBlocked(profile, nowMs)) {
+    hints.push("Paused");
   } else if (effectiveQuota?.status.state === "fresh") {
     const values = [effectiveQuota.fiveHourRemainingPct, effectiveQuota.weeklyRemainingPct].filter(
       (pct): pct is number => pct !== null && pct !== undefined && Number.isFinite(pct),
     );
     if (values.length > 0) {
-      const text = remainingPercentText(effectiveQuota, Math.min(...values));
-      if (text !== "—") hints.push(text);
+      const minPct = Math.min(...values);
+      if (minPct > 0 && Math.round(minPct) === 0) {
+        hints.push("<1%");
+      } else {
+        const text = remainingPercentText(effectiveQuota, minPct);
+        if (text !== "—") hints.push(text);
+      }
     }
   }
   if (!profile.enabled) hints.push("Off");
@@ -207,12 +214,22 @@ export function useAgentAccountProfiles(
     }
     let live = true;
     let requestSeq = 0;
-    const refresh = () => {
+    let inFlight = false;
+    let lastFocusRefreshAt = 0;
+    const FOCUS_REFRESH_COOLDOWN_MS = 500;
+    const refresh = (fromFocus = false) => {
+      if (fromFocus) {
+        const now = Date.now();
+        if (inFlight || now - lastFocusRefreshAt < FOCUS_REFRESH_COOLDOWN_MS) return;
+        lastFocusRefreshAt = now;
+      }
       const seq = ++requestSeq;
+      inFlight = true;
       let pending: Promise<readonly AgentAccountProfile[]>;
       try {
         pending = Promise.resolve(loadRef.current());
       } catch {
+        inFlight = false;
         return;
       }
       void pending
@@ -223,14 +240,19 @@ export function useAgentAccountProfiles(
         })
         .catch(() => {
           // Retain the last known profile list on transient background refresh errors.
+        })
+        .finally(() => {
+          if (seq === requestSeq) inFlight = false;
         });
     };
+    const onChanged = () => refresh(false);
+    const onFocus = () => refresh(true);
     const onVisibilityChange = () => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") refresh();
+      if (typeof document === "undefined" || document.visibilityState === "visible") refresh(true);
     };
-    refresh();
-    window.addEventListener(AGENT_ACCOUNTS_CHANGED_EVENT, refresh);
-    window.addEventListener("focus", refresh);
+    refresh(false);
+    window.addEventListener(AGENT_ACCOUNTS_CHANGED_EVENT, onChanged);
+    window.addEventListener("focus", onFocus);
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibilityChange);
     }
@@ -241,7 +263,7 @@ export function useAgentAccountProfiles(
         channel.onmessage = (event: MessageEvent<{ sender?: string }>) => {
           // Same-window notifications already ran via AGENT_ACCOUNTS_CHANGED_EVENT.
           if (event.data?.sender === WINDOW_BROADCAST_SENDER) return;
-          refresh();
+          refresh(false);
         };
       } catch {
         channel = null;
@@ -250,8 +272,9 @@ export function useAgentAccountProfiles(
     return () => {
       live = false;
       requestSeq += 1;
-      window.removeEventListener(AGENT_ACCOUNTS_CHANGED_EVENT, refresh);
-      window.removeEventListener("focus", refresh);
+      inFlight = false;
+      window.removeEventListener(AGENT_ACCOUNTS_CHANGED_EVENT, onChanged);
+      window.removeEventListener("focus", onFocus);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
       }

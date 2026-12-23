@@ -50,6 +50,7 @@ import type {
 import { filterFuzzy, type FuzzyRange } from "../lib/fuzzy";
 import {
   buildPaletteCommandsFromRegistry,
+  isLayoutTransparent,
   isMacShortcutPlatform,
   resolvedShortcuts,
   shortcutLabel,
@@ -128,8 +129,8 @@ const BUILT_IN_THEME_ENTRIES: ReadonlyArray<{ id: AppearanceTheme; label: string
   { id: "system", label: "System (Follow OS)" },
 ];
 
-function isImeComposing(event: ReactKeyboardEvent<HTMLInputElement>): boolean {
-  return event.nativeEvent.isComposing || event.keyCode === 229;
+function isImeComposing(event: ReactKeyboardEvent<HTMLInputElement>, composing: boolean): boolean {
+  return composing || event.nativeEvent.isComposing || event.key === "Process" || event.keyCode === 229;
 }
 
 function invokeSafely(fn: () => Promise<unknown>): Promise<void> {
@@ -169,7 +170,7 @@ export function CommandPalette({
   const [query, setQuery] = useState("");
   const [actionQuery, setActionQuery] = useState("");
   const [mode, setMode] = useState<PaletteMode>(initialMode);
-  const [actionTarget, setActionTarget] = useState<PaletteItem | null>(null);
+  const [actionTargetId, setActionTargetId] = useState<string | null>(null);
   const [promptSpec, setPromptSpec] = useState<PalettePromptSpec | null>(null);
   const [promptValue, setPromptValue] = useState("");
   const [promptReturnMode, setPromptReturnMode] = useState<"default" | "actions">("default");
@@ -179,6 +180,7 @@ export function CommandPalette({
   const dialogRef = useRef<HTMLDivElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const executedActionRef = useRef(false);
+  const composingRef = useRef(false);
   const activeBrowserIdRef = useRef(activeBrowserId ?? null);
   activeBrowserIdRef.current = activeBrowserId ?? null;
 
@@ -198,15 +200,17 @@ export function CommandPalette({
   useEffect(() => {
     if (open) {
       setMode(initialMode);
-      setActionTarget(null);
+      setActionTargetId(null);
       setPromptSpec(null);
       setActionQuery("");
       executedActionRef.current = false;
+      composingRef.current = false;
     } else {
       setMode("default");
-      setActionTarget(null);
+      setActionTargetId(null);
       setPromptSpec(null);
       setActionQuery("");
+      composingRef.current = false;
       clearThemeDraftPreview();
     }
   }, [initialMode, open]);
@@ -218,7 +222,7 @@ export function CommandPalette({
 
   const enterActionsMode = useCallback((item: PaletteItem) => {
     if (!item.subActions || item.subActions.length === 0) return;
-    setActionTarget(item);
+    setActionTargetId(item.id);
     setActionQuery("");
     setMode("actions");
     requestAnimationFrame(() => inputRef.current?.focus());
@@ -413,6 +417,19 @@ export function CommandPalette({
     });
   }, [allItems, browseSectionOrder, currentActiveKey, mruKeys, providedItems, query]);
 
+  const actionTarget = useMemo(
+    () => (actionTargetId ? allItems.find((item) => item.id === actionTargetId) ?? null : null),
+    [actionTargetId, allItems],
+  );
+
+  useEffect(() => {
+    if (mode === "actions" && (!actionTarget || !actionTarget.subActions || actionTarget.subActions.length === 0)) {
+      setActionTargetId(null);
+      setActionQuery("");
+      setMode("default");
+    }
+  }, [actionTarget, mode]);
+
   const filteredSubActions = useMemo(() => {
     if (mode !== "actions" || !actionTarget?.subActions) return [];
     const normalized = actionQuery.trim().toLowerCase();
@@ -518,16 +535,20 @@ export function CommandPalette({
   const executeSubAction = useCallback(
     (action: PaletteSubAction) => {
       if (action.enabled === false) return;
+      if (action.openThemesMode && appearance) {
+        enterThemesMode();
+        return;
+      }
       if (action.prompt) {
         enterPromptMode(action.prompt, "actions");
         return;
       }
-      if (actionTarget?.mruKey) onRecordMru?.(actionTarget.mruKey);
+      if (actionTarget?.mruKey && !action.destructive) onRecordMru?.(actionTarget.mruKey);
       executedActionRef.current = true;
       action.run?.();
       if (!action.keepOpen) onClose();
     },
-    [actionTarget, enterPromptMode, onClose, onRecordMru],
+    [actionTarget, appearance, enterPromptMode, enterThemesMode, onClose, onRecordMru],
   );
 
   const rows = useMemo<PaletteRow[]>(() => {
@@ -640,7 +661,7 @@ export function CommandPalette({
       return true;
     }
     if (mode === "actions") {
-      setActionTarget(null);
+      setActionTargetId(null);
       setActionQuery("");
       setMode("default");
       requestAnimationFrame(() => inputRef.current?.focus());
@@ -656,7 +677,7 @@ export function CommandPalette({
   }, [initialMode, mode, promptReturnMode]);
 
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (isImeComposing(event)) return;
+    if (isImeComposing(event, composingRef.current)) return;
 
     if (mode === "prompt") {
       if (event.key === "Enter") {
@@ -668,9 +689,10 @@ export function CommandPalette({
 
     const inputValue = mode === "actions" ? actionQuery : query;
     const lowerKey = event.key.toLowerCase();
+    const noModifiers = !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
 
-    // Sub-mode pop on Backspace or ArrowLeft when input is empty.
-    if ((event.key === "Backspace" || event.key === "ArrowLeft") && inputValue.length === 0) {
+    // Sub-mode pop on unmodified Backspace or ArrowLeft when input is empty.
+    if (noModifiers && (event.key === "Backspace" || event.key === "ArrowLeft") && inputValue.length === 0) {
       if (mode === "actions" || (mode === "themes" && initialMode === "default")) {
         event.preventDefault();
         popSubMode();
@@ -678,14 +700,19 @@ export function CommandPalette({
       }
     }
 
-    // Open sub-actions with Mod+. (universal) or ArrowRight at end of input.
-    const isModPeriod = (isMac ? event.metaKey : event.ctrlKey) && !event.altKey && (event.key === "." || event.code === "Period");
+    // Open sub-actions with Mod+. (layout-safe: never hijack Dvorak Cmd+V/Ctrl+V on physical Period)
+    // or unmodified ArrowRight at end of input.
+    const isModPeriod =
+      (isMac ? event.metaKey : event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.key === "." || (isLayoutTransparent(event.key) && event.code === "Period"));
     if (mode === "default" && isModPeriod && activeRow?.openActions) {
       event.preventDefault();
       activeRow.openActions();
       return;
     }
-    if (mode === "default" && event.key === "ArrowRight" && !event.metaKey && !event.ctrlKey && !event.altKey && activeRow?.openActions) {
+    if (mode === "default" && event.key === "ArrowRight" && noModifiers && activeRow?.openActions) {
       const target = event.currentTarget;
       const atEnd = target.selectionStart === inputValue.length && target.selectionEnd === inputValue.length;
       if (atEnd) {
@@ -697,11 +724,35 @@ export function CommandPalette({
 
     if (rows.length === 0) return;
 
-    // Emacs/Vim-friendly vertical navigation: Ctrl+N/P on macOS (code-aware for Hangul IME), Alt+J/K cross-platform.
-    const isCtrlNext = isMac && event.ctrlKey && !event.metaKey && !event.altKey && (lowerKey === "n" || event.code === "KeyN");
-    const isCtrlPrev = isMac && event.ctrlKey && !event.metaKey && !event.altKey && (lowerKey === "p" || event.code === "KeyP");
-    const isAltNext = event.altKey && !event.metaKey && !event.ctrlKey && (lowerKey === "j" || event.code === "KeyJ");
-    const isAltPrev = event.altKey && !event.metaKey && !event.ctrlKey && (lowerKey === "k" || event.code === "KeyK");
+    // Emacs/Vim-friendly vertical navigation: Ctrl+N/P on macOS (IME code fallback only for non-Latin keys),
+    // Alt+J/K cross-platform. Guarding `event.code` with `isLayoutTransparent` preserves Dvorak/Colemak.
+    const layoutTransparent = isLayoutTransparent(event.key);
+    const isCtrlNext =
+      isMac &&
+      event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (lowerKey === "n" || (layoutTransparent && event.code === "KeyN"));
+    const isCtrlPrev =
+      isMac &&
+      event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (lowerKey === "p" || (layoutTransparent && event.code === "KeyP"));
+    const isAltNext =
+      event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      (lowerKey === "j" || (layoutTransparent && event.code === "KeyJ"));
+    const isAltPrev =
+      event.altKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      (lowerKey === "k" || (layoutTransparent && event.code === "KeyK"));
 
     if (isCtrlNext || isAltNext) {
       event.preventDefault();
@@ -732,10 +783,12 @@ export function CommandPalette({
         moveActive(active - PAGE_STEP, true);
         return;
       case "Home":
+        if (!noModifiers) return;
         event.preventDefault();
         moveActive(0);
         return;
       case "End":
+        if (!noModifiers) return;
         event.preventDefault();
         moveActive(rows.length - 1);
         return;
@@ -784,7 +837,15 @@ export function CommandPalette({
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        composingRef.current ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
       event.preventDefault();
       if (popSubMode()) return;
       onClose();
@@ -839,9 +900,11 @@ export function CommandPalette({
 
   let rowCursor = 0;
 
+  const canGoBack = mode === "actions" || mode === "prompt" || (mode === "themes" && initialMode === "default");
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-[10vh] backdrop-blur-sm"
+      className="fixed inset-0 z-[60] flex items-start justify-center bg-black/60 px-4 pt-[10vh] backdrop-blur-sm"
       onMouseDown={() => {
         clearThemeDraftPreview();
         onClose();
@@ -857,7 +920,7 @@ export function CommandPalette({
         onKeyDown={handleDialogKeyDown}
       >
         <div className="flex items-center gap-2 border-b border-border px-3">
-          {mode !== "default" ? (
+          {canGoBack ? (
             <button
               type="button"
               aria-label="Back to commands"
@@ -882,6 +945,12 @@ export function CommandPalette({
           <input
             ref={inputRef}
             value={currentInputValue}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
             onChange={(event) => {
               if (mode === "actions") setActionQuery(event.target.value);
               else if (mode === "prompt") setPromptValue(event.target.value);

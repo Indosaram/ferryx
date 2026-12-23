@@ -131,6 +131,11 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
   const [section, setSection] = useState<SectionId>(() =>
     resolveInitialSection(initialSection),
   );
+  useEffect(() => {
+    if (initialSection !== undefined) {
+      setSection(resolveInitialSection(initialSection));
+    }
+  }, [initialSection]);
   const isMac = isMacShortcutPlatform();
   const advancedFeatures = useAdvancedFeatures();
   const hasStoreBrowser = useBrowserStore(
@@ -400,12 +405,18 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
               onAccountSessionChange={handleAccountSessionChange}
             />
           ) : null}
-          {section === "plan" && planAvailable ? (
-            <PlanSection
-              accountOrigin={planAuth.origin}
-              accountSessionToken={planAuth.token}
-              onUnavailable={hidePlanSection}
-            />
+          {section === "plan" ? (
+            planAvailable ? (
+              <PlanSection
+                accountOrigin={planAuth.origin}
+                accountSessionToken={planAuth.token}
+                onUnavailable={hidePlanSection}
+              />
+            ) : (
+              <div className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
+                Sign in to a Ferryx account in <span className="font-medium text-foreground">Remote</span> settings to view your plan and usage.
+              </div>
+            )
           ) : null}
         </div>
       </main>

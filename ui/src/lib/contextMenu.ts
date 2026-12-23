@@ -155,13 +155,38 @@ export async function openContextMenu(
 }
 
 let lastContextMenuKeyAt = 0;
+let suppressKeyFollowupCleanup: (() => void) | null = null;
+
+function clearKeyFollowupSuppressor(): void {
+  suppressKeyFollowupCleanup?.();
+  suppressKeyFollowupCleanup = null;
+}
 
 /**
- * Records that a `Shift+F10` / `ContextMenu` keydown just opened a menu so Chromium/WebView2's
- * native follow-up `contextmenu` event at `(0, 0)` can be ignored instead of double-opening.
+ * Records that a `Shift+F10` / `ContextMenu` keydown just opened a menu and installs a short-lived
+ * capture-phase `contextmenu` suppressor so Chromium/WebView2's synthetic follow-up `(0, 0)`
+ * `contextmenu` event never reaches any UI surface (preventing double-open and aborting popup #1).
  */
 export function markContextMenuKeyHandled(): void {
   lastContextMenuKeyAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+  clearKeyFollowupSuppressor();
+  if (typeof window === "undefined") return;
+  const onFollowupContextMenu = (event: MouseEvent) => {
+    if (event.clientX === 0 && event.clientY === 0 && wasContextMenuKeyJustHandled(80)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      clearKeyFollowupSuppressor();
+    }
+  };
+  const onPointerDown = () => clearKeyFollowupSuppressor();
+  const timer = setTimeout(clearKeyFollowupSuppressor, 80);
+  window.addEventListener("contextmenu", onFollowupContextMenu, true);
+  window.addEventListener("pointerdown", onPointerDown, true);
+  suppressKeyFollowupCleanup = () => {
+    clearTimeout(timer);
+    window.removeEventListener("contextmenu", onFollowupContextMenu, true);
+    window.removeEventListener("pointerdown", onPointerDown, true);
+  };
 }
 
 export function wasContextMenuKeyJustHandled(windowMs = 60): boolean {

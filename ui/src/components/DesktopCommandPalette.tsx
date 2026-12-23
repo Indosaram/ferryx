@@ -57,7 +57,13 @@ import type { ActivityMode } from "../lib/sidebarPersistence";
 import { staticTabLabel } from "../lib/tabTitle";
 import { revealPath, type RegisteredProject } from "../lib/tauri";
 import { isTerminalTab, type Worktree } from "../lib/types";
-import { browserStore, DEFAULT_SPACE_NAME, selectActiveBrowserId, useBrowserStore } from "../state/browserStore";
+import {
+  browserStore,
+  DEFAULT_SPACE_NAME,
+  selectActiveBrowserId,
+  selectFocusedBrowserId,
+  useBrowserStore,
+} from "../state/browserStore";
 import { collectLeafIds, findLeaf, type PaneView } from "../state/paneTree";
 import { remoteDesktopStore } from "../state/remoteDesktopStore";
 import { remoteHostStore, selectHostList } from "../state/remoteHostStore";
@@ -109,7 +115,7 @@ export type DesktopCommandPaletteProps = {
   onManageDisk?: (project: RegisteredProject) => void;
   onOpenHistory?: (project: RegisteredProject) => void;
   onRemoveProject?: (project: RegisteredProject) => void;
-  onAddTerminalTab?: () => void;
+  onAddTerminalTab?: (shell?: string, worktree?: Worktree) => void;
   onLaunchAgent?: (agent: PaletteAgent) => void;
   onNewChat?: (agent: PaletteAgent) => void;
   onToggleTabPin?: (tabId: string, pinned: boolean) => void;
@@ -118,7 +124,7 @@ export type DesktopCommandPaletteProps = {
   onCloseOtherTabs?: (tabId: string) => void;
   onCloseTabsToRight?: (tabId: string) => void;
   onResetTabAgentState?: (tabId: string) => void;
-  onRestartPane?: () => void;
+  onRestartPane?: (tabId?: string) => void;
   onDetachPaneToTab?: (tabId: string, leafId: string) => void;
   onSetPaneView?: (tabId: string, leafId: string, view: PaneView) => void;
   canActivePaneChat?: boolean;
@@ -311,7 +317,13 @@ export function DesktopCommandPalette({
     selectPaletteActivity,
     sameActivityViews,
   );
-  const browserSnapshot = useBrowserStore((snapshot) => snapshot, browserStore);
+  const browserTabs = useBrowserStore((s) => s.tabs, browserStore);
+  const browserSpaces = useBrowserStore((s) => s.spaces, browserStore);
+  const browserMru = useBrowserStore((s) => s.mru, browserStore);
+  const browserSplitAttachments = useBrowserStore((s) => s.splitAttachments, browserStore);
+  const browserActiveSpaceId = useBrowserStore((s) => s.activeSpaceId, browserStore);
+  const browserActiveId = useBrowserStore((s) => selectActiveBrowserId(s), browserStore);
+  const browserFocusedId = useBrowserStore((s) => selectFocusedBrowserId(s), browserStore);
   const remoteHostState = useSyncExternalStore(
     remoteHostStore.subscribe,
     remoteHostStore.getState,
@@ -332,16 +344,15 @@ export function DesktopCommandPalette({
     [isMac, shortcutOverrides, shortcutPreset],
   );
 
-  const activeBrowserId = selectActiveBrowserId(browserSnapshot);
-  const activeBrowserTab = activeBrowserId ? browserSnapshot.tabs[activeBrowserId] ?? null : null;
+  const activeBrowserTab = browserActiveId ? browserTabs[browserActiveId] ?? null : null;
 
   const currentActiveKey = useMemo(() => {
-    if (activityMode === "browser" && activeBrowserId) return `browser:${activeBrowserId}`;
+    if (activityMode === "browser" && browserFocusedId) return `browser:${browserFocusedId}`;
     if (activityMode === "worktrees" && state.activeWorktreePath) {
       return `wt:${activeProject.workspaceId}:${state.activeWorktreePath}`;
     }
     return null;
-  }, [activeBrowserId, activeProject.workspaceId, activityMode, state.activeWorktreePath]);
+  }, [activeProject.workspaceId, activityMode, browserFocusedId, state.activeWorktreePath]);
 
   const handleRecordMru = useCallback((key: string) => {
     recordPaletteMru(key);
@@ -387,6 +398,17 @@ export function DesktopCommandPalette({
     if (leaf?.kind && leaf.kind !== "terminal") return null;
     return leaf?.view ?? "terminal";
   }, [activeLayout, activeLeafId, activePaneView]);
+
+  const restorableBrowserId = useMemo<string | null>(() => {
+    // Only pass a browser id that is actually visible in the active mode, so dismissing the
+    // palette from Worktrees/Mail/Remote Desktop never calls focusBrowser on a hidden Maho tab.
+    if (activityMode === "browser") return browserFocusedId ?? browserActiveId ?? null;
+    if (activityMode === "worktrees" && activeLayout && activeLeafId) {
+      const content = activeLayout.contentsByLeafId?.[activeLeafId];
+      if (content?.kind === "browser") return content.browserId ?? null;
+    }
+    return null;
+  }, [activeLayout, activeLeafId, activityMode, browserActiveId, browserFocusedId]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [];
@@ -460,7 +482,7 @@ export function DesktopCommandPalette({
           icon: TerminalSquare,
           run: () => {
             revealWorktreesAndSelect(worktree);
-            onAddTerminalTab();
+            onAddTerminalTab(undefined, worktree);
           },
         });
       }
@@ -663,7 +685,7 @@ export function DesktopCommandPalette({
           icon: RotateCcw,
           run: () => {
             revealWorktreesAndSelectTab(tab.id);
-            onRestartPane();
+            onRestartPane(tab.id);
           },
         });
       }
@@ -733,15 +755,16 @@ export function DesktopCommandPalette({
     // 5. Open Browser Tabs & Spaces (respecting advancedFeatures & private-tab boundary; private tabs never enter MRU)
     if (advancedFeatures) {
     const allowPrivateBrowserTabs = activityMode === "browser" && Boolean(activeBrowserTab?.private);
+    const mruSet = new Set(browserMru);
     const orderedBrowserIds = [
-      ...browserSnapshot.mru.filter((id) => Boolean(browserSnapshot.tabs[id])),
-      ...Object.keys(browserSnapshot.tabs).filter((id) => !browserSnapshot.mru.includes(id)),
+      ...browserMru.filter((id) => Boolean(browserTabs[id])),
+      ...Object.keys(browserTabs).filter((id) => !mruSet.has(id)),
     ];
     for (const browserId of orderedBrowserIds) {
-      const bTab = browserSnapshot.tabs[browserId];
+      const bTab = browserTabs[browserId];
       if (!bTab) continue;
       if (bTab.private && !allowPrivateBrowserTabs) continue;
-      const spaceName = browserSnapshot.spaces[bTab.spaceId]?.name ?? DEFAULT_SPACE_NAME;
+      const spaceName = browserSpaces[bTab.spaceId]?.name ?? DEFAULT_SPACE_NAME;
       const urlText = compactUrl(bTab.url);
       const title = bTab.title?.trim() || urlText || "Browser tab";
       const subActions: PaletteSubAction[] = [];
@@ -793,7 +816,7 @@ export function DesktopCommandPalette({
           ? { label: "Private", tone: "muted" }
           : bTab.section === "favorite"
             ? { label: "Favorite", tone: "muted" }
-            : browserSnapshot.splitAttachments[browserId]
+            : browserSplitAttachments[browserId]
               ? { label: "Split", tone: "working" }
               : undefined,
         run: () => onOpenBrowserFullscreen?.(browserId),
@@ -810,7 +833,7 @@ export function DesktopCommandPalette({
       });
     }
 
-    const spaces = Object.values(browserSnapshot.spaces).sort((a, b) => a.order - b.order);
+    const spaces = Object.values(browserSpaces).sort((a, b) => a.order - b.order);
     if (spaces.length > 1) {
       for (const space of spaces) {
         list.push({
@@ -818,7 +841,7 @@ export function DesktopCommandPalette({
           kind: "browserSpace",
           section: "Browser",
           title: `Browser Space: ${space.name}`,
-          subtitle: space.id === browserSnapshot.activeSpaceId ? "Active space" : "Switch browser space",
+          subtitle: space.id === browserActiveSpaceId ? "Active space" : "Switch browser space",
           aliases: [space.name, "space", "browser"],
           icon: Layers,
           hideWhenEmpty: true,
@@ -1027,16 +1050,22 @@ export function DesktopCommandPalette({
           title: "Switch focused pane to terminal view",
           aliases: ["terminal view", "pane view"],
           icon: TerminalSquare,
-          run: () => onSetPaneView(activeTab.id, activeLeafId, "terminal"),
+          run: () => {
+            if (activityMode !== "worktrees") onSelectActivityMode("worktrees");
+            onSetPaneView(activeTab.id, activeLeafId, "terminal");
+          },
         });
-      } else if (canActivePaneChat) {
+      } else if (resolvedActivePaneView === "terminal" && canActivePaneChat) {
         pushCommand({
           id: "cmd:pane.viewChat",
           commandId: "pane.viewChat",
           title: "Switch focused pane to chat view",
           aliases: ["chat view", "pane view"],
           icon: MessageSquare,
-          run: () => onSetPaneView(activeTab.id, activeLeafId, "chat"),
+          run: () => {
+            if (activityMode !== "worktrees") onSelectActivityMode("worktrees");
+            onSetPaneView(activeTab.id, activeLeafId, "chat");
+          },
         });
       }
     }
@@ -1048,7 +1077,10 @@ export function DesktopCommandPalette({
         title: "Detach focused pane to new tab",
         aliases: ["pop out pane", "move pane to tab"],
         icon: AppWindow,
-        run: () => onDetachPaneToTab(activeTab.id, activeLeafId),
+        run: () => {
+          if (activityMode !== "worktrees") onSelectActivityMode("worktrees");
+          onDetachPaneToTab(activeTab.id, activeLeafId);
+        },
       });
     }
 
@@ -1126,7 +1158,10 @@ export function DesktopCommandPalette({
         commandId: "pane.splitWithBrowser",
         title: "Split right with browser",
         icon: Globe,
-        run: onSplitWithBrowser,
+        run: () => {
+          if (activityMode !== "worktrees") onSelectActivityMode("worktrees");
+          onSplitWithBrowser();
+        },
       });
     }
     if (onSplitWithRemoteDesktop) {
@@ -1135,7 +1170,10 @@ export function DesktopCommandPalette({
         commandId: "pane.splitWithRemoteDesktop",
         title: "Split right with remote desktop",
         icon: Monitor,
-        run: onSplitWithRemoteDesktop,
+        run: () => {
+          if (activityMode !== "worktrees") onSelectActivityMode("worktrees");
+          onSplitWithRemoteDesktop();
+        },
       });
     }
     if (onSplitWithMail) {
@@ -1144,7 +1182,10 @@ export function DesktopCommandPalette({
         commandId: "pane.splitWithMail",
         title: "Split right with mail",
         icon: Mail,
-        run: onSplitWithMail,
+        run: () => {
+          if (activityMode !== "worktrees") onSelectActivityMode("worktrees");
+          onSplitWithMail();
+        },
       });
     }
     if (onOpenResources) {
@@ -1242,11 +1283,11 @@ export function DesktopCommandPalette({
     advancedFeatures,
     agents,
     appearance,
-    browserSnapshot.activeSpaceId,
-    browserSnapshot.mru,
-    browserSnapshot.spaces,
-    browserSnapshot.splitAttachments,
-    browserSnapshot.tabs,
+    browserActiveSpaceId,
+    browserMru,
+    browserSpaces,
+    browserSplitAttachments,
+    browserTabs,
     canActivePaneChat,
     canOpenTabInSplit,
     chatLaunchAvailable,
@@ -1319,7 +1360,7 @@ export function DesktopCommandPalette({
       mruKeys={mruKeys}
       currentActiveKey={currentActiveKey}
       onRecordMru={handleRecordMru}
-      activeBrowserId={activeBrowserId}
+      activeBrowserId={restorableBrowserId}
       placeholder="Jump to worktree, tab, browser, machine… (> commands, , settings)"
       onClose={onClose}
     />
