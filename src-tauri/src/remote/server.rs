@@ -8,20 +8,6 @@ pub(crate) mod supervisor_api;
 pub(crate) mod supervisor_chat_api;
 #[path = "supervisor_chat_peer_api.rs"]
 pub(crate) mod supervisor_chat_peer_api;
-
-/// Wave 0 stub handler for supervisor chat attachment and cancel routes (filled in Wave 1).
-async fn http_supervisor_chat_not_implemented() -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(serde_json::json!({
-            "error": {
-                "code": "NOT_IMPLEMENTED",
-                "message": "not implemented yet"
-            }
-        })),
-    )
-        .into_response()
-}
 #[path = "supervisor_memory_peer_api.rs"]
 pub(crate) mod supervisor_memory_peer_api;
 #[path = "voice_api.rs"]
@@ -15380,11 +15366,19 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/supervisor/peer/chat-attachment",
-            post(http_supervisor_chat_not_implemented),
+            post(supervisor_chat_peer_api::http_peer_chat_attachment).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
+                ),
+            ),
         )
         .route(
             "/api/v1/supervisor/chat/attachments",
-            post(http_supervisor_chat_not_implemented),
+            post(supervisor_chat_api::http_stage_attachment).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
+                ),
+            ),
         )
         .route(
             "/api/v1/supervisor/chat/threads",
@@ -15411,7 +15405,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
-            post(http_supervisor_chat_not_implemented),
+            post(supervisor_chat_api::http_cancel_turn),
         )
         .route(
             "/api/v1/supervisor/chat/outbox",

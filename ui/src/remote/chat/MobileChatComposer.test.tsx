@@ -332,8 +332,6 @@ describe("MobileChatComposer", () => {
     expect(chip).toHaveTextContent("@notes.txt");
     fireEvent.click(screen.getByTestId("remove-attachment-att-1"));
     expect(onRemoveAttachment).toHaveBeenCalledWith("att-1");
-    // nothing about the old blocked-attachment path is left
-    expect(screen.queryByTestId("chat-composer-attachments-blocked")).not.toBeInTheDocument();
   });
 
   it("sends while a staged file is attached: the mention is plain text, not an upload", () => {

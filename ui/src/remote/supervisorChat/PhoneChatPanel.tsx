@@ -55,6 +55,8 @@ export type PhoneChatPanelProps = {
   readonly onSelectBot?: (supervisorId: string) => void;
   /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
   readonly decisionItems?: readonly DecisionShelfItem[];
+  /** True when device access is revoked; wipes persisted drafts immediately. */
+  readonly revoked?: boolean;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
   readonly nowMs?: number;
@@ -110,6 +112,7 @@ function PhoneChatView({
   activeBotId,
   onSelectBot,
   decisionItems,
+  revoked = false,
   fill = false,
   nowMs,
   routing,
@@ -282,6 +285,9 @@ function PhoneChatView({
         activeBotId={activeBotId}
         onSelectBot={onSelectBot}
         decisionItems={decisionItems}
+        hostId={routing.holder?.machineId ?? "direct"}
+        offline={!routing.holderReachable}
+        revoked={revoked}
         nowMs={nowMs}
         className={fill ? "min-h-0 flex-1" : undefined}
       />

@@ -357,6 +357,29 @@ pub(crate) async fn http_send_turn(
     respond(&state, &headers, true, bot_id, op).await
 }
 
+/// `POST /api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel`: idempotently requests
+/// cancellation of an in-flight turn.
+pub(crate) async fn http_cancel_turn(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath((thread_id, request_id)): AxumPath<(String, String)>,
+    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
+) -> Response {
+    let bot_id = match bot {
+        Ok(Query(q)) => Ok(q.supervisor_id),
+        Err(_) => Err(()),
+    };
+    let op = if request_id.trim().is_empty() {
+        Err("a cancel needs its requestId")
+    } else {
+        Ok(ChatOp::CancelTurn {
+            thread_id,
+            request_id,
+        })
+    };
+    respond(&state, &headers, true, bot_id, op).await
+}
+
 /// `GET /api/v1/supervisor/harnesses`: the holder's harness list (env var names and
 /// `configured` only, never a secret).
 pub(crate) async fn http_list_harnesses(

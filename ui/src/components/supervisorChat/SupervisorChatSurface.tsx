@@ -10,7 +10,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 
 import { cn } from "../../lib/cn";
 import { DockedDecisionShelf, type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
-import { ChatProseMarkdown } from "../../remote/chat/MobileChatComponents";
+import { ActivityIndicator, ChatProseMarkdown } from "../../remote/chat/MobileChatComponents";
+import { loadDraft, revokeDrafts, saveDraft } from "../../remote/chat/composer/draftStorage";
+import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
   CHAT_ATTACHMENTS_NOT_QUEUEABLE,
@@ -20,6 +22,7 @@ import {
   isDeferredTurn,
   SUPERVISOR_STANDBY,
   TURN_IN_PROGRESS,
+  type AttachmentRef,
   type ChatError,
   type HarnessView,
   type OutboxList,
@@ -75,6 +78,14 @@ export type SupervisorChatSurfaceProps = {
   readonly decisionItems?: readonly DecisionShelfItem[];
   /** Outbox queue cap shown in the CHAT_OUTBOX_FULL banner (default 200). */
   readonly outboxCap?: number;
+  /** Host scope for persisted drafts (defaults to "local"). */
+  readonly hostId?: string;
+  /** True when the supervisor holder is currently unreachable / offline. */
+  readonly offline?: boolean;
+  /** True when device access is revoked; immediately wipes all persisted drafts. */
+  readonly revoked?: boolean;
+  /** Optional custom attachment staging callback forwarded to the composer. */
+  readonly onStageAttachment?: (file: File, signal: AbortSignal) => Promise<AttachmentRef>;
   /** The clock thread ages and turn times are read against; defaults to now. */
   readonly nowMs?: number;
   readonly className?: string;
@@ -171,6 +182,10 @@ export function SupervisorChatSurface({
   onSelectBot,
   decisionItems,
   outboxCap = DEFAULT_OUTBOX_CAP,
+  hostId = "local",
+  offline = false,
+  revoked = false,
+  onStageAttachment,
   nowMs,
   className,
 }: SupervisorChatSurfaceProps) {
@@ -349,6 +364,71 @@ export function SupervisorChatSurface({
   }, [client, reloadDetail, reloadOutbox, reloadThreads]);
 
   const threadKey = selectedId ?? NEW_THREAD_KEY;
+  const supervisorKey = activeBotId ?? "default";
+  const effectiveReadOnly = readOnly || revoked;
+
+  // Target-scoped draft persistence across bot and thread switches (T2).
+  const draftTarget = useMemo(
+    () => ({ hostId, supervisorId: supervisorKey, threadId: threadKey }),
+    [hostId, supervisorKey, threadKey],
+  );
+  const draftTargetRef = useRef(draftTarget);
+  const lastDraftTargetKey = useRef(`${hostId}\0${supervisorKey}\0${threadKey}`);
+  useEffect(() => {
+    const storage = typeof window !== "undefined" ? window.localStorage : null;
+    if (revoked) {
+      if (storage) revokeDrafts(storage);
+      setDraft("");
+      setImages([]);
+      return;
+    }
+    const nextKey = `${draftTarget.hostId}\0${draftTarget.supervisorId}\0${draftTarget.threadId}`;
+    if (nextKey !== lastDraftTargetKey.current) {
+      lastDraftTargetKey.current = nextKey;
+      draftTargetRef.current = draftTarget;
+      if (storage) {
+        const loaded = loadDraft(storage, draftTarget);
+        setDraft(loaded.text);
+      } else {
+        setDraft("");
+      }
+      setImages([]);
+    }
+  }, [draftTarget, revoked]);
+
+  const handleDraftChange = useCallback(
+    (next: string) => {
+      setDraft(next);
+      if (revoked || typeof window === "undefined") return;
+      saveDraft(window.localStorage, draftTargetRef.current, { text: next, attachments: [] });
+    },
+    [revoked],
+  );
+
+  // Live streaming TurnDelta + ActivityState + idempotent cancelTurn (T4).
+  const stream = useStreamingTurn({
+    client,
+    supervisorId: supervisorKey,
+    threadId: selectedId,
+    onReconcile: () => {
+      const current = selectedRef.current;
+      if (current) void reloadDetail(current);
+      void reloadThreads();
+    },
+  });
+
+  // Attachment staging adapter: forwarded when caller supplies `onStageAttachment`.
+  const stageAttachmentFn = useMemo(
+    () =>
+      onStageAttachment
+        ? async (file: File, signal: AbortSignal): Promise<AttachmentRef> => {
+            if (signal.aborted) throw new Error("Attachment upload cancelled");
+            return onStageAttachment(file, signal);
+          }
+        : undefined,
+    [onStageAttachment],
+  );
+
   const defaultHarness = resolveSupervisorHarness(harnesses, readSupervisorHarnessId());
   const threadHarness =
     selectedId === null ? defaultHarness : detail ? (harnesses.find((harness) => harness.id === detail.thread.harnessId) ?? null) : null;
@@ -428,7 +508,13 @@ export function SupervisorChatSurface({
     // A queued or running send is no longer pending: it lives in the outbox or the thread feed.
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
     setPending(null);
-    setDraft((current) => (current.trim() === send.prompt ? "" : current));
+    setDraft((current) => {
+      const next = current.trim() === send.prompt ? "" : current;
+      if (typeof window !== "undefined" && !revoked) {
+        saveDraft(window.localStorage, draftTargetRef.current, { text: next, attachments: [] });
+      }
+      return next;
+    });
     if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
     // The model choice was for this reply only: the next one runs on the thread's model again.
     if (send.modelOverride) setModelByThread(({ [send.threadId]: _spent, ...rest }) => rest);
@@ -882,6 +968,33 @@ export function SupervisorChatSurface({
             )}
             {localQueued ? queuedRow("local", localQueued.requestId, localQueued.prompt) : null}
             {queuedEntries.map((entry) => queuedRow(entry.requestId, entry.requestId, entry.prompt))}
+            {stream.isStreaming || stream.streamingText ? (
+              <li
+                key="streaming-turn"
+                data-testid="chat-streaming-turn"
+                className={cn("flex min-w-0", mobile ? "flex-col gap-1" : "gap-3")}
+              >
+                {mobile ? null : <SupervisorMark className="mt-0.5 size-6 rounded-lg" />}
+                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-chat-foreground-secondary">
+                    {mobile ? <SupervisorMark className="size-5 rounded-md" /> : null}
+                    <span className="font-semibold text-chat-foreground">Supervisor</span>
+                    <ActivityIndicator state={stream.activityState} label={stream.activityLabel} />
+                  </div>
+                  {stream.streamingText ? (
+                    <div
+                      data-testid="chat-streaming-markdown"
+                      className={cn(
+                        "min-w-0 break-words text-chat-foreground",
+                        mobile ? "text-phone-body" : "text-[13.5px] leading-relaxed",
+                      )}
+                    >
+                      <ChatProseMarkdown text={stream.streamingText} assistant />
+                    </div>
+                  ) : null}
+                </div>
+              </li>
+            ) : null}
           </ol>
           {failedEntries.length > 0 || (outboxError && !threadsError) ? (
             <div data-testid="chat-outbox" className="flex flex-col gap-1.5">
@@ -955,7 +1068,7 @@ export function SupervisorChatSurface({
   ) : null;
 
   const composer = (
-    <form onSubmit={onSubmit} className={cn("shrink-0", mobile ? "px-3 pb-3 pt-2" : "px-6 pb-5 pt-2")}>
+    <form onSubmit={onSubmit} className={cn("shrink-0", mobile ? "pb-safe px-3 pb-3 pt-2" : "px-6 pb-5 pt-2")}>
       <div className={cn("mx-auto flex w-full flex-col gap-1.5", !mobile && "max-w-[672px]")}>
         {outboxFullBanner}
         {sendError ? (
@@ -963,7 +1076,7 @@ export function SupervisorChatSurface({
             <p role="alert" data-testid="chat-send-error" className={cn("min-w-0 flex-1 text-chat-danger", textSm)}>
               {sendError}
             </p>
-            {pending && !sending && !readOnly ? (
+            {pending && !sending && !effectiveReadOnly ? (
               <Button
                 type="button"
                 size="sm"
@@ -985,12 +1098,17 @@ export function SupervisorChatSurface({
         <SupervisorComposer
           variant={variant}
           draft={draft}
-          onDraftChange={setDraft}
+          onDraftChange={handleDraftChange}
           images={images}
           onImagesChange={setImages}
+          stageAttachment={stageAttachmentFn}
+          offline={offline}
+          isStreaming={stream.isStreaming}
+          stopping={stream.isStopping}
+          onStop={() => void stream.cancelTurn()}
           onSend={() => void submit()}
           sending={sending}
-          readOnly={readOnly}
+          readOnly={effectiveReadOnly}
           sendBlocked={selectedId === null && newThreadDisabled}
           accessMode={accessMode}
           onAccessModeChange={(mode) => setAccessByThread((current) => ({ ...current, [threadKey]: mode }))}

@@ -3,7 +3,7 @@
 // with its effort, dictation and one round primary button that morphs Live -> Send -> sending.
 // Below 560px of box width the mode and effort controls go icon-only; below 420px the model label
 // hides too (GOAT's composer-surface container queries).
-import { ArrowUp, Gauge, Infinity as InfinityIcon, Loader2, Mic, Plus, Shield, ShieldAlert, X } from "lucide-react";
+import { ArrowUp, Gauge, Infinity as InfinityIcon, Loader2, Mic, Plus, Shield, ShieldAlert, Square, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
@@ -88,6 +88,12 @@ export type SupervisorComposerProps = {
   readonly stageAttachment?: (file: File, signal: AbortSignal) => Promise<AttachmentRef>;
   /** When true, sending with attachments shows CHAT_ATTACHMENTS_NOT_QUEUEABLE without clearing draft. */
   readonly offline?: boolean;
+  /** True while the active thread is streaming a live response turn. */
+  readonly isStreaming?: boolean;
+  /** True while a cancelTurn request is in flight for the streaming turn. */
+  readonly stopping?: boolean;
+  /** Called when the user clicks the inline Stop button while streaming. */
+  readonly onStop?: () => void;
   readonly sending: boolean;
   /** Read-only view: nothing can be typed or sent. */
   readonly readOnly: boolean;
@@ -116,6 +122,9 @@ export function SupervisorComposer({
   onImagesChange,
   stageAttachment,
   offline = false,
+  isStreaming = false,
+  stopping = false,
+  onStop,
   sending,
   readOnly,
   sendBlocked,
@@ -328,10 +337,29 @@ export function SupervisorComposer({
     "flex shrink-0 items-center justify-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40",
     mobile ? "size-11" : "size-8",
   );
-  const primarySize = mobile ? "size-10" : "size-8";
+  const primarySize = mobile ? "size-11" : "size-8";
   const AccessIcon = accessMode === "full_access" ? ShieldAlert : Shield;
 
-  const primary = sending ? (
+  const primary = isStreaming && onStop ? (
+    <button
+      type="button"
+      data-testid="chat-stop"
+      aria-label={stopping ? "Stopping" : "Stop"}
+      title={stopping ? "Stopping…" : "Stop"}
+      disabled={stopping}
+      onClick={onStop}
+      className={cn(
+        "flex shrink-0 items-center justify-center rounded-full border border-chat-border bg-chat-surface-raised text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+        primarySize,
+      )}
+    >
+      {stopping ? (
+        <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" />
+      ) : (
+        <Square aria-hidden className="size-3.5 fill-current" />
+      )}
+    </button>
+  ) : sending ? (
     <button type="button" data-testid="chat-send" aria-label="Sending" title="Sending" disabled className={cn("flex shrink-0 items-center justify-center rounded-full bg-chat-primary text-chat-primary-foreground opacity-60", primarySize)}>
       <Loader2 aria-hidden className="size-4 animate-spin motion-reduce:animate-none" />
     </button>
@@ -346,6 +374,12 @@ export function SupervisorComposer({
       aria-label="Send"
       title={hasImages && !imagesAccepted ? `${modelName} can't read images` : "Send"}
       disabled={!canSend}
+      onClick={(event) => {
+        if (offline && hasImages) {
+          event.preventDefault();
+          send();
+        }
+      }}
       className={cn(
         "flex shrink-0 items-center justify-center rounded-full bg-chat-primary text-chat-primary-foreground transition-opacity hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
         primarySize,
