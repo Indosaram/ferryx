@@ -828,7 +828,7 @@ pub(crate) fn extract_session_id_from_path(agent_type: &str, path: &str) -> Opti
         }
         _ => {}
     }
-    let markers: &[&str] = match agent_type {
+    let markers = match agent_type {
         // The measured pi is senpi (facts/local.md:181): its store is
         // `<agentDir>/sessions/--<cwd slug>--/<ts>_<uuid>.jsonl` with agentDir
         // `$SENPI_CODING_AGENT_DIR`, else `~/.senpi/agent` (facts/local-1.md:341-344). Upstream pi
@@ -837,8 +837,9 @@ pub(crate) fn extract_session_id_from_path(agent_type: &str, path: &str) -> Opti
             return pi_session_id_from_path(&normalized, |key| env::var_os(key));
         }
         // Every other store root - omo's two spellings, maho's `~/.maho/agent/sessions/`, and the
-        // rest - is the agent's own registry entry, so a new agent needs no arm here.
-        other => registry::store_markers(other)?,
+        // rest - is the agent's own registry entry, so a new agent needs no arm here. The aliases
+        // count: mhc keeps its conversations in omo's store.
+        other => registry::readable_store_markers(other),
     };
     // A provider may own more than one store spelling (omo does, above), so this is a set of
     // accepted roots rather than one string.
@@ -1797,6 +1798,22 @@ mod tests {
             Some("11111111-2222-3333-4444-555555555555".to_string())
         );
         assert_eq!(extract_session_id_from_path("opencode", "/tmp/id"), None);
+    }
+
+    // The path is the one a running mhc holds open: the transcript's lock file, not the transcript.
+    #[test]
+    fn session_discovery_finds_a_maho_conversation_kept_in_the_omo_store() {
+        let id = "01a27518-5364-7ee1-a45e-5b828597d008";
+        for root in [".omo/sessions", ".omo/agent/sessions", ".maho/agent/sessions"] {
+            assert_eq!(
+                extract_session_id_from_path(
+                    "maho",
+                    &format!("/Users/me/{root}/--repo--/2026-12-14T15-07-38-212Z_{id}.jsonl.lock"),
+                ),
+                Some(id.to_string()),
+                "{root}"
+            );
+        }
     }
 
     #[test]
