@@ -674,10 +674,7 @@ impl RelayMuxClient {
                 ));
             }
             if state.inbound.len() >= RELAY_MUX_MAX_CHANNELS {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "relay mux channel limit reached",
-                ));
+                return Err(io::Error::other("relay mux channel limit reached"));
             }
             state.inbound.insert(channel, tx);
         }

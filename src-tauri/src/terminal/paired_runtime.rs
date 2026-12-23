@@ -3502,7 +3502,13 @@ mod tests {
                         if let Some(arrivals) = arrivals {
                             arrivals.send(FixtureSocket { commands, received }).await.unwrap();
                             match control.recv().await {
-                                Some(FixtureCommand::Attach) => {},
+                                Some(FixtureCommand::Attach) => {}
+                                Some(FixtureCommand::Frame(value)) => {
+                                    let _ = socket
+                                        .send(Message::Text(value.to_string().into()))
+                                        .await;
+                                    return;
+                                }
                                 _ => return,
                             }
                         }

@@ -167,12 +167,12 @@ fn control_path_for_pid_slot(key: &ConnectionKey, pid: u32, slot: usize) -> Path
         .join(filename)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 fn control_path_for_pid(key: &ConnectionKey, pid: u32) -> PathBuf {
     control_path_for_pid_slot(key, pid, 0)
 }
 
-#[cfg(not(windows))]
+#[cfg(all(test, not(windows)))]
 fn control_path(key: &ConnectionKey) -> PathBuf {
     control_path_for_pid(key, std::process::id())
 }

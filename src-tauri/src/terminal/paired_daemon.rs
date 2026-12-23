@@ -415,6 +415,18 @@ impl Proxy {
                 ambiguous: false,
             });
         }
+        if let Some(code) = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .filter(|value| value["type"].as_str() == Some("error"))
+            .and_then(|value| {
+                value
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+        {
+            return Err(error(&code));
+        }
         let m::Attached::Attached {
             target,
             generation,
