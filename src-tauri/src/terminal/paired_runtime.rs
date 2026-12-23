@@ -594,7 +594,10 @@ impl PairedSessionStatus {
 /// rebooted, daemon restarted with a new epoch, or PTY was reaped). Retrying attach can never
 /// succeed; the UI transitions the pane to `REMOTE_SESSION_GONE` so it can auto-resume or respawn.
 pub(crate) fn is_remote_session_gone_code(code: &str) -> bool {
-    matches!(code, "SESSION_EXPIRED" | "SESSION_NOT_FOUND" | "STALE_EPOCH")
+    matches!(
+        code,
+        "SESSION_EXPIRED" | "SESSION_NOT_FOUND" | "STALE_EPOCH"
+    )
 }
 
 impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
@@ -4398,7 +4401,8 @@ mod tests {
                 },
                 after_sequence: None,
             };
-            let mut proxy = super::super::paired_daemon::Proxy::new(descriptor, hub.clone()).unwrap();
+            let mut proxy =
+                super::super::paired_daemon::Proxy::new(descriptor, hub.clone()).unwrap();
             proxy.recovery_failed(&crate::paired_host::client::ClientError::local(code));
             assert_eq!(proxy.blocked_reason(), Some(code));
             assert!(!proxy.can_recover(), "{code} must stop automatic recovery");
@@ -4413,9 +4417,15 @@ mod tests {
                 exit_code: None,
             };
             let status = PairedSessionStatus::from(&outcome);
-            assert_eq!(status.state, super::super::remote::RemoteConnectionState::Expired);
+            assert_eq!(
+                status.state,
+                super::super::remote::RemoteConnectionState::Expired
+            );
             let failure = status.failure.expect("expired failure");
-            assert_eq!(failure.kind, super::super::remote::RemoteFailureKind::Expired);
+            assert_eq!(
+                failure.kind,
+                super::super::remote::RemoteFailureKind::Expired
+            );
             assert_eq!(failure.message, code);
         }
     }

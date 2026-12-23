@@ -195,12 +195,9 @@ pub fn spawn_liveness_watch(connection: Connection) -> tokio::task::JoinHandle<(
             };
             let actual_now = tokio::time::Instant::now();
             let deadline = base_deadline.max(connection.rtt() * 4);
-            if let Some(silent) = clock.observe(
-                due,
-                actual_now,
-                connection.stats().frame_rx.acks,
-                deadline,
-            ) {
+            if let Some(silent) =
+                clock.observe(due, actual_now, connection.stats().frame_rx.acks, deadline)
+            {
                 tracing::info!(
                     silent_ms = silent.as_millis() as u64,
                     "direct path stopped acknowledging; closing it"
@@ -433,7 +430,10 @@ mod liveness_tests {
     #[test]
     fn liveness_deadline_env_defaults_and_clamps_bounds() {
         assert_eq!(parse_liveness_deadline_env(None), LIVENESS_DEADLINE);
-        assert_eq!(parse_liveness_deadline_env(Some("not-a-number")), LIVENESS_DEADLINE);
+        assert_eq!(
+            parse_liveness_deadline_env(Some("not-a-number")),
+            LIVENESS_DEADLINE
+        );
         assert_eq!(
             parse_liveness_deadline_env(Some("200")),
             Duration::from_millis(MIN_LIVENESS_DEADLINE_MS)

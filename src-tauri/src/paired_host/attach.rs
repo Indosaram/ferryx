@@ -474,8 +474,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
         DIRECT_ATTACH_SESSION_ID
     };
 
-    let (stream, _, _) =
-        crate::remote::tcp_keepalive::connect_relay_websocket(url, None).await?;
+    let (stream, _, _) = crate::remote::tcp_keepalive::connect_relay_websocket(url, None).await?;
     let attached = attach_handshake(
         stream,
         &identity,

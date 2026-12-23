@@ -347,7 +347,9 @@ fn remove_entry(
     entry: &Arc<MasterEntry>,
 ) -> Option<Arc<MasterEntry>> {
     let entries = masters.get_mut(key)?;
-    let idx = entries.iter().position(|current| Arc::ptr_eq(current, entry))?;
+    let idx = entries
+        .iter()
+        .position(|current| Arc::ptr_eq(current, entry))?;
     let removed = entries.swap_remove(idx);
     if entries.is_empty() {
         masters.remove(key);
@@ -1008,8 +1010,14 @@ mod tests {
     #[test]
     fn control_path_differs_across_process_ids() {
         let key = ConnectionKey::of(&host("multi.example"));
-        assert_ne!(control_path_for_pid(&key, 1001), control_path_for_pid(&key, 1002));
-        assert_eq!(control_path(&key), control_path_for_pid(&key, std::process::id()));
+        assert_ne!(
+            control_path_for_pid(&key, 1001),
+            control_path_for_pid(&key, 1002)
+        );
+        assert_eq!(
+            control_path(&key),
+            control_path_for_pid(&key, std::process::id())
+        );
         assert_eq!(
             control_path_for_pid_slot(&key, 1001, 0),
             control_path_for_pid(&key, 1001)

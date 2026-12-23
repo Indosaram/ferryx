@@ -1150,7 +1150,7 @@ impl RelayClient {
             first_attempt = false;
             let started = tokio::time::Instant::now();
             let result = self
-                .run_control_session(&mut sessions, &active_local_ip)
+                .run_control_session_with_ip(&mut sessions, Some(&active_local_ip))
                 .await;
             backoff = self.backoff_after_session(started.elapsed(), backoff);
             match result {
@@ -1238,10 +1238,18 @@ impl RelayClient {
             .map_err(|_| anyhow::anyhow!("relay did not allocate a session in time"))?
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn run_control_session(
         &self,
         sessions: &mut tokio::task::JoinSet<()>,
-        active_local_ip: &watch::Sender<Option<std::net::IpAddr>>,
+    ) -> anyhow::Result<()> {
+        self.run_control_session_with_ip(sessions, None).await
+    }
+
+    async fn run_control_session_with_ip(
+        &self,
+        sessions: &mut tokio::task::JoinSet<()>,
+        active_local_ip: Option<&watch::Sender<Option<std::net::IpAddr>>>,
     ) -> anyhow::Result<()> {
         let result = match self.connect_control_with_capabilities().await {
             Ok((socket, local_ip, capabilities)) => {
@@ -1250,7 +1258,7 @@ impl RelayClient {
                     local_ip,
                     &capabilities,
                     sessions,
-                    Some(active_local_ip),
+                    active_local_ip,
                 )
                 .await
             }
@@ -1919,10 +1927,9 @@ async fn wait_until_local_ip_stale(
     session_ip: Option<std::net::IpAddr>,
     active_ip: Option<watch::Receiver<Option<std::net::IpAddr>>>,
 ) -> std::net::IpAddr {
-    let (Some(session_ip), Some(mut active_ip)) = (
-        session_ip.filter(|ip| !ip.is_loopback()),
-        active_ip,
-    ) else {
+    let (Some(session_ip), Some(mut active_ip)) =
+        (session_ip.filter(|ip| !ip.is_loopback()), active_ip)
+    else {
         return std::future::pending().await;
     };
     loop {
@@ -2047,7 +2054,8 @@ async fn proxy_ws_to_tcp_with_liveness(
             }
         }
         if send_close {
-            let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, ws_tx.send(Message::Close(None))).await;
+            let _ =
+                tokio::time::timeout(PROXY_DRAIN_TIMEOUT, ws_tx.send(Message::Close(None))).await;
         }
         idle_timed_out
     });
@@ -2145,10 +2153,7 @@ async fn open_bridge_gateway(
 /// Serves a plaintext `ws_bridge` data half: answers the relay's [`WsBridgeOpen`] with
 /// [`WsBridgeReady`] within [`DATA_HANDSHAKE_TIMEOUT`], then forwards messages 1:1 between the
 /// relay and the gateway WebSocket. The gateway keeps enforcing its own message limits.
-async fn bridge_gateway_websocket(
-    relay: ControlSocket,
-    gateway_addr: &str,
-) -> anyhow::Result<()> {
+async fn bridge_gateway_websocket(relay: ControlSocket, gateway_addr: &str) -> anyhow::Result<()> {
     bridge_gateway_websocket_with_liveness(
         relay,
         gateway_addr,
@@ -2230,8 +2235,7 @@ async fn forward_ws_messages_tracking<R, W>(
     mut source: R,
     mut sink: W,
     last_inbound: Option<Arc<parking_lot::Mutex<tokio::time::Instant>>>,
-)
-where
+) where
     R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
     W: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
