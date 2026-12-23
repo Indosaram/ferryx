@@ -836,7 +836,8 @@ async fn source_hash(memory_root: &Path) -> Result<String> {
 /// files changed since the last build; otherwise, or on a rebuild failure (logged), the last
 /// stored projection is returned.
 pub async fn current(pool: &SqlitePool) -> Result<Option<Projection>> {
-    let root = tokio::task::spawn_blocking(memory_root_from_env)
+    let read_root = crate::running_bot::carry_blocking(memory_root_from_env);
+    let root = tokio::task::spawn_blocking(read_root)
         .await
         .map_err(|error| HubError::message(format!("owner memory root task failed: {error}")))?;
     if let Some(root) = root {

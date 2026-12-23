@@ -63,6 +63,12 @@ pub fn carry<F: std::future::Future>(future: F) -> impl std::future::Future<Outp
     CARRIED.scope(current(), future)
 }
 
+/// [`carry`] for work on the blocking pool, where a task's own bot is not seen.
+pub fn carry_blocking<R>(work: impl FnOnce() -> R) -> impl FnOnce() -> R {
+    let bot = current();
+    move || CARRIED.sync_scope(bot, work)
+}
+
 /// Process-wide state of the running bot. Another opening finds it empty, and what a task of an
 /// ended one still writes is dropped.
 #[derive(Debug)]

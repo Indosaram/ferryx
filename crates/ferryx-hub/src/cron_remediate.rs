@@ -1106,11 +1106,11 @@ pub async fn owner_approve(id: i64) -> Result<()> {
             "cron problem {id} is not awaiting owner approval"
         )));
     }
-    tokio::spawn(async move {
+    tokio::spawn(crate::running_bot::carry(async move {
         if let Err(error) = remediator.verify_once(id).await {
             tracing::warn!(%error, problem = id, "owner-approved cron rerun failed");
         }
-    });
+    }));
     Ok(())
 }
 

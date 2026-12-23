@@ -1032,12 +1032,12 @@ pub async fn run_turn(
     // so a completion wake runs as a follow-up turn whose reply reaches the owner. It registers
     // before the reply is posted, so the session's next turn always finds it.
     if let (Ok(outcome), Some(followups)) = (&result, request.followups.as_ref()) {
-        let holder = hold(
+        let holder = crate::running_bot::carry(hold(
             Box::new(engine),
             config.clone(),
             register_held(&outcome.thread_id),
             followups.clone(),
-        );
+        ));
         let _holder = match APPROVER.try_with(std::sync::Arc::clone) {
             Ok(approver) => tokio::spawn(APPROVER.scope(approver, holder)),
             Err(_) => tokio::spawn(holder),

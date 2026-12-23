@@ -465,7 +465,7 @@ async fn listen(
         let text_channel = text_channel.clone();
         let turn = turn.clone();
         let generation = generation.clone();
-        worker = Some(tokio::spawn(speak_turn(
+        worker = Some(tokio::spawn(crate::running_bot::carry(speak_turn(
             driver,
             text_channel,
             settings,
@@ -475,7 +475,7 @@ async fn listen(
             epoch,
             turn,
             mine,
-        )));
+        ))));
     }
     if let Some(handle) = worker.take() {
         handle.abort();

@@ -193,8 +193,10 @@ fn a_switch_to_another_bot_and_back_uses_nothing_of_the_other() {
         let (switched, wait) = tokio::sync::oneshot::channel::<()>();
         let turn = tokio::spawn(ferryx_hub::running_bot::carry(async move {
             wait.await.unwrap();
+            let blocking =
+                ferryx_hub::running_bot::carry_blocking(ferryx_hub::hub_env::workspace_root);
             (
-                ferryx_hub::hub_env::workspace_root(),
+                tokio::task::spawn_blocking(blocking).await.unwrap(),
                 ferryx_hub::secret_from_env("SLACK_BOT_TOKEN"),
                 slack_turn::installed(),
             )
