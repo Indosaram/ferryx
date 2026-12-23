@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 
 import { RATE, babble, chirpStarts, chirpTrain, gapMs, impairedAudio, recovery, roundTripUplinkMs, sentFault, verdict } from "./rd-mic-signal.mjs";
+
+// The alignment search is pure computation: on a shared CI runner a silent recording, the worst
+// case, takes just over bun's 5 s default.
+setDefaultTimeout(30_000);
 
 test("a click as the recording opens does not hide the chirps", () => {
   const signal = chirpTrain(5);
