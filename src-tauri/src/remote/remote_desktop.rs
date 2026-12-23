@@ -170,9 +170,9 @@ pub struct RemoteDesktopHost {
     /// Keeps the external worker's microphone watcher alive; dropping the host ends it.
     worker_mic_watch: OnceLock<std::sync::mpsc::Sender<()>>,
     worker_possible: AtomicBool,
-    /// Whether the external worker last said that guests may talk into its microphone. After a
-    /// failed revoke it still may, whatever the owner's settings say.
-    worker_mic_on: AtomicBool,
+    /// Whether the external worker last said that guests may talk into its microphone; `None`
+    /// until it answers. After a failed revoke it still may, whatever the owner's settings say.
+    worker_mic: Mutex<Option<bool>>,
     talkers: Arc<MicTalkers>,
     config_probe: RwLock<HostConfigProbe>,
     /// Test-only loopback endpoints standing in for a running host (no capture needed).
@@ -274,7 +274,7 @@ impl RemoteDesktopHost {
             worker_mic_watch: OnceLock::new(),
             // Only the Windows service runs sessions outside this process.
             worker_possible: AtomicBool::new(cfg!(windows)),
-            worker_mic_on: AtomicBool::new(false),
+            worker_mic: Mutex::new(None),
             talkers,
             config_probe: RwLock::new(Arc::new(host_config) as HostConfigProbe),
             #[cfg(test)]
@@ -389,20 +389,19 @@ impl RemoteDesktopHost {
     fn probe_external_worker(&self) -> Option<(WorkerControlEndpoint, WorkerControlStatus)> {
         let probe = Arc::clone(&self.external_worker_probe.read());
         let Some(endpoint) = probe() else {
-            self.worker_mic_on.store(false, Ordering::SeqCst);
+            *self.worker_mic.lock() = Some(false);
             return None;
         };
         match WorkerControlClient::status(&endpoint) {
             Ok(status) => {
-                self.worker_mic_on
-                    .store(status.allow_microphone, Ordering::SeqCst);
+                *self.worker_mic.lock() = Some(status.allow_microphone);
                 Some((endpoint, status))
             }
             Err(error) => {
                 // Nobody listens there any more. Any other failure leaves a worker that may still
                 // run, with the microphone as it last was.
                 if error.code == "UNREACHABLE" {
-                    self.worker_mic_on.store(false, Ordering::SeqCst);
+                    *self.worker_mic.lock() = Some(false);
                 }
                 tracing::debug!(
                     code = %error.code,
@@ -428,8 +427,7 @@ impl RemoteDesktopHost {
             settings.allow_microphone,
             disconnect,
         )?;
-        self.worker_mic_on
-            .store(updated.allow_microphone, Ordering::SeqCst);
+        *self.worker_mic.lock() = Some(updated.allow_microphone);
         Ok(updated)
     }
 
@@ -450,11 +448,16 @@ impl RemoteDesktopHost {
         }
     }
 
+    /// Whether guests may be able to talk into the worker's microphone. One that has not answered
+    /// yet may have kept a grant from before this daemon started.
+    fn worker_mic_on(&self) -> bool {
+        let answered = *self.worker_mic.lock();
+        answered.unwrap_or_else(|| self.worker_possible.load(Ordering::SeqCst))
+    }
+
     /// Fails when `settings` take the microphone away and the worker did not confirm it.
     fn confirm_mic_revoked(&self, settings: HostSettings) -> Result<(), RdError> {
-        if (settings.enabled && settings.allow_microphone)
-            || !self.worker_mic_on.load(Ordering::SeqCst)
-        {
+        if (settings.enabled && settings.allow_microphone) || !self.worker_mic_on() {
             return Ok(());
         }
         Err(RdError::new(
@@ -580,8 +583,8 @@ impl RemoteDesktopHost {
                 let status = self.sync_external_policy(&endpoint, status, inner.settings);
                 return self.snapshot_from_worker(inner.settings, status);
             }
-        } else if self.worker_mic_on.load(Ordering::SeqCst) {
-            // Turning hosting off did not reach the worker's microphone; try again.
+        } else if self.worker_mic_on() {
+            // Turning hosting off may not have reached the worker's microphone; try again.
             if let Some((endpoint, _)) = self.probe_external_worker() {
                 self.disable_worker(&endpoint);
             }
@@ -591,7 +594,7 @@ impl RemoteDesktopHost {
 
     /// What the owner allows, or what the external worker still allows after a failed revoke.
     fn guests_may_talk(&self, settings: HostSettings) -> bool {
-        settings.allow_microphone || self.worker_mic_on.load(Ordering::SeqCst)
+        settings.allow_microphone || self.worker_mic_on()
     }
 
     /// The in-process host's virtual microphone. `installable` and `notice` belong to the GUI,
@@ -2255,6 +2258,36 @@ mod tests {
             assert!(!mic_on.load(Ordering::SeqCst));
             assert!(!host.state().allow_microphone);
         }
+    }
+
+    #[test]
+    fn a_worker_that_never_answered_may_still_have_its_microphone_on() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind worker");
+        let control_port = listener.local_addr().expect("worker address").port();
+        // Takes every request and hangs up without a reply.
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
+        host.set_test_worker_control_probe(Arc::new(move || {
+            Some(WorkerControlEndpoint {
+                pid: std::process::id(),
+                session_id: 1,
+                control_port,
+                token: "token".into(),
+                tcp_port: 19760,
+                udp_port: 19761,
+                host_name: "WIN-SYSTEM-HOST".into(),
+            })
+        }));
+
+        let error = host.set(false, true, true, false).unwrap_err();
+        assert_eq!(error.code, "RD_HOST_MIC_REVOKE_FAILED");
+        assert!(host.state().allow_microphone);
+
+        // No worker at all has no microphone.
+        host.set_test_worker_control_probe(Arc::new(|| None));
+        let state = host.set(false, true, true, false).expect("revoke");
+        assert!(!state.allow_microphone);
     }
 
     #[test]

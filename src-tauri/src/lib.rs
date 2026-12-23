@@ -2347,14 +2347,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         #[cfg(not(target_os = "macos"))]
         let _ = event;
     });
-    // The start of a page load means the window's previous page is gone, whatever the reason: a
-    // reload key, crash recovery or a dev server.
-    #[cfg(feature = "remote-desktop")]
-    let builder = builder.on_page_load(|webview, payload| {
-        if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
-            crate::webview_recovery::end_remote_desktop_page(webview);
-        }
-    });
     // Installing this hook replaces `tauri-runtime-wry`'s built-in fallback reload for EVERY
     // webview, so the hook itself reloads app windows and `browser-*` guest webviews alike.
     #[cfg(target_os = "macos")]
@@ -2606,7 +2598,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     let builder = builder.manage(native_terminal_surface_host);
 
     #[cfg(feature = "remote-desktop")]
-    let builder = builder.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
+    let builder = builder.plugin(crate::webview_recovery::remote_desktop_pages());
 
     #[tauri::command]
     fn cmd_native_qa_enabled() -> bool {
