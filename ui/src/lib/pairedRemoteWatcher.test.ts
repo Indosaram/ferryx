@@ -69,7 +69,21 @@ describe("pairedRemoteWatcher", () => {
 
     expect(isTransientRemoteReconnectError({ code: "HOST_UNAVAILABLE", message: "down" })).toBe(true);
     expect(isTransientRemoteReconnectError({ code: "TIMEOUT", message: "timed out" })).toBe(true);
+    expect(isTransientRemoteReconnectError({ code: "SPAWN_ATTEMPT_TIMEOUT", message: "Agent reconnect did not finish in time." })).toBe(true);
+    expect(isTransientRemoteReconnectError({ code: "PAIRED_PROXY_UNAVAILABLE", message: "proxy down" })).toBe(true);
+    expect(isTransientRemoteReconnectError({ code: "OPERATION_OUTCOME_UNKNOWN", message: "ambiguous" })).toBe(true);
+    expect(isTransientRemoteReconnectError({ code: "MACHINE_SERVICE_UNAVAILABLE", message: "booting" })).toBe(true);
     expect(isTransientRemoteReconnectError({ code: "IO_ERROR", message: "broken pipe" })).toBe(true);
+    expect(isTransientRemoteReconnectError({ code: "IO_ERROR", message: "ssh dropped", details: { stage: "execution", exitCode: 255 } })).toBe(true);
+    expect(isTransientRemoteReconnectError({ code: "IO_ERROR", message: "auth refused", details: { stage: "authentication" } })).toBe(false);
+    expect(isTransientRemoteReconnectError({ code: "IO_ERROR", message: "command not found", details: { stage: "execution", exitCode: 127 } })).toBe(false);
+    expect(isTransientRemoteReconnectError({ code: "SSH_GRANT_FAILED", message: "denied", details: { kind: "authentication" } })).toBe(false);
+    expect(isTransientRemoteReconnectError({ code: "STALE_GENERATION", message: "revoked" })).toBe(false);
+    expect(isTransientRemoteReconnectError({ code: "PAIRED_HOST_STALE_GENERATION", message: "revoked" })).toBe(false);
+    expect(isTransientRemoteReconnectError({ code: "PAIRED_HOST_MIGRATION_PENDING", message: "migrating" })).toBe(false);
+    expect(isTransientRemoteReconnectError({ code: "INTERNAL", message: "x", details: { machineError: { retryable: true } } })).toBe(true);
+    expect(isTransientRemoteReconnectError({ code: "IO_ERROR", message: "x", details: { machineError: { retryable: false } } })).toBe(false);
+    expect(isTransientRemoteReconnectError({ code: "INTERNAL", message: "x", details: { ambiguous: true } })).toBe(true);
     expect(isTransientRemoteReconnectError(new Error("Connection refused while rebooting"))).toBe(true);
     expect(isTransientRemoteReconnectError({ code: "AGENT_RESUME_INVALID", message: "bad ref" })).toBe(false);
     expect(isTransientRemoteReconnectError({ code: "PAIRED_HOST_UNAUTHORIZED", message: "revoked" })).toBe(false);
@@ -215,6 +229,128 @@ describe("pairedRemoteWatcher", () => {
 
     await vi.advanceTimersByTimeAsync(60_000);
     expect(refreshPaired).toHaveBeenCalledTimes(2);
+
+    stop();
+  });
+
+  it("keeps clean user exits exited instead of dispatching REMOTE_SESSION_GONE and rejects unfenced frames", async () => {
+    const project: PairedRemoteWatcherProject = {
+      workspaceId: PAIRED_WORKSPACE_ID,
+      target: { kind: "pairedDaemon", hostId: HOST_ID },
+    };
+    let state = makeState([pairedSession({ remoteGeneration: 3 })]);
+    const actions: WorkspaceAction[] = [];
+    let emitStatus: ((status: TerminalRemoteStatus) => void) | null = null;
+
+    const stop = startPairedRemoteWatcher({
+      listProjects: () => [project],
+      getState: (id) => (id === PAIRED_WORKSPACE_ID ? state : null),
+      dispatch: (_id, action) => {
+        actions.push(action);
+        if (action.type === "RESTORE_WORKSPACE") state = action.state;
+      },
+      refreshPaired: vi.fn(() => () => undefined),
+      subscribeStatus: async (handler) => {
+        emitStatus = handler;
+        return () => { emitStatus = null; };
+      },
+      subscribeReachability: () => () => undefined,
+      getReachability: () => ({ supported: true, entry: null }),
+    });
+
+    await Promise.resolve();
+
+    // Unfenced descriptor-less gone frame must be ignored.
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      state: "expired",
+      generation: 0,
+      failure: { kind: "expired", message: "SESSION_NOT_FOUND" },
+      replayGap: null,
+    });
+    expect(actions).toHaveLength(0);
+
+    // Controllerless reconnecting does not erase generation high-water mark (3): stale gen 2 connected is ignored.
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      descriptor: matchingDescriptor(),
+      state: "reconnecting",
+      generation: 0,
+      failure: null,
+      replayGap: null,
+    });
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      descriptor: matchingDescriptor(),
+      state: "connected",
+      generation: 2,
+      failure: null,
+      replayGap: null,
+    });
+    expect(state.sessions["pane-1"].remoteConnectionState).toBe("reconnecting");
+
+    // Clean user exit (`state: "expired", failure: null`) dispatches REMOTE_SESSION_EXITED (NO REMOTE_SESSION_GONE).
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      descriptor: matchingDescriptor(),
+      state: "expired",
+      generation: 0,
+      failure: null,
+      replayGap: null,
+    });
+    expect(actions.some((action) => action.type === "REMOTE_SESSION_GONE")).toBe(false);
+    expect(actions.at(-1)).toEqual({
+      type: "REMOTE_SESSION_EXITED",
+      sessionId: "pane-1",
+      backendSessionId: "paired-proxy-1",
+    });
+
+    stop();
+  });
+
+  it("nudges parked connected paired panes when their host recovers from offline to online", async () => {
+    const project: PairedRemoteWatcherProject = {
+      workspaceId: PAIRED_WORKSPACE_ID,
+      target: { kind: "pairedDaemon", hostId: HOST_ID },
+    };
+    const state = makeState([pairedSession({ remoteConnectionState: "connected", remoteGeneration: 2 })]);
+    let reachabilityState: ReachabilityState = "online";
+    const reachListeners = new Set<() => void>();
+    const refreshPaired = vi.fn(() => () => undefined);
+
+    const stop = startPairedRemoteWatcher({
+      listProjects: () => [project],
+      getState: (id) => (id === PAIRED_WORKSPACE_ID ? state : null),
+      dispatch: vi.fn(),
+      refreshPaired,
+      subscribeStatus: async () => () => undefined,
+      subscribeReachability: (listener) => {
+        reachListeners.add(listener);
+        return () => reachListeners.delete(listener);
+      },
+      getReachability: () => ({
+        supported: true,
+        entry: {
+          hostId: HOST_ID,
+          generation: "1",
+          state: reachabilityState,
+          checkedAtMs: Date.now(),
+          lastError: null,
+        },
+      }),
+      retryIntervalMs: 30_000,
+    });
+
+    // Periodic tick while host stays online must NOT probe healthy connected panes.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(refreshPaired).not.toHaveBeenCalled();
+
+    // Host goes offline (e.g. reboot) and comes back online: parked connected pane IS probed.
+    reachabilityState = "offline";
+    for (const listener of reachListeners) listener();
+    reachabilityState = "online";
+    for (const listener of reachListeners) listener();
+    expect(refreshPaired).toHaveBeenCalledTimes(1);
 
     stop();
   });

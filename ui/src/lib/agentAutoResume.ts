@@ -147,6 +147,8 @@ export function collectAutoResumeCandidates(
 export type ScheduleAgentAutoResumeOptions = {
   workspaceId: string;
   state: WorkspaceState;
+  /** Optional live state reader so delayed/retried attempts skip sessions already resumed elsewhere. */
+  getState?: () => WorkspaceState | null;
   recoveredFromHmr: boolean;
   reconnect: (sessionId: string) => Promise<unknown>;
   staggerIntervalMs?: number;
@@ -155,9 +157,20 @@ export type ScheduleAgentAutoResumeOptions = {
   ignorePolicy?: boolean;
 };
 
+function isStillAutoResumeCandidate(
+  state: WorkspaceState,
+  sessionId: string,
+  expectedBackendSessionId: string | null,
+): boolean {
+  const session = state.sessions[sessionId];
+  if (!session || (session.backendSessionId ?? null) !== expectedBackendSessionId) return false;
+  return collectAutoResumeCandidates(state).includes(sessionId);
+}
+
 export function scheduleAgentAutoResume({
   workspaceId,
   state,
+  getState,
   recoveredFromHmr,
   reconnect,
   staggerIntervalMs = AUTO_RESUME_STAGGER_INTERVAL_MS,
@@ -189,8 +202,18 @@ export function scheduleAgentAutoResume({
   const localTimeouts = new Set<ReturnType<typeof setTimeout>>();
   let cancelled = false;
 
-  const attemptSession = (sessionId: string, retryIndex: number) => {
+  const attemptSession = (
+    sessionId: string,
+    expectedBackendSessionId: string | null,
+    retryIndex: number,
+  ) => {
     if (cancelled) return;
+    if (getState) {
+      const current = getState();
+      if (!current || !isStillAutoResumeCandidate(current, sessionId, expectedBackendSessionId)) {
+        return;
+      }
+    }
     void reconnect(sessionId).catch((error) => {
       if (cancelled || !isRemoteTarget || !isTransientRemoteReconnectError(error)) return;
       const delay = TRANSIENT_AUTO_RESUME_RETRY_DELAYS_MS[
@@ -199,7 +222,7 @@ export function scheduleAgentAutoResume({
       const retryTimer = setTimeout(() => {
         localTimeouts.delete(retryTimer);
         pendingTimeouts.delete(retryTimer);
-        attemptSession(sessionId, retryIndex + 1);
+        attemptSession(sessionId, expectedBackendSessionId, retryIndex + 1);
       }, delay);
       localTimeouts.add(retryTimer);
       pendingTimeouts.add(retryTimer);
@@ -208,11 +231,12 @@ export function scheduleAgentAutoResume({
 
   for (let index = 0; index < candidates.length; index++) {
     const sessionId = candidates[index];
+    const expectedBackendSessionId = state.sessions[sessionId]?.backendSessionId ?? null;
     const delay = index * staggerIntervalMs;
     const timeoutId = setTimeout(() => {
       localTimeouts.delete(timeoutId);
       pendingTimeouts.delete(timeoutId);
-      attemptSession(sessionId, 0);
+      attemptSession(sessionId, expectedBackendSessionId, 0);
     }, delay);
     pendingTimeouts.add(timeoutId);
     localTimeouts.add(timeoutId);
@@ -261,6 +285,7 @@ export function startAgentAutoResumeWatcher({
   transientRetryDelaysMs = TRANSIENT_AUTO_RESUME_RETRY_DELAYS_MS,
 }: AgentAutoResumeWatcherOptions): () => void {
   const attempted = new Set<string>();
+  const retryableStartupKeys = new Set<string>();
   const transientAttempts = new Map<string, number>();
   const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const localTimeouts = new Set<ReturnType<typeof setTimeout>>();
@@ -268,11 +293,15 @@ export function startAgentAutoResumeWatcher({
   let stopped = false;
   let firstScan = true;
 
-  const scheduleTransientRetry = (key: string) => {
+  const scheduleTransientRetry = (key: string, keepStartupEligible: boolean) => {
     if (stopped) return;
     attempted.delete(key);
+    if (keepStartupEligible) retryableStartupKeys.add(key);
     const existing = retryTimers.get(key);
-    if (existing) clearTimeout(existing);
+    if (existing) {
+      clearTimeout(existing);
+      pendingTimeouts.delete(existing);
+    }
     const attemptIndex = transientAttempts.get(key) ?? 0;
     transientAttempts.set(key, attemptIndex + 1);
     const delay = transientRetryDelaysMs[
@@ -294,25 +323,48 @@ export function startAgentAutoResumeWatcher({
       const state = getState(workspaceId);
       if (!state) continue;
       for (const sessionId of collectAutoResumeCandidates(state)) {
-        // After startup only a confirmed remote loss is resumed: an agent the user quit locally
-        // must stay quit instead of coming back in a background tab.
-        if (!firstScan && state.sessions[sessionId]?.backendUnavailableReason !== REMOTE_SESSION_GONE_REASON) continue;
-        const key = `${workspaceId}\u0000${sessionId}\u0000${state.sessions[sessionId]?.backendSessionId ?? ""}`;
+        const expectedBackendSessionId = state.sessions[sessionId]?.backendSessionId ?? null;
+        const key = `${workspaceId}\u0000${sessionId}\u0000${expectedBackendSessionId ?? ""}`;
+        const isStartupCandidate = firstScan || retryableStartupKeys.has(key);
+        // After startup only a confirmed remote loss (or a startup candidate still retrying a
+        // transient outage) is resumed: an agent the user quit locally must stay quit.
+        if (
+          !isStartupCandidate &&
+          state.sessions[sessionId]?.backendUnavailableReason !== REMOTE_SESSION_GONE_REASON
+        ) {
+          continue;
+        }
+        // Let the mounted workspace's `scheduleAgentAutoResume` own boot restore on firstScan,
+        // without marking `attempted` so switching away mid-reboot lets the watcher take over.
+        if (firstScan && workspaceId === mounted) {
+          if (isPairedWorkspaceId(workspaceId) || isRemoteWorkspaceId(workspaceId)) {
+            retryableStartupKeys.add(key);
+          }
+          continue;
+        }
         if (attempted.has(key) || retryTimers.has(key)) continue;
         attempted.add(key);
-        if (firstScan && workspaceId === mounted) continue;
         const now = Date.now();
         const delay = Math.max(0, nextSlotAt - now);
         nextSlotAt = now + delay + staggerIntervalMs;
         const runAttempt = () => {
           if (stopped) return;
+          const latestState = getState(workspaceId);
+          if (!latestState || !isStillAutoResumeCandidate(latestState, sessionId, expectedBackendSessionId)) {
+            transientAttempts.delete(key);
+            retryableStartupKeys.delete(key);
+            return;
+          }
           void reconnect(workspaceId, sessionId).then(
             () => {
               transientAttempts.delete(key);
+              retryableStartupKeys.delete(key);
             },
             (error) => {
               if (!stopped && isTransientRemoteReconnectError(error)) {
-                scheduleTransientRetry(key);
+                scheduleTransientRetry(key, isStartupCandidate);
+              } else {
+                retryableStartupKeys.delete(key);
               }
             },
           );

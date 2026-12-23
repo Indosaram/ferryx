@@ -170,6 +170,7 @@ export function startSshRecovery(options: {
 
   const schedulers = new Map<string, RecoveryScheduler<RemoteSessionStatusResponse>>();
   const paused = new Set<string>();
+  const slowProbing = new Set<string>();
   const slowProbeTimers = new Map<string, unknown>();
 
   const clearSlowProbe = (backendId: string) => {
@@ -205,6 +206,8 @@ export function startSshRecovery(options: {
       }
       const fKind = result.details?.failure?.kind;
       if (fKind === "authentication" || fKind === "protocol" || fKind === "staleGeneration") {
+        paused.delete(backendId);
+        clearSlowProbe(backendId);
         setLatest(backendId, probedStatus);
         apply(probedStatus);
         return;
@@ -217,8 +220,18 @@ export function startSshRecovery(options: {
         return;
       }
       if (probedStatus.state === "disconnected" || probedStatus.state === "missing") {
-        const rearmRes = await rearm(backendId, probedStatus.generation);
-        if (!rearmRes.ok && rearmRes.blockedReason) return;
+        slowProbing.add(backendId);
+        let rearmRes: Awaited<ReturnType<typeof rearm>>;
+        try {
+          rearmRes = await rearm(backendId, probedStatus.generation);
+        } finally {
+          slowProbing.delete(backendId);
+        }
+        if (!rearmRes.ok && rearmRes.blockedReason) {
+          paused.delete(backendId);
+          clearSlowProbe(backendId);
+          return;
+        }
         if (stopped || !paused.has(backendId) || terminalFences.has(backendId)) return;
         if (latest.get(backendId) !== observationBefore) {
           scheduleSlowProbe(backendId);
@@ -232,6 +245,18 @@ export function startSshRecovery(options: {
           return;
         }
         probedStatus = toStatus(backendId, result);
+        const postRearmKind = result.details?.failure?.kind;
+        if (
+          postRearmKind === "authentication" ||
+          postRearmKind === "protocol" ||
+          postRearmKind === "staleGeneration"
+        ) {
+          paused.delete(backendId);
+          clearSlowProbe(backendId);
+          setLatest(backendId, probedStatus);
+          apply(probedStatus);
+          return;
+        }
       }
       if (probedStatus.state === "connected") {
         resume(backendId);
@@ -565,9 +590,11 @@ export function startSshRecovery(options: {
     // A repeat of the status already published changes nothing: re-dispatching it and re-listing
     // every session per repeat is what saturated the WebView main thread.
     const unchanged = previousStatus !== undefined && sameRemoteStatus(previousStatus, status);
-    // Paused recovery stays paused through repeats; a changed status or `connected` resumes it.
+    // Paused recovery stays paused through repeats and through the `reconnecting` echo triggered
+    // by our own slow-probe `rearm`; an external status change or `connected` resumes it.
     let resumed = false;
     if (paused.has(status.sessionId)) {
+      if (slowProbing.has(status.sessionId) && status.state === "reconnecting") return;
       if (status.state !== "connected" && (unchanged || sameParkedObservation(previousStatus, status))) return;
       resume(status.sessionId);
       resumed = true;
@@ -598,7 +625,7 @@ export function startSshRecovery(options: {
         void reconcile(status, undefined, status);
       }
 
-      if (scheduler.getPhase() === "ready") {
+      if (scheduler.getPhase() === "ready" || resumed) {
         scheduler.start(false);
       }
       return;

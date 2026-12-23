@@ -556,6 +556,8 @@ struct ClientChannels {
     inbound: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
     dead: bool,
     last_inbound: Instant,
+    inbound_seq: u64,
+    tasks: Vec<tokio::task::AbortHandle>,
 }
 
 pub struct RelayMuxClient {
@@ -598,21 +600,35 @@ impl RelayMuxClient {
                 inbound: HashMap::new(),
                 dead: false,
                 last_inbound: Instant::now(),
+                inbound_seq: 0,
+                tasks: Vec::new(),
             }),
             next_channel: AtomicU32::new(1),
             probe_now: Arc::clone(&probe_now),
         });
 
-        tokio::spawn(run_writer(
+        let writer_handle = tokio::spawn(run_writer(
             stream_tx,
             Arc::clone(&transport),
             Arc::clone(&queue),
-        ));
-        tokio::spawn(client_read_task(
+        ))
+        .abort_handle();
+        let reader_handle = tokio::spawn(client_read_task(
             stream_rx,
             Arc::clone(&transport),
             Arc::downgrade(&client),
-        ));
+        ))
+        .abort_handle();
+        {
+            let mut state = client.channels.lock().unwrap_or_else(|p| p.into_inner());
+            if state.dead {
+                writer_handle.abort();
+                reader_handle.abort();
+            } else {
+                state.tasks.push(writer_handle);
+                state.tasks.push(reader_handle);
+            }
+        }
         if !ping_interval.is_zero() {
             let reprobe_grace = if silence_limit < RELAY_MUX_REPROBE_GRACE {
                 (silence_limit / 2).max(Duration::from_millis(50))
@@ -644,16 +660,28 @@ impl RelayMuxClient {
     }
 
     pub fn mark_dead(&self) {
-        let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-        state.dead = true;
-        state.inbound.clear();
-        drop(state);
+        let tasks = {
+            let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            state.dead = true;
+            state.inbound.clear();
+            std::mem::take(&mut state.tasks)
+        };
+        for handle in tasks {
+            handle.abort();
+        }
         self.queue.mark_dead();
     }
 }
 
 impl Drop for RelayMuxClient {
     fn drop(&mut self) {
+        let tasks = {
+            let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut state.tasks)
+        };
+        for handle in tasks {
+            handle.abort();
+        }
         self.queue.mark_dead();
     }
 }
@@ -747,6 +775,7 @@ async fn client_read_task<R: AsyncRead + Unpin>(
         {
             let mut state = mux.channels.lock().unwrap_or_else(|p| p.into_inner());
             state.last_inbound = Instant::now();
+            state.inbound_seq = state.inbound_seq.wrapping_add(1);
             match kind {
                 MuxKind::Data => {
                     if let Some(sender) = state.inbound.get(&channel) {
@@ -778,7 +807,7 @@ async fn client_ping_task(
     probe_now: Arc<Notify>,
 ) {
     struct ReprobeWindow {
-        started_at: Instant,
+        baseline_seq: u64,
         deadline: tokio::time::Instant,
     }
     let mut ticker = tokio::time::interval(ping_interval);
@@ -786,20 +815,13 @@ async fn client_ping_task(
     ticker.tick().await;
     let mut reprobe: Option<ReprobeWindow> = None;
     loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            _ = probe_now.notified() => {
-                if reprobe.is_none() {
-                    reprobe = Some(ReprobeWindow {
-                        started_at: Instant::now(),
-                        deadline: tokio::time::Instant::now() + reprobe_grace,
-                    });
-                }
-            }
+        let woke_by_probe = tokio::select! {
+            _ = ticker.tick() => false,
+            _ = probe_now.notified() => true,
             _ = async {
                 tokio::time::sleep_until(reprobe.as_ref().expect("guarded").deadline).await
-            }, if reprobe.is_some() => {}
-        }
+            }, if reprobe.is_some() => false,
+        };
         let Some(mux) = mux.upgrade() else {
             return;
         };
@@ -808,16 +830,20 @@ async fn client_ping_task(
             if state.dead {
                 return;
             }
-            let reprobe_expired = if let Some(window) = &reprobe {
-                if state.last_inbound >= window.started_at {
+            if let Some(window) = &reprobe {
+                if state.inbound_seq != window.baseline_seq {
                     reprobe = None;
-                    false
-                } else {
-                    tokio::time::Instant::now() >= window.deadline
                 }
-            } else {
-                false
-            };
+            }
+            if woke_by_probe && reprobe.is_none() {
+                reprobe = Some(ReprobeWindow {
+                    baseline_seq: state.inbound_seq,
+                    deadline: tokio::time::Instant::now() + reprobe_grace,
+                });
+            }
+            let reprobe_expired = reprobe
+                .as_ref()
+                .is_some_and(|window| tokio::time::Instant::now() >= window.deadline);
             reprobe_expired || state.last_inbound.elapsed() >= silence_limit
         };
         if expired {

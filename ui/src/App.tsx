@@ -3033,6 +3033,26 @@ function WorkspaceApp({
     return () => setLocalSplitPersistence(undefined);
   }, [persistSessionStrict]);
 
+  const inFlightAgentReconnectsRef = useRef(new Map<string, Promise<unknown>>());
+
+  const runCoalescedAgentReconnect = useCallback(
+    (workspaceId: string, sessionId: string, run: () => Promise<unknown>): Promise<unknown> => {
+      const key = `${workspaceId}\u0000${sessionId}`;
+      const existing = inFlightAgentReconnectsRef.current.get(key);
+      if (existing) return existing;
+      const promise = Promise.resolve()
+        .then(run)
+        .finally(() => {
+          if (inFlightAgentReconnectsRef.current.get(key) === promise) {
+            inFlightAgentReconnectsRef.current.delete(key);
+          }
+        });
+      inFlightAgentReconnectsRef.current.set(key, promise);
+      return promise;
+    },
+    [],
+  );
+
   const handleReconnectAgentSession = useCallback(
     (sessionId: string, options?: { silent?: boolean }) => {
       const ownerWorkspaceId = activeProject.workspaceId;
@@ -3042,38 +3062,50 @@ function WorkspaceApp({
         getState: () => stateRef.current,
         dispatch: dispatchWorkspaceAction,
       });
-      return reconnectAgentSession(
-        sessionId,
-        createAppReconnectDependencies({
-          getSessions: () => {
-            const current = owner.getState()?.sessions ?? {};
-            if (current[sessionId]) return current;
-            return { ...lastRestoredSessionsRef.current, ...current };
-          },
-          dispatch: owner.dispatch,
-          persist: async (result, localSession) => {
-            const current = owner.getState();
-            if (!current) throw new Error("Reconnect workspace is unavailable");
-            const nextState = workspaceReducer(current, {
-              type: "REBIND_SESSION_BACKEND",
-              sessionId: localSession.id,
-              backendSessionId: result.sessionId,
-              cwd: result.session.cwd ?? localSession.cwd,
-              daemonEpoch: result.daemonEpoch,
-              incarnation: result.session.incarnation ?? null,
-              clearAgent: false,
-            });
-            await persistSessionStrict(ownerWorkspaceId, ownerRepoRoot, nextState);
-          },
-        }),
+      const currentSession = owner.getState()?.sessions[sessionId];
+      if (
+        currentSession &&
+        currentSession.backendSessionId &&
+        !isStandbyBackendSessionId(currentSession.backendSessionId) &&
+        currentSession.lifecycle === "running"
+      ) {
+        return Promise.resolve(undefined);
+      }
+      return runCoalescedAgentReconnect(ownerWorkspaceId, sessionId, () =>
+        reconnectAgentSession(
+          sessionId,
+          createAppReconnectDependencies({
+            getSessions: () => {
+              const current = owner.getState()?.sessions ?? {};
+              if (current[sessionId]) return current;
+              return { ...lastRestoredSessionsRef.current, ...current };
+            },
+            dispatch: owner.dispatch,
+            persist: async (result, localSession) => {
+              const current = owner.getState();
+              if (!current) throw new Error("Reconnect workspace is unavailable");
+              const nextState = workspaceReducer(current, {
+                type: "REBIND_SESSION_BACKEND",
+                sessionId: localSession.id,
+                backendSessionId: result.sessionId,
+                cwd: result.session.cwd ?? localSession.cwd,
+                daemonEpoch: result.daemonEpoch,
+                incarnation: result.session.incarnation ?? null,
+                clearAgent: false,
+              });
+              await persistSessionStrict(ownerWorkspaceId, ownerRepoRoot, nextState);
+            },
+          }),
+        ),
       ).catch((error) => {
-        if (!options?.silent) {
+        const isRemote = isPairedWorkspaceId(ownerWorkspaceId) || isRemoteWorkspaceId(ownerWorkspaceId);
+        if (!options?.silent && !(isRemote && isTransientRemoteReconnectError(error))) {
           reportRuntimeError(error);
         }
         throw error;
       });
     },
-    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, reportRuntimeError],
+    [activeProject.repoRoot, activeProject.workspaceId, dispatchWorkspaceAction, persistSessionStrict, reportRuntimeError, runCoalescedAgentReconnect],
   );
 
   const handleOpenNewShell = useCallback(
@@ -3477,12 +3509,26 @@ function WorkspaceApp({
         let admissionIdentity: import("./lib/types").PairedSessionActorIdentity | null = null;
 
         const handleStatus = (status: import("./lib/types").TerminalRemoteStatus) => {
-          if (!live || settled || !checkCurrent()) return;
+          if (!live || settled) return;
           if (status.sessionId !== captured.backendSessionId) return;
-          const isGoneStatus = status.state === "expired" || isRemoteSessionGoneCode(status.failure?.message);
-          const controllerlessGone = status.generation === 0 && isGoneStatus;
+          if (!checkCurrent()) {
+            const latest = sessionsOf()[sessionId];
+            if (
+              latest &&
+              ((isStandbyBackendSessionId(latest.backendSessionId) &&
+                latest.backendUnavailableReason === REMOTE_SESSION_GONE_REASON) ||
+                (latest.lifecycle === "exited" && latest.backendSessionId === null))
+            ) {
+              settle({ kind: "exited" });
+            }
+            return;
+          }
+          const failureMessage = status.failure?.message ?? null;
+          const isGoneStatus = isRemoteSessionGoneCode(failureMessage);
+          const isCleanExitStatus = status.state === "expired" && !failureMessage;
+          const controllerlessTerminal = status.generation === 0 && (isGoneStatus || isCleanExitStatus);
           if (!Number.isSafeInteger(status.generation) || status.generation < 0 ||
-              (!controllerlessGone && status.generation < (captured.remoteGeneration ?? 0))) return;
+              (!controllerlessTerminal && status.generation < (captured.remoteGeneration ?? 0))) return;
           const descriptor = status.descriptor;
           const pairedDescriptor = descriptor && "hostId" in descriptor ? descriptor : null;
           const target = pairedDescriptor?.target;
@@ -3504,6 +3550,18 @@ function WorkspaceApp({
             if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
                 admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
             dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
+            settle({ kind: "exited" });
+            return;
+          }
+
+          if (isCleanExitStatus) {
+            if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
+                admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
+            dispatchToWorkspace(captured.workspaceId, {
+              type: "REMOTE_SESSION_EXITED",
+              sessionId,
+              backendSessionId: captured.backendSessionId,
+            });
             settle({ kind: "exited" });
             return;
           }
@@ -3564,6 +3622,7 @@ function WorkspaceApp({
             remoteGeneration: currentGeneration,
             remoteConnectionState: "connected" as const,
             remoteFailure: null,
+            remoteReplayGap: null,
             recoveryState: null,
             backendUnavailableReason: null,
             lifecycle: "running" as const,
@@ -3820,6 +3879,10 @@ function WorkspaceApp({
     activeAutoResumeCancelRef.current = scheduleAgentAutoResume({
       workspaceId: activeProject.workspaceId,
       state: pending.state,
+      getState: () =>
+        (stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId) === activeProject.workspaceId
+          ? stateRef.current
+          : null,
       recoveredFromHmr,
       // An agent conversation is always resumed: the restore policy only decides when plain
       // shells start, since a pane left on "Session disconnected" has to be reopened by hand.
@@ -3872,7 +3935,7 @@ function WorkspaceApp({
     };
 
     const stopParkedRemoteRecovery = startParkedRemoteRecovery({
-      projects: projectsRef.current,
+      listProjects: () => projectsRef.current,
       isMounted,
       getState: stateOf,
       dispatch: dispatchTo,
@@ -3887,6 +3950,9 @@ function WorkspaceApp({
         void recovery.ready.catch((error) => console.error("Parked SSH status subscription failed:", error));
         return recovery.stop;
       },
+      // Parked paired retries are consolidated in `startPairedRemoteWatcher` (which subscribes to
+      // live status, reachability, focus/online, and the 30s safety tick), avoiding duplicate polls.
+      pairedRetryIntervalMs: 0,
       refreshPaired: (workspaceId, sessionId, onReady, onCancelled) =>
         handleRefreshSessionIdentity(sessionId, (result) => {
           if (result.kind === "ready") onReady(result.session);
@@ -3916,28 +3982,39 @@ function WorkspaceApp({
       reconnect: (workspaceId, sessionId) => {
         const project = projectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
         if (!project) return Promise.resolve();
-        dispatchTo(workspaceId, { type: "SUPPRESS_NEXT_ATTENTION", sessionId });
-        return reconnectAgentSession(
-          sessionId,
-          createAppReconnectDependencies({
-            getSessions: () => stateOf(workspaceId)?.sessions ?? {},
-            dispatch: (action) => dispatchTo(workspaceId, action),
-            persist: async (result, localSession) => {
-              const current = stateOf(workspaceId);
-              if (!current) return;
-              const nextState = workspaceReducer(current, {
-                type: "REBIND_SESSION_BACKEND",
-                sessionId: localSession.id,
-                backendSessionId: result.sessionId,
-                cwd: result.session.cwd ?? localSession.cwd,
-                daemonEpoch: result.daemonEpoch,
-                incarnation: result.session.incarnation ?? null,
-                clearAgent: false,
-              });
-              await persistSessionStrict(workspaceId, project.repoRoot, nextState);
-            },
-          }),
-        ).then(() => setSessionSleeping(sessionId, false));
+        const currentSession = stateOf(workspaceId)?.sessions[sessionId];
+        if (
+          currentSession &&
+          currentSession.backendSessionId &&
+          !isStandbyBackendSessionId(currentSession.backendSessionId) &&
+          currentSession.lifecycle === "running"
+        ) {
+          return Promise.resolve();
+        }
+        return runCoalescedAgentReconnect(workspaceId, sessionId, () => {
+          dispatchTo(workspaceId, { type: "SUPPRESS_NEXT_ATTENTION", sessionId });
+          return reconnectAgentSession(
+            sessionId,
+            createAppReconnectDependencies({
+              getSessions: () => stateOf(workspaceId)?.sessions ?? {},
+              dispatch: (action) => dispatchTo(workspaceId, action),
+              persist: async (result, localSession) => {
+                const current = stateOf(workspaceId);
+                if (!current) return;
+                const nextState = workspaceReducer(current, {
+                  type: "REBIND_SESSION_BACKEND",
+                  sessionId: localSession.id,
+                  backendSessionId: result.sessionId,
+                  cwd: result.session.cwd ?? localSession.cwd,
+                  daemonEpoch: result.daemonEpoch,
+                  incarnation: result.session.incarnation ?? null,
+                  clearAgent: false,
+                });
+                await persistSessionStrict(workspaceId, project.repoRoot, nextState);
+              },
+            }),
+          ).then(() => setSessionSleeping(sessionId, false));
+        });
       },
     });
     agentAutoResumeStopRef.current = () => {

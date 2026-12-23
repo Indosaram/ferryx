@@ -95,6 +95,13 @@ struct LivenessClock {
     unanswered_since: Option<tokio::time::Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserveOutcome {
+    Continue,
+    Stalled,
+    TimedOut(Duration),
+}
+
 impl LivenessClock {
     fn new(acks: u64, now: tokio::time::Instant) -> Self {
         Self {
@@ -112,14 +119,16 @@ impl LivenessClock {
     /// runtime stall under `MissedTickBehavior::Delay`, where `due` is still `last_wake + 250ms`
     /// even though `actual_now` jumped seconds ahead.
     ///
-    /// Returns how long the oldest unanswered probe has waited once that is at least `deadline`.
+    /// Returns [`ObserveOutcome::TimedOut`] once the oldest unanswered probe has waited at least
+    /// `deadline`, or [`ObserveOutcome::Stalled`] when the watch stalled so the caller can
+    /// re-align its tick interval to `actual_now`.
     fn observe(
         &mut self,
         due: tokio::time::Instant,
         actual_now: tokio::time::Instant,
         acks: u64,
         deadline: Duration,
-    ) -> Option<Duration> {
+    ) -> ObserveOutcome {
         let stalled = actual_now.saturating_duration_since(due) >= LIVENESS_STALL
             || actual_now.saturating_duration_since(self.last_actual_wake) >= LIVENESS_STALL
             || due.saturating_duration_since(self.last_wake) >= LIVENESS_STALL;
@@ -129,17 +138,28 @@ impl LivenessClock {
         if acks != self.acks {
             self.acks = acks;
             self.unanswered_since = None;
-            return None;
+            return if stalled {
+                ObserveOutcome::Stalled
+            } else {
+                ObserveOutcome::Continue
+            };
         }
         if stalled {
             // The ACKs may be sitting unread behind the stall; re-anchor to `actual_now` and ask
             // again before judging.
             self.unanswered_since = None;
             self.last_probe = None;
-            return None;
+            return ObserveOutcome::Stalled;
         }
-        let waited = effective_now.saturating_duration_since(self.unanswered_since?);
-        (waited >= deadline).then_some(waited)
+        let Some(since) = self.unanswered_since else {
+            return ObserveOutcome::Continue;
+        };
+        let waited = effective_now.saturating_duration_since(since);
+        if waited >= deadline {
+            ObserveOutcome::TimedOut(waited)
+        } else {
+            ObserveOutcome::Continue
+        }
     }
 
     fn effective_now(&self) -> tokio::time::Instant {
@@ -195,15 +215,21 @@ pub fn spawn_liveness_watch(connection: Connection) -> tokio::task::JoinHandle<(
             };
             let actual_now = tokio::time::Instant::now();
             let deadline = base_deadline.max(connection.rtt() * 4);
-            if let Some(silent) =
-                clock.observe(due, actual_now, connection.stats().frame_rx.acks, deadline)
-            {
-                tracing::info!(
-                    silent_ms = silent.as_millis() as u64,
-                    "direct path stopped acknowledging; closing it"
-                );
-                connection.close(VarInt::from_u32(LIVENESS_CLOSE_CODE), b"liveness lost");
-                return;
+            match clock.observe(due, actual_now, connection.stats().frame_rx.acks, deadline) {
+                ObserveOutcome::Continue => {}
+                ObserveOutcome::Stalled => {
+                    // Re-align future ticks to `actual_now` so post-stall normal ticks do not
+                    // trail `actual_now` by scheduling jitter and miss the 500ms/2.0s marks.
+                    check.reset_at(actual_now + LIVENESS_CHECK_INTERVAL);
+                }
+                ObserveOutcome::TimedOut(silent) => {
+                    tracing::info!(
+                        silent_ms = silent.as_millis() as u64,
+                        "direct path stopped acknowledging; closing it"
+                    );
+                    connection.close(VarInt::from_u32(LIVENESS_CLOSE_CODE), b"liveness lost");
+                    return;
+                }
             }
             let probe_now = clock.effective_now();
             if clock.probe_due(probe_now) {
@@ -314,7 +340,11 @@ mod liveness_tests {
         actual_now: tokio::time::Instant,
         acks: u64,
     ) -> Option<Duration> {
-        let verdict = clock.observe(due, actual_now, acks, LIVENESS_DEADLINE);
+        let outcome = clock.observe(due, actual_now, acks, LIVENESS_DEADLINE);
+        let verdict = match outcome {
+            ObserveOutcome::TimedOut(silent) => Some(silent),
+            ObserveOutcome::Continue | ObserveOutcome::Stalled => None,
+        };
         let probe_now = clock.effective_now();
         if verdict.is_none() && clock.probe_due(probe_now) {
             clock.probe_sent(probe_now);
@@ -391,7 +421,10 @@ mod liveness_tests {
         let mut clock = LivenessClock::new(0, start);
         for step in 1..=40u32 {
             let now = start + TICK * step;
-            assert_eq!(clock.observe(now, now, 0, LIVENESS_DEADLINE), None);
+            assert_eq!(
+                clock.observe(now, now, 0, LIVENESS_DEADLINE),
+                ObserveOutcome::Continue
+            );
         }
     }
 
@@ -414,10 +447,13 @@ mod liveness_tests {
         let due = start + TICK * 9;
         let actual_now = start + TICK * 8 + Duration::from_secs(10);
         assert_eq!(
-            wake_with(&mut clock, due, actual_now, 0),
-            None,
-            "stalled first wake must reprobe instead of falsely closing at 2000ms"
+            clock.observe(due, actual_now, 0, LIVENESS_DEADLINE),
+            ObserveOutcome::Stalled,
+            "stalled first wake must report Stalled so caller re-aligns interval to actual_now"
         );
+        let probe_now = clock.effective_now();
+        assert!(clock.probe_due(probe_now));
+        clock.probe_sent(probe_now);
         assert_eq!(
             clock.last_probe,
             Some(actual_now),

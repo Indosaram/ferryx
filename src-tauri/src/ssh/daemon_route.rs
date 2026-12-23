@@ -250,17 +250,36 @@ fn claim_drain(drains: &mut HashMap<String, DrainState>, host_id: &str, now: Ins
     }
 }
 
+/// Cooldown after a failed SSH-forward-triggered drain so a host where command execution is
+/// disallowed or broken does not spawn a cold SSH connection on every reconnect.
+const DRAIN_FAILURE_COOLDOWN: Duration = Duration::from_secs(120);
+
 /// Records how a pass ended (`None`: it failed; else whether it kept a helper). A failed pass is
-/// retried on the next route, one that kept a helper after [`DRAIN_RECHECK_AFTER`].
+/// retried on the next route (or after `failure_cooldown` when supplied), and one that kept a
+/// helper after [`DRAIN_RECHECK_AFTER`].
 fn settle_drain(
     drains: &mut HashMap<String, DrainState>,
     host_id: &str,
     kept: Option<bool>,
     now: Instant,
 ) {
+    settle_drain_with_failure_cooldown(drains, host_id, kept, None, now);
+}
+
+fn settle_drain_with_failure_cooldown(
+    drains: &mut HashMap<String, DrainState>,
+    host_id: &str,
+    kept: Option<bool>,
+    failure_cooldown: Option<Duration>,
+    now: Instant,
+) {
     match kept {
         None => {
-            drains.remove(host_id);
+            if let Some(cooldown) = failure_cooldown {
+                drains.insert(host_id.to_string(), DrainState::RecheckAt(now + cooldown));
+            } else {
+                drains.remove(host_id);
+            }
         }
         Some(false) => {
             drains.insert(host_id.to_string(), DrainState::Done);
@@ -275,11 +294,12 @@ fn settle_drain(
 }
 
 /// Triggers an asynchronous idle-helper drain pass for `host` if a Tokio runtime is active
-/// and [`claim_drain`] allows it (throttled per host so repeated reconnects stay cheap).
+/// and [`claim_drain`] allows it (throttled per host so repeated reconnects stay cheap, with
+/// failure cooldown so forwarding-only keys/broken shells do not spam cold SSH connections).
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn trigger_helper_drain(host: &SshHost) {
     if tokio::runtime::Handle::try_current().is_ok() {
-        drain_helpers_once(host);
+        drain_helpers_once_with_failure_cooldown(host, Some(DRAIN_FAILURE_COOLDOWN));
     }
 }
 
@@ -290,6 +310,10 @@ pub(crate) fn trigger_helper_drain(host: &SshHost) {
 /// restored through the helper bridge never routes, so it is drained on its first new SSH pane
 /// or DAG watch, not before.
 fn drain_helpers_once(host: &SshHost) {
+    drain_helpers_once_with_failure_cooldown(host, None);
+}
+
+fn drain_helpers_once_with_failure_cooldown(host: &SshHost, failure_cooldown: Option<Duration>) {
     let mut drains = DRAINS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -300,12 +324,13 @@ fn drain_helpers_once(host: &SshHost) {
     let host = host.clone();
     tokio::spawn(async move {
         let result = crate::ssh::helper_setup::drain_idle_helpers(&host).await;
-        settle_drain(
+        settle_drain_with_failure_cooldown(
             &mut DRAINS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             &host.id,
             result.as_ref().ok().map(|outcome| !outcome.kept.is_empty()),
+            failure_cooldown,
             Instant::now(),
         );
         match result {

@@ -578,3 +578,53 @@ async fn probe_liveness_now_marks_silent_mux_dead_within_reprobe_grace() {
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn back_to_back_probe_liveness_now_after_pong_still_evicts_when_peer_goes_silent() {
+    let (client_secure, mut server_secure) = encrypted_pair().await;
+    let (pong_sent_tx, pong_sent_rx) = tokio::sync::oneshot::channel();
+    let server_task = tokio::spawn(async move {
+        let hello = server_secure.recv_frame().await.unwrap();
+        assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
+        server_secure.send_frame(RELAY_MUX_HELLO_OK).await.unwrap();
+        // Answer the first Ping with Pong, then go silent to simulate a second network switch.
+        let first_ping = server_secure.recv_frame().await.unwrap();
+        let (ch, kind, payload) = decode_mux_frame(&first_ping).unwrap();
+        assert_eq!((ch, kind), (0, MuxKind::Ping));
+        server_secure
+            .send_frame(&encode_mux_frame(0, MuxKind::Pong, payload))
+            .await
+            .unwrap();
+        let _ = pong_sent_tx.send(());
+        std::future::pending::<()>().await;
+    });
+
+    let client = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_millis(300),
+    )
+    .await
+    .expect("handshake succeeds");
+
+    // Probe #1 succeeds and keeps the healthy mux alive.
+    client.probe_liveness_now();
+    pong_sent_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        client.is_live(),
+        "healthy mux answering Pong must stay live"
+    );
+
+    // Probe #2 fires well within the first reprobe grace window while the peer is now silent.
+    client.probe_liveness_now();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.is_live() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("second probe_liveness_now must arm a fresh reprobe window and evict silent mux");
+
+    server_task.abort();
+}

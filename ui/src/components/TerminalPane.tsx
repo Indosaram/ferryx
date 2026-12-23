@@ -7,13 +7,17 @@ import { agentDisplayNameForType } from "../lib/agentTitle";
 import { Button } from "./ui/button";
 import { cn } from "../lib/cn";
 import { localSplitIntent, retryLocalSplit, cancelLocalSplit } from "../lib/localSplitLifecycle";
-import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
-import { subscribePairedHostReachability } from "../lib/pairedHostReachability";
+import {
+  getPairedHostReachability,
+  subscribePairedHostReachability,
+  type ReachabilityState,
+} from "../lib/pairedHostReachability";
 import { isTransientRemoteReconnectError } from "../lib/pairedRemoteWatcher";
 import { TRANSIENT_AUTO_RESUME_RETRY_DELAYS_MS } from "../lib/agentAutoResume";
 import { usePageHidden } from "../lib/pageVisibility";
@@ -159,6 +163,18 @@ export function TerminalPane({
     subscribeNativeRendererAvailability,
     isNativeRendererUnavailable,
   );
+
+  const mountedRef = useRef(true);
+  const currentAutoResumeKey = `${session.id}:${session.backendSessionId ?? "none"}`;
+  const activeAutoResumeKeyRef = useRef(currentAutoResumeKey);
+  activeAutoResumeKeyRef.current = currentAutoResumeKey;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -416,6 +432,7 @@ export function TerminalPane({
   useEffect(() => {
     if (!active || !isRemoteGone) return;
     const wake = () => {
+      if (!mountedRef.current) return;
       if (autoResumeRetryTimerRef.current === null && autoResumeKeyRef.current !== null) return;
       if (autoResumeRetryTimerRef.current !== null) {
         clearTimeout(autoResumeRetryTimerRef.current);
@@ -425,14 +442,30 @@ export function TerminalPane({
       autoResumeRetryCountRef.current = 0;
       setAutoResumeRetryTick((n) => n + 1);
     };
-    const unsubscribeReachability = subscribePairedHostReachability(wake);
+    const pairedStartup = isPairedWorkspaceId(session.workspaceId)
+      ? resolvePairedStartup(session.workspaceId)
+      : null;
+    const pairedHostId = pairedStartup?.kind === "pairedDaemon" ? pairedStartup.hostId : null;
+    let lastReachability: ReachabilityState | undefined = pairedHostId
+      ? getPairedHostReachability(pairedHostId).entry?.state
+      : undefined;
+    const unsubscribeReachability = pairedHostId
+      ? subscribePairedHostReachability(() => {
+        const nextState = getPairedHostReachability(pairedHostId).entry?.state;
+        const prev = lastReachability;
+        lastReachability = nextState;
+        if (nextState === "online" && prev !== "online") {
+          wake();
+        }
+      })
+      : () => {};
     const eventTarget = typeof window === "undefined" ? null : window;
     eventTarget?.addEventListener("online", wake);
     return () => {
       unsubscribeReachability();
       eventTarget?.removeEventListener("online", wake);
     };
-  }, [active, isRemoteGone]);
+  }, [active, isRemoteGone, session.workspaceId]);
 
   // The gate both the status bar and the lazy-restore effect below use, declared first so the
   // effect's dependency list can name it.
@@ -455,7 +488,14 @@ export function TerminalPane({
     if (autoResumeKeyRef.current === key) return;
 
     const scheduleTransientAutoResumeRetry = (error: unknown) => {
-      if (!isRemoteGone || !isTransientRemoteReconnectError(error)) return;
+      if (
+        !mountedRef.current ||
+        activeAutoResumeKeyRef.current !== key ||
+        !isRemoteGone ||
+        !isTransientRemoteReconnectError(error)
+      ) {
+        return;
+      }
       if (autoResumeRetryTimerRef.current !== null) {
         clearTimeout(autoResumeRetryTimerRef.current);
       }
@@ -465,6 +505,7 @@ export function TerminalPane({
       autoResumeRetryCountRef.current += 1;
       autoResumeRetryTimerRef.current = setTimeout(() => {
         autoResumeRetryTimerRef.current = null;
+        if (!mountedRef.current || activeAutoResumeKeyRef.current !== key) return;
         autoResumeKeyRef.current = null;
         setAutoResumeRetryTick((n) => n + 1);
       }, delay);
@@ -482,14 +523,20 @@ export function TerminalPane({
       setReplacementError(null);
       void Promise.resolve(onReconnect(session.id))
         .then(() => {
+          if (!mountedRef.current || activeAutoResumeKeyRef.current !== key) return;
           autoResumeRetryCountRef.current = 0;
           setSessionSleeping(session.id, false);
         })
         .catch((error) => {
+          if (!mountedRef.current || activeAutoResumeKeyRef.current !== key) return;
           setReplacementError(toIpcError(error).message);
           scheduleTransientAutoResumeRetry(error);
         })
-        .finally(() => setPendingLocal(false));
+        .finally(() => {
+          if (mountedRef.current && activeAutoResumeKeyRef.current === key) {
+            setPendingLocal(false);
+          }
+        });
       return;
     }
     if (!onOpenNewShell || !canReplaceShell) return;
@@ -498,14 +545,20 @@ export function TerminalPane({
     setReplacementError(null);
     void Promise.resolve(onOpenNewShell(session.id))
       .then(() => {
+        if (!mountedRef.current || activeAutoResumeKeyRef.current !== key) return;
         autoResumeRetryCountRef.current = 0;
         setSessionSleeping(session.id, false);
       })
       .catch((error) => {
+        if (!mountedRef.current || activeAutoResumeKeyRef.current !== key) return;
         setReplacementError(spawnFailureReason(toIpcError(error)));
         scheduleTransientAutoResumeRetry(error);
       })
-      .finally(() => setPendingLocal(false));
+      .finally(() => {
+        if (mountedRef.current && activeAutoResumeKeyRef.current === key) {
+          setPendingLocal(false);
+        }
+      });
   }, [active, affordance.canReconnect, autoResumeRetryTick, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.agentSessionId, session.backendSessionId, session.backendUnavailableReason, session.id, session.providerSession, session.reconnectLifecycle]);
 
   const splitStatusShown = Boolean(splitIntent && session.reconnectLifecycle !== "idle");

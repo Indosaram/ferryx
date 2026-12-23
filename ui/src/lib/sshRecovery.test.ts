@@ -1975,8 +1975,17 @@ describe("SSH recovery auto-retry limit", () => {
     const pauses = observations<boolean>();
     let hostOnline = false;
     let retryCount = 0;
+    let emitStream: ((status: TerminalRemoteStatus) => void) | null = null;
     const retry = vi.fn(async () => {
       retryCount += 1;
+      // Mirror production daemon behavior: retryRemoteSession emits a `reconnecting` stream frame.
+      emitStream?.({
+        sessionId: "stable",
+        state: "reconnecting",
+        generation: 100,
+        failure: null,
+        replayGap: null,
+      });
       return { type: "retryRemoteSessionOk" as const };
     });
     const dispatch = vi.fn((action: any) => {
@@ -1986,7 +1995,10 @@ describe("SSH recovery auto-retry limit", () => {
       sessions: [session],
       dispatch,
       onError: error => { throw error; },
-      subscribe: async () => () => {},
+      subscribe: async (handler) => {
+        emitStream = handler;
+        return () => { emitStream = null; };
+      },
       status: async () => hostOnline
         ? { type: "remoteSessionDetailsOk", details: { ...parked(101).details!, state: "connected", generation: 101, failure: null }, legacyDirectSsh: false }
         : parked(100),

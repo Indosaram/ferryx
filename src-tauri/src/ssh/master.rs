@@ -32,6 +32,13 @@ const LIVENESS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_ACTIVE_PER_MASTER: usize = 6;
 /// Upper bound on pooled SSH masters per `ConnectionKey` before callers spill over to cold SSH.
 const MAX_MASTERS_PER_KEY: usize = 4;
+/// Top bit of `MasterEntry::active`: set atomically when an entry is evicted or forgotten so
+/// concurrent `try_lease` callers can never borrow a dying or unlinked control socket.
+const CLOSED_BIT: usize = 1usize << (usize::BITS - 1);
+/// Monotonic per-process instance counter appended to each created master's control socket path
+/// so a reaped/forgotten master can never unlink or collide with a newly created slot.
+#[cfg(not(windows))]
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const INITIAL_POLL_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 const MID_POLL_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 const MAX_POLL_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -79,7 +86,11 @@ struct MasterEntry {
 
 impl MasterEntry {
     fn active_count(&self) -> usize {
-        self.active.load(std::sync::atomic::Ordering::SeqCst)
+        self.active.load(std::sync::atomic::Ordering::SeqCst) & !CLOSED_BIT
+    }
+
+    fn is_closed(&self) -> bool {
+        (self.active.load(std::sync::atomic::Ordering::SeqCst) & CLOSED_BIT) != 0
     }
 
     fn busy(&self) -> bool {
@@ -153,14 +164,18 @@ async fn acquire_create_lock(key: &ConnectionKey) -> CreateLockGuard {
 }
 
 #[cfg(not(windows))]
-fn control_path_for_pid_slot(key: &ConnectionKey, pid: u32, slot: usize) -> PathBuf {
+fn control_path_for_pid_gen(key: &ConnectionKey, pid: u32, generation: u64) -> PathBuf {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut hasher);
-    let filename = if slot == 0 {
-        format!("p{pid}-{:016x}.sock", hasher.finish())
+    // 12 hex digits of key hash + monotonic generation keeps the filename compact for macOS's
+    // 104-byte sun_path limit (OpenSSH appends `.16chars` during bind) while guaranteeing that
+    // no two master instances ever share a socket path across reap/forget/re-acquire races.
+    let short_hash = hasher.finish() & 0xffff_ffff_ffff;
+    let filename = if generation == 0 {
+        format!("p{pid}-{short_hash:012x}.sock")
     } else {
-        format!("p{pid}-{:016x}-s{slot}.sock", hasher.finish())
+        format!("p{pid}-{short_hash:012x}-{generation:x}.sock")
     };
     crate::daemon::server::get_runtime_dir()
         .join("ssh")
@@ -169,7 +184,7 @@ fn control_path_for_pid_slot(key: &ConnectionKey, pid: u32, slot: usize) -> Path
 
 #[cfg(all(test, not(windows)))]
 fn control_path_for_pid(key: &ConnectionKey, pid: u32) -> PathBuf {
-    control_path_for_pid_slot(key, pid, 0)
+    control_path_for_pid_gen(key, pid, 0)
 }
 
 #[cfg(all(test, not(windows)))]
@@ -178,12 +193,7 @@ fn control_path(key: &ConnectionKey) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn control_path_for_pid_slot(_key: &ConnectionKey, _pid: u32, _slot: usize) -> PathBuf {
-    PathBuf::new()
-}
-
-#[cfg(windows)]
-fn control_path(_key: &ConnectionKey) -> PathBuf {
+fn control_path_for_pid_gen(_key: &ConnectionKey, _pid: u32, _generation: u64) -> PathBuf {
     PathBuf::new()
 }
 
@@ -323,14 +333,15 @@ impl MasterLease {
 
 impl Drop for MasterLease {
     fn drop(&mut self) {
-        let outstanding = self
+        let prev = self
             .entry
             .active
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
-            .saturating_sub(1);
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let closed = (prev & CLOSED_BIT) != 0;
+        let outstanding = (prev & !CLOSED_BIT).saturating_sub(1);
         // A lease can be dropped from a plain (non-runtime) thread, where spawning a reaper
         // would panic; the master then simply expires on the next acquire instead.
-        if outstanding == 0 && tokio::runtime::Handle::try_current().is_ok() {
+        if !closed && outstanding == 0 && tokio::runtime::Handle::try_current().is_ok() {
             reap_when_idle(self.key.clone(), Arc::clone(&self.entry), IDLE_GRACE);
         }
     }
@@ -360,27 +371,38 @@ fn remove_entry(
 fn reap_when_idle(key: ConnectionKey, entry: Arc<MasterEntry>, grace: std::time::Duration) {
     tokio::spawn(async move {
         tokio::time::sleep(grace).await;
-        if entry.busy() {
+        if entry.busy() || entry.is_closed() {
             return;
         }
         let removed = {
             let mut masters = MASTERS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if entry.busy() {
-                None
-            } else {
+            // Atomically claim shutdown (`0 -> CLOSED_BIT`) so a concurrent `try_lease` can
+            // never borrow this entry once eviction has begun.
+            if entry
+                .active
+                .compare_exchange(
+                    0,
+                    CLOSED_BIT,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+            {
                 // Identity, not just the key: sibling slots and re-established masters must survive.
                 remove_entry(&mut masters, &key, &entry)
+            } else {
+                None
             }
         };
         if let Some(removed) = removed {
-            // Dropping the entry closes the supervisor's liveness pipe, whose EOF tears the whole
-            // connection tree down. Nothing here sends a signal to a connection we do not own.
-            // Only unlink the socket when THIS entry was the active one we just removed; a newer
-            // master sharing the same control path must never have its live socket unlinked.
+            // Drop both strong refs before unlinking so the supervisor's liveness pipe closes
+            // immediately and tears the connection tree down before socket removal.
+            let socket = entry.socket.clone();
             drop(removed);
-            unlink_socket(&entry.socket).await;
+            drop(entry);
+            unlink_socket(&socket).await;
         }
     });
 }
@@ -457,7 +479,8 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
         // a cold SSH connection rather than saturating a single master or blocking the caller.
         return Ok(None);
     };
-    let socket = control_path_for_pid_slot(&key, std::process::id(), slot);
+    let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let socket = control_path_for_pid_gen(&key, std::process::id(), generation);
     let program = super::exec::resolve_ssh_program().unwrap_or_else(|_| "ssh".to_string());
     // A socket left behind by a daemon that died without reaping is unusable: `ssh -O check`
     // cannot answer for it, and a client that tried to use it would only fail. Unlinking it is
@@ -543,14 +566,16 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
         let _ = child.wait().await;
     });
 
+    // Initialize with `active = 1` for the caller's own lease before publishing into `MASTERS`,
+    // so concurrent pool borrowers cannot over-subscribe or drop `1 -> 0` before we return.
     let entry = Arc::new(MasterEntry {
         slot,
         socket: socket.clone(),
         _liveness: liveness,
-        active: std::sync::atomic::AtomicUsize::new(0),
+        active: std::sync::atomic::AtomicUsize::new(1),
         last_verified: Mutex::new(std::time::Instant::now()),
     });
-    let entry = {
+    {
         let mut masters = MASTERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -558,11 +583,11 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
             .entry(key.clone())
             .or_default()
             .push(Arc::clone(&entry));
-        entry
-    };
-    Ok(Some(lease(key, entry)))
+    }
+    Ok(Some(MasterLease { socket, key, entry }))
 }
 
+#[cfg(test)]
 fn lease(key: ConnectionKey, entry: Arc<MasterEntry>) -> MasterLease {
     entry
         .active
@@ -574,11 +599,11 @@ fn lease(key: ConnectionKey, entry: Arc<MasterEntry>) -> MasterLease {
     }
 }
 
-/// Atomically takes a lease on `entry` if it has not yet reached [`MAX_ACTIVE_PER_MASTER`].
+/// Atomically takes a lease on `entry` if it is still open and below [`MAX_ACTIVE_PER_MASTER`].
 fn try_lease(key: ConnectionKey, entry: Arc<MasterEntry>) -> Option<MasterLease> {
     let mut current = entry.active.load(std::sync::atomic::Ordering::SeqCst);
     loop {
-        if current >= MAX_ACTIVE_PER_MASTER {
+        if (current & CLOSED_BIT) != 0 || current >= MAX_ACTIVE_PER_MASTER {
             return None;
         }
         match entry.active.compare_exchange(
@@ -608,7 +633,7 @@ fn lookup_candidates(key: &ConnectionKey) -> Vec<Arc<MasterEntry>> {
         .map(|entries| {
             entries
                 .iter()
-                .filter(|entry| entry.active_count() < MAX_ACTIVE_PER_MASTER)
+                .filter(|entry| !entry.is_closed() && entry.active_count() < MAX_ACTIVE_PER_MASTER)
                 .cloned()
                 .collect()
         })
@@ -646,11 +671,15 @@ async fn forget_entry(key: &ConnectionKey, entry: &Arc<MasterEntry>) {
         let mut masters = MASTERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entry
+            .active
+            .fetch_or(CLOSED_BIT, std::sync::atomic::Ordering::SeqCst);
         remove_entry(&mut masters, key, entry)
     };
     if let Some(removed) = removed {
+        let socket = removed.socket.clone();
         drop(removed);
-        unlink_socket(entry.socket()).await;
+        unlink_socket(&socket).await;
     }
 }
 
@@ -661,10 +690,20 @@ pub fn forget(_host: &SshHost) {}
 
 #[cfg(not(windows))]
 pub fn forget(host: &SshHost) {
-    let removed = MASTERS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&ConnectionKey::of(host));
+    let removed = {
+        let mut masters = MASTERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = masters.remove(&ConnectionKey::of(host));
+        if let Some(entries) = &removed {
+            for entry in entries {
+                entry
+                    .active
+                    .fetch_or(CLOSED_BIT, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        removed
+    };
     drop(removed);
 }
 
@@ -809,9 +848,10 @@ mod tests {
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
+        let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(MasterEntry {
             slot,
-            socket: control_path_for_pid_slot(key, std::process::id(), slot),
+            socket: control_path_for_pid_gen(key, std::process::id(), generation),
             _liveness: liveness,
             active: std::sync::atomic::AtomicUsize::new(0),
             last_verified: Mutex::new(std::time::Instant::now()),
@@ -1019,13 +1059,29 @@ mod tests {
             control_path_for_pid(&key, std::process::id())
         );
         assert_eq!(
-            control_path_for_pid_slot(&key, 1001, 0),
+            control_path_for_pid_gen(&key, 1001, 0),
             control_path_for_pid(&key, 1001)
         );
-        let s1 = control_path_for_pid_slot(&key, 1001, 1);
-        let s2 = control_path_for_pid_slot(&key, 1001, 2);
-        assert_ne!(control_path_for_pid_slot(&key, 1001, 0), s1);
-        assert_ne!(s1, s2);
+        let g1 = control_path_for_pid_gen(&key, 1001, 1);
+        let g2 = control_path_for_pid_gen(&key, 1001, 2);
+        assert_ne!(control_path_for_pid_gen(&key, 1001, 0), g1);
+        assert_ne!(g1, g2);
+    }
+
+    #[tokio::test]
+    async fn try_lease_refuses_evicted_closed_entry() {
+        let key = ConnectionKey::of(&host("closed-lease.example"));
+        let entry = entry_for_slot(&key, 0).await;
+        insert_entry(&key, Arc::clone(&entry));
+        forget_entry(&key, &entry).await;
+        assert!(
+            entry.is_closed(),
+            "forget_entry must atomically mark the entry closed"
+        );
+        assert!(
+            try_lease(key, Arc::clone(&entry)).is_none(),
+            "try_lease must never hand out a lease on an evicted/closed entry"
+        );
     }
 
     #[tokio::test]

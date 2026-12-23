@@ -258,7 +258,29 @@ fn hygiene_drain_reaps_orphaned_and_dangling_bridges_but_keeps_occupied_ones() {
     let drain = plan(&survey, Platform::Posix);
     assert_eq!(drain.retire, vec![(10, vec![id(TAG, D_EMPTY)])]);
     assert_eq!(drain.remove, vec![id(OLD, D_DEAD)]);
-    assert_eq!(drain.reap_bridges, vec![41, 43, 44]);
+    assert_eq!(
+        drain.reap_bridges,
+        vec![
+            BridgeReap {
+                pid: 41,
+                root: id(TAG, D_EMPTY),
+                on_retiring_root: true,
+                require_orphan_ppid: false,
+            },
+            BridgeReap {
+                pid: 43,
+                root: id(OLD, D_DEAD),
+                on_retiring_root: false,
+                require_orphan_ppid: false,
+            },
+            BridgeReap {
+                pid: 44,
+                root: id(OLD, "deadbeef"),
+                on_retiring_root: false,
+                require_orphan_ppid: true,
+            },
+        ]
+    );
     assert_eq!(drain.kept, vec![(id(TAG, D_BUSY), OCCUPIED)]);
     // OLD has no kept roots and all its orphaned bridges are planned to be reaped.
     assert_eq!(drain.versions, vec![OLD.to_string()]);
@@ -379,7 +401,20 @@ fn hygiene_drain_parse_outcome_reads_every_marker() {
 fn hygiene_drain_action_scripts_name_only_planned_targets() {
     let plan = DrainPlan {
         retire: vec![(10, vec![id(TAG, D_EMPTY)])],
-        reap_bridges: vec![55],
+        reap_bridges: vec![
+            BridgeReap {
+                pid: 54,
+                root: id(TAG, D_EMPTY),
+                on_retiring_root: true,
+                require_orphan_ppid: false,
+            },
+            BridgeReap {
+                pid: 55,
+                root: id(OLD, D_DEAD),
+                on_retiring_root: false,
+                require_orphan_ppid: false,
+            },
+        ],
         remove: vec![id(OLD, D_DEAD)],
         versions: vec![OLD.into()],
         kept: vec![(id(TAG, D_BUSY), OCCUPIED)],
@@ -388,15 +423,25 @@ fn hygiene_drain_action_scripts_name_only_planned_targets() {
     assert!(posix.contains(&format!(
         "fx_retire 10 \"$fx/r/{TAG}/{D_EMPTY}\" '/\\.ferryx/r/2026\\.1\\.1/{D_EMPTY}([^A-Za-z0-9._-]|$)'"
     )));
-    assert!(posix.contains("fx_reap_bridge 55"));
+    assert!(posix.contains("fx_retire_bridges=\"54\""));
+    assert!(!posix.contains("fx_reap_bridge_root 54 "));
+    assert!(posix.contains(&format!(
+        "fx_reap_bridge_root 55 \"$fx/r/{OLD}/{D_DEAD}\" '/\\.ferryx/r/2026\\.0\\.9/{D_DEAD}([^A-Za-z0-9._-]|$)' 0"
+    )));
     assert!(posix.contains(&format!("fx_remove_root \"$fx/r/{OLD}/{D_DEAD}\"")));
     assert!(posix.contains("fx_remove_version 2026.0.9 '/\\.ferryx/versions/2026\\.0\\.9/'"));
     assert!(!posix.contains(D_BUSY));
-    let windows = action_script(&plan, Platform::Windows, "'C:\\Users\\u'");
+    let windows = action_script(&plan, Platform::Windows, "'C:\\Users\\Jane Doe'");
     assert!(windows.contains(&format!(
         "FxRetire 10 @((Join-Path $fx 'r\\{TAG}\\{D_EMPTY}'), '\\\\\\.ferryx\\\\r\\\\2026\\.1\\.1\\\\{D_EMPTY}(?![A-Za-z0-9._-])')"
     )));
-    assert!(windows.contains("FxReapBridge 55"));
+    assert!(windows.contains("$fxRetireBridges = @(54)"));
+    assert!(!windows.contains("FxReapBridgeRoot 54 "));
+    assert!(windows.contains(&format!(
+        "FxReapBridgeRoot 55 (Join-Path $fx 'r\\{OLD}\\{D_DEAD}') '\\\\\\.ferryx\\\\r\\\\2026\\.0\\.9\\\\{D_DEAD}(?![A-Za-z0-9._-])'"
+    )));
+    assert!(windows.contains("[IO.Path]::Combine($r, 'endpoint.json')"));
+    assert!(windows.contains("$r = $root -replace '^\\\\\\\\\\?\\\\', ''"));
     assert!(windows.contains(&format!(
         "FxRemoveRoot (Join-Path $fx 'r\\{OLD}\\{D_DEAD}') '"
     )));
@@ -705,7 +750,7 @@ while (accept(my $c, $l)) {
     ];
     expected.sort_by_key(|(pid, _)| *pid);
     assert_eq!(retire, expected);
-    let mut reap_bridges = drain.reap_bridges.clone();
+    let mut reap_bridges: Vec<u32> = drain.reap_bridges.iter().map(|b| b.pid).collect();
     reap_bridges.sort();
     let mut expected_bridges = vec![dangling_bridge_pid, race_bridge_pid];
     expected_bridges.sort();

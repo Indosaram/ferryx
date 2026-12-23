@@ -1077,6 +1077,7 @@ export type WorkspaceAction =
   | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
   /** The owning daemon confirmed this exact remote backend gone (paired affirmative exit/expiry). */
   | { type: "REMOTE_SESSION_GONE"; sessionId: string; backendSessionId: string }
+  | { type: "REMOTE_SESSION_EXITED"; sessionId: string; backendSessionId: string }
   | {
       type: "SET_RECONNECT_LIFECYCLE";
       sessionId: string;
@@ -5691,6 +5692,30 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         ...state.sessions, [session.id]: remoteSessionGone(session, session.remoteFailure ?? null),
       } }, [session.id]);
     }
+    case "REMOTE_SESSION_EXITED": {
+      const session = state.sessions[action.sessionId];
+      if (!session || session.backendSessionId !== action.backendSessionId ||
+          (!isPairedWorkspaceId(session.workspaceId) && !isRemoteWorkspaceId(session.workspaceId))) return state;
+      return settleActivityForDeadSessions({
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [session.id]: {
+            ...session,
+            lifecycle: "exited",
+            backendSessionId: null,
+            ...retainedLastBackendSessionId(session),
+            backendUnavailableReason: null,
+            remoteConnectionState: "expired",
+            remoteFailure: null,
+            remoteReplayGap: null,
+            recoveryState: null,
+            reconnectLifecycle: "idle",
+            reconnectError: null,
+          },
+        },
+      }, [session.id]);
+    }
     case "LOCAL_SESSIONS_RECONCILED": {
       let changed = false;
       const deadSessionIds: string[] = [];
@@ -6031,6 +6056,17 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "SET_RECONNECT_LIFECYCLE": {
       const session = state.sessions[action.sessionId];
       if (!session) return state;
+      // Never let a trailing background auto-resume attempt overwrite an already-live session
+      // with "validating" or "failed" (e.g. AGENT_RESUME_INVALID from a race with another layer).
+      if (
+        action.lifecycle !== "idle" &&
+        session.backendSessionId &&
+        !isStandbyBackendSessionId(session.backendSessionId) &&
+        session.lifecycle === "running" &&
+        session.recoveryState == null
+      ) {
+        return state;
+      }
       return {
         ...state,
         sessions: {

@@ -441,8 +441,10 @@ impl DirectRoutes {
             }
         }
         NETWORK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        super::relay_mux::clear_promote_backoff_all();
-        super::relay_mux::probe_live_muxes_now();
+        if self.notify_mux {
+            super::relay_mux::clear_promote_backoff_all();
+            super::relay_mux::probe_live_muxes_now();
+        }
         // Workers sleeping out a backoff wake and retry now instead of finishing the old wait.
         NETWORK_CHANGED.notify_waiters();
     }

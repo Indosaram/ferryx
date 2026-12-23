@@ -1141,7 +1141,7 @@ impl RelayClient {
         // or exec. If the control link comes back on a DIFFERENT non-loopback local IP (Wi-Fi/VPN
         // switch), `active_local_ip` notifies older data sessions bound to the old IP to close.
         let mut sessions = tokio::task::JoinSet::new();
-        let (active_local_ip, _) = watch::channel::<Option<std::net::IpAddr>>(None);
+        let (active_local_ip, _) = watch::channel::<ActiveLocalIp>((0, None));
         loop {
             if !first_attempt {
                 let mut health = self.control_health.lock();
@@ -1249,7 +1249,7 @@ impl RelayClient {
     async fn run_control_session_with_ip(
         &self,
         sessions: &mut tokio::task::JoinSet<()>,
-        active_local_ip: Option<&watch::Sender<Option<std::net::IpAddr>>>,
+        active_local_ip: Option<&watch::Sender<ActiveLocalIp>>,
     ) -> anyhow::Result<()> {
         let result = match self.connect_control_with_capabilities().await {
             Ok((socket, local_ip, capabilities)) => {
@@ -1290,7 +1290,7 @@ impl RelayClient {
         control_local_ip: Option<std::net::IpAddr>,
         capabilities: &[String],
         sessions: &mut tokio::task::JoinSet<()>,
-        active_local_ip: Option<&watch::Sender<Option<std::net::IpAddr>>>,
+        active_local_ip: Option<&watch::Sender<ActiveLocalIp>>,
     ) -> anyhow::Result<()> {
         // Set only after authentication succeeds. Drop clears every exit, including a later reject.
         let reconnected = self
@@ -1302,13 +1302,17 @@ impl RelayClient {
             ControlChannelAdmission::admit(&self.control_accepted, &self.control_health);
         if let (Some(tx), Some(ip)) = (active_local_ip, control_local_ip) {
             if !ip.is_loopback() {
-                tx.send_if_modified(|current| {
-                    if *current != Some(ip) {
-                        *current = Some(ip);
+                tx.send_if_modified(|current| match current.1 {
+                    Some(old) if old != ip => {
+                        current.0 = current.0.wrapping_add(1);
+                        current.1 = Some(ip);
                         true
-                    } else {
-                        false
                     }
+                    None => {
+                        current.1 = Some(ip);
+                        true
+                    }
+                    Some(_) => false,
                 });
             }
         }
@@ -1547,7 +1551,11 @@ impl RelayClient {
                                 }
                             }
                             let client = self.clone();
-                            let ip_rx = active_local_ip.map(watch::Sender::subscribe);
+                            let ip_rx = active_local_ip.map(|tx| {
+                                let rx = tx.subscribe();
+                                let spawn_epoch = rx.borrow().0;
+                                (spawn_epoch, rx)
+                            });
                             sessions.spawn(async move {
                                 match client
                                     .handle_session_with_ip_watch(
@@ -1610,7 +1618,7 @@ impl RelayClient {
         session_id: &str,
         opaque: bool,
         ws_bridge: bool,
-        active_local_ip: Option<watch::Receiver<Option<std::net::IpAddr>>>,
+        active_local_ip: Option<(u64, watch::Receiver<ActiveLocalIp>)>,
     ) -> anyhow::Result<()> {
         let url = self.data_url(session_id)?;
         // Nagle off + TCP keepalive on the WAN leg too: terminal echoes must not wait on delayed
@@ -1921,27 +1929,47 @@ pub fn live_relay_url(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Control-socket non-loopback local IP paired with a monotonic switch counter. The counter
+/// increments only when the control socket moves from one concrete non-loopback IP to another,
+/// letting data channels detect `A -> B -> A` flaps without false-evicting dual-stack or IPv6
+/// privacy-rotated sockets that were dialed on a healthy unchanged network.
+type ActiveLocalIp = (u64, Option<std::net::IpAddr>);
+
 /// Resolves with the new local IP once the control channel reconnects on a different non-loopback
-/// address, proving this data channel's socket is bound to a stale network interface.
+/// address after this session started dialing, proving this data channel's socket is bound to a
+/// stale network interface.
 async fn wait_until_local_ip_stale(
     session_ip: Option<std::net::IpAddr>,
-    active_ip: Option<watch::Receiver<Option<std::net::IpAddr>>>,
+    active_ip: Option<(u64, watch::Receiver<ActiveLocalIp>)>,
 ) -> std::net::IpAddr {
-    let (Some(session_ip), Some(mut active_ip)) =
+    let (Some(session_ip), Some((spawn_epoch, mut active_ip))) =
         (session_ip.filter(|ip| !ip.is_loopback()), active_ip)
     else {
         return std::future::pending().await;
     };
-    loop {
-        let current = *active_ip.borrow_and_update();
-        if let Some(new_ip) = current {
-            if crate::remote::tcp_keepalive::local_ip_changed(Some(session_ip), Some(new_ip)) {
-                return new_ip;
-            }
+    let mut settled_epoch = spawn_epoch;
+    if active_ip.has_changed().unwrap_or(false) {
+        let (epoch, current_ip) = *active_ip.borrow_and_update();
+        if epoch.wrapping_sub(spawn_epoch) >= 2
+            || (epoch != spawn_epoch
+                && crate::remote::tcp_keepalive::local_ip_changed(Some(session_ip), current_ip))
+        {
+            return current_ip.unwrap_or(session_ip);
         }
+        settled_epoch = epoch;
+    }
+    loop {
         if active_ip.changed().await.is_err() {
             return std::future::pending().await;
         }
+        let (epoch, current_ip) = *active_ip.borrow_and_update();
+        if epoch.wrapping_sub(settled_epoch) >= 2
+            || (epoch != settled_epoch
+                && crate::remote::tcp_keepalive::local_ip_changed(Some(session_ip), current_ip))
+        {
+            return current_ip.unwrap_or(session_ip);
+        }
+        settled_epoch = epoch;
     }
 }
 
@@ -2020,17 +2048,29 @@ async fn proxy_ws_to_tcp_with_liveness(
                     }
                     Err(_) => break,
                     Ok(n) => {
-                        if ws_tx
-                            .send(Message::Binary(buf[..n].to_vec().into()))
-                            .await
-                            .is_err()
-                        {
+                        if !matches!(
+                            tokio::time::timeout(
+                                CONTROL_WRITE_TIMEOUT,
+                                ws_tx.send(Message::Binary(buf[..n].to_vec().into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            idle_timed_out = true;
                             break;
                         }
                     }
                 },
                 Some(payload) = pong_rx.recv() => {
-                    if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout(
+                            CONTROL_WRITE_TIMEOUT,
+                            ws_tx.send(Message::Pong(payload)),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        idle_timed_out = true;
                         break;
                     }
                 }
@@ -2314,8 +2354,11 @@ where
             Some(next) => next,
             None => {
                 if unflushed > 0 {
-                    if sink.flush().await.is_err() {
-                        return false;
+                    if !matches!(
+                        tokio::time::timeout(CONTROL_WRITE_TIMEOUT, sink.flush()).await,
+                        Ok(Ok(()))
+                    ) {
+                        return true;
                     }
                     unflushed = 0;
                 }
@@ -2344,17 +2387,24 @@ where
         match next {
             Some(Ok(Message::Frame(_))) => continue,
             Some(Ok(Message::Close(frame))) => {
-                let _ = sink.send(Message::Close(frame)).await;
+                let _ =
+                    tokio::time::timeout(PROXY_DRAIN_TIMEOUT, sink.send(Message::Close(frame)))
+                        .await;
                 return false;
             }
             Some(Ok(message)) => {
-                if sink.feed(message).await.is_err() {
-                    return false;
+                if !matches!(
+                    tokio::time::timeout(CONTROL_WRITE_TIMEOUT, sink.feed(message)).await,
+                    Ok(Ok(()))
+                ) {
+                    return true;
                 }
                 unflushed += 1;
             }
             Some(Err(_)) | None => {
-                let _ = sink.send(Message::Close(None)).await;
+                let _ =
+                    tokio::time::timeout(PROXY_DRAIN_TIMEOUT, sink.send(Message::Close(None)))
+                        .await;
                 return false;
             }
         }
@@ -4489,27 +4539,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_until_local_ip_stale_triggers_only_on_non_loopback_ip_change() {
+    async fn wait_until_local_ip_stale_handles_dual_stack_ipv6_rotation_and_ip_flaps() {
         let old_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20));
         let new_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 20, 10, 5));
-        let (tx, rx) = watch::channel(Some(old_ip));
+        let v6_a = std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        let v6_b = std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2));
 
-        // Same IP on reconnect (e.g. relay server restart on same network): must stay pending.
-        let mut stale = Box::pin(wait_until_local_ip_stale(Some(old_ip), Some(rx)));
-        tx.send(Some(old_ip)).unwrap();
+        // 1. Dual-stack / IPv6 privacy rotation with no control-channel IP switch:
+        //    control holds `v6_a` while the new data socket binds `v6_b` or IPv4 `old_ip`.
+        //    Must NOT evict the healthy newly dialed data channel.
+        let (tx_dual, _) = watch::channel::<ActiveLocalIp>((0, Some(v6_a)));
+        let rx_dual = tx_dual.subscribe();
+        let mut dual_stale = Box::pin(wait_until_local_ip_stale(
+            Some(v6_b),
+            Some((rx_dual.borrow().0, rx_dual)),
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut dual_stale)
+                .await
+                .is_err(),
+            "IPv6 privacy rotation on a healthy unchanged control channel must not evict"
+        );
+
+        // 2. Same-IP reconnect stays pending; genuine IP switch wakes immediately.
+        let (tx, _) = watch::channel::<ActiveLocalIp>((0, Some(old_ip)));
+        let rx = tx.subscribe();
+        let mut stale = Box::pin(wait_until_local_ip_stale(
+            Some(old_ip),
+            Some((rx.borrow().0, rx)),
+        ));
+        tx.send((0, Some(old_ip))).unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut stale)
                 .await
                 .is_err(),
             "same local IP must not cut live data channels"
         );
-
-        // Switching to a different non-loopback local IP must wake immediately.
-        tx.send(Some(new_ip)).unwrap();
+        tx.send((1, Some(new_ip))).unwrap();
         let observed = tokio::time::timeout(Duration::from_millis(200), &mut stale)
             .await
             .expect("local IP change must trigger stale data channel cancellation");
         assert_eq!(observed, new_ip);
+
+        // 3. A -> B -> A IP flap while a session is mid-dial (before wait_until_local_ip_stale
+        //    is polled) must still evict because the switch epoch jumped by >= 2.
+        let (tx_flap, _) = watch::channel::<ActiveLocalIp>((0, Some(old_ip)));
+        let rx_flap = tx_flap.subscribe();
+        let spawn_epoch = rx_flap.borrow().0;
+        tx_flap.send((1, Some(new_ip))).unwrap();
+        tx_flap.send((2, Some(old_ip))).unwrap();
+        let flapped = tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_until_local_ip_stale(Some(old_ip), Some((spawn_epoch, rx_flap))),
+        )
+        .await
+        .expect("A -> B -> A flap must evict stale pre-flap socket");
+        assert_eq!(flapped, old_ip);
     }
 
     #[tokio::test]

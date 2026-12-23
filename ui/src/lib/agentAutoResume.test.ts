@@ -425,5 +425,53 @@ describe("agentAutoResume", () => {
       expect(reconnect).toHaveBeenCalledTimes(1);
       stop();
     });
+
+    it("skips a queued stagger attempt if the session was already resumed elsewhere and takes over mounted remote workspaces when switched away", async () => {
+      const remoteWs = `daemon:${"b".repeat(64)}`;
+      const listeners = new Set<() => void>();
+      let mounted = remoteWs;
+      let state = createMockState({
+        workspaceId: remoteWs,
+        sessions: {
+          "sess-1": {
+            ...agentSession("sess-1"),
+            workspaceId: remoteWs,
+            backendSessionId: "standby:sess-1",
+          },
+        },
+      });
+      const reconnect = vi.fn().mockResolvedValue(undefined);
+      const stop = startAgentAutoResumeWatcher({
+        listWorkspaceIds: () => [remoteWs],
+        getState: () => state,
+        mountedWorkspaceId: () => mounted,
+        subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+        reconnect,
+        staggerIntervalMs: 500,
+      });
+
+      // Mounted at boot: skipped on firstScan without marking `attempted`.
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(reconnect).not.toHaveBeenCalled();
+
+      // User switches away before boot resume finishes: watcher takes over the startup candidate.
+      mounted = "local";
+      for (const listener of listeners) listener();
+      // Before the stagger timer fires, suppose another layer already rebound the session live.
+      state = createMockState({
+        workspaceId: remoteWs,
+        sessions: {
+          "sess-1": {
+            ...agentSession("sess-1"),
+            workspaceId: remoteWs,
+            backendSessionId: "daemon-session:live-1",
+            lifecycle: "running",
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(reconnect).not.toHaveBeenCalled();
+      stop();
+    });
   });
 });

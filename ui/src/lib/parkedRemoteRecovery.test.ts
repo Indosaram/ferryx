@@ -230,4 +230,38 @@ describe("startParkedRemoteRecovery", () => {
       vi.useRealTimers();
     }
   });
+
+  it("starts parked SSH recovery when an initially mounted SSH workspace is switched away from", () => {
+    const sshWs = "ssh:host-a";
+    let mounted = sshWs;
+    const listeners = new Set<() => void>();
+    const sshStop = vi.fn();
+    const startSsh = vi.fn(() => sshStop);
+    const states = { [sshWs]: state(sshWs, [session("s1", sshWs)]) };
+
+    const stop = startParkedRemoteRecovery({
+      listProjects: () => [{ workspaceId: sshWs, target: { kind: "ssh" } }],
+      isMounted: (ws) => ws === mounted,
+      getState: (ws) => states[ws as keyof typeof states] ?? null,
+      dispatch: vi.fn(),
+      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+      startSsh,
+      refreshPaired: vi.fn(() => () => undefined),
+    });
+
+    // Mounted at boot: parked SSH recovery does not run yet.
+    expect(startSsh).not.toHaveBeenCalled();
+
+    // User switches to local workspace -> SSH workspace becomes parked and starts recovering.
+    mounted = "local";
+    for (const listener of listeners) listener();
+    expect(startSsh).toHaveBeenCalledTimes(1);
+
+    // User switches back to SSH workspace -> parked SSH recovery hands back cleanly.
+    mounted = sshWs;
+    for (const listener of listeners) listener();
+    expect(sshStop).toHaveBeenCalledTimes(1);
+
+    stop();
+  });
 });
