@@ -15,6 +15,9 @@
 //! shows. Those viewers are dropped per window label. The sessions, their pumps and the daemon are
 //! never touched, and session ownership in [`crate::window_registry`] is deliberately left alone:
 //! that is the window-close path, which hands sessions to another window.
+//!
+//! Its remote desktop sessions end too, also when the reload is suppressed: they live in the page,
+//! so after a crash nothing in the app shows them or can turn their microphone off.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -107,6 +110,8 @@ trait WebviewRecoveryTarget {
     fn label(&self) -> &str;
     /// Drops the native terminal viewers this label held; returns the affected session ids.
     fn detach_viewers(&self, label: &str) -> Vec<String>;
+    /// Ends the remote desktop sessions of the page that died.
+    fn end_remote_desktop_page(&self);
     /// Reloads the webview.
     fn reload(&self) -> Result<(), String>;
 }
@@ -122,6 +127,11 @@ impl<R: tauri::Runtime> WebviewRecoveryTarget for LiveWebview<'_, R> {
 
     fn detach_viewers(&self, label: &str) -> Vec<String> {
         detach_window_viewers(self.0, label)
+    }
+
+    fn end_remote_desktop_page(&self) {
+        #[cfg(feature = "remote-desktop")]
+        end_remote_desktop_page(self.0);
     }
 
     fn reload(&self) -> Result<(), String> {
@@ -149,6 +159,20 @@ fn detach_window_viewers<R: tauri::Runtime>(
     }
 }
 
+/// Ends the remote desktop sessions of an app window whose page is gone, microphones first. A
+/// guest `browser-*` webview shows none, and its page loads leave its window's sessions alone.
+#[cfg(feature = "remote-desktop")]
+pub fn end_remote_desktop_page<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
+    use tauri::Manager;
+
+    if !crate::window_registry::is_app_window_label(webview.label()) {
+        return;
+    }
+    if let Some(state) = webview.try_state::<crate::ipc::remote_desktop::RemoteDesktopState>() {
+        state.end_page(webview.label());
+    }
+}
+
 /// The recovery decision plus its side effects for one termination.
 #[cfg(feature = "desktop")]
 fn recover_webview(
@@ -156,6 +180,7 @@ fn recover_webview(
     guard: &WebviewCrashLoopGuard,
     now: Instant,
 ) -> ReloadDecision {
+    target.end_remote_desktop_page();
     let label = target.label();
     if guard.decide(label, now) == ReloadDecision::Suppress {
         tracing::error!(
@@ -295,6 +320,8 @@ mod tests {
                 Vec::new()
             }
 
+            fn end_remote_desktop_page(&self) {}
+
             fn reload(&self) -> Result<(), String> {
                 *self.reloads.lock().unwrap() += 1;
                 Ok(())
@@ -363,6 +390,39 @@ mod tests {
             assert_eq!(decision, ReloadDecision::Reload);
             assert_eq!(registry.owner("s-main").as_deref(), Some("main"));
             assert!(LiveWebview(&guest).detach_viewers("browser-123").is_empty());
+        }
+
+        #[cfg(feature = "remote-desktop")]
+        #[test]
+        fn a_crash_ends_only_its_own_windows_remote_desktop_page_even_when_it_stays_blank() {
+            let (app, windows) = app_with(&["main", "ws-abc"]);
+            app.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
+            let state = app.state::<crate::ipc::remote_desktop::RemoteDesktopState>();
+            let guest = windows[0]
+                .as_ref()
+                .window()
+                .add_child(
+                    tauri::WebviewBuilder::new("browser-123", tauri::WebviewUrl::default()),
+                    tauri::LogicalPosition::new(0.0, 0.0),
+                    tauri::LogicalSize::new(400.0, 300.0),
+                )
+                .expect("guest child webview");
+            let guard = WebviewCrashLoopGuard::default();
+            let now = Instant::now();
+            let decisions = [(); 3].map(|()| {
+                let before = state.page("main");
+                let decision =
+                    handle_web_content_process_terminated(windows[0].as_ref(), &guard, now);
+                assert_ne!(state.page("main"), before, "{decision:?}");
+                decision
+            });
+            assert_eq!(decisions[2], ReloadDecision::Suppress);
+
+            let main = state.page("main");
+            handle_web_content_process_terminated(&guest, &guard, now);
+            end_remote_desktop_page(&guest);
+            assert_eq!(state.page("main"), main);
+            assert_eq!(state.page("ws-abc").generation, 0);
         }
 
         #[test]
