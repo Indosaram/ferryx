@@ -9,6 +9,7 @@ import { ArrowLeft, Brain, Plus } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
+import { DockedDecisionShelf, type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { ChatProseMarkdown } from "../../remote/chat/MobileChatComponents";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
@@ -32,6 +33,7 @@ import { clockTime, elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
 import { StatusGlyph } from "../supervisorPanel/StatusGlyph";
 import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
+import { BotRosterRail, type SupervisorBotSummary } from "./BotRosterRail";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { harnessModels, resolveEffort, SupervisorComposer, type StagedImage } from "./SupervisorComposer";
@@ -63,6 +65,16 @@ export type SupervisorChatSurfaceProps = {
   readonly sidebarInsetPx?: number;
   /** The Live (voice conversation) control, drawn as the composer's primary button while the draft is empty. */
   readonly composerActions?: ReactNode;
+  /** Multi-bot roster entries shown in the sidebar rail (desktop) or strip (mobile). */
+  readonly bots?: readonly SupervisorBotSummary[];
+  /** Currently selected supervisor bot id. */
+  readonly activeBotId?: string | null;
+  /** Called when the user switches to a different bot in the roster rail. */
+  readonly onSelectBot?: (supervisorId: string) => void;
+  /** Pending decisions (approvals, questions, goal contracts) pinned directly above the composer. */
+  readonly decisionItems?: readonly DecisionShelfItem[];
+  /** Outbox queue cap shown in the CHAT_OUTBOX_FULL banner (default 200). */
+  readonly outboxCap?: number;
   /** The clock thread ages and turn times are read against; defaults to now. */
   readonly nowMs?: number;
   readonly className?: string;
@@ -101,6 +113,7 @@ type DeferredQueuedRow = {
 };
 
 const QUEUED_COPY = "Queued, will be delivered automatically";
+const DEFAULT_OUTBOX_CAP = 200;
 /** Composer choices made before any thread is open, carried into the thread the first send starts. */
 const NEW_THREAD_KEY = "";
 
@@ -153,6 +166,11 @@ export function SupervisorChatSurface({
   banner,
   sidebarInsetPx = 0,
   composerActions,
+  bots,
+  activeBotId = null,
+  onSelectBot,
+  decisionItems,
+  outboxCap = DEFAULT_OUTBOX_CAP,
   nowMs,
   className,
 }: SupervisorChatSurfaceProps) {
@@ -181,6 +199,7 @@ export function SupervisorChatSurface({
   const [pending, setPending] = useState<PendingSend | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [sendErrorCode, setSendErrorCode] = useState<string | null>(null);
   const [deferredQueued, setDeferredQueued] = useState<DeferredQueuedRow | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const detailTicket = useRef(0);
@@ -198,6 +217,7 @@ export function SupervisorChatSurface({
       applySelection(id);
       setPending(null);
       setSendError(null);
+      setSendErrorCode(null);
       setDeferredQueued((row) => (row && row.threadId === id ? row : null));
       onThreadChange?.(id);
     },
@@ -213,6 +233,7 @@ export function SupervisorChatSurface({
     applySelection(next);
     setPending(null);
     setSendError(null);
+    setSendErrorCode(null);
   }, [applySelection, threadId]);
 
   // Read through refs so a thread switch does not re-create the loader and refetch everything.
@@ -381,6 +402,7 @@ export function SupervisorChatSurface({
     setPending(send);
     setSending(true);
     setSendError(null);
+    setSendErrorCode(null);
     const result = await client.sendTurn(send.threadId, {
       prompt: send.prompt,
       requestId: send.requestId,
@@ -394,6 +416,7 @@ export function SupervisorChatSurface({
     if (!result.ok) {
       // The send stays pending: a retry reuses its requestId so the holder runs it at most once.
       setSendError(sendErrorCopy(result.error));
+      setSendErrorCode(result.error.code);
       return;
     }
     const answer = result.value;
@@ -499,8 +522,21 @@ export function SupervisorChatSurface({
       current ? { ...current, entries: current.entries.filter((entry) => entry.requestId !== requestId) } : current,
     );
     setDeferredQueued((row) => (row && row.requestId === requestId ? null : row));
+    setSendErrorCode((code) => (code === CHAT_OUTBOX_FULL ? null : code));
     await reloadOutbox();
   };
+
+  const outboxEntries = outbox?.entries ?? [];
+  const outboxCount = outboxEntries.length;
+  const outboxFull = sendErrorCode === CHAT_OUTBOX_FULL || outboxCount >= outboxCap;
+  const discardTarget = useMemo(() => {
+    if (outboxEntries.length === 0) return null;
+    const byOldest = (a: (typeof outboxEntries)[number], b: (typeof outboxEntries)[number]) =>
+      parsedMs(a.createdAt) - parsedMs(b.createdAt);
+    const failedSorted = outboxEntries.filter((entry) => entry.state === "failed").sort(byOldest);
+    if (failedSorted.length > 0) return failedSorted[0]!;
+    return [...outboxEntries].sort(byOldest)[0] ?? null;
+  }, [outboxEntries]);
 
   const now = nowMs ?? Date.now();
   const selectedThreadInList = selectedId ? (threads.find((t) => t.threadId === selectedId) ?? null) : null;
@@ -610,10 +646,35 @@ export function SupervisorChatSurface({
           ))}
         </div>
       ) : null}
-      {!threadsLoading && threads.length === 0 && !threadsError ? (
+      {!threadsLoading && threads.length === 0 && !threadsError && !holderUnavailableReason ? (
         <p data-testid="chat-threads-empty" className={cn("px-2 text-chat-foreground-secondary", textSm)}>
           No chats yet. Your first message starts one.
         </p>
+      ) : null}
+      {!threadsLoading && threads.length === 0 && holderUnavailableReason ? (
+        <div
+          role="status"
+          data-testid="chat-empty-holder-unreachable"
+          className="flex flex-col gap-2 rounded-lg border border-chat-border bg-chat-surface-raised p-2.5"
+        >
+          <p className={cn("font-medium text-chat-foreground", textSm)}>
+            No chats available while the holder is unreachable
+          </p>
+          <p className={cn("text-chat-foreground-secondary", textSm)}>
+            New threads are disabled until it reconnects, while synced memory remains usable.
+          </p>
+          <button
+            type="button"
+            data-testid="chat-empty-open-memory"
+            onClick={() => setMemoryOpen(true)}
+            className={cn(
+              "self-start rounded-md border border-chat-border bg-chat-surface px-2.5 font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              mobile ? "min-h-11 text-phone-body" : "min-h-7 text-xs",
+            )}
+          >
+            Open synced memory
+          </button>
+        </div>
       ) : null}
       {threads.length > 0 ? (
         <ul data-testid="chat-thread-list" aria-label="Threads" className="flex min-h-0 flex-col gap-0.5">
@@ -757,13 +818,39 @@ export function SupervisorChatSurface({
 
   const emptyIntro =
     selectedId === null && timeline.length === 0 ? (
-      <div data-testid="chat-no-thread" className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center">
-        <SupervisorMark className="size-10 rounded-xl" />
-        <p className={cn("font-semibold text-chat-foreground", mobile ? "text-phone-title" : "text-base")}>What should the supervisor do?</p>
-        <p className={cn("max-w-sm text-chat-foreground-secondary", textSm)}>
-          It watches your agents on every computer, answers what it can and asks you here when it can't.
-        </p>
-      </div>
+      holderUnavailableReason && !threadsLoading && threads.length === 0 ? (
+        <div
+          data-testid="chat-no-thread-unreachable"
+          className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center"
+        >
+          <SupervisorMark className="size-10 rounded-xl" />
+          <p className={cn("font-semibold text-chat-foreground", mobile ? "text-phone-title" : "text-base")}>
+            No chats yet — holder unreachable
+          </p>
+          <p className={cn("max-w-sm text-chat-foreground-secondary", textSm)}>
+            Creating a new thread is disabled while the supervisor&apos;s computer is unreachable. Synced memory remains usable.
+          </p>
+          <button
+            type="button"
+            data-testid="chat-no-thread-open-memory"
+            onClick={() => setMemoryOpen(true)}
+            className={cn(
+              "rounded-lg border border-chat-border bg-chat-surface-raised px-3.5 font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              mobile ? "min-h-11 text-phone-body" : "min-h-8 text-xs",
+            )}
+          >
+            Open synced memory
+          </button>
+        </div>
+      ) : (
+        <div data-testid="chat-no-thread" className="flex flex-col items-center gap-3 px-6 pt-[18vh] text-center">
+          <SupervisorMark className="size-10 rounded-xl" />
+          <p className={cn("font-semibold text-chat-foreground", mobile ? "text-phone-title" : "text-base")}>What should the supervisor do?</p>
+          <p className={cn("max-w-sm text-chat-foreground-secondary", textSm)}>
+            It watches your agents on every computer, answers what it can and asks you here when it can&apos;t.
+          </p>
+        </div>
+      )
     ) : null;
 
   const feedColumn = (
@@ -836,9 +923,41 @@ export function SupervisorChatSurface({
     </div>
   );
 
+  const outboxFullBanner = outboxFull ? (
+    <div
+      role="alert"
+      data-testid="chat-outbox-full-banner"
+      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-chat-border bg-chat-surface-raised px-3 py-2"
+    >
+      <div className="min-w-0 flex-1">
+        <p className={cn("font-medium text-chat-foreground", textSm)}>
+          Outbox full ({outboxCount} / {outboxCap})
+        </p>
+        <p className={cn("text-chat-foreground-secondary", textSm)}>
+          Discard an older or failed queued message before sending another.
+        </p>
+      </div>
+      {discardTarget ? (
+        <button
+          type="button"
+          data-testid="chat-outbox-discard-oldest"
+          disabled={Boolean(discardingId)}
+          onClick={() => void discardOutbox(discardTarget.requestId)}
+          className={cn(
+            "shrink-0 rounded-lg border border-chat-border bg-chat-surface px-3 font-medium text-chat-danger transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
+            mobile ? "min-h-11 text-phone-body" : "min-h-8 text-xs",
+          )}
+        >
+          {discardTarget.state === "failed" ? "Discard oldest/failed" : "Discard oldest"}
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+
   const composer = (
     <form onSubmit={onSubmit} className={cn("shrink-0", mobile ? "px-3 pb-3 pt-2" : "px-6 pb-5 pt-2")}>
       <div className={cn("mx-auto flex w-full flex-col gap-1.5", !mobile && "max-w-[672px]")}>
+        {outboxFullBanner}
         {sendError ? (
           <div className="flex flex-wrap items-center gap-2 px-1">
             <p role="alert" data-testid="chat-send-error" className={cn("min-w-0 flex-1 text-chat-danger", textSm)}>
@@ -921,6 +1040,23 @@ export function SupervisorChatSurface({
     </div>
   );
 
+  const decisionDock =
+    decisionItems && decisionItems.length > 0 ? (
+      <div data-testid="chat-decision-dock" className={cn("shrink-0", mobile ? "px-3 pt-1" : "px-6 pt-1")}>
+        <DockedDecisionShelf items={decisionItems} />
+      </div>
+    ) : null;
+
+  const botRoster =
+    bots && bots.length > 0 && onSelectBot ? (
+      <BotRosterRail
+        bots={bots}
+        activeBotId={activeBotId}
+        onSelectBot={onSelectBot}
+        variant={variant}
+      />
+    ) : null;
+
   const main = (
     <div data-testid="chat-main-panel" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
       {topBar}
@@ -932,6 +1068,7 @@ export function SupervisorChatSurface({
         </p>
       ) : null}
       {feedColumn}
+      {decisionDock}
       {composer}
     </div>
   );
@@ -952,6 +1089,7 @@ export function SupervisorChatSurface({
           <div data-tauri-drag-region="true" className="shrink-0 pr-3 pt-2.5" style={{ paddingLeft: sidebarInsetPx + 12 + "px" }}>
             {sidebarHeader}
           </div>
+          {botRoster}
           <div className="flex shrink-0 flex-col gap-2 px-3 pb-2 pt-3">
             {newThreadButton}
             {threadNotices}
@@ -979,6 +1117,7 @@ export function SupervisorChatSurface({
               {newThreadButton}
             </div>
           </div>
+          {botRoster}
           {threadNotices}
           {threadRows}
         </div>
