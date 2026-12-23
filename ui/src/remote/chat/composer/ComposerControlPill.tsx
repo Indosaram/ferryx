@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
@@ -41,7 +42,8 @@ const TONE_CLASS: Record<Exclude<ComposerPillTone, null>, string> = {
  * One composer setting group as a pill. It stands in for the native selects the composer used to
  * draw: a select cannot take the chat styling, and on desktop its OS menu would paint over the
  * native terminal surface. The desktop popover is marked `data-native-terminal-yield="off"` so the
- * terminal under it keeps drawing; on mobile the same content opens in a bottom sheet.
+ * terminal under it keeps drawing; on mobile the same content opens in a bottom sheet, drawn at the
+ * app root because the masked control row around the pill clips everything inside it, fixed or not.
  */
 export function ComposerControlPill({
   testId,
@@ -56,6 +58,7 @@ export function ComposerControlPill({
   const desktop = density === "desktop";
   const dc = chatDensityClasses(density);
   const [open, setOpen] = useState(false);
+  const [sheetHost, setSheetHost] = useState<Element | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -144,6 +147,12 @@ export function ComposerControlPill({
     </div>
   );
 
+  const sheet = desktop ? null : (
+    <MobileSheet open={open} onOpenChange={setOpen} title={label} ariaLabel={label} testId={`${testId}-sheet`}>
+      {open ? body : null}
+    </MobileSheet>
+  );
+
   return (
     <div ref={rootRef} className="relative flex min-w-0 shrink-0">
       <button
@@ -155,7 +164,10 @@ export function ComposerControlPill({
         aria-controls={open && desktop ? panelId : undefined}
         aria-label={summary ? `${label}: ${summary}` : label}
         title={label}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={(event) => {
+          setSheetHost(event.currentTarget.closest(".remote-app-root"));
+          setOpen((prev) => !prev);
+        }}
         className={cn(
           "relative flex min-w-0 items-center gap-1 whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           dc.pill,
@@ -205,11 +217,7 @@ export function ComposerControlPill({
           {body}
         </div>
       )}
-      {!desktop && (
-        <MobileSheet open={open} onOpenChange={setOpen} title={label} ariaLabel={label} testId={`${testId}-sheet`}>
-          {open ? body : null}
-        </MobileSheet>
-      )}
+      {sheetHost ? createPortal(sheet, sheetHost) : sheet}
     </div>
   );
 }

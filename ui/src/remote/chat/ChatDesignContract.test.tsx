@@ -60,6 +60,18 @@ describe("chat design contract", () => {
     }
   });
 
+  it.each(["composer-model-pill", "composer-mode-pill", "composer-tune-pill"])(
+    "opens the mobile %s sheet outside the control row that clips its contents",
+    (pill) => {
+      const { container } = everyControl("mobile");
+      container.classList.add("remote-app-root");
+      fireEvent.click(screen.getByTestId(pill));
+      const sheet = screen.getByTestId(`${pill}-sheet`);
+      expect(screen.getByTestId("composer-session-options").parentElement).not.toContainElement(sheet);
+      expect(sheet.parentElement).toBe(container);
+    },
+  );
+
   it("keeps mobile composer controls at touch size and desktop ones compact and quiet", () => {
     everyControl("mobile");
     const mobileForm = screen.getByTestId("mobile-chat-composer");
