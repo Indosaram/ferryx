@@ -22,7 +22,8 @@ pub(in crate::hub_runtime) fn clone_with_session(
         &root.join(".git/config"),
         "[remote \"origin\"]\n\turl = https://github.com/Indosaram/ferryx.git\n",
     );
-    let folder = folder_name(&root).unwrap_or_else(|| format!("folder-of-{}", name.replace('/', "-")));
+    let folder =
+        folder_name(&root).unwrap_or_else(|| format!("folder-of-{}", name.replace('/', "-")));
     session(config, &folder, &root);
     config.join("projects").join(folder).join("memory")
 }
@@ -190,7 +191,10 @@ fn a_topic_changed_on_both_sides_keeps_both_until_the_copy_is_removed() {
     assert_eq!(b.read(&copies[0]).as_deref(), Some("theirs\n"));
     assert_eq!(b.read(TOPIC).as_deref(), Some("ours\n"));
     assert_eq!(b.read(INDEX).as_deref(), Some("- [Deploy](deploy.md)\n"));
-    assert!(b.export(&mut cursor).export.rows.is_empty(), "no copy goes out");
+    assert!(
+        b.export(&mut cursor).export.rows.is_empty(),
+        "no copy goes out"
+    );
 
     std::fs::remove_file(b.memory.join(&copies[0])).unwrap();
     let rows = b.export(&mut cursor).export.rows;
@@ -304,7 +308,10 @@ fn a_new_time_stamp_or_other_line_endings_are_no_new_version() {
     // The same word outside the metadata is content.
     let (one, two) = ("---\nmodified: 1\n---\nx\n", "---\nmodified: 2\n---\nx\n");
     assert_ne!(topic_hash(one), topic_hash(two));
-    assert_ne!(topic_hash(&topic("d", "1", "x")), topic_hash(&topic("d", "1", "y")));
+    assert_ne!(
+        topic_hash(&topic("d", "1", "x")),
+        topic_hash(&topic("d", "1", "y"))
+    );
 }
 
 #[test]
@@ -452,7 +459,9 @@ fn a_project_whose_folder_is_unknown_is_reported_and_nothing_is_written() {
     let listed = files.identities().unwrap();
     assert!(listed.identities.is_empty());
     assert!(listed.unreadable[PROJECT].starts_with("UNSUPPORTED_PATH:"));
-    assert!(files.apply(PROJECT, &[row(TOPIC_KIND, TOPIC, "x\n", 1)]).is_err());
+    assert!(files
+        .apply(PROJECT, &[row(TOPIC_KIND, TOPIC, "x\n", 1)])
+        .is_err());
     assert_eq!(names_in(&projects).unwrap(), ["folder-of-ui"]);
 
     // A session in the checkout itself shows the folder.

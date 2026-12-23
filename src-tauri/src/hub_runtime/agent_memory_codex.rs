@@ -128,10 +128,13 @@ fn portable_summary(text: &str) -> String {
 /// The `YYYY-MM-DDTHH-MM-SS` a note or summary name starts with.
 fn name_time(name: &str) -> Option<&str> {
     let time = name.get(..19)?;
-    let shaped = time.bytes().zip(b"0000-00-00T00-00-00").all(|(b, shape)| match shape {
-        b'0' => b.is_ascii_digit(),
-        shape => b == *shape,
-    });
+    let shaped = time
+        .bytes()
+        .zip(b"0000-00-00T00-00-00")
+        .all(|(b, shape)| match shape {
+            b'0' => b.is_ascii_digit(),
+            shape => b == *shape,
+        });
     (shaped && name[19..].starts_with('-')).then_some(time)
 }
 
@@ -243,10 +246,7 @@ impl Files {
     fn own_items(&self, state: &State) -> Result<(Vec<Item>, usize), PortError> {
         let mut items = Vec::new();
         let mut left_out = 0;
-        for (kind, dir) in [
-            (NOTE_KIND, self.notes()),
-            (SUMMARY_KIND, self.summaries()),
-        ] {
+        for (kind, dir) in [(NOTE_KIND, self.notes()), (SUMMARY_KIND, self.summaries())] {
             for name in names_in(&dir)? {
                 if !name.ends_with(".md") || state.own.names.contains(&name) {
                     continue;
@@ -334,7 +334,10 @@ impl Files {
         let mut outcomes = Vec::with_capacity(rows.len());
         for row in rows {
             state.observe(&row.hlc);
-            outcomes.push(self.apply_row(&notes, &mut state, &own, row).unwrap_or(RETRY));
+            outcomes.push(
+                self.apply_row(&notes, &mut state, &own, row)
+                    .unwrap_or(RETRY),
+            );
         }
         state.save(&path)?;
         Ok(outcomes)
@@ -395,9 +398,8 @@ impl Files {
             return Ok(NEVER);
         };
         // Already applied, or replaced or deleted since. A note the owner removed stays away.
-        let applied = |old: &Written| {
-            old.hlc >= row.hlc || (!old.deleted && old.sha == row.content_sha256)
-        };
+        let applied =
+            |old: &Written| old.hlc >= row.hlc || (!old.deleted && old.sha == row.content_sha256);
         if old.as_ref().is_some_and(applied) {
             return landed(live.map(|old| &old.sha), true);
         }
@@ -410,7 +412,8 @@ impl Files {
             let path = notes.join(&name);
             match swap(&path, None, Some(&row.content)) {
                 // Written by an apply whose end was lost.
-                Err(FileError::Changed) if read_text(&path)?.as_deref() == Some(row.content.as_str()) => {}
+                Err(FileError::Changed)
+                    if read_text(&path)?.as_deref() == Some(row.content.as_str()) => {}
                 done => done?,
             }
         }

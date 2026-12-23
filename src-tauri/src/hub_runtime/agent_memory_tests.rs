@@ -843,7 +843,9 @@ impl RealMachine {
 /// Rounds of every machine through the holder (the last one) until rows stop moving.
 async fn settle_all(machines: &[RealMachine]) {
     let (holder, members) = machines.split_last().unwrap();
-    for _ in 0..3 {
+    // What a machine supports is known after its first round, and what a member pulled is applied
+    // in its next one.
+    for _ in 0..6 {
         for member in members {
             member.machine.sync.round().await;
             member.machine.exchange(&holder.machine).await;
@@ -879,7 +881,9 @@ async fn notes_of_three_codex_machines_reach_each_other_once_and_never_come_back
     settle_all(&machines).await;
     for (machine, listing) in machines.iter().zip(&listings) {
         assert_eq!(RealMachine::files(&machine.notes_dir()), *listing);
-        let summary = sync::summary(&machine.machine.store, &bot("work")).await.unwrap();
+        let summary = sync::summary(&machine.machine.store, &bot("work"))
+            .await
+            .unwrap();
         assert_eq!((summary[0].memories, summary[0].conflicts), (3, 0));
     }
 
@@ -954,7 +958,9 @@ async fn a_conflict_settled_on_one_machine_is_settled_on_all() {
     settle_all(&machines).await;
     let copies = |machine: &RealMachine| {
         let files = RealMachine::files(&machine.claude).into_keys();
-        files.filter(|name| name.contains(".sync-conflict-")).collect::<Vec<_>>()
+        files
+            .filter(|name| name.contains(".sync-conflict-"))
+            .collect::<Vec<_>>()
     };
     assert_eq!(copies(&machines[0]).len(), 1);
 
@@ -965,7 +971,9 @@ async fn a_conflict_settled_on_one_machine_is_settled_on_all() {
         let files = RealMachine::files(&machine.claude);
         assert_eq!(files["t.md"], "from a\n");
         assert!(copies(machine).is_empty(), "{:?}", files.keys());
-        let summary = sync::summary(&machine.machine.store, &bot("work")).await.unwrap();
+        let summary = sync::summary(&machine.machine.store, &bot("work"))
+            .await
+            .unwrap();
         assert!(summary.iter().all(|identity| identity.conflicts == 0));
     }
 }
@@ -983,8 +991,12 @@ async fn a_peer_without_codex_gets_no_codex_rows_and_the_other_harnesses_still_s
     let peer = &machines[1];
     assert_eq!(peer.machine.supported(), ["claude_code"]);
     assert!(!peer.codex.exists());
-    let summary = sync::summary(&peer.machine.store, &bot("work")).await.unwrap();
-    assert!(summary.iter().all(|identity| identity.harness == "claude_code"));
+    let summary = sync::summary(&peer.machine.store, &bot("work"))
+        .await
+        .unwrap();
+    assert!(summary
+        .iter()
+        .all(|identity| identity.harness == "claude_code"));
     assert_eq!(RealMachine::files(&peer.claude)["t.md"], "a topic\n");
     let error = |harness: &str| peer.machine.harness(harness).error.unwrap();
     assert!(error("codex").starts_with("NOT_INSTALLED:"));
@@ -998,6 +1010,14 @@ fn every_registered_harness_has_a_status() {
         .iter()
         .map(|port| port.harness())
         .collect();
-    let all = ["mhc", "claude_code", "codex", "opencode", "cursor", "acp", "custom"];
+    let all = [
+        "mhc",
+        "claude_code",
+        "codex",
+        "opencode",
+        "cursor",
+        "acp",
+        "custom",
+    ];
     assert_eq!(ids, all);
 }

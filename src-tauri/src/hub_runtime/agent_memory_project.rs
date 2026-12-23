@@ -72,8 +72,8 @@ fn origin_url(config: &str) -> Option<String> {
         if let Some(header) = line.strip_prefix('[') {
             let header = header.split(']').next().unwrap_or_default();
             let (section, name) = header.split_once([' ', '\t']).unwrap_or((header, ""));
-            origin = section.eq_ignore_ascii_case("remote")
-                && name.trim().trim_matches('"') == "origin";
+            origin =
+                section.eq_ignore_ascii_case("remote") && name.trim().trim_matches('"') == "origin";
             continue;
         }
         let Some((key, value)) = line.split_once('=').filter(|_| origin) else {
@@ -174,7 +174,11 @@ fn safe_form(raw: &str) -> String {
             pending = true;
         }
     }
-    let cut: String = out.trim_matches(['-', '.']).chars().take(SLUG_MAX).collect();
+    let cut: String = out
+        .trim_matches(['-', '.'])
+        .chars()
+        .take(SLUG_MAX)
+        .collect();
     match cut.trim_matches(['-', '.']) {
         "" => "agent".to_owned(),
         cut => cut.to_owned(),

@@ -636,7 +636,11 @@ impl AgentMemoryPort for Unsupported {
         Err(self.error())
     }
 
-    async fn export(&self, _identity: &str, _cursor: Option<&str>) -> Result<PortExport, PortError> {
+    async fn export(
+        &self,
+        _identity: &str,
+        _cursor: Option<&str>,
+    ) -> Result<PortExport, PortError> {
         Err(self.error())
     }
 

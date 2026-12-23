@@ -287,9 +287,12 @@ fn over_cap(index: &str) -> bool {
 
 impl ClaudePort {
     pub(super) fn new(home: &Path, states: &Path, machine: &str) -> Self {
-        let moved = ["CLAUDE_CODE_REMOTE_MEMORY_DIR", "CLAUDE_CODE_PROJECT_DIR_NAME"]
-            .iter()
-            .any(|key| ferryx_hub::hub_env::var_os(key).is_some_and(|value| !value.is_empty()));
+        let moved = [
+            "CLAUDE_CODE_REMOTE_MEMORY_DIR",
+            "CLAUDE_CODE_PROJECT_DIR_NAME",
+        ]
+        .iter()
+        .any(|key| ferryx_hub::hub_env::var_os(key).is_some_and(|value| !value.is_empty()));
         Self::at(
             config_dir(home, "CLAUDE_CONFIG_DIR", ".claude"),
             moved,
@@ -413,14 +416,19 @@ impl Files {
                 let mut candidates = vec![folder.join("memory")];
                 if let Some(root) = &repository.root {
                     let same = |a: &Path, b: &Path| {
-                        a == b || a.canonicalize().ok().is_some_and(|a| b.canonicalize().ok() == Some(a))
+                        a == b
+                            || a.canonicalize()
+                                .ok()
+                                .is_some_and(|a| b.canonicalize().ok() == Some(a))
                     };
                     let place = match folder_name(root) {
                         Some(name) => Some(base.join(name)),
                         None => same(root, &cwd).then(|| folder.clone()),
                     };
                     candidates.extend(place.iter().map(|place| place.join("memory")));
-                    project.places.extend(place.map(|place| place.join("memory")));
+                    project
+                        .places
+                        .extend(place.map(|place| place.join("memory")));
                 }
                 for memory in candidates {
                     if std::fs::symlink_metadata(&memory).is_ok() {
@@ -461,7 +469,8 @@ impl Files {
                 .memories
                 .get(&state.own.folder)
                 .or_else(|| {
-                    let by_size = |a: &&PathBuf, b: &&PathBuf| count(a).cmp(&count(b)).then(b.cmp(a));
+                    let by_size =
+                        |a: &&PathBuf, b: &&PathBuf| count(a).cmp(&count(b)).then(b.cmp(a));
                     project.memories.iter().max_by(by_size)
                 })
                 .or_else(|| project.places.first());
@@ -565,7 +574,10 @@ impl Files {
             }
         }
         let topics: BTreeSet<String> = items.iter().map(|item| item.key.clone()).collect();
-        let index = read_text(&dir.join(INDEX)).ok().flatten().unwrap_or_default();
+        let index = read_text(&dir.join(INDEX))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let mut entries = BTreeSet::new();
         for line in index.lines() {
             let Some(topic) = entry_of(line).filter(|topic| topics.contains(topic)) else {
@@ -599,11 +611,7 @@ impl Files {
         Ok(PortExport { export, left_out })
     }
 
-    fn apply(
-        &self,
-        identity: &str,
-        rows: &[AgentMemoryRow],
-    ) -> Result<Vec<RowOutcome>, PortError> {
+    fn apply(&self, identity: &str, rows: &[AgentMemoryRow]) -> Result<Vec<RowOutcome>, PortError> {
         let (dir, path, mut state) = self.open(identity)?;
         create_dirs(&self.config, &dir)?;
         // Said before anything is written: an apply that is killed still links what it wrote.
@@ -664,7 +672,10 @@ impl Files {
             });
             match result {
                 Ok(()) => {
-                    let index = read_text(&dir.join(INDEX)).ok().flatten().unwrap_or_default();
+                    let index = read_text(&dir.join(INDEX))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
                     if entry_line(&index, &topic) == Some(made.as_str()) {
                         state.own.made.insert(topic, made);
                     }
@@ -704,9 +715,7 @@ fn apply_topic(
         true => read_text(&path)?,
         false => None,
     };
-    let here = found
-        .as_deref()
-        .map(|text| topic_item(key, portable(text)));
+    let here = found.as_deref().map(|text| topic_item(key, portable(text)));
     let holds = here.as_ref().map(|item| state.held(item));
     if row.deleted {
         return match (&here, &holds) {
@@ -881,10 +890,9 @@ fn apply_entry(
         return Ok(RETRY);
     }
     state.own.made.remove(topic);
-    state.known.insert(
-        slot(INDEX_KIND, topic),
-        known_of(row, sha256_hex(line)),
-    );
+    state
+        .known
+        .insert(slot(INDEX_KIND, topic), known_of(row, sha256_hex(line)));
     Ok(landed(Some(row.content_sha256.clone()), true))
 }
 

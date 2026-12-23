@@ -54,7 +54,11 @@ pub(super) fn portable(text: &str) -> String {
 
 /// Whether `name` is a Markdown file every platform can hold.
 pub(super) fn portable_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
@@ -421,7 +425,9 @@ impl<X: Serialize + DeserializeOwned + Default> SyncState<X> {
             if !(changed || settles || full) {
                 continue;
             }
-            let moved = known.as_ref().is_none_or(|known| changed || known.sha != sha);
+            let moved = known
+                .as_ref()
+                .is_none_or(|known| changed || known.sha != sha);
             let hlc = match &known {
                 Some(known) if !moved && !settles => known.hlc.clone(),
                 _ => self.tick(of.machine),

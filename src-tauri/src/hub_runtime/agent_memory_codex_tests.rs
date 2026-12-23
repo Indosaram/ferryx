@@ -82,10 +82,16 @@ fn what_arrives_becomes_a_new_note_that_never_goes_out_again() {
     for owned in ["MEMORY.md", "memory_summary.md", "raw_memories.md"] {
         put(&root, owned, "Codex's own");
     }
-    let summary = "2026-12-21T01-02-03-aB9z-Fix_The_Build_and_a_very_long_title_that_goes_on_and_on.md";
+    let summary =
+        "2026-12-21T01-02-03-aB9z-Fix_The_Build_and_a_very_long_title_that_goes_on_and_on.md";
     let rows = [
         row(NOTE_KIND, NOTE, "use zig cc\n", 1_766_000_000_000),
-        row(SUMMARY_KIND, summary, "it was the linker\n", 1_766_000_000_000),
+        row(
+            SUMMARY_KIND,
+            summary,
+            "it was the linker\n",
+            1_766_000_000_000,
+        ),
         row(NOTE_KIND, "Odd Name.md", "odd\n", 1_766_000_000_000),
     ];
 
@@ -96,12 +102,20 @@ fn what_arrives_becomes_a_new_note_that_never_goes_out_again() {
     let notes = b.notes();
     assert_eq!(notes.len(), 3);
     assert!(notes.iter().all(|name| is_codex_note(name)), "{notes:?}");
-    assert!(notes[0].starts_with("2025-12-17T19-33-20-odd-name-"), "{notes:?}");
+    assert!(
+        notes[0].starts_with("2025-12-17T19-33-20-odd-name-"),
+        "{notes:?}"
+    );
     assert!(notes[1].starts_with("2026-12-20T10-11-12-use-zig-cc-"));
     assert_eq!(b.read(&notes[1]), "use zig cc\n");
     assert_eq!(
         names_in(&root).unwrap(),
-        ["MEMORY.md", "extensions", "memory_summary.md", "raw_memories.md"]
+        [
+            "MEMORY.md",
+            "extensions",
+            "memory_summary.md",
+            "raw_memories.md"
+        ]
     );
 
     let mut cursor = None;
@@ -193,10 +207,14 @@ fn only_an_unedited_note_of_this_sync_is_replaced_or_removed() {
     assert_eq!(b.notes(), [edited]);
 
     // One the owner deleted is not written again.
-    b.files.apply(&[row(NOTE_KIND, "x.md", "six\n", 6)]).unwrap();
+    b.files
+        .apply(&[row(NOTE_KIND, "x.md", "six\n", 6)])
+        .unwrap();
     let written = b.notes().into_iter().find(|n| n.contains("-x-")).unwrap();
     std::fs::remove_file(b.files.notes().join(&written)).unwrap();
-    b.files.apply(&[row(NOTE_KIND, "x.md", "six\n", 6)]).unwrap();
+    b.files
+        .apply(&[row(NOTE_KIND, "x.md", "six\n", 6)])
+        .unwrap();
     assert!(!b.notes().contains(&written));
 }
 
@@ -266,7 +284,10 @@ fn links_are_never_followed() {
 
     std::fs::remove_dir_all(b.files.root().join("extensions")).unwrap();
     symlink(&outside, b.files.root().join("extensions")).unwrap();
-    let error = b.files.apply(&[row(NOTE_KIND, NOTE, "x\n", 1)]).unwrap_err();
+    let error = b
+        .files
+        .apply(&[row(NOTE_KIND, NOTE, "x\n", 1)])
+        .unwrap_err();
     assert_eq!(error.code, "UNSUPPORTED_PATH");
     assert_eq!(names_in(&outside).unwrap(), [NOTE]);
 }
