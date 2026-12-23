@@ -164,6 +164,19 @@ def sync_line(machine):
     return json.dumps({"harnesses": [one for one in status.get("harnesses", []) if one.get("enabled") or one["harness"] in ("mhc", "claude_code", "codex")], "holderOffline": status.get("holderOffline"), "storeError": status.get("storeError"), "peers": memory.get("peers"), "agentMemory": memory.get("agentMemory")})[:1400]
 
 
+def syncing(machine):
+    """The harnesses whose memory this machine's hub says it syncs."""
+    status = (machine.memory().get("status") or {}).get("harnesses", [])
+    return {one["harness"] for one in status if one["enabled"] and one["identities"]}
+
+
+def three_sync(rig, machine):
+    try:
+        rig.until("three harnesses sync on %s" % machine.name, lambda: syncing(machine) >= {"mhc", "claude_code", "codex"}, 90)
+    except Failed as late:
+        raise Failed("%s; %s" % (late, sync_line(machine)))
+
+
 def conflicts(machine, harness):
     return sum(one["conflicts"] for one in machine.memory().get("agentMemory", []) if one["harness"] == harness.name)
 
@@ -360,6 +373,20 @@ def steps(rig):
         rig.measured("machinesWithoutLease", found)
         need(not any(found.values()), "all machines run one build that has the lease, yet the owner is told to update: %s" % json.dumps(found))
 
+    @step("switch", "the owner turns agent control on where the daemon has not yet done it", ["chat"])
+    def _(rig):
+        machines = [rig.machine(name) for name in "abcd"]
+        switched = lambda: {one.name: one.ask({"type": "agentControlSettingsGet"})["settings"]["enabled"] for one in machines}
+        before = switched()
+        rig.measured("agent control before the owner touched it", before)
+        # Signing in is the consent (reconcile_and_open_account_machines). A machine that misses it
+        # refuses the panel to the web client; the owner turns it on in Settings, as here.
+        for one in machines:
+            one.ask({"type": "agentControlSettingsSet", "enabled": True})
+        rig.measured("after the owner turned it on", switched())
+        need(all(switched().values()), "the switch does not hold")
+        rig.measured("closed until the next pass of the daemon, up to 10 minutes", [name for name, on in before.items() if not on])
+
     @step("open-web", "the web client opens `default` and `work` at desktop and phone width", ["open-cli"])
     def _(rig):
         browse(rig, "live", {"default": "Runs on", WORK: "Runs on"})
@@ -369,22 +396,26 @@ def steps(rig):
         rig.machine("c").cli("supervisor", "bots", "sync-group", "default", "--json")
         rig.measured("what c, which hosts no bot, tells of its sync", {"group": rig.machine("c").bots()["memorySyncGroup"], "snapshot": rig.machine("c").snapshot().get("message", "answered")})
         # Only the hub of a bot reports its sync; of c the arriving notes are the proof.
-        for name in "ab":
-            machine = rig.machine(name)
-
-            def ready():
-                status = (machine.memory().get("status") or {}).get("harnesses", [])
-                return {one["harness"] for one in status if one["enabled"] and one["identities"]} >= {"mhc", "claude_code", "codex"}
-
-            try:
-                rig.until("three harnesses sync on %s" % name, ready, 120)
-            except Failed as late:
-                raise Failed("%s; %s" % (late, sync_line(machine)))
         a, c = rig.machine("a"), rig.machine("c")
+        three_sync(rig, a)
         for harness in harnesses(c).values():
             arrives(rig, c, harness, "kept on a 0", "%s: what a had before" % harness.name, 120)
         for harness in harnesses(a).values():
             arrives(rig, a, harness, "kept on c 0", "%s: what c had before" % harness.name, 120)
+
+    @step("work-sync", "mhc, Claude Code and Codex sync on the machine of `work` too", ["host"])
+    def _(rig):
+        b = rig.machine("b")
+        three_sync(rig, b)
+        # A status can be of before the bot was chosen; a note that is taken in proves it.
+        stored = lambda: {one["harness"]: one["memories"] for one in b.memory().get("agentMemory", [])}
+        before = stored()
+        for name, harness in harnesses(b).items():
+            harness.put(b, "work-only", "PSLWORK note taken in by %s" % name)
+        try:
+            rig.until("work took one more note of each", lambda: all(stored().get(name, 0) > before.get(name, 0) for name in harnesses(b)), SYNC, every=3)
+        except Failed as late:
+            raise Failed("%s; before %s, now %s; %s" % (late, before, stored(), sync_line(b)))
 
     @step("notes", "a note of a reaches c, a note of c reaches a, and none reaches work", ["sync-ready"])
     def _(rig):
@@ -392,6 +423,7 @@ def steps(rig):
             one, other = rig.machine(source), rig.machine(target)
             for name, harness in harnesses(one).items():
                 harness.put(one, "from-%s" % source, "PSLHOME note of %s in %s" % (source, name))
+            for name in harnesses(one):
                 arrives(rig, other, harnesses(other)[name], "PSLHOME note of %s in %s" % (source, name), "%s: note of %s" % (name, source))
         b = rig.machine("b")
         for name, harness in harnesses(b).items():
@@ -400,7 +432,7 @@ def steps(rig):
         def stored():
             return {one["harness"]: one["memories"] for one in b.memory().get("agentMemory", [])}
 
-        rig.until("work took its own notes into its own store", lambda: len(stored()) == 3 and all(count >= 5 for count in stored().values()), 120)
+        rig.until("work took its own notes into its own store", lambda: all(stored().get(name, 0) >= 5 for name in syncing(b)), 120)
         rig.measured("memories of work", stored())
         for source in "ac":
             need(not b("marker", marker="PSLHOME note")["files"], "a home note is on b")
@@ -536,7 +568,7 @@ def steps(rig):
             need("\r" not in a.read(path), "%s: line endings of Windows reached a" % name)
             need(not a("glob", pattern=harness.folder + "/*sync-conflict*")["paths"], "%s: line endings made a conflict" % name)
 
-    @step("work-down", "with b killed, `work` is unreachable and `default` goes on", ["open-web", "chat"])
+    @step("work-down", "with b killed, `work` is unreachable and `default` goes on", ["open-cli", "chat"])
     def _(rig):
         a, b = rig.machine("a"), rig.machine("b")
         b.stop(kill=True)
