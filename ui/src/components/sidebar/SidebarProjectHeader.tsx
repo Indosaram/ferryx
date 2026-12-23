@@ -2,6 +2,7 @@ import { ChevronRight, MoreHorizontal, Plus } from "lucide-react";
 import type { MouseEvent } from "react";
 
 import { cn } from "../../lib/cn";
+import { handleContextMenuKeyDown, wasContextMenuKeyJustHandled } from "../../lib/contextMenu";
 import { monogramLetters, monogramToneFor, type MonogramTone } from "../../lib/gitRemoteOwner";
 import { IconButton } from "../ui/IconButton";
 import type { ProjectSlot } from "./sidebarSlots";
@@ -79,7 +80,34 @@ export function SidebarProjectHeader({
   );
   return (
     <div
-      onContextMenu={onContextMenu}
+      onContextMenu={
+        onContextMenu
+          ? (event) => {
+              if (
+                event.nativeEvent.isTrusted &&
+                event.clientX === 0 &&
+                event.clientY === 0 &&
+                wasContextMenuKeyJustHandled()
+              ) {
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+              }
+              onContextMenu(event);
+            }
+          : undefined
+      }
+      onKeyDown={
+        onContextMenu
+          ? (event) => {
+              handleContextMenuKeyDown(event, (position) => {
+                event.currentTarget.dispatchEvent(
+                  new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: position.x, clientY: position.y }),
+                );
+              });
+            }
+          : undefined
+      }
       className={cn(
         "group/project flex w-full items-center gap-0.5 rounded-md pr-1 transition-colors",
         touch

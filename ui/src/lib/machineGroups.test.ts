@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SshHost } from "./sshHosts";
 import type { HostEndpoint } from "../state/remoteHostStore";
-import { groupMachines, type MachineGroup } from "./machineGroups";
+import { groupMachines, machineNamesMatch, type MachineGroup } from "./machineGroups";
 
 const NOW_MS = Date.UTC(2026, 11, 17);
 const DAY_S = 24 * 60 * 60;
@@ -169,5 +169,68 @@ describe("groupMachines", () => {
       { nowMs: NOW_MS },
     );
     expect(shape(groups).map((g) => g.key)).toEqual(["p-alpha-1", "p-alpha-2", "ssh:mid", "p-zeta"]);
+  });
+
+  it("matches spaced, apostrophe, and possessive macOS names against Tailscale DNS names", () => {
+    expect(machineNamesMatch("Indo MacBook Air", "indos-macbook-air.taila0cef2.ts.net")).toBe(true);
+    expect(machineNamesMatch("Indo's MacBook Air", "indos-macbook-air.taila0cef2.ts.net")).toBe(true);
+    expect(machineNamesMatch("Indo MacBook Air", "indo-macbook-air.local")).toBe(true);
+    expect(machineNamesMatch("box", "boxs")).toBe(false);
+    expect(machineNamesMatch("maho-win", "maho-mac")).toBe(false);
+
+    const groups = groupMachines(
+      [paired("host-air", "Indo MacBook Air")],
+      [
+        ssh("tailscale:air", "indos-macbook-air.taila0cef2.ts.net", "100.90.254.115", { source: "tailscale" }),
+        ssh("ssh-air", "air", "100.90.254.115", { source: "config" }),
+      ],
+      { nowMs: NOW_MS },
+    );
+    expect(shape(groups)).toEqual([
+      { key: "host-air", paired: "host-air", aliases: ["tailscale:air", "ssh-air"], stale: false },
+    ]);
+  });
+
+  it("merges SSH hosts by observed paired host addresses and excludes unprovisioned Tailscale peers", () => {
+    const groups = groupMachines(
+      [paired("host-box", "bb0cbcf0d1d3"), paired("host-air", "Indo MacBook Air")],
+      [
+        ssh("tailscale:air", "indos-macbook-air.taila0cef2.ts.net", "100.90.254.115", { source: "tailscale" }),
+        ssh("ssh-air-manual", "my-air", "100.90.254.115", { source: "manual" }),
+        ssh("ssh-box", "instabox", "100.95.52.109", { source: "config" }),
+        ssh("tailscale:dots", "dots", "100.74.232.69", { source: "tailscale" }),
+        ssh("ssh-local", "this-mac", "100.78.73.127", { source: "config" }),
+        ssh("ssh-omarchy", "omarchy", "100.91.254.71", { source: "config" }),
+      ],
+      {
+        nowMs: NOW_MS,
+        pairedAddressesByHostId: new Map([["host-box", ["100.95.52.109"]]]),
+        localAddresses: ["100.78.73.127"],
+        isUnprovisionedSsh: (host) => host.source === "tailscale",
+      },
+    );
+    expect(shape(groups)).toEqual([
+      { key: "host-box", paired: "host-box", aliases: ["ssh-box"], stale: false },
+      { key: "host-air", paired: "host-air", aliases: ["ssh-air-manual"], stale: false },
+      { key: "ssh:ssh-omarchy", paired: null, aliases: ["ssh-omarchy"], stale: false },
+    ]);
+  });
+
+  it("does not merge a custom-port SSH target into a paired host by IP alone", () => {
+    const groups = groupMachines(
+      [paired("host-box", "bb0cbcf0d1d3")],
+      [
+        ssh("ssh-host", "instabox", "100.95.52.109"),
+        ssh("ssh-container", "dev-container", "100.95.52.109", { port: 2222 }),
+      ],
+      {
+        nowMs: NOW_MS,
+        pairedAddressesByHostId: new Map([["host-box", ["100.95.52.109"]]]),
+      },
+    );
+    expect(shape(groups)).toEqual([
+      { key: "host-box", paired: "host-box", aliases: ["ssh-host"], stale: false },
+      { key: "ssh:ssh-container", paired: null, aliases: ["ssh-container"], stale: false },
+    ]);
   });
 });

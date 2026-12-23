@@ -32,6 +32,8 @@ import {
   stripTerminalControlSequences,
 } from "./remoteTerminalFrames";
 import { useTerminalSettings } from "../lib/terminalSettings";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { isTauriRuntime } from "../lib/tauri";
 import { composeJamoRuns, isUncomposedJamoRun } from "./hangulComposition";
 import { haptic } from "./haptics";
@@ -945,6 +947,8 @@ export function RemoteTerminal({
   const machineTransport = isAccountSession === true && createWebSocket !== undefined;
   const wheelRemainderRowsRef = useRef(0);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const cellMeasureRef = useRef<HTMLSpanElement>(null);
   const inputSinkRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
@@ -1231,6 +1235,7 @@ export function RemoteTerminal({
   const [selection, setSelection] = useState<GridSelectionRange | null>(null);
 
   const touchStartRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
+  const mousePointerDownRef = useRef<{ readonly pointerId: number; readonly x: number; readonly y: number } | null>(null);
   const touchLastRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
   const touchGestureRef = useRef<"scroll" | "swipe" | "select" | null>(null);
   const accumulatedScrollDeltaYRef = useRef<number>(0);
@@ -1288,10 +1293,14 @@ export function RemoteTerminal({
     (lineInputRef.current ?? inputSinkRef.current)?.focus({ preventScroll: true });
   }, []);
 
+  const elementOf = (target: EventTarget | null | undefined): Element | null =>
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+
   /** Opens the file path printed under a viewport point; false when there is none to open. */
-  const openFileLinkAt = (clientX: number, clientY: number): boolean => {
+  const openFileLinkAt = (clientX: number, clientY: number, target?: EventTarget | null): boolean => {
     const surface = surfaceRef.current;
     if (!onOpenFile || !surface || !grid || cellMetrics.width <= 0 || cellMetrics.height <= 0) return false;
+    if (elementOf(target)?.closest('button, a, [role="status"]')) return false;
     const rect = surface.getBoundingClientRect();
     const hitEl =
       typeof document.elementFromPoint === "function"
@@ -1302,7 +1311,11 @@ export function RemoteTerminal({
     const fallbackRow = Math.floor((clientY - rect.top + surface.scrollTop) / cellMetrics.height);
     const line = Number.isInteger(domRow)
       ? (grid.lines.find((candidate) => candidate.index === domRow) ?? grid.lines[domRow])
-      : grid.lines[fallbackRow];
+      : fallbackRow >= 0
+        ? (grid.lines[fallbackRow]?.index === fallbackRow
+            ? grid.lines[fallbackRow]
+            : grid.lines.find((candidate) => candidate.index === fallbackRow))
+        : undefined;
     if (!line) return false;
     const originLeft = lineEl ? lineEl.getBoundingClientRect().left : rect.left - surface.scrollLeft;
     const col = Math.floor((clientX - originLeft) / cellMetrics.width);
@@ -1350,6 +1363,7 @@ export function RemoteTerminal({
     // A held tail belongs to the session that was on screen; never leak it into the next one.
     stopMomentumScroll();
     clearLongPressTimer();
+    mousePointerDownRef.current = null;
     setSelection(null);
     localScrollPinnedRef.current = false;
     resetSinkState();
@@ -2763,9 +2777,9 @@ export function RemoteTerminal({
           }
         } else if (touchGestureRef.current === null && Math.abs(deltaX) <= 8 && Math.abs(deltaY) <= 8) {
           setSelection(null);
-          if (openFileLinkAt(endX, endY)) {
+          if (!outcomeVisible && openFileLinkAt(endX, endY, event.target)) {
             event.preventDefault();
-          } else {
+          } else if (!outcomeVisible) {
             focusInput();
           }
         }
@@ -3433,16 +3447,107 @@ export function RemoteTerminal({
         tabIndex={0}
         onPointerDown={(event) => {
           activePointerTypeRef.current = event.pointerType;
+          mousePointerDownRef.current = null;
           if (event.pointerType === "touch") return;
+          if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
+          if (outcomeVisible || elementOf(event.target)?.closest('button, a, [role="status"]')) return;
           event.preventDefault();
           if (selection !== null) {
             setSelection(null);
           }
-          if (!openFileLinkAt(event.clientX, event.clientY)) focusInput();
+          mousePointerDownRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+        }}
+        onPointerUp={(event) => {
+          if (event.pointerType === "touch") return;
+          const down = mousePointerDownRef.current;
+          if (!down || down.pointerId !== event.pointerId) return;
+          mousePointerDownRef.current = null;
+          if (
+            outcomeVisible ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.altKey ||
+            Math.abs(event.clientX - down.x) > 8 ||
+            Math.abs(event.clientY - down.y) > 8
+          ) {
+            return;
+          }
+          if (!openFileLinkAt(event.clientX, event.clientY, event.target)) focusInput();
+        }}
+        onPointerCancel={(event) => {
+          if (mousePointerDownRef.current?.pointerId === event.pointerId) {
+            mousePointerDownRef.current = null;
+          }
         }}
         // Suppress the native/compatibility mouse focus transfer to the grid.
         // Touch focus belongs exclusively to the completed tap handler.
         onMouseDown={(event) => event.preventDefault()}
+        onContextMenu={(event) => {
+          if (outcomeVisible || (event.target instanceof Element && event.target.closest("button, a, input, textarea"))) {
+            return;
+          }
+          const nativePointerType = (event.nativeEvent as { pointerType?: string }).pointerType;
+          if (activePointerTypeRef.current === "touch" || nativePointerType === "touch") {
+            event.preventDefault();
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          let selectedText = "";
+          let fromGridSelection = false;
+          if (selection !== null && grid) {
+            selectedText = extractSelectionText(
+              grid.lines.map((line) => line.runs.map((run) => run.text).join("")),
+              normalizeSelectionRange(selection),
+            );
+            fromGridSelection = selectedText.length > 0;
+          }
+          if (!selectedText) {
+            const domSelection = window.getSelection?.();
+            const surface = surfaceRef.current;
+            if (
+              domSelection &&
+              !domSelection.isCollapsed &&
+              domSelection.rangeCount > 0 &&
+              surface &&
+              surface.contains(domSelection.getRangeAt(0).commonAncestorContainer)
+            ) {
+              selectedText = domSelection.toString();
+            }
+          }
+          const hasSelection = selectedText.length > 0;
+          const items: NativeMenuEntry[] = [
+            ...(hasSelection ? [{ kind: "item" as const, id: "copy-selection", label: "Copy" }] : []),
+            { kind: "item", id: "copy-screen", label: "Copy Screen", enabled: Boolean(grid) },
+            { kind: "item", id: "paste", label: "Paste" },
+            ...(userFontSize !== null
+              ? [{ kind: "separator" as const }, { kind: "item" as const, id: "reset-font", label: "Reset Text Size" }]
+              : []),
+          ];
+          menuAbortRef.current?.abort();
+          const controller = new AbortController();
+          menuAbortRef.current = controller;
+          void openContextMenu(
+            "cmd_native_terminal_context_menu",
+            items,
+            { x: event.clientX, y: event.clientY },
+            (id) => {
+              if (id === "copy-selection" && hasSelection) {
+                void copyTextToClipboard(selectedText);
+                if (fromGridSelection) setSelection(null);
+              } else if (id === "copy-screen") {
+                copyScreen();
+              } else if (id === "paste") {
+                void navigator.clipboard?.readText?.().then((text) => {
+                  if (text) pasteText(text);
+                }).catch(() => undefined);
+              } else if (id === "reset-font") {
+                setUserFontSize(null);
+              }
+            },
+            { signal: controller.signal, ariaLabel: "Terminal actions" },
+          ).catch(() => undefined);
+        }}
         onWheel={handleWheel}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}

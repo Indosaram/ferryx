@@ -1559,6 +1559,16 @@ fn read_events(
                 }
                 continue;
             }
+            Event::OsrContextMenu {
+                tab, request_id, ..
+            } if headless => {
+                let _ = offscreen_input(EngineCommand::OsrContextMenuSelect {
+                    tab: tab.clone(),
+                    request_id: *request_id,
+                    command_id: None,
+                });
+                continue;
+            }
             // A new load clears the old document's dialog; the event still reaches the sink.
             Event::Loading { loading: true, .. } => note_dialog(&event),
             _ => {}
@@ -1895,7 +1905,8 @@ pub fn offscreen_input(command: EngineCommand) -> Result<(), BrowserError> {
         | EngineCommand::OsrWheel { tab, .. }
         | EngineCommand::OsrKey { tab, .. }
         | EngineCommand::OsrIme { tab, .. }
-        | EngineCommand::OsrFocus { tab, .. } => tab.clone(),
+        | EngineCommand::OsrFocus { tab, .. }
+        | EngineCommand::OsrContextMenuSelect { tab, .. } => tab.clone(),
         _ => {
             return Err(BrowserError::Internal(
                 "not an off-screen input command".into(),

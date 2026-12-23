@@ -81,4 +81,54 @@ describe("BrowserOffscreenInput", () => {
       expect(layer.style.cursor).toBe("pointer");
     });
   });
+
+  it("opens native popup menu on browser_osr_context_menu and sends selected command id", async () => {
+    render(<BrowserOffscreenInput browserId="b1" />);
+    const layer = screen.getByTestId("browser-offscreen-input");
+    layer.getBoundingClientRect = () => ({ left: 100, top: 50, right: 900, bottom: 650, width: 800, height: 600, x: 100, y: 50, toJSON: () => ({}) });
+    await vi.waitFor(() => expect(events.handlers.get("browser_osr_context_menu")?.length ?? 0).toBeGreaterThan(0));
+
+    emit("browser_osr_context_menu", {
+      browserId: "b1",
+      requestId: 12,
+      x: 40,
+      y: 30,
+      items: [{ kind: "item", id: "110", label: "Copy", enabled: true }],
+    });
+
+    await vi.waitFor(() => expect(ipc.invoke.mock.calls.some(([cmd]) => cmd === "cmd_native_popup_menu")).toBe(true));
+    const popupCall = ipc.invoke.mock.calls.find(([cmd]) => cmd === "cmd_native_popup_menu")!;
+    const popupArgs = popupCall[1] as { items: Array<{ id: string; label: string }>; position: { x: number; y: number } };
+    expect(popupArgs.position).toEqual({ x: 140, y: 80 });
+    expect(popupArgs.items[0]?.label).toBe("Copy");
+
+    emit("ferryx://menu-action", { id: popupArgs.items[0]!.id });
+    await vi.waitFor(() => {
+      expect(sent()).toContainEqual({ kind: "contextMenuSelect", requestId: 12, commandId: 110 });
+    });
+  });
+
+  it("cancels pending OSR context menu when dismissed without selecting an item", async () => {
+    vi.useFakeTimers();
+    try {
+      render(<BrowserOffscreenInput browserId="b1" />);
+      await vi.waitFor(() => expect(events.handlers.get("browser_osr_context_menu")?.length ?? 0).toBeGreaterThan(0));
+
+      emit("browser_osr_context_menu", {
+        browserId: "b1",
+        requestId: 19,
+        x: 10,
+        y: 20,
+        items: [{ kind: "item", id: "200", label: "Inspect", enabled: true }],
+      });
+
+      await vi.waitFor(() => expect(ipc.invoke.mock.calls.some(([cmd]) => cmd === "cmd_native_popup_menu")).toBe(true));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(sent()).toContainEqual({ kind: "contextMenuSelect", requestId: 19, commandId: null });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

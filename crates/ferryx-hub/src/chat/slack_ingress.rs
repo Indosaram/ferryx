@@ -460,20 +460,11 @@ async fn add_reply_context(
     Some(root)
 }
 
-/// omo's `attachment_dir`: `<workspace root>/attachments/slack` (`OMON_WORKSPACE_ROOT`, default
-/// `workspace` in the default bot's home).
+/// omo's `attachment_dir`: `attachments/slack` in the running bot's workspace
+/// ([`crate::hub_env::workspace_root`]); under the temp directory when no home resolves.
 pub fn attachment_dir() -> PathBuf {
-    crate::hub_env::var("OMON_WORKSPACE_ROOT")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            crate::supervisor_home::supervisor_home_in(
-                Path::new(&std::env::var("HOME").unwrap_or_default()),
-                &crate::supervisor_home::SupervisorId::default(),
-            )
-            .join(crate::supervisor_home::WORKSPACE_DIR)
-        })
+    crate::hub_env::workspace_root()
+        .unwrap_or_else(std::env::temp_dir)
         .join("attachments")
         .join("slack")
 }
@@ -773,6 +764,7 @@ pub async fn transcribe_audio(input: &Path) -> Result<String, String> {
     }
     let wav = input.with_extension("16k.wav");
     let mut ffmpeg = tokio::process::Command::new("ffmpeg");
+    crate::child_env::bot_env(ffmpeg.as_std_mut());
     ffmpeg
         .arg("-i")
         .arg(input)
@@ -795,6 +787,7 @@ pub async fn transcribe_audio(input: &Path) -> Result<String, String> {
         }
     }
     let mut whisper = tokio::process::Command::new("whisper-cli");
+    crate::child_env::bot_env(whisper.as_std_mut());
     whisper
         .args(["-m", &model, "-f"])
         .arg(&wav)

@@ -449,11 +449,12 @@ impl Default for MhcProfileConfig {
     }
 }
 
-/// `key` from this process's environment, else from the hub env file entries `shared`.
+/// `key` as the active bot reads it ([`crate::hub_env::var_for`]) with its env file entries
+/// `shared`.
 fn env_text(key: &str, shared: &BTreeMap<String, String>) -> Option<String> {
-    std::env::var(key)
+    let bot = crate::hub_env::active_bot();
+    crate::hub_env::var_for(key, &bot, shared, |key| std::env::var(key))
         .ok()
-        .or_else(|| shared.get(key).cloned())
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
 }
@@ -494,7 +495,7 @@ impl MhcProfileConfig {
     /// every call, so a hub generation restarted after the file changed sees the change) and
     /// this process's [`ENABLE_KEY`].
     pub fn from_env() -> Option<Self> {
-        let process = std::env::var(ENABLE_KEY).ok();
+        let process = crate::hub_env::process_setting(ENABLE_KEY);
         Self::from_env_in(&crate::hub_env::read_file_env(), process.as_deref())
     }
 
@@ -505,7 +506,7 @@ impl MhcProfileConfig {
     /// its judge holds as `MHC_NOT_RUNNING` instead of switching to another model. A process
     /// value never turns the engine on. `FERRYX_HUB_MHC_BIN`, `FERRYX_HUB_MHC_THINKING` and
     /// `FERRYX_HUB_MHC_EFFECT_TOOLS` (extra comma-separated names)
-    /// refine it for the owning daemon (this process's environment first, then `shared`).
+    /// refine it for the owning daemon, read as the active bot reads its settings.
     /// Without `FERRYX_HUB_MHC_BIN` the engine is the mhc bundled next to the running
     /// executable, else the one hub setup installed, else bare `mhc` on the hub child PATH
     /// ([`crate::meta::supervisor::resolve_mhc_bin`]); a bare `mhc` is resolved again at every

@@ -1562,7 +1562,7 @@ export function BrowserPane({
           onNavigate(url);
         }}
       >
-        {offscreen ? <BrowserOffscreenInput browserId={tab.browserId} /> : null}
+        {offscreen && shown && ownsSurface ? <BrowserOffscreenInput browserId={tab.browserId} /> : null}
         {maskedByOverlay ? (
           activeMaskFrame ? (
             <img

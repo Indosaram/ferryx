@@ -9,7 +9,6 @@
 //! owner's language by name.
 
 use std::cell::RefCell;
-use std::sync::OnceLock;
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -192,25 +191,28 @@ pub fn from_settings(
     }
 }
 
-fn configured() -> &'static OwnerLocale {
-    static LOCALE: OnceLock<OwnerLocale> = OnceLock::new();
-    LOCALE.get_or_init(|| {
-        let locale = from_settings(
-            crate::hub_env::var("FERRYX_HUB_OWNER_LANGUAGE")
-                .ok()
-                .as_deref(),
-            crate::hub_env::var("FERRYX_HUB_OWNER_TIMEZONE")
-                .ok()
-                .as_deref(),
-            std::env::var("LC_ALL")
-                .ok()
-                .or_else(|| std::env::var("LANG").ok())
-                .as_deref(),
-            system_timezone(),
-        );
-        tracing::info!(language = %locale.language, timezone = %locale.timezone, "owner locale");
-        locale
-    })
+/// Read once per running bot.
+fn configured() -> OwnerLocale {
+    static LOCALE: crate::running_bot::BotSlot<OwnerLocale> = crate::running_bot::BotSlot::new();
+    if let Some(locale) = LOCALE.get() {
+        return locale;
+    }
+    let locale = from_settings(
+        crate::hub_env::var("FERRYX_HUB_OWNER_LANGUAGE")
+            .ok()
+            .as_deref(),
+        crate::hub_env::var("FERRYX_HUB_OWNER_TIMEZONE")
+            .ok()
+            .as_deref(),
+        std::env::var("LC_ALL")
+            .ok()
+            .or_else(|| std::env::var("LANG").ok())
+            .as_deref(),
+        system_timezone(),
+    );
+    tracing::info!(language = %locale.language, timezone = %locale.timezone, "owner locale");
+    LOCALE.set(locale.clone());
+    locale
 }
 
 thread_local! {
@@ -226,7 +228,7 @@ pub fn current() -> OwnerLocale {
     if cfg!(test) {
         return OwnerLocale::korean();
     }
-    configured().clone()
+    configured()
 }
 
 /// Runs `f` with `locale` as the owner's locale on this thread.

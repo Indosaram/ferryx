@@ -4,6 +4,7 @@ import { Eye, LoaderCircle, Pin } from "lucide-react";
 import { useId, type MouseEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
+import { handleContextMenuKeyDown, wasContextMenuKeyJustHandled } from "../../lib/contextMenu";
 import { openExternalUrl } from "../../lib/browserTauri";
 import type { SidebarRowLive, SidebarWorktreeNode } from "./sidebarModel";
 import { RemoteMachineBadge, SidebarStateSlot } from "./SidebarStateSlot";
@@ -72,7 +73,34 @@ export function SidebarWorktreeRow({
       data-active={live.active ? "true" : undefined}
       data-stale={node.stale ? "true" : undefined}
       data-disabled={disabled ? "true" : undefined}
-      onContextMenu={onContextMenu}
+      onContextMenu={
+        onContextMenu
+          ? (event) => {
+              if (
+                event.nativeEvent.isTrusted &&
+                event.clientX === 0 &&
+                event.clientY === 0 &&
+                wasContextMenuKeyJustHandled()
+              ) {
+                event.preventDefault();
+                event.stopPropagation();
+                return;
+              }
+              onContextMenu(event);
+            }
+          : undefined
+      }
+      onKeyDown={
+        onContextMenu
+          ? (event) => {
+              handleContextMenuKeyDown(event, (position) => {
+                event.currentTarget.dispatchEvent(
+                  new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: position.x, clientY: position.y }),
+                );
+              });
+            }
+          : undefined
+      }
       className={cn(
         "group/worktree-row relative my-0.5 w-full rounded-md transition-colors",
         disabled && !(touch && (busy || statusText)) && "opacity-60",
@@ -210,8 +238,12 @@ export function SidebarWorktreeRow({
       {trailing === undefined ? null : (
         <div
           className={cn(
-            "absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 transition-opacity",
-            touch ? null : "opacity-0 focus-within:opacity-100 group-hover/worktree-row:opacity-100",
+            "absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md pl-1.5 transition-opacity",
+            touch
+              ? "bg-chat-surface-raised/95"
+              : live.active
+                ? "bg-worktree-sidebar-accent opacity-0 focus-within:opacity-100 group-hover/worktree-row:opacity-100"
+                : "bg-worktree-sidebar-accent/95 opacity-0 focus-within:opacity-100 group-hover/worktree-row:opacity-100",
           )}
         >
           {trailing}

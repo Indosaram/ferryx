@@ -54,6 +54,13 @@ import {
   useBookmarks,
   type HostHistoryEntry,
 } from "../../../lib/browserLibrary";
+import { copyTextToClipboard } from "../../../lib/clipboard";
+import {
+  handleContextMenuKeyDown,
+  openContextMenu,
+  type NativeMenuEntry,
+  type NativeMenuPoint,
+} from "../../../lib/contextMenu";
 import { browserStore, selectSpaceList, useBrowserStore, type BrowserStore } from "../../../state/browserStore";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
@@ -363,8 +370,9 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
   const archive = useBrowserStore((state) => state.archive, store);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("Any time");
-  const [menu, setMenu] = useState<{ browserId: string; x: number; y: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const deleteEntry = (id: string) => {
     try {
       const exists = store.getState().archive.some((entry) => entry.tab.browserId === id);
@@ -378,14 +386,6 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
       setError(`Delete failed: ${describeBrowserError(err)}`);
     }
   };
-  useEffect(() => {
-    if (!menu) return;
-    const close = () => setMenu(null);
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
-    window.addEventListener("click", close);
-    window.addEventListener("keydown", key);
-    return () => { window.removeEventListener("click", close); window.removeEventListener("keydown", key); };
-  }, [menu]);
   const terms = useMemo(() => searchTerms(query), [query]);
   const rows = useMemo(() => {
     const today = new Date().setHours(0, 0, 0, 0);
@@ -417,6 +417,30 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
     } catch (err: unknown) {
       setError(`Restore failed: ${describeBrowserError(err)}`);
     }
+  };
+
+  const openArchiveMenu = (browserId: string, url: string, position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const hasUrl = Boolean(url.trim() && url !== "about:blank");
+    const items: NativeMenuEntry[] = [
+      { kind: "item", id: "restore", label: "Restore" },
+      ...(hasUrl ? [{ kind: "item" as const, id: "copy-url", label: "Copy URL" }] : []),
+      { kind: "separator" },
+      { kind: "item", id: "delete", label: "Delete", destructive: true },
+    ];
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "restore") restore(browserId);
+        else if (id === "copy-url" && hasUrl) void copyTextToClipboard(url);
+        else if (id === "delete") deleteEntry(browserId);
+      },
+      { signal: controller.signal, ariaLabel: "Archived tab actions" },
+    ).catch(() => undefined);
   };
 
   return (
@@ -454,9 +478,13 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
                   <li key={entry.tab.browserId}>
                     <div
                       className="maho-library-row"
+                      onKeyDown={(event) => {
+                        handleContextMenuKeyDown(event, (position) => openArchiveMenu(entry.tab.browserId, entry.tab.url, position));
+                      }}
                       onContextMenu={(event) => {
                         event.preventDefault();
-                        setMenu({ browserId: entry.tab.browserId, x: event.clientX, y: event.clientY });
+                        event.stopPropagation();
+                        openArchiveMenu(entry.tab.browserId, entry.tab.url, { x: event.clientX, y: event.clientY });
                       }}
                     >
                       <button type="button" aria-label={`Restore archived tab ${label}`} onClick={() => restore(entry.tab.browserId)} className="maho-library-row__open">
@@ -477,19 +505,6 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
           </li>
         ))}
       </ul>
-      {menu ? (
-        <div
-          role="dialog"
-          aria-label="Archived tab actions"
-          className="maho-library-context"
-          style={{ left: menu.x, top: menu.y }}
-        >
-          <div role="menu">
-            <button type="button" role="menuitem" onClick={() => { restore(menu.browserId); setMenu(null); }}>Restore</button>
-            <button type="button" role="menuitem" onClick={() => { deleteEntry(menu.browserId); setMenu(null); }}>Delete</button>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -602,6 +617,8 @@ export function downloadTimestampText(timestamp: number, now = Date.now()): stri
 
 function DownloadsPanel() {
   const [query, setQuery] = useState("");
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const { downloads, loadErrorCode, loading } = useBrowserDownloads();
   const { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
@@ -625,6 +642,45 @@ function DownloadsPanel() {
     }
     return grouped;
   }, [sorted]);
+
+  const openDownloadMenu = (record: (typeof sorted)[number], position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const isInProgress = IN_PROGRESS_STATUSES.has(record.status);
+    const isCompletedPresent = record.status === "completed" && !missingFileIds.has(record.id);
+    const items: NativeMenuEntry[] = [];
+    if (isCompletedPresent) {
+      items.push({ kind: "item", id: "open", label: "Open" });
+      items.push({ kind: "item", id: "reveal", label: "Show in Folder" });
+    }
+    if (isInProgress) {
+      if (record.canPause) {
+        items.push({ kind: "item", id: "pause", label: record.status === "paused" ? "Resume Download" : "Pause Download" });
+      }
+      if (record.canCancel !== false) {
+        items.push({ kind: "item", id: "cancel", label: "Cancel Download", destructive: true });
+      }
+    }
+    if (record.url.trim()) {
+      items.push({ kind: "separator" });
+      items.push({ kind: "item", id: "copy-url", label: "Copy URL" });
+    }
+    if (items.length === 0) return;
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "open") void handleOpen(record);
+        else if (id === "reveal") void handleReveal(record);
+        else if (id === "pause") void handlePause(record.id, record.status !== "paused");
+        else if (id === "cancel") void handleCancel(record.id);
+        else if (id === "copy-url") void copyTextToClipboard(record.url);
+      },
+      { signal: controller.signal, ariaLabel: "Download actions" },
+    ).catch(() => undefined);
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-downloads">
@@ -654,7 +710,19 @@ function DownloadsPanel() {
               const timestamp = downloadTimestampText(record.createdAtMs);
               return (
                 <div role="listitem" key={record.id}>
-                  <div className="maho-library-download-row" data-testid={`download-row-${record.id}`} data-file-kind={downloadFileKind(name)}>
+                  <div
+                    className="maho-library-download-row"
+                    data-testid={`download-row-${record.id}`}
+                    data-file-kind={downloadFileKind(name)}
+                    onKeyDown={(event) => {
+                      handleContextMenuKeyDown(event, (position) => openDownloadMenu(record, position));
+                    }}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openDownloadMenu(record, { x: event.clientX, y: event.clientY });
+                    }}
+                  >
                     <span className="maho-library-tile" aria-hidden="true"><FileIcon /></span>
                     <div className="min-w-0 flex-1">
                       <span className="maho-library-row__title">{name}</span>
@@ -701,6 +769,8 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const [savingFolder, setSavingFolder] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
 
   const mountedRef = useRef(true);
   const savingBookmarkRef = useRef(false);
@@ -969,8 +1039,43 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
               </li>
             );
           }
+          const openBookmarkMenu = (position: NativeMenuPoint) => {
+            menuAbortRef.current?.abort();
+            const controller = new AbortController();
+            menuAbortRef.current = controller;
+            const items: NativeMenuEntry[] = [
+              ...(onOpenUrl ? [{ kind: "item" as const, id: "open", label: "Open" }] : []),
+              { kind: "item", id: "copy-url", label: "Copy URL" },
+              { kind: "separator" },
+              { kind: "item", id: "edit", label: "Edit" },
+              { kind: "item", id: "delete", label: "Delete", destructive: true },
+            ];
+            void openContextMenu(
+              "cmd_native_sidebar_context_menu",
+              items,
+              position,
+              (id) => {
+                if (id === "open") onOpenUrl?.(mark.url);
+                else if (id === "copy-url") void copyTextToClipboard(mark.url);
+                else if (id === "edit") setEditing({ id: mark.id, title: mark.title, url: mark.url });
+                else if (id === "delete") run(() => deleteBookmark(mark.id), "Delete bookmark");
+              },
+              { signal: controller.signal, ariaLabel: "Bookmark actions" },
+            ).catch(() => undefined);
+          };
           return (
-            <li key={mark.id} className="group flex items-center gap-1.5 rounded px-1.5 py-1 hover:bg-accent/60">
+            <li
+              key={mark.id}
+              className="group flex items-center gap-1.5 rounded px-1.5 py-1 hover:bg-accent/60"
+              onKeyDown={(event) => {
+                handleContextMenuKeyDown(event, openBookmarkMenu);
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openBookmarkMenu({ x: event.clientX, y: event.clientY });
+              }}
+            >
               <Globe className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
               <button
                 type="button"
@@ -1012,6 +1117,8 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const [error, setError] = useState<string | null>(null);
   // Overlapping reads resolve out of order; only the newest query may set the list.
   const requestSeqRef = useRef(0);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
 
   useEffect(() => {
     const seq = ++requestSeqRef.current;
@@ -1052,8 +1159,38 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         ) : null}
         {rows.map((entry) => {
           const label = entry.title || entry.url;
+          const openHistoryMenu = (position: NativeMenuPoint) => {
+            menuAbortRef.current?.abort();
+            const controller = new AbortController();
+            menuAbortRef.current = controller;
+            const items: NativeMenuEntry[] = [
+              ...(onOpenUrl ? [{ kind: "item" as const, id: "open", label: "Open" }] : []),
+              { kind: "item", id: "copy-url", label: "Copy URL" },
+            ];
+            void openContextMenu(
+              "cmd_native_sidebar_context_menu",
+              items,
+              position,
+              (id) => {
+                if (id === "open") onOpenUrl?.(entry.url);
+                else if (id === "copy-url") void copyTextToClipboard(entry.url);
+              },
+              { signal: controller.signal, ariaLabel: "History entry actions" },
+            ).catch(() => undefined);
+          };
           return (
-            <li key={entry.url} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-accent/60">
+            <li
+              key={entry.url}
+              className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-accent/60"
+              onKeyDown={(event) => {
+                handleContextMenuKeyDown(event, openHistoryMenu);
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openHistoryMenu({ x: event.clientX, y: event.clientY });
+              }}
+            >
               <span className="w-[64px] shrink-0 font-mono text-[10px] text-muted-foreground">
                 {new Date(entry.lastVisitedAt).toLocaleTimeString()}
               </span>

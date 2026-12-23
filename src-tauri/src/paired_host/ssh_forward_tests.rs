@@ -118,6 +118,29 @@ fn normalize_machine_token_strips_local_and_tailscale_suffixes() {
     assert_eq!(normalize_machine_token("omarchy"), "omarchy");
 }
 
+#[test]
+fn match_ssh_hosts_matches_spaces_apostrophes_and_possessive_tailscale_names() {
+    let ts_air = sample_host(
+        "tailscale:air",
+        "indos-macbook-air.taila0cef2.ts.net",
+        "100.90.254.115",
+        None,
+    );
+    let manual_air = sample_host("ssh-air", "air", "100.90.254.115", Some("indo"));
+    let other = sample_host("ssh-omarchy", "omarchy", "100.91.254.71", Some("indo"));
+    let hosts = vec![ts_air, manual_air, other];
+
+    let matched = match_ssh_hosts(&hosts, None, None, "Indo MacBook Air", &[]);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].id, "ssh-air");
+    assert_eq!(matched[1].id, "tailscale:air");
+    assert!(machine_names_match(
+        "Indo's MacBook Air",
+        "indos-macbook-air.taila0cef2.ts.net"
+    ));
+    assert!(!machine_names_match("box", "boxs"));
+}
+
 #[tokio::test]
 async fn test_forward_bridges_attach_and_beats_slow_relay_in_race() {
     use crate::paired_host::path_select::{select_and_reuse_channel, AttachPath, CandidatePath};

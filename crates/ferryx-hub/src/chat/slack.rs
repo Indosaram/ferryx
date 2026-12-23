@@ -117,7 +117,8 @@ pub(crate) async fn with_test_api<F: std::future::Future>(
     SLACK_API_TEST.scope((base, token), future).await
 }
 
-/// Spawns `future`, keeping a test's Slack API stand-in visible inside the new task.
+/// Spawns `future` as the running bot, which it stays when it outlives this hub, keeping a test's
+/// Slack API stand-in visible inside the new task.
 #[cfg(feature = "hub-slack")]
 pub(crate) fn spawn_carrying_test_api<F>(future: F) -> tokio::task::JoinHandle<()>
 where
@@ -127,7 +128,7 @@ where
     if let Some(pair) = slack_test_api() {
         return tokio::spawn(SLACK_API_TEST.scope(pair, future));
     }
-    tokio::spawn(future)
+    tokio::spawn(crate::running_bot::carry(future))
 }
 
 /// Turns one Socket Mode text frame into an ack plus the inbound or approval it carries.
@@ -275,7 +276,7 @@ pub async fn apply_frame_with(
     #[cfg(feature = "hub-slack")]
     let turns = super::slack_turn::installed();
     #[cfg(not(feature = "hub-slack"))]
-    let turns: Option<&'static ()> = None;
+    let turns: Option<std::sync::Arc<TurnConfig>> = None;
     apply_frame_routed(
         text,
         owner_id,
@@ -284,7 +285,7 @@ pub async fn apply_frame_with(
         control,
         pool,
         bot_user_id,
-        turns,
+        turns.as_ref(),
     )
     .await
 }
@@ -304,7 +305,7 @@ pub(crate) async fn apply_frame_routed(
     control: &dyn AgentControl,
     pool: Option<&sqlx::SqlitePool>,
     bot_user_id: Option<&str>,
-    turns: Option<&'static TurnConfig>,
+    turns: Option<&std::sync::Arc<TurnConfig>>,
 ) -> Result<SlackFrame> {
     #[cfg(not(feature = "hub-slack"))]
     let _ = turns;
@@ -1660,6 +1661,9 @@ impl SocketModeState {
     /// Marks the task running until the returned guard drops. An aborted task (`hub stop`)
     /// drops the guard too, so a stopped hub never reports a live socket.
     fn session(&self) -> SocketModeSession<'_> {
+        if let Ok(mut error) = self.last_error.lock() {
+            *error = None;
+        }
         self.running
             .store(true, std::sync::atomic::Ordering::SeqCst);
         SocketModeSession(self)
@@ -2633,7 +2637,7 @@ mod tests {
             silent_prompt: false,
         })
         .await;
-        let config: &'static SlackTurnConfig = Box::leak(Box::new(SlackTurnConfig {
+        let config = Arc::new(SlackTurnConfig {
             omo: OmoClientConfig::new(binary),
             // UOWNER is the hub's owner (the first allowed user); UTEAM is an allowed teammate.
             allowed_users: vec!["UOWNER".into(), "UTEAM".into()],
@@ -2644,7 +2648,7 @@ mod tests {
             auto_thread: true,
             allow_bots: crate::chat::slack_turn::AllowBots::None,
             allow_all_users: false,
-        }));
+        });
         let pool = crate::storage::memory().await.unwrap();
         let control = crate::agent_control::RecordingControl::default();
         let profiles = crate::chat::router::ProfileRouter::new(vec![]);
@@ -2709,7 +2713,7 @@ mod tests {
                         &control,
                         Some(&pool),
                         None,
-                        Some(config),
+                        Some(&config),
                     )
                     .await
                     .unwrap();
@@ -2741,7 +2745,7 @@ mod tests {
                         &control,
                         Some(&pool),
                         None,
-                        Some(config),
+                        Some(&config),
                     )
                     .await
                     .unwrap();
@@ -2754,7 +2758,7 @@ mod tests {
                         &control,
                         Some(&pool),
                         None,
-                        Some(config),
+                        Some(&config),
                     )
                     .await
                     .unwrap();
@@ -2769,7 +2773,7 @@ mod tests {
                         &control,
                         Some(&pool),
                         None,
-                        Some(config),
+                        Some(&config),
                     )
                     .await
                     .unwrap();
@@ -2786,7 +2790,7 @@ mod tests {
                         &control,
                         Some(&pool),
                         None,
-                        Some(config),
+                        Some(&config),
                     )
                     .await
                     .unwrap();

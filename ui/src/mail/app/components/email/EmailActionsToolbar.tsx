@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Loader2,
   MoreHorizontal,
@@ -33,6 +33,7 @@ import { ACTION_BY_ID, ALL_ACTION_IDS, type ActionId, type ActionSpec } from "..
 import { useToast } from "../ui/Toast";
 import { useIsMobile } from "../../utils/platform";
 import { cn } from "../../lib/utils";
+import { MailFloatingContextMenu } from "../ui/context-menu";
 
 export const CONTEXT_MENU_WIDTH = 200;
 export const CONTEXT_MENU_HEIGHT = 120;
@@ -164,7 +165,6 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
     if (isMobile) setEditMode(false);
   }, [isMobile]);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -196,29 +196,17 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
     "reply-ai": !!draftLoading,
   }), [draftLoading]);
 
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = (e: MouseEvent) => {
-      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
-        setContextMenu(null);
-      }
-    };
-    const closeOnEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setContextMenu(null);
-    };
-    document.addEventListener("mousedown", close);
-    document.addEventListener("keydown", closeOnEsc);
-    return () => {
-      document.removeEventListener("mousedown", close);
-      document.removeEventListener("keydown", closeOnEsc);
-    };
-  }, [contextMenu]);
-
   function openContextMenu(e: React.MouseEvent, actionId: ActionId, zone: "primary" | "overflow") {
     e.preventDefault();
     e.stopPropagation();
-    const clamped = clampContextMenuPosition(e.clientX, e.clientY);
-    setContextMenu({ x: clamped.x, y: clamped.y, actionId, zone });
+    const fromKeyboard = e.clientX === 0 && e.clientY === 0;
+    const anchor = fromKeyboard ? e.currentTarget.getBoundingClientRect() : null;
+    setContextMenu({
+      x: anchor ? anchor.left + Math.min(24, anchor.width / 2) : e.clientX,
+      y: anchor ? anchor.bottom : e.clientY,
+      actionId,
+      zone,
+    });
   }
 
   function resolveLabel(spec: ActionSpec): string {
@@ -445,15 +433,15 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
       </div>
 
       {contextMenu && (
-        <div
-          ref={contextMenuRef}
-          role="menu"
-          aria-label={t("email.actions.optionsMenu")}
-          className="fixed z-[60] min-w-[200px] rounded-lg border border-border bg-card py-1 shadow-xl"
-          style={(() => {
-            const clamped = clampContextMenuPosition(contextMenu.x, contextMenu.y);
-            return { left: clamped.left, top: clamped.top };
-          })()}
+        <MailFloatingContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          onClose={() => setContextMenu(null)}
+          ariaLabel={t("email.actions.optionsMenu")}
+          fallbackWidth={CONTEXT_MENU_WIDTH}
+          fallbackHeight={CONTEXT_MENU_HEIGHT}
+          edgePadding={0}
+          className="z-[60] min-w-[200px] rounded-lg"
         >
           <button
             type="button"
@@ -491,7 +479,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
               {t("email.actions.moveToVisible")}
             </button>
           )}
-          <div className="my-1 h-px bg-border" />
+          <div className="my-1 h-px bg-border" role="separator" />
           <button
             type="button"
             role="menuitem"
@@ -503,7 +491,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
           >
             {customizeLabel}
           </button>
-        </div>
+        </MailFloatingContextMenu>
       )}
     </>
   );

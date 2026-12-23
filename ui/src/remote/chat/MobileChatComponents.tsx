@@ -52,6 +52,7 @@ import {
   type ReferenceWorkNesting,
 } from "./referenceWorkGroup";
 import { ChatCodeBlock } from "./messages/ChatCodeBlock";
+import { parseFileLinkHref } from "./messages/markdownLinks";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { formatDurationCompact, useLiveStopwatch } from "./useLiveStopwatch";
 import { ThinkingLoader, ThinkingRays } from "./ThinkingLoader";
@@ -779,11 +780,14 @@ const REFERENCE_TASK_STATUS_ICONS: Record<
 const INLINE_MARKDOWN_IMAGE = /^(?:data:image\/|blob:)/i;
 
 /**
- * react-markdown strips data:/blob: sources by default; let an inline image through for
- * `src` only, and leave every other URL on the library's own safe list.
+ * react-markdown strips data:/blob: sources and colon-containing file hrefs (`README.md:42`,
+ * `C:\repo\a.ts`, `file:///...`) by default; allow inline images for `src` and valid workspace
+ * file links for `href` (which `MarkdownLink` always renders as buttons, never `<a href>`),
+ * while leaving every other URL on the library's own safe list.
  */
 export function chatMarkdownUrlTransform(url: string, key: string): string {
   if (key === "src" && INLINE_MARKDOWN_IMAGE.test(url)) return url;
+  if (key === "href" && parseFileLinkHref(url) !== null) return url;
   return defaultUrlTransform(url);
 }
 

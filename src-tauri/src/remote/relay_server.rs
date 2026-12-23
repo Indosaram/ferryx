@@ -1030,18 +1030,24 @@ fn lease_quarantine_end(started_at: u64) -> u64 {
 /// days still counts; a relay restart forgets every contact until each machine speaks again.
 pub const LEASE_CONTACT_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Machines that spoke the lease protocol to this relay, keyed by account, supervisor bot and
-/// relay machine id, with the relay-clock time of their last enrolled lease request for that
-/// bot. In memory only.
+/// Machines that spoke the lease protocol to this relay. In memory only.
 #[derive(Default)]
-struct LeaseContacts(Mutex<HashMap<(String, String, String), u64>>);
+struct LeaseContacts {
+    /// Keyed by account, supervisor bot and relay machine id: the relay-clock time of the
+    /// machine's last enrolled lease request for that bot.
+    bots: Mutex<HashMap<(String, String, String), u64>>,
+    /// Keyed by account and relay machine id: the machine's last enrolled lease or bot registry
+    /// request. Speaking the protocol is about the machine, which may run any bot or none; every
+    /// daemon with bots reports what it hosts when its relay session opens.
+    machines: Mutex<HashMap<(String, String), u64>>,
+}
 
 impl LeaseContacts {
     /// Records `machine_id`'s lease request for bot `supervisor_id` at `now` and returns the
     /// machines seen for that bot of the account within [`LEASE_CONTACT_WINDOW_SECS`], sorted;
     /// contacts past the window are dropped.
     fn note(&self, user_id: &str, supervisor_id: &str, machine_id: &str, now: u64) -> Vec<String> {
-        let mut contacts = self.0.lock();
+        let mut contacts = self.bots.lock();
         contacts.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
         let seen = contacts
             .entry((
@@ -1055,6 +1061,24 @@ impl LeaseContacts {
             .keys()
             .filter(|(user, bot, _)| user == user_id && bot == supervisor_id)
             .map(|(_, _, machine)| machine.clone())
+            .collect();
+        machines.sort();
+        machines
+    }
+
+    /// Records that `machine_id` spoke at `now` and returns the account's machines that did
+    /// within [`LEASE_CONTACT_WINDOW_SECS`], sorted; contacts past the window are dropped.
+    fn note_machine(&self, user_id: &str, machine_id: &str, now: u64) -> Vec<String> {
+        let mut contacts = self.machines.lock();
+        contacts.retain(|_, seen| now.saturating_sub(*seen) <= LEASE_CONTACT_WINDOW_SECS);
+        let seen = contacts
+            .entry((user_id.to_owned(), machine_id.to_owned()))
+            .or_insert(now);
+        *seen = (*seen).max(now);
+        let mut machines: Vec<String> = contacts
+            .keys()
+            .filter(|(user, _)| user == user_id)
+            .map(|(_, machine)| machine.clone())
             .collect();
         machines.sort();
         machines
@@ -1080,6 +1104,7 @@ fn lease_ack(request_id: String, outcome: SupervisorLeaseOutcome) -> SupervisorL
         account_machine_count: None,
         reason_code: None,
         lease_capable_machines: None,
+        account_lease_machines: None,
         released: None,
         no_holder: None,
     }
@@ -1270,6 +1295,7 @@ fn primary_lease_step(
     let base = SupervisorLeaseAck {
         account_machine_count: Some(account_machine_count(conn, &user_id)?),
         lease_capable_machines: Some(contacts.note(&user_id, supervisor, machine_id, now)),
+        account_lease_machines: Some(contacts.note_machine(&user_id, machine_id, now)),
         ..lease_ack(
             request.request_id().to_string(),
             SupervisorLeaseOutcome::Refused,
@@ -1564,9 +1590,10 @@ impl RelayState {
             SupervisorBotRequest::SupervisorHolderLookup(_) => true,
             _ => false,
         };
+        let contacts = &self.inner.lease_contacts;
         let result = if read {
             lease::lease_read(&account.data_dir, |conn| {
-                supervisor_bot_step(conn, machine_id, &public_key, request, true, now)
+                supervisor_bot_step(conn, contacts, machine_id, &public_key, request, true, now)
             })
         } else if account.is_read_only() {
             return bot_reason(
@@ -1575,7 +1602,7 @@ impl RelayState {
             );
         } else {
             lease::lease_transaction(&account.data_dir, |tx| {
-                supervisor_bot_step(tx, machine_id, &public_key, request, false, now)
+                supervisor_bot_step(tx, contacts, machine_id, &public_key, request, false, now)
             })
         };
         result.unwrap_or_else(|error| bot_error_ack(request_id, &error))
@@ -1629,6 +1656,7 @@ fn answer_standby_lease(
         let base = SupervisorLeaseAck {
             account_machine_count: Some(account_machine_count(conn, &user_id)?),
             lease_capable_machines: Some(contacts.note(&user_id, supervisor, machine_id, now)),
+            account_lease_machines: Some(contacts.note_machine(&user_id, machine_id, now)),
             ..lease_ack(request_id, SupervisorLeaseOutcome::Refused)
         };
         match request {
@@ -1753,10 +1781,11 @@ fn bot_error_ack(request_id: String, error: &BotError) -> SupervisorBotAck {
 }
 
 /// Answers one bot registry request for the account of the socket's machine on `conn` (the
-/// lease transaction for a change, a plain read connection for a list or holder lookup). Never
-/// records a lease contact: a holder lookup is not a lease request.
+/// lease transaction for a change, a plain read connection for a list or holder lookup). Records
+/// the machine as one that speaks the protocol, never as one that asked for a bot's lease.
 fn supervisor_bot_step(
     conn: &rusqlite::Connection,
+    contacts: &LeaseContacts,
     machine_id: &str,
     public_key: &str,
     request: &SupervisorBotRequest,
@@ -1777,6 +1806,7 @@ fn supervisor_bot_step(
         }
         Err(error) => return Err(error.into()),
     };
+    contacts.note_machine(&user_id, machine_id, now);
     Ok(match request {
         SupervisorBotRequest::SupervisorBotList(list) => {
             if let Some(hosting) = list.hosting.as_deref().filter(|_| !read) {
@@ -11822,32 +11852,46 @@ pub(crate) mod tests {
         device_public: String,
         gateway: tokio::io::DuplexStream,
     ) -> tokio::task::JoinHandle<()> {
-        use crate::remote::attach_crypto::WebSocketByteStream;
-        use crate::remote::session_transport::{
-            establish_session, proxy_secure_to_gateway, SessionTransport,
-        };
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
         tokio::spawn(async move {
-            let (ws, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
-                .await
-                .expect("daemon data half");
-            let expected = STANDARD.decode(&device_public).expect("device key");
-            let transport = establish_session(
-                WebSocketByteStream::new(ws),
-                true,
-                Some(&machine),
-                machine_id,
-                &session,
-                "7",
-                move |key: &[u8; 32]| key.as_slice() == expected.as_slice(),
-            )
-            .await
-            .expect("attached session");
-            let SessionTransport::Attached { secure, .. } = transport else {
-                panic!("expected an attached transport");
-            };
-            let _ = proxy_secure_to_gateway(secure, gateway).await;
+            let secure = accept_e2e_session(base, session, machine_id, machine, device_public);
+            let secure = secure.await;
+            let _ =
+                crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await;
         })
+    }
+
+    /// The daemon's side of the attach handshake of `session`, over the relay's data route.
+    async fn accept_e2e_session(
+        base: String,
+        session: String,
+        machine_id: &'static str,
+        machine: crate::remote::attach_identity::AttachIdentity,
+        device_public: String,
+    ) -> crate::remote::attach_crypto::SecureStream<
+        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    > {
+        use crate::remote::attach_crypto::WebSocketByteStream;
+        use crate::remote::session_transport::{establish_session, SessionTransport};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let (ws, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
+            .await
+            .expect("daemon data half");
+        let expected = STANDARD.decode(&device_public).expect("device key");
+        let transport = establish_session(
+            WebSocketByteStream::new(ws),
+            true,
+            Some(&machine),
+            machine_id,
+            &session,
+            "7",
+            move |key: &[u8; 32]| key.as_slice() == expected.as_slice(),
+        )
+        .await
+        .expect("attached session");
+        let SessionTransport::Attached { secure, .. } = transport else {
+            panic!("expected an attached transport");
+        };
+        secure
     }
 
     fn http_response_complete(raw: &[u8]) -> bool {
@@ -11865,6 +11909,134 @@ pub(crate) mod tests {
             })
             .unwrap_or(0);
         raw.len() >= split + 4 + length
+    }
+
+    #[tokio::test]
+    async fn a_chat_turn_of_the_largest_size_crosses_the_relay_multiplexed() {
+        send_largest_chat_turn(true).await;
+    }
+
+    /// The tunnel of one request, which stands in for the shared stream when that is unavailable.
+    #[tokio::test]
+    async fn a_chat_turn_of_the_largest_size_crosses_the_relay_in_a_legacy_tunnel() {
+        send_largest_chat_turn(false).await;
+    }
+
+    /// Sends a supervisor chat turn of the largest size through a real relay inside the end-to-end
+    /// session, with the code a paired client sends it with, and has the holder's real route
+    /// answer it.
+    async fn send_largest_chat_turn(multiplexed: bool) {
+        use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+        const MACHINE: &str = "e2e-machine";
+        const RELAY_TOKEN: &str = "e2e-device-token";
+
+        let root = tempfile::tempdir().unwrap();
+        let holder = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let auth = &holder.remote_state().auth_manager;
+        auth.register_account_machine_capability(
+            "peer-grant",
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            None,
+            Some("standby".to_owned()),
+        )
+        .unwrap();
+        let (bearer, _) = auth
+            .exchange_pairing_code_with_installation("peer-grant", "standby", Some("standby"))
+            .unwrap();
+        crate::hub_runtime::chat_dispatch::use_test_stores(Some((
+            ferryx_hub::storage::memory().await.unwrap(),
+            ferryx_hub::sync::MemoryStore::in_memory().await.unwrap(),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = listener.local_addr().unwrap();
+        let router = crate::remote::server::create_remote_router(holder.remote_state().clone());
+        let gateway = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let http = base.replace("ws://", "http://");
+        let (_generation, mut notices, _grants) = state.register_control_channel(MACHINE.into());
+        state.register_device_token(MACHINE, RELAY_TOKEN);
+        let machine = e2e_attach_identity();
+        let client_dir = tempfile::tempdir().unwrap();
+        let device_public = crate::remote::attach_client::load_or_generate_client_attach_identity(
+            client_dir.path(),
+        )
+        .unwrap()
+        .public_key;
+        let op = |binding: &str| {
+            serde_json::json!({"op": "listThreads", "query": {"projectBinding": binding}})
+                .to_string()
+        };
+        let limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+        let body = op(&"x".repeat(limit - op("").len()));
+        assert_eq!(body.len(), limit);
+        let headers = [
+            ("Authorization", format!("Bearer {bearer}")),
+            ("Content-Type", "application/json".to_owned()),
+        ];
+
+        let allocated = allocate_e2e(&http, RELAY_TOKEN, MACHINE).await;
+        notices.recv().await.expect("control notice");
+        let accepted = accept_e2e_session(
+            base.clone(),
+            allocated.session_id.clone(),
+            MACHINE,
+            machine.clone(),
+            device_public.clone(),
+        );
+        let daemon = tokio::spawn(async move {
+            let connect = move || tokio::net::TcpStream::connect(gateway_addr);
+            crate::remote::session_transport::serve_secure_gateway(accepted.await, connect).await
+        });
+        let secure = crate::paired_host::attach::attach_relay_session(
+            &base,
+            &allocated.session_id,
+            MACHINE,
+            &machine.public_key,
+            "7",
+            client_dir.path(),
+        )
+        .await
+        .expect("client attach handshake");
+        let (method, path) = ("POST", "/api/v1/supervisor/peer/chat");
+        let sent = Some(body.as_bytes());
+        let answered = timeout(Duration::from_secs(300), async {
+            if multiplexed {
+                let mux = crate::paired_host::relay_mux::handshake_stream(secure)
+                    .await
+                    .unwrap_or_else(|error| panic!("{error:?}"));
+                let mut stream = mux.open_stream().unwrap();
+                crate::paired_host::secure_http::mux_http_request(
+                    &mut stream,
+                    method,
+                    path,
+                    &headers,
+                    sent,
+                    64 * 1024,
+                )
+                .await
+            } else {
+                crate::paired_host::secure_http::SecureHttpSession::over(secure)
+                    .request(method, path, &headers, sent, 64 * 1024)
+                    .await
+                    .map(|(response, _)| response)
+            }
+        })
+        .await
+        .expect("the turn is answered in time")
+        .unwrap_or_else(|(error, _)| panic!("multiplexed {multiplexed}: {}", error.code));
+        daemon.abort();
+        let answer = String::from_utf8_lossy(&answered.body);
+        assert_eq!(answered.status, 200, "multiplexed {multiplexed}: {answer}");
+        assert_eq!(answer, r#"{"threads":[]}"#, "multiplexed {multiplexed}");
+        crate::hub_runtime::chat_dispatch::use_test_stores(None);
+        gateway.abort();
+        server.abort();
     }
 
     #[tokio::test]
@@ -19196,6 +19368,11 @@ pub(crate) mod tests {
             "lease contacts are per bot"
         );
         assert_eq!(
+            office.account_lease_machines,
+            Some(vec!["owned-machine".into(), "second-machine".into()]),
+            "the protocol is spoken by the machine, whichever bot it runs"
+        );
+        assert_eq!(
             bot_lease_row(&account, &work).unwrap().holder_machine_id,
             "second-machine"
         );
@@ -19297,6 +19474,11 @@ pub(crate) mod tests {
             query.lease_capable_machines,
             Some(vec!["owned-machine".into()]),
             "the lookup did not add second-machine"
+        );
+        assert_eq!(
+            query.account_lease_machines,
+            Some(vec!["owned-machine".into(), "second-machine".into()]),
+            "a machine that runs no bot still speaks the protocol"
         );
         // A machine of another account sees nothing of this bot.
         let foreign =

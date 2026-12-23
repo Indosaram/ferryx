@@ -14,7 +14,6 @@ use serde_json::Value;
 
 use super::holder_forward::{forward, HolderCall, HolderRoute};
 use super::holder_link::{self, Holder};
-use crate::daemon::client::DaemonClient;
 
 /// Runs one chat op on this machine's hub (holder or unleased only).
 #[async_trait]
@@ -60,11 +59,11 @@ impl HolderChannel for LinkHolderChannel {
                 "this machine holds the supervisor lease or runs unleased; there is no holder to send to",
             ));
         };
-        let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
+        let hosts = holder_link::chat_hosts();
         let route = HolderRoute {
             link: &holder_link::LINK,
             holder: &holder,
-            hosts: &hosts,
+            hosts: hosts.as_ref(),
             account: &holder_link::AccountService,
         };
         forward(&route, call).await

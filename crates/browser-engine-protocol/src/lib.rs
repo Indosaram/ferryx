@@ -458,6 +458,13 @@ pub enum Command {
     Accelerators {
         chords: Vec<KeyChord>,
     },
+    /// Answers an [`Event::OsrContextMenu`] request with the chosen CEF command id, or `None` when
+    /// the menu was dismissed without selecting an item.
+    OsrContextMenuSelect {
+        tab: String,
+        request_id: u64,
+        command_id: Option<i32>,
+    },
 }
 
 /// What a page load needs the user to settle before it goes on.
@@ -787,6 +794,16 @@ pub enum Event {
     /// runs its own quit, which ends its engines. Only macOS engines, which are applications of
     /// their own, send it; an older Ferryx ignores the line.
     QuitRequested,
+    /// The off-screen page requested a context menu at page pixels (`x`, `y`). `payload_json` is a
+    /// JSON array of menu entries matching the native popup schema; Ferryx answers with
+    /// [`Command::OsrContextMenuSelect`].
+    OsrContextMenu {
+        tab: String,
+        request_id: u64,
+        x: i32,
+        y: i32,
+        payload_json: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1316,6 +1333,14 @@ impl Command {
                 }
                 line
             }
+            Self::OsrContextMenuSelect {
+                tab,
+                request_id,
+                command_id,
+            } => match command_id {
+                Some(id) => format!("osr-context-menu-select {tab} {request_id} {id}"),
+                None => format!("osr-context-menu-select {tab} {request_id} cancel"),
+            },
         }
     }
 
@@ -1643,6 +1668,20 @@ impl Command {
                     .map(KeyChord::parse)
                     .collect::<Option<Vec<_>>>()?,
             }),
+            "osr-context-menu-select" => {
+                let (parts, tail) = fields(rest, 3)?;
+                tail.is_empty().then_some(())?;
+                let command_id = if parts[2] == "cancel" {
+                    None
+                } else {
+                    Some(parts[2].parse().ok()?)
+                };
+                Some(Self::OsrContextMenuSelect {
+                    tab: parts[0].to_string(),
+                    request_id: parts[1].parse().ok()?,
+                    command_id,
+                })
+            }
             _ => None,
         }
     }
@@ -1848,6 +1887,16 @@ impl Event {
             Self::Accelerator { tab, chord } => format!("accelerator {tab} {}", chord.token()),
             Self::Focused { tab } => format!("focused {tab}"),
             Self::QuitRequested => "quit-requested".to_string(),
+            Self::OsrContextMenu {
+                tab,
+                request_id,
+                x,
+                y,
+                payload_json,
+            } => format!(
+                "osr-context-menu {tab} {request_id} {x} {y} {}",
+                exact_field(payload_json)
+            ),
         };
         format!("{EVENT_PREFIX}{body}")
     }
@@ -2158,9 +2207,32 @@ impl Event {
                 })
             }
             "quit-requested" => rest.is_empty().then_some(Self::QuitRequested),
+            "osr-context-menu" => {
+                let (parts, tail) = fields(rest, 5)?;
+                tail.is_empty().then_some(())?;
+                if parts[4].len() > MAX_OSR_CONTEXT_MENU_WIRE_BYTES {
+                    return None;
+                }
+                Some(Self::OsrContextMenu {
+                    tab: parts[0].to_string(),
+                    request_id: parts[1].parse().ok()?,
+                    x: parts[2].parse().ok()?,
+                    y: parts[3].parse().ok()?,
+                    payload_json: parse_exact_field(parts[4])?,
+                })
+            }
             _ => None,
         }
     }
+}
+
+/// Maximum encoded wire bytes allowed for an `osr-context-menu` payload field.
+pub const MAX_OSR_CONTEXT_MENU_WIRE_BYTES: usize = 128 * 1024;
+
+/// Returns `true` when `payload_json` fits within [`MAX_OSR_CONTEXT_MENU_WIRE_BYTES`] after wire
+/// encoding so the engine can cancel oversized menus instead of orphaning CEF callbacks.
+pub fn osr_context_menu_fits(payload_json: &str) -> bool {
+    exact_field(payload_json).len() <= MAX_OSR_CONTEXT_MENU_WIRE_BYTES
 }
 
 #[cfg(test)]
@@ -3105,7 +3177,7 @@ mod tests {
                 focused: true,
             },
             Command::OsrFocus {
-                tab,
+                tab: tab.clone(),
                 focused: false,
             },
             Command::Accelerators { chords: Vec::new() },
@@ -3114,6 +3186,16 @@ mod tests {
                     KeyChord::new(0x48, MODIFIER_COMMAND | MODIFIER_SHIFT),
                     KeyChord::new(0x4C, MODIFIER_CONTROL | MODIFIER_SHIFT),
                 ],
+            },
+            Command::OsrContextMenuSelect {
+                tab: tab.clone(),
+                request_id: 42,
+                command_id: Some(110),
+            },
+            Command::OsrContextMenuSelect {
+                tab,
+                request_id: 43,
+                command_id: None,
             },
         ];
         for command in commands {
@@ -3139,6 +3221,9 @@ mod tests {
             "osr-ime t finish now",
             "osr-ime t abort",
             "osr-focus t 2",
+            "osr-context-menu-select t 1",
+            "osr-context-menu-select t bad cancel",
+            "osr-context-menu-select t 1 not-an-int",
         ] {
             assert_eq!(Command::parse(line), None, "{line:?}");
         }
@@ -3208,8 +3293,16 @@ mod tests {
                 },
             },
             Event::Accelerator {
-                tab,
+                tab: tab.clone(),
                 chord: KeyChord::new(0x45, MODIFIER_COMMAND | MODIFIER_SHIFT),
+            },
+            Event::OsrContextMenu {
+                tab,
+                request_id: 9,
+                x: 120,
+                y: 240,
+                payload_json: r#"[{"kind":"item","id":"110","label":"Copy Image","enabled":true}]"#
+                    .into(),
             },
         ];
         for event in events {
@@ -3228,8 +3321,16 @@ mod tests {
             "@ferryx osr-frame t 1 0 - extra",
             "@ferryx osr-cursor t url(evil)",
             "@ferryx osr-caret t 1 2 3",
+            "@ferryx osr-context-menu t 1 10 20",
+            "@ferryx osr-context-menu t bad 10 20 []",
+            "@ferryx osr-context-menu t 1 10 20 %ZZ",
         ] {
             assert_eq!(Event::parse(line), None, "{line:?}");
         }
+        let huge = format!(
+            "@ferryx osr-context-menu t 1 10 20 {}",
+            "a".repeat(128 * 1024 + 1)
+        );
+        assert_eq!(Event::parse(&huge), None);
     }
 }

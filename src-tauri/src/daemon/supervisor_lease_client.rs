@@ -530,8 +530,11 @@ struct StateInner {
 /// The relay's view of which account machines speak the lease protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeasePeers {
-    /// Relay machine ids, this machine included.
+    /// Relay machine ids that asked for this bot's lease, this machine included.
     pub capable: Vec<String>,
+    /// Relay machine ids that speak the protocol, whichever bot they run, this machine included.
+    /// `None` from a relay that tells them apart only per bot.
+    pub speaking: Option<Vec<String>>,
     pub account_machine_count: Option<u32>,
 }
 
@@ -957,6 +960,7 @@ impl SupervisorLeaseState {
         if let Some(capable) = &ack.lease_capable_machines {
             *self.inner.lease_peers.lock() = Some(LeasePeers {
                 capable: capable.clone(),
+                speaking: ack.account_lease_machines.clone(),
                 account_machine_count: ack.account_machine_count,
             });
         }
@@ -2366,6 +2370,7 @@ mod tests {
                     account_machine_count: Some(2),
                     reason_code: None,
                     lease_capable_machines: None,
+                    account_lease_machines: None,
                     released: None,
                     no_holder: None,
                 });
@@ -2407,6 +2412,7 @@ mod tests {
                 account_machine_count: Some(2),
                 reason_code,
                 lease_capable_machines: None,
+                account_lease_machines: None,
                 released: None,
                 no_holder: None,
             })
@@ -3004,6 +3010,7 @@ mod tests {
             account_machine_count: Some(2),
             reason_code: None,
             lease_capable_machines: None,
+            account_lease_machines: None,
             released: None,
             no_holder: None,
         };
@@ -3071,6 +3078,7 @@ mod tests {
             account_machine_count: Some(2),
             reason_code: None,
             lease_capable_machines: None,
+            account_lease_machines: None,
             released: None,
             no_holder: None,
         };
@@ -3114,6 +3122,7 @@ mod tests {
             account_machine_count: Some(3),
             reason_code: None,
             lease_capable_machines: capable,
+            account_lease_machines: None,
             released: None,
             no_holder: None,
         };
@@ -3122,6 +3131,7 @@ mod tests {
             .note_lease_peers(&ack(Some(vec!["mach-a".into()])));
         let expected = LeasePeers {
             capable: vec!["mach-a".into()],
+            speaking: None,
             account_machine_count: Some(3),
         };
         assert_eq!(handle.state().lease_peers(), Some(expected.clone()));
@@ -3663,6 +3673,7 @@ mod tests {
             account_machine_count: Some(2),
             reason_code: None,
             lease_capable_machines: None,
+            account_lease_machines: None,
             released: None,
             no_holder: None,
         }
@@ -4496,6 +4507,7 @@ mod tests {
                         account_machine_count: Some(2),
                         reason_code: reason.map(str::to_owned),
                         lease_capable_machines: self.capable.lock().clone(),
+                        account_lease_machines: None,
                         released: row
                             .and_then(|row| lease::release_report(row, epoch, now))
                             .map(

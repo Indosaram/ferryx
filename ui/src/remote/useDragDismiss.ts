@@ -187,16 +187,37 @@ export function useDragDismiss({
     }
     const panel = panelRef.current;
     const backdrop = backdropRef?.current;
+    let appliedTransform: string | null = null;
+    let appliedTransition: string | null = null;
     if (panel) {
       setImportant(panel, "transition", `transform ${DRAG_SETTLE_MS}ms ${DRAG_EASE}`);
       setImportant(panel, "transform", "translate3d(0, 0, 0)");
+      appliedTransform = panel.style.transform;
+      appliedTransition = panel.style.transition;
     }
     if (backdrop) {
       setImportant(backdrop, "transition", `opacity ${DRAG_SETTLE_MS}ms ${DRAG_EASE}`);
       setImportant(backdrop, "opacity", "1");
     }
     clearTimer();
-    timerRef.current = setTimeout(reset, DRAG_SETTLE_MS);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      // Only remove panel styles if no other gesture (e.g. useEdgeSwipeBack) took over the
+      // panel transform while settleBack was in flight.
+      const currentPanel = panelRef.current;
+      if (currentPanel && appliedTransform !== null && currentPanel.style.transform === appliedTransform) {
+        currentPanel.style.removeProperty("transform");
+        if (appliedTransition !== null && currentPanel.style.transition === appliedTransition) {
+          currentPanel.style.removeProperty("transition");
+        }
+        currentPanel.style.removeProperty("pointer-events");
+      }
+      const currentBackdrop = backdropRef?.current;
+      if (currentBackdrop) {
+        currentBackdrop.style.removeProperty("opacity");
+        currentBackdrop.style.removeProperty("transition");
+      }
+    }, DRAG_SETTLE_MS);
   };
 
   const dismiss = () => {

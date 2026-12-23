@@ -18,6 +18,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Cpu,
   FolderGit2,
   Info,
   Laptop,
@@ -47,6 +48,7 @@ import {
   groupSessionsByWorktree,
   placementMetrics,
   resourceHosts,
+  sortProcesses,
   unavailableLabel,
   usageRatio,
   type CloudPoolLease,
@@ -54,6 +56,7 @@ import {
   type MemoryPressureLevel,
   type PairedResourceResult,
   type PlacementMetrics,
+  type ProcessResourceUsage,
   type ResourceHistory,
   type ResourceSort,
   type SessionResourceUsage,
@@ -67,6 +70,7 @@ import {
 } from "../lib/agentAccounts";
 import { closeTerminal } from "../lib/tauri";
 import { listSshHosts, type SshHost } from "../lib/sshHosts";
+import { isTailscaleProvisioned, useTailscaleTargetsByHost } from "../lib/tailscaleDiscovery";
 import { groupMachines, type MachineGroup } from "../lib/machineGroups";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";
@@ -589,11 +593,24 @@ const MachineSection = memo(function MachineSection({
 }) {
   const isCollapsed = collapsed.has(machineKey);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [expandedSessions, setExpandedSessions] = useState<ReadonlySet<string>>(() => new Set());
   const historyId = useId();
   const groups = useMemo(
     () => (snapshot ? groupSessionsByWorktree(snapshot.sessions, sort) : []),
     [snapshot, sort],
   );
+  const topProcesses = useMemo(
+    () => (snapshot?.topProcesses?.length ? sortProcesses(snapshot.topProcesses, sort) : []),
+    [snapshot, sort],
+  );
+  const toggleSessionProcesses = useCallback((sessionId: string) => {
+    setExpandedSessions((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  }, []);
   const note = snapshot ? unavailableLabel(snapshot.unavailable) : null;
   const HardwareIcon = origin === "local" ? Laptop : Server;
   const memRatio = snapshot ? usageRatio(snapshot.memoryUsedBytes, snapshot.memoryTotalBytes) : null;
@@ -772,142 +789,283 @@ const MachineSection = memo(function MachineSection({
               {placement ? <PlacementStrip placement={placement} diskFreeBytes={snapshot.diskFreeBytes} /> : null}
               {accountSwitches}
 
-              <div className="bg-background/65" data-testid="resource-sessions-region">
-                <div className="flex items-center gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5">
-                  <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                  <h3 className="shrink-0 whitespace-nowrap text-[11px] font-semibold text-foreground">
-                    Sessions ({snapshot.sessions.length})
-                  </h3>
-                  {snapshot.processCount !== null ? (
-                    <span className="min-w-0 truncate text-[11px] tabular-nums text-muted-foreground">
-                      · {snapshot.processCount} processes on this host
-                    </span>
-                  ) : null}
-                  {groups.length > 0 ? (
-                    <>
-                      <span className={cn(CPU_COL, "ml-auto text-[10px] font-medium uppercase tracking-wider text-muted-foreground")}>
-                        CPU
+              {origin === "ssh" && groups.length === 0 && topProcesses.length > 0 ? null : (
+                <div className="bg-background/65" data-testid="resource-sessions-region">
+                  <div className="flex items-center gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5">
+                    <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                    <h3 className="shrink-0 whitespace-nowrap text-[11px] font-semibold text-foreground">
+                      Sessions ({snapshot.sessions.length})
+                    </h3>
+                    {snapshot.processCount !== null ? (
+                      <span className="min-w-0 truncate text-[11px] tabular-nums text-muted-foreground">
+                        · {snapshot.processCount} processes on this host
                       </span>
-                      <span className={cn(MEM_COL, "text-[10px] font-medium uppercase tracking-wider text-muted-foreground")}>
-                        Memory
-                      </span>
-                      <span className={ACTION_COL} aria-hidden="true" />
-                    </>
-                  ) : null}
-                </div>
-
-                {groups.length === 0 ? (
-                  <p className="px-4 py-3 text-xs text-muted-foreground">
-                    No terminal sessions are running on this machine.
-                  </p>
-                ) : (
-                  <div className="py-1">
-                    {groups.map((group) => {
-                      const groupKey = `${machineKey}\u0000${group.key}`;
-                      const groupCollapsed = collapsed.has(groupKey);
-                      return (
-                        <div
-                          key={group.key}
-                          className="border-t border-border/50 first:border-t-0"
-                          data-testid="resource-worktree-group"
-                          data-resource-level="worktree"
-                        >
-                          <div className="flex items-center gap-2 px-4 py-1.5 transition-colors hover:bg-surface-hover/35">
-                            <button
-                              type="button"
-                              onClick={() => onToggle(groupKey)}
-                              aria-expanded={!groupCollapsed}
-                              aria-label={`${groupCollapsed ? "Expand" : "Collapse"} ${group.label}`}
-                              className="flex min-h-6 min-w-0 flex-1 items-center gap-1.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                            >
-                              {groupCollapsed ? (
-                                <ChevronRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                              ) : (
-                                <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                              )}
-                              <FolderGit2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                              <span
-                                className="truncate text-xs font-medium text-foreground"
-                                title={group.key || undefined}
-                              >
-                                {group.label}
-                              </span>
-                              <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                                · {group.sessions.length}
-                              </span>
-                            </button>
-                            <span className={cn(CPU_COL, "text-xs font-medium tabular-nums text-foreground")}>
-                              {formatCpu(group.cpuPercent)}
-                            </span>
-                            <span className={cn(MEM_COL, "text-xs font-medium tabular-nums text-foreground")}>
-                              {formatBytes(group.residentBytes)}
-                            </span>
-                            <span className={ACTION_COL} aria-hidden="true" />
-                          </div>
-
-                          {groupCollapsed ? null : (
-                            <div className="mb-1.5 ml-[23px] space-y-0.5 border-l border-border/75 pl-2.5 pr-4">
-                              {group.sessions.map((session) => (
-                                <div
-                                  key={session.sessionId}
-                                  className="group/session flex min-h-7 items-center gap-2 rounded-md pl-2 transition-colors hover:bg-surface-hover/45"
-                                  data-testid="resource-session-row"
-                                  data-resource-level="session"
-                                >
-                                  <Terminal aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/70" />
-                                  <span
-                                    className="flex min-w-0 flex-1 flex-col overflow-hidden sm:flex-row sm:items-baseline sm:gap-2"
-                                    title={session.sessionId}
-                                  >
-                                    <span className="truncate font-mono text-[11px] leading-tight text-foreground/85">
-                                      {session.sessionId}
-                                    </span>
-                                    <span className="truncate text-[10.5px] leading-tight tabular-nums text-muted-foreground sm:shrink-0">
-                                      pid {session.pid ?? "—"} · {session.processCount ?? "—"} procs
-                                    </span>
-                                  </span>
-                                  <span
-                                    className={cn(
-                                      CPU_COL,
-                                      "text-[11px] tabular-nums",
-                                      session.cpuPercent !== null && session.cpuPercent >= 10
-                                        ? "font-medium text-foreground"
-                                        : "text-muted-foreground",
-                                    )}
-                                  >
-                                    {formatCpu(session.cpuPercent)}
-                                  </span>
-                                  <span className={cn(MEM_COL, "text-[11px] tabular-nums text-muted-foreground")}>
-                                    {formatBytes(session.residentBytes)}
-                                  </span>
-                                  <span className={ACTION_COL}>
-                                    {onKill ? (
-                                      <IconButton
-                                        label={`Kill session ${session.sessionId}`}
-                                        size="sm"
-                                        className="size-6 opacity-0 hover:text-destructive focus-visible:opacity-100 group-hover/session:opacity-100"
-                                        onClick={() => onKill(session)}
-                                      >
-                                        <X className="size-3" />
-                                      </IconButton>
-                                    ) : null}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
+                    ) : null}
+                    {groups.length > 0 ? (
+                      <>
+                        <span className={cn(CPU_COL, "ml-auto text-[10px] font-medium uppercase tracking-wider text-muted-foreground")}>
+                          CPU
+                        </span>
+                        <span className={cn(MEM_COL, "text-[10px] font-medium uppercase tracking-wider text-muted-foreground")}>
+                          Memory
+                        </span>
+                        <span className={ACTION_COL} aria-hidden="true" />
+                      </>
+                    ) : null}
                   </div>
-                )}
 
-                {note ? (
-                  <p className="border-t border-border/50 px-4 py-2 text-[10.5px] text-muted-foreground">
-                    {note}
-                  </p>
-                ) : null}
-              </div>
+                  {groups.length === 0 ? (
+                    <p className="px-4 py-3 text-xs text-muted-foreground">
+                      No terminal sessions are running on this machine.
+                    </p>
+                  ) : (
+                    <div className="py-1">
+                      {groups.map((group) => {
+                        const groupKey = `${machineKey}\u0000${group.key}`;
+                        const groupCollapsed = collapsed.has(groupKey);
+                        return (
+                          <div
+                            key={group.key}
+                            className="border-t border-border/50 first:border-t-0"
+                            data-testid="resource-worktree-group"
+                            data-resource-level="worktree"
+                          >
+                            <div className="flex items-center gap-2 px-4 py-1.5 transition-colors hover:bg-surface-hover/35">
+                              <button
+                                type="button"
+                                onClick={() => onToggle(groupKey)}
+                                aria-expanded={!groupCollapsed}
+                                aria-label={`${groupCollapsed ? "Expand" : "Collapse"} ${group.label}`}
+                                className="flex min-h-6 min-w-0 flex-1 items-center gap-1.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              >
+                                {groupCollapsed ? (
+                                  <ChevronRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+                                ) : (
+                                  <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+                                )}
+                                <FolderGit2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                                <span
+                                  className="truncate text-xs font-medium text-foreground"
+                                  title={group.key || undefined}
+                                >
+                                  {group.label}
+                                </span>
+                                <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+                                  · {group.sessions.length}
+                                </span>
+                              </button>
+                              <span className={cn(CPU_COL, "text-xs font-medium tabular-nums text-foreground")}>
+                                {formatCpu(group.cpuPercent)}
+                              </span>
+                              <span className={cn(MEM_COL, "text-xs font-medium tabular-nums text-foreground")}>
+                                {formatBytes(group.residentBytes)}
+                              </span>
+                              <span className={ACTION_COL} aria-hidden="true" />
+                            </div>
+
+                            {groupCollapsed ? null : (
+                              <div className="mb-1.5 ml-[23px] space-y-0.5 border-l border-border/75 pl-2.5 pr-4">
+                                {group.sessions.map((session) => {
+                                  const processLabel = session.processName ? displaySafeText(session.processName) : "";
+                                  const sessionProcs: ProcessResourceUsage[] = session.processes?.length
+                                    ? sortProcesses(session.processes, sort)
+                                    : [];
+                                  const hasProcs = sessionProcs.length > 0;
+                                  const procsExpanded = hasProcs && expandedSessions.has(session.sessionId);
+                                  const otherNames = processLabel
+                                    ? sessionProcs
+                                        .map((proc) => displaySafeText(proc.name))
+                                        .filter((name, index, arr) => name && name !== processLabel && arr.indexOf(name) === index)
+                                        .slice(0, 2)
+                                    : [];
+                                  return (
+                                    <div key={session.sessionId}>
+                                      <div
+                                        className="group/session flex min-h-7 items-center gap-2 rounded-md pl-2 transition-colors hover:bg-surface-hover/45"
+                                        data-testid="resource-session-row"
+                                        data-resource-level="session"
+                                      >
+                                        {hasProcs ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => toggleSessionProcesses(session.sessionId)}
+                                            aria-expanded={procsExpanded}
+                                            aria-label={`${procsExpanded ? "Hide" : "Show"} processes for ${processLabel || session.sessionId}`}
+                                            className="-ml-1 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-surface-hover/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                          >
+                                            {procsExpanded ? (
+                                              <ChevronDown aria-hidden="true" className="size-3" />
+                                            ) : (
+                                              <ChevronRight aria-hidden="true" className="size-3" />
+                                            )}
+                                          </button>
+                                        ) : (
+                                          <Terminal aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/70" />
+                                        )}
+                                        <span
+                                          className="flex min-w-0 flex-1 flex-col overflow-hidden sm:flex-row sm:items-baseline sm:gap-2"
+                                          title={
+                                            processLabel
+                                              ? `${processLabel} (${session.sessionId})`
+                                              : session.sessionId
+                                          }
+                                        >
+                                          {processLabel ? (
+                                            <span
+                                              className="truncate text-xs font-medium leading-tight text-foreground"
+                                              data-testid="resource-session-process-name"
+                                            >
+                                              {processLabel}
+                                              {otherNames.length > 0 ? (
+                                                <span className="font-normal text-muted-foreground">
+                                                  {" "}
+                                                  + {otherNames.join(", ")}
+                                                </span>
+                                              ) : null}
+                                            </span>
+                                          ) : (
+                                            <span className="truncate font-mono text-[11px] leading-tight text-foreground/85">
+                                              {session.sessionId}
+                                            </span>
+                                          )}
+                                          <span className="truncate text-[10.5px] leading-tight tabular-nums text-muted-foreground sm:shrink-0">
+                                            pid {session.pid ?? "—"} · {session.processCount ?? "—"} procs
+                                            {processLabel ? (
+                                              <span className="font-mono"> · {session.sessionId}</span>
+                                            ) : null}
+                                          </span>
+                                        </span>
+                                        <span
+                                          className={cn(
+                                            CPU_COL,
+                                            "text-[11px] tabular-nums",
+                                            session.cpuPercent !== null && session.cpuPercent >= 10
+                                              ? "font-medium text-foreground"
+                                              : "text-muted-foreground",
+                                          )}
+                                        >
+                                          {formatCpu(session.cpuPercent)}
+                                        </span>
+                                        <span className={cn(MEM_COL, "text-[11px] tabular-nums text-muted-foreground")}>
+                                          {formatBytes(session.residentBytes)}
+                                        </span>
+                                        <span className={ACTION_COL}>
+                                          {onKill ? (
+                                            <IconButton
+                                              label={`Kill session ${session.sessionId}`}
+                                              size="sm"
+                                              className="size-6 opacity-0 hover:text-destructive focus-visible:opacity-100 group-hover/session:opacity-100"
+                                              onClick={() => onKill(session)}
+                                            >
+                                              <X className="size-3" />
+                                            </IconButton>
+                                          ) : null}
+                                        </span>
+                                      </div>
+
+                                      {procsExpanded ? (
+                                        <div
+                                          className="mb-1 ml-4 space-y-0.5 border-l border-border/60 pl-2.5"
+                                          data-testid="resource-session-processes"
+                                        >
+                                          {sessionProcs.map((proc) => (
+                                            <div
+                                              key={proc.pid}
+                                              data-testid="resource-session-process"
+                                              className="flex min-h-6 items-center gap-2 rounded-sm px-1.5 text-[11px]"
+                                            >
+                                              <span className="min-w-0 flex-1 truncate font-medium text-foreground/90">
+                                                {displaySafeText(proc.name)}
+                                              </span>
+                                              <span className="shrink-0 text-[10.5px] tabular-nums text-muted-foreground">
+                                                pid {proc.pid}
+                                              </span>
+                                              <span className={cn(CPU_COL, "text-[10.5px] tabular-nums text-muted-foreground")}>
+                                                {formatCpu(proc.cpuPercent ?? null)}
+                                              </span>
+                                              <span className={cn(MEM_COL, "text-[10.5px] tabular-nums text-muted-foreground")}>
+                                                {formatBytes(proc.residentBytes ?? null)}
+                                              </span>
+                                              <span className={ACTION_COL} aria-hidden="true" />
+                                            </div>
+                                          ))}
+                                        </div>
+                                      ) : null}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {topProcesses.length > 0 ? (
+                <div
+                  className="border-t border-border/60 bg-background/65"
+                  data-testid="resource-top-processes"
+                >
+                  <div className="flex items-center gap-2 border-b border-border/60 bg-muted/20 px-4 py-1.5">
+                    <Cpu aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                    <h3 className="shrink-0 whitespace-nowrap text-[11px] font-semibold text-foreground">
+                      Top processes ({topProcesses.length})
+                    </h3>
+                    {origin === "ssh" && snapshot.processCount !== null ? (
+                      <span className="min-w-0 truncate text-[11px] tabular-nums text-muted-foreground">
+                        · {snapshot.processCount} processes on this host
+                      </span>
+                    ) : null}
+                    <span className={cn(CPU_COL, "ml-auto text-[10px] font-medium uppercase tracking-wider text-muted-foreground")}>
+                      CPU
+                    </span>
+                    <span className={cn(MEM_COL, "text-[10px] font-medium uppercase tracking-wider text-muted-foreground")}>
+                      Memory
+                    </span>
+                    <span className={ACTION_COL} aria-hidden="true" />
+                  </div>
+                  <div className="divide-y divide-border/40 px-4 py-1">
+                    {topProcesses.map((proc) => (
+                      <div
+                        key={proc.pid}
+                        data-testid="resource-top-process-row"
+                        className="flex min-h-7 items-center gap-2 text-[11px]"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-medium text-foreground/90">
+                          {displaySafeText(proc.name)}
+                        </span>
+                        <span className="shrink-0 text-[10.5px] tabular-nums text-muted-foreground">
+                          pid {proc.pid}
+                        </span>
+                        <span
+                          className={cn(
+                            CPU_COL,
+                            "text-[11px] tabular-nums",
+                            proc.cpuPercent !== null && proc.cpuPercent !== undefined && proc.cpuPercent >= 10
+                              ? "font-medium text-foreground"
+                              : "text-muted-foreground",
+                          )}
+                        >
+                          {formatCpu(proc.cpuPercent ?? null)}
+                        </span>
+                        <span className={cn(MEM_COL, "text-[11px] tabular-nums text-muted-foreground")}>
+                          {formatBytes(proc.residentBytes ?? null)}
+                        </span>
+                        <span className={ACTION_COL} aria-hidden="true" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {note ? (
+                <p className="border-t border-border/50 bg-background/65 px-4 py-2 text-[10.5px] text-muted-foreground">
+                  {note}
+                </p>
+              ) : null}
             </>
           ) : null}
         </div>
@@ -978,17 +1136,71 @@ export function SystemResourcesDialog({
   }, [closing, onClose]);
 
   const hostMap = useSyncExternalStore(remoteHostStore.subscribe, () => remoteHostStore.getState().hosts);
+  const tailscaleTargets = useTailscaleTargetsByHost();
   const hosts = resourceHosts(hostMap);
   // `resourceHosts` returns a fresh array every render, so group keys are derived by value: a memo
   // on the array identity would rebuild every render and re-arm the sampling effects forever.
-  // Generation is part of the paired key: a re-paired host must not keep its predecessor's samples.
-  // Online is too: it decides staleness, so a machine coming back must leave the Offline section and
-  // be sampled, and one going away must stop being dialed.
+  // Include displayName, sshHostId, and publishedOrigins so newly learned links or origins merge
+  // duplicate SSH rows while the dialog stays open.
   const hostKey = hosts
-    .map((host) => `${host.hostId}\u0000${host.generation}\u0000${host.online ? 1 : 0}`)
+    .map((host) =>
+      [
+        host.hostId,
+        host.generation,
+        host.online ? 1 : 0,
+        host.displayName ?? host.name,
+        host.sshHostId ?? "",
+        (host.publishedOrigins ?? [])
+          .map((origin) => origin.origin)
+          .sort()
+          .join(","),
+      ].join("\u0000"),
+    )
     .join("\n");
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- the group inputs are keyed by value above.
-  const groups = useMemo(() => groupMachines(hosts, sshHosts, { nowMs: now() }), [hostKey, sshHosts, now]);
+  // Observed host addresses and hostnames from live resource samples let relay-mode paired hosts
+  // (whose publishedOrigins are empty) and this machine deduplicate SSH rows by IP/hostname.
+  const observedIdentityKey = [
+    `local:${(snapshot?.hostAddresses ?? []).join(",")}:${snapshot?.hostName ?? ""}`,
+    ...Object.entries(paired)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([hostId, result]) =>
+        result.status === "sampled"
+          ? `${hostId}:${(result.snapshot.hostAddresses ?? []).join(",")}:${result.snapshot.hostName ?? ""}`
+          : "",
+      )
+      .filter(Boolean),
+  ].join("\n");
+  const provisionedTailscaleKey = sshHosts
+    .filter((host) => host.source === "tailscale" && isTailscaleProvisioned(tailscaleTargets.get(host.id)))
+    .map((host) => host.id)
+    .sort()
+    .join("\n");
+  const groups = useMemo(() => {
+    const pairedAddressesByHostId = new Map<string, readonly string[]>();
+    const pairedHostNamesByHostId = new Map<string, string>();
+    for (const [hostId, result] of Object.entries(paired)) {
+      if (result.status !== "sampled") continue;
+      if (result.snapshot.hostAddresses?.length) {
+        pairedAddressesByHostId.set(hostId, result.snapshot.hostAddresses);
+      }
+      if (result.snapshot.hostName) {
+        pairedHostNamesByHostId.set(hostId, result.snapshot.hostName);
+      }
+    }
+    const provisionedTailscaleIds = new Set(
+      provisionedTailscaleKey ? provisionedTailscaleKey.split("\n") : [],
+    );
+    return groupMachines(hosts, sshHosts, {
+      nowMs: now(),
+      pairedAddressesByHostId: pairedAddressesByHostId.size > 0 ? pairedAddressesByHostId : undefined,
+      pairedHostNamesByHostId: pairedHostNamesByHostId.size > 0 ? pairedHostNamesByHostId : undefined,
+      localAddresses: snapshot?.hostAddresses,
+      localHostNames: snapshot?.hostName ? [snapshot.hostName] : undefined,
+      isUnprovisionedSsh: (host) =>
+        host.source === "tailscale" && !provisionedTailscaleIds.has(host.id),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- all group inputs are keyed by value above.
+  }, [hostKey, sshHosts, observedIdentityKey, provisionedTailscaleKey, now]);
   // A stale group is offline without a usable last-seen reading; sampling it would only redial a
   // dead address, so it renders collapsed under its own section and is never sampled.
   const activeGroups = useMemo(() => groups.filter((group) => !group.stale), [groups]);
@@ -1002,6 +1214,9 @@ export function SystemResourcesDialog({
     }
     return map;
   }, [activeGroups]);
+  // Value-based key of SSH-only alias ids so unrelated paired/local identity updates never reset
+  // or redial surviving SSH machines.
+  const sshSampleKey = [...sshSampleGroupByAliasId.keys()].sort().join("\n");
   // Only non-stale paired machines are dialed; a stale machine's address would just be retried
   // into a void. Keyed by value for the same reason as hostKey.
   const pairedSampleKey = activeGroups
@@ -1148,60 +1363,108 @@ export function SystemResourcesDialog({
     };
   }, []);
 
+  const sshPollersRef = useRef<
+    Map<string, { cancel: () => void; pause: () => void; resume: () => void }>
+  >(new Map());
+
   useEffect(() => {
-    if (sshSampleGroupByAliasId.size === 0) return;
-    let cancelled = false;
-    const timers = new Map<string, number>();
-    const inFlight = new Set<string>();
+    const desiredIds = new Set(sshSampleKey ? sshSampleKey.split("\n") : []);
+    const pollers = sshPollersRef.current;
     const isHidden = () => typeof document !== "undefined" && document.hidden;
-    const clearAll = () => {
-      timers.forEach((timer) => window.clearTimeout(timer));
-      timers.clear();
-    };
-    // Every SSH-only group samples once, through its first alias's connection.
-    const sample = async (host: Pick<SshHost, "id">) => {
-      if (cancelled || inFlight.has(host.id) || isHidden()) return;
-      inFlight.add(host.id);
-      try {
-        const result = await fetchSshResources(host);
-        if (cancelled) return;
-        setSshResults((prev) => ({ ...prev, [host.id]: result }));
-        if (result.status === "sampled") {
-          setHistory((prev) => ({ ...prev, [`${SSH_KEY_PREFIX}${host.id}`]: appendHistory(prev[`${SSH_KEY_PREFIX}${host.id}`], result.snapshot) }));
+
+    // Cancel pollers for SSH aliases that disappeared (e.g. merged into a paired/local machine).
+    for (const [aliasId, poller] of pollers) {
+      if (!desiredIds.has(aliasId)) {
+        poller.cancel();
+        pollers.delete(aliasId);
+      }
+    }
+
+    // Prune stale SSH results without wiping surviving SSH machines.
+    setSshResults((prev) => {
+      let changed = false;
+      const next: Record<string, PairedResourceResult> = {};
+      for (const [aliasId, result] of Object.entries(prev)) {
+        if (desiredIds.has(aliasId)) next[aliasId] = result;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+
+    // Start independent pollers only for newly added SSH-only groups.
+    for (const aliasId of desiredIds) {
+      if (pollers.has(aliasId)) continue;
+      let cancelled = false;
+      let inFlight = false;
+      let timer: number | undefined;
+      const clearTimer = () => {
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          timer = undefined;
         }
-      } finally {
-        inFlight.delete(host.id);
-      }
-      if (cancelled || isHidden()) return;
-      const existing = timers.get(host.id);
-      if (existing !== undefined) window.clearTimeout(existing);
-      timers.set(
-        host.id,
-        window.setTimeout(() => {
-          timers.delete(host.id);
-          void sample(host);
-        }, SSH_RESOURCE_SAMPLE_INTERVAL_MS),
-      );
-    };
-    const onVisibilityChange = () => {
-      if (cancelled) return;
-      if (isHidden()) {
-        clearAll();
-        return;
-      }
-      sshSampleGroupByAliasId.forEach((_group, aliasId) => {
-        if (!timers.has(aliasId) && !inFlight.has(aliasId)) void sample({ id: aliasId });
+      };
+      const sample = async () => {
+        if (cancelled || inFlight || isHidden()) return;
+        inFlight = true;
+        try {
+          const result = await fetchSshResources({ id: aliasId });
+          if (cancelled) return;
+          setSshResults((prev) => ({ ...prev, [aliasId]: result }));
+          if (result.status === "sampled") {
+            setHistory((prev) => ({
+              ...prev,
+              [`${SSH_KEY_PREFIX}${aliasId}`]: appendHistory(
+                prev[`${SSH_KEY_PREFIX}${aliasId}`],
+                result.snapshot,
+              ),
+            }));
+          }
+        } finally {
+          inFlight = false;
+        }
+        if (cancelled || isHidden()) return;
+        clearTimer();
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          void sample();
+        }, SSH_RESOURCE_SAMPLE_INTERVAL_MS);
+      };
+      pollers.set(aliasId, {
+        cancel: () => {
+          cancelled = true;
+          clearTimer();
+        },
+        pause: clearTimer,
+        resume: () => {
+          if (!cancelled && timer === undefined && !inFlight) void sample();
+        },
       });
+      if (!isHidden()) void sample();
+    }
+  }, [sshSampleKey]);
+
+  useEffect(() => {
+    const pollers = sshPollersRef.current;
+    const isHidden = () => typeof document !== "undefined" && document.hidden;
+    const onVisibilityChange = () => {
+      if (isHidden()) {
+        pollers.forEach((poller) => poller.pause());
+      } else {
+        pollers.forEach((poller) => poller.resume());
+      }
     };
-    if (!isHidden()) sshSampleGroupByAliasId.forEach((_group, aliasId) => void sample({ id: aliasId }));
-    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibilityChange);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
     return () => {
-      cancelled = true;
-      clearAll();
-      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      pollers.forEach((poller) => poller.cancel());
+      pollers.clear();
       setSshResults({});
     };
-  }, [sshSampleGroupByAliasId]);
+  }, []);
 
   const refreshAll = useCallback(() => {
     void refresh();
@@ -1740,7 +2003,13 @@ export function SystemResourcesDialog({
               aria-label="Kill session"
               className={floatingSurface("w-full max-w-sm rounded-xl p-4")}
             >
-              <h2 className="truncate text-sm font-semibold text-foreground">Kill {killTarget.sessionId}?</h2>
+              <h2 className="truncate text-sm font-semibold text-foreground">
+                Kill{" "}
+                {killTarget.processName
+                  ? `${displaySafeText(killTarget.processName)} (${killTarget.sessionId})`
+                  : killTarget.sessionId}
+                ?
+              </h2>
               <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">
                 Force-quits this terminal and every process in it. Unsaved work in the pane is lost. This can't be undone.
               </p>

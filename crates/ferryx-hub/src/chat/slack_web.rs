@@ -143,24 +143,19 @@ const THREAD_READ_REUSE: std::time::Duration = std::time::Duration::from_secs(60
 type ThreadReads =
     std::collections::HashMap<(String, String, String), (std::time::Instant, Vec<Value>)>;
 
-fn thread_reads() -> &'static std::sync::Mutex<ThreadReads> {
-    static READS: std::sync::OnceLock<std::sync::Mutex<ThreadReads>> = std::sync::OnceLock::new();
-    READS.get_or_init(std::sync::Mutex::default)
-}
+static THREAD_READS: crate::running_bot::BotSlot<ThreadReads> = crate::running_bot::BotSlot::new();
 
 /// Every message of a thread, root first (`conversations.replies`, every cursor page up to
 /// [`crate::context::MAX_REPLIES_PAGES`]). One read per (API base, channel, thread) is reused
 /// for a minute, so a turn's root quote and its thread context cost one call.
 pub async fn thread_messages(channel: &str, ts: &str) -> Result<Vec<Value>> {
     let key = (super::slack::api_base(), channel.to_owned(), ts.to_owned());
-    {
-        let mut reads = thread_reads()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let recent = THREAD_READS.with(|reads| {
         reads.retain(|_, (at, _)| at.elapsed() < THREAD_READ_REUSE);
-        if let Some((_, messages)) = reads.get(&key) {
-            return Ok(messages.clone());
-        }
+        reads.get(&key).map(|(_, messages)| messages.clone())
+    });
+    if let Some(messages) = recent {
+        return Ok(messages);
     }
     let mut messages = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -193,10 +188,9 @@ pub async fn thread_messages(channel: &str, ts: &str) -> Result<Vec<Value>> {
             None => break,
         }
     }
-    thread_reads()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, (std::time::Instant::now(), messages.clone()));
+    THREAD_READS.with(|reads| {
+        reads.insert(key, (std::time::Instant::now(), messages.clone()));
+    });
     Ok(messages)
 }
 

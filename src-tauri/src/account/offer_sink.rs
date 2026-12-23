@@ -109,7 +109,8 @@ pub fn account_signed(
 
 /// Applies a sealed grant. `account_vouched` is [`account_signed`]'s verdict on the envelope:
 /// only then is the offer's same-account machine marker kept; without it the grant still
-/// applies, as a plain machine grant that follows the agent-control switch.
+/// applies, as a plain machine grant that follows the agent-control switch. A vouched machine grant
+/// also wakes [`AuthManager::account_peer_admitted`].
 pub fn apply_grant_offer(
     auth: &AuthManager,
     attach: &AttachIdentity,
@@ -138,6 +139,9 @@ pub fn apply_grant_offer(
         account_machine_id,
     )
     .map_err(|_| OfferError::GrantRefused)?;
+    if scope == DeviceAccessScope::Machine && account_vouched {
+        auth.account_peer_admitted().notify_one();
+    }
     Ok(AccountGrantOfferAck {
         grant_id: offer.grant_id,
         status: "ready".to_string(),

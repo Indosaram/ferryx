@@ -10,6 +10,7 @@ use sqlx::SqlitePool;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HubError, Result};
+use crate::running_bot::BotSlot;
 use crate::storage::now_rfc3339;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,16 +369,13 @@ pub fn is_breaker_trigger(text: &str) -> bool {
         .is_match(text)
 }
 
-fn breaker() -> &'static Mutex<Breaker> {
-    static BREAKER: OnceLock<Mutex<Breaker>> = OnceLock::new();
-    BREAKER.get_or_init(|| Mutex::new(Breaker::default()))
-}
+static BREAKER: BotSlot<Breaker> = BotSlot::new();
 
-static POOL: OnceLock<SqlitePool> = OnceLock::new();
+static POOL: BotSlot<SqlitePool> = BotSlot::new();
 
 /// The hub store every [`Judge::from_config`] records its calls and purpose breakers in.
 pub fn install_pool(pool: SqlitePool) {
-    let _ = POOL.set(pool);
+    POOL.set(pool);
 }
 
 fn elapsed_ms(start: Instant) -> u64 {
@@ -608,7 +606,7 @@ impl Judge {
             offline_fallback: None,
             forced: None,
             forced_noul: None,
-            pool: POOL.get().cloned(),
+            pool: POOL.get(),
             // The retained mhc supervisor, when this hub configured one, is the only model the
             // judge uses; it never falls back to the omo app-server.
             fallback: FallbackModel::Configured(Arc::default()),
@@ -740,12 +738,11 @@ impl Judge {
         self
     }
 
-    fn breaker_state(&self) -> std::sync::MutexGuard<'_, Breaker> {
-        let state: &Mutex<Breaker> = match self.breaker.as_deref() {
-            Some(local) => local,
-            None => breaker(),
-        };
-        state.lock().unwrap_or_else(|poison| poison.into_inner())
+    fn with_breaker_state<R>(&self, use_breaker: impl FnOnce(&mut Breaker) -> R) -> R {
+        match self.breaker.as_deref() {
+            Some(local) => use_breaker(&mut local.lock().unwrap_or_else(|e| e.into_inner())),
+            None => BREAKER.with(use_breaker),
+        }
     }
 
     /// The fallback model; a configured one is resolved once, on first use.
@@ -807,7 +804,7 @@ impl Judge {
                 return Err(GoalError::SupervisorFault(fault));
             }
         } else {
-            let open = self.breaker_state().open_until(Instant::now());
+            let open = self.with_breaker_state(|breaker| breaker.open_until(Instant::now()));
             if open.is_some() {
                 return Err(GoalError::JudgeUnavailable);
             }
@@ -933,7 +930,7 @@ impl Judge {
                 )))
             };
         }
-        let open = self.breaker_state().open_until(Instant::now());
+        let open = self.with_breaker_state(|breaker| breaker.open_until(Instant::now()));
         let error = if !self.jev_enabled {
             HubError::message("typesafe-judge is disabled (OMON_JEV_ENABLED)")
         } else if let Some(until) = open {
@@ -1036,7 +1033,7 @@ impl Judge {
             return Ok(score.clamp(0.0, 1.0));
         }
         let start = Instant::now();
-        let open = self.breaker_state().open_until(Instant::now());
+        let open = self.with_breaker_state(|breaker| breaker.open_until(Instant::now()));
         if !self.jev_enabled || open.is_some() {
             let score = purpose.conservative_noul();
             self.record_kind(
@@ -1585,24 +1582,21 @@ impl Judge {
     }
 
     async fn record(&self, result: &Result<Choice>) {
-        let alert = {
-            let mut breaker = self.breaker_state();
-            match result {
-                Ok(_) => {
-                    breaker.success();
-                    None
-                }
-                Err(error) => {
-                    let reason = error.to_string();
-                    breaker.failure(
-                        is_breaker_trigger(&reason),
-                        &reason,
-                        Instant::now(),
-                        owner_today(),
-                    )
-                }
+        let alert = self.with_breaker_state(|breaker| match result {
+            Ok(_) => {
+                breaker.success();
+                None
             }
-        };
+            Err(error) => {
+                let reason = error.to_string();
+                breaker.failure(
+                    is_breaker_trigger(&reason),
+                    &reason,
+                    Instant::now(),
+                    owner_today(),
+                )
+            }
+        });
         if let Some(message) = alert {
             // Logged only: the owner chat never carries judge internals, and a call that finds
             // the breaker open answers conservatively on its own.

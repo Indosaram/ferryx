@@ -752,9 +752,16 @@ pub fn adopted(tab: &str) {
     });
 }
 
-/// The browser closed: its buffer goes.
+/// The browser closed: its buffer and any pending context menus go.
 pub fn forget(browser: &Browser) {
-    VIEWS.with_borrow_mut(|views| views.remove(&browser.identifier()));
+    let tab = VIEWS.with_borrow_mut(|views| {
+        views
+            .remove(&browser.identifier())
+            .and_then(|state| state.tab)
+    });
+    if let Some(tab) = tab {
+        cancel_pending_context_menus(&tab);
+    }
 }
 
 pub fn set_bounds(tab: &str, rect: WireRect) {
@@ -1079,6 +1086,280 @@ wrap_render_handler! {
     }
 }
 
+thread_local! {
+    static NEXT_CONTEXT_MENU_ID: Cell<u64> = const { Cell::new(1) };
+    static PENDING_CONTEXT_MENUS: RefCell<
+        HashMap<u64, (String, RunContextMenuCallback, std::collections::HashSet<i32>)>,
+    > = RefCell::new(HashMap::new());
+    /// Count of superseded menus per tab whose async `on_context_menu_dismissed` from CEF
+    /// has not yet arrived, so cancelling menu #1 for menu #2 never evicts menu #2.
+    static SUPERSEDED_DISMISSALS: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+}
+
+/// Strips Chromium mnemonic ampersands (`&Copy` -> `Copy`) while preserving escaped `&&` -> `&`.
+fn strip_mnemonic_ampersands(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '&' {
+            if chars.peek() == Some(&'&') {
+                chars.next();
+                out.push('&');
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+const MAX_CONTEXT_MENU_ITEMS: usize = 256;
+const MAX_CONTEXT_MENU_LABEL_CHARS: usize = 512;
+
+fn truncate_label(label: &str) -> String {
+    if label.chars().count() <= MAX_CONTEXT_MENU_LABEL_CHARS {
+        return label.to_string();
+    }
+    label.chars().take(MAX_CONTEXT_MENU_LABEL_CHARS).collect()
+}
+
+fn serialize_menu_model(
+    model: &MenuModel,
+    depth: usize,
+    total_items: &mut usize,
+    allowed_command_ids: &mut std::collections::HashSet<i32>,
+) -> Vec<serde_json::Value> {
+    let count = model.count();
+    let mut out = Vec::with_capacity(count.min(MAX_CONTEXT_MENU_ITEMS));
+    for idx in 0..count {
+        if *total_items >= MAX_CONTEXT_MENU_ITEMS || out.len() >= MAX_CONTEXT_MENU_ITEMS {
+            break;
+        }
+        if model.is_visible_at(idx) == 0 {
+            continue;
+        }
+        let kind = model.type_at(idx);
+        if kind == MenuItemType::SEPARATOR {
+            *total_items += 1;
+            out.push(serde_json::json!({ "kind": "separator" }));
+            continue;
+        }
+        let raw_label = CefString::from(&model.label_at(idx)).to_string();
+        let label = truncate_label(&strip_mnemonic_ampersands(&raw_label));
+        if kind == MenuItemType::SUBMENU {
+            if depth >= 1 || model.is_enabled_at(idx) == 0 {
+                continue;
+            }
+            if let Some(sub) = model.sub_menu_at(idx) {
+                let mut sub_allowed = std::collections::HashSet::new();
+                let children = serialize_menu_model(&sub, depth + 1, total_items, &mut sub_allowed);
+                if has_clickable_item(&children) {
+                    allowed_command_ids.extend(sub_allowed);
+                    out.push(serde_json::json!({
+                        "kind": "submenu",
+                        "label": label,
+                        "items": children,
+                    }));
+                }
+            }
+            continue;
+        }
+        if kind == MenuItemType::COMMAND
+            || kind == MenuItemType::CHECK
+            || kind == MenuItemType::RADIO
+        {
+            *total_items += 1;
+            let command_id = model.command_id_at(idx);
+            let enabled = model.is_enabled_at(idx) != 0;
+            if enabled {
+                allowed_command_ids.insert(command_id);
+            }
+            let mut item = serde_json::json!({
+                "kind": "item",
+                "id": command_id.to_string(),
+                "label": label,
+                "enabled": enabled,
+            });
+            if kind == MenuItemType::CHECK || kind == MenuItemType::RADIO {
+                item["checked"] = serde_json::Value::Bool(model.is_checked_at(idx) != 0);
+            }
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn has_clickable_item(entries: &[serde_json::Value]) -> bool {
+    entries
+        .iter()
+        .any(|entry| match entry.get("kind").and_then(|v| v.as_str()) {
+            Some("item") => true,
+            Some("submenu") => entry
+                .get("items")
+                .and_then(|v| v.as_array())
+                .is_some_and(|children| has_clickable_item(children)),
+            _ => false,
+        })
+}
+
+fn cancel_pending_context_menus(tab: &str, expect_superseding_dismissal: bool) {
+    let cancelled = PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
+        let stale: Vec<u64> = pending
+            .iter()
+            .filter(|(_, (owner, _, _))| owner == tab)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut out = Vec::with_capacity(stale.len());
+        for id in stale {
+            if let Some((_, cb, _)) = pending.remove(&id) {
+                out.push(cb);
+            }
+        }
+        out
+    });
+    if expect_superseding_dismissal && !cancelled.is_empty() {
+        SUPERSEDED_DISMISSALS.with_borrow_mut(|map| {
+            *map.entry(tab.to_string()).or_insert(0) += cancelled.len();
+        });
+    }
+    for cb in cancelled {
+        cb.cancel();
+    }
+}
+
+/// Drops pending callbacks for a tab without calling `cancel()` (used when CEF already dismissed).
+fn drop_pending_context_menus(tab: &str) {
+    let ignored = SUPERSEDED_DISMISSALS.with_borrow_mut(|map| {
+        if let Some(count) = map.get_mut(tab)
+            && *count > 0
+        {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(tab);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if ignored {
+        return;
+    }
+    PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
+        pending.retain(|_, (owner, _, _)| owner != tab);
+    });
+}
+
+/// Cancels any pending OSR context menu held for `tab` when Ferryx closes the tab.
+pub fn forget_tab(tab: &str) {
+    SUPERSEDED_DISMISSALS.with_borrow_mut(|map| {
+        map.remove(tab);
+    });
+    cancel_pending_context_menus(tab, false);
+}
+
+/// Cancels every pending OSR context menu before engine shutdown so no CEF callbacks leak.
+pub fn cancel_all_context_menus() {
+    SUPERSEDED_DISMISSALS.with_borrow_mut(|map| map.clear());
+    let cancelled: Vec<RunContextMenuCallback> = PENDING_CONTEXT_MENUS
+        .with_borrow_mut(|pending| pending.drain().map(|(_, (_, cb, _))| cb).collect());
+    for cb in cancelled {
+        cb.cancel();
+    }
+}
+
+/// Completes or cancels a pending off-screen context menu callback, validating `command_id`
+/// against the enabled items serialized for that menu.
+pub fn select_context_menu(tab: &str, request_id: u64, command_id: Option<i32>) {
+    let entry = PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
+        let matches = pending
+            .get(&request_id)
+            .is_some_and(|(owner, _, _)| owner == tab);
+        if matches {
+            pending
+                .remove(&request_id)
+                .map(|(_, cb, allowed)| (cb, allowed))
+        } else {
+            None
+        }
+    });
+    let Some((callback, allowed_ids)) = entry else {
+        return;
+    };
+    match command_id {
+        Some(id) if allowed_ids.contains(&id) => callback.cont(id, EventFlags::default()),
+        _ => callback.cancel(),
+    }
+}
+
+wrap_context_menu_handler! {
+    pub struct OsrContextMenuHandler;
+
+    impl ContextMenuHandler {
+        fn run_context_menu(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(browser), Some(params), Some(model), Some(callback)) =
+                (browser, params, model, callback)
+            else {
+                return 0;
+            };
+            let Some(Key::Tab(tab)) = key_of(browser) else {
+                return 0;
+            };
+            let mut total_items = 0;
+            let mut allowed_command_ids = std::collections::HashSet::new();
+            let items = serialize_menu_model(model, 0, &mut total_items, &mut allowed_command_ids);
+            if !has_clickable_item(&items) {
+                callback.cancel();
+                return 1;
+            }
+            let Ok(payload_json) = serde_json::to_string(&items) else {
+                callback.cancel();
+                return 1;
+            };
+            if !ferryx_browser_engine_protocol::osr_context_menu_fits(&payload_json) {
+                callback.cancel();
+                return 1;
+            }
+            let request_id = NEXT_CONTEXT_MENU_ID.with(|cell| {
+                let id = cell.get();
+                cell.set(id.wrapping_add(1).max(1));
+                id
+            });
+            cancel_pending_context_menus(&tab, true);
+            PENDING_CONTEXT_MENUS.with_borrow_mut(|pending| {
+                pending.insert(request_id, (tab.clone(), callback.clone(), allowed_command_ids));
+            });
+            emit(Event::OsrContextMenu {
+                tab,
+                request_id,
+                x: params.xcoord(),
+                y: params.ycoord(),
+                payload_json,
+            });
+            1
+        }
+
+        fn on_context_menu_dismissed(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+        ) {
+            if let Some(browser) = browser
+                && let Some(Key::Tab(tab)) = key_of(browser)
+            {
+                drop_pending_context_menus(&tab);
+            }
+        }
+    }
+}
+
 /// Whether `pane` paints off screen.
 pub fn is_offscreen(pane: &Pane) -> bool {
     matches!(pane.surface, Surface::Offscreen(_))
@@ -1161,5 +1442,16 @@ mod tests {
         ] {
             assert!(wire::is_cursor_name(cursor_name(cursor)), "{cursor:?}");
         }
+    }
+
+    #[test]
+    fn mnemonic_ampersands_are_stripped_while_escaped_ampersands_stay() {
+        assert_eq!(strip_mnemonic_ampersands("&Copy"), "Copy");
+        assert_eq!(strip_mnemonic_ampersands("Save &As..."), "Save As...");
+        assert_eq!(
+            strip_mnemonic_ampersands("Find && Replace"),
+            "Find & Replace"
+        );
+        assert_eq!(strip_mnemonic_ampersands("Cut"), "Cut");
     }
 }

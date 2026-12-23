@@ -15,6 +15,7 @@ const AXIS_LOCK_PX = 8;
 /** A release this long after the last move is a stop, not a fling. */
 const FLING_WINDOW_MS = 100;
 const SPRING_BACK = "transform 250ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+const SPRING_BACK_FALLBACK_MS = 300;
 
 /**
  * True where the app owns the left-edge gesture: an installed standalone PWA (display-mode or
@@ -34,18 +35,28 @@ export type EdgeSwipeBackOptions = {
   readonly forceEnabled?: boolean;
   /** The existing history back path; called at most once per gesture. */
   readonly onBack: () => void;
+  /**
+   * When true (for closing sheet overlays), keep gliding the panel off-screen to the right on
+   * commit instead of clearing the drag offset when `enabled` turns false during exit.
+   */
+  readonly exitOnCommit?: boolean;
 };
 
 /** Returns a callback ref for the element the gesture drives (the Session screen root). */
-export function useEdgeSwipeBack({ enabled, forceEnabled = false, onBack }: EdgeSwipeBackOptions): (element: HTMLElement | null) => void {
+export function useEdgeSwipeBack({
+  enabled,
+  forceEnabled = false,
+  onBack,
+  exitOnCommit = false,
+}: EdgeSwipeBackOptions): (element: HTMLElement | null) => void {
   const [element, setElement] = useState<HTMLElement | null>(null);
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
   const active = enabled || forceEnabled;
   useEffect(() => {
     if (!active || !element) return;
-    return installEdgeSwipe(element, () => onBackRef.current());
-  }, [active, element]);
+    return installEdgeSwipe(element, () => onBackRef.current(), exitOnCommit);
+  }, [active, element, exitOnCommit]);
   return setElement;
 }
 
@@ -62,42 +73,125 @@ function now(): number {
   return typeof performance !== "undefined" ? performance.now() : Date.now();
 }
 
+/** Normalizes an event target to its nearest Element (iOS WebKit touch targets can be Text nodes). */
+function elementOf(target: EventTarget | null): Element | null {
+  return target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+}
+
 /** An open drawer or sheet owns its own gestures; a swipe that starts inside it is not a back,
     unless the gesture is installed inside that same sheet (a sheet's own back swipe). */
 function insideModal(target: EventTarget | null, element: HTMLElement): boolean {
-  const modal = target instanceof Element ? target.closest('[aria-modal="true"]') : null;
+  const modal = elementOf(target)?.closest('[aria-modal="true"]') ?? null;
   return modal !== null && !modal.contains(element);
+}
+
+/** True when a horizontally scrolled container under the gesture still has content to the left;
+    then a rightward swipe should scroll it back instead of dismissing the screen. */
+function hasHorizontalScrollLeft(target: EventTarget | null, boundary: HTMLElement): boolean {
+  for (let node = elementOf(target); node; node = node.parentElement) {
+    if (node.scrollLeft > 0) return true;
+    if (node === boundary) break;
+  }
+  return false;
 }
 
 function reducedMotion(): boolean {
   return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
+function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: boolean): () => void {
   let drag: Drag | null = null;
   let pointerId: number | undefined;
   let touchId: number | null = null;
+  let ownsStyle = false;
+  let committedExit = false;
+  let pendingTransitionEnd: ((event: TransitionEvent) => void) | null = null;
+  let pendingTransitionCancel: ((event: TransitionEvent) => void) | null = null;
+  let pendingTransitionTimer: ReturnType<typeof setTimeout> | null = null;
   const frames: number[] = [];
   // Touch input arrives as touch events where the platform has them (they can stop the page
   // scrolling); pointer events cover mouse and pen, and touch only where TouchEvent is absent.
   const touchEventsOwnTouch = typeof TouchEvent !== "undefined";
 
+  const clearPendingTransition = () => {
+    if (pendingTransitionEnd) {
+      element.removeEventListener("transitionend", pendingTransitionEnd);
+      pendingTransitionEnd = null;
+    }
+    if (pendingTransitionCancel) {
+      element.removeEventListener("transitioncancel", pendingTransitionCancel);
+      pendingTransitionCancel = null;
+    }
+    if (pendingTransitionTimer !== null) {
+      clearTimeout(pendingTransitionTimer);
+      pendingTransitionTimer = null;
+    }
+  };
+
+  // Only clear inline transform/transition when this hook wrote them, so another gesture on the
+  // same sheet panel (e.g. useDragDismiss's exit transform) is never clobbered on disable/unmount.
+  const clearStyle = () => {
+    clearPendingTransition();
+    if (!ownsStyle) return;
+    ownsStyle = false;
+    element.style.removeProperty("transition");
+    element.style.removeProperty("transform");
+  };
+
+  // Written !important so the drag follows the finger over overlay entry animations and
+  // reduced-motion rules on MobileSheet panels (matching useDragDismiss).
   const setOffset = (px: number) => {
-    element.style.transition = "none";
-    element.style.transform = px > 0 ? `translate3d(${px}px, 0, 0)` : "";
+    clearPendingTransition();
+    if (px > 0) {
+      ownsStyle = true;
+      element.style.setProperty("transition", "none", "important");
+      element.style.setProperty("transform", `translate3d(${px}px, 0, 0)`, "important");
+    } else if (ownsStyle) {
+      ownsStyle = false;
+      element.style.removeProperty("transition");
+      element.style.removeProperty("transform");
+    }
   };
 
   const springBack = () => {
+    if (!ownsStyle) return;
     if (!element.style.transform || reducedMotion()) {
-      element.style.transition = "";
-      element.style.transform = "";
+      clearStyle();
       return;
     }
-    element.style.transition = SPRING_BACK;
-    element.style.transform = "";
-    element.addEventListener("transitionend", () => {
-      element.style.transition = "";
-    }, { once: true });
+    clearPendingTransition();
+    element.style.setProperty("transition", SPRING_BACK, "important");
+    // Capture the CSSOM-normalized value (engines may serialize `250ms` as `0.25s`).
+    const appliedTransition = element.style.transition;
+    element.style.removeProperty("transform");
+    const isOwnTransformTransition = (event: TransitionEvent) =>
+      event.target === element && (!event.propertyName || event.propertyName === "transform");
+    const onEnd = (event: TransitionEvent) => {
+      if (!isOwnTransformTransition(event)) return;
+      clearPendingTransition();
+      if (!ownsStyle) return;
+      ownsStyle = false;
+      element.style.removeProperty("transition");
+    };
+    // If another gesture (e.g. useDragDismiss) interrupts spring-back by writing its own
+    // transition/transform, CSS fires transitioncancel; drop ownership without touching its styles.
+    const onCancel = (event: TransitionEvent) => {
+      if (!isOwnTransformTransition(event)) return;
+      clearPendingTransition();
+      ownsStyle = false;
+    };
+    pendingTransitionEnd = onEnd;
+    pendingTransitionCancel = onCancel;
+    element.addEventListener("transitionend", onEnd);
+    element.addEventListener("transitioncancel", onCancel);
+    pendingTransitionTimer = setTimeout(() => {
+      clearPendingTransition();
+      if (!ownsStyle) return;
+      ownsStyle = false;
+      if (element.style.transition === appliedTransition) {
+        element.style.removeProperty("transition");
+      }
+    }, SPRING_BACK_FALLBACK_MS);
   };
 
   // After a committed back the screen keeps its drag offset so the pop transition starts from
@@ -125,7 +219,9 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
     const dy = y - drag.startY;
     if (drag.axis === null) {
       if (Math.max(Math.abs(dx), Math.abs(dy)) < AXIS_LOCK_PX) return null;
-      drag.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+      // Only a rightward move commits to the back swipe; a leftward move near the edge should
+      // still pan wide horizontal content (e.g. long code lines in the file viewer).
+      drag.axis = dx > 0 && dx > Math.abs(dy) ? "x" : "y";
     }
     if (drag.axis === "y") return "y";
     const t = now();
@@ -151,6 +247,15 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
     const commit = dx > 0 && ((dx >= EDGE_SWIPE_COMMIT_PX && Math.abs(dx) > Math.abs(dy)) || fling);
     if (!commit) {
       springBack();
+      return;
+    }
+    if (exitOnCommit) {
+      committedExit = true;
+      ownsStyle = true;
+      clearPendingTransition();
+      element.style.setProperty("transition", reducedMotion() ? "none" : SPRING_BACK, "important");
+      element.style.setProperty("transform", "translate3d(100%, 0, 0)", "important");
+      back();
       return;
     }
     back();
@@ -180,6 +285,7 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
     if (event.pointerType === "touch" && touchEventsOwnTouch) return;
     if (event.button !== 0) return;
     if (insideModal(event.target, element)) return;
+    if (hasHorizontalScrollLeft(event.target, element)) return;
     if (!begin(event.clientX, event.clientY)) return;
     pointerId = event.pointerId;
     window.addEventListener("pointermove", onPointerMove);
@@ -204,6 +310,7 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
   const onTouchStart = (event: TouchEvent) => {
     if (drag || event.touches.length !== 1) return;
     if (insideModal(event.target, element)) return;
+    if (hasHorizontalScrollLeft(event.target, element)) return;
     const touch = event.changedTouches[0];
     if (!touch || !begin(touch.clientX, touch.clientY)) return;
     touchId = touch.identifier;
@@ -231,7 +338,7 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
     stopTracking();
     drag = null;
     if (typeof cancelAnimationFrame === "function") frames.forEach((frame) => cancelAnimationFrame(frame));
-    element.style.transition = "";
-    element.style.transform = "";
+    if (committedExit) clearPendingTransition();
+    else clearStyle();
   };
 }

@@ -10,6 +10,8 @@ import {
 import { ChevronRight, LayoutGrid, Maximize2, Monitor, Moon, PanelRight, ScreenShare, Server, Terminal, Wifi, WifiOff } from "lucide-react";
 
 import { cn } from "../../lib/cn";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
 import { groupMachines } from "../../lib/machineGroups";
 import { onRdHostConsent, rdErrorMessage, rdHostState, useRemoteDesktopSupported, type RdHostState } from "../../lib/remoteDesktop";
 import { useSshHosts, type SshHost } from "../../lib/sshHosts";
@@ -451,6 +453,48 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
     if (live) onSelect(host.hostId);
     else onConnect(host);
   };
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
+
+  const openHostMenu = (target: HostEndpoint, position: NativeMenuPoint, targetBlocked: boolean) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const targetName = target.displayName ?? target.name;
+    const targetStatus: RemoteDesktopStatus =
+      remoteDesktopStore.getState().sessions[target.hostId]?.status ?? "idle";
+    const targetLive = targetStatus === "connected" || targetStatus === "connecting";
+    const items: NativeMenuEntry[] = [
+      targetLive
+        ? { kind: "item", id: "disconnect", label: targetStatus === "connecting" ? "Cancel Connection" : "Disconnect", destructive: true }
+        : { kind: "item", id: "connect", label: "Connect", enabled: !targetBlocked },
+      ...(onOpenBesideTerminal
+        ? [{ kind: "item" as const, id: "open-beside", label: "Open Beside Terminal", enabled: !targetBlocked }]
+        : []),
+      { kind: "item", id: "open-fullscreen", label: "Open Fullscreen", enabled: targetLive || !targetBlocked },
+      ...(target.address
+        ? [{ kind: "separator" as const }, { kind: "item" as const, id: "copy-address", label: "Copy Address" }]
+        : []),
+    ];
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items,
+      position,
+      (actionId) => {
+        if (actionId === "connect") onConnect(target);
+        else if (actionId === "disconnect") void remoteDesktopStore.disconnect(target.hostId);
+        else if (actionId === "open-beside") onOpenBesideTerminal?.(target.hostId);
+        else if (actionId === "open-fullscreen") {
+          remoteDesktopStore.requestFullscreen(target.hostId);
+          if (targetLive) onSelect(target.hostId);
+          else onConnect(target);
+        } else if (actionId === "copy-address" && target.address) {
+          void copyTextToClipboard(target.address);
+        }
+      },
+      { signal: controller.signal, ariaLabel: `Machine actions for ${targetName}` },
+    ).catch(() => undefined);
+  };
 
   // Compact Ferryx-native sidebar row
   if (!library) {
@@ -460,6 +504,14 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
         data-testid={`rd-host-${id}`}
         data-active={active ? "true" : "false"}
         data-session={status}
+        onKeyDown={(event) => {
+          handleContextMenuKeyDown(event, (position) => openHostMenu(host, position, block !== null));
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openHostMenu(host, { x: event.clientX, y: event.clientY }, block !== null);
+        }}
         className={cn(
           "flex min-w-0 flex-col gap-1 rounded-lg px-2 py-1.5 transition-colors",
           active
@@ -610,6 +662,14 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                 <li
                   key={alias.hostId}
                   data-testid={`rd-host-alias-${aliasId}`}
+                  onKeyDown={(event) => {
+                    handleContextMenuKeyDown(event, (position) => openHostMenu(alias, position, false));
+                  }}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openHostMenu(alias, { x: event.clientX, y: event.clientY }, false);
+                  }}
                   className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 transition-colors hover:bg-surface-hover/60"
                 >
                   <Terminal aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
@@ -643,6 +703,14 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
       data-testid={`rd-library-host-${id}`}
       data-active={active ? "true" : "false"}
       data-session={status}
+      onKeyDown={(event) => {
+        handleContextMenuKeyDown(event, (position) => openHostMenu(host, position, block !== null));
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openHostMenu(host, { x: event.clientX, y: event.clientY }, block !== null);
+      }}
       className={cn(
         "flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-border bg-panel p-4 shadow-elevation-1 transition-colors",
         active ? "border-foreground/30" : "hover:border-border/80",

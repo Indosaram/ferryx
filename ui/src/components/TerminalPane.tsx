@@ -32,7 +32,7 @@ import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { TERMINAL_SEARCH_DOCK_HEIGHT } from "../lib/terminalSearchLayout";
 import type { TerminalSession } from "../lib/types";
 import type { LocalRecoveryAdmissionResult } from "../state/workspaceStore";
-import { NativeTerminalPane } from "./NativeTerminalPane";
+import { NativeTerminalPane, type TerminalPaneContextActions } from "./NativeTerminalPane";
 import { ContinueInNewPaneButtons } from "./ContinueInNewPaneButtons";
 import { CompatibilityTerminal } from "./CompatibilityTerminal";
 import { isNativeRendererUnavailable, subscribeNativeRendererAvailability } from "../lib/nativeTerminalLifecycle";
@@ -62,6 +62,7 @@ type TerminalPaneProps = {
   continuationModes?: readonly AgentContinueMode[];
   onContinueInNewPane?: (mode: AgentContinueMode) => void;
   continuationHeld?: boolean;
+  paneContextActions?: TerminalPaneContextActions;
 };
 
 /** How long a reconnect may run before its notice takes pane space. */
@@ -126,6 +127,7 @@ export function TerminalPane({
   continuationModes,
   onContinueInNewPane,
   continuationHeld = false,
+  paneContextActions,
 }: TerminalPaneProps) {
   const [pendingLocal, setPendingLocal] = useState(false);
   // Linux/Windows native children stack above the webview. Keep search in a
@@ -622,6 +624,7 @@ export function TerminalPane({
           active={inputActive}
           activity={activity}
           needsAttention={needsAttention}
+          paneContextActions={paneContextActions}
           onRefreshSessionIdentity={onRefreshSessionIdentity}
           onBackendSessionUnavailable={(backendSessionId, reason, bindingKey) => {
             onBackendSessionUnavailable?.(session.id, backendSessionId, reason, bindingKey);

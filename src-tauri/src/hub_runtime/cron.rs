@@ -28,8 +28,7 @@ static CRON_POOL: std::sync::RwLock<Option<ferryx_hub::goals::SqlitePool>> =
     std::sync::RwLock::new(None);
 
 /// The newest pulled checkpoint whose definitions were merged, and when the holder created it.
-static MERGED_CHECKPOINT: std::sync::Mutex<Option<(String, Option<std::time::SystemTime>)>> =
-    std::sync::Mutex::new(None);
+static MERGED_CHECKPOINT: BotSlot<(String, Option<std::time::SystemTime>)> = BotSlot::new();
 
 /// How often a scheduler with unpinned jobs looks at the lease again while no holder is
 /// confirmed (besides every role change of the lease client).
@@ -346,11 +345,10 @@ impl HoldClock {
     }
 }
 
-static HOLD: std::sync::Mutex<Option<HoldClock>> = std::sync::Mutex::new(None);
+static HOLD: BotSlot<Option<HoldClock>> = BotSlot::new();
 
 fn with_hold<T>(f: impl FnOnce(&mut HoldClock) -> T) -> T {
-    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
-    f(hold.get_or_insert_with(|| HoldClock::armed(std::time::Instant::now())))
+    HOLD.with(|hold| f(hold.get_or_insert_with(|| HoldClock::armed(std::time::Instant::now()))))
 }
 
 /// Re-arms the claim hold (and wakes the scheduler) after this machine may have missed a
@@ -428,10 +426,7 @@ pub(super) async fn merge_pulled_definitions() {
     if !stored.pulled {
         return;
     }
-    let merged = MERGED_CHECKPOINT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let merged = MERGED_CHECKPOINT.get();
     // Already merged: a re-armed hold still lifts if that checkpoint is fresh enough.
     if let Some((_, created)) = merged.filter(|(id, _)| *id == stored.id) {
         lift_hold_if_fresh(created);
@@ -444,8 +439,7 @@ pub(super) async fn merge_pulled_definitions() {
     let pinning = ferryx_hub::cron_pin::current();
     match ferryx_hub::cron_pin::merge_checkpoint(&pool, &archive, &pinning).await {
         Ok((changed, created)) => {
-            *MERGED_CHECKPOINT.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((stored.id, created));
+            MERGED_CHECKPOINT.set((stored.id, created));
             if changed > 0 {
                 tracing::info!(changed, "the holder's cron job definitions were merged");
                 ferryx_hub::schedule::poke_scheduler();

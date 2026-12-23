@@ -38,8 +38,58 @@ export function useMarkdownLinkActions(): MarkdownLinkActions | null {
 }
 
 const EXTERNAL_PROTOCOL = /^(?:https?:|mailto:|tel:)/i;
-/** `path`, `path:42`, and `path#L42` all name a file on the environment's machine. */
-const FILE_LINE_PATTERN = /^(.*?)(?::(\d+))?(?:#L(\d+))?$/;
+const NON_FILE_SCHEME = /^(?:javascript|vbscript|data|blob|about|ftp|ftps|ssh|git|ws|wss|chrome|edge|safari|vscode|cursor|sms|irc|ircs|xmpp):/i;
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+const GENERIC_URI_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const FILE_URL_PREFIX = /^file:\/\/([^/?#]*)(.*)$/i;
+const HASH_LINE_PATTERN = /^L?(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i;
+const COLON_LINE_PATTERN = /^(.*?):(\d+)(?::(\d+))?$/;
+const IPV4_OR_NUMERIC = /^\d+(?:\.\d+)*$/;
+const DOTFILE_STEM = /^\.[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const HOST_PORT_PREFIX = /^(?:\d{1,3}(?:\.\d{1,3}){3}|localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):\d+(?:[\\/]|$)/i;
+const HOST_LIKE_TLDS = new Set([
+  "com", "org", "net", "io", "dev", "app", "ai", "co", "me", "gg", "xyz", "edu", "gov",
+  "info", "biz", "us", "uk", "de", "jp", "kr", "cn", "ru", "fr", "eu",
+  "local", "internal", "lan", "home", "corp", "arpa", "localhost",
+]);
+const BARE_EXTENSIONLESS_FILENAMES = new Set([
+  "dockerfile", "makefile", "gnumakefile", "justfile", "gemfile", "rakefile", "procfile",
+  "brewfile", "vagrantfile", "readme", "license", "changelog",
+  ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile",
+]);
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+const MAX_LINE_U32 = 0xffff_ffff;
+
+function isBareFileStem(stem: string): boolean {
+  const lower = stem.toLowerCase();
+  if (BARE_EXTENSIONLESS_FILENAMES.has(lower)) return true;
+  if (DOTFILE_STEM.test(stem)) return true;
+  if (IPV4_OR_NUMERIC.test(stem)) return false;
+  const dot = stem.lastIndexOf(".");
+  if (dot <= 0 || dot >= stem.length - 1) return false;
+  const suffix = lower.slice(dot + 1);
+  if (HOST_LIKE_TLDS.has(suffix)) return false;
+  return true;
+}
+
+function isUncOrRemotePath(value: string): boolean {
+  return value.startsWith("//") || value.startsWith("\\\\") || /^\/\\/.test(value);
+}
+
+function parsePositiveU32(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= MAX_LINE_U32 ? parsed : undefined;
+}
+
+function decodePercentTolerant(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
 
 export function isExternalLinkHref(href: string): boolean {
   return EXTERNAL_PROTOCOL.test(href.trim());
@@ -52,16 +102,58 @@ export interface FileLinkTarget {
 
 export function parseFileLinkHref(href: string): FileLinkTarget | null {
   const trimmed = href.trim();
-  if (trimmed.length === 0 || isExternalLinkHref(trimmed)) return null;
-  // An in-page anchor, a query-only reference, or a protocol-relative URL names no file on
-  // the environment's machine: `#x` scrolls this page, `//host/x` is another origin.
-  if (trimmed.startsWith("#") || trimmed.startsWith("?") || trimmed.startsWith("//")) return null;
-  const match = FILE_LINE_PATTERN.exec(trimmed);
-  if (!match || match[1]!.trim().length === 0) return null;
-  const line = Number(match[2] ?? match[3]);
+  if (trimmed.length === 0 || CONTROL_CHARS.test(trimmed) || isExternalLinkHref(trimmed)) return null;
+  // An in-page anchor, a query-only reference, a protocol-relative URL, or a UNC network share
+  // names no file on the environment's machine.
+  if (trimmed.startsWith("#") || trimmed.startsWith("?") || isUncOrRemotePath(trimmed)) return null;
+  if (NON_FILE_SCHEME.test(trimmed) || /^file:(?!\/\/)/i.test(trimmed)) return null;
+
+  let raw = trimmed;
+  const fileUrl = FILE_URL_PREFIX.exec(raw);
+  const isFileUrl = fileUrl !== null;
+  if (fileUrl) {
+    const host = fileUrl[1] ?? "";
+    if (host !== "" && host.toLowerCase() !== "localhost") return null;
+    raw = fileUrl[2] ?? "";
+    if (isUncOrRemotePath(raw)) return null;
+  }
+
+  let hashLine: number | undefined;
+  const hashIdx = raw.indexOf("#");
+  if (hashIdx >= 0) {
+    const fragment = raw.slice(hashIdx + 1);
+    raw = raw.slice(0, hashIdx);
+    const hashMatch = HASH_LINE_PATTERN.exec(fragment);
+    if (hashMatch) hashLine = parsePositiveU32(hashMatch[1]);
+  }
+
+  if (raw.includes("?")) return null;
+
+  let colonLine: number | undefined;
+  const colonMatch = COLON_LINE_PATTERN.exec(raw);
+  if (colonMatch && colonMatch[1]!.length > 0) {
+    const stem = colonMatch[1]!;
+    if (/[\\/]/.test(stem) || isBareFileStem(stem)) {
+      raw = stem;
+      colonLine = parsePositiveU32(colonMatch[2]);
+    } else if (IPV4_OR_NUMERIC.test(stem)) {
+      return null;
+    }
+  }
+
+  let decoded = decodePercentTolerant(raw).trim();
+  // `file:///C:/repo/a.ts` and `file:///C%3A/repo/a.ts` carry a leading slash before the drive.
+  if (isFileUrl && /^\/[A-Za-z]:[\\/]/.test(decoded)) decoded = decoded.slice(1);
+  if (decoded.length === 0 || CONTROL_CHARS.test(decoded) || isUncOrRemotePath(decoded)) return null;
+  // Reject host:port / IP:port/path targets and any remaining non-file URI scheme (except Windows drive letters).
+  if (!WINDOWS_DRIVE_PATH.test(decoded) && (GENERIC_URI_SCHEME.test(decoded) || HOST_PORT_PREFIX.test(decoded))) {
+    return null;
+  }
+
+  const line = colonLine ?? hashLine;
   return {
-    path: match[1]!.trim(),
-    line: Number.isFinite(line) && line > 0 ? line : undefined,
+    path: decoded,
+    line,
   };
 }
 

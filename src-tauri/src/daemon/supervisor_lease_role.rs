@@ -2309,6 +2309,7 @@ mod tests {
             account_machine_count: Some(1),
             reason_code: reason.map(str::to_string),
             lease_capable_machines: None,
+            account_lease_machines: None,
             released: None,
             no_holder: None,
         };

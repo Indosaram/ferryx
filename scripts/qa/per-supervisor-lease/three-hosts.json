@@ -1,0 +1,71 @@
+{
+  "relay_host": "omarchy",
+  "relay_port": 28787,
+  "chat_port": 28901,
+  "hosts": {
+    "omarchy": {
+      "ssh": "omarchy",
+      "root": "~/code/ferryx-wt/.evidence/per-supervisor-lease/omarchy",
+      "namespaces": true,
+      "bin": {
+        "daemon": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/45c2901d6/ferryx-cli",
+        "cli": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/45c2901d6/ferryx-cli",
+        "relay": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/45c2901d6/ferryx-relay",
+        "ui_dist": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/45c2901d6/ui-dist",
+        "mhc": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6/mhc",
+        "playwright": "~/code/ferryx/ui/node_modules/playwright-core",
+        "chromium": "/usr/bin/chromium"
+      },
+      "wrap": [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "-p",
+        "MemoryMax=3G",
+        "-p",
+        "MemorySwapMax=0"
+      ]
+    },
+    "mac": {
+      "root": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/mac",
+      "bin": {
+        "daemon": "BINARY/Ferryx.app/Contents/MacOS/ferryx",
+        "cli": "BINARY/ferryx-cli",
+        "mhc": "BINARY/mhc"
+      }
+    },
+    "maho-win": {
+      "ssh": "maho-win",
+      "os": "windows",
+      "python": "python",
+      "root": "C:/Users/sook/ferryx-wt/.evidence/per-supervisor-lease/maho-win",
+      "bin": {
+        "daemon": "BINARY/ferryx.exe",
+        "cli": "BINARY/ferryx-cli.exe",
+        "mhc": "BINARY/mhc.exe"
+      }
+    }
+  },
+  "machines": {
+    "a": {
+      "host": "omarchy"
+    },
+    "b": {
+      "host": "mac",
+      "gateway_port": 43921
+    },
+    "c": {
+      "host": "omarchy"
+    },
+    "d": {
+      "host": "omarchy"
+    },
+    "w": {
+      "host": "maho-win",
+      "gateway_port": 43922,
+      "autocrlf": true
+    }
+  }
+}

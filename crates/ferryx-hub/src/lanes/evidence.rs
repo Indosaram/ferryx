@@ -124,6 +124,7 @@ impl RemoteVerifier for GitRemote {
                 command
             }
         };
+        crate::child_env::bot_env(command.as_std_mut());
         let run = command.current_dir(cwd).kill_on_drop(true).output();
         let Ok(Ok(output)) = tokio::time::timeout(VERIFY_TIMEOUT, run).await else {
             return false;

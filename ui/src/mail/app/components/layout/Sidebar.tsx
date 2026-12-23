@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
+  Copy,
   FileText,
   Folder as FolderIcon,
   Inbox,
@@ -30,6 +31,8 @@ import * as api from "../../api";
 import { Avatar } from "../ui/Avatar";
 import { DropTargetFolder } from "../common/DragDrop";
 import { useConfirm } from "../ui/ConfirmDialog";
+import { MailFloatingContextMenu } from "../ui/context-menu";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { useToast } from "../ui/Toast";
 import { UNDO_WINDOW_MS, useDeferredCommits } from "../../hooks/useDeferredCommits";
 import { cn, getErrorMessage } from "../../lib/utils";
@@ -504,8 +507,6 @@ export function Sidebar({
   const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const renameInputRef = useRef<HTMLInputElement>(null);
-  const contextMenuRef = useRef<HTMLDivElement>(null);
-  const accountContextMenuRef = useRef<HTMLDivElement>(null);
 
   const [newSubfolderParent, setNewSubfolderParent] = useState<{ accountId: string; parentPath: string } | null>(null);
   const [newSubfolderName, setNewSubfolderName] = useState("");
@@ -608,16 +609,14 @@ export function Sidebar({
   }, [newSubfolderParent]);
 
   useEffect(() => {
-    if (!contextMenu && !accountContextMenu && !railMenu) return;
+    if (!railMenu) return;
     const trigger = document.activeElement;
-    const menu = contextMenu ? contextMenuRef.current : accountContextMenu ? accountContextMenuRef.current : railMenuRef.current;
+    const menu = railMenuRef.current;
     const items = Array.from(menu?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
     items[0]?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' || event.key === 'Tab') {
         if (event.key === 'Escape') event.preventDefault();
-        setContextMenu(null);
-        setAccountContextMenu(null);
         setRailMenu(null);
         if (trigger instanceof HTMLElement) trigger.focus();
       } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
@@ -629,12 +628,6 @@ export function Sidebar({
       }
     };
     const handler = (e: MouseEvent) => {
-      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
-        setContextMenu(null);
-      }
-      if (accountContextMenuRef.current && !accountContextMenuRef.current.contains(e.target as Node)) {
-        setAccountContextMenu(null);
-      }
       if (railMenuRef.current && !railMenuRef.current.contains(e.target as Node)) {
         setRailMenu(null);
       }
@@ -645,13 +638,11 @@ export function Sidebar({
       document.removeEventListener("mousedown", handler);
       menu?.removeEventListener('keydown', onKeyDown);
     };
-  }, [contextMenu, accountContextMenu, railMenu]);
+  }, [railMenu]);
 
   useLayoutEffect(() => {
-    if (contextMenu) placeMenu(contextMenuRef.current, contextMenu.x, contextMenu.y);
-    if (accountContextMenu) placeMenu(accountContextMenuRef.current, accountContextMenu.x, accountContextMenu.y);
     if (railMenu) placeMenu(railMenuRef.current, railMenu.x, railMenu.y);
-  }, [contextMenu, accountContextMenu, railMenu]);
+  }, [railMenu]);
 
   const authErrorAccountIds = useMemo(
     () => new Set(authErrors.map((error) => error.account_id)),
@@ -718,9 +709,11 @@ export function Sidebar({
   const handleAccountContextMenu = useCallback((e: React.MouseEvent, child: SidebarChildNode) => {
     e.preventDefault();
     setContextMenu(null);
+    const fromKeyboard = e.clientX === 0 && e.clientY === 0;
+    const anchor = fromKeyboard ? e.currentTarget.getBoundingClientRect() : null;
     setAccountContextMenu({
-      x: e.clientX,
-      y: e.clientY,
+      x: anchor ? anchor.left + Math.min(24, anchor.width / 2) : e.clientX,
+      y: anchor ? anchor.bottom : e.clientY,
       accountId: child.accountId,
       accountEmail: child.accountEmail,
     });
@@ -913,9 +906,9 @@ export function Sidebar({
     (e: React.MouseEvent, folder: Folder) => {
       e.preventDefault();
       setAccountContextMenu(null);
-      // Keyboard activation (Enter/Space) reports no pointer position
-      // (detail === 0); anchor the menu to the triggering control instead.
-      const fromKeyboard = e.type === "click" && e.detail === 0;
+      // Keyboard activation (Enter/Space or Shift+F10/ContextMenu at 0,0) reports no pointer position;
+      // anchor the menu to the triggering control instead.
+      const fromKeyboard = (e.type === "click" && e.detail === 0) || (e.clientX === 0 && e.clientY === 0);
       const anchor = fromKeyboard ? e.currentTarget.getBoundingClientRect() : null;
       setContextMenu({
         x: anchor ? anchor.left : e.clientX,
@@ -974,16 +967,17 @@ export function Sidebar({
 
   const handleDeleteFromMenu = useCallback(async () => {
     if (!contextMenu) return;
+    const target = contextMenu;
+    setContextMenu(null);
     const confirmed = await confirm({
       title: t("sidebar.deleteFolderTitle"),
-      message: t("sidebar.deleteFolderConfirm", { name: contextMenu.folderName }),
+      message: t("sidebar.deleteFolderConfirm", { name: target.folderName }),
       confirmLabel: t("common.delete"),
       danger: true,
     });
     if (confirmed) {
-      onDeleteFolder?.(contextMenu.accountId, contextMenu.folderId);
+      onDeleteFolder?.(target.accountId, target.folderId);
     }
-    setContextMenu(null);
   }, [contextMenu, onDeleteFolder, confirm, t]);
 
   const renderCustomFolderNode = (node: SidebarCustomFolderNode): React.ReactNode => {
@@ -1673,17 +1667,17 @@ export function Sidebar({
       </div>
 
       {contextMenu && (
-        <div
-          ref={contextMenuRef}
-          role="menu"
-          className="fixed z-50 min-w-[160px] rounded-xl border border-border bg-background py-1 shadow-lg"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+        <MailFloatingContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          onClose={() => setContextMenu(null)}
+          ariaLabel={contextMenu.folderName}
         >
           <button
             type="button"
             role="menuitem"
             onClick={handleCreateSubfolder}
-            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
+            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-surface-hover"
           >
             <Plus size={14} className="text-muted-foreground" />
             {t("sidebar.newSubfolder")}
@@ -1692,12 +1686,12 @@ export function Sidebar({
             type="button"
             role="menuitem"
             onClick={handleRenameStart}
-            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
+            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-surface-hover"
           >
             <FileText size={14} className="text-muted-foreground" />
             {t("sidebar.rename")}
           </button>
-          <hr className="my-1 border-border/60" />
+          <div role="separator" className="my-1 border-t border-border/60" />
           <button
             type="button"
             role="menuitem"
@@ -1707,20 +1701,20 @@ export function Sidebar({
             <Trash2 size={14} />
             {t("common.delete")}
           </button>
-        </div>
+        </MailFloatingContextMenu>
       )}
       {accountContextMenu && (
-        <div
-          ref={accountContextMenuRef}
-          role="menu"
-          className="fixed z-50 min-w-[160px] rounded-xl border border-border bg-background py-1 shadow-lg"
-          style={{ left: accountContextMenu.x, top: accountContextMenu.y }}
+        <MailFloatingContextMenu
+          x={accountContextMenu.x}
+          y={accountContextMenu.y}
+          onClose={() => setAccountContextMenu(null)}
+          ariaLabel={accountContextMenu.accountEmail}
         >
           <button
             type="button"
             role="menuitem"
             onClick={handleReconnectFromMenu}
-            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-card/80"
+            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-surface-hover"
             aria-label={t("auth.reconnectAccount", { accountEmail: accountContextMenu.accountEmail })}
           >
             {reconnectingAccountId === accountContextMenu.accountId ? (
@@ -1730,7 +1724,25 @@ export function Sidebar({
             )}
             {t("auth.reconnect")}
           </button>
-        </div>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const email = accountContextMenu.accountEmail;
+              setAccountContextMenu(null);
+              void copyTextToClipboard(email).then((ok) => {
+                if (ok) toast("success", t("common.copied", { defaultValue: "Copied" }));
+              });
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 pointer-coarse:min-h-11 text-left text-[13px] text-foreground transition-colors hover:bg-surface-hover"
+          >
+            <Copy size={14} className="text-muted-foreground" />
+            {t("sidebar.copyEmail", {
+              email: accountContextMenu.accountEmail,
+              defaultValue: `Copy ${accountContextMenu.accountEmail}`,
+            })}
+          </button>
+        </MailFloatingContextMenu>
       )}
     </aside>
   );

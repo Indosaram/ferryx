@@ -44,6 +44,7 @@ import type { MachineProjectTarget, RemoteContext } from "../lib/machineNavigati
 import { ShortcutsSection } from "./settings/ShortcutsSection";
 import { TerminalSection } from "./settings/TerminalSection";
 import { VaultSection } from "./settings/VaultSection";
+import { SETTINGS_NAV_GROUPS } from "./settings/sections";
 import type { SectionId } from "./settings/types";
 
 export type SettingsDialogProps = {
@@ -130,6 +131,11 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
   const [section, setSection] = useState<SectionId>(() =>
     resolveInitialSection(initialSection),
   );
+  useEffect(() => {
+    if (initialSection !== undefined) {
+      setSection(resolveInitialSection(initialSection));
+    }
+  }, [initialSection]);
   const isMac = isMacShortcutPlatform();
   const advancedFeatures = useAdvancedFeatures();
   const hasStoreBrowser = useBrowserStore(
@@ -399,12 +405,18 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
               onAccountSessionChange={handleAccountSessionChange}
             />
           ) : null}
-          {section === "plan" && planAvailable ? (
-            <PlanSection
-              accountOrigin={planAuth.origin}
-              accountSessionToken={planAuth.token}
-              onUnavailable={hidePlanSection}
-            />
+          {section === "plan" ? (
+            planAvailable ? (
+              <PlanSection
+                accountOrigin={planAuth.origin}
+                accountSessionToken={planAuth.token}
+                onUnavailable={hidePlanSection}
+              />
+            ) : (
+              <div className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
+                Sign in to a Ferryx account in <span className="font-medium text-foreground">Remote</span> settings to view your plan and usage.
+              </div>
+            )
           ) : null}
         </div>
       </main>
@@ -427,42 +439,30 @@ interface NavGroup {
   items: NavItem[];
 }
 
-const NAV_GROUPS: NavGroup[] = [
-  {
-    heading: "Workspace",
-    items: [
-      { id: "general", label: "General", icon: Settings2, iconClass: "bg-status-idle", sub: "Startup, tabs, updates", keywords: "general startup tab sidebar behavior update cli" },
-      { id: "appearance", label: "Appearance", icon: Palette, iconClass: "bg-accent", sub: "Theme and colors", keywords: "appearance theme color dark light t3code" },
-      { id: "terminal", label: "Terminal", icon: TerminalSquare, iconClass: "bg-status-success", sub: "Font, shell, scrollback", keywords: "terminal font shell scrollback ghostty" },
-      { id: "shortcuts", label: "Keyboard Shortcuts", icon: Keyboard, iconClass: "bg-muted-foreground", sub: "Modifier chords", keywords: "keyboard shortcuts hotkey keybinding chord" },
-    ],
-  },
-  {
-    heading: "Agents",
-    items: [
-      { id: "chat", label: "Chat", icon: MessageSquare, iconClass: "bg-status-working", sub: "Tool calls, math", keywords: "chat display tool calls math screen reader" },
-      { id: "agents", label: "Agents", icon: Bot, iconClass: "bg-primary", sub: "Defaults and installs", keywords: "agents cli codex claude default supervisor" },
-      { id: "voice", label: "Voice", icon: Mic, iconClass: "bg-status-warning", sub: "Dictation provider", keywords: "voice dictation speech api key realtime" },
-    ],
-  },
-  {
-    heading: "Connections",
-    items: [
-      { id: "remote", label: "Remote", icon: Radio, iconClass: "bg-status-working", sub: "Machines and pairing", keywords: "remote machine ssh pairing discovered tailscale" },
-      { id: "mcp", label: "MCP Server", icon: Plug, iconClass: "bg-status-success", sub: "Local agent bridge", keywords: "mcp server loopback token bearer claude codex cursor audit" },
-      { id: "browser", label: "Browser", icon: Globe, iconClass: "bg-accent", sub: "Engine and extensions", keywords: "browser engine default extensions passwords sync site" },
-      { id: "notifications", label: "Notifications", icon: Bell, iconClass: "bg-destructive", sub: "Sounds and alerts", keywords: "notifications sound volume bell alert" },
-    ],
-  },
-  {
-    heading: "Account",
-    items: [
-      { id: "plan", label: "Plan", icon: CreditCard, iconClass: "bg-status-success", sub: "Usage and billing", keywords: "plan usage billing subscription account" },
-      { id: "vault", label: "Vault", icon: KeyRound, iconClass: "bg-status-warning", sub: "Secrets and keys", keywords: "vault secrets keys devices audit mcp" },
-      { id: "permissions", label: "Permissions", icon: Shield, iconClass: "bg-status-idle", sub: "OS access", keywords: "permissions screen recording accessibility microphone" },
-    ],
-  },
-];
+const SECTION_ICONS: Record<Exclude<SectionId, "ssh">, ComponentType<{ className?: string }>> = {
+  general: Settings2,
+  appearance: Palette,
+  terminal: TerminalSquare,
+  shortcuts: Keyboard,
+  chat: MessageSquare,
+  agents: Bot,
+  voice: Mic,
+  remote: Radio,
+  mcp: Plug,
+  browser: Globe,
+  notifications: Bell,
+  plan: CreditCard,
+  vault: KeyRound,
+  permissions: Shield,
+};
+
+const NAV_GROUPS: NavGroup[] = SETTINGS_NAV_GROUPS.map((group) => ({
+  heading: group.heading,
+  items: group.items.map((item) => ({
+    ...item,
+    icon: SECTION_ICONS[item.id as Exclude<SectionId, "ssh">] ?? Settings2,
+  })),
+}));
 
 function NavCategoryHeading({ children }: { children: ReactNode }) {
   return (

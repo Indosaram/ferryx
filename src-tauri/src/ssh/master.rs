@@ -142,13 +142,18 @@ async fn acquire_create_lock(key: &ConnectionKey) -> CreateLockGuard {
 }
 
 #[cfg(not(windows))]
-fn control_path(key: &ConnectionKey) -> PathBuf {
+fn control_path_for_pid(key: &ConnectionKey, pid: u32) -> PathBuf {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut hasher);
     crate::daemon::server::get_runtime_dir()
         .join("ssh")
-        .join(format!("{:016x}.sock", hasher.finish()))
+        .join(format!("p{pid}-{:016x}.sock", hasher.finish()))
+}
+
+#[cfg(not(windows))]
+fn control_path(key: &ConnectionKey) -> PathBuf {
+    control_path_for_pid(key, std::process::id())
 }
 
 #[cfg(windows)]
@@ -446,8 +451,26 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
     }
     if !established {
         unlink_socket(&socket).await;
+        let supervisor_pid = child.id();
+        // Closing liveness delivers EOF to the supervisor cat >/dev/null, letting it run
+        // kill -TERM $child; wait $child; kill -KILL -- -$$. Killing only /bin/sh with
+        // child.kill() immediately strands the forked ssh -M as an orphan (PPID=1).
         drop(liveness);
-        let _ = child.kill().await;
+        if tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+            .await
+            .is_err()
+        {
+            #[cfg(not(windows))]
+            if let Some(pid) = supervisor_pid {
+                // SAFETY: supervisor_command called setsid() in pre_exec, so -pid
+                // targets the supervisor process group (both /bin/sh and ssh -M).
+                unsafe {
+                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
         return Err(IpcError::new(
             IpcErrorCode::IoError,
             "SSH master did not become usable in time",
@@ -855,6 +878,20 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .contains_key(&key),
             "a password host must not leave a table entry behind"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn control_path_differs_across_process_ids() {
+        let key = ConnectionKey::of(&host("multi.example"));
+        assert_ne!(
+            control_path_for_pid(&key, 1001),
+            control_path_for_pid(&key, 1002)
+        );
+        assert_eq!(
+            control_path(&key),
+            control_path_for_pid(&key, std::process::id())
         );
     }
 }

@@ -13,7 +13,6 @@
 //! (docs/design/hub-owner-reporting.md section 4): it is never posted to the owner's DM. Only
 //! home-channel conversations still show it.
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -63,10 +62,8 @@ pub fn is_owner_lead(key: &SessionKey, owner: &str) -> bool {
         .any(|home| !home.is_empty() && home == key.channel_id)
 }
 
-fn tools() -> &'static Mutex<HashMap<String, (String, Instant)>> {
-    static TOOLS: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
-    TOOLS.get_or_init(Default::default)
-}
+static TOOLS: crate::running_bot::BotSlot<HashMap<String, (String, Instant)>> =
+    crate::running_bot::BotSlot::new();
 
 /// The most recent tool a session's running turn started, shown in interim edits.
 pub fn record_tool_activity(storage_key: &str, tool: &str) {
@@ -75,28 +72,28 @@ pub fn record_tool_activity(storage_key: &str, tool: &str) {
         return;
     }
     let now = Instant::now();
-    let mut map = tools().lock().expect("tool activity");
-    map.retain(|_, (_, at)| now.duration_since(*at) < TOOL_ACTIVITY_TTL);
-    map.insert(
-        storage_key.to_owned(),
-        (tool.chars().take(60).collect(), now),
-    );
+    TOOLS.with(|map| {
+        map.retain(|_, (_, at)| now.duration_since(*at) < TOOL_ACTIVITY_TTL);
+        map.insert(
+            storage_key.to_owned(),
+            (tool.chars().take(60).collect(), now),
+        );
+    });
 }
 
 pub fn clear_tool_activity(storage_key: &str) {
-    tools().lock().expect("tool activity").remove(storage_key);
+    TOOLS.with(|map| map.remove(storage_key));
 }
 
 fn last_tool(storage_key: &str) -> Option<String> {
-    let mut map = tools().lock().expect("tool activity");
-    match map.get(storage_key) {
+    TOOLS.with(|map| match map.get(storage_key) {
         Some((tool, at)) if at.elapsed() < TOOL_ACTIVITY_TTL => Some(tool.clone()),
         Some(_) => {
             map.remove(storage_key);
             None
         }
         None => None,
-    }
+    })
 }
 
 /// Drops leading `[2026-10-23 09:00 KST]`-style stamps the prompt renderer adds. A lane-event

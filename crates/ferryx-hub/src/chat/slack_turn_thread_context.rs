@@ -3,12 +3,12 @@
 //! read through [`super::super::slack_web::thread_messages`], which reuses one read per thread
 //! for a minute, so the ingress root quote and this block share it.
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::super::session::SessionKey;
+use crate::running_bot::BotSlot;
 
 /// How many of the bot's own posts in the thread a turn sees, newest last.
 const BOT_POSTS: usize = 5;
@@ -45,20 +45,16 @@ pub(crate) struct ThreadContext {
 
 impl ThreadContext {
     pub fn delivered(&self) {
-        let mut seen = seen()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if seen.len() >= SEEN_SESSIONS && !seen.contains_key(&self.session) {
-            seen.clear();
-        }
-        seen.insert(self.session.clone(), self.fingerprint.clone());
+        SEEN.with(|seen| {
+            if seen.len() >= SEEN_SESSIONS && !seen.contains_key(&self.session) {
+                seen.clear();
+            }
+            seen.insert(self.session.clone(), self.fingerprint.clone());
+        });
     }
 }
 
-fn seen() -> &'static Mutex<HashMap<String, String>> {
-    static SEEN: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    SEEN.get_or_init(Mutex::default)
-}
+static SEEN: BotSlot<HashMap<String, String>> = BotSlot::new();
 
 /// The thread context of a Slack thread turn. `None` for a top-level message (the owner DM
 /// stays as it was), a thread with nothing to show, a block this engine thread already saw,
@@ -99,11 +95,7 @@ pub(crate) async fn load(turn: &ThreadTurn<'_>) -> Option<ThreadContext> {
     digest.update(block.as_bytes());
     let fingerprint = hex(&digest.finalize()[..16]);
     let session = key.storage_key();
-    let unchanged = seen()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&session)
-        == Some(&fingerprint);
+    let unchanged = SEEN.with(|seen| seen.get(&session) == Some(&fingerprint));
     if unchanged && !turn.fresh_engine {
         return None;
     }

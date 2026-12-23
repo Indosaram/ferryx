@@ -126,4 +126,101 @@ describe("useEdgeSwipeBack", () => {
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
+  it("writes !important inline styles while dragging and never clobbers another gesture's transform on disable, vertical drag, or transitioncancel interruption", () => {
+    const { getByTestId, rerender } = render(<Screen enabled onBack={vi.fn()} />);
+    const screen = getByTestId("screen");
+
+    // Active drag writes !important so it beats overlay animation / reduced-motion rules.
+    screen.dispatchEvent(pointer("pointerdown", 10));
+    screen.dispatchEvent(pointer("pointermove", 50));
+    expect(screen.style.getPropertyPriority("transform")).toBe("important");
+    expect(screen.style.getPropertyPriority("transition")).toBe("important");
+
+    // Cancel starts spring-back. A descendant's bubbling transitionend must be ignored.
+    screen.dispatchEvent(pointer("pointercancel", 50));
+    const child = document.createElement("button");
+    screen.appendChild(child);
+    child.dispatchEvent(new Event("transitionend", { bubbles: true }));
+    expect(screen.style.transition).toContain("transform 250ms");
+
+    // Simulate useDragDismiss interrupting mid-spring-back: it overwrites transition/transform
+    // (which fires transitioncancel on the panel) and then triggers close -> enabled=false.
+    screen.style.setProperty("transition", "none", "important");
+    screen.style.setProperty("transform", "translate3d(0, 100%, 0)", "important");
+    const cancelEvent = new Event("transitioncancel", { bubbles: true });
+    Object.defineProperty(cancelEvent, "propertyName", { value: "transform" });
+    screen.dispatchEvent(cancelEvent);
+
+    // Vertical drag abandon and disable cleanup must both leave useDragDismiss's transform intact.
+    screen.dispatchEvent(pointer("pointerdown", 10, 100));
+    screen.dispatchEvent(pointer("pointermove", 12, 160));
+    screen.dispatchEvent(pointer("pointerup", 12, 160));
+    expect(screen.style.transform).toBe("translate3d(0, 100%, 0)");
+
+    rerender(<Screen enabled={false} onBack={vi.fn()} />);
+    expect(screen.style.transform).toBe("translate3d(0, 100%, 0)");
+  });
+
+  it("ignores a swipe that starts inside a horizontally scrolled descendant (including iOS Text node touch targets) and abandons leftward drags", () => {
+    const onBack = vi.fn();
+    function WithScroller() {
+      const ref = useEdgeSwipeBack({ enabled: true, onBack });
+      return (
+        <div ref={ref} data-testid="screen">
+          <div data-testid="scroller">
+            <span data-testid="code">long line</span>
+          </div>
+        </div>
+      );
+    }
+    const { getByTestId } = render(<WithScroller />);
+    const scroller = getByTestId("scroller");
+    const code = getByTestId("code");
+    const textNode = code.firstChild!;
+    scroller.scrollLeft = 40;
+    drag(code, 10, 130);
+    expect(onBack).not.toHaveBeenCalled();
+
+    // iOS Safari / WKWebView delivers TouchEvent targets on Text nodes inside spans.
+    const touchOn = (target: Node, type: string, x: number) => {
+      const point = { identifier: 9, clientX: x, clientY: 200, target } as unknown as Touch;
+      const event = new Event(type, { bubbles: true, cancelable: true }) as TouchEvent;
+      Object.defineProperty(event, "touches", { value: type === "touchend" ? [] : [point] });
+      Object.defineProperty(event, "changedTouches", { value: [point] });
+      return event;
+    };
+    textNode.dispatchEvent(touchOn(textNode, "touchstart", 10));
+    for (let x = 30; x <= 130; x += 20) textNode.dispatchEvent(touchOn(textNode, "touchmove", x));
+    textNode.dispatchEvent(touchOn(textNode, "touchend", 130));
+    expect(onBack).not.toHaveBeenCalled();
+
+    // Even when scrollLeft === 0, dragging LEFT from the left 24px edge must not block panning.
+    scroller.scrollLeft = 0;
+    textNode.dispatchEvent(touchOn(textNode, "touchstart", 20));
+    const leftMove = touchOn(textNode, "touchmove", 4);
+    textNode.dispatchEvent(leftMove);
+    textNode.dispatchEvent(touchOn(textNode, "touchend", 4));
+    expect(leftMove.defaultPrevented).toBe(false);
+    expect(onBack).not.toHaveBeenCalled();
+
+    // Rightward drag when scrollLeft === 0 still triggers back.
+    drag(code, 10, 130);
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps gliding right when exitOnCommit is true and enabled turns false on close", () => {
+    const onBack = vi.fn();
+    function Overlay({ enabled }: { enabled: boolean }) {
+      const ref = useEdgeSwipeBack({ enabled, onBack, exitOnCommit: true });
+      return <div ref={ref} data-testid="overlay" />;
+    }
+    const { getByTestId, rerender } = render(<Overlay enabled />);
+    const overlay = getByTestId("overlay");
+    drag(overlay, 10, 130);
+    expect(onBack).toHaveBeenCalledTimes(1);
+    expect(overlay.style.transform).toBe("translate3d(100%, 0, 0)");
+    rerender(<Overlay enabled={false} />);
+    expect(overlay.style.transform).toBe("translate3d(100%, 0, 0)");
+  });
+
 });

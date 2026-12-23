@@ -624,7 +624,7 @@ impl Sweep<'_> {
     async fn run(self) -> Result<ReconcileReport, LifecycleError> {
         let mut current = self.catalog.load().await?;
         let mut report = ReconcileReport::default();
-        let mut deleted_names: Vec<String> = Vec::new();
+        let mut deleted_sandboxes: Vec<(String, String)> = Vec::new();
 
         let provider_entries: Vec<(&str, &Arc<dyn SandboxProvider>)> =
             self.providers.iter().collect();
@@ -666,8 +666,8 @@ impl Sweep<'_> {
                     // (b) The provider's listing does not have it. Tombstone only on proof.
                     match provider.get(&row.sandbox_id).await {
                         Ok(info) if info.state == SandboxState::Deleted => {
-                            mark_deleted(&mut current, &row.name);
-                            deleted_names.push(row.name.clone());
+                            mark_deleted(&mut current, &row.name, &row.sandbox_id);
+                            deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
                             report.records.push(record(
                                 provider_name,
                                 &row,
@@ -675,8 +675,8 @@ impl Sweep<'_> {
                             ));
                         }
                         Err(error) if error.is_not_found() => {
-                            mark_deleted(&mut current, &row.name);
-                            deleted_names.push(row.name.clone());
+                            mark_deleted(&mut current, &row.name, &row.sandbox_id);
+                            deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
                             report.records.push(record(
                                 provider_name,
                                 &row,
@@ -697,15 +697,15 @@ impl Sweep<'_> {
                 if row.is_past_hard_deadline(self.now_ms) {
                     match provider.delete(&row.sandbox_id).await {
                         Ok(()) => {
-                            mark_deleted(&mut current, &row.name);
-                            deleted_names.push(row.name.clone());
+                            mark_deleted(&mut current, &row.name, &row.sandbox_id);
+                            deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
                             report
                                 .records
                                 .push(record(provider_name, &row, SweepAction::Deleted));
                         }
                         Err(error) if error.is_not_found() => {
-                            mark_deleted(&mut current, &row.name);
-                            deleted_names.push(row.name.clone());
+                            mark_deleted(&mut current, &row.name, &row.sandbox_id);
+                            deleted_sandboxes.push((row.name.clone(), row.sandbox_id.clone()));
                             report
                                 .records
                                 .push(record(provider_name, &row, SweepAction::Deleted));
@@ -797,12 +797,12 @@ impl Sweep<'_> {
             }
         }
 
-        if !deleted_names.is_empty() {
+        if !deleted_sandboxes.is_empty() {
             current = self
                 .catalog
                 .modify(move |latest| {
-                    for name in &deleted_names {
-                        mark_deleted(latest, name);
+                    for (name, sandbox_id) in &deleted_sandboxes {
+                        mark_deleted(latest, name, sandbox_id);
                     }
                 })
                 .await?;
@@ -836,8 +836,12 @@ fn record(provider: &str, row: &CatalogRow, action: SweepAction) -> SweepRecord 
     }
 }
 
-fn mark_deleted(catalog: &mut Catalog, name: &str) {
-    if let Some(row) = catalog.rows.iter_mut().find(|row| row.name == name) {
+fn mark_deleted(catalog: &mut Catalog, name: &str, sandbox_id: &str) {
+    if let Some(row) = catalog
+        .rows
+        .iter_mut()
+        .find(|row| row.name == name && row.sandbox_id == sandbox_id)
+    {
         row.state = SandboxState::Deleted;
     }
 }
@@ -2514,6 +2518,135 @@ mod tests {
         assert_eq!(
             LifecycleError::Catalog(IpcError::new(IpcErrorCode::IoError, "boom")).code(),
             "CATALOG_ERROR"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_does_not_tombstone_a_recreated_sandbox_with_the_same_name() {
+        struct RecreatingProvider {
+            catalog: CatalogStore,
+            replacement: CatalogRow,
+        }
+
+        #[async_trait::async_trait]
+        impl SandboxProvider for RecreatingProvider {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    ttl_required: false,
+                    max_ttl_seconds: None,
+                    transport: Transport::Ssh,
+                    native_auto_stop: true,
+                }
+            }
+            async fn create(&self, _req: CreateSandbox) -> Result<String, SandboxError> {
+                unreachable!()
+            }
+            async fn get(
+                &self,
+                sandbox_id: &str,
+            ) -> Result<super::super::SandboxInfo, SandboxError> {
+                // Simulate a concurrent `cloud create` reusing the same name with a new sandbox_id
+                // while the sweep is confirming the old sandbox is gone.
+                let replacement = self.replacement.clone();
+                self.catalog
+                    .modify(move |catalog| {
+                        catalog.upsert(replacement);
+                    })
+                    .await
+                    .expect("upsert replacement");
+                Err(SandboxError::new(
+                    ErrorKind::NotFound,
+                    "fake",
+                    sandbox_id,
+                    "old sandbox gone",
+                ))
+            }
+            async fn stop(&self, _sandbox_id: &str) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn resume(
+                &self,
+                _sandbox_id: &str,
+                _ttl_seconds: Option<u64>,
+            ) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn delete(&self, _sandbox_id: &str) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn extend_ttl(
+                &self,
+                _sandbox_id: &str,
+                _ttl_seconds: Option<u64>,
+            ) -> Result<(), SandboxError> {
+                Ok(())
+            }
+            async fn exec(
+                &self,
+                _sandbox_id: &str,
+                _command: &str,
+                _timeout_seconds: u64,
+            ) -> Result<super::super::ExecResult, SandboxError> {
+                unreachable!()
+            }
+            async fn list(&self) -> Result<Vec<super::super::ListedSandbox>, SandboxError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = store(&dir);
+        let old_row = CatalogRow {
+            name: "fx-reuse".into(),
+            provider: "fake".into(),
+            sandbox_id: "sbx-old".into(),
+            transport: Transport::Ssh,
+            created_at: 1_000,
+            last_used_at: 1_000,
+            ttl_seconds: 1_800,
+            hard_deadline: 100_000_000,
+            state: SandboxState::Ready,
+            socket_path: None,
+            slot: None,
+            profile: Profile::Omo,
+        };
+        let mut new_row = old_row.clone();
+        new_row.sandbox_id = "sbx-new".into();
+        new_row.created_at = 2_000;
+        new_row.last_used_at = 2_000;
+
+        catalog
+            .modify({
+                let old_row = old_row.clone();
+                move |c| {
+                    c.upsert(old_row);
+                }
+            })
+            .await
+            .expect("seed old row");
+
+        let mut registry = ProviderRegistry::new();
+        registry.insert(
+            "fake",
+            Arc::new(RecreatingProvider {
+                catalog: catalog.clone(),
+                replacement: new_row.clone(),
+            }) as Arc<dyn SandboxProvider>,
+        );
+
+        let report = reconcile_with(&catalog, &registry, None, None, 2_500)
+            .await
+            .expect("reconcile succeeds");
+        assert_eq!(report.records.len(), 1);
+        assert_eq!(report.records[0].sandbox_id, "sbx-old");
+
+        let after = catalog.load().await.expect("load catalog");
+        let saved = after.row("fx-reuse").expect("new row still present");
+        assert_eq!(saved.sandbox_id, "sbx-new");
+        assert_eq!(
+            saved.state,
+            SandboxState::Ready,
+            "sweep must not tombstone a newer sandbox that reused the same name"
         );
     }
 }

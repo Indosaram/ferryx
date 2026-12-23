@@ -86,7 +86,12 @@ import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
 import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
-import { RemoteFileViewerSheet, WORKTREE_FILE_READ_ROUTE, type FileViewerTarget } from "./RemoteFileViewerSheet";
+import {
+  RemoteFileViewerSheet,
+  WORKTREE_FILE_READ_ROUTE,
+  type FileReadSendOptions,
+  type FileViewerTarget,
+} from "./RemoteFileViewerSheet";
 import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
@@ -7678,14 +7683,19 @@ export const RemoteHostConnection: React.FC<{
   const worktreeRequest = useCallback(async (
     machineId: string | null,
     path: string,
-    init: { readonly method: "GET" | "POST" | "DELETE"; readonly body?: string },
+    init: { readonly method: "GET" | "POST" | "DELETE"; readonly body?: string; readonly signal?: AbortSignal },
   ): Promise<WorktreeResponse | null> => {
     const headers = (bearer: string) => ({
       Authorization: `Bearer ${bearer}`,
       ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
     });
     if (token && (!isAccountMode || !machineId || machineId === activeMachineId)) {
-      const response = await remoteFetch(transportBaseUrl, path, { method: init.method, headers: headers(token), body: init.body });
+      const response = await remoteFetch(transportBaseUrl, path, {
+        method: init.method,
+        headers: headers(token),
+        body: init.body,
+        signal: init.signal,
+      });
       return { status: response.status, body: await response.text() };
     }
     if (!isAccountMode || !machineId) return null;
@@ -7694,15 +7704,18 @@ export const RemoteHostConnection: React.FC<{
         method: init.method,
         headers: headers(link.deviceToken),
         ...(init.body === undefined ? {} : { body: init.body }),
+        ...(init.signal === undefined ? {} : { signal: init.signal }),
       });
       return { status: response.status, body: new TextDecoder().decode(response.body) };
     };
     // Borrowing the pooled tunnel keeps the sidebar's link open, so its refetch sees the change.
     const pooled = accountDiscovery.peekConnection(machineId);
     if (pooled) return send(pooled);
+    if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const connection = await accountDiscovery.acquireConnection(machineId);
     if (!connection) return null;
     try {
+      if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       return await send(connection);
     } finally {
       try { connection.close(); } catch {}
@@ -7770,28 +7783,49 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [accountDiscovery.machines, activeMachineId, isAccountMode, model.context.workspaceId, newWorktreeBusy, newWorktreeName, newWorktreeTarget, phoneHome, phoneNav, selectContext, token, worktreeRequest]);
 
-  /* Chat file links open the read-only viewer, read under the chat's own session root. */
+  /* Chat and terminal file links open the read-only viewer under the active session (or managed
+     worktree when a chat runs without a PTY). The target pins the owning machine so a machine
+     switch never reads from the wrong computer, and any context switch or disconnect dismisses
+     the sheet. */
   const [fileViewerTarget, setFileViewerTarget] = useState<FileViewerTarget | null>(null);
+  const fileViewerScopeKey = `${token ? "1" : "0"}\u0000${activeMachineId ?? ""}\u0000${effectiveSessionId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}\u0000${phoneHome ? phoneNav.screen.kind : "wide"}`;
+  useEffect(() => {
+    setFileViewerTarget(null);
+  }, [fileViewerScopeKey]);
+  const canOpenFile = Boolean(effectiveSessionId || (model.context.workspaceId && model.context.worktreeSlug));
   const openChatFile = useCallback((path: string, line?: number) => {
-    if (!effectiveSessionId) return;
-    setFileViewerTarget({ sessionId: effectiveSessionId, path, ...(line ? { line } : {}) });
-  }, [effectiveSessionId]);
-  /* A path the terminal printed is relative to the shell's working directory, not the session
-     root: when the machine reports the session's cwd inside the known checkout, the link is
-     re-based onto it (still relative to the root the read route jails to). An unknown cwd keeps
-     the root. */
+    if (effectiveSessionId) {
+      setFileViewerTarget({
+        sessionId: effectiveSessionId,
+        path,
+        machineId: activeMachineId,
+        ...(line ? { line } : {}),
+      });
+      return;
+    }
+    if (model.context.workspaceId && model.context.worktreeSlug) {
+      setFileViewerTarget({
+        worktreeId: `${model.context.workspaceId}/${model.context.worktreeSlug}`,
+        path,
+        machineId: activeMachineId,
+        ...(line ? { line } : {}),
+      });
+    }
+  }, [activeMachineId, effectiveSessionId, model.context.workspaceId, model.context.worktreeSlug]);
+  /* The gateway resolves a session's paths against its registered root and falls back to the
+     shell's live working directory inside that root; forwarding the token directly avoids
+     double-prefixing sessions spawned in a subdirectory of the checkout. */
   const openTerminalFile = useCallback((path: string, line?: number) => {
-    const root = normalizeRemoteWorktreePath(model.context.worktreePath);
-    const cwd = effectiveSessionId
-      ? normalizeRemoteWorktreePath(activeMachineInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId)?.cwd)
-      : null;
-    const relativeCwd = root && cwd && cwd !== root && isRemotePathWithinWorktree(cwd, root) ? cwd.slice(root.length).replace(/^[\\/]+/, "") : "";
-    const isRelative = !/^([\\/]|[A-Za-z]:[\\/]|~)/.test(path);
-    openChatFile(isRelative && relativeCwd ? `${relativeCwd}/${path.replace(/^\.\//, "")}` : path, line);
-  }, [activeMachineInventory, effectiveSessionId, model.context.worktreePath, openChatFile]);
+    openChatFile(path, line);
+  }, [openChatFile]);
   const closeFileViewer = useCallback(() => setFileViewerTarget(null), []);
   const readWorktreeFile = useCallback(
-    (body: string) => worktreeRequest(activeMachineId, WORKTREE_FILE_READ_ROUTE, { method: "POST", body }),
+    (body: string, options?: FileReadSendOptions) =>
+      worktreeRequest(
+        options?.machineId !== undefined ? options.machineId : activeMachineId,
+        WORKTREE_FILE_READ_ROUTE,
+        { method: "POST", body, signal: options?.signal },
+      ),
     [activeMachineId, worktreeRequest],
   );
 
@@ -9683,7 +9717,7 @@ export const RemoteHostConnection: React.FC<{
                 onStopExecution={() => void stopChatExecution()}
                 onInterrupt={() => void stopChatExecution()}
                 onOpenTerminal={() => setViewMode("terminal")}
-                onOpenFile={openChatFile}
+                onOpenFile={canOpenFile ? openChatFile : undefined}
                 continuationOffers={continuationAffordance?.modes}
                 onContinueInNewPane={continuationAffordance ? continueInNewPane : undefined}
                 continuationHeld={
@@ -10114,7 +10148,7 @@ export const RemoteHostConnection: React.FC<{
         target={fileViewerTarget}
         send={readWorktreeFile}
         onClose={closeFileViewer}
-        edgeSwipe={edgeSwipeHost}
+        edgeSwipe={!desktopSidebar && edgeSwipeHost}
       />
 
       {isAccountMode ? (

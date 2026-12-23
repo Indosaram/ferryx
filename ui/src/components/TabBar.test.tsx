@@ -1,10 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ActivitySummary } from "../lib/activity";
-import { saveBrowserSettings } from "../lib/browserSettings";
+import { saveAdvancedFeatures } from "../lib/advancedFeatures";
+import { readLastUsedAccount, type AgentAccountProfile } from "../lib/agentAccounts";
+import { saveBrowserSettings, setChromiumEngineAvailable } from "../lib/browserSettings";
 import { clearSleepingSessions } from "../lib/sessionLifecycle";
 import { saveShortcutOverrides } from "../lib/shortcutOverrides";
 import { formatBindingLabel, isMacShortcutPlatform } from "../lib/shortcuts";
@@ -275,6 +277,45 @@ describe("TabBar", () => {
     expect(screen.getByText("browser").previousElementSibling?.tagName.toLowerCase()).toBe("svg");
   });
 
+  it("suppresses the duplicate working spinner while reconnecting but keeps non-spinner attention dots", () => {
+    render(
+      <TabBar
+        tabs={[
+          terminalTab("tab-reconnecting-working", "working"),
+          terminalTab("tab-reconnecting-waiting", "waiting"),
+          terminalTab("tab-disconnected-working", "disconnected"),
+        ]}
+        activeTabId="tab-reconnecting-working"
+        connectionStateByTabId={{
+          "tab-reconnecting-working": "reconnecting",
+          "tab-reconnecting-waiting": "reconnecting",
+          "tab-disconnected-working": "disconnected",
+        }}
+        activityByTabId={{
+          "tab-reconnecting-working": activity({ workingCount: 1, runningCount: 1, hasWorking: true }),
+          "tab-reconnecting-waiting": activity({ waitingCount: 1, hasWaiting: true }),
+          "tab-disconnected-working": activity({ workingCount: 1, runningCount: 1, hasWorking: true }),
+        }}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+      />,
+    );
+
+    const reconnectingWorking = getTab("working");
+    expect(within(reconnectingWorking).getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "reconnecting");
+    expect(within(reconnectingWorking).queryByTestId("tab-working-indicator")).toBeNull();
+    expect(reconnectingWorking.querySelectorAll(".animate-spin")).toHaveLength(1);
+
+    const reconnectingWaiting = getTab("waiting");
+    expect(within(reconnectingWaiting).getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "reconnecting");
+    expect(within(reconnectingWaiting).getByTestId("tab-waiting-indicator")).toBeInTheDocument();
+
+    const disconnectedWorking = getTab("disconnected");
+    expect(within(disconnectedWorking).getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "disconnected");
+    expect(within(disconnectedWorking).getByTestId("tab-working-indicator")).toBeInTheDocument();
+  });
+
   it("keeps whole-tab split actions separate from terminal-pane split actions", () => {
     const onSplitRight = vi.fn();
     const onMoveTabToSplit = vi.fn();
@@ -438,7 +479,7 @@ describe("TabBar", () => {
 
     fireEvent.contextMenu(getTab("main"));
     expect(menuItem("close").enabled).toBe(false);
-    expect(menuItem("pin").label).toBe("Unpin tab");
+    expect(menuItem("pin").label).toBe("Unpin Tab");
     clickMenuItem("pin");
     expect(onTogglePin).toHaveBeenLastCalledWith("tab-a", false);
     expect(onClose).not.toHaveBeenCalled();
@@ -508,7 +549,7 @@ describe("TabBar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New tab" }));
     clickMenuItem("new-browser");
-    expect(onAddBrowser).toHaveBeenCalledWith("about:blank");
+    expect(onAddBrowser).toHaveBeenCalledWith("about:blank", "default");
 
     fireEvent.pointerDown(screen.getByRole("button", { name: "Action" }), { button: 0 });
     expect(nativeWindow.startDragging).not.toHaveBeenCalled();
@@ -530,7 +571,28 @@ describe("TabBar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New tab" }));
     clickMenuItem("new-browser");
-    expect(onAddBrowser).toHaveBeenCalledWith("https://example.com/start");
+    expect(onAddBrowser).toHaveBeenCalledWith("https://example.com/start", "default");
+  });
+
+  it("explicitly passes private profileId on New Browser Tab when Private is configured as default", () => {
+    saveBrowserSettings({ defaultProfileId: "private" });
+    const onAddBrowser = vi.fn();
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        onAddBrowser={onAddBrowser}
+      />,
+    );
+
+    const plusBtn = screen.getByRole("button", { name: "New tab" });
+    expect(plusBtn).toHaveAttribute("aria-haspopup", "menu");
+    fireEvent.click(plusBtn);
+    clickMenuItem("new-browser");
+    expect(onAddBrowser).toHaveBeenCalledWith("about:blank", "private");
   });
 
   it("disables terminal split for browser tabs while preserving whole-tab split", () => {
@@ -681,11 +743,242 @@ describe("TabBar", () => {
     fireEvent.click(screen.getByRole("button", { name: "New tab" }));
     expect(nativeMenu.lastCall?.command).toBe("cmd_native_new_tab_menu");
     expect(menuItems()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "section:agents", label: "Agents", enabled: false }),
       expect.objectContaining({ id: "agent:claude", label: "Claude", icon: "agent:claude" }),
       expect.objectContaining({ id: "agent:aider", label: "Aider", icon: "agent:aider" }),
     ]));
     clickMenuItem("agent:claude");
     expect(onLaunchAgent).toHaveBeenCalledWith(agents[0]);
+  });
+
+  it("uses Tauri accelerator syntax and menu icons for standard entries and custom agent fallbacks", () => {
+    const onOpenSettings = vi.fn();
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        onAddBrowser={vi.fn()}
+        onOpenSettings={onOpenSettings}
+        agents={[
+          { name: "maho", command: "maho", args: "" },
+          { name: "my-custom-cli", command: "my-custom-cli", args: "" },
+        ]}
+        onLaunchAgent={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    expect(nativeMenu.lastCall?.command).toBe("cmd_native_new_tab_menu");
+    expect(menuItem("new-terminal")).toEqual(expect.objectContaining({
+      id: "new-terminal",
+      label: "New Terminal",
+      icon: "terminal",
+      shortcut: "CmdOrCtrl+T",
+    }));
+    expect(menuItem("new-browser")).toEqual(expect.objectContaining({
+      id: "new-browser",
+      label: "New Browser Tab",
+      icon: "browser",
+      shortcut: "CmdOrCtrl+Shift+B",
+    }));
+    expect(menuItem("agent:maho")).toEqual(expect.objectContaining({ icon: "agent:maho" }));
+    expect(menuItem("agent:my-custom-cli")).toEqual(expect.objectContaining({ icon: "terminal" }));
+    expect(menuItem("agent-settings")).toEqual(expect.objectContaining({
+      id: "agent-settings",
+      label: "Agent Settings…",
+      icon: "menu-settings",
+    }));
+    clickMenuItem("agent-settings");
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+  });
+
+  it("always opens the native popup menu even when modifier keys are held on the + button", () => {
+    const onAdd = vi.fn();
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={onAdd}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }), { altKey: true });
+    expect(nativeMenu.lastCall?.command).toBe("cmd_native_new_tab_menu");
+    expect(onAdd).not.toHaveBeenCalled();
+  });
+
+  it("omits the native shortcut field when a new-tab shortcut is unbound", () => {
+    saveShortcutOverrides({ "tab.newTerminal": null });
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    expect(menuItem("new-terminal")).not.toHaveProperty("shortcut");
+  });
+
+  describe("browser profile entries in new-tab menu", () => {
+    it("hides browser items when onAddBrowser is omitted or advanced features are off", () => {
+      const { unmount } = render(
+        <TabBar
+          tabs={[terminalTab("tab-a", "main")]}
+          activeTabId="tab-a"
+          onActivate={vi.fn()}
+          onClose={vi.fn()}
+          onAdd={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+      expect(findEntryRecursively(menuItems(), "new-browser")).toBeUndefined();
+      expect(findEntryRecursively(menuItems(), "new-browser-profile:private")).toBeUndefined();
+      unmount();
+
+      saveAdvancedFeatures(false);
+      render(
+        <TabBar
+          tabs={[terminalTab("tab-a", "main")]}
+          activeTabId="tab-a"
+          onActivate={vi.fn()}
+          onClose={vi.fn()}
+          onAdd={vi.fn()}
+          onAddBrowser={vi.fn()}
+          onAddRemoteBrowser={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+      expect(findEntryRecursively(menuItems(), "new-browser")).toBeUndefined();
+      expect(findEntryRecursively(menuItems(), "remote-browser")).toBeUndefined();
+    });
+
+    it("shows a direct New Private Browser Tab item when exactly two profiles are supported and forwards onAddRemoteBrowser", () => {
+      const onAddBrowser = vi.fn();
+      const onAddRemoteBrowser = vi.fn();
+      saveBrowserSettings({ homePage: "https://example.com" });
+      render(
+        <TabBar
+          tabs={[terminalTab("tab-a", "main")]}
+          activeTabId="tab-a"
+          onActivate={vi.fn()}
+          onClose={vi.fn()}
+          onAdd={vi.fn()}
+          onAddBrowser={onAddBrowser}
+          onAddRemoteBrowser={onAddRemoteBrowser}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+      expect(menuItems().find((item) => item.kind === "submenu" && item.label === "New Browser Profile")).toBeUndefined();
+      expect(menuItem("new-browser-profile:private")).toEqual(expect.objectContaining({
+        id: "new-browser-profile:private",
+        label: "New Private Browser Tab",
+        icon: "browser-private",
+      }));
+      expect(menuItem("remote-browser")).toEqual(expect.objectContaining({
+        id: "remote-browser",
+        label: "Browser Tab on Another Machine…",
+        icon: "browser",
+      }));
+
+      clickMenuItem("new-browser-profile:private");
+      expect(onAddBrowser).toHaveBeenCalledWith("https://example.com/", "private");
+
+      clickMenuItem("remote-browser");
+      expect(onAddRemoteBrowser).toHaveBeenCalledOnce();
+    });
+
+    it("uses the private icon on New Browser Tab when Private is configured as the default profile", () => {
+      saveBrowserSettings({ defaultProfileId: "private" });
+      render(
+        <TabBar
+          tabs={[terminalTab("tab-a", "main")]}
+          activeTabId="tab-a"
+          onActivate={vi.fn()}
+          onClose={vi.fn()}
+          onAdd={vi.fn()}
+          onAddBrowser={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+      expect(menuItem("new-browser")).toEqual(expect.objectContaining({ icon: "browser-private" }));
+      expect(menuItem("new-browser-profile:default")).toEqual(expect.objectContaining({
+        label: "New Default Browser Tab",
+        icon: "browser",
+      }));
+    });
+
+    it("shows a New Browser Profile submenu for 3+ profiles without doubling Default and always passes explicit profileId", () => {
+      const onAddBrowser = vi.fn();
+      setChromiumEngineAvailable(true);
+      try {
+        saveBrowserSettings({
+          homePage: "https://example.com",
+          profiles: [
+            { id: "default", name: "Default" },
+            { id: "private", name: "Private" },
+            { id: "work", name: "Work" },
+          ],
+        });
+        const { rerender } = render(
+          <TabBar
+            tabs={[terminalTab("tab-a", "main")]}
+            activeTabId="tab-a"
+            onActivate={vi.fn()}
+            onClose={vi.fn()}
+            onAdd={vi.fn()}
+            onAddBrowser={onAddBrowser}
+          />,
+        );
+
+        fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+        const submenu = menuItems().find(
+          (item) => item.kind === "submenu" && item.label === "New Browser Profile",
+        ) as { items: Array<{ id: string; label: string; icon?: string }> } | undefined;
+        expect(submenu).toBeDefined();
+        expect(submenu!.items).toEqual([
+          { kind: "item", id: "new-browser-profile:default", label: "Default", icon: "browser" },
+          { kind: "item", id: "new-browser-profile:private", label: "Private", icon: "browser-private" },
+          { kind: "item", id: "new-browser-profile:work", label: "Work", icon: "browser" },
+        ]);
+
+        clickMenuItem("new-browser-profile:work");
+        expect(onAddBrowser).toHaveBeenLastCalledWith("https://example.com/", "work");
+
+        // Explicit default selection passes "default" so an active Space's profile cannot hijack it.
+        clickMenuItem("new-browser-profile:default");
+        expect(onAddBrowser).toHaveBeenLastCalledWith("https://example.com/", "default");
+
+        // When a custom profile is default, mark it with "(Default)".
+        act(() => {
+          saveBrowserSettings({ defaultProfileId: "work" });
+        });
+        rerender(
+          <TabBar
+            tabs={[terminalTab("tab-a", "main")]}
+            activeTabId="tab-a"
+            onActivate={vi.fn()}
+            onClose={vi.fn()}
+            onAdd={vi.fn()}
+            onAddBrowser={onAddBrowser}
+          />,
+        );
+        fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+        expect(menuItem("new-browser-profile:work").label).toBe("Work (Default)");
+      } finally {
+        setChromiumEngineAvailable(false);
+      }
+    });
   });
 
   it("forwards defaultAgentId so the usable default is first with a Default label", () => {
@@ -752,11 +1045,43 @@ describe("TabBar", () => {
       expect(items[1]).toEqual(expect.objectContaining({ kind: "submenu", label: "New Chat" }));
       const submenu = newChatSubmenu()!;
       expect(submenu.items.map((item) => item.id)).toEqual(["new-chat:pi", "new-chat:claude"]);
-      expect(submenu.items[0].shortcut).toBeTruthy();
+      expect(submenu.items[0].shortcut).toBe("CmdOrCtrl+Alt+T");
       expect(submenu.items[1].shortcut).toBeUndefined();
 
       clickMenuItem("new-chat:claude");
       expect(onNewChat).toHaveBeenCalledWith(agents[0]);
+    });
+
+    it("promotes a single chat-capable agent to a direct 1-click item without a submenu", () => {
+      const onNewChat = vi.fn();
+      const single = [
+        { name: "claude", command: "claude", args: "" },
+        { name: "aider", command: "aider", args: "" },
+      ];
+      render(
+        <TabBar
+          tabs={[terminalTab("tab-a", "main")]}
+          activeTabId="tab-a"
+          onActivate={vi.fn()}
+          onClose={vi.fn()}
+          onAdd={vi.fn()}
+          agents={single}
+          onNewChat={onNewChat}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+      expect(newChatSubmenu()).toBeUndefined();
+      expect(menuItems()[1]).toEqual(expect.objectContaining({
+        kind: "item",
+        id: "new-chat:claude",
+        label: "New Chat (Claude)",
+        icon: "agent:claude",
+        shortcut: "CmdOrCtrl+Alt+T",
+      }));
+
+      clickMenuItem("new-chat:claude");
+      expect(onNewChat).toHaveBeenCalledWith(single[0]);
     });
 
     it("hides New Chat when the host gates it off or no agent supports chat", () => {
@@ -1038,12 +1363,112 @@ describe("TabBar", () => {
 });
 
 describe("TabBar account launch", () => {
-  it("opens the account picker for an account-backed agent and launches through the normal path", async () => {
-    const onLaunchAgent = vi.fn();
-    const agents = [
-      { name: "claude", command: "claude", args: "" },
-      { name: "aider", command: "aider", args: "" },
+  const agents = [
+    { name: "claude", command: "claude", args: "" },
+    { name: "codex", command: "codex", args: "" },
+    { name: "aider", command: "aider", args: "" },
+  ];
+
+  function buildSavedProfiles(nowMs = Date.now()): AgentAccountProfile[] {
+    return [
+      {
+        id: "work-claude",
+        provider: "claude",
+        label: "Work",
+        enabled: true,
+        claudeUsageProbeOptIn: true,
+        homeDirName: "work-claude",
+        createdAtMs: 1,
+        lastQuota: {
+          fiveHourRemainingPct: 78,
+          weeklyRemainingPct: 92,
+          resetsAtMs: null,
+          sampledAtMs: nowMs - 60_000,
+          status: { state: "fresh" },
+        },
+      },
+      {
+        id: "personal-claude",
+        provider: "claude",
+        label: "Personal",
+        enabled: true,
+        claudeUsageProbeOptIn: false,
+        homeDirName: "personal-claude",
+        createdAtMs: 2,
+        lastQuota: {
+          fiveHourRemainingPct: 0,
+          weeklyRemainingPct: 0,
+          resetsAtMs: null,
+          // Older than 3 cadences: must downgrade to stale and never render "0%" or "Exhausted".
+          sampledAtMs: 100,
+          status: { state: "fresh" },
+        },
+      },
+      {
+        id: "team-codex",
+        provider: "codex",
+        label: "Team",
+        enabled: true,
+        claudeUsageProbeOptIn: false,
+        homeDirName: "team-codex",
+        createdAtMs: 3,
+        lastQuota: {
+          fiveHourRemainingPct: 0,
+          weeklyRemainingPct: 40,
+          resetsAtMs: null,
+          sampledAtMs: nowMs - 10_000,
+          status: { state: "fresh" },
+        },
+      },
     ];
+  }
+
+  function accountSubmenu() {
+    return menuItems().find((item) => item.kind === "submenu" && item.label === "Launch with Account") as
+      | { items: Array<{ id: string; label: string; icon?: string }> }
+      | undefined;
+  }
+
+  it("hides Launch with Account when no saved profiles exist", () => {
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        agents={agents}
+        onLaunchAgent={vi.fn()}
+        agentAccountProfiles={[]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    expect(accountSubmenu()).toBeUndefined();
+    expect(menuItems().some((item) => String((item as { id?: string }).id ?? "").startsWith("agent-account:"))).toBe(false);
+  });
+
+  it("hides Launch with Account on remote projects even when saved profiles exist", () => {
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "main")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        agents={agents}
+        onLaunchAgent={vi.fn()}
+        accountLaunchAvailable={false}
+        agentAccountProfiles={buildSavedProfiles()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "New tab" }));
+    expect(accountSubmenu()).toBeUndefined();
+  });
+
+  it("launches saved local accounts directly from a native submenu without opening a modal", () => {
+    const onLaunchAgent = vi.fn();
     render(
       <TabBar
         tabs={[terminalTab("tab-a", "main")]}
@@ -1053,21 +1478,103 @@ describe("TabBar account launch", () => {
         onAdd={vi.fn()}
         agents={agents}
         onLaunchAgent={onLaunchAgent}
+        accountLaunchAvailable
+        agentAccountProfiles={buildSavedProfiles()}
       />,
     );
 
     fireEvent.click(screen.getByRole("button", { name: "New tab" }));
-    expect(menuItems().some((item) => item.id === "agent-account:claude")).toBe(true);
-    expect(menuItems().some((item) => item.id === "agent-account:aider")).toBe(false);
+    const submenu = accountSubmenu();
+    expect(submenu).toBeDefined();
+    expect(submenu!.items).toEqual([
+      { kind: "item", id: "agent-account:claude:work-claude", label: "Claude — Work (78%)", icon: "agent:claude" },
+      { kind: "item", id: "agent-account:claude:personal-claude", label: "Claude — Personal", icon: "agent:claude" },
+      { kind: "item", id: "agent-account:codex:team-codex", label: "Codex — Team (Exhausted)", icon: "agent:codex" },
+    ]);
 
-    clickMenuItem("agent-account:claude");
-    expect(await screen.findByTestId("agent-account-launch-dialog")).toBeInTheDocument();
-    expect(screen.getByTestId("agent-account-picker")).toBeInTheDocument();
+    clickMenuItem("agent-account:claude:work-claude");
+    expect(onLaunchAgent).toHaveBeenCalledWith(agents[0], "work-claude");
+    expect(readLastUsedAccount("claude")).toBe("work-claude");
+    expect(screen.queryByTestId("agent-account-launch-dialog")).toBeNull();
+  });
+
+  it("drops stale async listOtherWindows replies when another tab menu opens first", async () => {
+    let resolveFirst!: (windows: string[]) => void;
+    let resolveSecond!: (windows: string[]) => void;
+    const listOtherWindows = vi
+      .fn<() => Promise<string[]>>()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    const onMoveTabToWindow = vi.fn();
+
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "alpha"), terminalTab("tab-b", "beta")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        onMoveTabToWindow={onMoveTabToWindow}
+        listOtherWindows={listOtherWindows}
+      />,
+    );
+
+    const { openNativePopupMenu } = await import("../lib/nativeMenu");
+    vi.mocked(openNativePopupMenu).mockClear();
+
+    fireEvent.contextMenu(getTab("alpha"));
+    fireEvent.contextMenu(getTab("beta"));
 
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Launch Claude" }));
+      resolveSecond(["win-2"]);
+      await Promise.resolve();
     });
-    expect(onLaunchAgent).toHaveBeenCalledWith(agents[0], null);
-    expect(screen.queryByTestId("agent-account-launch-dialog")).toBeNull();
+    expect(openNativePopupMenu).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst(["win-stale"]);
+      await Promise.resolve();
+    });
+    // The stale first response must be ignored.
+    expect(openNativePopupMenu).toHaveBeenCalledTimes(1);
+    clickMenuItem("move-window:win-2");
+    expect(onMoveTabToWindow).toHaveBeenCalledWith("tab-b", "win-2");
+  });
+
+  it("opens the new-tab menu on empty tab-strip right-click and tab menu on Shift+F10", async () => {
+    const onAdd = vi.fn();
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "alpha")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={onAdd}
+      />,
+    );
+
+    const { openNativePopupMenu } = await import("../lib/nativeMenu");
+    vi.mocked(openNativePopupMenu).mockClear();
+
+    fireEvent.contextMenu(screen.getByTestId("tab-strip"));
+    expect(openNativePopupMenu).toHaveBeenLastCalledWith(
+      "cmd_native_new_tab_menu",
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    clickMenuItem("new-terminal");
+    expect(onAdd).toHaveBeenCalledTimes(1);
+
+    vi.mocked(openNativePopupMenu).mockClear();
+    fireEvent.keyDown(getTab("alpha"), { key: "F10", shiftKey: true });
+    expect(openNativePopupMenu).toHaveBeenLastCalledWith(
+      "cmd_native_tab_context_menu",
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
   });
 });
