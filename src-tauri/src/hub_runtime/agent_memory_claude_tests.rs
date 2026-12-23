@@ -2,7 +2,7 @@ use ferryx_hub::sync::{AgentMemoryKey, Ancestor};
 
 use super::*;
 
-const PROJECT: &str = "ferryx-f3088a01";
+const PROJECT: &str = "ferryx-787dc34f";
 const TOPIC: &str = "deploy.md";
 
 fn write(path: &Path, text: &str) {
@@ -295,8 +295,9 @@ fn a_deleted_topic_goes_out_once_with_its_line() {
     assert!(b.export(&mut cursor).export.rows.is_empty());
 
     // One that is back at the second look was never deleted.
-    std::fs::remove_file(b.memory.join("kept.md")).unwrap();
     b.write(TOPIC, "text\n");
+    b.export(&mut cursor);
+    std::fs::remove_file(b.memory.join("kept.md")).unwrap();
     b.export(&mut cursor);
     b.write("kept.md", "kept\n");
     assert!(b.export(&mut cursor).export.rows.is_empty());

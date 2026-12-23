@@ -201,9 +201,15 @@ mod tests {
             let canonical = canonical_remote(url).unwrap();
             assert_eq!(canonical, "github.com/indosaram/ferryx", "{url}");
         }
-        // What `mhc memory sync-identities` lists for this repository.
-        let hash = ferryx_hub::usage::sha256_hex("github.com/indosaram/ferryx");
-        assert_eq!(&hash[..8], "f3088a01");
+        // The same pair is pinned in mhc (`engine.rs`, `a_remote_identity_is_the_one_other_programs_expect`).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(
+            dir.path().join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:Indosaram/ferryx.git\n",
+        )
+        .unwrap();
+        assert_eq!(repository(dir.path()).unwrap().key, "ferryx-787dc34f");
         for (url, expected) in [
             (
                 "ssh://git@git.example.com:2222/team/app.git",
@@ -248,7 +254,7 @@ mod tests {
         )
         .unwrap();
         let expected = Some(Repository {
-            key: "ferryx-f3088a01".into(),
+            key: "ferryx-787dc34f".into(),
             root: Some(main.clone()),
         });
         assert_eq!(repository(&main), expected);

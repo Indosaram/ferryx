@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 use super::super::agent_memory_claude::tests::clone_with_session;
 use super::*;
 
-const PROJECT: &str = "ferryx-f3088a01";
+const PROJECT: &str = "ferryx-787dc34f";
 
 fn bot(id: &str) -> SupervisorId {
     SupervisorId::parse(id).unwrap()
