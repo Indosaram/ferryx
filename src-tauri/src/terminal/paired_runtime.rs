@@ -590,6 +590,13 @@ impl PairedSessionStatus {
     }
 }
 
+/// Codes proving the remote daemon no longer holds this exact target session (e.g. remote host
+/// rebooted, daemon restarted with a new epoch, or PTY was reaped). Retrying attach can never
+/// succeed; the UI transitions the pane to `REMOTE_SESSION_GONE` so it can auto-resume or respawn.
+pub(crate) fn is_remote_session_gone_code(code: &str) -> bool {
+    matches!(code, "SESSION_EXPIRED" | "SESSION_NOT_FOUND" | "STALE_EPOCH")
+}
+
 impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
     fn from(outcome: &PairedRecoveryOutcome) -> Self {
         use super::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
@@ -598,11 +605,15 @@ impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
             state = RemoteConnectionState::Reconnecting;
         }
         // The target's daemon says this exact session is gone, so no retry can reach it.
-        if outcome.blocked_reason.as_deref() == Some("SESSION_EXPIRED") {
+        if let Some(reason) = outcome
+            .blocked_reason
+            .as_deref()
+            .filter(|code| is_remote_session_gone_code(code))
+        {
             state = RemoteConnectionState::Expired;
             failure = Some(RemoteFailure {
                 kind: RemoteFailureKind::Expired,
-                message: "SESSION_EXPIRED".into(),
+                message: reason.into(),
             });
         }
         Self {
@@ -1263,6 +1274,7 @@ impl Runtime {
             let mut route_recheck = true;
             let mut upgrade_due: Option<u64> = None;
             let mut upgrade_tried: Option<u64> = None;
+            let mut network_seen = crate::paired_host::direct_route::network_epoch();
             tokio::select! { biased;
                 _ = cancelled.wait_for(|cancelled| *cancelled) => {},
                 _ = async {
@@ -1472,6 +1484,12 @@ impl Runtime {
                                 let _ = recovery_events.send(RecoveryTestEvent::Scheduled);
                             }
                         }
+                    }
+                    _ = crate::paired_host::direct_route::wait_network_change(&mut network_seen), if proxy.can_recover() && recovery_at.is_some() => {
+                        proxy.reset_recovery_backoff();
+                        recovery_at = Some(tokio::time::Instant::now());
+                        #[cfg(test)]
+                        let _ = recovery_events.send(RecoveryTestEvent::Scheduled);
                     }
                     _ = async { if let Some(at) = recovery_at { tokio::time::sleep_until(at).await } }, if recovery_at.is_some() => {
                         recovery_at = None;
@@ -4361,6 +4379,123 @@ mod tests {
             saw_ping,
             "outbound keepalive ping must not be starved by inbound output"
         );
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn paired_session_not_found_and_stale_epoch_block_and_map_to_expired() {
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        for code in ["SESSION_EXPIRED", "SESSION_NOT_FOUND", "STALE_EPOCH"] {
+            let descriptor = super::super::paired_daemon::Descriptor {
+                host_id: "https://relay.example.test/host/m1".into(),
+                generation: Epoch(1),
+                target: crate::remote::machine_protocol::RemoteTerminalTarget {
+                    machine_id: "m1".into(),
+                    daemon_epoch: Epoch(1),
+                    session_id: format!("s-{code}"),
+                },
+                after_sequence: None,
+            };
+            let mut proxy = super::super::paired_daemon::Proxy::new(descriptor, hub.clone()).unwrap();
+            proxy.recovery_failed(&crate::paired_host::client::ClientError::local(code));
+            assert_eq!(proxy.blocked_reason(), Some(code));
+            assert!(!proxy.can_recover(), "{code} must stop automatic recovery");
+
+            let outcome = PairedRecoveryOutcome {
+                backend_session_id: proxy.id().to_owned(),
+                daemon_epoch: "1".into(),
+                incarnation: "m1:1".into(),
+                generation: None,
+                state: "blocked".into(),
+                blocked_reason: Some(code.into()),
+                exit_code: None,
+            };
+            let status = PairedSessionStatus::from(&outcome);
+            assert_eq!(status.state, super::super::remote::RemoteConnectionState::Expired);
+            let failure = status.failure.expect("expired failure");
+            assert_eq!(failure.kind, super::super::remote::RemoteFailureKind::Expired);
+            assert_eq!(failure.message, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_session_not_found_stops_retrying_after_first_error_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service, None)
+            .unwrap();
+        let mut events = runtime.status_events.subscribe();
+        let first = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first
+            .commands
+            .send(FixtureCommand::Frame(serde_json::json!({
+                "type": "error",
+                "error": {
+                    "code": "SESSION_NOT_FOUND",
+                    "message": "session gone after reboot",
+                    "retryable": false,
+                    "requestId": "00000000-0000-4000-8000-000000000001",
+                    "details": {}
+                }
+            })))
+            .await
+            .unwrap();
+        let status = published_status(&mut events, &id, "blocked").await;
+        assert_eq!(status.3.as_deref(), Some("SESSION_NOT_FOUND"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(800), arrivals.recv())
+                .await
+                .is_err(),
+            "SESSION_NOT_FOUND must not trigger another attach attempt"
+        );
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paired_network_change_wakes_sleeping_backoff_immediately() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(8);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service, None)
+            .unwrap();
+        // Drive backoff past several seconds (0.5s -> 1s -> 2s -> 4s).
+        for _ in 0..4 {
+            let sock = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+                .await
+                .expect("attempt arrived")
+                .unwrap();
+            drop(sock);
+        }
+        // Now the proxy is sleeping for ~8s. A network change must wake it immediately.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.clear_backoff_all();
+        let woke = tokio::time::timeout(Duration::from_secs(2), arrivals.recv())
+            .await
+            .expect("network change must wake sleeping paired proxy immediately")
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected wake well before 8s backoff, took {:?}",
+            started.elapsed()
+        );
+        woke.commands.send(FixtureCommand::Attach).await.unwrap();
         runtime.detach(&id).await.unwrap();
         shutdown.send(()).unwrap();
         server.await.unwrap();

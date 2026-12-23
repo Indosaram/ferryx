@@ -330,6 +330,8 @@ impl Proxy {
             // transient framing/tunnel glitches or unrecognized control frames must recover with
             // exponential backoff instead of bricking live remote panes until daemon restart.
             "SESSION_EXPIRED"
+            | "SESSION_NOT_FOUND"
+            | "STALE_EPOCH"
             | "CONTROL_CONFLICT"
             | "STALE_GENERATION"
             | "PAIRED_HOST_STALE_GENERATION"
@@ -465,6 +467,9 @@ impl Proxy {
     }
     pub(crate) fn recovery_delay(&self) -> Duration {
         self.reconnect_delay
+    }
+    pub(crate) fn reset_recovery_backoff(&mut self) {
+        self.reconnect_delay = Duration::from_millis(500);
     }
     pub(crate) fn backoff_recovery(&mut self) {
         self.reconnect_delay = self
