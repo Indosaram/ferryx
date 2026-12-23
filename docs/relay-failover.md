@@ -4,8 +4,8 @@
 
 | Role | Host | Account database | Litestream |
 |------|------|------------------|------------|
-| Primary | omarchy (`ferryx-relay.service`, behind the `omaki-relay` Cloudflare Tunnel) | writable | `replicate` to the object store |
-| Warm standby | owner-provided VPS (same `ferryx-relay.service` unit) | read-only replica, refreshed every minute | disabled |
+| Primary | primary VPS (`ferryx-relay.service`, direct TLS on port 443) | writable | `replicate` to cross-provider/region S3 (7d retention) |
+| Warm standby | standby VPS (`ferryx-relay.service` + `standby.conf` drop-in) | read-only replica, refreshed every minute | disabled |
 
 The account database is `<FERRYX_ACCOUNT_DATA_DIR>/account-store.sqlite3`
 (`src-tauri/src/account/store_sqlite/mod.rs`, `STORE_SQLITE_FILENAME`). Never use
@@ -138,48 +138,50 @@ own supervisor.
 
 `scripts/relay-failover.mjs` prints a JSON plan for each command and changes nothing unless
 `--apply` is given. Copy `scripts/relay-failover.example.json` to a private path, fill in
-`standby.ssh` once the owner provides the VPS, and keep the file out of git.
+`standby.ssh` and `standby.ip` once the standby VPS is ready, and keep the file out of git.
 
 ```bash
 bun scripts/relay-failover.mjs deploy-standby  --config ~/ferryx-relay-failover.json   # dry run
 bun scripts/relay-failover.mjs deploy-standby  --config ~/ferryx-relay-failover.json --apply
-bun scripts/relay-failover.mjs cloudflare      --config ~/ferryx-relay-failover.json --apply
-bun scripts/relay-failover.mjs drill           --config ~/ferryx-relay-failover.json --apply
+bun scripts/relay-failover.mjs dns primary     --config ~/ferryx-relay-failover.json --apply
 bun scripts/relay-failover.mjs promote-standby --config ~/ferryx-relay-failover.json --apply
 bun scripts/relay-failover.mjs demote primary  --config ~/ferryx-relay-failover.json --apply
 ```
 
-With `standby.ssh` unset, every standby plan prints `blockedOn: STANDBY_HOST_MISSING` and
-`--apply` refuses to run. `bun test scripts/relay-failover.test.mjs` pins the plans against
+With `standby.ssh` or `standby.ip` unset, standby plans print `blockedOn: STANDBY_HOST_MISSING`
+and `--apply` refuses to run. `bun test scripts/relay-failover.test.mjs` pins the plans against
 `scripts/fixtures/relay-failover/`; regenerate a fixture with the dry run when a plan changes
 on purpose.
 
-Secrets never enter a plan. Before `deploy-standby`, create on both hosts:
+Secrets never enter a plan, argv, or log. Before `deploy-standby`, create on both hosts:
 
 - `/etc/ferryx/litestream.env`: `LITESTREAM_ACCESS_KEY_ID`, `LITESTREAM_SECRET_ACCESS_KEY` for
-  the R2 bucket named in the config;
+  the S3-compatible bucket named in the config (hosted in a different provider or region from the
+  primary, with `retention: 168h`);
 - `/etc/ferryx/relay.env` on the standby: a copy of the primary's private relay environment
   (machine tokens, mail and Lemon Squeezy keys).
 
 `deploy-standby` also copies the account signing key and the relay machine key registry from
-the primary, so grants and control-channel keys verify on either host.
+the primary, so grants and control-channel keys verify on either host, and stages the primary's
+canonical TLS certificate cache root-only (`0700`) at `/var/lib/ferryx-relay-tls-staged` so it is
+installed only at promotion.
 
-## Cloudflare failover
+## Cloudflare DNS failover
 
-Used: **Cloudflare Load Balancing** (`cloudflare.mode = "load-balancer"`). One HTTPS monitor
-checks `GET /healthz` every 15 s (one retry, 5 s timeout, so the primary is marked unhealthy in
-about 30-40 s) and expects `"ok":true`. The primary pool (the omarchy tunnel
-origin) is preferred with `steering_policy: off`; the standby pool (`relay-2.ferryx.dev`) takes
-traffic only while the primary pool is unhealthy, and is also the fallback pool.
+Used: **direct TLS with Cloudflare DNS-only A records** (`cloudflare.mode = "dns"`). Each relay
+binds port `443` directly via `AmbientCapabilities=CAP_NET_BIND_SERVICE` and `--tls-domain`,
+leaving `FERRYX_ACCOUNT_TRUST_PROXY_HEADERS` unset so account rate limits key on the real TCP
+peer address. While a host is a warm standby, `/etc/systemd/system/ferryx-relay.service.d/standby.conf`
+overrides `ExecStart` to serve its own `directHostname` and certificate.
 
-A Tunnel with two connectors is refused by the tooling (`CLOUDFLARE_MODE_UNSUPPORTED`):
-replicas of one tunnel spread requests across connectors, which would send account writes to
-the read-only standby half the time.
+`relay.ferryx.dev` resolves via a DNS-only (`proxied: false`) A record with a `60` s TTL;
+`relay-1.ferryx.dev` and `relay-2.ferryx.dev` stay as direct hostnames for per-host checks.
+Any `cloudflare.mode` other than `dns` (including `load-balancer` and `tunnel`) is refused by
+the tooling (`CLOUDFLARE_MODE_UNSUPPORTED`).
 
-`cloudflare --apply` needs `CLOUDFLARE_API_TOKEN` (Load Balancing edit), `CLOUDFLARE_ACCOUNT_ID`
-and `CLOUDFLARE_ZONE_ID` in the environment. The DNS record for `relay.ferryx.dev` is replaced
-by the load balancer of the same name; `relay-1.ferryx.dev` and `relay-2.ferryx.dev` stay as
-direct names for monitoring.
+`promote-standby --apply` and `dns <primary|standby> --apply` read the Cloudflare API token
+from `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_API_TOKEN_FILE`, or `cloudflare.tokenFile` (never from
+inline config, plans, argv, or logs), together with `CLOUDFLARE_ZONE_ID` (or `cloudflare.zoneId`).
 
 ## Daemon-side failover
 
@@ -190,29 +192,36 @@ its configured relay. Control and data channels always use the same origin.
 
 ## Failover drill
 
-Schedule a window, then run `drill --apply`. maho-win polls
-`https://relay.ferryx.dev/healthz` every 5 s while omarchy's relay is stopped for 120 s. The
-result lands in `drill.evidenceDir` (`drill-probe.txt`, `drill-summary.json` with sample count,
-failures and longest outage). The drill passes only if every sample, including those taken while
-the primary was stopped, returned 200.
-
-The failure scenario is checked by `deploy-standby` itself (`standby-refuses-writes`): an
-enrollment POST straight to the standby must return `ACCOUNT_STORE_READ_ONLY`.
+Promotion of the account server is manual, so stopping the live primary without promoting the
+standby causes an outage rather than automatic switchover. The readiness checks during
+`deploy-standby` (`standby-health` with `curl --resolve` on `standby.directHostname`, and
+`standby-refuses-writes` expecting `ACCOUNT_STORE_READ_ONLY`) verify the live standby without
+interrupting the primary.
 
 ## Promotion and failback
 
-`promote-standby` fences the old primary (stops its relay and Litestream), stops the restore
-timer and restores the newest replica. If the fence fails, the promotion stops there: an old
-primary that comes back would sit behind the load balancer as a second writable account
-database. Power it off in the provider console, then rerun with `--apply --force-unfenced`,
-which reports the failed fence and goes on. On the standby it then runs, in this order:
+`promote-standby` follows the D13 sequence:
 
-1. `stop-relay`: stops `ferryx-relay.service`. A running relay checks the marker on every
-   store call and would turn writable the instant the marker goes.
-2. `remove-marker`: removes `standby.readonly`.
-3. `bump-lease-epoch`: `ferryx-relay bump-lease-epoch` (with `FERRYX_ACCOUNT_DATA_DIR` set to
-   the account data directory) raises the supervisor lease epoch in one write transaction.
-4. `start-replication`: starts Litestream and the relay.
+1. `fence-primary`: disables and stops the old primary's `ferryx-relay.service` and
+   `litestream.service` and verifies both are inactive. If the fence fails or cannot be
+   confirmed, promotion stops immediately without touching DNS. If the host is unreachable,
+   power it off in the provider console, confirm it is powered off, and rerun with
+   `--apply --confirm-power-off` (a confirmed provider power-off counts as a fence).
+2. `stop-restore-timer` and `stop-relay`: stops `ferryx-standby-restore.timer` and
+   `ferryx-relay.service` before the store turns writable.
+3. `final-restore`: restores the newest replicated state while `standby.readonly` is still
+   present.
+4. `remove-marker`: removes `standby.readonly`.
+5. `bump-lease-epoch`: runs `ferryx-relay bump-lease-epoch` (with `FERRYX_ACCOUNT_DATA_DIR`)
+   to raise the supervisor lease epoch in one write transaction.
+6. `install-tls-cache`: installs `/var/lib/ferryx-relay-tls-staged` into the standby's TLS
+   cache directory, removes `/etc/systemd/system/ferryx-relay.service.d/standby.conf`, and
+   reloads systemd.
+7. `start-replication`: enables and starts `litestream.service` and starts `ferryx-relay.service`.
+8. `promoted-health`: runs `curl --resolve <publicHostname>:<port>:127.0.0.1` against
+   `/healthz` and requires `"role":"primary"`.
+9. `update-dns`: updates the Cloudflare DNS-only A record (`ttl: 60`, `proxied: false`) to the
+   promoted host's IPv4 address only after the health check succeeds.
 
 The epoch bump is what keeps fences safe across a promotion. The restored replica can lag the
 old primary, so it may not know the newest fence. After the bump every fence the new primary
@@ -225,9 +234,9 @@ relay's startup quarantine keeps every machine except the restored row's holder 
 `TTL_SECS + GRACE_SECS` after it starts. Executing daemons refuse any send stamped with an
 older fence.
 
-Point the load balancer's pool order at the new primary, then run `demote primary` on the old
-one when it comes back, so it rejoins as the standby. Never remove a marker by hand while the
-other host is writable, and never start a promoted relay before `bump-lease-epoch` succeeded.
+When the old primary comes back, run `demote primary` so it gets `standby.readonly` and
+`standby.conf` and rejoins as a warm standby. Never remove a marker by hand while the other
+host is writable, and never start a promoted relay before `bump-lease-epoch` succeeded.
 
 ## Status page
 

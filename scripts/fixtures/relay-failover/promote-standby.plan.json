@@ -6,11 +6,11 @@
   "steps": [
     {
       "id": "fence-primary",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "run",
-      "description": "stop the old primary's relay and replicator; if it is unreachable, power it off in the provider console and rerun with --force-unfenced",
-      "command": "sudo systemctl disable --now ferryx-relay.service litestream.service",
-      "overridableBy": "--force-unfenced"
+      "description": "stop and verify the old primary's relay and replicator are inactive; if unreachable, power it off in the provider console, confirm it is off, and rerun with --confirm-power-off",
+      "command": "sudo systemctl disable --now ferryx-relay.service litestream.service && ! sudo systemctl is-active --quiet ferryx-relay.service && ! sudo systemctl is-active --quiet litestream.service",
+      "overridableBy": "--confirm-power-off"
     },
     {
       "id": "stop-restore-timer",
@@ -20,18 +20,18 @@
       "command": "sudo systemctl disable --now ferryx-standby-restore.timer"
     },
     {
-      "id": "final-restore",
-      "host": "root@standby.example.net",
-      "kind": "run",
-      "description": "take the newest replicated state",
-      "command": "sudo systemctl start ferryx-standby-restore.service"
-    },
-    {
       "id": "stop-relay",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "the relay must not serve while the store turns writable",
+      "description": "stop the standby relay before final restore and marker removal",
       "command": "sudo systemctl stop ferryx-relay.service"
+    },
+    {
+      "id": "final-restore",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "restore the newest replicated state while standby.readonly is still present",
+      "command": "sudo systemctl start ferryx-standby-restore.service"
     },
     {
       "id": "remove-marker",
@@ -44,22 +44,46 @@
       "id": "bump-lease-epoch",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "every supervisor lease fence from here on is above any fence the old primary issued",
+      "description": "every supervisor lease fence and route epoch from here on is above any epoch the old primary issued",
       "command": "sudo -u 'ferryx' env FERRYX_ACCOUNT_DATA_DIR='/var/lib/ferryx/account-data' '/usr/local/bin/ferryx-relay' bump-lease-epoch"
+    },
+    {
+      "id": "install-tls-cache",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "install the staged canonical TLS cache and drop standby.conf so the relay serves the public hostname",
+      "command": "sudo test -d '/var/lib/ferryx-relay-tls-staged' && sudo rm -rf '/var/lib/ferryx/relay-tls' && sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/relay-tls' && sudo find '/var/lib/ferryx-relay-tls-staged' -mindepth 1 -maxdepth 1 -exec cp -a {} '/var/lib/ferryx/relay-tls/' + && sudo chown -R 'ferryx:ferryx' '/var/lib/ferryx/relay-tls' && sudo chmod 700 '/var/lib/ferryx/relay-tls' && sudo rm -f /etc/systemd/system/ferryx-relay.service.d/standby.conf && sudo systemctl daemon-reload"
     },
     {
       "id": "start-replication",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "the new primary replicates from now on",
+      "description": "start Litestream replication and the promoted relay",
       "command": "sudo systemctl enable --now litestream.service && sudo systemctl start ferryx-relay.service"
     },
     {
       "id": "promoted-health",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "local /healthz answers role=primary",
-      "command": "curl -sf http://127.0.0.1:8787/healthz | grep -q '\"role\":\"primary\"'"
+      "description": "direct-TLS /healthz on relay.ferryx.dev answers role=primary",
+      "command": "curl -sf --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz' | grep -q '\"role\":\"primary\"'"
+    },
+    {
+      "id": "update-dns",
+      "host": "cloudflare",
+      "kind": "api",
+      "description": "point DNS-only A record relay.ferryx.dev -> 198.51.100.20 (TTL 60)",
+      "method": "PUT",
+      "lookupPath": "/zones/{zone_id}/dns_records?type=A&name=relay.ferryx.dev",
+      "path": "/zones/{zone_id}/dns_records/{record_id}",
+      "createPath": "/zones/{zone_id}/dns_records",
+      "body": {
+        "type": "A",
+        "name": "relay.ferryx.dev",
+        "content": "198.51.100.20",
+        "ttl": 60,
+        "proxied": false
+      }
     }
   ]
 }

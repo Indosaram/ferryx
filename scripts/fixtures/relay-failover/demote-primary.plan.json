@@ -1,0 +1,81 @@
+{
+  "dryRun": true,
+  "command": "demote primary",
+  "publicHostname": "relay.ferryx.dev",
+  "blockedOn": null,
+  "steps": [
+    {
+      "id": "stop-replication",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "a standby never replicates",
+      "command": "sudo systemctl disable --now litestream.service"
+    },
+    {
+      "id": "add-marker",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "refuse account writes from here on",
+      "command": "sudo -u 'ferryx' touch '/var/lib/ferryx/account-data/standby.readonly'"
+    },
+    {
+      "id": "restore-script",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /usr/local/bin/ferryx-standby-restore.sh",
+      "path": "/usr/local/bin/ferryx-standby-restore.sh",
+      "mode": "0755",
+      "content": "#!/usr/bin/env bash\n# Refreshes a warm standby's account database from the Litestream replica.\n#\n# Runs only while the data directory carries the standby marker (`standby.readonly`). A\n# promoted host has no marker, so a stray timer run can never overwrite a writable database.\n# The restore lands in a temporary file in the same directory and replaces the live file with\n# an atomic rename; the relay opens a fresh SQLite connection per request, so the next read\n# sees the new copy.\n#\n# Usage: ferryx-standby-restore.sh <account data dir> [litestream config]\nset -euo pipefail\n\nDATA_DIR=\"${1:?usage: ferryx-standby-restore.sh <account data dir> [litestream config]}\"\nCONFIG=\"${2:-/etc/litestream.yml}\"\nDB=\"$DATA_DIR/account-store.sqlite3\"\nMARKER=\"$DATA_DIR/standby.readonly\"\n\nif [[ ! -f \"$MARKER\" ]]; then\n  echo \"ferryx-standby-restore: $MARKER is absent; this host is writable, refusing to restore\" >&2\n  exit 0\nfi\n\ntmp=\"$(mktemp \"$DATA_DIR/.restore.XXXXXXXX\")\"\nrm -f \"$tmp\"\ntrap 'rm -f \"$tmp\" \"$tmp-wal\" \"$tmp-shm\"' EXIT\n\nlitestream restore -config \"$CONFIG\" -if-replica-exists -o \"$tmp\" \"$DB\"\nif [[ ! -f \"$tmp\" ]]; then\n  echo \"ferryx-standby-restore: no replica yet; keeping the current copy\" >&2\n  exit 0\nfi\n\nchmod 600 \"$tmp\"\nmv -f \"$tmp\" \"$DB\"\nrm -f \"$DB-wal\" \"$DB-shm\"\necho \"ferryx-standby-restore: refreshed $DB\"\n"
+    },
+    {
+      "id": "relay-unit",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-relay.service",
+      "path": "/etc/systemd/system/ferryx-relay.service",
+      "mode": "0644",
+      "content": "# Systemd unit for ferryx-relay with direct TLS. Installed on the primary and the warm standby;\n# on the standby, the `standby.conf` drop-in overrides ExecStart to serve the standby's own\n# direct hostname until promotion.\n[Unit]\nDescription=Ferryx Relay & Account Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nWorkingDirectory=/\nEnvironment=FERRYX_DEPLOYMENT_MODE=commercial\nEnvironment=FERRYX_ACCOUNT_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_DATA_DIR=/var/lib/ferryx/account-data\nEnvironment=FERRYX_RELAY_DATA_DIR=/var/lib/ferryx/relay\nEnvironment=FERRYX_RELAY_TLS_CACHE_DIR=/var/lib/ferryx/relay-tls\nEnvironment=FERRYX_UI_DIST_DIR=/var/lib/ferryx/ui-dist\nEnvironmentFile=-/etc/ferryx/relay.env\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nExecStart=/usr/local/bin/ferryx-relay --port 443 --tls-domain relay.ferryx.dev\nRestart=always\nRestartSec=3s\nLimitNOFILE=65535\n\n[Install]\nWantedBy=multi-user.target\n"
+    },
+    {
+      "id": "relay-dropin",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-relay.service.d/standby.conf",
+      "path": "/etc/systemd/system/ferryx-relay.service.d/standby.conf",
+      "mode": "0644",
+      "content": "# Drop-in for ferryx-relay.service while the host is a warm standby.\n# Serves the standby's own direct hostname and TLS certificate until `promote-standby`\n# removes this drop-in and installs the staged canonical TLS cache.\n[Service]\nExecStart=\nExecStart=/usr/local/bin/ferryx-relay --port 443 --tls-domain relay-1.ferryx.dev\n"
+    },
+    {
+      "id": "restore-unit",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-standby-restore.service",
+      "path": "/etc/systemd/system/ferryx-standby-restore.service",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Refresh the Ferryx warm-standby account database from Litestream\nConditionPathExists=/var/lib/ferryx/account-data/standby.readonly\n\n[Service]\nType=oneshot\nUser=ferryx\nEnvironmentFile=/etc/ferryx/litestream.env\nExecStart=/usr/local/bin/ferryx-standby-restore.sh /var/lib/ferryx/account-data /etc/litestream.yml\n"
+    },
+    {
+      "id": "restore-timer",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-standby-restore.timer",
+      "path": "/etc/systemd/system/ferryx-standby-restore.timer",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Refresh the Ferryx warm-standby account database every minute\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=60s\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n"
+    },
+    {
+      "id": "start-restore",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "follow the new primary's replica",
+      "command": "sudo systemctl daemon-reload && sudo systemctl enable --now ferryx-standby-restore.timer && sudo systemctl restart ferryx-relay.service"
+    },
+    {
+      "id": "demoted-health",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "direct-TLS /healthz on relay-1.ferryx.dev answers role=standby",
+      "command": "curl -sf --resolve 'relay-1.ferryx.dev:443:127.0.0.1' 'https://relay-1.ferryx.dev/healthz' | grep -q '\"role\":\"standby\"'"
+    }
+  ]
+}

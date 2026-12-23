@@ -8,54 +8,54 @@
       "id": "build-relay",
       "host": "local",
       "kind": "run",
-      "description": "release-profile relay binary (todo 33)",
+      "description": "release-profile relay binary",
       "command": "cd src-tauri && cargo build --release --no-default-features --features server --bin ferryx-relay"
     },
     {
       "id": "primary-secrets-present",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "run",
       "description": "primary has the object-store credentials",
       "command": "sudo test -s /etc/ferryx/litestream.env"
     },
     {
       "id": "primary-install-litestream",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "run",
       "description": "install litestream 0.3.13",
       "command": "command -v litestream >/dev/null && litestream version | grep -q 'v0.3.13' || { curl -fsSL https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz | tar -xz -C /tmp litestream && sudo install -m 0755 /tmp/litestream /usr/local/bin/litestream; }"
     },
     {
       "id": "primary-litestream-config",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "file",
       "description": "write /etc/litestream.yml",
       "path": "/etc/litestream.yml",
       "mode": "0644",
-      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /home/indo/.ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store\n        endpoint: https://account-id.r2.cloudflarestorage.com\n        region: auto\n        force-path-style: true\n        sync-interval: 1s\n"
+      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n"
     },
     {
       "id": "primary-litestream-unit",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "file",
       "description": "write /etc/systemd/system/litestream.service",
       "path": "/etc/systemd/system/litestream.service",
       "mode": "0644",
-      "content": "# Continuous replication of the account database. Enabled on the primary only; on the\n# standby it stays disabled until `relay-failover.mjs promote-standby` enables it.\n[Unit]\nDescription=Litestream replication of the Ferryx account database\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=indo\nEnvironmentFile=/etc/ferryx/litestream.env\nExecStart=/usr/local/bin/litestream replicate -config /etc/litestream.yml\nRestart=always\nRestartSec=5s\n\n[Install]\nWantedBy=multi-user.target\n"
+      "content": "# Continuous replication of the account database. Enabled on the primary only; on the\n# standby it stays disabled until `relay-failover.mjs promote-standby` enables it.\n[Unit]\nDescription=Litestream replication of the Ferryx account database\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nEnvironmentFile=/etc/ferryx/litestream.env\nExecStart=/usr/local/bin/litestream replicate -config /etc/litestream.yml\nRestart=always\nRestartSec=5s\n\n[Install]\nWantedBy=multi-user.target\n"
     },
     {
       "id": "primary-replicate",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "run",
       "description": "start replicating the primary account database",
       "command": "sudo systemctl daemon-reload && sudo systemctl enable --now litestream.service"
     },
     {
       "id": "primary-replica-exists",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "run",
       "description": "the replica has a generation",
-      "command": "litestream generations -config /etc/litestream.yml '/home/indo/.ferryx/account-data/account-store.sqlite3' | grep -q ."
+      "command": "litestream generations -config /etc/litestream.yml '/var/lib/ferryx/account-data/account-store.sqlite3' | grep -q ."
     },
     {
       "id": "standby-secrets-present",
@@ -68,8 +68,8 @@
       "id": "standby-user-and-dirs",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "service user and private data directories",
-      "command": "id -u 'ferryx' >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ferryx 'ferryx'; sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' && sudo install -d -m 0755 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/ui-dist'"
+      "description": "service user, private data directories, and root-only TLS staging directory",
+      "command": "id -u 'ferryx' >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ferryx 'ferryx'; sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' '/var/lib/ferryx/relay-tls' && sudo install -d -m 0755 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/ui-dist' && sudo install -d -m 0755 -o root -g root /etc/systemd/system/ferryx-relay.service.d && sudo install -d -m 0700 -o root -g root '/var/lib/ferryx-relay-tls-staged'"
     },
     {
       "id": "standby-marker",
@@ -80,24 +80,31 @@
     },
     {
       "id": "copy-ui",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "run",
       "description": "copy the served remote web client from the primary",
-      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' --delete '/home/indo/ferryx-relay-web/dist/' 'root@standby.example.net:/var/lib/ferryx/ui-dist/'"
+      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' --delete '/var/lib/ferryx/ui-dist/' 'root@standby.example.net:/var/lib/ferryx/ui-dist/'"
     },
     {
       "id": "copy-signing-key",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "run",
       "description": "same account signing key, so grants verify on both hosts",
-      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/home/indo/.ferryx/account-data/account-signing-key.json' 'root@standby.example.net:/var/lib/ferryx/account-data/account-signing-key.json'"
+      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/var/lib/ferryx/account-data/account-signing-key.json' 'root@standby.example.net:/var/lib/ferryx/account-data/account-signing-key.json'"
     },
     {
       "id": "copy-relay-keys",
-      "host": "omarchy",
+      "host": "root@primary.example.net",
       "kind": "run",
       "description": "same durable machine key registry",
-      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/home/indo/.ferryx/relay/machine_keys.json' 'root@standby.example.net:/var/lib/ferryx/relay/machine_keys.json'"
+      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/var/lib/ferryx/relay/machine_keys.json' 'root@standby.example.net:/var/lib/ferryx/relay/machine_keys.json'"
+    },
+    {
+      "id": "copy-tls-cache",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "stage the primary's canonical TLS cache root-only on the standby; installed only at promotion",
+      "command": "sudo rsync -a --rsync-path='sudo rsync' --chown=root:root --chmod=D0700,F0600 --delete '/var/lib/ferryx/relay-tls/' 'root@standby.example.net:/var/lib/ferryx-relay-tls-staged/'"
     },
     {
       "id": "copy-binary",
@@ -127,7 +134,7 @@
       "description": "write /etc/litestream.yml",
       "path": "/etc/litestream.yml",
       "mode": "0644",
-      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store\n        endpoint: https://account-id.r2.cloudflarestorage.com\n        region: auto\n        force-path-style: true\n        sync-interval: 1s\n"
+      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n"
     },
     {
       "id": "standby-restore-script",
@@ -145,7 +152,16 @@
       "description": "write /etc/systemd/system/ferryx-relay.service",
       "path": "/etc/systemd/system/ferryx-relay.service",
       "mode": "0644",
-      "content": "# Same unit name as the primary on omarchy (`ferryx-relay.service`). The deploy plan installs it\n# on the warm standby together with the `standby.conf` drop-in; environment that differs per host\n# lives in drop-ins and private EnvironmentFiles, never in this file.\n[Unit]\nDescription=Ferryx Relay & Account Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nWorkingDirectory=/\nEnvironment=FERRYX_DEPLOYMENT_MODE=commercial\nEnvironment=FERRYX_ACCOUNT_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_DATA_DIR=/var/lib/ferryx/account-data\nEnvironment=FERRYX_RELAY_DATA_DIR=/var/lib/ferryx/relay\nEnvironment=FERRYX_UI_DIST_DIR=/var/lib/ferryx/ui-dist\n# Cloudflare (the Tunnel on the primary, Load Balancing on failover) is the only ingress, so\n# account per-address limits key on the cf-connecting-ip it sets; without this every client\n# would share the tunnel's loopback peer address.\nEnvironment=FERRYX_ACCOUNT_TRUST_PROXY_HEADERS=cloudflare\nEnvironmentFile=-/etc/ferryx/relay.env\nExecStart=/usr/local/bin/ferryx-relay --port 8787\nRestart=always\nRestartSec=3s\nLimitNOFILE=65535\n\n[Install]\nWantedBy=multi-user.target\n"
+      "content": "# Systemd unit for ferryx-relay with direct TLS. Installed on the primary and the warm standby;\n# on the standby, the `standby.conf` drop-in overrides ExecStart to serve the standby's own\n# direct hostname until promotion.\n[Unit]\nDescription=Ferryx Relay & Account Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nWorkingDirectory=/\nEnvironment=FERRYX_DEPLOYMENT_MODE=commercial\nEnvironment=FERRYX_ACCOUNT_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_DATA_DIR=/var/lib/ferryx/account-data\nEnvironment=FERRYX_RELAY_DATA_DIR=/var/lib/ferryx/relay\nEnvironment=FERRYX_RELAY_TLS_CACHE_DIR=/var/lib/ferryx/relay-tls\nEnvironment=FERRYX_UI_DIST_DIR=/var/lib/ferryx/ui-dist\nEnvironmentFile=-/etc/ferryx/relay.env\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nExecStart=/usr/local/bin/ferryx-relay --port 443 --tls-domain relay.ferryx.dev\nRestart=always\nRestartSec=3s\nLimitNOFILE=65535\n\n[Install]\nWantedBy=multi-user.target\n"
+    },
+    {
+      "id": "standby-relay-dropin",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-relay.service.d/standby.conf",
+      "path": "/etc/systemd/system/ferryx-relay.service.d/standby.conf",
+      "mode": "0644",
+      "content": "# Drop-in for ferryx-relay.service while the host is a warm standby.\n# Serves the standby's own direct hostname and TLS certificate until `promote-standby`\n# removes this drop-in and installs the staged canonical TLS cache.\n[Service]\nExecStart=\nExecStart=/usr/local/bin/ferryx-relay --port 443 --tls-domain relay-2.ferryx.dev\n"
     },
     {
       "id": "standby-restore-unit",
@@ -192,15 +208,15 @@
       "id": "standby-health",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "local /healthz answers role=standby",
-      "command": "curl -sf http://127.0.0.1:8787/healthz | grep -q '\"role\":\"standby\"'"
+      "description": "direct-TLS /healthz on relay-2.ferryx.dev answers role=standby",
+      "command": "curl -sf --resolve 'relay-2.ferryx.dev:443:127.0.0.1' 'https://relay-2.ferryx.dev/healthz' | grep -q '\"role\":\"standby\"'"
     },
     {
       "id": "standby-refuses-writes",
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "an enrollment against the standby gets the typed read-only error",
-      "command": "curl -s -X POST -H 'content-type: application/json' -d '{}' http://127.0.0.1:8787/api/account/v1/machines/enroll | grep -q ACCOUNT_STORE_READ_ONLY"
+      "command": "curl -s --resolve 'relay-2.ferryx.dev:443:127.0.0.1' -X POST -H 'content-type: application/json' -d '{}' 'https://relay-2.ferryx.dev/api/account/v1/machines/enroll' | grep -q ACCOUNT_STORE_READ_ONLY"
     }
   ]
 }
