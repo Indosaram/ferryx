@@ -1231,6 +1231,7 @@ export function RemoteTerminal({
   const [selection, setSelection] = useState<GridSelectionRange | null>(null);
 
   const touchStartRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
+  const mousePointerDownRef = useRef<{ readonly pointerId: number; readonly x: number; readonly y: number } | null>(null);
   const touchLastRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
   const touchGestureRef = useRef<"scroll" | "swipe" | "select" | null>(null);
   const accumulatedScrollDeltaYRef = useRef<number>(0);
@@ -1288,10 +1289,14 @@ export function RemoteTerminal({
     (lineInputRef.current ?? inputSinkRef.current)?.focus({ preventScroll: true });
   }, []);
 
+  const elementOf = (target: EventTarget | null | undefined): Element | null =>
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+
   /** Opens the file path printed under a viewport point; false when there is none to open. */
-  const openFileLinkAt = (clientX: number, clientY: number): boolean => {
+  const openFileLinkAt = (clientX: number, clientY: number, target?: EventTarget | null): boolean => {
     const surface = surfaceRef.current;
     if (!onOpenFile || !surface || !grid || cellMetrics.width <= 0 || cellMetrics.height <= 0) return false;
+    if (elementOf(target)?.closest('button, a, [role="status"]')) return false;
     const rect = surface.getBoundingClientRect();
     const hitEl =
       typeof document.elementFromPoint === "function"
@@ -1302,7 +1307,11 @@ export function RemoteTerminal({
     const fallbackRow = Math.floor((clientY - rect.top + surface.scrollTop) / cellMetrics.height);
     const line = Number.isInteger(domRow)
       ? (grid.lines.find((candidate) => candidate.index === domRow) ?? grid.lines[domRow])
-      : grid.lines[fallbackRow];
+      : fallbackRow >= 0
+        ? (grid.lines[fallbackRow]?.index === fallbackRow
+            ? grid.lines[fallbackRow]
+            : grid.lines.find((candidate) => candidate.index === fallbackRow))
+        : undefined;
     if (!line) return false;
     const originLeft = lineEl ? lineEl.getBoundingClientRect().left : rect.left - surface.scrollLeft;
     const col = Math.floor((clientX - originLeft) / cellMetrics.width);
@@ -2763,9 +2772,9 @@ export function RemoteTerminal({
           }
         } else if (touchGestureRef.current === null && Math.abs(deltaX) <= 8 && Math.abs(deltaY) <= 8) {
           setSelection(null);
-          if (openFileLinkAt(endX, endY)) {
+          if (!outcomeVisible && openFileLinkAt(endX, endY, event.target)) {
             event.preventDefault();
-          } else {
+          } else if (!outcomeVisible) {
             focusInput();
           }
         }
@@ -3434,11 +3443,26 @@ export function RemoteTerminal({
         onPointerDown={(event) => {
           activePointerTypeRef.current = event.pointerType;
           if (event.pointerType === "touch") return;
+          if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
+          if (outcomeVisible || elementOf(event.target)?.closest('button, a, [role="status"]')) return;
           event.preventDefault();
           if (selection !== null) {
             setSelection(null);
           }
-          if (!openFileLinkAt(event.clientX, event.clientY)) focusInput();
+          mousePointerDownRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+        }}
+        onPointerUp={(event) => {
+          if (event.pointerType === "touch") return;
+          const down = mousePointerDownRef.current;
+          if (!down || down.pointerId !== event.pointerId) return;
+          mousePointerDownRef.current = null;
+          if (outcomeVisible || Math.abs(event.clientX - down.x) > 8 || Math.abs(event.clientY - down.y) > 8) return;
+          if (!openFileLinkAt(event.clientX, event.clientY, event.target)) focusInput();
+        }}
+        onPointerCancel={(event) => {
+          if (mousePointerDownRef.current?.pointerId === event.pointerId) {
+            mousePointerDownRef.current = null;
+          }
         }}
         // Suppress the native/compatibility mouse focus transfer to the grid.
         // Touch focus belongs exclusively to the completed tap handler.

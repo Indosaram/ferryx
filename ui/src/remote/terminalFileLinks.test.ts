@@ -20,14 +20,28 @@ describe("terminal file links", () => {
     ["src/index.js", { path: "src/index.js" }],
     ["./build.js", { path: "./build.js" }],
     ["node_modules/@types/node/index.d.ts", { path: "node_modules/@types/node/index.d.ts" }],
+    ["src/main.rs#L42", { path: "src/main.rs", line: 42 }],
+    ["src/main.rs#L42-L55", { path: "src/main.rs", line: 42 }],
+    ["src/main.rs#l12", { path: "src/main.rs", line: 12 }],
+    ["file:///Users/me/repo/src/main.rs:42:3", { path: "/Users/me/repo/src/main.rs", line: 42 }],
+    ["file:///C:/repo/a.ts:9", { path: "C:/repo/a.ts", line: 9 }],
+    ["file:///C%3A/repo/a.ts#L12", { path: "C:/repo/a.ts", line: 12 }],
+    ["file:///Users/me/repo/a.ts#L42.", { path: "/Users/me/repo/a.ts", line: 42 }],
+    ["file:///repo/a%2312.ts", { path: "/repo/a#12.ts" }],
+    ["file://localhost/repo/a.ts", { path: "/repo/a.ts" }],
+    ["Dockerfile", { path: "Dockerfile" }],
+    ["Makefile:12", { path: "Makefile", line: 12 }],
+    ["vite.config.mts", { path: "vite.config.mts" }],
+    ["src/main.rs:99999999999", { path: "src/main.rs" }],
   ])("reads %s as a file", (token, expected) => {
     expect(parseFileLinkToken(token)).toEqual(expected);
   });
 
   it.each([
-    "https://example.com/a.md", "~/notes.md", "1.2", "v1.2.3", "v1.2.3/", "error", "host:path/a.md", "...",
+    "https://example.com/a.md", "file://other.host/repo/a.ts", "~/notes.md", "1.2", "v1.2.3", "v1.2.3/", "error", "host:path/a.md", "...",
     "github.com", "github.com/Indosaram/ferryx", "www.example.org/a.md", "e.g.", "i.e.", "node.js", "next.js",
     "example.io", "me@example.com", "git@github.com:org/repo.git", "foo.bar",
+    "org/repo#123", "Makefile#2", "file:///repo/a.ts?raw=1", "file:///repo/a%00.ts", "C:\\repo\\a.ts:foo",
   ])(
     "does not read %s as a file",
     (token) => {
