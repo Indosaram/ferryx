@@ -428,9 +428,7 @@ print "$1\n";
             if let Some((tag, after_tag)) = rest.split_once(sep) {
                 let digest_len = after_tag
                     .bytes()
-                    .take_while(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
-                    })
+                    .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
                     .count();
                 let digest = &after_tag[..digest_len];
                 if valid_component(tag) && valid_component(digest) {

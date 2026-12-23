@@ -257,6 +257,7 @@ const DRAIN_FAILURE_COOLDOWN: Duration = Duration::from_secs(120);
 /// Records how a pass ended (`None`: it failed; else whether it kept a helper). A failed pass is
 /// retried on the next route (or after `failure_cooldown` when supplied), and one that kept a
 /// helper after [`DRAIN_RECHECK_AFTER`].
+#[cfg(test)]
 fn settle_drain(
     drains: &mut HashMap<String, DrainState>,
     host_id: &str,

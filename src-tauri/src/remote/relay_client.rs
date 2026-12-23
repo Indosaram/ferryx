@@ -2387,9 +2387,8 @@ where
         match next {
             Some(Ok(Message::Frame(_))) => continue,
             Some(Ok(Message::Close(frame))) => {
-                let _ =
-                    tokio::time::timeout(PROXY_DRAIN_TIMEOUT, sink.send(Message::Close(frame)))
-                        .await;
+                let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, sink.send(Message::Close(frame)))
+                    .await;
                 return false;
             }
             Some(Ok(message)) => {
@@ -2402,9 +2401,8 @@ where
                 unflushed += 1;
             }
             Some(Err(_)) | None => {
-                let _ =
-                    tokio::time::timeout(PROXY_DRAIN_TIMEOUT, sink.send(Message::Close(None)))
-                        .await;
+                let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, sink.send(Message::Close(None)))
+                    .await;
                 return false;
             }
         }
@@ -4550,9 +4548,10 @@ mod tests {
         //    Must NOT evict the healthy newly dialed data channel.
         let (tx_dual, _) = watch::channel::<ActiveLocalIp>((0, Some(v6_a)));
         let rx_dual = tx_dual.subscribe();
+        let dual_epoch = rx_dual.borrow().0;
         let mut dual_stale = Box::pin(wait_until_local_ip_stale(
             Some(v6_b),
-            Some((rx_dual.borrow().0, rx_dual)),
+            Some((dual_epoch, rx_dual)),
         ));
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut dual_stale)
@@ -4564,10 +4563,8 @@ mod tests {
         // 2. Same-IP reconnect stays pending; genuine IP switch wakes immediately.
         let (tx, _) = watch::channel::<ActiveLocalIp>((0, Some(old_ip)));
         let rx = tx.subscribe();
-        let mut stale = Box::pin(wait_until_local_ip_stale(
-            Some(old_ip),
-            Some((rx.borrow().0, rx)),
-        ));
+        let epoch = rx.borrow().0;
+        let mut stale = Box::pin(wait_until_local_ip_stale(Some(old_ip), Some((epoch, rx))));
         tx.send((0, Some(old_ip))).unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut stale)

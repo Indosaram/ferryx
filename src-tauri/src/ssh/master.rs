@@ -97,10 +97,6 @@ impl MasterEntry {
         self.active_count() > 0
     }
 
-    fn socket(&self) -> &Path {
-        &self.socket
-    }
-
     fn recently_verified(&self, ttl: std::time::Duration) -> bool {
         self.last_verified
             .lock()
