@@ -93,6 +93,15 @@ async fn forget(path: &Path) {
             tracing::warn!(%error, path = %path.display(), "a settled supervisor release was not removed");
         }
     }
+    #[cfg(test)]
+    FORGOTTEN.with(|forgotten| forgotten.notify_one());
+}
+
+/// Signalled when a kept release was dropped; one per test thread.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FORGOTTEN: std::sync::Arc<tokio::sync::Notify> =
+        std::sync::Arc::default();
 }
 
 /// Whether the relay's answer to a release ends it. An unavailable relay (a read-only standby)
