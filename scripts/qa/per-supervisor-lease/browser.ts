@@ -1,0 +1,99 @@
+// The bot switcher against the real daemons, in a headless browser at desktop and phone width.
+// run.py runs it on the relay host: bun browser.ts '<json>', one JSON line per width on stdout.
+//   playwright  the playwright-core folder        chromium  the browser to run
+//   link        a one-time sign-in link
+//   origin      the relay that serves the client  out       where the screenshots go
+//   tag         their prefix                      bots      by bot id, what its row must say
+import { createRequire } from "node:module";
+import type { Page } from "playwright-core";
+
+type Input = { playwright: string; chromium: string; link: string; origin: string; out: string; tag: string; bots: Record<string, string> };
+const input: Input = JSON.parse(process.argv[2]);
+const { chromium } = createRequire(import.meta.url)(input.playwright) as typeof import("playwright-core");
+const WAIT = 60_000;
+
+const widths = [
+  { name: "desktop", viewport: { width: 1440, height: 900 }, isMobile: false, hasTouch: false },
+  { name: "phone", viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true },
+];
+
+async function openSupervisor(page: Page, phone: boolean) {
+  if (phone) {
+    await page.getByTestId("phone-home-nav-supervisor").click({ timeout: WAIT });
+    return;
+  }
+  await page.getByRole("tab", { name: /^Supervisor/ }).first().click({ timeout: WAIT });
+}
+
+/** Until no animation that ends is still running. */
+async function stillness(page: Page) {
+  await page.waitForFunction(() => document.getAnimations().every((one) => one.playState !== "running" || one.effect?.getTiming().iterations === Infinity), undefined, { timeout: WAIT });
+}
+
+const browser = await chromium.launch({ headless: true, executablePath: input.chromium });
+let failed = false;
+try {
+  const first = await browser.newContext();
+  const login = await first.newPage();
+  await login.goto(input.link, { waitUntil: "domcontentloaded" });
+  await login.waitForFunction(() => localStorage.getItem("ferryx.account.identity") !== null, undefined, { timeout: WAIT });
+  const storageState = await first.storageState();
+  await first.close();
+
+  for (const { name, ...options } of widths) {
+    const context = await browser.newContext({ ...options, storageState });
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(String(error).slice(0, 300)));
+    const shot = (what: string) => page.screenshot({ path: `${input.out}/${input.tag}-${name}-${what}.png` });
+    try {
+      await page.goto(input.origin + "/", { waitUntil: "domcontentloaded" });
+      await openSupervisor(page, options.isMobile);
+      const switcher = page.getByTestId("supervisor-bot-switcher").first();
+      const opened: object[] = [];
+      for (const [bot, says] of Object.entries(input.bots)) {
+        await switcher.waitFor({ state: "visible", timeout: WAIT });
+        await switcher.click();
+        const row = page.locator(`[data-testid="bot-row"][data-bot="${bot}"]`);
+        await row.getByTestId("bot-place").filter({ hasText: says }).waitFor({ state: "visible", timeout: WAIT });
+        const dialog = page.getByRole("dialog");
+        await stillness(page);
+        const box = await dialog.boundingBox();
+        const width = options.viewport.width;
+        const rows = await page.getByTestId("bot-row").evaluateAll((nodes) => nodes.map((node) => ({
+          bot: node.getAttribute("data-bot"),
+          place: node.querySelector('[data-testid="bot-place"]')?.textContent ?? "",
+          warning: node.querySelector('[data-testid="bot-warning"]')?.textContent ?? null,
+        })));
+        await shot(`${bot}-list`);
+        const target = await row.locator("button").first().boundingBox();
+        await row.locator("button").first().click();
+        await dialog.waitFor({ state: "hidden", timeout: WAIT });
+        await page.locator(`[data-testid="supervisor-bot-switcher"][data-bot="${bot}"]`).first().waitFor({ state: "visible", timeout: WAIT });
+        await page.waitForLoadState("networkidle").catch(() => undefined);
+        const broken = page.getByText("Couldn't read the supervisor panel");
+        const readable = says.startsWith("Runs on");
+        if (readable) await broken.first().waitFor({ state: "hidden", timeout: WAIT }).catch(() => undefined);
+        await shot(`${bot}-opened`);
+        if (readable && (await broken.count()) > 0) throw new Error(`${bot} is held, and its panel cannot be read for ${WAIT / 1000} s`);
+        const text = (await page.locator("body").innerText()).replace(/\s+/g, " ").slice(0, 500);
+        opened.push({ bot, rows, rowHeight: target?.height ?? null, unreadable: await page.getByTestId("supervisor-bot-unreadable").allTextContents(), text });
+        if (!box || box.x < 0 || box.x + box.width > width) throw new Error(`the bot dialog is outside of the page: ${JSON.stringify(box)}`);
+        if (options.isMobile && (target?.height ?? 0) < 44) throw new Error(`a bot row is ${target?.height} px high`);
+      }
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      if (overflow > 0) throw new Error(`the page is ${overflow} px too wide`);
+      if (errors.length > 0) throw new Error("the page threw");
+      console.log(JSON.stringify({ width: name, opened }));
+    } catch (error) {
+      failed = true;
+      await shot("failed").catch(() => undefined);
+      const text = (await page.locator("body").innerText().catch(() => "")).slice(0, 600);
+      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 600), text, errors }));
+    }
+    await context.close();
+  }
+} finally {
+  await browser.close();
+}
+process.exit(failed ? 1 : 0);

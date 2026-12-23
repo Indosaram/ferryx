@@ -1,0 +1,42 @@
+{
+  "relay_host": "omarchy",
+  "relay_port": 28787,
+  "chat_port": 28901,
+  "hosts": {
+    "omarchy": {
+      "ssh": "omarchy",
+      "root": "~/code/ferryx-wt/.evidence/per-supervisor-lease/omarchy",
+      "namespaces": true,
+      "bin": {
+        "daemon": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/45c2901d6/ferryx-cli",
+        "cli": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/45c2901d6/ferryx-cli",
+        "relay": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/45c2901d6/ferryx-relay",
+        "ui_dist": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/45c2901d6/ui-dist",
+        "mhc": "~/code/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6/mhc",
+        "playwright": "~/code/ferryx/ui/node_modules/playwright-core",
+        "chromium": "/usr/bin/chromium"
+      },
+      "wrap": [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect"
+      ]
+    }
+  },
+  "machines": {
+    "a": {
+      "host": "omarchy"
+    },
+    "b": {
+      "host": "omarchy"
+    },
+    "c": {
+      "host": "omarchy"
+    },
+    "d": {
+      "host": "omarchy"
+    }
+  }
+}
