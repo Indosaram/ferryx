@@ -7,7 +7,7 @@
       "ssh": "psl-linux",
       "ssh_config": "~/.cache/psl-t9/ssh_config",
       "root": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/linux",
-      "bin_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/844c56ea6",
+      "bin_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/862faa6fe",
       "mhc_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
       "bin": {
         "daemon": "{bin_dir}/ferryx-cli",

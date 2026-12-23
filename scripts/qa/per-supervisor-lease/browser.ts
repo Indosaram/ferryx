@@ -38,6 +38,35 @@ async function sidebar(page: Page) {
   }));
 }
 
+/** What a person without the tabs can still open: whether either picker offers another computer or a bot. */
+async function otherWaysIn(page: Page, shot: (what: string) => Promise<unknown>) {
+  const found: object[] = [];
+  for (const [what, button] of [
+    ["header", page.getByRole("button", { name: "Change workspace context" })],
+    ["choose", page.getByRole("button", { name: "Choose a worktree" })],
+  ] as const) {
+    if ((await button.count()) === 0) {
+      found.push({ what, present: false });
+      continue;
+    }
+    const before = await page.locator("body").innerText();
+    await button.first().click({ timeout: WAIT });
+    await stillness(page);
+    await shot(`${what}-clicked`);
+    const after = await page.locator("body").innerText();
+    found.push({
+      what,
+      expanded: await page.getByRole("button", { name: "Change workspace context" }).getAttribute("aria-expanded"),
+      changed: before !== after,
+      dialogs: await page.getByRole("dialog").allInnerTexts(),
+      menus: await page.getByRole("menu").allInnerTexts(),
+      machines: await page.locator("[data-machine-id]").evaluateAll((nodes) => [...new Set(nodes.map((node) => node.getAttribute("data-machine-id")))]),
+      bots: await page.getByTestId("supervisor-bot-switcher").count(),
+    });
+  }
+  return found;
+}
+
 /** Until no animation that ends is still running. */
 async function stillness(page: Page) {
   await page.waitForFunction(() => document.getAnimations().every((one) => one.playState !== "running" || one.effect?.getTiming().iterations === Infinity), undefined, { timeout: WAIT });
@@ -108,7 +137,8 @@ try {
       await shot("failed").catch(() => undefined);
       const text = (await page.locator("body").innerText().catch(() => "")).slice(0, 600);
       const seen = await sidebar(page).catch(() => null);
-      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 400), sidebar: seen, refused: [...new Set(refused)].slice(0, 12), text, errors }));
+      const others = options.isMobile ? [] : await otherWaysIn(page, shot).catch((problem) => [{ problem: String(problem).slice(0, 300) }]);
+      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 400), sidebar: seen, otherWaysIn: others, refused: [...new Set(refused)].slice(0, 12), text, errors }));
     }
     await context.close();
   }
