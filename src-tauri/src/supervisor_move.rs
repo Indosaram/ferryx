@@ -80,7 +80,7 @@ pub(crate) async fn remap_unmapped_hosts(pool: ferryx_hub::goals::SqlitePool) {
 /// One request to the paired host on a machine over the shared end-to-end encrypted session:
 /// [`crate::paired_host::client::supervisor_secure_request`] in production.
 #[async_trait]
-trait SecureChannel: Send + Sync {
+pub(crate) trait SecureChannel: Send + Sync {
     async fn request(
         &self,
         machine_id: &str,
@@ -981,6 +981,30 @@ impl cp::MovePeer for RecordedSources<'_> {
             .map_err(peer_error)?;
         served_checkpoint(response)
     }
+}
+
+/// One pull of `holder`'s checkpoint of `bot` the way auto-promotion does it, over `channel`.
+#[cfg(test)]
+pub(crate) async fn fetch_recorded_over(
+    link: &HolderLink,
+    hosts: &dyn PairedHosts,
+    account: &dyn AccountGrants,
+    channel: &dyn SecureChannel,
+    bot: ferryx_hub::supervisor_home::SupervisorId,
+    holder: &str,
+) -> Result<(String, Vec<u8>), MoveError> {
+    let sources = RecordedSources {
+        holder: Some(holder.to_owned()),
+        link_peer: PairedMovePeer {
+            link,
+            hosts,
+            account,
+            channel,
+            bot,
+        },
+        channel,
+    };
+    cp::MovePeer::fetch(&sources, holder).await
 }
 
 /// Checkpoint `id` when it is stored here already (an earlier pull), saved again so it is
