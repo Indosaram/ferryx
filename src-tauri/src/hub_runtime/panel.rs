@@ -248,11 +248,11 @@ pub(crate) fn refresh_panel_session(
         }
         return;
     }
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+    if tokio::runtime::Handle::try_current().is_err() {
         return;
-    };
+    }
     let session_id = session_ref.backend_session_id().to_string();
-    runtime.spawn(async move {
+    ferryx_hub::running_bot::spawn(async move {
         let Some(state) = state.upgrade() else { return };
         let read = tokio::time::timeout(
             crate::remote::machine_events::PANEL_SESSION_READ,

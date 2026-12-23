@@ -680,7 +680,7 @@ pub async fn send_turn(
     input.effort_override = checked_effort(input.effort_override.as_deref())?;
     let attachments = std::mem::take(&mut input.attachments);
     // Decoding up to 80 MB of base64 is CPU work: off the async workers.
-    let decode = tokio::task::spawn_blocking(move || decode_attachments(&attachments));
+    let decode = crate::running_bot::spawn_blocking(move || decode_attachments(&attachments));
     let images = match decode.await {
         Ok(images) => images?,
         Err(join) => return Err(RequestFailure::new("INTERNAL", join.to_string())),
@@ -729,8 +729,8 @@ pub async fn send_turn(
         }
         outcome
     });
-    let run = tokio::spawn(crate::holder::carry_scope(turn));
-    tokio::spawn(settle_turn_task(settle_pool, settle_turn_id, run))
+    let run = crate::running_bot::spawn(crate::holder::carry_scope(turn));
+    crate::running_bot::spawn(settle_turn_task(settle_pool, settle_turn_id, run))
         .await
         .unwrap_or_else(|join| {
             Err(RequestFailure::new(

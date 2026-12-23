@@ -1954,7 +1954,7 @@ impl Dispatcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while watches.try_join_next().is_some() {}
-        watches.spawn(watch);
+        watches.spawn(crate::running_bot::carry(watch));
     }
 
     /// Records the settle a transport reports for the run it started. A notice naming any

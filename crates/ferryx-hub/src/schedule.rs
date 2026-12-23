@@ -1288,12 +1288,13 @@ pub async fn run_native_job(
     let run_id = uuid::Uuid::new_v4().to_string();
     let started = now_rfc3339();
     sqlx::query(
-        "INSERT INTO cron_runs(id, job_id, status, started_at, output, started_by) VALUES(?,?, 'running', ?, '', ?)",
+        "INSERT INTO cron_runs(id, job_id, status, started_at, output, started_by, owner_pid) VALUES(?,?, 'running', ?, '', ?, ?)",
     )
     .bind(&run_id)
     .bind(job_id)
     .bind(&started)
     .bind(started_by)
+    .bind(i64::from(std::process::id()))
     .execute(pool)
     .await?;
     let model = cron_model();
@@ -1488,10 +1489,13 @@ pub async fn bind_native_socket(path: &std::path::Path) -> Result<tokio::net::Un
     bound.map_err(|error| HubError::message(error.to_string()))
 }
 
+/// Answers run-now and approve requests on `path`. Each request is one of `runs`: it outlives this
+/// listener, but not the hub that owns `pool`, whose end the caller is told.
 #[cfg(unix)]
 pub async fn serve_native_socket(
     path: std::path::PathBuf,
     pool: SqlitePool,
+    runs: &'static crate::lifecycle::Runs,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let listener = bind_native_socket(&path).await?;
@@ -1514,7 +1518,7 @@ pub async fn serve_native_socket(
                     }
                 };
                 let pool = pool.clone();
-                tokio::spawn(async move {
+                runs.start(|ended| async move {
                     let mut stream = tokio::io::BufReader::new(stream);
                     let mut line = String::new();
                     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1526,7 +1530,14 @@ pub async fn serve_native_socket(
                     if !matches!(read, Ok(Ok(_))) {
                         return;
                     }
-                    let response = handle_native_line(&pool, &line).await;
+                    let response = tokio::select! {
+                        response = handle_native_line(&pool, &line) => response,
+                        () = ended.wait() => serde_json::json!({
+                            "status": "failed",
+                            "error": INTERRUPTED_ERROR,
+                        })
+                        .to_string(),
+                    };
                     let _ = stream.get_mut().write_all(format!("{response}\n").as_bytes()).await;
                 });
             }
@@ -1557,6 +1568,10 @@ pub struct ClaimedJob {
 }
 
 pub const LEASE_EXPIRED_ERROR: &str = "lease expired before completion";
+
+/// The error of a run whose hub closed, or whose batch was dropped, before it finished.
+pub const INTERRUPTED_ERROR: &str =
+    "interrupted: the hub that ran this job closed before it finished";
 
 /// Payload flag: a run interrupted by a lost owner (daemon restart, crash) is run again at
 /// once instead of waiting for the next occurrence. Only for jobs that are safe to repeat.
@@ -1609,7 +1624,7 @@ fn launch_settle(pool: SqlitePool, run_ids: Vec<String>) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
-    let task = tokio::spawn(async move {
+    let task = crate::running_bot::spawn(async move {
         if let Err(error) = settle_abandoned_runs(&pool, &run_ids).await {
             tracing::warn!(%error, "could not settle abandoned cron runs");
         }
@@ -1669,14 +1684,28 @@ impl Drop for InFlight {
     }
 }
 
+/// Records every run of this process in `pool` as interrupted, once the closing hub ended them
+/// ([`crate::lifecycle::Runs::end`]) and before its database closes.
+pub async fn settle_ended_runs(pool: &SqlitePool) -> Result<()> {
+    let run_ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM cron_runs WHERE status = 'running' AND owner_pid = ?")
+            .bind(i64::from(std::process::id()))
+            .fetch_all(pool)
+            .await?;
+    if run_ids.is_empty() {
+        return Ok(());
+    }
+    settle_abandoned_runs(pool, &run_ids).await
+}
+
 /// Fails the runs of a dropped batch and reschedules their jobs. Each row is settled only
 /// while it is still running under this process's pid, so a row another owner already
 /// recovered is left alone.
 ///
 /// The occurrence is not replayed even when the interrupt was clean: the job gets its next
-/// future occurrence, exactly as a lease that ran out does. A drop means the batch stopped
-/// mid-run, and `cron_exec` does not kill a script's child on abort, so a script may still be
-/// running; running it again now could double its side effect.
+/// future occurrence, exactly as a lease that ran out does. The script's process tree was
+/// killed with the batch, but it may already have done part of its work; running it again now
+/// could double that side effect.
 async fn settle_abandoned_runs(pool: &SqlitePool, run_ids: &[String]) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let now = Utc::now();
@@ -1879,7 +1908,7 @@ async fn fail_run_and_reschedule(
             "UPDATE cron_runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ? AND status = 'running'",
         )
         .bind(&now_text)
-        .bind(LEASE_EXPIRED_ERROR)
+        .bind(INTERRUPTED_ERROR)
         .bind(run_id)
         .execute(&mut **tx)
         .await?
@@ -4036,7 +4065,7 @@ mod tests {
         let path = dir.join("run.sock");
         let (tx, rx) = tokio::sync::watch::channel(false);
         drop(tx);
-        let server = tokio::spawn(serve_native_socket(path.clone(), pool, rx));
+        let server = tokio::spawn(serve_native_socket(path.clone(), pool, Box::leak(Box::default()), rx));
         let finished = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
         assert!(
             matches!(finished, Ok(Ok(Ok(())))),
@@ -4052,7 +4081,7 @@ mod tests {
         let dir = crate::test_dirs::ShortDir::new("cron-stop");
         let path = dir.join("run.sock");
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let server = tokio::spawn(serve_native_socket(path.clone(), pool, rx));
+        let server = tokio::spawn(serve_native_socket(path.clone(), pool, Box::leak(Box::default()), rx));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !path.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4085,7 +4114,7 @@ mod tests {
         let server_pool = pool.clone();
         let server_path = path.clone();
         let server = tokio::spawn(async move {
-            serve_native_socket(server_path, server_pool, rx)
+            serve_native_socket(server_path, server_pool, Box::leak(Box::default()), rx)
                 .await
                 .unwrap();
         });
@@ -4780,7 +4809,7 @@ mod tests {
         assert!(!in_flight(&run_id));
         let (status, _, error) = run_row(&pool, &run_id).await;
         assert_eq!(status, "failed");
-        assert_eq!(error.as_deref(), Some(LEASE_EXPIRED_ERROR));
+        assert_eq!(error.as_deref(), Some(INTERRUPTED_ERROR));
         let (_, next) = job_row(&pool, "agent").await;
         assert!(
             at(&next.expect("the job is rescheduled")) > now,
@@ -4871,7 +4900,7 @@ mod tests {
             finished.is_some(),
             "the interruption is settled, not left running"
         );
-        assert_eq!(error.as_deref(), Some(LEASE_EXPIRED_ERROR));
+        assert_eq!(error.as_deref(), Some(INTERRUPTED_ERROR));
         // The missed occurrence is not replayed: the job is scheduled for its next future run.
         let (_, next) = job_row(&pool, "digest").await;
         assert!(at(&next.expect("the job is rescheduled")) > now);

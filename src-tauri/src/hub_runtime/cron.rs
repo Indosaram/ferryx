@@ -486,9 +486,40 @@ pub(super) fn forget_cron_pool() {
     *CRON_POOL.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// The runs of this daemon's hub, one set per thread under `cfg(test)`.
+pub(super) fn cron_runs() -> &'static ferryx_hub::lifecycle::Runs {
+    #[cfg(not(test))]
+    {
+        static RUNS: std::sync::LazyLock<ferryx_hub::lifecycle::Runs> =
+            std::sync::LazyLock::new(Default::default);
+        &RUNS
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static RUNS: &'static ferryx_hub::lifecycle::Runs = Box::leak(Box::default());
+        }
+        RUNS.with(|runs| *runs)
+    }
+}
+
+/// Ends cron with the bot's hub: the scheduler, the sockets and every run still going, each told
+/// to its caller and recorded as interrupted while the database is open. Unlike a parked hub,
+/// whose running jobs finish, the next bot shares this process and must not run their next step.
+pub(super) async fn end_cron() {
+    CRON_TASKS.abort_all();
+    cron_runs().end().await;
+    if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
+        if let Err(error) = ferryx_hub::schedule::settle_ended_runs(&hub.pool).await {
+            tracing::warn!(%error, "the cron runs of a closing hub were not recorded");
+        }
+    }
+}
+
 /// Starts the scheduler and the cron sockets on `pool`, replacing the ones already running.
 pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
     CRON_TASKS.abort_all();
+    cron_runs().open();
     *CRON_POOL.write().unwrap_or_else(|e| e.into_inner()) = Some(pool.clone());
     #[cfg(unix)]
     for path in ferryx_hub::schedule::native_socket_paths(&home_dir()) {
@@ -496,6 +527,7 @@ pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
             ferryx_hub::lifecycle::serve_native_socket_with_retry(
                 path,
                 pool.clone(),
+                cron_runs(),
                 Default::default(),
             ),
         ));
@@ -616,7 +648,7 @@ pub(super) async fn run_pass(
             Arc::clone(&lanes.fast)
         };
         let pool = pool.clone();
-        started.push(tokio::spawn(async move {
+        let run = async move {
             let Ok(_permit) = lane.acquire_owned().await else {
                 return;
             };
@@ -635,6 +667,12 @@ pub(super) async fn run_pass(
                 Err(error) => {
                     tracing::warn!(%error, job_id = %job_id, "cron job execution failed");
                 }
+            }
+        };
+        started.push(cron_runs().start(|ended| async move {
+            tokio::select! {
+                () = run => {}
+                () = ended.wait() => {}
             }
         }));
     }

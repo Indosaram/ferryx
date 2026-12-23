@@ -445,7 +445,10 @@ pub fn child_env() -> Vec<(String, String)> {
 }
 
 /// Prefixes of hub settings and chat credentials. In the daemon environment they are those of
-/// `default`.
+/// `default`. A login of the tools themselves (`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
+/// `GH_TOKEN`) is not among them: it is the machine's, like the login files in the tools' homes
+/// ([`MACHINE_KEYS`]), so the children of every bot inherit it. A model key (`*_API_KEY`) is a
+/// bot's own and is withheld.
 const SETTING_PREFIXES: &[&str] = &[
     "SLACK_",
     "DISCORD_",

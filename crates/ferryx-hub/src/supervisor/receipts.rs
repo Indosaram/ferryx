@@ -146,7 +146,7 @@ impl WorkerTransport for PtyWorker {
         // A paired host's observer is reached only through that host's own agent control.
         if let (Some(host_id), Delivery::Started(receipt)) = (&send.host_id, &delivery) {
             if receipt.names(send) {
-                tokio::spawn(watch_paired_settle(
+                crate::running_bot::spawn(watch_paired_settle(
                     Arc::clone(&self.control),
                     host_id.clone(),
                     receipt.clone(),
@@ -393,7 +393,7 @@ impl WorkerTransport for MhcWorker {
                     run_id: mhc_run_id(&send.session_id, &send.request_id),
                 };
                 let ended = receipt.clone();
-                tokio::spawn(settle_after_start(events, ended, settled));
+                crate::running_bot::spawn(settle_after_start(events, ended, settled));
                 Delivery::Started(receipt)
             }
             Some("queued") => Delivery::Uncertain {
