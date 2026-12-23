@@ -66,9 +66,20 @@ const JITTER_MARGIN_SAMPLES: usize = 48;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 const FADE_SAMPLES: usize = 48;
 
+/// How long the ring must have held more than it needs before the surplus is
+/// shed: 2 s.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const SURPLUS_WINDOW_SAMPLES: usize = 2 * MIC_SAMPLE_RATE as usize;
+/// Audio below this level (about -50 dBFS) is silence: dropping it cuts nothing
+/// that can be heard.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const SILENT_LEVEL: f32 = 0.003_16;
+
 /// Hands a sink's ring to its device callback. The mixer's tick and the
 /// device's cycle have no fixed phase and the ring keeps nothing spare, so a
-/// late tick can leave a cycle short.
+/// late tick can leave a cycle short. A cycle the device skipped leaves the
+/// opposite: audio that would stay queued, and delay everything after it, for
+/// as long as both sides keep pace. It is shed in silence.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Default)]
 pub(crate) struct SinkFeed {
@@ -79,6 +90,12 @@ pub(crate) struct SinkFeed {
     /// Silent samples since `last`, saturating at the end of the fade.
     faded_out: usize,
     underruns: Arc<AtomicU64>,
+    /// Least audio any cycle of the current window left queued.
+    floor: Option<usize>,
+    /// Samples handed out in the current window.
+    window: usize,
+    /// Queued audio the last window showed to be unneeded, not yet dropped.
+    surplus: usize,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -97,6 +114,7 @@ impl SinkFeed {
         mut put: impl FnMut(f32),
     ) {
         discard_backlog(consumer, frames);
+        self.shed_surplus(consumer, frames);
         let queued = consumer.slots();
         if !self.primed && queued >= frames {
             self.primed = true;
@@ -114,6 +132,7 @@ impl SinkFeed {
             if queued < frames - silent {
                 self.underruns.fetch_add(1, Ordering::Relaxed);
                 self.primed = false;
+                (self.floor, self.window, self.surplus) = (None, 0, 0);
             }
             while written < frames {
                 let Ok(sample) = consumer.pop() else { break };
@@ -128,6 +147,42 @@ impl SinkFeed {
         for _ in written..frames {
             put(self.silence());
         }
+        if self.primed {
+            self.measure_surplus(consumer.slots(), frames);
+        }
+    }
+
+    /// Audio every cycle of a whole window left behind, beyond the margin, was
+    /// never needed to cover a late tick.
+    fn measure_surplus(&mut self, left: usize, frames: usize) {
+        let floor = self.floor.map_or(left, |floor| floor.min(left));
+        self.floor = Some(floor);
+        self.window += frames;
+        if self.window >= SURPLUS_WINDOW_SAMPLES {
+            self.surplus = floor.saturating_sub(JITTER_MARGIN_SAMPLES);
+            (self.floor, self.window) = (None, 0);
+        }
+    }
+
+    /// Drops as much of the surplus as is silent and not needed by this cycle.
+    fn shed_surplus(&mut self, consumer: &mut rtrb::Consumer<f32>, frames: usize) {
+        let spare = self.surplus.min(consumer.slots().saturating_sub(frames));
+        if spare == 0 {
+            return;
+        }
+        let Ok(chunk) = consumer.read_chunk(spare) else {
+            return;
+        };
+        let (first, second) = chunk.as_slices();
+        let silent = first
+            .iter()
+            .chain(second)
+            .take_while(|sample| sample.abs() < SILENT_LEVEL)
+            .count();
+        chunk.commit(silent);
+        self.surplus -= silent;
+        // What is dropped must not count against the window being measured.
+        self.floor = self.floor.map(|floor| floor.saturating_sub(silent));
     }
 
     /// The next sample of a gap: the last one played, decaying to silence over
