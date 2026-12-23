@@ -3549,17 +3549,31 @@ function WorkspaceApp({
 
           const currentGeneration = status.generation;
           if (currentGeneration <= 0 || currentGeneration < (admissionIdentity.generation ?? 0)) return;
-          const current = sessionsOf()[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
+          const currentState = workspaceStateFor(captured.workspaceId);
+          const current = currentState?.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
           if (!current) return;
+          const readySession = {
+            ...current,
+            daemonEpoch: captured.daemonEpoch,
+            incarnation: captured.incarnation,
+            remoteGeneration: currentGeneration,
+            remoteConnectionState: "connected" as const,
+            remoteFailure: null,
+            recoveryState: null,
+            backendUnavailableReason: null,
+            lifecycle: "running" as const,
+            reconnectLifecycle: "idle" as const,
+            reconnectError: null,
+          };
+          if (currentState?.sessions[sessionId]) {
+            dispatchToWorkspace(captured.workspaceId, {
+              type: "RESTORE_WORKSPACE",
+              state: { ...currentState, sessions: { ...currentState.sessions, [sessionId]: readySession } },
+            });
+          }
           settle({
             kind: "ready",
-            session: {
-              ...current,
-              daemonEpoch: captured.daemonEpoch,
-              incarnation: captured.incarnation,
-              remoteGeneration: currentGeneration,
-              remoteConnectionState: "connected",
-            },
+            session: readySession,
           });
         };
 
@@ -3686,7 +3700,21 @@ function WorkspaceApp({
             onResult({ kind: "rebound" });
             return;
           }
-          onResult({ kind: "ready", session: { ...current, remoteConnectionState: "connected", remoteGeneration: status.generation } });
+          dispatchToWorkspace(session.workspaceId, { type: "SESSION_REMOTE_STATUS", status });
+          onResult({
+            kind: "ready",
+            session: {
+              ...current,
+              remoteConnectionState: "connected",
+              remoteGeneration: status.generation,
+              remoteFailure: status.failure,
+              recoveryState: null,
+              backendUnavailableReason: null,
+              lifecycle: "running",
+              reconnectLifecycle: "idle",
+              reconnectError: null,
+            },
+          });
         }).catch(() => { if (live) onResult({ kind: "cancelled" }); });
         return () => { live = false; stopListening(); };
       }

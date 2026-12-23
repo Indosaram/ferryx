@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ActivitySummary } from "../lib/activity";
@@ -275,6 +275,45 @@ describe("TabBar", () => {
     expect(screen.getByTestId("tab-unread-dot").querySelector('[data-status-state="unread"]')).toBeInTheDocument();
     expect(screen.queryByTestId("tab-done-indicator")).not.toBeInTheDocument();
     expect(screen.getByText("browser").previousElementSibling?.tagName.toLowerCase()).toBe("svg");
+  });
+
+  it("suppresses the duplicate working spinner while reconnecting but keeps non-spinner attention dots", () => {
+    render(
+      <TabBar
+        tabs={[
+          terminalTab("tab-reconnecting-working", "working"),
+          terminalTab("tab-reconnecting-waiting", "waiting"),
+          terminalTab("tab-disconnected-working", "disconnected"),
+        ]}
+        activeTabId="tab-reconnecting-working"
+        connectionStateByTabId={{
+          "tab-reconnecting-working": "reconnecting",
+          "tab-reconnecting-waiting": "reconnecting",
+          "tab-disconnected-working": "disconnected",
+        }}
+        activityByTabId={{
+          "tab-reconnecting-working": activity({ workingCount: 1, runningCount: 1, hasWorking: true }),
+          "tab-reconnecting-waiting": activity({ waitingCount: 1, hasWaiting: true }),
+          "tab-disconnected-working": activity({ workingCount: 1, runningCount: 1, hasWorking: true }),
+        }}
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+      />,
+    );
+
+    const reconnectingWorking = getTab("working");
+    expect(within(reconnectingWorking).getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "reconnecting");
+    expect(within(reconnectingWorking).queryByTestId("tab-working-indicator")).toBeNull();
+    expect(reconnectingWorking.querySelectorAll(".animate-spin")).toHaveLength(1);
+
+    const reconnectingWaiting = getTab("waiting");
+    expect(within(reconnectingWaiting).getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "reconnecting");
+    expect(within(reconnectingWaiting).getByTestId("tab-waiting-indicator")).toBeInTheDocument();
+
+    const disconnectedWorking = getTab("disconnected");
+    expect(within(disconnectedWorking).getByTestId("tab-connection-indicator")).toHaveAttribute("data-connection-state", "disconnected");
+    expect(within(disconnectedWorking).getByTestId("tab-working-indicator")).toBeInTheDocument();
   });
 
   it("keeps whole-tab split actions separate from terminal-pane split actions", () => {

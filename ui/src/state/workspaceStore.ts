@@ -5635,10 +5635,17 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         const epochChanged = daemonEpoch != null && daemonEpoch !== session.daemonEpoch;
         const lifecycle = action.status.state === "connected" ? "running" : session.lifecycle;
         const clearsPause = action.status.state === "connected" && session.remoteAutoRetryPaused === true;
+        const clearsRecovery = action.status.state === "connected" && (
+          session.recoveryState != null
+          || session.backendUnavailableReason != null
+          || (session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle")
+          || session.reconnectError != null
+        );
         // A repeated status must keep the state identity, or every repeat invalidates the
         // sidebar summaries of every mounted and parked workspace.
         if (!epochChanged
           && !clearsPause
+          && !clearsRecovery
           && session.remoteConnectionState === action.status.state
           && session.remoteGeneration === action.status.generation
           && sameData(session.remoteFailure ?? null, action.status.failure ?? null)
@@ -5653,6 +5660,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           remoteFailure: action.status.failure,
           remoteReplayGap: action.status.replayGap,
           lifecycle,
+          ...(action.status.state === "connected" && session.recoveryState != null ? { recoveryState: null } : {}),
+          ...(action.status.state === "connected" && session.backendUnavailableReason != null ? { backendUnavailableReason: null } : {}),
+          ...(action.status.state === "connected" && session.reconnectLifecycle != null && session.reconnectLifecycle !== "idle" ? { reconnectLifecycle: "idle" as const } : {}),
+          ...(action.status.state === "connected" && session.reconnectError != null ? { reconnectError: null } : {}),
           ...(daemonEpoch != null ? { daemonEpoch } : {}),
           ...(epochChanged ? { lastOutputSequence: null } : {}),
         };
