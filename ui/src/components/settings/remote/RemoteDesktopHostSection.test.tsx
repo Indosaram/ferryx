@@ -58,6 +58,19 @@ afterEach(() => {
 });
 
 describe("RemoteDesktopHostSection", () => {
+  it("keeps the microphone switch on and says why when turning it off failed", async () => {
+    serveHost({ ...baseState, enabled: true, running: true, allowMicrophone: true, mic: readyMic }, {
+      cmd_rd_host_set: () => {
+        throw { code: "RD_HOST_MIC_REVOKE_FAILED", message: "The microphone was not turned off.", details: {} };
+      },
+    });
+    render(<RemoteDesktopHostSection />);
+    const microphone = await screen.findByRole("switch", { name: "Allow microphone" });
+    fireEvent.click(microphone);
+    expect(await screen.findByRole("alert")).toHaveTextContent("The microphone was not turned off.");
+    expect(microphone).toBeChecked();
+  });
+
   it("renders nothing when the build does not support remote desktop", async () => {
     invoke.mockImplementation(async (command: string) => (command === "cmd_rd_supported" ? false : baseState));
     render(<RemoteDesktopHostSection />);

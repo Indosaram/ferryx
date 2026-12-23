@@ -131,6 +131,29 @@ export function RdMicButton({ rdSessionId, connected, className, onError, afterC
   );
 }
 
+/**
+ * Says next to a session's name that its microphone is on, so a hidden pane cannot listen unseen.
+ * Renders nothing while it is off or blocked.
+ */
+export function RdMicIndicator({ rdSessionId, connected, testId }: { rdSessionId: string | null; connected: boolean; testId: string }) {
+  const state = useRdMicState(rdSessionId);
+  if (!connected || !state?.enabled || (state.reason !== null && BLOCKING.includes(state.reason))) return null;
+  const failing = state.reason !== null;
+  const text = failing ? "Microphone is on but not working" : "Microphone is live";
+  const Icon = failing ? TriangleAlert : Mic;
+  return (
+    <span
+      data-testid={testId}
+      data-mic-look={failing ? "failing" : "on"}
+      title={text}
+      className={cn("inline-flex shrink-0 items-center", failing ? "text-status-warning" : "text-destructive")}
+    >
+      <Icon className="size-3" aria-hidden="true" />
+      <span className="sr-only">{text}</span>
+    </span>
+  );
+}
+
 /** The reason spelled out next to the switch, with the way to the OS privacy setting. */
 export function RdMicNotice({ rdSessionId, connected, onError }: { rdSessionId: string | null; connected: boolean; onError: (error: unknown) => void }) {
   const state = useRdMicState(rdSessionId);

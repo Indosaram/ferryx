@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::Serialize;
 
+use super::RdPage;
 use crate::ipc::remote_desktop_mic::{MicUnavailable, RdMicState, RdMicUplink};
 
 /// Tauri event carrying [`RdMicStateEvent`].
@@ -69,9 +70,9 @@ pub struct MicPane {
     uplink: Mutex<Option<RdMicUplink>>,
     /// The uplink's switch, readable without waiting for the pane.
     on: AtomicBool,
-    /// Label of the window that shows this session.
-    owner: Mutex<Option<String>>,
-    /// Set when that window is gone: no microphone is installed after that.
+    /// The page that shows this session.
+    owner: Mutex<Option<RdPage>>,
+    /// Set when that page is gone: no microphone is installed after that.
     retired: AtomicBool,
 }
 
@@ -84,8 +85,8 @@ impl MicPane {
         result
     }
 
-    pub fn set_owner(&self, window_label: &str) {
-        *self.owner.lock() = Some(window_label.to_owned());
+    pub fn set_owner(&self, page: RdPage) {
+        *self.owner.lock() = Some(page);
     }
 
     pub fn install(&self, installed: RdMicUplink) {
@@ -101,13 +102,15 @@ impl MicPane {
     pub fn close(&self) {
         let closed = {
             let mut uplink = self.uplink.lock();
+            // The session may outlive its page, so the host still has to hear that the switch is
+            // off. Under the lock, so whoever closes a pane second returns only once it is off.
+            if let Some(uplink) = uplink.as_mut() {
+                uplink.set_enabled(false);
+            }
             self.publish(None);
             uplink.take()
         };
-        // The session may outlive its window, so the host still has to hear that the switch is off.
-        if let Some(mut uplink) = closed {
-            uplink.set_enabled(false);
-        }
+        drop(closed);
     }
 
     fn publish(&self, uplink: Option<&RdMicUplink>) {
@@ -171,11 +174,16 @@ impl MicSwitchboard {
         Some(state)
     }
 
-    /// Stops, for good, the microphones of the sessions shown by a window that is gone.
-    pub fn close_owner(&self, window_label: &str) {
+    /// Stops, for good, the microphones of the sessions shown by pages that `page` replaced.
+    pub fn close_pages_before(&self, page: &RdPage) {
         let panes: Vec<_> = self.panes.lock().iter().filter_map(Weak::upgrade).collect();
         for pane in panes {
-            if pane.owner.lock().as_deref() == Some(window_label) {
+            let replaced = pane
+                .owner
+                .lock()
+                .as_ref()
+                .is_some_and(|owner| owner.is_replaced_by(page));
+            if replaced {
                 pane.retired.store(true, Ordering::SeqCst);
                 pane.close();
             }
@@ -450,19 +458,28 @@ mod tests {
         assert_eq!(on, Ok((false, true)), "nothing waited for the stalled link");
     }
 
+    fn page(window_label: &str, generation: u64) -> RdPage {
+        RdPage {
+            window_label: window_label.to_owned(),
+            generation,
+        }
+    }
+
     #[test]
-    fn closing_a_window_stops_its_sessions_and_no_others() {
+    fn replacing_a_page_stops_its_sessions_and_no_others() {
         let board = MicSwitchboard::new();
         let (closed, _, closed_mic) = connected(&board);
-        let (kept, ..) = connected(&board);
-        closed.set_owner("popout");
-        kept.set_owner("main");
+        let (other_window, ..) = connected(&board);
+        let (next_page, ..) = connected(&board);
+        closed.set_owner(page("popout", 1));
+        other_window.set_owner(page("main", 1));
+        next_page.set_owner(page("popout", 2));
         board.set_enabled(&closed, true).unwrap();
         settle(&closed);
         assert!(closed_mic.is_open());
         let stream_closed = closed_mic.watch_close();
 
-        board.close_owner("popout");
+        board.close_pages_before(&page("popout", 2));
 
         stream_closed
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -474,7 +491,8 @@ mod tests {
             None,
             "a late connect installs nothing"
         );
-        assert!(board.state(&kept).is_some());
+        assert!(board.state(&other_window).is_some());
+        assert!(board.state(&next_page).is_some());
     }
 
     /// Reports each microphone state as the host receives it.
@@ -516,12 +534,12 @@ mod tests {
         .unwrap();
         live.on_status(granted(MicSinkState::Ready));
         pane.install(live);
-        pane.set_owner("popout");
+        pane.set_owner(page("popout", 1));
         board.set_enabled(&pane, true).unwrap();
         let next = || received.recv_timeout(std::time::Duration::from_secs(10));
         assert_eq!(next(), Ok(true));
 
-        board.close_owner("popout");
+        board.close_pages_before(&page("popout", 2));
 
         assert_eq!(next(), Ok(false));
     }

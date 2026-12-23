@@ -2378,7 +2378,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 if let Some(rd_state) =
                     window.try_state::<crate::ipc::remote_desktop::RemoteDesktopState>()
                 {
-                    rd_state.clear_window(window.label());
+                    rd_state.end_page(window.label());
                 }
                 handle_window_destroyed(window)
             }
@@ -2809,7 +2809,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
     let builder = builder.manage(native_terminal_surface_host);
 
     #[cfg(feature = "remote-desktop")]
-    let builder = builder.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
+    let builder = builder.plugin(crate::webview_recovery::remote_desktop_pages());
 
     #[tauri::command]
     fn cmd_app_is_demo_mode(state: tauri::State<'_, DemoModeState>) -> bool {
