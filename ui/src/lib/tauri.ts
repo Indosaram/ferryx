@@ -895,9 +895,9 @@ export async function requestNativePushPermission(): Promise<NativePushRegistrat
 }
 
 /** Stops one session straight through agent control, not via the engine. */
-export async function stopSupervisedSession(sessionRef: string): Promise<void> {
+export async function stopSupervisedSession(sessionRef: string, supervisorId?: string): Promise<void> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  await invokeCommand<unknown>("cmd_session_stop", { sessionRef });
+  await invokeCommand<unknown>("cmd_session_stop", supervisorId ? { sessionRef, supervisorId } : { sessionRef });
 }
 
 /**

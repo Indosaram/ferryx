@@ -489,6 +489,13 @@ async fn agent_control(
     host_id: Option<String>,
     op: AgentControlOp,
 ) -> Response {
+    // A recovery card is answered by this machine's scheduler, not by a pane.
+    if let Some(handled) = agent_control_service::recovery_card_answer(&op).await {
+        return match handled {
+            Ok(result) => no_store(result),
+            Err(error) => reference_chat_refusal(&error),
+        };
+    }
     let target = match pane_host(state, host_id.as_deref()).await {
         Ok(target) => target,
         Err(response) => return response,

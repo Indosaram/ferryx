@@ -1163,12 +1163,14 @@ fn local_host_id() -> String {
 pub async fn cmd_session_stop(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     session_ref: String,
+    supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
-    let request = stop_request(
+    let mut request = stop_request(
         &session_ref,
         &local_host_id(),
         uuid::Uuid::new_v4().to_string(),
     )?;
+    name_bot(&mut request, supervisor_id);
     control_result(send(&daemon_client, request).await?)
 }
 
@@ -1207,10 +1209,26 @@ pub async fn cmd_supervisor_answer(
         option_index,
         uuid::Uuid::new_v4().to_string(),
     )?;
-    if supervisor_id.is_some() {
+    name_bot(&mut request, supervisor_id);
+    control_result(send(&daemon_client, request).await?)
+}
+
+/// Names the bot whose panel the owner acted in, so its machine runs the operation. A pane of
+/// this computer is operated here; a recovery card always belongs to the bot.
+fn name_bot(request: &mut DaemonRequest, supervisor_id: Option<String>) {
+    let DaemonRequest::AgentControl {
+        request: operation,
+        host_id,
+        ..
+    } = request
+    else {
+        return;
+    };
+    if host_id.is_some()
+        || crate::remote::server::agent_control_service::is_recovery_card_answer(operation)
+    {
         request.set_supervisor_id(supervisor_id);
     }
-    control_result(send(&daemon_client, request).await?)
 }
 
 /// Pause (`true`) or resume (`false`) every supervisor action at once.

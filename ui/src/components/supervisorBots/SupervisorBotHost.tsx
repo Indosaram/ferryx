@@ -64,7 +64,7 @@ export function SupervisorBotHost({ directory = desktopBotDirectory, sourcesFor 
         {bot.name}: {botPlace(view, bot, HERE)}
       </p>
       <p className="max-w-sm text-xs text-muted-foreground">
-        {bot.deleted ? 'Choose another bot.' : 'It answers once a machine hosts it. Open the bot list to host it here.'}
+        {bot.deleted ? 'Choose another bot.' : bot.hostedHere ? 'Turn it on to start it on this computer.' : 'It answers once a machine hosts it. Open the bot list to host it here.'}
       </p>
     </div>
   );

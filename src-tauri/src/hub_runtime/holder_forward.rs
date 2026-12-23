@@ -83,6 +83,8 @@ pub(crate) async fn holder_response_via(
     respond(route, request).await
 }
 
+use crate::remote::server::agent_control_service::is_recovery_card_answer;
+
 /// The ask an owner's inbox answer or cancel names, when it carries no host and no fence.
 fn inbox_ask_of(request: &DaemonRequest) -> Option<&str> {
     match request {
@@ -136,6 +138,30 @@ pub(crate) async fn foreign_response(
             op: ChatOp::OutboxDiscard { .. },
             ..
         } => None,
+        // The bot's pane operations go to its machine even when this one reaches the pane too:
+        // the holder runs them under the machine-to-machine rule. A recovery card has no pane.
+        DaemonRequest::AgentControl {
+            request: operation,
+            host_id,
+            supervisor_fence: None,
+            supervisor_account: None,
+            ..
+        } if host_id.is_some() || is_recovery_card_answer(operation) => {
+            let call = HolderCall::Control(SupervisorPeerControl::Team {
+                host_id: host_id
+                    .clone()
+                    .filter(|_| !is_recovery_card_answer(operation)),
+                operation: operation.clone(),
+            });
+            Some(match forward(route, call).await {
+                Ok(result) => DaemonResponse::AgentControlOk { result },
+                Err(failure) => DaemonResponse::Error {
+                    message: failure.message.clone(),
+                    code: Some(failure.code.clone()),
+                    details: Some(failure.to_json()),
+                },
+            })
+        }
         DaemonRequest::SupervisorChatV1 { op, .. } => {
             Some(match forward(route, HolderCall::Chat(op.clone())).await {
                 Ok(value) => DaemonResponse::SupervisorChatOk { value },
@@ -329,6 +355,19 @@ pub(crate) async fn respond(
             }),
             |result| DaemonResponse::SupervisorDispatchOk { result },
         ),
+        // A recovery card lives in the holder's scheduler, wherever its pane is.
+        R::AgentControl {
+            request: operation,
+            supervisor_fence: None,
+            supervisor_account: None,
+            ..
+        } if is_recovery_card_answer(operation) => (
+            HolderCall::Control(C::Team {
+                host_id: None,
+                operation: operation.clone(),
+            }),
+            |result| DaemonResponse::AgentControlOk { result },
+        ),
         // The owner's own answer, stop or other pane operation (never a fenced supervisor
         // request) for a pane on the holder, or on a machine only the holder has paired.
         R::AgentControl {
@@ -336,7 +375,7 @@ pub(crate) async fn respond(
             host_id: Some(host_id),
             supervisor_fence: None,
             supervisor_account: None,
-            supervisor_id: None,
+            ..
         } => {
             if reached_directly(route, host_id).await {
                 return None;
@@ -355,7 +394,7 @@ pub(crate) async fn respond(
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
-            supervisor_id: None,
+            ..
         } => (
             HolderCall::Control(C::Team {
                 host_id: None,

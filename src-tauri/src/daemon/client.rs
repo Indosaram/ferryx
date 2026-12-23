@@ -2529,6 +2529,10 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // A move waits for the holder's final checkpoint, its transfer and the import.
         DaemonRequest::SupervisorMoveHere { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // A host stops one hub and opens another; a move also transfers a checkpoint.
+        // A forwarded request waits as long as the request it wraps.
+        DaemonRequest::SupervisorBots {
+            request: crate::daemon::protocol::SupervisorBotsAction::Forward { request, .. },
+        } => request_timeout(request).max(SUPERVISOR_GOAL_REQUEST_TIMEOUT),
         DaemonRequest::SupervisorBots { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // Setup run can host the owner-memory import turn in the same exchange (a live Ready
         // engine seeds before answering), and an import turn is a full model turn: the todo12

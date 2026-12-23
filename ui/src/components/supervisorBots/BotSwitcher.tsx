@@ -2,13 +2,15 @@
 // the named actions that create, host, stop hosting and move. Choosing a row only changes what is
 // shown; anything that stops a bot somewhere is said first and confirmed.
 import { Bot, Check, ChevronDown } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState, useCallback } from "react";
 
 import {
   botPlace,
   heldElsewhere,
   holderLabel,
   selectBot,
+  setBotDialog,
+  useBotDialog,
   DEFAULT_BOT_ID,
   type BotAction,
   type BotDirectory,
@@ -40,7 +42,8 @@ type Pending = { readonly botId: string; readonly action: BotAction; readonly co
 /** Only the default bot, hosted by the answering machine, with nothing to report. */
 function plain(view: BotsView): boolean {
   const [bot] = view.bots;
-  return view.bots.length === 1 && bot.id === DEFAULT_BOT_ID && bot.hostedHere && !bot.warning && !view.settingsError;
+  if (view.registryError || view.settingsError || view.deletedBot) return false;
+  return view.bots.length === 1 && bot.id === DEFAULT_BOT_ID && bot.hostedHere && !bot.warning;
 }
 
 export function hostConsequence(view: BotsView, bot: SupervisorBot, here: string): string {
@@ -54,20 +57,12 @@ export function hostConsequence(view: BotsView, bot: SupervisorBot, here: string
 }
 
 export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }: BotSwitcherProps) {
-  const [open, setOpen] = useState(false);
+  const { open, busy, report } = useBotDialog();
+  const setOpen = useCallback((next: boolean) => setBotDialog({ open: next }), []);
   const [machines, setMachines] = useState<readonly BotMachine[]>([]);
   const [pending, setPending] = useState<Pending | null>(null);
   const [moving, setMoving] = useState<string | null>(null);
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [report, setReport] = useState<{ readonly failed: boolean; readonly notes: readonly BotTrouble[] } | null>(null);
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -91,24 +86,22 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
   const registry = view.registryError;
 
   const run = async (action: BotAction) => {
-    setBusy(true);
-    setReport(null);
+    setBotDialog({ busy: true, report: null });
     const outcome = await directory.run(action);
     // The list is read again whatever the answer: an unknown outcome is settled by looking.
     onChanged();
-    if (!alive.current) return;
-    setBusy(false);
+    setBotDialog({ busy: false });
     setPending(null);
     setMoving(null);
     if (!outcome.ok) {
-      setReport({ failed: true, notes: [outcome.error] });
+      setBotDialog({ report: { failed: true, notes: [outcome.error] } });
       return;
     }
     if (action.action === "create") {
       setName("");
       if (outcome.botId) selectBot(outcome.botId);
     }
-    setReport({ failed: false, notes: outcome.notes });
+    setBotDialog({ report: { failed: false, notes: outcome.notes } });
   };
 
   const choose = (id: string) => {
@@ -132,7 +125,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
         aria-label={compact ? "Supervisor bots" : `Supervisor bot: ${shown.name}${away ? `, runs on ${away}` : ""}. Choose a bot`}
         title={compact ? "Supervisor bots" : away ? `${shown.name} · ${away}` : shown.name}
         onClick={() => {
-          setReport(null);
+          setBotDialog({ report: null });
           setPending(null);
           setMoving(null);
           setOpen(true);
@@ -152,6 +145,13 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
           </>
         )}
       </button>
+      {view.registryError || view.settingsError || view.deletedBot ? (
+        <p role="status" data-testid="bot-list-notice" className="w-full text-xs text-status-warning">
+          {view.deletedBot
+            ? `“${view.deletedBot}” no longer exists. Showing ${shown.name}.`
+            : `The bot list could not be read. Still showing ${shown.name}.`}
+        </p>
+      ) : null}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="flex max-h-[85dvh] w-[calc(100vw-2rem)] max-w-md flex-col gap-3 overflow-hidden">
           <div className="flex flex-col gap-1 pr-6">
@@ -246,7 +246,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                                 setPending({
                                   botId: bot.id,
                                   action: { action: "move", supervisorId: bot.id, to: to.id },
-                                  consequence: `${bot.name} moves to ${to.label}. ${to.label} stops hosting the bot it hosts now.`,
+                                  consequence: `${bot.name} moves to ${to.label}. If ${to.label} hosts another bot, it stops hosting that one.`,
                                 });
                               }}
                               className={cn("min-w-0 flex-1 rounded-md border border-border bg-popover px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", touch ? "h-11" : "h-7")}

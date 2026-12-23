@@ -2869,6 +2869,14 @@ impl DaemonRequest {
     /// requests, including `AgentControl` whose `supervisor_id` is a per-pane fence).
     pub fn supervisor_bot_scope(&self) -> Option<Option<&str>> {
         match self {
+            // The owner's own pane operation naming a bot (no fence): it belongs to that bot's
+            // machine. A fenced request keeps `supervisorId`'s per-pane meaning instead.
+            Self::AgentControl {
+                supervisor_id: Some(supervisor_id),
+                supervisor_fence: None,
+                supervisor_account: None,
+                ..
+            } => Some(Some(supervisor_id.as_str())),
             Self::SupervisorSnapshot { supervisor_id }
             | Self::SupervisorDispatch { supervisor_id, .. }
             | Self::SupervisorSetPaused { supervisor_id, .. }
@@ -7685,5 +7693,23 @@ mod tests {
                 "DaemonRequest::AgentControl must refuse supervisorId {bad}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_pane_bot_scope_tests {
+    use super::*;
+
+    #[test]
+    fn an_owner_pane_operation_belongs_to_its_bot_and_a_forward_keeps_the_fence_out() {
+        let request = |fence: Option<u64>| DaemonRequest::AgentControl {
+            request: AgentControlOp::List,
+            host_id: Some("h".into()),
+            supervisor_fence: fence,
+            supervisor_account: fence.map(|_| "a".into()),
+            supervisor_id: Some("work".into()),
+        };
+        assert_eq!(request(None).supervisor_bot_scope(), Some(Some("work")));
+        assert_eq!(request(Some(1)).supervisor_bot_scope(), None);
     }
 }

@@ -13,6 +13,8 @@ import { MemorySyncStatus } from "./MemorySyncStatus";
 
 export type SyncedMemoryDrawerProps = {
   readonly client: SupervisorChatClient;
+  /** The other computer whose memory this is; absent for this one. */
+  readonly computer?: string;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   /** Scopes the list and the remember form to a project. */
@@ -45,7 +47,7 @@ function memoryScopeName(memory: SyncedMemory): string {
 
 type LoadState = { readonly kind: "loading" } | { readonly kind: "ready"; readonly memories: readonly SyncedMemory[] } | { readonly kind: "error"; readonly message: string };
 
-export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding, threadId, variant }: SyncedMemoryDrawerProps) {
+export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding, threadId, variant, computer }: SyncedMemoryDrawerProps) {
   const mobile = variant === "mobile";
   const scopes = availableMemoryScopes(threadId, projectBinding);
   const [search, setSearch] = useState("");
@@ -189,7 +191,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
         </div>
       </div>
 
-      {sync ? <MemorySyncStatus sync={sync} mobile={mobile} /> : null}
+      {sync ? <MemorySyncStatus sync={sync} mobile={mobile} computer={computer ?? client.computer} /> : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {load.kind === "loading" ? (

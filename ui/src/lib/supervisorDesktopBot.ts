@@ -82,7 +82,7 @@ export function polledChatTransport(transport: SupervisorChatTransport): Supervi
     ...transport,
     subscribe: () => () => undefined,
     watchThread: (_threadId, onChange) => {
-      const timer = setInterval(onChange, REMOTE_BOT_REFRESH_MS);
+      const timer = setInterval(() => void (document.hidden || onChange()), REMOTE_BOT_REFRESH_MS);
       return () => clearInterval(timer);
     },
   };
@@ -104,7 +104,9 @@ export function desktopBotSources(botId: string, botName: string, heldBy: string
     load: () => getSupervisorPanel(supervisorId),
     subscribe: remote
       ? async (handler) => {
-          const timer = setInterval(() => handler({ type: "panel.resync", reason: "poll" }), REMOTE_BOT_REFRESH_MS);
+          const timer = setInterval(() => {
+            if (!document.hidden) handler({ type: "panel.resync", reason: "poll" });
+          }, REMOTE_BOT_REFRESH_MS);
           return () => clearInterval(timer);
         }
       : onSupervisorPanelEvent,
@@ -123,6 +125,6 @@ export function desktopBotSources(botId: string, botName: string, heldBy: string
     loadTranscript: (cursor) => loadDesktopTranscriptPage(cursor, supervisorId),
     loadPrs: () => getSupervisorPrs(supervisorId),
     projectMemory: projectMemoryActionsFor(supervisorId),
-    chatClient: createSupervisorChatClient(remote ? polledChatTransport(chat) : chat),
+    chatClient: remote ? { ...createSupervisorChatClient(polledChatTransport(chat)), computer: heldBy } : createSupervisorChatClient(chat),
   };
 }

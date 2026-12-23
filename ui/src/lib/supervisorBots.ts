@@ -1,7 +1,7 @@
 // The account's supervisor bots: the list `GET /api/v1/supervisor/bots` (or the desktop's
 // `cmd_supervisor_bots`) answers, which one a view shows, and the actions on them. Choosing a bot
 // only changes what is shown; hosting and moving are the separate actions of `BotAction`.
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, useMemo } from "react";
 
 import { SUPERVISOR_BOT_STORAGE_KEY } from "./storageKeys";
 
@@ -31,6 +31,8 @@ export type BotsView = {
   /** Why the account's registry could not be read; the list is then what the machine knows. */
   readonly registryError: BotTrouble | null;
   readonly settingsError: BotTrouble | null;
+  /** The name of the chosen bot a complete list no longer has. */
+  readonly deletedBot?: string;
 };
 
 export type BotAction =
@@ -156,6 +158,50 @@ export function readSelectedBot(): string | null {
 
 let memorySelection: string | null | undefined;
 
+const REMEMBERED_KEY = `${SUPERVISOR_BOT_STORAGE_KEY}.last`;
+
+function rememberedBot(id: string): SupervisorBot | null {
+  try {
+    const bot = JSON.parse(globalThis.localStorage?.getItem(REMEMBERED_KEY) ?? "null") as SupervisorBot | null;
+    return bot?.id === id ? bot : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberBot(bot: SupervisorBot): void {
+  try {
+    globalThis.localStorage?.setItem(REMEMBERED_KEY, JSON.stringify(bot));
+  } catch {
+    // Storage the browser forbids: only the id of the choice is kept.
+  }
+}
+
+/**
+ * The view to show for `selected`. A list that could not be read in full never moves the panel to
+ * another bot: the chosen one stays, as last known. Only a complete list without it may drop it,
+ * and then `deletedBot` says which one was dropped.
+ */
+export function settledView(view: BotsView | null, readFailed: string | null, selected: string | null): BotsView | null {
+  const trouble = readFailed
+    ? { code: "BOT_LIST_UNREADABLE", message: readFailed }
+    : (view?.registryError ?? view?.settingsError ?? null);
+  if (!selected) return view;
+  const listed = view?.bots.find((bot) => bot.id === selected);
+  const last = rememberedBot(selected);
+  if (!trouble) {
+    if (listed) rememberBot(listed);
+    return view && !listed ? { ...view, deletedBot: last?.name ?? selected } : view;
+  }
+  if (listed && (listed.hostedHere || listed.holder || !last?.holder)) return view;
+  if (!view && !last && selected === DEFAULT_BOT_ID) return view;
+  const kept: SupervisorBot = last
+    ? { ...last, hostedHere: listed?.hostedHere ?? last.hostedHere }
+    : (listed ?? { id: selected, name: selected, holder: null, hostedHere: false, deleted: false, warning: null });
+  const base: BotsView = view ?? { machineId: null, bots: [], hostedBot: null, registryError: trouble, settingsError: null };
+  return { ...base, bots: [...base.bots.filter((bot) => bot.id !== selected), kept] };
+}
+
 export function selectBot(id: string): void {
   memorySelection = id;
   try {
@@ -166,8 +212,35 @@ export function selectBot(id: string): void {
   for (const listener of selectionListeners) listener();
 }
 
+/** The switcher's dialog and last outcome. Kept outside the views: choosing or hosting a bot remounts them. */
+export type BotDialog = {
+  readonly open: boolean;
+  readonly busy: boolean;
+  readonly report: { readonly failed: boolean; readonly notes: readonly BotTrouble[] } | null;
+};
+const CLOSED_DIALOG: BotDialog = { open: false, busy: false, report: null };
+let dialog = CLOSED_DIALOG;
+const dialogListeners = new Set<() => void>();
+
+export function setBotDialog(next: Partial<BotDialog>): void {
+  dialog = { ...dialog, ...next };
+  for (const listener of dialogListeners) listener();
+}
+
+export function useBotDialog(): BotDialog {
+  return useSyncExternalStore(
+    (listener) => {
+      dialogListeners.add(listener);
+      return () => void dialogListeners.delete(listener);
+    },
+    () => dialog,
+    () => dialog,
+  );
+}
+
 export function resetSelectedBotForTest(): void {
   memorySelection = undefined;
+  dialog = CLOSED_DIALOG;
 }
 
 function selectionSnapshot(): string | null {
@@ -192,26 +265,28 @@ export type SupervisorBots = {
 
 /** The bot list of `directory`, read again whenever it says so. Only the newest read lands. */
 export function useSupervisorBots(directory: BotDirectory | null): SupervisorBots {
-  const [state, setState] = useState<{ directory: BotDirectory | null; view: BotsView | null; loading: boolean }>({
+  const [state, setState] = useState<{ directory: BotDirectory | null; view: BotsView | null; loading: boolean; failed: string | null }>({
     directory,
     view: null,
+    failed: null,
     loading: directory !== null,
   });
   const seq = useRef(0);
   const reload = useCallback(() => {
     const mine = (seq.current += 1);
     if (!directory) {
-      setState({ directory, view: null, loading: false });
+      setState({ directory, view: null, loading: false, failed: null });
       return;
     }
     directory.list().then(
       (view) => {
-        if (seq.current === mine) setState({ directory, view, loading: false });
+        if (seq.current === mine) setState({ directory, view, loading: false, failed: null });
       },
-      () => {
+      (error: unknown) => {
         // A failed read keeps what this same source answered before.
         if (seq.current !== mine) return;
-        setState((current) => ({ directory, view: current.directory === directory ? current.view : null, loading: false }));
+        const failed = `The bot list could not be read: ${error instanceof Error ? error.message : String(error)}`;
+        setState((current) => ({ directory, view: current.directory === directory ? current.view : null, loading: false, failed }));
       },
     );
   }, [directory]);
@@ -225,5 +300,10 @@ export function useSupervisorBots(directory: BotDirectory | null): SupervisorBot
   }, [directory, reload]);
   // Another machine's list is never shown as this one's while its first read is under way.
   const current = state.directory === directory;
-  return { view: current ? state.view : null, loading: current ? state.loading : directory !== null, reload };
+  const loading = current ? state.loading : directory !== null;
+  const selected = useSelectedBot();
+  const listed = current ? state.view : null;
+  const failed = current ? state.failed : null;
+  const view = useMemo(() => (loading ? listed : settledView(listed, failed, selected)), [loading, listed, failed, selected]);
+  return { view, loading, reload };
 }

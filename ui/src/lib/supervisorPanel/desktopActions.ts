@@ -94,7 +94,7 @@ export function desktopPanelActions(input: {
           "The supervisor didn't get that.",
         ),
       ),
-    stop: async (sessionRef) => changed(await run(() => stopSupervisedSession(sessionRef), "Couldn't stop that session.")),
+    stop: async (sessionRef) => changed(await run(() => stopSupervisedSession(sessionRef, supervisorId), "Couldn't stop that session.")),
     // A hand-off spawns in the worktree the caller matched; the prompt names the PR. The daemon
     // refuses an unknown agent or a lineage past its cap, and that refusal is shown as is.
     handOffPr: async (target) =>
