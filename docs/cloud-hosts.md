@@ -98,6 +98,8 @@ What it guarantees, and what it does not:
   host, replies compressed although `identity` was requested, and tools that need a login file.
 - Node reads proxy variables only from 22.21 and 24 on. An older Node connects directly and sends the
   placeholder, so its request is rejected; use `--base-url` or a newer Node.
+- One bound connection carries at most 128 KiB per round trip to this host, about 0.6 MB/s at 200 ms.
+  A large private clone is slow; unbound traffic is not limited this way.
 - Redirects are returned to the client, never followed with a credential attached.
 - Ferryx sets no egress policy; traffic to unbound hosts is the provider's to limit.
 
