@@ -18,7 +18,7 @@ import {
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { getEventCoordinates } from "@dnd-kit/utilities";
-import { Columns2, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, Search, SquareTerminal, X } from "lucide-react";
+import { Columns2, Command, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
 import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agentResume";
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
@@ -625,22 +625,17 @@ export function TerminalSplitView({
   const commandPaletteAction = useMemo(
     () =>
       onOpenCommandPalette ? (
-        <button
-          type="button"
+        <IconButton
           data-testid="tabbar-command-palette-button"
-          aria-label="Command palette"
+          label="Command palette"
           title={paletteChord ? `Command palette (${paletteChord})` : "Command palette"}
           data-shortcut="commandPalette.open"
+          size="sm"
+          className="no-drag"
           onClick={onOpenCommandPalette}
-          className="no-drag inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
-          <Search className="size-3 shrink-0" aria-hidden="true" />
-          {paletteChord ? (
-            <kbd aria-hidden="true" className="rounded border border-border bg-muted px-1 py-px text-[10px] leading-none text-muted-foreground">
-              {paletteChord}
-            </kbd>
-          ) : null}
-        </button>
+          <Command className="size-3.5" aria-hidden="true" />
+        </IconButton>
       ) : undefined,
     [onOpenCommandPalette, paletteChord],
   );
