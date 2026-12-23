@@ -7,6 +7,7 @@
 import { Brain, Cpu, GitBranch } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
+import type { SupervisorBotSummary } from "../../components/supervisorChat/BotRosterRail";
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
@@ -15,6 +16,7 @@ import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEven
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
+import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { MobileSheet } from "../chat/MobileSheet";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
@@ -45,6 +47,14 @@ export type PhoneChatPanelProps = {
   readonly feed?: readonly ChatFeedEntry[];
   /** Extra composer controls beside Send (the voice button). */
   readonly composerActions?: ReactNode;
+  /** Multi-bot roster entries for switching between supervisor bots. */
+  readonly bots?: readonly SupervisorBotSummary[];
+  /** Currently active supervisor bot id. */
+  readonly activeBotId?: string | null;
+  /** Called when the user selects another supervisor bot in the roster rail. */
+  readonly onSelectBot?: (supervisorId: string) => void;
+  /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
+  readonly decisionItems?: readonly DecisionShelfItem[];
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
   readonly nowMs?: number;
@@ -91,7 +101,19 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
   return <PhoneChatView {...props} routing={routing} />;
 }
 
-function PhoneChatView({ threadId, variant, feed, composerActions, fill = false, nowMs, routing }: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
+function PhoneChatView({
+  threadId,
+  variant,
+  feed,
+  composerActions,
+  bots,
+  activeBotId,
+  onSelectBot,
+  decisionItems,
+  fill = false,
+  nowMs,
+  routing,
+}: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);
   const [sheet, setSheet] = useState<Sheet | null>(null);
@@ -256,6 +278,10 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
           </>
         ) : undefined}
         composerActions={composerActions}
+        bots={bots}
+        activeBotId={activeBotId}
+        onSelectBot={onSelectBot}
+        decisionItems={decisionItems}
         nowMs={nowMs}
         className={fill ? "min-h-0 flex-1" : undefined}
       />

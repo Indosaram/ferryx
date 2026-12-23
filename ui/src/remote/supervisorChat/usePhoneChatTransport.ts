@@ -19,8 +19,39 @@ import {
   type SupervisorChatClient,
   type SupervisorChatTransport,
 } from "../../lib/supervisorChat";
+import type { SupervisorBotSummary } from "../../components/supervisorChat/BotRosterRail";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import type { PhoneChatInputs } from "./PhoneChatPanel";
+
+/** Reads `/api/v1/supervisor/bots` from a reachable machine into normalized roster rows. */
+export async function fetchSupervisorBots(fetchFn: SupervisorFetch): Promise<readonly SupervisorBotSummary[]> {
+  const response = await fetchFn("/api/v1/supervisor/bots");
+  if (response.status < 200 || response.status >= 300) return [];
+  const text = typeof response.body === "string" ? response.body : new TextDecoder().decode(response.body);
+  let data: { bots?: readonly Partial<SupervisorBotSummary>[] };
+  try {
+    data = JSON.parse(text) as { bots?: readonly Partial<SupervisorBotSummary>[] };
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(data.bots)) return [];
+  return data.bots
+    .filter((entry): entry is Partial<SupervisorBotSummary> & { supervisorId: string; name: string } =>
+      typeof entry?.supervisorId === "string" && typeof entry?.name === "string",
+    )
+    .map((entry) => ({
+      supervisorId: entry.supervisorId,
+      name: entry.name,
+      holder: entry.holder ?? null,
+      hostedBy: entry.hostedBy,
+      hostedHere: entry.hostedHere,
+      state: entry.state,
+      hostLabel: entry.hostLabel ?? entry.holder?.label ?? entry.holder?.machineId ?? null,
+      reachable: entry.reachable ?? true,
+      runningCount: typeof entry.runningCount === "number" ? entry.runningCount : 0,
+      waitingCount: typeof entry.waitingCount === "number" ? entry.waitingCount : 0,
+    }));
+}
 
 /** Ops a reachable standby answers while the holder is unreachable. */
 const STANDBY_OPS: ReadonlySet<ChatOp["op"]> = new Set(["sendTurn", "outboxList", "outboxDiscard", "queryMemories", "putMemory", "forgetMemory"]);
