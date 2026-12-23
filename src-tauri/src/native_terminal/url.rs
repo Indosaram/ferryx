@@ -12,11 +12,20 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+/// Regex class body for scripts written without spaces between words and particles
+/// (Hangul, CJK, kana, CJK punctuation, fullwidth forms).
+pub(super) const WIDE_SCRIPT_CLASS: &str =
+    r"\p{Hangul}\p{Han}\p{Hiragana}\p{Katakana}\x{3000}-\x{303F}\x{FF00}-\x{FFEF}";
+
 /// Schemes that are detected in terminal output. Mirrors the UI link router plus
-/// the common non-http schemes Ghostty highlights.
+/// the common non-http schemes Ghostty highlights. A URL ends at the first wide-script
+/// character, so a particle attached to it (`https://host/docs에서`) is not part of it.
 static URL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:https?|ftp|file|ssh|git|gemini|gopher|ipfs|ipns)://[^\s<>"'`|]+|(?i)mailto:[^\s<>"'`|]+"#)
-        .expect("terminal URL pattern is a valid regex")
+    let tail = format!(r#"[^\s<>"'`|{WIDE_SCRIPT_CLASS}]+"#);
+    Regex::new(&format!(
+        r"(?i)(?:https?|ftp|file|ssh|git|gemini|gopher|ipfs|ipns)://{tail}|mailto:{tail}"
+    ))
+    .expect("terminal URL pattern is a valid regex")
 });
 
 /// Trailing characters that are almost always sentence punctuation rather than
@@ -109,6 +118,17 @@ mod tests {
             span_text("see https://en.wikipedia.org/wiki/Rust_(game) ok", 10).as_deref(),
             Some("https://en.wikipedia.org/wiki/Rust_(game)"),
         );
+    }
+
+    #[test]
+    fn url_span_stops_before_an_attached_particle() {
+        let line = "https://ferryx.dev/docs에서 확인";
+        assert_eq!(
+            span_text(line, 10).as_deref(),
+            Some("https://ferryx.dev/docs")
+        );
+        let particle = line.chars().position(|c| c == '에').expect("particle");
+        assert_eq!(span_text(line, particle), None);
     }
 
     #[test]
