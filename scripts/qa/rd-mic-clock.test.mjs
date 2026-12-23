@@ -20,6 +20,8 @@ test("this side of an exchange is on the same clock as the stampers", async () =
 
   // One machine, one monotonic clock: whatever offset is found lies within its own bounds.
   expect(Math.abs(measured.offset)).toBeLessThanOrEqual(measured.half + 1);
+  // And the bounds are those of a local pipe, not the distance between two unrelated clocks.
+  expect(measured.half).toBeLessThan(50 * MS);
 });
 
 test("exchanges whose bounds cross give no offset", () => {

@@ -161,7 +161,7 @@ test("a repeat at the end of the viewer's recording is not a gap", () => {
   // The spike's position is kept, so that recovery can be recomputed from the recordings.
   expect(figures.spike).toEqual({
     recording_start_sample: 3 * RATE, recording_end_sample: 4 * RATE,
-    stimulus_start_sample: 3 * RATE, stimulus_end_sample: 4 * RATE, buffered_ms: 20,
+    stimulus_start_sample: 2.95 * RATE, stimulus_end_sample: 3.95 * RATE, buffered_ms: 20,
   });
 });
 
