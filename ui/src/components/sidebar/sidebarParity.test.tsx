@@ -2,7 +2,7 @@
 // its Sidebar; the remote renders what that desktop publishes, after the gateway JSON round trip,
 // through its own adapter. Both trees are reduced to what a user perceives (roles, names, test
 // ids, order, state slot text) and must be equal, minus the controls only the desktop can act on.
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { computeAccessibleName, getRole } from "dom-accessibility-api";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -42,6 +42,12 @@ vi.mock("../../lib/sshHosts", async (importOriginal) => {
 });
 
 import { useDesktopSidebarPublisher } from "../../lib/desktopSidebarSync";
+import {
+  dismissActiveDomContextMenu,
+  getActiveDomContextMenu,
+  subscribeActiveDomContextMenu,
+  type ActiveDomContextMenu,
+} from "../../lib/contextMenu";
 import { EMPTY_SNAPSHOT, setSupervisorSnapshotForTest, type SupervisorSnapshot } from "../../lib/supervisor";
 import {
   ADVANCED_FEATURES_STORAGE_KEY,
@@ -299,6 +305,33 @@ describe("desktop and remote sidebar parity", () => {
       expect(desktopTree.some((line) => line.includes(`data-slot-state=${state}`))).toBe(true);
     }
     expect(serializeSidebar(trees.remote)).toEqual(desktopTree);
+  });
+
+  it("draws a lone SSH project's row the same on both apps once it is unfolded", async () => {
+    const trees = await renderBoth(true);
+    for (const root of [trees.desktop, trees.remote]) {
+      fireEvent.click(within(root as HTMLElement).getByRole("button", { name: /^Expand relay/ }));
+    }
+
+    const desktopTree = serializeSidebar(trees.desktop);
+    expect(desktopTree.some((line) => line.includes("aria-expanded=false"))).toBe(false);
+    expect(serializeSidebar(trees.remote)).toEqual(desktopTree);
+  });
+
+  it("opens the remote row's menu from its actions button", async () => {
+    const trees = await renderBoth(true);
+    const menus: (ActiveDomContextMenu | null)[] = [];
+    const unsubscribe = subscribeActiveDomContextMenu(() => menus.push(getActiveDomContextMenu()));
+    try {
+      const [button] = within(trees.remote as HTMLElement).getAllByRole("button", { name: "Worktree actions" });
+      if (!button) throw new Error("no actions button on the remote rows");
+      fireEvent.click(button);
+      await waitFor(() => expect(menus).toHaveLength(1));
+      expect(menus[0]?.items.map((item) => (item.kind === "item" ? item.id : item.kind))).toEqual(["open", "copy-path"]);
+      dismissActiveDomContextMenu();
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("draws the same tree, slots and footer on both apps once the same filter is typed", async () => {
