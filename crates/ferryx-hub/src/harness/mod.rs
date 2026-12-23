@@ -885,6 +885,7 @@ async fn execute_cli_subprocess(
     ));
 
     let mut cmd = Command::new(&program);
+    crate::child_env::bot_env(cmd.as_std_mut());
     // A turn abandoned by its task (timeout, generation end) never leaves the CLI running: the
     // `ProcessTree` guard below kills its whole tree, `kill_on_drop` the direct child.
     #[cfg(unix)]

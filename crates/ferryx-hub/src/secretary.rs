@@ -29,7 +29,7 @@ pub mod store;
 pub mod tools;
 pub mod watch;
 
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
 
 use chrono::{DateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
@@ -253,22 +253,16 @@ impl Default for Deps {
     }
 }
 
-static INSTALLED: LazyLock<RwLock<Option<Deps>>> = LazyLock::new(|| RwLock::new(None));
+static INSTALLED: crate::running_bot::BotSlot<Deps> = crate::running_bot::BotSlot::new();
 
 /// Installs the daemon's dependencies (the calendar registry over the OS keystore). Until then
 /// the secretary runs with [`Deps::default`]: no calendar.
 pub fn install(deps: Deps) {
-    *INSTALLED
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deps);
+    INSTALLED.set(deps);
 }
 
 pub fn installed() -> Deps {
-    INSTALLED
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .unwrap_or_default()
+    INSTALLED.get().unwrap_or_default()
 }
 
 fn wake() -> &'static tokio::sync::Notify {

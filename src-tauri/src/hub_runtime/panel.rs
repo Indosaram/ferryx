@@ -265,8 +265,7 @@ pub(crate) fn refresh_panel_session(
 }
 
 /// The supervisor pause flag the panel reports. The pause route sets it.
-pub(super) static PANEL_PAUSED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(super) static PANEL_PAUSED: BotSlot<bool> = BotSlot::new();
 
 /// Event types of the owner panel channel besides `panel.session` (see
 /// `docs/plans/SUPERVISOR_PANEL_CONTRACT.md`).
@@ -326,33 +325,23 @@ pub fn publish_panel_rules(rules: &[ferryx_hub::supervisor::panel_contract::Stan
 }
 
 /// The last pull-request lane the hub fetched; `None` until the first refresh of this process.
-pub(super) static PR_LANE: std::sync::RwLock<Option<ferryx_hub::supervisor::pr_lane::PrLane>> =
-    std::sync::RwLock::new(None);
+pub(super) static PR_LANE: BotSlot<ferryx_hub::supervisor::pr_lane::PrLane> = BotSlot::new();
 
 /// The last fetched pull-request lane (`GET supervisor/prs`); `None` before the first refresh.
 pub fn supervisor_prs() -> Option<ferryx_hub::supervisor::pr_lane::PrLane> {
     if !admitted_is_hosted() {
         return None;
     }
-    PR_LANE
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
+    PR_LANE.get()
 }
 
 /// Stores a refreshed pull-request lane and publishes `panel.prs` when its PRs or outage moved.
 /// The frame is never a push (`push_policy::classify_frame`).
 pub fn publish_panel_prs(lane: &ferryx_hub::supervisor::pr_lane::PrLane) {
-    let changed = {
-        let mut slot = PR_LANE
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = slot
-            .as_ref()
-            .is_none_or(|previous| !previous.same_content(lane));
-        *slot = Some(lane.clone());
-        changed
-    };
+    let changed = PR_LANE
+        .get()
+        .is_none_or(|previous| !previous.same_content(lane));
+    PR_LANE.set(lane.clone());
     if changed {
         // The digest reads PR checks and reviews from this lane.
         ferryx_hub::supervisor::assistant::nudge();
@@ -362,23 +351,16 @@ pub fn publish_panel_prs(lane: &ferryx_hub::supervisor::pr_lane::PrLane) {
 
 /// Last published lifecycle model. Reconnection still reads SQLite through the lifecycle API;
 /// this slot only suppresses unchanged republication, just like `PR_LANE`.
-pub(super) static PANEL_LANES: std::sync::LazyLock<
-    std::sync::RwLock<Option<ferryx_hub::lanes::lifecycle::LaneLifecycleModel>>,
-> = std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
+pub(super) static PANEL_LANES: BotSlot<ferryx_hub::lanes::lifecycle::LaneLifecycleModel> =
+    BotSlot::new();
 
 /// Publishes rows with their canonical worktree identity, PR and effective lifecycle state.
 /// `panel.prs` keeps its existing PR-list shape for desktop and phone consumers. The model carries
 /// `keyFormat` exactly as the lifecycle API's `read` answer does, so a client detects a holder
 /// that stores machine-qualified keys from either.
 pub fn publish_panel_lanes(model: &ferryx_hub::lanes::lifecycle::LaneLifecycleModel) {
-    let changed = {
-        let mut slot = PANEL_LANES
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = slot.as_ref().is_none_or(|previous| previous != model);
-        *slot = Some(model.clone());
-        changed
-    };
+    let changed = PANEL_LANES.get().is_none_or(|previous| previous != *model);
+    PANEL_LANES.set(model.clone());
     if changed {
         let mut wire = json!(model);
         wire["keyFormat"] = json!(ferryx_hub::lanes::lifecycle::KEY_FORMAT);
@@ -396,7 +378,7 @@ pub(super) async fn live_session_branches(
 
 /// Sets the supervisor pause flag the panel reports.
 pub fn set_panel_paused(paused: bool) {
-    PANEL_PAUSED.store(paused, std::sync::atomic::Ordering::Release);
+    PANEL_PAUSED.set(paused);
 }
 
 /// Whether the hub is open and its generation running in this daemon.
@@ -431,7 +413,7 @@ pub async fn supervisor_panel(
             ));
             paused
         }
-        Err(_) => PANEL_PAUSED.load(std::sync::atomic::Ordering::Acquire),
+        Err(_) => PANEL_PAUSED.get().unwrap_or(false),
     };
     let snapshot = ferryx_hub::fleet::assemble_panel(
         &sources,

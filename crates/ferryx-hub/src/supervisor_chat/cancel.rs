@@ -61,7 +61,10 @@ struct RegistryState {
 }
 
 fn expire_early_stops_locked(state: &mut RegistryState) {
-    while state.early_stops.front().is_some_and(|(_, at)| at.elapsed() >= EARLY_STOP_TTL)
+    while state
+        .early_stops
+        .front()
+        .is_some_and(|(_, at)| at.elapsed() >= EARLY_STOP_TTL)
         || state.early_stops.len() > MAX_EARLY_STOPS
     {
         state.early_stops.pop_front();
@@ -206,7 +209,11 @@ impl TurnCancellationRegistry {
         };
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         expire_early_stops_locked(&mut state);
-        if let Some(index) = state.early_stops.iter().position(|(stopped, _)| *stopped == key) {
+        if let Some(index) = state
+            .early_stops
+            .iter()
+            .position(|(stopped, _)| *stopped == key)
+        {
             state.early_stops.remove(index);
             entry.lifecycle = TurnLifecycle::Cancelling;
             flag.store(true, Ordering::SeqCst);
@@ -364,9 +371,15 @@ mod tests {
     fn a_stop_that_precedes_its_turn_stops_it_when_it_registers() {
         let reg = TurnCancellationRegistry::new();
         let first = reg.cancel_turn("thr-1", "req-early");
-        assert_eq!((first.cancelled, first.status.as_str()), (true, "cancelling"));
+        assert_eq!(
+            (first.cancelled, first.status.as_str()),
+            (true, "cancelling")
+        );
         let again = reg.cancel_turn("thr-1", "req-early");
-        assert_eq!((again.cancelled, again.status.as_str()), (false, "cancelling"));
+        assert_eq!(
+            (again.cancelled, again.status.as_str()),
+            (false, "cancelling")
+        );
 
         assert!(!reg.register("thr-1", "req-other").is_cancelled());
         assert!(reg.register("thr-1", "req-early").is_cancelled());

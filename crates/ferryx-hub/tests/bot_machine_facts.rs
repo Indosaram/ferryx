@@ -81,9 +81,15 @@ fn a_bot_other_than_default_sees_the_machine_and_nothing_of_default() {
         ferryx_hub::meta::supervisor::installed_mhc_dir(),
         supervisor_home(&default).map(|home| home.join("runtime").join("mhc"))
     );
-    assert_eq!(supervisor_home(&work), Some(supervisor_home_in(&home, &work)));
+    assert_eq!(
+        supervisor_home(&work),
+        Some(supervisor_home_in(&home, &work))
+    );
     let mhc = mhc.to_string_lossy().into_owned();
-    assert_eq!(ferryx_hub::meta::supervisor::local_mhc_bin(), Some(mhc.clone()));
+    assert_eq!(
+        ferryx_hub::meta::supervisor::local_mhc_bin(),
+        Some(mhc.clone())
+    );
     let engine = ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env().unwrap();
     assert_eq!(engine.binary, mhc);
     assert_eq!(engine.thinking_level, None, "a setting of default");
@@ -91,9 +97,17 @@ fn a_bot_other_than_default_sees_the_machine_and_nothing_of_default() {
     assert_eq!(var_os("HOME").map(PathBuf::from), Some(home.clone()));
     assert_eq!(var_os("PATH"), machine_path);
     for key in OF_MACHINE.iter().filter(|key| **key != "CODEX_HOME") {
-        assert_eq!(var_os(key).map(PathBuf::from), Some(home.join(key)), "{key}");
+        assert_eq!(
+            var_os(key).map(PathBuf::from),
+            Some(home.join(key)),
+            "{key}"
+        );
     }
-    assert_eq!(var("CODEX_HOME").as_deref(), Ok("/of/work"), "its own choice wins");
+    assert_eq!(
+        var("CODEX_HOME").as_deref(),
+        Ok("/of/work"),
+        "its own choice wins"
+    );
 
     for key in OF_DEFAULT.iter().chain(&["OMON_INBOX_KAKAO_ROOMS"]) {
         let own = (*key == "SLACK_APP_TOKEN").then(|| "of-work".to_owned());
@@ -143,7 +157,11 @@ fn a_child_of_the_bot_gets_the_facts(home: &Path) {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(ferryx_hub::chat::buttons::run_button_action(&action, &click, &[]))
+        .block_on(ferryx_hub::chat::buttons::run_button_action(
+            &action,
+            &click,
+            &[],
+        ))
         .unwrap();
     let expected = format!("{}|{}|", home.display(), home.join("TMPDIR").display());
     assert_eq!(outcome.stdout, expected);

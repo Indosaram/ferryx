@@ -495,7 +495,7 @@ impl MhcProfileConfig {
     /// every call, so a hub generation restarted after the file changed sees the change) and
     /// this process's [`ENABLE_KEY`].
     pub fn from_env() -> Option<Self> {
-        let process = std::env::var(ENABLE_KEY).ok();
+        let process = crate::hub_env::process_setting(ENABLE_KEY);
         Self::from_env_in(&crate::hub_env::read_file_env(), process.as_deref())
     }
 

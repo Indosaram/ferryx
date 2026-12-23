@@ -2,7 +2,7 @@
 //! `AgentControl`, and of every paired host the daemon's fleet watcher follows, read from its
 //! rows. `shape` is the board JSON omo-gateway served; send / interrupt / answer act on a pane
 //! through `AgentControl`. `/api/agent/sessions` serves both.
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -12,13 +12,14 @@ use uuid::Uuid;
 
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::error::{HubError, Result};
+use crate::running_bot::BotSlot;
 use crate::supervisor::panel_contract::FleetSession;
 
 pub const PREVIEW_CHARS: usize = 400;
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
-static CONTROL: OnceLock<Arc<dyn AgentControl>> = OnceLock::new();
-static PAIRED: OnceLock<Arc<dyn PairedHosts>> = OnceLock::new();
+static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
+static PAIRED: BotSlot<Arc<dyn PairedHosts>> = BotSlot::new();
 
 /// A paired host the daemon's fleet watcher follows, with its sessions.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -35,20 +36,15 @@ pub trait PairedHosts: Send + Sync {
 }
 
 /// Gives the sessions engine the hub's agent control and the paired hosts (the daemon's fleet
-/// watcher). Without them the board is empty, as omo's was with no hosts configured.
+/// watcher), those of the generation that installs last. Without them the board is empty, as omo's was with no hosts configured.
 pub fn install(control: Arc<dyn AgentControl>, paired: Arc<dyn PairedHosts>) {
-    let _ = CONTROL.set(control);
-    let _ = PAIRED.set(paired);
+    CONTROL.set(control);
+    PAIRED.set(paired);
 }
 
 /// The paired hosts [`install`] gave the hub, if any.
 pub fn paired() -> Option<Arc<dyn PairedHosts>> {
-    PAIRED.get().cloned()
-}
-
-/// The hub's agent control, once [`install`] gave it one.
-pub fn control() -> Option<&'static Arc<dyn AgentControl>> {
-    CONTROL.get()
+    PAIRED.get()
 }
 
 /// One live agent pane, read from an `agents.list` entry.
@@ -134,10 +130,7 @@ fn board_state(raw: &str, pending: bool) -> &'static str {
 /// A host's answer: its sessions, or why it could not be listed.
 pub type Snapshot = (String, std::result::Result<Vec<LiveSession>, String>);
 
-fn last_local() -> &'static RwLock<Option<Vec<Snapshot>>> {
-    static LAST: OnceLock<RwLock<Option<Vec<Snapshot>>>> = OnceLock::new();
-    LAST.get_or_init(|| RwLock::new(None))
-}
+static LAST_LOCAL: BotSlot<Vec<Snapshot>> = BotSlot::new();
 
 /// This machine's last listed sessions, or a fresh list through `control` when `refresh` is set
 /// or nothing was listed yet, followed by every paired host in `paired`.
@@ -150,10 +143,7 @@ pub async fn snapshots_on(
     let cached = if refresh {
         None
     } else {
-        last_local()
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone()
+        LAST_LOCAL.get()
     };
     let mut snapshots = match cached {
         Some(local) => local,
@@ -169,13 +159,11 @@ pub async fn snapshots_on(
 
 /// The agent control [`install`] gave the hub, if any.
 pub fn installed() -> Option<Arc<dyn AgentControl>> {
-    CONTROL.get().cloned()
+    CONTROL.get()
 }
 
 fn remember(snapshots: &[Snapshot]) {
-    *last_local()
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some(snapshots.to_vec());
+    LAST_LOCAL.set(snapshots.to_vec());
 }
 
 /// One snapshot per paired host the fleet watcher follows, in host order. A host it lost contact

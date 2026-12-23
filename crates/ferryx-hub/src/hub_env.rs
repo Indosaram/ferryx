@@ -13,8 +13,9 @@ use std::collections::BTreeMap;
 use std::env::VarError;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
+use crate::running_bot;
 use crate::supervisor_home::SupervisorId;
 use crate::{HubError, Result};
 
@@ -85,51 +86,47 @@ const MACHINE_KEYS: &[&str] = &[
 
 static FILE_ENV: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 
-/// Active non-default bot and its cached env file. `None` means the `default` bot is active
-/// (which uses `std::env` and `FILE_ENV` / `FERRYX_HUB_ENV_FILE`).
-static ACTIVE_BOT_ENV: RwLock<Option<(SupervisorId, Arc<BTreeMap<String, String>>)>> =
-    RwLock::new(None);
-
 /// Switches the active bot for process-wide helpers ([`var`], [`var_os`], [`read_file_env`],
 /// [`env_file_path`], [`child_env`]). `default` clears the override so daemon env and
 /// `~/.ferryx/hub/env` apply again; any other bot reads only `~/.ferryx/hubs/<id>/env` and the
 /// facts of the machine ([`var`]).
 pub fn set_active_bot(id: SupervisorId) {
-    if id.is_default() {
-        *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
-    }
-    let entries = Arc::new(read_file_env_for(&id));
-    *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = Some((id, entries));
+    let own = (!id.is_default()).then(|| {
+        let entries = Arc::new(read_file_env_for(&id));
+        (id, entries)
+    });
+    running_bot::enter(own);
 }
 
 /// Switches the active bot using `home` as the user home directory (for isolated tests and
 /// callers that already resolved home).
 pub fn set_active_bot_in(home: &Path, id: SupervisorId) {
-    if id.is_default() {
-        *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = None;
-        return;
-    }
-    let entries = Arc::new(read_file_env_for_in(home, &id));
-    *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = Some((id, entries));
+    let own = (!id.is_default()).then(|| {
+        let entries = Arc::new(read_file_env_for_in(home, &id));
+        (id, entries)
+    });
+    running_bot::enter(own);
 }
 
-/// The bot currently active in this process (`default` unless [`set_active_bot`] selected another).
+/// The bot of the calling task: `default` unless [`set_active_bot`] selected another, or
+/// [`running_bot::carry`] keeps the one the task began under.
 pub fn active_bot() -> SupervisorId {
-    ACTIVE_BOT_ENV
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|(id, _)| id.clone())
+    running_bot::current()
+        .own
+        .map(|(id, _)| id)
         .unwrap_or_default()
 }
 
 fn active_non_default_env() -> Option<Arc<BTreeMap<String, String>>> {
-    ACTIVE_BOT_ENV
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|(_, entries)| Arc::clone(entries))
+    running_bot::current().own.map(|(_, entries)| entries)
+}
+
+/// The daemon environment's own value of a hub setting, which is one of `default` alone.
+pub fn process_setting(key: &str) -> Option<String> {
+    active_bot()
+        .is_default()
+        .then(|| std::env::var(key).ok())
+        .flatten()
 }
 
 /// The user's home directory: `HOME`, else `USERPROFILE` (Windows). Empty values are unset.
@@ -168,14 +165,14 @@ pub fn workspace_root_for(
         })
 }
 
-/// The hub workspace root: an explicit `OMON_WORKSPACE_ROOT` value if set (a blank value counts
-/// as unset), else `workspace` in the default bot's home. Lives here, not in the Slack client, so a
-/// build without `hub-slack` still resolves the workspace every hub session runs in.
-pub fn workspace_root_from(
-    configured: Option<String>,
-    home: Option<&std::path::Path>,
-) -> Option<PathBuf> {
-    workspace_root_for(configured, home, &SupervisorId::default())
+/// [`workspace_root_for`] the active bot, as its own settings name it. Lives here, not in the Slack
+/// client, so a build without `hub-slack` still resolves the workspace every hub session runs in.
+pub fn workspace_root() -> Option<PathBuf> {
+    workspace_root_for(
+        var("OMON_WORKSPACE_ROOT").ok(),
+        home_dir().as_deref(),
+        &active_bot(),
+    )
 }
 
 /// `<home>/.ferryx/hub/env` for `default`, else `<home>/.ferryx/hubs/<id>/env`.
@@ -445,6 +442,36 @@ pub fn child_env() -> Vec<(String, String)> {
     } else {
         child_env_from(file_env(), |key| std::env::var_os(key).is_some())
     }
+}
+
+/// Prefixes of hub settings and chat credentials. In the daemon environment they are those of
+/// `default`.
+const SETTING_PREFIXES: &[&str] = &[
+    "SLACK_",
+    "DISCORD_",
+    "TELEGRAM_",
+    "FERRYX_HUB_",
+    "OMON_",
+    "TYPESAFE_",
+];
+
+/// The variables a child of the active bot must not inherit from the daemon: for a bot other than
+/// `default`, every hub setting and chat credential that is no fact of the machine.
+pub fn withheld_from_children() -> Vec<OsString> {
+    if active_bot().is_default() {
+        return Vec::new();
+    }
+    std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| {
+            key.to_str().is_some_and(|key| {
+                SETTING_PREFIXES
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix))
+                    && !MACHINE_KEYS.contains(&key)
+            })
+        })
+        .collect()
 }
 
 fn child_env_from(

@@ -16,6 +16,7 @@ use sqlx::SqlitePool;
 use super::session::{SessionKey, SessionState};
 use crate::error::Result;
 use crate::meta::omo_client::{self, OmoClientConfig, TurnRequest};
+use crate::running_bot::BotSlot;
 
 #[path = "slack_turn_legacy.rs"]
 mod legacy;
@@ -111,14 +112,22 @@ impl SlackTurnConfig {
     }
 }
 
-static INSTALLED: OnceLock<SlackTurnConfig> = OnceLock::new();
+static INSTALLED: BotSlot<Arc<SlackTurnConfig>> = BotSlot::new();
 
-/// Turns Slack messages into omo turns for the rest of the process.
-pub fn install(config: SlackTurnConfig) -> bool {
-    INSTALLED.set(config).is_ok()
+/// Turns Slack messages into omo turns until the hub generation that installs `config` ends
+/// ([`clear_if`]) or a later one replaces it. A turn keeps the config it began with.
+pub fn install(config: SlackTurnConfig) -> Arc<SlackTurnConfig> {
+    let config = Arc::new(config);
+    INSTALLED.set(Arc::clone(&config));
+    config
 }
 
-pub fn installed() -> Option<&'static SlackTurnConfig> {
+/// Withdraws `mine`, unless a later generation already installed its own.
+pub fn clear_if(mine: &Arc<SlackTurnConfig>) {
+    INSTALLED.clear_if(|config| Arc::ptr_eq(config, mine));
+}
+
+pub fn installed() -> Option<Arc<SlackTurnConfig>> {
     INSTALLED.get()
 }
 
@@ -346,27 +355,23 @@ fn rooted_by_bot(payload: &Value, event: &Value) -> bool {
     reply_thread_ts(event).is_some() && str_field(event, "parent_user_id") == Some(bot)
 }
 
-fn seen_events() -> &'static Mutex<(HashSet<String>, VecDeque<String>)> {
-    static SEEN: OnceLock<Mutex<(HashSet<String>, VecDeque<String>)>> = OnceLock::new();
-    SEEN.get_or_init(Default::default)
-}
+static SEEN: BotSlot<(HashSet<String>, VecDeque<String>)> = BotSlot::new();
 
 /// True the first time a channel/ts pair is offered; Slack redelivers unacked events.
 fn first_delivery(channel: &str, ts: &str) -> bool {
     let id = format!("{channel}/{ts}");
-    let mut seen = seen_events()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if !seen.0.insert(id.clone()) {
-        return false;
-    }
-    seen.1.push_back(id);
-    while seen.1.len() > 512 {
-        if let Some(old) = seen.1.pop_front() {
-            seen.0.remove(&old);
+    SEEN.with(|seen| {
+        if !seen.0.insert(id.clone()) {
+            return false;
         }
-    }
-    true
+        seen.1.push_back(id);
+        while seen.1.len() > 512 {
+            if let Some(old) = seen.1.pop_front() {
+                seen.0.remove(&old);
+            }
+        }
+        true
+    })
 }
 
 /// Persisted twin of [`first_delivery`]: the in-process set is empty after a restart, so a
@@ -2572,7 +2577,11 @@ pub async fn drain_outbox(pool: &SqlitePool, lead: &str) -> Result<usize> {
 
 /// Entry from the Socket Mode frame handler. Returns false when this frame is not an event the
 /// omo path takes (the caller keeps its usual handling).
-pub async fn intercept(config: &'static SlackTurnConfig, pool: &SqlitePool, frame: &Value) -> bool {
+pub async fn intercept(
+    config: &Arc<SlackTurnConfig>,
+    pool: &SqlitePool,
+    frame: &Value,
+) -> bool {
     if frame.get("type").and_then(Value::as_str) != Some("events_api") {
         return false;
     }
@@ -2580,9 +2589,9 @@ pub async fn intercept(config: &'static SlackTurnConfig, pool: &SqlitePool, fram
         return false;
     };
     if is_reaction(payload) {
-        let (pool, payload) = (pool.clone(), payload.clone());
+        let (config, pool, payload) = (Arc::clone(config), pool.clone(), payload.clone());
         super::slack::spawn_carrying_test_api(async move {
-            owner_reaction(config, &pool, &payload).await;
+            owner_reaction(&config, &pool, &payload).await;
         });
         return true;
     }
@@ -2595,9 +2604,9 @@ pub async fn intercept(config: &'static SlackTurnConfig, pool: &SqlitePool, fram
         admitted.reply_thread.as_deref(),
         &admitted.message_ts,
     );
-    let pool = pool.clone();
+    let (config, pool) = (Arc::clone(config), pool.clone());
     super::slack::spawn_carrying_test_api(async move {
-        handle(config, &pool, admitted).await;
+        handle(&config, &pool, admitted).await;
     });
     true
 }

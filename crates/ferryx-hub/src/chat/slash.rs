@@ -292,7 +292,7 @@ async fn steer(
     #[cfg(feature = "hub-slack")]
     if let Some(config) = super::slack_turn::installed() {
         // The owner's turns are the supervisor's: his guidance never steers or starts an omo turn.
-        if super::slack_turn::is_owner(config, env.pool, &invocation.user_id).await {
+        if super::slack_turn::is_owner(&config, env.pool, &invocation.user_id).await {
             return Ok(SlashReply::private(
                 super::slack_supervisor::OWNER_SLASH_NOTICE,
             ));
@@ -335,7 +335,7 @@ async fn steer(
         };
         let pool = env.pool.clone();
         super::slack::spawn_carrying_test_api(async move {
-            super::slack_turn::handle(config, &pool, admitted).await;
+            super::slack_turn::handle(&config, &pool, admitted).await;
         });
         return Ok(SlashReply::private(format!(
             "🎯 Steering guidance queued: `{text}`"
@@ -482,7 +482,7 @@ async fn thread(
             };
             let pool = env.pool.clone();
             super::slack::spawn_carrying_test_api(async move {
-                super::slack_turn::handle(config, &pool, admitted).await;
+                super::slack_turn::handle(&config, &pool, admitted).await;
             });
         }
         Ok(SlashReply::public(format!("🧵 Created thread {link}.")))
