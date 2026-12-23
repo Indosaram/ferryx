@@ -232,10 +232,9 @@ async fn a_recovery_card_answer_for_a_bot_held_elsewhere_reaches_its_holder() {
     };
     hosts.hosts.replies.lock().push_back(Ok(json!({})));
     hosts.hosts.replies.lock().push_back(Ok(json!({})));
-    let standby = crate::hub_runtime::holder_forward::holder_response_via(
-        &route, &state, &request, false,
-    )
-    .await;
+    let standby =
+        crate::hub_runtime::holder_forward::holder_response_via(&route, &state, &request, false)
+            .await;
     assert!(
         matches!(standby, Some(DaemonResponse::AgentControlOk { .. })),
         "{standby:?}"
