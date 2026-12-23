@@ -723,6 +723,96 @@ mod tests {
         assert_eq!((stats.last_pull_seq, stats.buffered_ms), (Some(22), 10));
     }
 
+    /// A quiet tone at `dbfs` RMS, or the loud one for the talk before it.
+    fn level(dbfs: f32) -> f32 {
+        std::f32::consts::SQRT_2 * 10f32.powf(dbfs / 20.0)
+    }
+
+    /// Delivers `(tick, seq, flags, late_us)` in order, pulls once per tick and
+    /// returns the seqs played from their own packets.
+    fn play_schedule(sent: &[(u32, u32, u8, u64)], quiet: f32, quiet_from: u32) -> Vec<u32> {
+        let frames = sent.iter().map(|s| s.1 as usize + 1).max().unwrap();
+        let (loud, soft) = (packets(frames, 0.2), packets(frames, quiet));
+        let mut decoder = VoiceDecoder::new().unwrap();
+        let mut played = Vec::new();
+        for tick in 0..sent.last().unwrap().0 + 40 {
+            for &(_, seq, flags, late) in sent.iter().filter(|s| s.0 == tick) {
+                let from = if seq < quiet_from { &loud } else { &soft };
+                let at = u64::from(tick) * FRAME_US + late;
+                decoder.push(seq, flags, 0, from[seq as usize].clone(), at);
+            }
+            decoder.pull_10ms();
+            let stats = decoder.stats();
+            if stats.last_pull == FrameKind::Decoded {
+                played.extend(stats.last_pull_seq);
+            }
+        }
+        played
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Onset {
+        Even,
+        LostFirst,
+        Reordered,
+        Burst,
+    }
+
+    #[test]
+    fn a_quiet_talkspurt_plays_every_received_frame_once_in_order() {
+        use Onset::*;
+        for dbfs in [-60.0, -52.0, -45.0, -30.0] {
+            for gap in [3u32, 8, 11, 30, 80] {
+                // Uneven arrivals raise the target.
+                for jitter in [0u64, 300, 14_000] {
+                    for onset in [Even, LostFirst, Reordered, Burst] {
+                        let late = |seq: u32| u64::from(seq % 2) * jitter;
+                        let mut sent: Vec<_> = (0..20).map(|seq| (seq, seq, 0, late(seq))).collect();
+                        let first = 20 + gap;
+                        for n in 0..30 {
+                            let seq = first + n;
+                            let flags = if n == 0 { MIC_FLAG_TALKSPURT_START } else { 0 };
+                            // A burst: the first five frames arrive together.
+                            let tick = if onset == Burst && n < 5 { first + 4 } else { seq };
+                            sent.push((tick, seq, flags, late(seq)));
+                        }
+                        if onset == Reordered {
+                            sent.swap(21, 22);
+                            (sent[21].0, sent[22].0) = (first + 2, first + 2);
+                        }
+                        if onset == LostFirst {
+                            sent.remove(20);
+                        }
+                        let mut expected: Vec<u32> = sent.iter().map(|s| s.1).collect();
+                        expected.sort_unstable();
+                        let mut played = play_schedule(&sent, level(dbfs), 20);
+                        // The talk before the pause is not under test.
+                        played.retain(|&seq| seq >= 20);
+                        expected.retain(|&seq| seq >= 20);
+                        assert_eq!(played, expected, "{dbfs} dBFS gap {gap} jitter {jitter} {onset:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_talkspurt_after_unmute_keeps_its_quiet_onset() {
+        for dbfs in [-60.0, -45.0, -30.0] {
+            // The same encoder count after a long mute, or a new one from 0.
+            for first in [500u32, 0] {
+                let mut sent: Vec<_> = (100..120).map(|seq| (seq - 100, seq, 0, 0)).collect();
+                for n in 0..30 {
+                    let flags = if n == 0 { MIC_FLAG_TALKSPURT_START } else { 0 };
+                    sent.push((200 + n, first + n, flags, 0));
+                }
+                let played = play_schedule(&sent, level(dbfs), if first == 0 { 100 } else { first });
+                let after: Vec<u32> = played.into_iter().skip(20).collect();
+                assert_eq!(after, (first..first + 30).collect::<Vec<_>>(), "{dbfs} {first}");
+            }
+        }
+    }
+
     #[test]
     fn loss_window_forgets_after_two_seconds() {
         let mut window = LossWindow::default();
