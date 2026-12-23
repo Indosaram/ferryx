@@ -24,8 +24,8 @@ if [[ -f "$ACCOUNT_DATA_DIR/standby.readonly" ]]; then
   exit 0
 fi
 if [[ ! -f "$SRC" ]]; then
-  echo "ferryx-machine-keys-sync: $SRC does not exist yet; nothing to sync" >&2
-  exit 0
+  echo "ferryx-machine-keys-sync: MACHINE_KEYS_MISSING: $SRC does not exist (wrong relay data directory, or no machine has enrolled yet)" >&2
+  exit 1
 fi
 
 # Runs on the standby inside single quotes, so it must not contain any.

@@ -6,6 +6,13 @@
   "blockedOn": null,
   "steps": [
     {
+      "id": "verify-dns-target",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "standby is the live primary: no standby marker, role=primary, and its Litestream config names the current replica generation",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; if sudo test -e '/var/lib/ferryx/account-data/standby.readonly'; then { echo 'NOT_LIVE_PRIMARY: standby carries standby.readonly' >&2; exit 1; }; fi; curl -sf --max-time 5 --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz' | grep -q '\"role\":\"primary\"' || { echo 'NOT_LIVE_PRIMARY: standby does not answer role=primary' >&2; exit 1; }; if sudo test -e /etc/litestream.yml; then sudo grep -qxF -- '  - path: /var/lib/ferryx/account-data/account-store.sqlite3' /etc/litestream.yml && sudo grep -qxF -- '        bucket: ferryx-relay-litestream' /etc/litestream.yml && sudo grep -qxF -- '        path: account-store' /etc/litestream.yml && sudo grep -qxF -- '        endpoint: https://s3.us-west-004.backblazeb2.com' /etc/litestream.yml && sudo grep -qxF -- '        region: us-west-004' /etc/litestream.yml || { echo 'NOT_LIVE_PRIMARY: standby replicates to another path than this config names; it was replaced by a promotion' >&2; exit 1; }; fi"
+    },
+    {
       "id": "update-dns",
       "host": "cloudflare",
       "kind": "api",

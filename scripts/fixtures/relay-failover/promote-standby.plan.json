@@ -21,12 +21,67 @@
       "command": "sudo test -d '/var/lib/ferryx-relay-tls-staged' && found=$(sudo find '/var/lib/ferryx-relay-tls-staged' -mindepth 1 -maxdepth 1 -print -quit) && [ -n \"$found\" ]"
     },
     {
+      "id": "verify-standby-dirs",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "the directories this tool replaces are real directories, reached without symbolic links, and hold no other configured path",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; for dir in '/var/lib/ferryx/relay-tls' '/var/lib/ferryx/ui-dist'; do path=\"$dir\"; while [ \"$path\" != / ]; do if sudo test -L \"$path\"; then echo \"DIRECTORY_UNSAFE: $path is a symbolic link\" >&2; exit 1; fi; path=$(dirname \"$path\"); done; if sudo test -e \"$dir\" && ! sudo test -d \"$dir\"; then echo \"DIRECTORY_UNSAFE: $dir is not a directory\" >&2; exit 1; fi; for other in '/usr/local/bin/ferryx-relay' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' '/var/lib/ferryx-relay-tls-staged'; do real=$(sudo readlink -f \"$other\"); [ -n \"$real\" ] || continue; case \"$real/\" in \"$dir\"/*) echo \"DIRECTORY_UNSAFE: $other leads into $dir\" >&2; exit 1 ;; esac; case \"$dir/\" in \"$real\"/*) echo \"DIRECTORY_UNSAFE: $dir sits inside $other\" >&2; exit 1 ;; esac; done; done"
+    },
+    {
+      "id": "standby-litestream-config",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/litestream.yml",
+      "path": "/etc/litestream.yml",
+      "mode": "0644",
+      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n"
+    },
+    {
+      "id": "probe-primary",
+      "host": "root@primary.example.net",
+      "kind": "probe",
+      "description": "does the old primary run commands over ssh, or can ssh not even connect to it",
+      "command": "echo ferryx-primary-reachable"
+    },
+    {
+      "id": "verify-replication",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "the old primary replicates to the replica this config names, and is at most 30 s behind, before anything is stopped",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; for tool in sqlite3 curl tar rsync sha256sum; do command -v \"$tool\" >/dev/null || { echo \"TOOL_MISSING: install $tool on this host\" >&2; exit 1; }; done; if sudo test -e '/var/lib/ferryx/account-data/standby.readonly'; then { echo 'PRIMARY_IS_STANDBY: the configured primary is a standby; swap primary and standby in the config' >&2; exit 1; }; fi; sudo grep -qxF -- '  - path: /var/lib/ferryx/account-data/account-store.sqlite3' /etc/litestream.yml && sudo grep -qxF -- '        bucket: ferryx-relay-litestream' /etc/litestream.yml && sudo grep -qxF -- '        path: account-store' /etc/litestream.yml && sudo grep -qxF -- '        endpoint: https://s3.us-west-004.backblazeb2.com' /etc/litestream.yml && sudo grep -qxF -- '        region: us-west-004' /etc/litestream.yml || { echo 'REPLICA_MISMATCH: the primary'\\''s /etc/litestream.yml names another replica than this config' >&2; exit 1; }; sudo sh -c 'set -a && . /etc/ferryx/litestream.env && set +a && /usr/local/bin/ferryx-backup-status.sh '\\''/var/lib/ferryx/account-data/account-store.sqlite3'\\'' 30'",
+      "when": "primary-reachable"
+    },
+    {
       "id": "fence-primary",
       "host": "root@primary.example.net",
       "kind": "run",
-      "description": "stop the old primary's relay, then its replicator so the last writes are shipped, and verify both are inactive; if unreachable, power it off in the provider console, confirm it is off, and rerun with --confirm-power-off",
-      "command": "for u in ferryx-machine-keys-sync ferryx-tls-stage-sync; do sudo systemctl disable --now \"$u.timer\" 2>/dev/null || true; sudo systemctl stop \"$u.service\" 2>/dev/null || true; done; sudo systemctl disable --now ferryx-relay.service && sudo systemctl disable --now litestream.service && ! sudo systemctl is-active --quiet ferryx-relay.service && ! sudo systemctl is-active --quiet litestream.service",
-      "overridableBy": "--confirm-power-off"
+      "description": "stop the old primary's relay, then its replicator so the last writes are shipped, and verify that both are stopped and nothing answers on the relay port",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; unit_active() { state=$(sudo systemctl show -p ActiveState --value \"$1\") || { echo 'SYSTEMD_FAILED: cannot read the unit state' >&2; exit 1; }; case \"$state\" in inactive|failed) return 1 ;; \"\") { echo 'SYSTEMD_FAILED: cannot read the unit state' >&2; exit 1; } ;; esac; }; for u in ferryx-machine-keys-sync ferryx-tls-stage-sync; do sudo systemctl disable --now \"$u.timer\" 2>/dev/null || true; sudo systemctl stop \"$u.service\" 2>/dev/null || true; done; sudo systemctl disable --now ferryx-relay.service && sudo systemctl disable --now litestream.service || exit 1; for unit in ferryx-relay.service litestream.service; do if unit_active \"$unit\"; then echo \"$unit is still $state\" >&2; exit 1; fi; done; curl -sk -o /dev/null --max-time 5 --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz'; [ $? -eq 7 ] || { echo \"something still answers on the relay port\" >&2; exit 1; }",
+      "when": "primary-reachable"
+    },
+    {
+      "id": "prove-last-write",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "restore the replica on the stopped primary and compare it with the stopped database",
+      "command": "sudo sh -c 'set -a && . /etc/ferryx/litestream.env && set +a && /usr/local/bin/ferryx-replica-compare.sh '\\''/var/lib/ferryx/account-data/account-store.sqlite3'\\'''",
+      "when": "primary-reachable"
+    },
+    {
+      "id": "verify-primary-silent",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "nothing accepts connections on the unreachable primary's relay port, seen from the standby",
+      "command": "connected=$(curl -sk -o /dev/null -w '%{time_connect}' --max-time 5 --resolve 'relay.ferryx.dev:443:198.51.100.10' 'https://relay.ferryx.dev/healthz'); [ \"$connected\" = 0.000000 ] || { echo 'PRIMARY_NOT_PROVEN_OFF: the old primary still accepts connections on the relay port' >&2; exit 1; }",
+      "when": "primary-unreachable"
+    },
+    {
+      "id": "replica-age",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "how old the newest replicated write is",
+      "command": "sudo sh -c 'set -a && . /etc/ferryx/litestream.env && set +a && /usr/local/bin/ferryx-backup-status.sh '\\''/var/lib/ferryx/account-data/account-store.sqlite3'\\'''",
+      "when": "primary-unreachable"
     },
     {
       "id": "stop-restore-timer",

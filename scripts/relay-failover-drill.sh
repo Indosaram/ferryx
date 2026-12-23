@@ -10,12 +10,12 @@
 #   systemctl   runs the ExecStart, environment, conditions and drop-ins of the installed units
 #   litestream  the pinned binary, with the generated S3 replica mapped to a local directory
 #   curl        maps the hostname the relay was started for to its plain-HTTP local port
-#   sudo, chown, install, cargo   no root and no build
+#   sudo, chown, install   no root
 # The relay runs without TLS, because a certificate needs a public hostname. Timers do not fire;
 # the drill starts the services they trigger.
 #
 # Usage: scripts/relay-failover-drill.sh --relay-bin <path> [--evidence-dir <dir>]
-# Needs Linux, bun, curl and rsync. Takes about three minutes, mostly the 120 s backup age limit.
+# Needs Linux, bun, curl, rsync and sqlite3. Takes about four minutes, mostly the 120 s backup age limit.
 set -euo pipefail
 
 SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
@@ -58,6 +58,7 @@ cleanup() {
   set +e
   save_evidence
   cat "$DRILL"/*.pid "$DRILL"/*/run/*.pid 2>/dev/null | xargs -r kill -9 2>/dev/null
+  chmod -R u+w "$DRILL/replica"
   rm -rf "$DRILL"
   exit "$rc"
 }
@@ -97,6 +98,9 @@ cat > "$SHIM/ssh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 . "$DRILL/shim/lib.sh"
+while [[ "$1" == -* ]]; do
+  if [[ "$1" == -o ]]; then shift 2; else shift; fi
+done
 host="${1#drill-}"
 shift
 if [[ -e "$DRILL/$host.off" || ! -d "$DRILL/$host" ]]; then
@@ -109,7 +113,7 @@ EOF
 cat > "$SHIM/scp" <<'EOF'
 #!/usr/bin/env bash
 target="${2#drill-}"
-exec cp "$RELAY_BIN" "$DRILL/${target%%:*}${target#*:}"
+exec cp "$1" "$DRILL/${target%%:*}${target#*:}"
 EOF
 cat > "$SHIM/sudo" <<'EOF'
 #!/usr/bin/env bash
@@ -127,21 +131,29 @@ while [[ $# -gt 0 ]]; do
 done
 exec "$REAL_INSTALL" "${args[@]}"
 EOF
-printf '#!/bin/sh\nexit 0\n' | tee "$SHIM/chown" > "$SHIM/cargo"
+printf '#!/bin/sh\nexit 0\n' > "$SHIM/chown"
 cat > "$SHIM/curl" <<'EOF'
 #!/usr/bin/env bash
-# The relay answers only for the hostname it was started with, as its certificate would.
+# The relay answers only for the hostname it was started with, as its certificate would. The
+# address in --resolve picks the host.
 args=()
+root="$DRILL_ROOT"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --resolve) shift 2 ;;
+    --resolve)
+      case "$2" in
+        *:192.0.2.10) root="$DRILL/primary" ;;
+        *:192.0.2.20) root="$DRILL/standby" ;;
+      esac
+      shift 2
+      ;;
     https://*)
       rest="${1#https://}"
-      if [[ "${rest%%/*}" != "$(cat "$DRILL_ROOT/run/tls-domain" 2>/dev/null)" ]]; then
+      if [[ "${rest%%/*}" != "$(cat "$root/run/tls-domain" 2>/dev/null)" ]]; then
         echo "curl: (60) no certificate for ${rest%%/*}" >&2
         exit 60
       fi
-      args+=("http://127.0.0.1:$(cat "$DRILL_ROOT/port")/${rest#*/}")
+      args+=("http://127.0.0.1:$(cat "$root/port")/${rest#*/}")
       shift
       ;;
     *) args+=("$1"); shift ;;
@@ -220,6 +232,14 @@ start() {
   echo $! > "$run/$1.pid"
 }
 
+if [[ "$*" == "show -p ActiveState --value "* ]]; then
+  if running "$5"; then echo active; else echo inactive; fi
+  exit 0
+fi
+if [[ -e "$run/stuck" && "$*" == "disable --now ferryx-relay.service" ]]; then
+  echo "Failed to disable unit: Connection timed out" >&2
+  exit 1
+fi
 verb="$1"
 shift
 now=0
@@ -469,14 +489,50 @@ client sign-up primary before-deploy@example.test
 
 # ---- deploy, replicate, kill ----
 
+deploy() { failover deploy-standby --apply --relay-bin "$RELAY_BIN"; }
 say "deploy-standby"
-failover deploy-standby --apply > "$DRILL/deploy.out" 2>&1 || { cat "$DRILL/deploy.out" >&2; die "deploy-standby"; }
+refuses "deployment without a machine key registry" "MACHINE_KEYS_MISSING" deploy
+client machine primary early-machine enroll
+refuses "deployment of a file that is not a Linux binary" "BINARY_MISMATCH" \
+  failover deploy-standby --apply --relay-bin "$SCRIPTS/relay-failover.mjs"
+[[ ! -e "$(dirname "$(db_of standby)")" && ! -e "$DRILL/primary/etc/litestream.yml" ]] || die "a refused deployment changed a host"
+deploy > "$DRILL/deploy.out" 2>&1 || { cat "$DRILL/deploy.out" >&2; die "deploy-standby"; }
 health standby standby || die "the deployed standby does not report role=standby"
+grep -q '"early-machine"' "$(keys_of standby)" || die "the machine key registry was not copied"
 
 STATUS="$("$REAL_CURL" -s -o "$DRILL/enroll.body" -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{}' \
   "http://127.0.0.1:$PORT_B/api/account/v1/machines/enroll")"
 { echo "=== enrollment on the unpromoted standby"; echo "http=$STATUS"; cat "$DRILL/enroll.body"; echo; echo; } >> "$FAILURES"
 [[ "$STATUS" == 503 ]] && grep -q ACCOUNT_STORE_READ_ONLY "$DRILL/enroll.body" || die "the standby answered an enrollment with $STATUS"
+
+# ---- promotions that would split or lose data ----
+
+promote() { failover promote-standby --apply "$@"; }
+resume() {
+  failover resume-primary --apply > "$DRILL/resume-$1.out" 2>&1 || { cat "$DRILL/resume-$1.out" >&2; die "resume-primary"; }
+  health primary primary || die "the resumed primary does not report role=primary"
+  health standby standby || die "resume-primary changed the standby's role"
+  [[ "$(dns_target)" == 192.0.2.10 ]] || die "a cancelled promotion changed DNS"
+}
+
+say "a primary that answers ssh but cannot be stopped, with --confirm-power-off"
+touch "$DRILL/primary/run/stuck"
+refuses "promotion with a reachable primary that cannot be fenced" "FENCE_FAILED" promote --confirm-power-off
+rm "$DRILL/primary/run/stuck"
+resume fence
+
+say "a planned promotion while the replica refuses writes"
+client sign-up primary replicated@example.test
+until_ok 20 "a fresh replica" replica_has primary replicated@example.test
+chmod -R a-w "$DRILL/replica"
+client sign-up primary unreplicated@example.test
+refuses "planned promotion with an unreplicated last write" "REPLICA_DIFFERS" promote
+grep -q "resume-primary" "$DRILL/refusal" || die "the refusal does not say how to resume the old primary"
+[[ -e "$(dirname "$(db_of standby)")/standby.readonly" ]] || die "the marker was removed before the last write was proven"
+chmod -R u+w "$DRILL/replica"
+resume replication
+client has "$(db_of primary)" unreplicated@example.test || die "the resumed primary lost its last write"
+until_ok 30 "replication to resume" replica_has primary unreplicated@example.test
 
 say "write at a fixed rate"
 bun "$DRILL/client.mjs" writer primary "$DRILL/writes.jsonl" 2> "$DRILL/writer.out" &
@@ -503,16 +559,16 @@ STAGED="$DRILL/standby/var/lib/ferryx-relay-tls-staged"
 [[ "$(stat -c %a "$STAGED")" == 700 ]] || die "the staged TLS cache is not mode 0700"
 mv "$STAGED" "$DRILL/staged"
 mkdir "$STAGED"
-refuses "promotion with an empty staged TLS cache" "verify-tls-cache" failover promote-standby --apply --confirm-power-off
+refuses "promotion with an empty staged TLS cache" "verify-tls-cache" promote --confirm-power-off
 if grep -q '^\[fence-primary\]' "$DRILL/refusal"; then die "promotion reached the fence without a staged certificate"; fi
 rmdir "$STAGED"
 mv "$DRILL/staged" "$STAGED"
-refuses "promotion while the old primary is unreachable" "FENCE_FAILED" failover promote-standby --apply
+refuses "promotion while the old primary is unreachable" "FENCE_FAILED" promote
 health standby standby || die "a refused promotion changed the standby"
 [[ "$(dns_target)" == 192.0.2.10 ]] || die "a refused promotion changed DNS"
 
 say "promote with a confirmed power-off"
-failover promote-standby --apply --confirm-power-off > "$DRILL/promote.out" 2>&1 || { cat "$DRILL/promote.out" >&2; die "promote-standby"; }
+promote --confirm-power-off > "$DRILL/promote.out" 2>&1 || { cat "$DRILL/promote.out" >&2; die "promote-standby"; }
 health standby primary || die "the promoted host does not report role=primary"
 [[ "$(dns_target)" == 192.0.2.20 ]] || die "DNS does not point at the promoted host"
 grep -q "certificate 2" "$DRILL/standby/var/lib/ferryx/relay-tls/relay.ferryx.dev" || die "the renewed certificate was not installed"
@@ -521,6 +577,7 @@ client machine standby drill-machine
 client measure "$(db_of standby)" "$DRILL/writes.jsonl" "$KILLED_AT_MS" "$EPOCH" > "$DRILL/measure.json" || { cat "$DRILL/measure.json" >&2; die "recovery target"; }
 client sign-up standby after-promotion@example.test
 until_ok 20 "the promoted host's replica" replica_has standby after-promotion@example.test
+refuses "resuming the old primary after the promotion" "STANDBY_PROMOTED" failover resume-primary --apply
 
 # ---- the old primary boots again ----
 
@@ -537,7 +594,10 @@ refuses "machine key sync from the rebooted old primary" "receiver is not a stan
 [[ "$(sha256sum < "$(keys_of standby)")" == "$KEYS_BEFORE" ]] || die "the old primary changed the live key registry"
 replica_has standby after-promotion@example.test || die "the live replica lost a write"
 if client has "$DRILL/probe.sqlite3" stale-writer@example.test 2>/dev/null; then die "the old primary wrote into the live replica"; fi
-refuses "promoting a host that is already primary" "swap primary and standby" failover promote-standby --apply
+refuses "promoting a host that is already primary" "swap primary and standby" promote
+refuses "deployment over the live primary, old primary running" "TARGET_IS_PRIMARY" deploy
+refuses "demoting the live primary while the old one runs" "NOT_LIVE_PRIMARY" failover demote standby --apply
+refuses "pointing DNS at the replaced primary" "NOT_LIVE_PRIMARY" failover dns primary --apply
 
 # ---- demote, freshness alarm, planned failback ----
 
@@ -545,8 +605,12 @@ say "demote the old primary and fail back"
 failover demote primary --apply > "$DRILL/demote.out" 2>&1 || { cat "$DRILL/demote.out" >&2; die "demote primary"; }
 follow() { ssh drill-primary "systemctl start ferryx-standby-restore.service" && client has "$(db_of primary)" after-promotion@example.test; }
 until_ok 20 "the demoted host to follow the new primary" follow
+refuses "deployment over the live primary, old primary demoted" "TARGET_IS_PRIMARY" deploy
+health standby primary || die "a refused deployment changed the live primary"
+client has "$(db_of standby)" after-promotion@example.test || die "a refused deployment replaced the live database"
+[[ "$(dns_target)" == 192.0.2.20 ]] || die "a refused command changed DNS"
 client swap-roles "$CONFIG"
-failover deploy-standby --apply > "$DRILL/redeploy.out" 2>&1 || { cat "$DRILL/redeploy.out" >&2; die "deploy-standby with swapped roles"; }
+deploy > "$DRILL/redeploy.out" 2>&1 || { cat "$DRILL/redeploy.out" >&2; die "deploy-standby with swapped roles"; }
 
 say "stop Litestream and wait for the 120 s limit"
 client sign-up standby before-alarm@example.test
@@ -559,12 +623,30 @@ ALARM_AFTER=$((SECONDS - STOPPED_AT))
 refuses "backup-status with Litestream stopped" "BACKUP_STALE" failover backup-status
 refuses "the timer's freshness check with Litestream stopped" "BACKUP_STALE" \
   ssh drill-standby "systemctl start ferryx-backup-status.service"
+
+say "an unreachable primary with a stale replica"
+touch "$DRILL/standby.off"
+refuses "power-off confirmed while the relay still answers" "PRIMARY_NOT_PROVEN_OFF" promote --confirm-power-off
+rm "$DRILL/standby.off"
+ssh drill-standby "systemctl stop ferryx-relay.service"
+touch "$DRILL/standby.off"
+refuses "promotion from a replica older than 60 s" "REPLICA_TOO_OLD" promote --confirm-power-off
+rm "$DRILL/standby.off"
+health primary standby || die "a refused promotion changed the standby"
+ssh drill-standby "systemctl start ferryx-relay.service"
+until_ok 20 "the primary relay" health standby primary
+
+mv "$DRILL/replica" "$DRILL/replica.aside"
+mkdir "$DRILL/replica"
+refuses "backup-status without a replica" "BACKUP_" failover backup-status
+rmdir "$DRILL/replica"
+mv "$DRILL/replica.aside" "$DRILL/replica"
 ssh drill-standby "systemctl start litestream.service"
 client sign-up standby after-alarm@example.test
 until_ok 20 "replication to resume" replica_has standby after-alarm@example.test
 client sign-up standby last-write@example.test
 
-failover promote-standby --apply > "$DRILL/failback.out" 2>&1 || { cat "$DRILL/failback.out" >&2; die "failback"; }
+promote > "$DRILL/failback.out" 2>&1 || { cat "$DRILL/failback.out" >&2; die "failback"; }
 health primary primary || die "the original host does not report role=primary after failback"
 client has "$(db_of primary)" last-write@example.test || die "a planned failback lost the last write"
 [[ "$(client epoch "$(db_of primary)")" == $((EPOCH + 2)) ]] || die "failback did not raise the lease epoch by one"

@@ -1,17 +1,37 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ACCEPT_STALE_REPLICA,
   CONFIRM_POWER_OFF,
   FailoverConfigError,
+  NEW_RELAY,
   PINNED_LITESTREAM_SHA256,
+  PROBE_TOKEN,
   TLS_STAGED_DIR,
   applyDnsStep,
   applyPlan,
   backupStatusPlan,
+  classifyProbe,
   demotePlan,
   deployStandbyPlan,
   dnsPlan,
@@ -21,6 +41,7 @@ import {
   recordPromotedGeneration,
   replicaPathForGeneration,
   resolveCloudflareToken,
+  resumePrimaryPlan,
   validateConfig,
   verifyDnsPreflight,
 } from "./relay-failover.mjs";
@@ -73,10 +94,91 @@ function makeSshStub(binDir) {
   chmodSync(join(binDir, "chown"), 0o755);
 }
 
+const commandOf = (plan, id) => plan.steps.find((step) => step.id === id).command;
+
+/**
+ * A directory that plays one host: `systemctl show` reports the units named in `active`, and curl
+ * answers `health` (null: connection refused). `run` executes a generated command there.
+ */
+function fakeHost(prefix) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  makeSshStub(bin);
+  const stub = (name, body) => {
+    writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(join(bin, name), 0o755);
+  };
+  const host = {
+    dir,
+    stub,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    path: (...parts) => join(dir, ...parts),
+    active(...units) {
+      stub(
+        "systemctl",
+        `echo "$*" >> '${dir}/systemctl.log'\ncase "$1" in show) for u; do :; done; case " ${units.join(" ")} " in *" $u "*) echo active ;; *) echo inactive ;; esac ;; esac`,
+      );
+    },
+    health(role) {
+      stub("curl", role === null ? "exit 7" : `echo '{"ok":true,"role":"${role}"}'`);
+    },
+    run(command) {
+      const local = command.replaceAll("/etc/", `${dir}/etc/`).replaceAll(TLS_STAGED_DIR, `${dir}/staged`);
+      return spawnSync("sh", ["-c", local], { env: host.env, encoding: "utf8" });
+    },
+    remove: () => rmSync(dir, { recursive: true, force: true }),
+  };
+  host.active();
+  host.health(null);
+  mkdirSync(join(dir, "etc", "ferryx"), { recursive: true });
+  return host;
+}
+
+/** The fixture config with one role's directories inside `host`. */
+function configOn(host, role) {
+  const config = baseConfig();
+  Object.assign(config[role], {
+    binary: host.path("ferryx-relay"),
+    dataDir: host.path("data"),
+    relayDataDir: host.path("relay"),
+    tlsCacheDir: host.path("tls"),
+    uiDistDir: host.path("ui"),
+  });
+  mkdirSync(config[role].dataDir, { recursive: true });
+  return config;
+}
+
+const UNREACHABLE = { code: 255, out: "", err: "ssh: connect to host primary.example.net port 22: Operation timed out\r\n" };
+const REACHABLE = { code: 0, out: `${PROBE_TOKEN}\n`, err: "" };
+
+/** Runs a promotion with a scripted probe answer; `fail` names steps that fail. */
+async function promote({ probe = REACHABLE, fail = [], age = 5, ...options } = {}) {
+  const config = validateConfig(baseConfig());
+  const ran = [];
+  let error = null;
+  try {
+    await applyPlan(promoteStandbyPlan(config), config, {
+      executeApi: async (step) => ran.push(step.id),
+      execute: async (step) => {
+        ran.push(step.id);
+        if (fail.includes(step.id)) throw new Error(`${step.id} exited 255`);
+        if (step.kind === "probe") return probe;
+        return { code: 0, out: step.id === "replica-age" ? `newest_replica_at=x age_seconds=${age}` : "" };
+      },
+      ...options,
+    });
+  } catch (thrown) {
+    error = thrown.message;
+  }
+  return { ran, error };
+}
+
 describe("relay-failover plans and fixtures", () => {
   test.each([
     [["deploy-standby"], "deploy-standby.plan.json"],
     [["promote-standby"], "promote-standby.plan.json"],
+    [["resume-primary"], "resume-primary.plan.json"],
     [["demote", "primary"], "demote-primary.plan.json"],
     [["dns", "standby"], "dns-standby.plan.json"],
   ])("%p dry-run plan matches the fixture", (args, fixture) => {
@@ -136,7 +238,14 @@ describe("relay-failover plans and fixtures", () => {
     expect(ids).toEqual([
       "verify-standby-role",
       "verify-tls-cache",
+      "verify-standby-dirs",
+      "standby-litestream-config",
+      "probe-primary",
+      "verify-replication",
       "fence-primary",
+      "prove-last-write",
+      "verify-primary-silent",
+      "replica-age",
       "stop-restore-timer",
       "stop-relay",
       "final-restore",
@@ -180,7 +289,7 @@ describe("relay-failover plans and fixtures", () => {
   });
 
   test("executes generated install-tls-cache, verify-tls-cache, and verify-standby-role shell commands", () => {
-    const dir = mkdtempSync(join(tmpdir(), "fx-failover-shell-"));
+    const dir = mkdtempSync(join(tmpdir(), "ferryx-failover-shell-"));
     try {
       const binDir = join(dir, "bin");
       const staged = join(dir, "staged");
@@ -361,12 +470,38 @@ describe("relay-failover plans and fixtures", () => {
       expect(existsSync(join(staged, ".meta"))).toBe(false);
       expect(readdirSync(parent)).toEqual(["staged"]);
 
+      // tar unpacks a stream cut between two files without an error, so the receiver sees one file.
+      writeFileSync(join(src, "second.pem"), "SECOND");
+      writeFileSync(join(binDir, "ssh"), `#!/bin/sh\nshift\ncat > /dev/null\ntar -C '${src}' -cf - ./relay.pem | sh -c "$*"\n`);
+      const cut = sync();
+      expect(cut.status).not.toBe(0);
+      expect(cut.stderr).toContain("incomplete copy");
+      expect(readFileSync(join(staged, "relay.pem"), "utf8")).toBe("CERT-V2");
+      expect(readdirSync(parent)).toEqual(["staged"]);
+      makeSshStub(binDir);
+      rmSync(join(src, "second.pem"));
+
       writeFileSync(join(dataDir, "standby.readonly"), "");
       writeFileSync(join(src, "relay.pem"), "CERT-V3-SHOULD-SKIP");
       expect(sync().status).toBe(0);
       expect(readFileSync(join(staged, "relay.pem"), "utf8")).toBe("CERT-V2");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ferryx-standby-restore.sh fails and keeps the current copy when there is no replica", () => {
+    const host = fakeHost("fx-standby-restore-");
+    try {
+      mkdirSync(host.path("data"));
+      writeFileSync(host.path("data", "standby.readonly"), "");
+      writeFileSync(host.path("data", "account-store.sqlite3"), "current");
+      host.stub("litestream", 'case "$*" in *-if-replica-exists*) exit 0 ;; esac; echo "no matching backups found" >&2; exit 1');
+      const restore = spawnSync("bash", [join(SCRIPTS, "relay", "ferryx-standby-restore.sh"), host.path("data")], { env: host.env });
+      expect(restore.status).not.toBe(0);
+      expect(readFileSync(host.path("data", "account-store.sqlite3"), "utf8")).toBe("current");
+    } finally {
+      host.remove();
     }
   });
 
@@ -384,7 +519,9 @@ describe("relay-failover plans and fixtures", () => {
       const copy = join(standbyRelay, "machine_keys.json");
       writeFileSync(join(standbyAccount, "standby.readonly"), "");
 
-      expect(sync().status).toBe(0);
+      const missing = sync();
+      expect(missing.status).toBe(1);
+      expect(missing.stderr).toContain("MACHINE_KEYS_MISSING");
       expect(existsSync(copy)).toBe(false);
 
       writeFileSync(join(relay, "machine_keys.json"), '{"m1":"k1"}');
@@ -513,53 +650,130 @@ describe("fence safety and CLI flags", () => {
     expect(ran).toEqual([]);
   });
 
-  test("a failed fence stops promotion before any later step or DNS call unless --confirm-power-off is given", async () => {
-    const config = validateConfig(baseConfig());
-    const plan = promoteStandbyPlan(config);
-    expect(plan.steps.find((step) => step.id === "fence-primary").overridableBy).toBe(CONFIRM_POWER_OFF);
+  test.each([
+    ["never connected", UNREACHABLE.err, 255, "unreachable"],
+    ["no route on every address", "debug1: connect to address 192.0.2.1 port 22: No route to host\nssh: connect to host p port 22: No route to host", 255, "unreachable"],
+    ["refused by a running host", "ssh: connect to host p port 22: Connection refused", 255, "unproven"],
+    ["refused on one of two addresses", "debug1: connect to address 192.0.2.1 port 22: Connection refused\nssh: connect to host p port 22: Network is unreachable", 255, "unproven"],
+    ["authentication", "root@p: Permission denied (publickey).", 255, "unproven"],
+    ["host key", "Host key verification failed.", 255, "unproven"],
+    ["dropped after connecting", "debug1: Connection established.\nConnection closed by 192.0.2.1 port 22", 255, "unproven"],
+    ["banner timeout", "debug1: Connection established.\nConnection timed out during banner exchange", 255, "unproven"],
+    ["unknown name", "ssh: Could not resolve hostname p: nodename nor servname provided", 255, "unproven"],
+    ["jump host", "debug1: Executing proxy command: exec ssh -W p:22 j\nssh: connect to host j port 22: Operation timed out", 255, "unproven"],
+    ["remote command exits 255", "", 255, "unproven"],
+    ["shell without the token", "", 0, "unproven"],
+  ])("probe: %s", (_name, err, code, answer) => {
+    expect(classifyProbe({ code, out: "", err })).toBe(answer);
+  });
 
-    const ran = [];
-    let dnsCalled = false;
-    let persisted = null;
-    await expect(
-      applyPlan(plan, config, {
-        configPath: "/tmp/ignored.json",
-        persistGeneration: (_path, gen) => {
-          persisted = gen;
-        },
-        execute: async (step) => {
-          ran.push(step.id);
-          return { code: step.id === "fence-primary" ? 255 : 0, out: "" };
-        },
-        executeApi: async () => {
-          dnsCalled = true;
-        },
-      }),
-    ).rejects.toThrow("FENCE_FAILED");
-    expect(ran).toEqual(["verify-standby-role", "verify-tls-cache", "fence-primary"]);
-    expect(dnsCalled).toBe(false);
-    expect(persisted).toBeNull();
+  test("only a host that ssh never reached accepts --confirm-power-off", async () => {
+    expect(classifyProbe(REACHABLE)).toBe("reachable");
+    const beforeStop = ["verify-standby-role", "verify-tls-cache", "verify-standby-dirs", "standby-litestream-config", "probe-primary"];
 
-    ran.length = 0;
-    await applyPlan(plan, config, {
-      confirmPowerOff: true,
-      configPath: "/tmp/ignored.json",
-      persistGeneration: (_path, gen) => {
-        persisted = gen;
-      },
-      execute: async (step) => {
-        ran.push(step.id);
-        return { code: step.id === "fence-primary" ? 255 : 0, out: "" };
-      },
-      executeApi: async () => {
-        dnsCalled = true;
-      },
-    });
-    expect(ran).toContain("verify-tls-cache");
-    expect(ran.indexOf("verify-tls-cache")).toBeLessThan(ran.indexOf("remove-marker"));
-    expect(ran.at(-1)).toBe("promoted-health");
-    expect(dnsCalled).toBe(true);
-    expect(persisted).toBe(2);
+    const unconfirmed = await promote({ probe: UNREACHABLE });
+    expect(unconfirmed.error).toContain("FENCE_FAILED");
+    expect(unconfirmed.error).toContain(CONFIRM_POWER_OFF);
+    expect(unconfirmed.ran).toEqual(beforeStop);
+
+    const refusedLogin = await promote({ probe: { code: 255, out: "", err: "Permission denied (publickey)." }, confirmPowerOff: true });
+    expect(refusedLogin.error).toContain("PRIMARY_NOT_PROVEN_OFF");
+    expect(refusedLogin.ran).toEqual(beforeStop);
+
+    // The verifier's case: ssh answers, the relay cannot be stopped, and the flag is given.
+    const stuck = await promote({ fail: ["fence-primary"], confirmPowerOff: true });
+    expect(stuck.error).toContain("FENCE_FAILED");
+    expect(stuck.ran.at(-1)).toBe("fence-primary");
+
+    const confirmed = await promote({ probe: UNREACHABLE, confirmPowerOff: true });
+    expect(confirmed.error).toBeNull();
+    expect(confirmed.ran).not.toContain("fence-primary");
+    expect(confirmed.ran.indexOf("replica-age")).toBeLessThan(confirmed.ran.indexOf("remove-marker"));
+    expect(confirmed.ran.slice(-2)).toEqual(["promoted-health", "update-dns"]);
+  });
+
+  test("an unreachable primary's replica older than 60 s needs its own acceptance", async () => {
+    const old = await promote({ probe: UNREACHABLE, confirmPowerOff: true, age: 61 });
+    expect(old.error).toContain("REPLICA_TOO_OLD: the replica is 61 s old");
+    expect(old.ran.at(-1)).toBe("replica-age");
+    expect((await promote({ probe: UNREACHABLE, confirmPowerOff: true, age: 60 })).error).toBeNull();
+    expect((await promote({ probe: UNREACHABLE, confirmPowerOff: true, age: 61, acceptStaleReplica: true })).error).toBeNull();
+    const unknown = await promote({ probe: UNREACHABLE, confirmPowerOff: true, acceptStaleReplica: true, age: "?" });
+    expect(unknown.error).toContain("REPLICA_AGE_UNKNOWN");
+  });
+
+  test("a planned promotion proves the last write before the marker goes, and says how to resume", async () => {
+    const planned = await promote();
+    expect(planned.error).toBeNull();
+    expect(planned.ran.indexOf("fence-primary")).toBeLessThan(planned.ran.indexOf("prove-last-write"));
+    expect(planned.ran.indexOf("prove-last-write")).toBeLessThan(planned.ran.indexOf("remove-marker"));
+    expect(planned.ran).not.toContain("replica-age");
+
+    for (const id of ["prove-last-write", "final-restore"]) {
+      const { ran, error } = await promote({ fail: [id] });
+      expect(ran.at(-1)).toBe(id);
+      expect(error).toContain("resume-primary");
+    }
+    // Before the fence nothing is stopped; after the marker the old primary must stay down.
+    for (const id of ["verify-replication", "remove-marker", "bump-lease-epoch"]) {
+      expect((await promote({ fail: [id] })).error).not.toContain("resume-primary");
+    }
+  });
+
+  test("the fence refuses while a unit or the relay port is still alive", () => {
+    const host = fakeHost("fx-fence-");
+    try {
+      const command = commandOf(promoteStandbyPlan(validateConfig(baseConfig())), "fence-primary");
+      expect(host.run(command).status).toBe(0);
+      host.active("litestream.service");
+      expect(host.run(command).stderr).toContain("litestream.service is still active");
+      host.active();
+      host.health("primary");
+      expect(host.run(command).stderr).toContain("still answers on the relay port");
+      host.health(null);
+      host.stub("systemctl", 'case "$1" in show) exit 1 ;; esac');
+      expect(host.run(command).stderr).toContain("SYSTEMD_FAILED");
+
+      const silent = commandOf(promoteStandbyPlan(validateConfig(baseConfig())), "verify-primary-silent");
+      host.stub("curl", "printf 0.000000; exit 28");
+      expect(host.run(silent).status).toBe(0);
+      // Connected, then hung: the host is up.
+      host.stub("curl", "printf 0.012345; exit 28");
+      expect(host.run(silent).stderr).toContain("PRIMARY_NOT_PROVEN_OFF");
+    } finally {
+      host.remove();
+    }
+  });
+
+  test("ferryx-replica-compare.sh tells a missing last write from an equal copy and from an unreadable one", () => {
+    const host = fakeHost("fx-replica-compare-");
+    try {
+      const db = host.path("account-store.sqlite3");
+      const store = new Database(db, { create: true });
+      store.exec("PRAGMA journal_mode = WAL; CREATE TABLE users (email TEXT); INSERT INTO users VALUES ('a')");
+      copyFileSync(db, host.path("replica.sqlite3"));
+      copyFileSync(`${db}-wal`, host.path("replica.sqlite3-wal"));
+      const compare = (exit = 0) => {
+        host.stub(
+          "litestream",
+          `while [ "$1" != -o ]; do shift; done; [ ${exit} -eq 0 ] || exit ${exit}; cp '${host.path("replica.sqlite3")}' "$2"; cp '${host.path("replica.sqlite3-wal")}' "$2-wal"`,
+        );
+        return spawnSync("bash", [join(SCRIPTS, "relay", "ferryx-replica-compare.sh"), db], { env: host.env, encoding: "utf8" });
+      };
+      expect(compare().status).toBe(0);
+      expect(compare(1).status).toBe(3);
+      const wal = readFileSync(`${db}-wal`);
+      store.exec("INSERT INTO users VALUES ('b')");
+      const behind = compare();
+      expect(behind.status).toBe(1);
+      expect(behind.stderr).toContain("REPLICA_DIFFERS");
+      expect(readFileSync(`${db}-wal`).length).toBeGreaterThan(wal.length);
+      store.close();
+      writeFileSync(db, "not a database");
+      expect(compare().status).toBe(3);
+    } finally {
+      host.remove();
+    }
   });
 
   test("the new replica generation is recorded before the promoted host starts replicating", async () => {
@@ -573,11 +787,20 @@ describe("fence safety and CLI flags", () => {
         },
         execute: async (step) => {
           if (step.id === "start-replication") throw new Error("unit failed");
-          return { code: 0, out: "" };
+          return REACHABLE;
         },
       }),
     ).rejects.toThrow("unit failed");
     expect(persisted).toBe(2);
+  });
+
+  test("each flag is refused where it means nothing", () => {
+    const cli = (...args) => spawnSync(process.execPath, [join(SCRIPTS, "relay-failover.mjs"), ...args, "--config", CONFIG], { encoding: "utf8" });
+    for (const args of [["promote-standby", ACCEPT_STALE_REPLICA], ["promote-standby", NEW_RELAY], ["demote", "primary", "--relay-bin", "x"], ["promote-standby", "standby"]]) {
+      const result = cli(...args);
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("USAGE");
+    }
   });
 
   test("--confirm-power-off is refused outside promote-standby", () => {
@@ -607,7 +830,205 @@ describe("fence safety and CLI flags", () => {
   });
 });
 
+describe("guards on the hosts", () => {
+  test("deploy-standby refuses a target that is or was the primary, whatever the flags", () => {
+    const host = fakeHost("ferryx-deploy-target-");
+    try {
+      const config = validateConfig(configOn(host, "standby"));
+      const plan = deployStandbyPlan(config, { relayBin: "/x", newRelay: true });
+      const firstChange = plan.steps.findIndex((step) => step.kind === "file" || step.id.includes("install"));
+      for (const id of ["verify-primary-role", "verify-standby-target", "verify-standby-dirs", "verify-primary-paths", "verify-binary"]) {
+        expect(plan.steps.findIndex((step) => step.id === id)).toBeWithin(0, firstChange);
+      }
+      const check = () => host.run(commandOf(plan, "verify-standby-target"));
+      const marker = host.path("data", "standby.readonly");
+      const db = host.path("data", "account-store.sqlite3");
+
+      expect(check().status).toBe(0);
+      writeFileSync(db, "accounts");
+      expect(check().stderr).toContain("TARGET_IS_PRIMARY: the target has an account database without standby.readonly");
+      writeFileSync(marker, "");
+      expect(check().status).toBe(0);
+      host.health("primary");
+      expect(check().stderr).toContain("TARGET_IS_PRIMARY: the target answers role=primary");
+      host.health("standby");
+      host.active("litestream.service");
+      expect(check().stderr).toContain("TARGET_IS_PRIMARY: the target replicates");
+      rmSync(marker);
+      rmSync(db);
+      host.active("ferryx-relay.service");
+      expect(check().stderr).toContain("TARGET_IS_PRIMARY: the target runs a relay");
+      host.stub("sudo", "exit 1");
+      expect(check().stderr).toContain("SUDO_FAILED");
+    } finally {
+      host.remove();
+    }
+  });
+
+  test("deploy, demote and dns need the live primary of the current replica generation", () => {
+    const host = fakeHost("ferryx-live-primary-");
+    try {
+      const raw = configOn(host, "primary");
+      const config = validateConfig(raw);
+      const commands = [
+        commandOf(deployStandbyPlan(config), "verify-primary-role"),
+        commandOf(demotePlan(config, "standby"), "verify-other-primary"),
+        commandOf(dnsPlan(config, "primary"), "verify-dns-target"),
+      ];
+      const yml = deployStandbyPlan(config).steps.find((step) => step.id === "primary-litestream-config").content;
+      const statuses = () => commands.map((command) => host.run(command).status);
+      host.health("primary");
+      expect(statuses()).toEqual([0, 0, 0]);
+      writeFileSync(host.path("etc", "litestream.yml"), yml);
+      expect(statuses()).toEqual([0, 0, 0]);
+      writeFileSync(host.path("etc", "litestream.yml"), yml.replace("path: account-store\n", "path: account-store/gen-2\n"));
+      expect(statuses()).toEqual([1, 1, 1]);
+      writeFileSync(host.path("etc", "litestream.yml"), yml);
+      host.health("standby");
+      expect(statuses()).toEqual([1, 1, 1]);
+      host.health("primary");
+      writeFileSync(host.path("data", "standby.readonly"), "");
+      expect(statuses()).toEqual([1, 1, 1]);
+    } finally {
+      host.remove();
+    }
+  });
+
+  test("resume-primary refuses once the standby has been promoted", () => {
+    const host = fakeHost("ferryx-resume-");
+    try {
+      const standby = validateConfig(configOn(host, "standby"));
+      const marker = host.path("data", "standby.readonly");
+      const check = () => host.run(commandOf(resumePrimaryPlan(standby), "verify-standby-not-promoted"));
+      expect(check().stderr).toContain("STANDBY_PROMOTED");
+      writeFileSync(marker, "");
+      expect(check().status).toBe(0);
+      host.active("litestream.service");
+      expect(check().stderr).toContain("STANDBY_PROMOTED");
+      host.active("ferryx-relay.service");
+      host.health("primary");
+      expect(check().stderr).toContain("STANDBY_PROMOTED");
+
+      // The marker put back by hand does not hide that the replica generation moved on.
+      rmSync(marker);
+      const primary = configOn(host, "primary");
+      const yml = resumePrimaryPlan(validateConfig(primary)).steps.find((step) => step.id === "standby-litestream-config").content;
+      writeFileSync(host.path("etc", "litestream.yml"), yml.replace("/var/lib/ferryx/account-data", primary.primary.dataDir));
+      const own = (config) => host.run(commandOf(resumePrimaryPlan(validateConfig(config)), "verify-primary-not-replaced"));
+      expect(own(primary).status).toBe(0);
+      primary.litestream.generation = 2;
+      expect(own(primary).stderr).toContain("STANDBY_PROMOTED");
+    } finally {
+      host.remove();
+    }
+  });
+
+  test("a wrong path on the primary stops the deployment; --new-relay excuses only the key registry", () => {
+    const host = fakeHost("ferryx-primary-paths-");
+    try {
+      const config = validateConfig(configOn(host, "primary"));
+      const check = (options) => host.run(commandOf(deployStandbyPlan(config, options), "verify-primary-paths"));
+      for (const name of ["relay", "tls", "ui"]) mkdirSync(host.path(name));
+      const files = ["data/account-store.sqlite3", "data/account-signing-key.json", "ui/index.html", "tls/cached_cert", "relay/machine_keys.json"];
+      for (const file of files) writeFileSync(host.path(file), "x");
+      expect(check().status).toBe(0);
+      for (const file of files.slice(0, 4)) {
+        renameSync(host.path(file), host.path("aside"));
+        expect(check({ newRelay: true }).stderr).toContain("PRIMARY_PATH_WRONG");
+        renameSync(host.path("aside"), host.path(file));
+      }
+      rmSync(host.path("relay/machine_keys.json"));
+      const missing = check();
+      expect(missing.status).toBe(1);
+      expect(missing.stderr).toContain("MACHINE_KEYS_MISSING");
+      expect(missing.stderr).toContain(NEW_RELAY);
+      expect(check({ newRelay: true }).status).toBe(0);
+      expect(host.run(commandOf(deployStandbyPlan(config, { newRelay: true }), "copy-relay-keys")).status).toBe(0);
+    } finally {
+      host.remove();
+    }
+  });
+
+  test("symbolic links cannot lead a replaced directory to other data", () => {
+    const host = fakeHost("ferryx-replaced-dirs-");
+    try {
+      const raw = configOn(host, "standby");
+      const check = () => host.run(commandOf(promoteStandbyPlan(validateConfig(raw)), "verify-standby-dirs"));
+      expect(check().status).toBe(0);
+      mkdirSync(host.path("tls"));
+      expect(check().status).toBe(0);
+      rmSync(host.path("tls"), { recursive: true });
+      symlinkSync(host.path("data"), host.path("tls"));
+      expect(check().stderr).toContain("is a symbolic link");
+      rmSync(host.path("tls"));
+      symlinkSync(host.dir, host.path("alias"));
+      raw.standby.uiDistDir = host.path("alias", "ui");
+      expect(check().stderr).toContain("is a symbolic link");
+      raw.standby.uiDistDir = host.path("ui");
+      rmSync(host.path("data"), { recursive: true });
+      mkdirSync(host.path("ui", "accounts"), { recursive: true });
+      symlinkSync(host.path("ui", "accounts"), host.path("data"));
+      expect(check().stderr).toContain("leads into");
+    } finally {
+      host.remove();
+    }
+  });
+
+  test("only a Linux binary for the standby's architecture that starts there is installed", () => {
+    const host = fakeHost("ferryx-binary-");
+    try {
+      const binary = host.path("relay-bin");
+      const plan = deployStandbyPlan(validateConfig(configOn(host, "standby")), { relayBin: binary });
+      expect(plan.steps.some((step) => step.id === "build-relay")).toBe(false);
+      expect(commandOf(plan, "copy-binary")).toContain(`scp '${binary}'`);
+      expect(commandOf(deployStandbyPlan(validateConfig(baseConfig())), "verify-binary")).toContain("src-tauri/target/release/ferryx-relay");
+      const elf = (abi, machine) => Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, abi, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, machine, 0, 1, 0, 0, 0]);
+      const check = (bytes, uname) => {
+        writeFileSync(binary, bytes);
+        host.stub("uname", `echo '${uname}'`);
+        return spawnSync("bash", ["-c", commandOf(plan, "verify-binary")], { env: host.env, encoding: "utf8" });
+      };
+      expect(check(elf(0, 0x3e), "Linux x86_64").status).toBe(0);
+      expect(check(elf(3, 0xb7), "Linux aarch64").status).toBe(0);
+      expect(check(elf(0, 0xb7), "Linux x86_64").stderr).toContain("BINARY_MISMATCH");
+      expect(check(elf(9, 0x3e), "Linux x86_64").stderr).toContain("not a 64-bit Linux executable");
+      const machO = Buffer.from("cffaedfe0c00000100000000020000001000000000000000", "hex");
+      expect(check(machO, "Linux aarch64").stderr).toContain("not a 64-bit Linux executable");
+
+      const install = commandOf(plan, "install-binary").replaceAll("/tmp/ferryx-relay", binary);
+      writeFileSync(binary, "#!/bin/sh\necho 'GLIBC_2.99 not found' >&2\nexit 1\n");
+      writeFileSync(host.path("ferryx-relay"), "current");
+      expect(host.run(install).stderr).toContain("BINARY_MISMATCH");
+      expect(readFileSync(host.path("ferryx-relay"), "utf8")).toBe("current");
+      expect(existsSync(host.path("ferryx-relay.new"))).toBe(false);
+      writeFileSync(binary, '#!/bin/sh\necho "ferryx-relay: $1: unrecognized argument: $2" >&2\nexit 2\n');
+      expect(host.run(install).status).toBe(0);
+      expect(readFileSync(host.path("ferryx-relay"), "utf8")).toContain("unrecognized argument");
+    } finally {
+      host.remove();
+    }
+  });
+});
+
 describe("config validation", () => {
+  test("replaced directories hold nothing else", () => {
+    const attempt = (field, value) => {
+      const config = baseConfig();
+      config.standby[field] = value;
+      return () => validateConfig(config);
+    };
+    const never = ["/etc", "/etc/ferryx", "/usr", "/usr/sbin", "/usr/share/ferryx", "/home", "/home/ferryx", "/root", "/var", "/var/lib", "/var/lib/dpkg", "/opt", "/run/ferryx"];
+    const overlapping = ["/var/lib/ferryx", "/var/lib/ferryx/account-data", "/var/lib/ferryx/account-data/x", "/var/lib/ferryx/relay", TLS_STAGED_DIR, `${TLS_STAGED_DIR}/x`];
+    const unresolved = ["/var/lib/ferryx/ui/../account-data", "/var/lib/ferryx/./x", "/var/lib/ferryx/x/", "/var/lib//ferryx/x"];
+    for (const field of ["tlsCacheDir", "uiDistDir"]) {
+      for (const value of [...never, ...overlapping, ...unresolved]) expect(attempt(field, value)).toThrow(`standby.${field}`);
+      expect(attempt(field, "/srv/ferryx-relay/replaced")).not.toThrow();
+    }
+    expect(attempt("tlsCacheDir", "/var/lib/ferryx/ui-dist")).toThrow("must not contain standby.uiDistDir");
+    // Deployment sets the owner and mode of these two.
+    for (const field of ["dataDir", "relayDataDir"]) expect(attempt(field, "/var/lib")).toThrow("system or home directory");
+  });
+
   test("a missing standby host or IP leaves the plan printable but blocked", () => {
     const config = baseConfig();
     config.standby.ssh = null;
@@ -636,8 +1057,8 @@ describe("config validation", () => {
     }
     const plan = dnsPlan(validateConfig(baseConfig()), "standby");
     expect(plan.mode).toBe("dns");
-    expect(plan.steps[0].body.proxied).toBe(false);
-    expect(plan.steps[0].body.ttl).toBe(60);
+    expect(plan.steps.at(-1).body.proxied).toBe(false);
+    expect(plan.steps.at(-1).body.ttl).toBe(60);
   });
 
   test("rejects invalid paths, ssh targets, versions, regions, TTLs, and unpinned litestream versions", () => {
@@ -812,7 +1233,7 @@ describe("Cloudflare token loading and DNS API execution", () => {
         CLOUDFLARE_ZONE_ID: "zone-abc",
         CLOUDFLARE_API_BASE_URL: `http://127.0.0.1:${server.port}/client/v4`,
       };
-      const step = dnsPlan(config, "standby").steps[0];
+      const step = dnsPlan(config, "standby").steps.at(-1);
       await verifyDnsPreflight(config, { env });
       await applyDnsStep(step, config, { env });
       expect(requests).toHaveLength(4);
