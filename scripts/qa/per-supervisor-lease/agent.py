@@ -568,7 +568,7 @@ def handle(request):
         one = Instance(root, spec)
         if op == "prepare":
             one.prepare()
-            return {"dir": one.dir, "sockets": [len(one.at("run", "daemon.sock")), len(one.at("home", ".ferryx", "hub", "control.sock"))]}
+            return {"dir": one.dir, "sockets": [len(one.at("run", "daemon.sock")), len(one.at("home", ".ferryx", "hubs", "work", "control.sock"))]}
         if op == "start":
             return one.daemon_start(procs, request.get("timeout", 90))
         if op == "stop":

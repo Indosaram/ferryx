@@ -26,7 +26,7 @@
     },
     "mac": {
       "os": "darwin",
-      "root": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/mac",
+      "root": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/psl-mac",
       "bin_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/844c56ea6",
       "mhc_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
       "bin": {

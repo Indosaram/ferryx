@@ -244,6 +244,18 @@ def direct_message(rig, who, name):
     return rig.http("POST", "/_qa/inject", {"token": tag(SLACK[who][0]), "payload": event}, port=rig.chat_port)[1]["sent"]
 
 
+def move_to_c(rig):
+    """The start of a step about giving up. A move that fails is a failure of takeover-killed's
+    subject, not of these steps, so it is written down and asked once more."""
+    a, c = rig.machine("a"), rig.machine("c")
+    if holder(c, "default") != c.id:
+        moved = a.cli("supervisor", "bots", "move", "default", "--to", c.id, "--json", ok=False)
+        rig.measured("moved to c", moved)
+        if moved["_rc"] != 0:
+            rig.measured("DEFECT: the move failed; moved to c again", a.cli("supervisor", "bots", "move", "default", "--to", c.id, "--json"))
+    rig.until("c holds default and runs it", lambda: holder(c, "default") == c.id and role(c) == ("holder", True), 200)
+
+
 def takes_back(rig, note):
     """c holds `default`, changes it last, gives it up without its relay; a hosts it and has the change."""
     a, c = rig.machine("a"), rig.machine("c")
@@ -362,7 +374,7 @@ def steps(rig):
         rig.until("the event is acknowledged", acks, 30)
         need(acks() == [tag(SLACK["b"][0])], "acknowledged by %s" % acks())
         used = {line["token"] for line in rig.chat_log() if line["kind"] == "slack"}
-        need(used == {tag(token) for pair in SLACK.values() for token in pair}, "tokens used: %s" % used)
+        need(used == {tag(token) for who in "ab" for token in SLACK[who]}, "tokens used: %s" % used)
 
     @step("token-telegram", "a Telegram token of one bot is refused for the other", ["host"])
     def _(rig):
@@ -656,6 +668,18 @@ def steps(rig):
         rig.until("work is back on b", lambda: holder(a, WORK) == b.id and role(b) == ("holder", True), 200)
         rig.until("a reads work again", lambda: "PSLWORK" in projects(a.snapshot(WORK)), 90)
 
+    @step("web-first-down", "the web client still opens a running bot when the first computer of its list is off", ["open-web"])
+    def _(rig):
+        first = browse(rig, "first-up", {"default": "Runs on"})[0]["sidebar"]["sections"][0]["machine"]
+        machine = next(one for one in rig.machines.values() if one.id == first)
+        rig.measured("the first computer of the side bar", {"machine": machine.name, "all, by id": sorted((one.id, name) for name, one in rig.machines.items())})
+        machine.stop()
+        try:
+            browse(rig, "first-down", {WORK if machine.name == "a" else "default": "Runs on"})
+        finally:
+            machine.start()
+        rig.until("%s is back" % machine.name, lambda: not machine.bots().get("registryError") and all(holder(rig.machine("a"), bot) == rig.machine(name).id for bot, name in (("default", "a"), (WORK, "b"))), 200)
+
     @step("bot-switch", "a changes to another bot and back: each uses its own Slack and keeps its own files", ["chat"])
     def _(rig):
         a = rig.machine("a")
@@ -706,7 +730,8 @@ def steps(rig):
         program = {"id": "psl-fake", "name": "PSL fake", "kind": "claude_code", "command": b.host.python, "args": [b.host.beside("fake_harness.py"), b.dir + "/" + log], "defaultModel": "claude-opus-5-5", "enabled": True}
         made = b.ask({"type": "supervisorChatV1", "supervisorId": WORK, "op": {"op": "upsertHarness", "input": program}})
         need(made.get("type") != "error", "the harness was refused: %s" % json.dumps(made)[:600])
-        thread = found(forwarded(a, WORK, {"op": "createThread", "input": {"title": "PSL images", "harnessId": "psl-fake"}}), "id")
+        thread = found(forwarded(a, WORK, {"op": "createThread", "input": {"title": "PSL images", "harnessId": "psl-fake"}}), "threadId")
+        need(thread, "no thread was made")
         rig.measured("image", "%d bytes, sha256 %s" % (len(image), digest))
         turns = lambda: [json.loads(line) for line in (b.read(log) or "").splitlines()]
 
@@ -761,6 +786,7 @@ def steps(rig):
         rig.measured("the move answered", moved)
         rig.measured("c was killed at", killed)
         if not killed.get("killed"):
+            need(moved["_rc"] == 0, "the move failed by itself: %s" % moved)
             raise NotRun("the takeover was over before c could be killed")
         rig.measured("hub files of c after the kill", c("glob", pattern="home/.ferryx/hub/hub.sqlite*")["paths"])
         rig.measured("default as a lists it", a.bot("default"))
@@ -770,17 +796,17 @@ def steps(rig):
         need(role(a)[0] != "holder", "a and c both hold default")
         rig.measured("projects on c", projects(c.snapshot()))
 
-    @step("unhost-offline", "c gives `default` up without its relay, and a takes it with the last change", ["takeover-killed"])
+    @step("unhost-offline", "c gives `default` up without its relay, and a takes it with the last change", ["sync-ready"])
     def _(rig):
         if not rig.machine("c").cuttable:
             raise NotRun("the host of c cannot cut the network of one machine")
+        move_to_c(rig)
         takes_back(rig, "PSLLAST")
 
     @step("unhost-old-pairing", "the same with pairings made before a pairing named the machine", ["unhost-offline"])
     def _(rig):
-        a, c = rig.machine("a"), rig.machine("c")
-        rig.measured("moved to c", a.cli("supervisor", "bots", "move", "default", "--to", c.id, "--json"))
-        rig.until("c holds default and runs it", lambda: holder(c, "default") == c.id and role(c) == ("holder", True), 200)
+        c = rig.machine("c")
+        move_to_c(rig)
         c.stop()
         try:
             # What a build of before ee4c9d4c8 left: the devices of c without account_machine_id.
@@ -881,6 +907,7 @@ def browse(rig, label, places):
         rig.measured("browser", line)
     rig.measured("screenshots", "%s:%s/%s-*.png" % (host.name, host.root, label))
     need(done["rc"] == 0, "the browser check failed: %s" % (done["err"].strip()[-400:] or "see its lines"))
+    return [json.loads(line) for line in done["out"].splitlines()]
 
 
 def finish(rig):
