@@ -809,7 +809,11 @@ mod tests {
     }
 
     /// Pumps like the main thread, running dispatched tasks, until `worker` has ended.
-    fn pump_until_ended<T>(worker: &JoinHandle<T>, tasks: &Receiver<Task>, limit: Duration) -> bool {
+    fn pump_until_ended<T>(
+        worker: &JoinHandle<T>,
+        tasks: &Receiver<Task>,
+        limit: Duration,
+    ) -> bool {
         let deadline = Instant::now() + limit;
         let handle = worker.as_raw_handle();
         loop {
@@ -819,7 +823,13 @@ mod tests {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             match unsafe {
-                MsgWaitForMultipleObjectsEx(1, &handle, remaining.as_millis() as u32, 0x04ff, 0x0004)
+                MsgWaitForMultipleObjectsEx(
+                    1,
+                    &handle,
+                    remaining.as_millis() as u32,
+                    0x04ff,
+                    0x0004,
+                )
             } {
                 0 => return true,
                 1 if !remaining.is_zero() => {}
@@ -870,7 +880,8 @@ mod tests {
     }
 
     fn is_shown(hwnd: Hwnd) -> bool {
-        unsafe { GetWindowLongPtrW(hwnd, -16) } & 0x1000_0000 != 0
+        let style = unsafe { GetWindowLongPtrW(hwnd, -16) };
+        style & 0x1000_0000 != 0
     }
 
     #[test]
@@ -898,8 +909,7 @@ mod tests {
         let mut windows = hidden_parent();
         let parent = windows.parent as isize;
         let (sender, tasks) = channel();
-        let worker =
-            std::thread::spawn(move || create_from_worker(parent as Hwnd, owner, &sender));
+        let worker = std::thread::spawn(move || create_from_worker(parent as Hwnd, owner, &sender));
         assert!(pump_until_ended(&worker, &tasks, LIMIT));
         let target = worker.join().unwrap();
         windows.child = target.handle.hwnd.get() as Hwnd;
@@ -943,7 +953,10 @@ mod tests {
         let target = creator.join().unwrap();
         mover.join().unwrap();
         windows.child = target.handle.hwnd.get() as Hwnd;
-        assert!(finished, "the move waited for the worker blocked on the lock");
+        assert!(
+            finished,
+            "the move waited for the worker blocked on the lock"
+        );
         drain_messages();
         assert_eq!(client_size(windows.child), (40, 30));
         assert!(is_shown(windows.child));
