@@ -1746,9 +1746,7 @@ impl AudioInputDevice {
 
     fn input_plan(&self) -> Result<Option<StreamPlan>, AudioError> {
         Ok(select_input_plan(
-            self.device
-                .supported_input_configs()
-                .map_err(input_error)?,
+            self.device.supported_input_configs().map_err(input_error)?,
         ))
     }
 }
