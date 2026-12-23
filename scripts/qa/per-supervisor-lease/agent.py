@@ -37,6 +37,15 @@ LOOK = 0.2
 PROTOCOL = 6
 
 
+def remove_tree(path):
+    """Removes a folder of the harness, also Git's read-only objects, which Windows keeps otherwise."""
+    if WINDOWS:
+        for folder, _, names in os.walk(path):
+            for name in names:
+                os.chmod(os.path.join(folder, name), 0o600)
+    shutil.rmtree(path)
+
+
 class Refused(Exception):
     pass
 
@@ -758,7 +767,7 @@ def handle(request):
         for name in os.listdir(root):
             path = os.path.join(root, name)
             if name not in kept:
-                shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
+                remove_tree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
         return {}
     raise Refused("unknown operation %s" % op)
 
