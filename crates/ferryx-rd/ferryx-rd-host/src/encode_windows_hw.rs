@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{LUID, S_OK};
@@ -15,8 +17,8 @@ use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFShutdown, IMFTransform,
     METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MFCreateAttributes,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFTEnum2, MFTEnumEx,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_ENCODER,
+    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFShutdown, MFTEnum2,
+    MFTEnumEx, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
@@ -52,6 +54,11 @@ pub struct MftScheduler {
     pub frame_duration_hns: i64,
     pub frame_counter: u64,
     pub in_flight: BTreeMap<i64, (Instant, Instant)>,
+    /// Submitted frames the driver has not reported finished. `in_flight` cannot
+    /// stand in for this: it keeps an entry whose output was empty or failed.
+    unreported: usize,
+    /// Fewest frames still unreported right after the driver finished one.
+    fewest_unreported: Option<usize>,
 }
 
 impl MftScheduler {
@@ -64,6 +71,18 @@ impl MftScheduler {
             frame_duration_hns,
             frame_counter: 0,
             in_flight: BTreeMap::new(),
+            unreported: 0,
+            fewest_unreported: None,
+        }
+    }
+
+    pub fn on_event(&mut self, event_type: u32) {
+        if event_type == METransformNeedInput.0 as u32 {
+            self.on_need_input();
+        } else if event_type == METransformHaveOutput.0 as u32 {
+            self.on_have_output();
+        } else if event_type == METransformDrainComplete.0 as u32 {
+            self.on_drain_complete();
         }
     }
 
@@ -73,6 +92,23 @@ impl MftScheduler {
 
     pub fn on_have_output(&mut self) {
         self.has_output = self.has_output.saturating_add(1);
+        self.unreported = self.unreported.saturating_sub(1);
+        self.fewest_unreported = Some(
+            self.fewest_unreported
+                .map_or(self.unreported, |fewest| fewest.min(self.unreported)),
+        );
+    }
+
+    /// The last output event announced a new format, not a finished frame: the
+    /// driver reports that frame again once the new type is set.
+    pub fn on_stream_change(&mut self) {
+        self.unreported += 1;
+    }
+
+    /// The encoder has finished frames but never all of them, so it may be
+    /// keeping some back until more input or a drain arrives.
+    fn may_hold_frames(&self) -> bool {
+        self.fewest_unreported.is_some_and(|fewest| fewest > 0)
     }
 
     pub fn on_drain_complete(&mut self) {
@@ -92,6 +128,7 @@ impl MftScheduler {
         encode_started_at: Instant,
     ) {
         self.need_input = self.need_input.saturating_sub(1);
+        self.unreported += 1;
         self.in_flight
             .insert(timestamp, (capture_at, encode_started_at));
     }
@@ -121,14 +158,18 @@ impl MftScheduler {
 struct MftEventSource(IMFMediaEventGenerator);
 unsafe impl Send for MftEventSource {}
 impl MftEventSource {
-    fn next(&self) -> windows::core::Result<u32> {
+    /// The outer error ends the event stream. The inner one is a failure the
+    /// encoder reported; frames in flight can still finish after it.
+    fn next(&self) -> windows::core::Result<windows::core::Result<u32>> {
         // SAFETY: this wrapper is used by exactly one event consumer.
         unsafe {
             let event = self.0.GetEvent(
                 windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0),
             )?;
-            event.GetStatus()?.ok()?;
-            event.GetType()
+            Ok(event
+                .GetStatus()
+                .and_then(|status| status.ok())
+                .and_then(|()| event.GetType()))
         }
     }
 }
@@ -149,7 +190,158 @@ impl Drop for NegotiatingTransform {
     }
 }
 
+/// How long teardown waits for frames in flight. A frame normally finishes within
+/// a few tens of milliseconds, and the wait ends with its completion event.
+const FRAMES_LIMIT: Duration = Duration::from_millis(500);
+/// The same wait for an encoder that may hold frames back until it is drained.
+const HELD_FRAMES_LIMIT: Duration = Duration::from_millis(100);
+/// Each wait of a parked encoder, away from the encode thread.
+const PARKED_LIMIT: Duration = Duration::from_secs(5);
+/// Hardware encoding is refused while this many encoders are parked.
+const MAX_PARKED: usize = 8;
+
+/// Encoders kept alive because the driver may still use them.
+static PARKED: AtomicUsize = AtomicUsize::new(0);
+
+/// What teardown needs from an asynchronous encoder.
+trait AsyncEncoder: Send + 'static {
+    fn scheduler(&mut self) -> &mut MftScheduler;
+    /// Waits for the next driver event; `None` once `deadline` passes or no
+    /// further event can arrive.
+    fn next_event(&mut self, deadline: Instant) -> Option<windows::core::Result<u32>>;
+    fn take_output(&mut self) -> Result<Option<crate::encode_windows::EncodedFrame>, EncodeError>;
+    fn drain(&mut self);
+    /// Moves ownership of the running encoder to the calling thread.
+    fn adopt(&mut self) -> Result<(), EncodeError>;
+    /// Stops and releases the encoder. No frame may be in flight.
+    fn shut_down(self);
+}
+
+/// Handles driver events until `quiet` holds. Returns false if it does not by `deadline`.
+fn wait_for_driver<E: AsyncEncoder>(
+    encoder: &mut E,
+    deadline: Instant,
+    quiet: fn(&MftScheduler) -> bool,
+    mut deliver: impl FnMut(crate::encode_windows::EncodedFrame),
+) -> bool {
+    let mut collecting = true;
+    loop {
+        while collecting && encoder.scheduler().has_output > 0 {
+            match encoder.take_output() {
+                Ok(Some(frame)) => deliver(frame),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "encoder output lost during teardown");
+                    collecting = false;
+                }
+            }
+        }
+        if quiet(encoder.scheduler()) {
+            return true;
+        }
+        match encoder.next_event(deadline) {
+            Some(Ok(event_type)) => encoder.scheduler().on_event(event_type),
+            Some(Err(error)) => tracing::warn!(%error, "encoder failure during teardown"),
+            None => return false,
+        }
+    }
+}
+
+/// Releases `encoder` once no frame is in flight. The NVIDIA driver destroys the
+/// lock its completion callback waits on if the encoder goes first, so an encoder
+/// that is still busy at `deadline` is parked instead.
+fn tear_down<E: AsyncEncoder>(
+    mut encoder: E,
+    deadline: Instant,
+    parked_limit: Duration,
+    parked: &'static AtomicUsize,
+) -> Option<JoinHandle<()>> {
+    let settled = wait_for_driver(&mut encoder, deadline, |s| s.unreported == 0, drop);
+    if settled {
+        encoder.shut_down();
+        return None;
+    }
+
+    let unreported = encoder.scheduler().unreported;
+    let count = parked.fetch_add(1, Ordering::AcqRel) + 1;
+    crate::host_log(&format!(
+        "hardware encoder: {unreported} frame(s) still encoding at teardown; keeping the encoder alive ({count} kept)"
+    ));
+    // Neither a failed spawn nor a panic may release the encoder.
+    let mut encoder = ManuallyDrop::new(encoder);
+    let spawned = std::thread::Builder::new()
+        .name("maho-win-encode-parked".into())
+        .spawn(move || {
+            if let Err(error) = encoder.adopt() {
+                crate::host_log(&format!(
+                    "hardware encoder: kept until this process exits: {error}"
+                ));
+                return;
+            }
+            let first_limit = if encoder.scheduler().may_hold_frames() {
+                parked_limit.min(FRAMES_LIMIT)
+            } else {
+                parked_limit
+            };
+            let mut quiet = wait_for_driver(
+                &mut *encoder,
+                Instant::now() + first_limit,
+                |s| s.unreported == 0,
+                drop,
+            );
+            if !quiet {
+                // Only a drain makes an encoder give up frames it holds back.
+                encoder.drain();
+                quiet = wait_for_driver(
+                    &mut *encoder,
+                    Instant::now() + parked_limit,
+                    |s| s.unreported == 0 && s.drain_complete,
+                    drop,
+                );
+            }
+            if quiet {
+                ManuallyDrop::into_inner(encoder).shut_down();
+                let count = parked.fetch_sub(1, Ordering::AcqRel) - 1;
+                crate::host_log(&format!(
+                    "hardware encoder: released after its last frame ({count} kept)"
+                ));
+            } else {
+                crate::host_log(
+                    "hardware encoder: frames never finished; kept until this process exits",
+                );
+            }
+        });
+    match spawned {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            crate::host_log(&format!(
+                "hardware encoder: kept until this process exits: {error}"
+            ));
+            None
+        }
+    }
+}
+
+/// Owns the running encoder and tears it down on every exit path.
 pub struct HwMftEncoder {
+    mft: ManuallyDrop<HwMft>,
+    settle_deadline: Option<Instant>,
+}
+
+impl Deref for HwMftEncoder {
+    type Target = HwMft;
+    fn deref(&self) -> &HwMft {
+        &self.mft
+    }
+}
+
+impl DerefMut for HwMftEncoder {
+    fn deref_mut(&mut self) -> &mut HwMft {
+        &mut self.mft
+    }
+}
+
+pub struct HwMft {
     transform: IMFTransform,
     activate: IMFActivate,
     _dxgi_manager: IMFDXGIDeviceManager,
@@ -163,8 +355,14 @@ pub struct HwMftEncoder {
     force_keyframe: bool,
     /// Fixed until the output type changes; cleared on `MF_E_TRANSFORM_STREAM_CHANGE`.
     output_stream_info: Option<windows::Win32::Media::MediaFoundation::MFT_OUTPUT_STREAM_INFO>,
-    _runtime: MediaFoundationRuntime,
+    /// Declared last: every Media Foundation object is released before it.
+    runtime: MediaFoundationRuntime,
 }
+
+// SAFETY: the asynchronous MFT and its Media Foundation objects are free-threaded.
+// `runtime` is the only thread-bound field; `adopt` replaces it on the new thread
+// before anything can drop it there.
+unsafe impl Send for HwMft {}
 
 impl HwMftEncoder {
     pub fn new_with_notifier(
@@ -174,6 +372,13 @@ impl HwMftEncoder {
         notify: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, EncodeError> {
         let config = config.validate()?;
+        let parked = PARKED.load(Ordering::Acquire);
+        if parked >= MAX_PARKED {
+            crate::host_log(&format!(
+                "hardware encoder: refused, {parked} earlier encoders never finished their frames"
+            ));
+            return Err(EncodeError::TransformUnavailable(config.preferred_codec));
+        }
         let mut candidates = vec![config.preferred_codec];
         if config.preferred_codec != VideoCodec::H264 {
             candidates.push(VideoCodec::H264);
@@ -322,13 +527,15 @@ impl HwMftEncoder {
             };
             loop {
                 // SAFETY: the asynchronous MFT supports a single blocking event consumer.
-                let event = event_generator.next();
-                let failed = event.is_err();
+                let (event, ended) = match event_generator.next() {
+                    Ok(event) => (event, false),
+                    Err(error) => (Err(error), true),
+                };
                 if event_tx.send(event).is_err() {
                     break;
                 }
                 notify();
-                if failed {
+                if ended {
                     break;
                 }
             }
@@ -336,22 +543,45 @@ impl HwMftEncoder {
 
         let (transform, activate) = negotiation.0.take().unwrap();
         Ok(Self {
-            transform,
-            activate,
-            _dxgi_manager: dxgi_manager,
-            events,
-            event_thread: Some(event_thread),
-            in_flight_frames: BTreeMap::new(),
-            codec_api,
-            config,
-            parameter_sets,
-            scheduler: MftScheduler::new(duration_hns),
-            force_keyframe: true,
-            output_stream_info: None,
-            _runtime: runtime,
+            mft: ManuallyDrop::new(HwMft {
+                transform,
+                activate,
+                _dxgi_manager: dxgi_manager,
+                events,
+                event_thread: Some(event_thread),
+                in_flight_frames: BTreeMap::new(),
+                codec_api,
+                config,
+                parameter_sets,
+                scheduler: MftScheduler::new(duration_hns),
+                force_keyframe: true,
+                output_stream_info: None,
+                runtime,
+            }),
+            settle_deadline: None,
         })
     }
 
+    /// Hands over the output of the frames in flight. Dropping the encoder shares
+    /// this wait's deadline, so teardown never waits twice.
+    pub fn settle(&mut self, deliver: impl FnMut(crate::encode_windows::EncodedFrame)) {
+        let deadline = self.settle_deadline();
+        wait_for_driver(&mut *self.mft, deadline, |s| s.unreported == 0, deliver);
+    }
+
+    fn settle_deadline(&mut self) -> Instant {
+        let limit = if self.mft.scheduler.may_hold_frames() {
+            HELD_FRAMES_LIMIT
+        } else {
+            FRAMES_LIMIT
+        };
+        *self
+            .settle_deadline
+            .get_or_insert_with(|| Instant::now() + limit)
+    }
+}
+
+impl HwMft {
     pub fn codec(&self) -> VideoCodec {
         self.config.preferred_codec
     }
@@ -459,6 +689,7 @@ impl HwMftEncoder {
             Err(error) => {
                 if error.code() == MF_E_TRANSFORM_STREAM_CHANGE {
                     self.output_stream_info = None;
+                    self.scheduler.on_stream_change();
                     // SAFETY: Re-query output type on dynamic stream format change.
                     let available_type = unsafe { self.transform.GetOutputAvailableType(0, 0)? };
                     unsafe {
@@ -561,19 +792,39 @@ impl HwMftEncoder {
         let mut any_event = false;
         for event in self.events.try_iter() {
             any_event = true;
-            let event_type = event?;
-            if event_type == METransformNeedInput.0 as u32 {
-                self.scheduler.on_need_input();
-            } else if event_type == METransformHaveOutput.0 as u32 {
-                self.scheduler.on_have_output();
-            } else if event_type == METransformDrainComplete.0 as u32 {
-                self.scheduler.on_drain_complete();
-            }
+            self.scheduler.on_event(event?);
         }
         Ok(any_event)
     }
+}
 
-    pub fn drain(&mut self) {
+impl AsyncEncoder for HwMft {
+    fn scheduler(&mut self) -> &mut MftScheduler {
+        &mut self.scheduler
+    }
+
+    fn next_event(&mut self, deadline: Instant) -> Option<windows::core::Result<u32>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        self.events.recv_timeout(remaining).ok()
+    }
+
+    fn take_output(&mut self) -> Result<Option<crate::encode_windows::EncodedFrame>, EncodeError> {
+        HwMft::take_output(self)
+    }
+
+    fn adopt(&mut self) -> Result<(), EncodeError> {
+        let here = MediaFoundationRuntime::start()?;
+        // The old runtime's COM initialization belongs to the thread that made it,
+        // so return only its Media Foundation reference. That thread is ending.
+        std::mem::forget(std::mem::replace(&mut self.runtime, here));
+        // SAFETY: balances the MFStartup of the runtime forgotten above.
+        unsafe {
+            let _ = MFShutdown();
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) {
         self.scheduler.draining = true;
         // SAFETY: ProcessMessage notifies end of stream and commands drain.
         unsafe {
@@ -583,10 +834,8 @@ impl HwMftEncoder {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         }
     }
-}
 
-impl Drop for HwMftEncoder {
-    fn drop(&mut self) {
+    fn shut_down(mut self) {
         // SAFETY: Flushes transform, cleanly shuts down MFT via IMFShutdown, detaches
         // DXGI device manager, and shuts down the activation object to release driver worker threads.
         unsafe {
@@ -604,6 +853,16 @@ impl Drop for HwMftEncoder {
                 tracing::warn!("MFT event thread panicked");
             }
         }
+    }
+}
+
+impl Drop for HwMftEncoder {
+    fn drop(&mut self) {
+        let deadline = self.settle_deadline();
+        // SAFETY: `mft` is taken once, here, and never used again.
+        let mft = unsafe { ManuallyDrop::take(&mut self.mft) };
+        // A parked encoder finishes on its own thread; nothing waits for it.
+        let _ = tear_down(mft, deadline, PARKED_LIMIT, &PARKED);
     }
 }
 
@@ -769,7 +1028,6 @@ fn enumerate_hw_mft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn scheduler_initial_state_and_wait() {
@@ -880,5 +1138,352 @@ mod tests {
         assert_eq!(scheduler.has_output, 0);
 
         assert_eq!(scheduler.decide(true), SchedulerAction::Wait);
+    }
+
+    #[test]
+    fn scheduler_counts_frames_until_the_driver_reports_them() {
+        let mut scheduler = MftScheduler::new(166_666);
+        let now = Instant::now();
+        for _ in 0..2 {
+            let time = scheduler.next_sample_time();
+            scheduler.register_input(time, now, now);
+        }
+        assert_eq!(scheduler.unreported, 2);
+        assert!(!scheduler.may_hold_frames());
+
+        scheduler.on_have_output();
+        assert_eq!(scheduler.unreported, 1);
+        assert!(scheduler.may_hold_frames());
+
+        // A format change uses up the event but not the frame.
+        scheduler.on_stream_change();
+        assert_eq!(scheduler.unreported, 2);
+        scheduler.on_have_output();
+        scheduler.on_have_output();
+        assert_eq!(scheduler.unreported, 0);
+        assert!(!scheduler.may_hold_frames());
+
+        // Output that was never matched to its input is not a frame in flight.
+        assert_eq!(scheduler.in_flight.len(), 2);
+    }
+
+    /// Generous bound for a signal that must arrive; reached only on failure.
+    const SIGNAL_LIMIT: Duration = Duration::from_secs(30);
+
+    type EventSender = mpsc::Sender<windows::core::Result<u32>>;
+
+    struct LogOnDrop(mpsc::Sender<&'static str>);
+    impl Drop for LogOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send("released");
+        }
+    }
+
+    struct FakeEncoder {
+        scheduler: MftScheduler,
+        events: mpsc::Receiver<windows::core::Result<u32>>,
+        drain_events: Option<(EventSender, Vec<u32>)>,
+        log: LogOnDrop,
+    }
+
+    impl AsyncEncoder for FakeEncoder {
+        fn scheduler(&mut self) -> &mut MftScheduler {
+            &mut self.scheduler
+        }
+        fn next_event(&mut self, deadline: Instant) -> Option<windows::core::Result<u32>> {
+            let _ = self.log.0.send("waiting");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let event = self.events.recv_timeout(remaining).ok()?;
+            let _ = self.log.0.send("event");
+            Some(event)
+        }
+        fn take_output(
+            &mut self,
+        ) -> Result<Option<crate::encode_windows::EncodedFrame>, EncodeError> {
+            self.scheduler.has_output -= 1;
+            Ok(None)
+        }
+        fn drain(&mut self) {
+            let _ = self.log.0.send("drain");
+            if let Some((events, types)) = self.drain_events.take() {
+                for event_type in types {
+                    events.send(Ok(event_type)).unwrap();
+                }
+            }
+        }
+        fn adopt(&mut self) -> Result<(), EncodeError> {
+            let _ = self.log.0.send("adopted");
+            Ok(())
+        }
+        fn shut_down(self) {
+            let _ = self.log.0.send("shut down");
+        }
+    }
+
+    fn fake_encoder(frames: usize) -> (FakeEncoder, EventSender, mpsc::Receiver<&'static str>) {
+        let (event_tx, events) = mpsc::channel();
+        let (log_tx, log) = mpsc::channel();
+        let mut scheduler = MftScheduler::new(166_666);
+        let now = Instant::now();
+        for _ in 0..frames {
+            let time = scheduler.next_sample_time();
+            scheduler.register_input(time, now, now);
+        }
+        let encoder = FakeEncoder {
+            scheduler,
+            events,
+            drain_events: None,
+            log: LogOnDrop(log_tx),
+        };
+        (encoder, event_tx, log)
+    }
+
+    const HAVE_OUTPUT: u32 = METransformHaveOutput.0 as u32;
+    const DRAIN_COMPLETE: u32 = METransformDrainComplete.0 as u32;
+
+    #[test]
+    fn teardown_releases_the_encoder_only_after_its_last_frame() {
+        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        let (encoder, events, log) = fake_encoder(2);
+        let teardown = std::thread::spawn(move || {
+            tear_down(
+                encoder,
+                Instant::now() + SIGNAL_LIMIT,
+                Duration::ZERO,
+                &PARKED,
+            )
+            .is_none()
+        });
+        for _ in 0..2 {
+            assert_eq!(log.recv_timeout(SIGNAL_LIMIT), Ok("waiting"));
+            events.send(Ok(HAVE_OUTPUT)).unwrap();
+            assert_eq!(log.recv_timeout(SIGNAL_LIMIT), Ok("event"));
+        }
+        assert!(teardown.join().unwrap());
+        assert_eq!(log.iter().collect::<Vec<_>>(), ["shut down", "released"]);
+        assert_eq!(PARKED.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn teardown_without_frames_in_flight_does_not_wait() {
+        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        let (encoder, _events, log) = fake_encoder(0);
+        assert!(tear_down(encoder, Instant::now(), Duration::ZERO, &PARKED).is_none());
+        assert_eq!(log.iter().collect::<Vec<_>>(), ["shut down", "released"]);
+    }
+
+    #[test]
+    fn teardown_keeps_waiting_after_an_encoder_failure() {
+        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        let (encoder, events, log) = fake_encoder(1);
+        let failure = windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL);
+        events.send(Err(failure)).unwrap();
+        events.send(Ok(HAVE_OUTPUT)).unwrap();
+        let deadline = Instant::now() + SIGNAL_LIMIT;
+        assert!(tear_down(encoder, deadline, Duration::ZERO, &PARKED).is_none());
+        assert_eq!(
+            log.iter().collect::<Vec<_>>(),
+            ["waiting", "event", "waiting", "event", "shut down", "released"]
+        );
+    }
+
+    #[test]
+    fn a_late_frame_releases_the_parked_encoder() {
+        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        let (encoder, events, log) = fake_encoder(1);
+        let parked = tear_down(encoder, Instant::now(), SIGNAL_LIMIT, &PARKED)
+            .expect("a busy encoder must be parked");
+        for expected in ["waiting", "adopted", "waiting"] {
+            assert_eq!(log.recv_timeout(SIGNAL_LIMIT), Ok(expected));
+        }
+        assert_eq!(PARKED.load(Ordering::Acquire), 1);
+
+        events.send(Ok(HAVE_OUTPUT)).unwrap();
+        parked.join().unwrap();
+        assert_eq!(
+            log.iter().collect::<Vec<_>>(),
+            ["event", "shut down", "released"]
+        );
+        assert_eq!(PARKED.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn an_encoder_that_never_finishes_is_kept_and_counted() {
+        static PARKED: AtomicUsize = AtomicUsize::new(0);
+        let (encoder, _events, log) = fake_encoder(1);
+        let parked = tear_down(encoder, Instant::now(), Duration::ZERO, &PARKED)
+            .expect("a busy encoder must be parked");
+        parked.join().unwrap();
+        assert_eq!(
+            log.try_iter().collect::<Vec<_>>(),
+            ["waiting", "adopted", "waiting", "drain", "waiting"]
+        );
+        assert_eq!(PARKED.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn a_parked_encoder_must_finish_its_drain_too() {
+        for (reported, released) in [
+            (vec![HAVE_OUTPUT, DRAIN_COMPLETE], true),
+            (vec![HAVE_OUTPUT], false),
+            (vec![DRAIN_COMPLETE], false),
+        ] {
+            static PARKED: AtomicUsize = AtomicUsize::new(0);
+            PARKED.store(0, Ordering::Release);
+            let (mut encoder, events, log) = fake_encoder(1);
+            encoder.drain_events = Some((events, reported.clone()));
+            let parked = tear_down(encoder, Instant::now(), Duration::ZERO, &PARKED)
+                .expect("a busy encoder must be parked");
+            parked.join().unwrap();
+            let log: Vec<_> = log.try_iter().collect();
+            assert_eq!(log.ends_with(&["shut down", "released"]), released, "{log:?}");
+            assert_eq!(PARKED.load(Ordering::Acquire), usize::from(!released));
+        }
+    }
+
+    /// NV12 textures on the first NVIDIA adapter, as the capture pool makes them.
+    fn nvidia_frames(width: u32, height: u32) -> (ID3D11Device, LUID, Vec<GpuFrame>) {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, ID3D11Multithread, D3D11_BIND_RENDER_TARGET,
+            D3D11_BIND_VIDEO_ENCODER, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+        // SAFETY: plain DXGI and D3D11 creation calls with valid out pointers.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+            let (adapter, luid) = (0..)
+                .map_while(|index| factory.EnumAdapters1(index).ok())
+                .find_map(|adapter| {
+                    let desc = adapter.GetDesc1().unwrap();
+                    (desc.VendorId == 0x10de).then_some((adapter, desc.AdapterLuid))
+                })
+                .expect("this test needs an NVIDIA GPU");
+            let mut device = None;
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let device: ID3D11Device = device.unwrap();
+            let multithread: ID3D11Multithread = device.cast().unwrap();
+            let _ = multithread.SetMultithreadProtected(true);
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let frames = (0..4)
+                .map(|capture_id| {
+                    let mut texture = None;
+                    device
+                        .CreateTexture2D(&desc, None, Some(&mut texture))
+                        .unwrap();
+                    GpuFrame {
+                        texture: Arc::new(texture.unwrap()),
+                        captured_at: Instant::now(),
+                        capture_id,
+                    }
+                })
+                .collect();
+            (device, luid, frames)
+        }
+    }
+
+    /// Before the teardown waited for frames in flight, this crashed the process or
+    /// took 5 s in roughly 2% of cycles. Run from the repository root with the
+    /// FFmpeg SDK `bin` directory first on PATH:
+    /// `cargo test --manifest-path crates/ferryx-rd/Cargo.toml -p ferryx-rd-host --lib -- --ignored --exact --nocapture session::media_gpu_windows::encode_windows_hw::tests::nvidia_teardown_stress`
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn nvidia_teardown_stress() {
+        const CYCLES: u32 = 500;
+        let (width, height) = (2560, 1440);
+        let (device, luid, frames) = nvidia_frames(width, height);
+        let mut slowest = Duration::ZERO;
+        let mut busy_drops = 0;
+        for cycle in 0..CYCLES {
+            let owner = std::thread::current();
+            let mut encoder = HwMftEncoder::new_with_notifier(
+                &device,
+                luid,
+                EncoderConfig {
+                    width,
+                    height,
+                    bitrate: 20_000_000,
+                    fps: 60,
+                    keyframe_interval: 0,
+                    preferred_codec: VideoCodec::Hevc,
+                },
+                Arc::new(move || owner.unpark()),
+            )
+            .unwrap();
+            // Odd cycles submit at 60 fps, even ones as fast as the driver accepts.
+            let pace = Duration::from_micros(if cycle % 2 == 1 { 16_667 } else { 0 });
+            // Sweeps the drop over the first 50 ms in steps that never line up with a frame.
+            let drop_at = Instant::now() + Duration::from_micros(u64::from(cycle * 7_919 % 50_000));
+            let mut next_submit = Instant::now();
+            let mut submitted = 0;
+            // At least one frame, however early the drop falls.
+            while submitted == 0 || Instant::now() < drop_at {
+                encoder.pump_events().unwrap();
+                let now = Instant::now();
+                match encoder.scheduler.decide(now >= next_submit) {
+                    SchedulerAction::ProcessOutput => {
+                        encoder.take_output().unwrap();
+                    }
+                    SchedulerAction::SubmitInput => {
+                        encoder
+                            .submit_frame(&frames[submitted % frames.len()], now)
+                            .unwrap();
+                        submitted += 1;
+                        next_submit = now + pace;
+                    }
+                    SchedulerAction::Wait | SchedulerAction::Drained => {
+                        // The driver's next event ends this early.
+                        let wake = if submitted == 0 {
+                            now + SIGNAL_LIMIT
+                        } else if next_submit > now {
+                            next_submit.min(drop_at)
+                        } else {
+                            drop_at
+                        };
+                        std::thread::park_timeout(wake.saturating_duration_since(now));
+                    }
+                }
+            }
+            encoder.pump_events().unwrap();
+            busy_drops += u32::from(encoder.scheduler.unreported > 0);
+            let started = Instant::now();
+            drop(encoder);
+            let took = started.elapsed();
+            slowest = slowest.max(took);
+            println!("cycle {cycle}: {submitted} frames, teardown {took:?}");
+        }
+        println!("{busy_drops} of {CYCLES} drops had frames in flight; slowest teardown {slowest:?}");
+        assert!(busy_drops > 0, "no drop hit a frame in flight");
+        assert_eq!(PARKED.load(Ordering::Acquire), 0, "encoders were parked");
+        assert!(slowest < Duration::from_secs(1), "slowest teardown {slowest:?}");
     }
 }
