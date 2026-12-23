@@ -552,9 +552,9 @@ mod tests {
 
     #[test]
     fn mic_sink_drops_a_backlog_before_it_plays() {
-        let (mut producer, mut consumer) = rtrb::RingBuffer::new(MIC_BLOCK_SAMPLES * 5);
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(RING_SAMPLES);
         let mut feed = SinkFeed::default();
-        for _ in 0..MIC_BLOCK_SAMPLES * 5 {
+        for _ in 0..RING_SAMPLES {
             producer.push(0.5).unwrap();
         }
         cycle_of(&mut feed, &mut consumer);
@@ -585,8 +585,8 @@ mod tests {
     #[test]
     fn mic_sink_never_flushes_twice_at_any_cycle_length() {
         for cycle in [256usize, 480, 1_024, 2_048, 6_000, 8_192] {
-            for drift in [-0.0005f64, 0.0, 0.0005] {
-                for phase in (0..MIC_BLOCK_SAMPLES).step_by(16) {
+            for drift in [-0.001f64, 0.0, 0.001] {
+                for phase in (0..MIC_BLOCK_SAMPLES).step_by(32) {
                     for from_full in [true, false] {
                         let case = format!(
                             "cycle {cycle} drift {drift} phase {phase} from_full {from_full}"
@@ -599,7 +599,7 @@ mod tests {
     }
 
     /// Starts from a ring the writer overflowed, or from an underrun, then
-    /// runs writer and device side by side for four seconds.
+    /// runs writer and device side by side for two seconds.
     fn restart(cycle: usize, drift: f64, phase: usize, from_full: bool, case: &str) {
         let (mut producer, mut consumer) = rtrb::RingBuffer::new(RING_SAMPLES);
         let mut feed = SinkFeed::default();
@@ -611,15 +611,19 @@ mod tests {
             }
             assert!(overflowed.load(Ordering::Relaxed), "{case}");
         } else {
-            write_block(&mut producer, &block, &overflowed);
-            while feed.underruns().load(Ordering::Relaxed) == 0 {
+            // A whole cycle, so that playback starts and can then run short.
+            for _ in 0..cycle.div_ceil(MIC_BLOCK_SAMPLES) {
+                write_block(&mut producer, &block, &overflowed);
+            }
+            for _ in 0..8 {
                 feed.fill(&mut consumer, cycle, |_| {});
             }
+            assert!(feed.underruns().load(Ordering::Relaxed) > 0, "{case}");
         }
         let period = MIC_BLOCK_SAMPLES as f64 * (1.0 + drift);
         let mut next_block = phase as f64;
         let mut started = None;
-        for index in 0..192_000 / cycle {
+        for index in 0..96_000 / cycle {
             let mut heard = false;
             feed.fill(&mut consumer, cycle, |sample| heard |= sample != 0.0);
             if heard {

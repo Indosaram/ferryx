@@ -18,7 +18,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::warn;
 
 use crate::virtual_mic::{
-    samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES, RING_SAMPLES,
+    samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
+    RING_SAMPLES,
 };
 
 pub const MIC_UID: &str = "dev.ferryx.mic";
