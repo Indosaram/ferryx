@@ -5,10 +5,12 @@
 //! microphone with a ready virtual microphone, and the viewer turned the microphone on. Otherwise
 //! no input stream is open. The switch is only ever turned on by the viewer: it turns itself off
 //! when the host takes the microphone away (link lost, grant revoked, virtual microphone gone) or
-//! the OS refuses access, so nothing that happens later turns it back on. Frames are cleaned, encoded and sent on the capture worker thread, never
-//! on the session's receive loop. The device is opened on its own short-lived thread because the
-//! macOS permission prompt blocks the caller until it is answered, and closed on another because
-//! stopping a stream joins its capture thread; frames stop the moment the microphone is not
+//! the OS refuses access, so nothing that happens later turns it back on. A device that is unplugged
+//! or stops delivering frames is reopened, and reported as failing until frames arrive again.
+//! Frames are cleaned, encoded and sent on the capture worker thread, never on the session's
+//! receive loop. The device is opened on its own short-lived thread because the macOS permission
+//! prompt blocks the caller until it is answered, and closed on another because stopping a stream
+//! joins its capture thread; frames stop the moment the microphone is not
 //! wanted, before either finishes.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -29,6 +31,13 @@ use serde::Serialize;
 
 /// How long a failed or unplugged device waits before the next open attempt.
 const DEVICE_RETRY: Duration = Duration::from_secs(1);
+/// An open capture that delivers no frame for this long is lost, whatever its stream reported:
+/// some audio servers go away without any error. A quiet room still delivers frames. It also
+/// bounds how often a device that opens and stays dead is reopened.
+const CAPTURE_STALL: Duration = Duration::from_secs(3);
+/// Polls further apart than this mean nobody was watching (system sleep, a stalled session loop),
+/// so that time does not count towards [`CAPTURE_STALL`].
+const STALL_WATCH_GAP: Duration = Duration::from_secs(1);
 /// Frames per level reading: 50 ms, so the meter updates at 20 Hz.
 const LEVEL_FRAMES: u32 = 5;
 const LEVEL_FLOOR_DB: f32 = -100.0;
@@ -223,6 +232,8 @@ struct MicChain {
     level_energy: f64,
     level_frames: u32,
     gate: Arc<MicGate>,
+    /// Frames this capture has delivered; what the stall watchdog reads.
+    delivered: Arc<AtomicU64>,
 }
 
 impl MicChain {
@@ -231,6 +242,7 @@ impl MicChain {
         let Some(_open) = gate.enter() else {
             return;
         };
+        self.delivered.fetch_add(1, Ordering::Relaxed);
         let latency =
             Duration::from_micros(u64::from(self.capture_latency_us.load(Ordering::Relaxed)));
         // Voice processing and the codec shift the sound later without moving any timestamp, so
@@ -294,6 +306,12 @@ impl MicChain {
 struct Capture {
     input: Box<dyn MicInput>,
     events: Receiver<AudioInputEvent>,
+    delivered: Arc<AtomicU64>,
+    /// `delivered` as of the last poll that saw it move.
+    seen: u64,
+    /// Since when a watching uplink has seen no new frame.
+    quiet_since: Instant,
+    polled_at: Instant,
 }
 
 struct OpenFailure {
@@ -344,6 +362,7 @@ impl OpenJob {
             reason: MicUnavailable::DeviceError,
             message: error.to_string(),
         })?;
+        let delivered = Arc::new(AtomicU64::new(0));
         let mut chain = MicChain {
             transport: self.transport,
             processor: Box::new(processor),
@@ -354,6 +373,7 @@ impl OpenJob {
             level_energy: 0.0,
             level_frames: 0,
             gate: self.gate,
+            delivered: Arc::clone(&delivered),
         };
         let (events_tx, events) = mpsc::sync_channel(INPUT_EVENT_CAPACITY);
         let input = self.source.open(
@@ -361,7 +381,15 @@ impl OpenJob {
             Box::new(move |pcm: &[f32; MIC_FRAME_SAMPLES]| chain.frame(pcm)),
             events_tx,
         )?;
-        Ok(Capture { input, events })
+        let opened_at = Instant::now();
+        Ok(Capture {
+            input,
+            events,
+            delivered,
+            seen: 0,
+            quiet_since: opened_at,
+            polled_at: opened_at,
+        })
     }
 }
 
@@ -529,8 +557,8 @@ impl RdMicUplink {
         self.reconcile(Instant::now());
     }
 
-    /// Collects a finished open, device events and the capture latency, and retries a failed
-    /// device. Never blocks.
+    /// Collects a finished open, device events and the capture latency, watches that frames keep
+    /// arriving, and retries a failed device. Never blocks.
     pub fn poll(&mut self, now: Instant) {
         if let Some(opening) = &self.opening {
             match opening.try_recv() {
@@ -547,7 +575,7 @@ impl RdMicUplink {
             }
         }
         let mut lost = None;
-        if let Some(capture) = &self.capture {
+        if let Some(capture) = &mut self.capture {
             while let Ok(event) = capture.events.try_recv() {
                 match event {
                     AudioInputEvent::Disconnected(message) => lost = Some(message),
@@ -561,6 +589,19 @@ impl RdMicUplink {
                 u32::try_from(latency.as_micros()).unwrap_or(u32::MAX),
                 Ordering::Relaxed,
             );
+            let delivered = capture.delivered.load(Ordering::Relaxed);
+            if delivered != capture.seen {
+                capture.seen = delivered;
+                capture.quiet_since = now;
+                // Audio flows, so an earlier failure of this microphone is over.
+                self.failure = None;
+                self.retry_at = None;
+            } else if now.saturating_duration_since(capture.polled_at) > STALL_WATCH_GAP {
+                capture.quiet_since = now;
+            } else if now.saturating_duration_since(capture.quiet_since) >= CAPTURE_STALL {
+                lost.get_or_insert_with(|| "the device stopped delivering audio".to_owned());
+            }
+            capture.polled_at = now;
         }
         if let Some(message) = lost {
             tracing::warn!(%message, "remote desktop microphone disconnected");
@@ -689,9 +730,10 @@ impl RdMicUplink {
 
     fn apply_open(&mut self, result: Result<Capture, OpenFailure>, now: Instant) {
         match result {
-            Ok(capture) => {
-                self.failure = None;
-                self.retry_at = None;
+            // A failure stays shown until the new capture delivers audio.
+            Ok(mut capture) => {
+                capture.quiet_since = now;
+                capture.polled_at = now;
                 self.capture = Some(capture);
             }
             Err(failure) => {
@@ -939,10 +981,17 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn unplug(&self) {
+            self.report(AudioInputEvent::Disconnected("device removed".to_owned()));
+        }
+
+        /// A stream error that does not say the device went away.
+        pub(crate) fn stream_error(&self) {
+            self.report(AudioInputEvent::Error("POLLERR".to_owned()));
+        }
+
+        fn report(&self, event: AudioInputEvent) {
             let (_, events) = self.0.events.lock().clone().expect("stream open");
-            events
-                .send(AudioInputEvent::Disconnected("device removed".to_owned()))
-                .unwrap();
+            events.send(event).unwrap();
         }
     }
 
@@ -1205,6 +1254,7 @@ pub(crate) mod tests {
             level_energy: 0.0,
             level_frames: 0,
             gate: MicGate::new(),
+            delivered: Arc::new(AtomicU64::new(0)),
         };
         for tick in 0..12 {
             chain.frame(&tone(tick));
@@ -1257,6 +1307,7 @@ pub(crate) mod tests {
             level_energy: 0.0,
             level_frames: 0,
             gate: Arc::clone(&gate),
+            delivered: Arc::new(AtomicU64::new(0)),
         };
         let (finished_tx, finished) = mpsc::sync_channel(1);
         let capture = std::thread::spawn(move || {
@@ -1345,13 +1396,116 @@ pub(crate) mod tests {
         uplink.poll(now + DEVICE_RETRY);
         uplink.settle(now + DEVICE_RETRY);
         assert_eq!(mic.opens(), 2);
-        assert_eq!(uplink.state().reason, None);
+        assert_eq!(
+            uplink.state().reason,
+            Some(MicUnavailable::DeviceError),
+            "not live before the new capture delivers"
+        );
         assert!(mic.push(30, 10, speech));
+        uplink.poll(now + DEVICE_RETRY);
+        assert_eq!(uplink.state().reason, None);
         let frames = host.frames();
         let resumed = frames.get(before).expect("frames after the reopen");
         // The encoder outlives the capture stream: no restart from 0, and a new talkspurt.
         assert!(resumed.frame_seq >= 30, "frame_seq {}", resumed.frame_seq);
         assert_eq!(resumed.flags, MIC_FLAG_TALKSPURT_START);
+    }
+
+    /// Polls like the session loop does, from `from` until `until`, calling `each` before every
+    /// poll, and returns `until`.
+    fn watch(
+        uplink: &mut RdMicUplink,
+        from: Instant,
+        until: Instant,
+        mut each: impl FnMut(),
+    ) -> Instant {
+        let mut at = from;
+        while at < until {
+            at = (at + STALL_WATCH_GAP / 2).min(until);
+            each();
+            uplink.poll(at);
+            uplink.settle(at);
+        }
+        until
+    }
+
+    #[test]
+    fn remote_desktop_mic_reopens_a_capture_that_stops_delivering() {
+        let (mut uplink, host, mic, start) = running();
+        assert!(mic.push(0, 30, speech));
+        uplink.poll(start);
+        let before = host.frames().len();
+
+        // The audio server goes away: a stream error that ends nothing, then no more frames.
+        mic.stream_error();
+        let almost = start + CAPTURE_STALL - Duration::from_millis(1);
+        watch(&mut uplink, start, almost, || {});
+        assert_eq!(uplink.state().reason, None);
+        let lost = watch(&mut uplink, almost, start + CAPTURE_STALL, || {});
+        assert_eq!(uplink.state().reason, Some(MicUnavailable::DeviceError));
+        assert!(!mic.is_open());
+
+        let now = watch(&mut uplink, lost, lost + DEVICE_RETRY, || {});
+        assert_eq!(mic.opens(), 2);
+        assert!(uplink.state().enabled);
+        assert_eq!(uplink.state().reason, Some(MicUnavailable::DeviceError));
+
+        assert!(mic.push(30, 10, speech));
+        uplink.poll(now);
+        assert_eq!(uplink.state().reason, None);
+        assert!(host.frames().len() > before);
+    }
+
+    #[test]
+    fn remote_desktop_mic_keeps_a_quiet_room_live() {
+        let (mut uplink, _host, mic, start) = running();
+        mic.stream_error();
+        let mut frame = 0;
+        watch(&mut uplink, start, start + CAPTURE_STALL * 4, || {
+            assert!(mic.push(frame, 1, |_| [0.0; MIC_FRAME_SAMPLES]));
+            frame += 1;
+        });
+        assert_eq!(uplink.state().reason, None);
+        assert_eq!(mic.opens(), 1);
+    }
+
+    #[test]
+    fn remote_desktop_mic_does_not_count_a_sleep_as_a_stall() {
+        let (mut uplink, _host, mic, start) = running();
+        assert!(mic.push(0, 1, speech));
+        uplink.poll(start);
+
+        // Windows' monotonic clock runs through a system sleep.
+        let woke = start + Duration::from_secs(3600);
+        uplink.poll(woke);
+        assert_eq!(uplink.state().reason, None);
+        let mut frame = 1;
+        let now = watch(&mut uplink, woke, woke + CAPTURE_STALL * 2, || {
+            assert!(mic.push(frame, 1, speech));
+            frame += 1;
+        });
+        assert_eq!(mic.opens(), 1, "a capture that survived the sleep stays");
+
+        // One that did not survive it is still noticed once it is watched again.
+        let again = now + Duration::from_secs(3600);
+        uplink.poll(again);
+        assert_eq!(uplink.state().reason, None);
+        watch(&mut uplink, again, again + CAPTURE_STALL, || {});
+        assert_eq!(uplink.state().reason, Some(MicUnavailable::DeviceError));
+    }
+
+    #[test]
+    fn remote_desktop_mic_bounds_the_reopens_of_a_device_that_stays_silent() {
+        let (mut uplink, _host, mic, start) = running();
+        let lost = watch(&mut uplink, start, start + CAPTURE_STALL, || {});
+        let cycle = DEVICE_RETRY + CAPTURE_STALL;
+        watch(&mut uplink, lost, lost + cycle * 10, || {});
+        assert_eq!(
+            mic.opens(),
+            11,
+            "one reopen per retry delay and stall window"
+        );
+        assert_eq!(uplink.state().reason, Some(MicUnavailable::DeviceError));
     }
 
     #[test]
