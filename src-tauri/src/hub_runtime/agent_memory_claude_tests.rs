@@ -22,7 +22,7 @@ pub(in crate::hub_runtime) fn clone_with_session(
         &root.join(".git/config"),
         "[remote \"origin\"]\n\turl = https://github.com/Indosaram/ferryx.git\n",
     );
-    let folder = folder_name(&root).unwrap_or_else(|| format!("folder-of-{name}"));
+    let folder = folder_name(&root).unwrap_or_else(|| format!("folder-of-{}", name.replace('/', "-")));
     session(config, &folder, &root);
     config.join("projects").join(folder).join("memory")
 }
