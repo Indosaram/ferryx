@@ -1,5 +1,9 @@
 // One-way latency between two machines that share no clock.
 
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+
+import { CLOCK_ECHO } from "./rd-mic-host.mjs";
 import { RATE, percentile } from "./rd-mic-signal.mjs";
 
 /** Above this the figure cannot decide anything, and the latency stays unverified. */
@@ -18,6 +22,36 @@ export function clockOffset(exchanges) {
   if (low > high) return null;
   const at = exchanges.reduce((sum, { sent }) => sum + sent / exchanges.length, 0);
   return { at, offset: (low + high) / 2, half: (high - low) / 2 };
+}
+
+/**
+ * Exchanges with the clock echo that `argv` runs on the other machine. This side is read from the
+ * same echo run here: the stampers use that clock, and the runtime's own `hrtime` does not.
+ */
+export async function measureOffset(argv, count = 300) {
+  const echo = ([command, ...rest]) => {
+    const child = spawn(command, rest, { stdio: ["pipe", "pipe", "inherit"] });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const ask = async () => {
+      child.stdin.write("\n");
+      const { value, done } = await lines.next();
+      if (done) throw new Error(`${command} stopped answering the clock exchange`);
+      return Number(value);
+    };
+    return { child, ask };
+  };
+  const [here, there] = [echo(["python3", "-u", "-c", CLOCK_ECHO]), echo(argv)];
+  const deadline = setTimeout(() => [here, there].forEach(({ child }) => child.kill()), 60_000);
+  try {
+    // The first answer waits for the process to start and the connection to open.
+    await there.ask();
+    const exchanges = [];
+    for (let i = 0; i < count; i += 1) exchanges.push({ sent: await here.ask(), theirs: await there.ask(), received: await here.ask() });
+    return clockOffset(exchanges);
+  } finally {
+    clearTimeout(deadline);
+    for (const { child } of [here, there]) child.stdin.end();
+  }
 }
 
 /** When the sample at `index` was captured, and how far that can be off either way. */

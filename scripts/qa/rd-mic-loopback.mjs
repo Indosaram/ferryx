@@ -18,7 +18,6 @@
 //
 // The harness never grants the microphone and never changes a default device. It exits 2 with
 // {"error":"not_granted"} when the host owner has not allowed microphones.
-import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { watch } from "node:fs";
@@ -28,7 +27,7 @@ import { parseArgs } from "node:util";
 
 import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, chirpStarts, impairedAudio, percentile, readFloats, readWav, rms, roundTripUplinkMs, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
 import { netem } from "./rd-mic-netem.mjs";
-import { clockOffset, oneWay } from "./rd-mic-clock.mjs";
+import { measureOffset, oneWay } from "./rd-mic-clock.mjs";
 import { CLOCK_ECHO, LINUX_HOST_RECORD, LINUX_WAIT_MIC, STAMPER, clockWindows } from "./rd-mic-host.mjs";
 
 const { values: args } = parseArgs({
@@ -317,22 +316,7 @@ function hostShell() {
       };
     };
     /** Many timestamp exchanges with the host; null where it cannot answer them. */
-    const clock = async () => {
-      if (os !== "linux") return null;
-      const child = spawn(args.cli, ["exec", "--host", args.host, "--", "python3", "-u", "-c", CLOCK_ECHO], { stdio: ["pipe", "pipe", "inherit"] });
-      cleanups.push(async () => child.kill());
-      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-      const exchanges = [];
-      for (let i = 0; i < 300; i += 1) {
-        const sent = Number(process.hrtime.bigint());
-        child.stdin.write("\n");
-        const { value, done } = await bounded(lines.next(), "the host's clock to answer");
-        if (done) return null;
-        exchanges.push({ sent, theirs: Number(value), received: Number(process.hrtime.bigint()) });
-      }
-      child.stdin.end();
-      return clockOffset(exchanges);
-    };
+    const clock = async () => (os === "linux" ? measureOffset([args.cli, "exec", "--host", args.host, "--", "python3", "-u", "-c", CLOCK_ECHO]) : null);
     return { os, commands, start, fetch, exec, recordOnHost, clock };
   };
 }

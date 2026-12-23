@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 
-import { clockOffset, oneWay } from "./rd-mic-clock.mjs";
+import { clockOffset, measureOffset, oneWay } from "./rd-mic-clock.mjs";
+import { CLOCK_ECHO } from "./rd-mic-host.mjs";
 import { verdict } from "./rd-mic-signal.mjs";
 
 const MS = 1e6;
@@ -12,6 +13,13 @@ test("the offset is bounded by the tightest exchanges, however lopsided", () => 
 
   expect(measured.offset).toBe(999.5 * MS);
   expect(measured.half).toBe(1.5 * MS);
+});
+
+test("this side of an exchange is on the same clock as the stampers", async () => {
+  const measured = await measureOffset(["python3", "-u", "-c", CLOCK_ECHO], 50);
+
+  // One machine, one monotonic clock: whatever offset is found lies within its own bounds.
+  expect(Math.abs(measured.offset)).toBeLessThanOrEqual(measured.half + 1);
 });
 
 test("exchanges whose bounds cross give no offset", () => {
