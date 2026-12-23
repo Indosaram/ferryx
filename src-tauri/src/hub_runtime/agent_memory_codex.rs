@@ -28,9 +28,9 @@ use serde::{Deserialize, Serialize};
 
 use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
 use super::agent_memory_files::{
-    blocking, config_dir, create_dirs, file_id, listing_version, load, names_in, portable, portable_name,
-    read_text, real_dir, save, shareable, slot, swap, sweep, ExportOf, FileError, Folder, Item,
-    Known, SyncState,
+    blocking, config_dir, create_dirs, file_id, listing_version, load, names_in, portable,
+    portable_name, read_text, real_dir, save, shareable, slot, swap, sweep, ExportOf, FileError,
+    Folder, Item, Known, SyncState,
 };
 
 /// The one identity; which group's it is, the store says.
@@ -367,10 +367,7 @@ impl Files {
         let deleted = deleted.unwrap_or_else(|| {
             // They are offered again, but for those the owner removed before. The names stay: what
             // is still here is no memory of this machine.
-            state
-                .own
-                .notes
-                .retain(|_, note| note.removed && same_place);
+            state.own.notes.retain(|_, note| note.removed && same_place);
             BTreeSet::new()
         });
         // A peer's note the owner removed stays away.

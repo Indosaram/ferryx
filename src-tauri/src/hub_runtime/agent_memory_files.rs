@@ -174,11 +174,7 @@ pub(super) struct Folder {
 
 impl Folder {
     pub(super) fn at(path: &Path) -> Result<Self, PortError> {
-        let id = if real_dir(path)? {
-            file_id(path)
-        } else {
-            None
-        };
+        let id = if real_dir(path)? { file_id(path) } else { None };
         Ok(Self {
             path: path.to_owned(),
             id: id.unwrap_or_default(),
@@ -425,10 +421,7 @@ impl<X> SyncState<X> {
         if another || self.view.is_empty() {
             // Written anew it may be another memory under the old name.
             self.known.retain(|slot, known| {
-                same_folder
-                    && !known.deleted
-                    && known.file.is_some()
-                    && known.file == file_of(slot)
+                same_folder && !known.deleted && known.file.is_some() && known.file == file_of(slot)
             });
             self.beside.clear();
             self.merged.clear();

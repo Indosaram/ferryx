@@ -836,9 +836,8 @@ impl State {
             .map(|copy| copy.key.clone())
             .collect();
         self.settle(|copy| {
-            let line_ends = copy.kind == INDEX_KIND
-                && ended.contains(&copy.key)
-                && !open.contains(&copy.key);
+            let line_ends =
+                copy.kind == INDEX_KIND && ended.contains(&copy.key) && !open.contains(&copy.key);
             if line_ends && !remove_copy(dir, copy) {
                 tracing::debug!("the copy of a deleted memory's index line stays");
             }
@@ -881,7 +880,9 @@ fn apply_topic(
         true => read_text(&path)?,
         false => None,
     };
-    let here = found.as_deref().map(|text| topic_item(key, shared(text), None));
+    let here = found
+        .as_deref()
+        .map(|text| topic_item(key, shared(text), None));
     let holds = here.as_ref().map(|item| state.held(item));
     if row.deleted {
         return match (here, &holds) {
