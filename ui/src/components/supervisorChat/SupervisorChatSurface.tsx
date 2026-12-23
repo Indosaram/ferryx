@@ -694,7 +694,13 @@ export function SupervisorChatSurface({
       if (effectiveReadOnly) return;
       // A reply reads images only. A long pasted text arrives as a text file: it goes in the message.
       for (const file of files.filter(isPlainText)) {
-        void file.text().then((text) => handleDraftChange(draftRef.current ? `${draftRef.current}\n${text}` : text));
+        const reader = new FileReader();
+        reader.onerror = () => setAttachNote(`Couldn't read ${file.name}.`);
+        reader.onload = () => {
+          const text = String(reader.result);
+          handleDraftChange(draftRef.current ? `${draftRef.current}\n${text}` : text);
+        };
+        reader.readAsText(file);
       }
       const picked = files.filter(isImageFile);
       const fitting = picked.filter((file) => file.size <= MAX_TURN_IMAGE_BYTES);
