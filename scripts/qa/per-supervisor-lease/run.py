@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""Per-supervisor lease end to end: two bots on two machines, their chat tokens, opening one from
+the other's machine, memory sync inside a bot's group, and what happens when machines go away.
+
+    python3 scripts/qa/per-supervisor-lease/run.py --config scripts/qa/per-supervisor-lease/omarchy.json \\
+        --log <file> [--set hosts.omarchy.bin.cli=/path/ferryx-cli]... [--only step,step] [--keep]
+
+The config names the hosts (over ssh, or this computer), the binaries on each of them and which
+host plays which machine:
+
+    a  home group, hosts the bot `default`          c  home group, hosts no bot
+    b  work group, hosts the bot `work`             d  syncs with no group at first, joins home late
+    w  optional: a Windows machine of the home group with core.autocrlf=true
+
+omarchy.json plays all but w on one Linux host. three-hosts.json puts b on this Mac and w on Windows;
+set each BINARY with --set. A Mac or Windows daemon must be built with the feature local-split-qa:
+the port of its gateway is fixed otherwise, and the owner's daemon has it.
+
+Exit 0: every step held. 1: a step failed. 3: none failed and some did not run. Nothing of the
+hosts' owner is used: see agent.py for the isolation and rig.py for the relay and the account.
+"""
+import argparse
+import hashlib
+import json
+import re
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+
+from rig import Failed, NotRun, Rig, load_config, need  # noqa: E402
+
+KEY = "alpha-" + hashlib.sha256(b"github.com/psl-qa/alpha").hexdigest()[:8]
+WORK = "work"
+SYNC = 90
+# A file that is gone counts as deleted from the second look on.
+GONE = 240
+SLACK = {"a": ("xapp-psl-home", "xoxb-psl-home"), "b": ("xapp-psl-work", "xoxb-psl-work")}
+TELEGRAM = "7000000001:AAHpsl-qa-made-up-token-0000000000"
+
+
+def tag(token):
+    return hashlib.sha256(token.encode()).hexdigest()[:12]
+
+
+def slack_env(rig, who):
+    app, bot = SLACK[who]
+    return "SLACK_APP_TOKEN=%s\nSLACK_BOT_TOKEN=%s\nFERRYX_HUB_SLACK_API=http://127.0.0.1:%d\nFERRYX_HUB_SLACK_OWNER=UPSLOWNER\nSLACK_HOME_CHANNEL=CPSL%s\n" % (app, bot, rig.chat_port, who.upper())
+
+
+class Mhc:
+    """Notes of an mhc identity: Markdown files in its git repository, committed."""
+
+    name = "mhc"
+    root = "home/.omo/memory/agents/%s/repo" % KEY
+    folder = root + "/notes"
+
+    def seed(self, machine):
+        machine("write", path=self.folder + "/keep-%s-0.md" % machine.name, text=self.body("keep", "kept on %s 0" % machine.name))
+        machine.git(self.root, "init", "-q")
+        for index in range(1, 4):
+            machine.write(self.folder + "/keep-%s-%d.md" % (machine.name, index), self.body("keep", "kept on %s %d" % (machine.name, index)))
+        self.commit(machine, "seed")
+
+    def body(self, topic, text):
+        return "---\ndescription: %s\n---\n%s\n" % (topic, text)
+
+    def commit(self, machine, message):
+        machine.git(self.root, "add", "-A")
+        machine.git(self.root, "commit", "-q", "-m", message)
+
+    def put(self, machine, topic, text):
+        machine.write("%s/%s.md" % (self.folder, topic), self.body(topic, text))
+        self.commit(machine, "note " + topic)
+
+    def drop(self, machine, path):
+        machine("remove", path=path)
+        self.commit(machine, "forget")
+
+    def forget(self, machine, topic):
+        self.drop(machine, "%s/%s.md" % (self.folder, topic))
+
+    def copies(self, machine, topic):
+        return machine("glob", pattern="%s/%s*sync-conflict*" % (self.folder, topic))["paths"]
+
+
+class Claude(Mhc):
+    """Topics of Claude Code's auto memory and their lines in its index."""
+
+    name = "claude_code"
+
+    def __init__(self, machine):
+        checkout = machine.dir + "/home/code/alpha"
+        self.checkout = checkout
+        self.root = "home/.claude/projects/" + re.sub(r"[^A-Za-z0-9-]", "-", checkout)
+        self.folder = self.root + "/memory"
+
+    def seed(self, machine):
+        machine.write(self.root + "/00000000-0000-4000-8000-000000000001.jsonl", json.dumps({"type": "user", "cwd": self.checkout, "sessionId": "00000000-0000-4000-8000-000000000001"}) + "\n")
+        for index in range(4):
+            self.put(machine, "keep-%s-%d" % (machine.name, index), "kept on %s %d" % (machine.name, index))
+
+    def body(self, topic, text):
+        return "---\nname: %s\ndescription: %s\nmetadata:\n  type: project\n---\n%s\n" % (topic, topic, text)
+
+    def index(self, machine):
+        return machine.read(self.folder + "/MEMORY.md") or ""
+
+    def put(self, machine, topic, text):
+        machine.write("%s/%s.md" % (self.folder, topic), self.body(topic, text))
+        index = self.index(machine)
+        if "(%s.md)" % topic not in index:
+            machine.write(self.folder + "/MEMORY.md", index + "- [%s](%s.md) - %s\n" % (topic, topic, topic))
+
+    def drop(self, machine, path):
+        machine("remove", path=path)
+
+    def forget(self, machine, topic):
+        kept = [line for line in self.index(machine).splitlines() if "(%s.md)" % topic not in line]
+        machine.write(self.folder + "/MEMORY.md", "\n".join(kept) + "\n")
+        self.drop(machine, "%s/%s.md" % (self.folder, topic))
+
+
+class Codex(Mhc):
+    """Codex's ad-hoc notes: a peer's memory arrives as a note of its own name."""
+
+    name = "codex"
+    root = "home/.codex/memories"
+    folder = root + "/extensions/ad_hoc/notes"
+
+    def seed(self, machine):
+        machine.write(self.root + "/MEMORY.md", "# Memory\n")
+        for index in range(4):
+            self.put(machine, "keep-%s-%d" % (machine.name, index), "kept on %s %d" % (machine.name, index))
+
+    def body(self, topic, text):
+        return text + "\n"
+
+    def put(self, machine, topic, text):
+        machine.write("%s/2026-12-23T00-00-00-%s.md" % (self.folder, topic), self.body(topic, text))
+
+    def forget(self, machine, topic):
+        machine("remove", path="%s/2026-12-23T00-00-00-%s.md" % (self.folder, topic))
+
+    def commit(self, machine, message):
+        pass
+
+
+def harnesses(machine):
+    return {"mhc": Mhc(), "claude_code": Claude(machine), "codex": Codex()}
+
+
+def arrives(rig, machine, harness, text, what, timeout=SYNC):
+    done = machine.wait(harness.folder + "/*.md", text, timeout)
+    rig.measured("%s on %s" % (what, machine.name), "%s after %s s%s" % ("there" if done["ok"] else "NOT there", done["seconds"], " in " + done["path"].rsplit("/", 1)[1] if done["path"] else ""))
+    need(done["ok"], "%s did not arrive on %s within %d s; its sync says %s" % (what, machine.name, timeout, sync_line(machine)))
+    return done["path"]
+
+
+def leaves(rig, machine, harness, text, what, timeout=GONE):
+    done = machine.wait(harness.folder + "/*.md", text, timeout, absent=True)
+    rig.measured("%s on %s" % (what, machine.name), "%s after %s s" % ("gone" if done["ok"] else "STILL there", done["seconds"]))
+    need(done["ok"], "%s is still on %s after %d s (%s); its sync says %s" % (what, machine.name, timeout, done["path"], sync_line(machine)))
+
+
+def sync_line(machine):
+    memory = machine.memory()
+    status = memory.get("status") or {}
+    return json.dumps({"harnesses": [one for one in status.get("harnesses", []) if one.get("enabled") or one["harness"] in ("mhc", "claude_code", "codex")], "holderOffline": status.get("holderOffline"), "storeError": status.get("storeError"), "peers": memory.get("peers"), "agentMemory": memory.get("agentMemory")})[:1400]
+
+
+def syncing(machine):
+    """The harnesses whose memory this machine's hub says it syncs."""
+    status = (machine.memory().get("status") or {}).get("harnesses", [])
+    return {one["harness"] for one in status if one["enabled"] and one["identities"]}
+
+
+def three_sync(rig, machine):
+    try:
+        rig.until("three harnesses sync on %s" % machine.name, lambda: syncing(machine) >= {"mhc", "claude_code", "codex"}, 90)
+    except Failed as late:
+        raise Failed("%s; %s" % (late, sync_line(machine)))
+
+
+def conflicts(machine, harness):
+    return sum(one["conflicts"] for one in machine.memory().get("agentMemory", []) if one["harness"] == harness.name)
+
+
+def role(machine):
+    hub = (machine.snapshot().get("snapshot") or {}).get("hub") or {}
+    return hub.get("role"), hub.get("running")
+
+
+def projects(snapshot):
+    snapshot = snapshot.get("result") or snapshot
+    return [one["name"] for one in ((snapshot.get("snapshot") or {}).get("supervisor") or {}).get("projects", [])]
+
+
+def setup_project(machine, name, checkout="alpha"):
+    machine.git("home", "init", "-q", "code/" + checkout)
+    return machine.cli("supervisor", "setup", "--owner", "psl", "--project", name, "--repo-identity", "github.com/psl-qa/" + name.lower(), "--host", "local", "--git-common-dir", "%s/home/code/%s/.git" % (machine.dir, checkout), "--json")
+
+
+def holder(machine, bot):
+    held = machine.bot(bot)["holder"]
+    return held and held["machineId"]
+
+
+def slack_ready(machine):
+    slack = machine.cli("hub", "status", ok=False).get("slack") or {}
+    return slack if slack.get("connected") else None
+
+
+def steps(rig):
+    step = rig.step
+
+    @step("binaries", "the hosts answer and the test binaries are there")
+    def _(rig):
+        rig.connect_hosts()
+        for host in rig.hosts.values():
+            files = {name: path for name, path in host.bin.items() if name not in ("ui_dist", "playwright", "chromium")}
+            sums = host("sha256", paths=sorted(set(files.values())))
+            rig.measured("binaries on %s" % host.name, {name: "%s %s" % (sums[path][:16], path) for name, path in files.items()})
+            rig.measured("ferryx on %s" % host.name, host("exec", argv=[host.bin["cli"], "--version"])["out"].strip())
+            host("clean", wait=300)
+            room = host("room")
+            rig.measured("memory of %s" % host.name, room)
+            if room["short"]:
+                raise NotRun("%s is short of memory, and more load could end the owner's processes: %s" % (host.name, room["short"]))
+            host("fresh")
+            taken = host("free-ports", ports=[rig.relay_port, rig.chat_port])["taken"]
+            need(not taken, "ports %s of %s are in use" % (taken, host.name))
+        for name in "abcd":
+            rig.machine(name)
+
+    @step("baseline", "the owner's daemons and memory are written down first", ["binaries"])
+    def _(rig):
+        for host in rig.hosts.values():
+            rig.facts["baseline " + host.name] = seen = host("baseline", wait=300)
+            rig.measured("daemons on %s" % host.name, seen["daemons"])
+            rig.measured("memory of the owner on %s" % host.name, "%d mhc stores, %d Claude Code and Codex folders" % (len(seen["memory"]["stores"]), len(seen["memory"]["folders"])))
+
+    @step("relay", "a relay of its own with a new store that knows bots", ["baseline"])
+    def _(rig):
+        rig.measured("fake chat server", rig.start_chat())
+        rig.measured("relay", rig.start_relay())
+        rig.open_tunnels()
+        rig.until("relay healthy", rig.healthy, 30)
+
+    @step("enroll", "every machine signs in once and keeps its session", ["relay"])
+    def _(rig):
+        for machine in rig.machines.values():
+            made = machine("prepare")
+            machine.dir = made["dir"]
+            limit = 103 if machine.host.config.get("os") == "darwin" else 107
+            need(machine.host.windows or max(made["sockets"]) <= limit, "the root of %s is too long for its sockets: %s" % (machine.name, made["sockets"]))
+            rig.sign_in(machine)
+            saved = machine("glob", pattern="account/**")["paths"] + machine("glob", pattern="data/**/*account*")["paths"]
+            rig.measured("%s keeps" % machine.name, saved)
+        tables = rig.relay_host("sql", path="relay/account/account-store.sqlite3", query="select name from sqlite_master where name like 'supervisor%' order by name")["rows"]
+        rig.measured("supervisor tables of the relay", [row[0] for row in tables])
+        need(["supervisor_hosting"] in tables, "the relay's store has no supervisor_hosting")
+
+    @step("start", "the daemons start with made-up agent homes and no session in their environment", ["enroll"])
+    def _(rig):
+        for name, machine in rig.machines.items():
+            machine.git("home", "init", "-q", "code/alpha")
+            machine.git("home/code/alpha", "remote", "add", "origin", "https://github.com/psl-qa/alpha.git")
+            for harness in harnesses(machine).values():
+                harness.seed(machine)
+            if name in "ab":
+                home = "home/.ferryx/hub/env" if name == "a" else "home/.ferryx/hubs/%s/env" % WORK
+                machine.write(home, slack_env(rig, name), private=True)
+            if name != "a":
+                # What `bots unhost` and `sync-group none` leave behind.
+                machine.write("home/.ferryx/supervisors.json", json.dumps({"hostedBot": None, "memorySyncGroup": None}))
+        for machine in rig.machines.values():
+            machine.start()
+            listed, _ = rig.until("%s has its relay" % machine.name, lambda: (lambda bots: None if bots.get("registryError") else bots)(machine.bots()), 60)
+            machine.id = listed["machineId"]
+            rig.measured("%s is" % machine.name, {"machineId": machine.id, "hostedBot": listed["hostedBot"], "memorySyncGroup": listed["memorySyncGroup"]})
+            names = machine("environ")["names"]
+            need(names is None or not [one for one in names if "TOKEN" in one], "a token is in the environment of %s" % machine.name)
+        need(len({machine.id for machine in rig.machines.values()}) == len(rig.machines), "two machines have one identity")
+
+    @step("host", "`default` runs on a and `work` runs on b, at the same time", ["start"])
+    def _(rig):
+        a, b = rig.machine("a"), rig.machine("b")
+        a.cli("hub", "start")
+        made = a.cli("supervisor", "bots", "create", WORK, "--json")
+        need(made["bot"]["supervisorId"] == WORK, "the new bot is %s" % made["bot"])
+        rig.measured("b hosts work", b.cli("supervisor", "bots", "host", WORK, "--json"))
+        for machine, bot in ((a, "default"), (b, WORK)):
+            rig.until("%s holds %s and its hub runs" % (machine.name, bot), lambda: holder(machine, bot) == machine.id and role(machine) == ("holder", True), 60)
+        need(role(a) == ("holder", True), "a gave up: %s" % (role(a),))
+        rig.measured("bots as a lists them", a.bots()["bots"])
+        setup_project(a, "PSLHOME")
+        setup_project(b, "PSLWORK")
+
+    @step("chat", "each bot connects with its own Slack token and hears only its own chat", ["host"])
+    def _(rig):
+        a, b = rig.machine("a"), rig.machine("b")
+        for machine in (a, b):
+            rig.until("Slack of %s" % machine.name, lambda: slack_ready(machine), 60)
+        event = {"type": "event_callback", "event_id": "EvPSL", "team_id": "TPSL", "event": {"type": "message", "channel": "CPSLB", "channel_type": "channel", "user": "USTRANGER", "text": "PSLCHAT hello", "ts": "1798000000.000100", "event_ts": "1798000000.000100"}}
+        _, sent = rig.http("POST", "/_qa/inject", {"token": tag(SLACK["b"][0]), "payload": event}, port=rig.chat_port)
+        need(sent["sent"] == 1, "work has %s sockets" % sent["sent"])
+        acks = lambda: [line["token"] for line in rig.chat_log() if line["kind"] == "socket-ack" and line["body"].get("envelope_id") == sent["envelope_id"]]
+        rig.until("the event is acknowledged", acks, 30)
+        need(acks() == [tag(SLACK["b"][0])], "acknowledged by %s" % acks())
+        used = {line["token"] for line in rig.chat_log() if line["kind"] == "slack"}
+        need(used == {tag(token) for pair in SLACK.values() for token in pair}, "tokens used: %s" % used)
+
+    @step("token-telegram", "a Telegram token of one bot is refused for the other", ["host"])
+    def _(rig):
+        a, b = rig.machine("a"), rig.machine("b")
+        a.cli("hub", "telegram", "set-token", stdin=TELEGRAM)
+        refused = b.cli("hub", "telegram", "set-token", stdin=TELEGRAM, ok=False)
+        rig.measured("b is told", refused["_err"])
+        need(refused["_rc"] != 0 and "CHAT_TOKEN_IN_USE" in refused["_err"], "the reuse was not refused: %s" % refused)
+        need(not b("glob", pattern="home/.ferryx/hubs/%s/secrets/telegram*" % WORK)["paths"], "the refused token was stored")
+        a.cli("hub", "telegram", "set-owner", "1000")
+        a.cli("hub", "stop")
+        a.cli("hub", "start")
+        tried = lambda: [line for line in rig.chat_log() if line["kind"] == "connect" and line["host"].startswith("api.telegram.org")]
+        rig.until("the connector tries Telegram and is held at the test network", tried, 60)
+
+    @step("token-slack", "a Slack token of one bot stays off on the other", ["chat"])
+    def _(rig):
+        b = rig.machine("b")
+        opened = lambda who: len([line for line in rig.chat_log() if line["kind"] == "socket-open" and line["token"] == tag(SLACK[who][0])])
+        before = opened("a")
+        b.stop()
+        b.write("home/.ferryx/hubs/%s/env" % WORK, slack_env(rig, "a"), private=True)
+        b.start()
+        try:
+            def refused():
+                status = json.dumps(b.cli("hub", "status", ok=False))
+                return status if "CHAT_TOKEN_IN_USE" in status else None
+
+            said, _ = rig.until("b says the token is in use", refused, 90)
+            at = said.index("CHAT_TOKEN_IN_USE")
+            rig.measured("hub status of b", said[max(0, at - 60) : at + 240])
+            need(opened("a") == before, "b opened a socket with the token of default")
+        finally:
+            b.stop()
+            b.write("home/.ferryx/hubs/%s/env" % WORK, slack_env(rig, "b"), private=True)
+            b.start()
+        rig.until("Slack of b with its own token again", lambda: slack_ready(b), 90)
+
+    @step("open-cli", "`work` is opened from a with --bot work and answered by b", ["host"])
+    def _(rig):
+        a, b = rig.machine("a"), rig.machine("b")
+
+        def seen():
+            answer = a.snapshot(WORK)
+            return answer if "PSLWORK" in projects(answer) else None
+
+        away, _ = rig.until("a reads work", seen, 60)
+        hub = away["result"]["snapshot"]["hub"]
+        rig.measured("work as a sees it", {"projects": projects(away), "holder": hub["holderMachineId"], "pairing": hub.get("holderPairing")})
+        need(hub["holderMachineId"] == b.id, "answered by %s" % hub["holderMachineId"])
+        need(projects(a.snapshot()) == ["PSLHOME"], "the own bot of a shows %s" % projects(a.snapshot()))
+        shown = a.cli("supervisor", "goal", "show", "no-such-lane", "--bot", WORK, "--json", ok=False)
+        rig.measured("goal show --bot work from a", shown)
+        need(shown.get("code") == "NOT_FOUND", "work did not answer the goal command: %s" % shown)
+        refused = a.cli("hub", "telegram", "set-token", "--bot", WORK, stdin=TELEGRAM, ok=False)
+        rig.measured("a machine-owned command for work on a", refused["_err"] or refused)
+        need(refused["_rc"] != 0, "a took a command only b may take")
+        engine = a.cli("supervisor", "engine", "status", "--bot", WORK, "--json", ok=False)
+        rig.measured("engine status --bot work from a", engine)
+        need(engine.get("ok") or engine.get("code") not in ("SUPERVISOR_NOT_HOSTED", "SUPERVISOR_HOLDER_UNREACHABLE"), "the engine of work was not reached: %s" % engine)
+
+    @step("work-home", "the hub of `work` finds the home directory as the hub of `default` does", ["host"])
+    def _(rig):
+        found = {name: rig.machine(name)("log", pattern="neither HOME nor USERPROFILE|HOME is not set", last=3)["lines"] for name in "ab"}
+        rig.measured("complaints about the home directory", found)
+        need(not any(found.values()), "a hub does not know its home: %s" % json.dumps(found)[:600])
+
+    @step("lease-warning", "no supervisor claims that a machine of this very build cannot share the lease", ["host"])
+    def _(rig):
+        found = {name: ((rig.machine(name).snapshot().get("snapshot") or {}).get("hub") or {}).get("machinesWithoutLease") for name in "ab"}
+        rig.measured("machinesWithoutLease", found)
+        need(not any(found.values()), "all machines run one build that has the lease, yet the owner is told to update: %s" % json.dumps(found))
+
+    @step("switch", "the owner turns agent control on where the daemon has not yet done it", ["chat"])
+    def _(rig):
+        machines = [rig.machine(name) for name in "abcd"]
+        switched = lambda: {one.name: one.ask({"type": "agentControlSettingsGet"})["settings"]["enabled"] for one in machines}
+        before = switched()
+        rig.measured("agent control before the owner touched it", before)
+        # Signing in is the consent (reconcile_and_open_account_machines). A machine that misses it
+        # refuses the panel to the web client; the owner turns it on in Settings, as here.
+        for one in machines:
+            one.ask({"type": "agentControlSettingsSet", "enabled": True})
+        rig.measured("after the owner turned it on", switched())
+        need(all(switched().values()), "the switch does not hold")
+        rig.measured("closed until the next pass of the daemon, up to 10 minutes", [name for name, on in before.items() if not on])
+
+    @step("open-web", "the web client opens `default` and `work` at desktop and phone width", ["open-cli"])
+    def _(rig):
+        browse(rig, "live", {"default": "Runs on", WORK: "Runs on"})
+
+    @step("sync-ready", "mhc, Claude Code and Codex sync on every home machine", ["host"])
+    def _(rig):
+        rig.machine("c").cli("supervisor", "bots", "sync-group", "default", "--json")
+        rig.measured("what c, which hosts no bot, tells of its sync", {"group": rig.machine("c").bots()["memorySyncGroup"], "snapshot": rig.machine("c").snapshot().get("message", "answered")})
+        # Only the hub of a bot reports its sync; of c the arriving notes are the proof.
+        a, c = rig.machine("a"), rig.machine("c")
+        three_sync(rig, a)
+        for harness in harnesses(c).values():
+            arrives(rig, c, harness, "kept on a 0", "%s: what a had before" % harness.name, 120)
+        for harness in harnesses(a).values():
+            arrives(rig, a, harness, "kept on c 0", "%s: what c had before" % harness.name, 120)
+
+    @step("work-sync", "mhc, Claude Code and Codex sync on the machine of `work` too", ["host"])
+    def _(rig):
+        b = rig.machine("b")
+        three_sync(rig, b)
+        # A status can be of before the bot was chosen; a note that is taken in proves it.
+        stored = lambda: {one["harness"]: one["memories"] for one in b.memory().get("agentMemory", [])}
+        before = stored()
+        for name, harness in harnesses(b).items():
+            harness.put(b, "work-only", "PSLWORK note taken in by %s" % name)
+        try:
+            rig.until("work took one more note of each", lambda: all(stored().get(name, 0) > before.get(name, 0) for name in harnesses(b)), SYNC, every=3)
+        except Failed as late:
+            raise Failed("%s; before %s, now %s; %s" % (late, before, stored(), sync_line(b)))
+
+    @step("notes", "a note of a reaches c, a note of c reaches a, and none reaches work", ["sync-ready"])
+    def _(rig):
+        for source, target in (("a", "c"), ("c", "a")):
+            one, other = rig.machine(source), rig.machine(target)
+            for name, harness in harnesses(one).items():
+                harness.put(one, "from-%s" % source, "PSLHOME note of %s in %s" % (source, name))
+            for name in harnesses(one):
+                arrives(rig, other, harnesses(other)[name], "PSLHOME note of %s in %s" % (source, name), "%s: note of %s" % (name, source))
+        b = rig.machine("b")
+        for name, harness in harnesses(b).items():
+            harness.put(b, "from-b", "PSLWORK note of b in %s" % name)
+
+        def stored():
+            return {one["harness"]: one["memories"] for one in b.memory().get("agentMemory", [])}
+
+        rig.until("work took its own notes into its own store", lambda: all(stored().get(name, 0) >= 5 for name in syncing(b)), 120)
+        rig.measured("memories of work", stored())
+        for source in "ac":
+            need(not b("marker", marker="PSLHOME note")["files"], "a home note is on b")
+            need(not rig.machine(source)("marker", marker="PSLWORK note")["files"], "a work note is on %s" % source)
+
+    @step("fact", "a fact told on a is recalled on c, and forgotten there when a forgets it", ["sync-ready"])
+    def _(rig):
+        a, b, c = (rig.machine(name) for name in "abc")
+        fact = "PSLHOME fact: the owner keeps the spare key under the third stone"
+        told = a.mhc("memory", "remember", fact, cwd="home/code/alpha")
+        recall = lambda machine: machine.mhc("memory", "search", "where is the spare key", cwd="home/code/alpha")
+        try:
+            rig.until("c recalls the fact", lambda: fact in recall(c), SYNC, every=3)
+        except Failed as late:
+            raise Failed("%s; a said %r; %s" % (late, told.strip(), sync_line(c)))
+        need(fact not in recall(b) and not b("marker", marker="PSLHOME fact")["files"], "the fact reached work")
+        a.mhc("memory", "forget", told.split("memory ")[1].split()[0], cwd="home/code/alpha")
+        rig.until("c no longer recalls it", lambda: fact not in recall(c), SYNC, every=3)
+        need(fact not in recall(a), "a still recalls it")
+
+    @step("none", "a machine of no group stays by itself", ["notes"])
+    def _(rig):
+        d = rig.machine("d")
+        listed = d.bots()
+        need(listed["hostedBot"] is None and listed["memorySyncGroup"] is None, "d belongs to %s" % listed["memorySyncGroup"])
+        for name, harness in harnesses(d).items():
+            harness.put(d, "only-d", "PSLNONE note of d in %s" % name)
+        found = {"home on d": d("marker", marker="PSLHOME note")["files"], "work on d": d("marker", marker="PSLWORK note")["files"]}
+        found.update({"d on " + other: rig.machine(other)("marker", marker="PSLNONE")["files"] for other in "abc"})
+        rig.measured("what crossed", found)
+        need(not any(found.values()), "notes crossed: %s" % found)
+
+    @step("delete", "a deletion on a reaches c and stays", ["notes"])
+    def _(rig):
+        a, c = rig.machine("a"), rig.machine("c")
+        for name, harness in harnesses(a).items():
+            harness.forget(a, "from-a")
+        for name in harnesses(a):
+            leaves(rig, c, harnesses(c)[name], "PSLHOME note of a in %s" % name, "%s: the deleted note" % name)
+        # An exchange that went through after the deletion is what would bring it back.
+        for name, harness in harnesses(c).items():
+            harness.put(c, "after-delete", "PSLHOME after the deletion in %s" % name)
+            arrives(rig, a, harnesses(a)[name], "PSLHOME after the deletion in %s" % name, "%s: a later note" % name)
+            for machine in (a, c):
+                back = machine.wait(harnesses(machine)[name].folder + "/*.md", "PSLHOME note of a in %s" % name, 0)
+                need(not back["ok"], "%s: the deleted note is back on %s" % (name, machine.name))
+
+    @step("conflict", "one note edited on two machines: copies, a notice, and removing the copy settles it", ["delete"])
+    def _(rig):
+        a, c = rig.machine("a"), rig.machine("c")
+        for name in ("mhc", "claude_code"):
+            of_a, of_c = harnesses(a)[name], harnesses(c)[name]
+            of_a.put(a, "both", "PSLHOME both start with this")
+            arrives(rig, c, of_c, "PSLHOME both start with this", "%s: the note both edit" % name)
+            with c.offline() as how:
+                of_a.put(a, "both", "PSLHOME both as a wants it")
+                of_c.put(c, "both", "PSLHOME both as c wants it")
+            rig.measured("%s: both edited while" % name, how)
+            settle(rig, name, "both", ("PSLHOME both as a wants it", "PSLHOME both as c wants it"), (a, c))
+
+    @step("late-join", "a machine that joins late gets what lives and nothing that was deleted", ["conflict", "none"])
+    def _(rig):
+        a, c, d = (rig.machine(name) for name in "acd")
+        for name, harness in harnesses(a).items():
+            harness.put(a, "shared", "PSLHOME the same text on both before they met")
+            harness.put(a, "racing", "PSLHOME deleted while a peer first meets us")
+            arrives(rig, c, harnesses(c)[name], "PSLHOME the same text on both", "%s: shared" % name)
+            arrives(rig, c, harnesses(c)[name], "PSLHOME deleted while a peer", "%s: racing" % name)
+            harnesses(d)[name].put(d, "shared", "PSLHOME the same text on both before they met")
+            if name != "codex":
+                harness.put(a, "differs", "PSLHOME differs as two machines had it")
+                arrives(rig, c, harnesses(c)[name], "PSLHOME differs as two", "%s: differs" % name)
+                harnesses(d)[name].put(d, "differs", "PSLHOME differs as d alone had it")
+                harnesses(d)[name].put(d, "racing", "PSLHOME deleted while a peer first meets us")
+        d.cli("supervisor", "bots", "sync-group", "default", "--json")
+        for harness in harnesses(a).values():
+            harness.forget(a, "racing")
+        for name in harnesses(d):
+            arrives(rig, d, harnesses(d)[name], "PSLHOME after the deletion in %s" % name, "%s: a living note" % name, 150)
+            for machine in (a, c, d):
+                back = machine.wait(harnesses(machine)[name].folder + "/*.md", "PSLHOME note of a in %s" % name, 0)
+                need(not back["ok"], "%s: a note deleted before d joined is back on %s" % (name, machine.name))
+
+    @step("first-exchange-delete", "a deletion made during a first exchange holds, at the latest when repeated", ["late-join"])
+    def _(rig):
+        a, c, d = (rig.machine(name) for name in "acd")
+        text = "PSLHOME deleted while a peer first meets us"
+        for name, harness in harnesses(a).items():
+            settled_everywhere(rig, name, (a, c, d))
+            back = {machine.name: machine.wait(harnesses(machine)[name].folder + "/*.md", text, 0)["path"] for machine in (a, c, d)}
+            rig.measured("%s: after the first deletion" % name, back)
+            if back["a"]:
+                a("remove", path=back["a"]) if name == "codex" else harness.forget(a, "racing")
+            elif back["d"]:
+                harnesses(d)[name].forget(d, "racing")
+            for machine in (a, c, d):
+                leaves(rig, machine, harnesses(machine)[name], text, "%s: the note, after deleting it %s" % (name, "again" if back["a"] or back["d"] else "once"))
+            settled_everywhere(rig, name, (a, c, d))
+            for machine in (a, c, d):
+                need(not machine.wait(harnesses(machine)[name].folder + "/*.md", text, 0)["ok"], "%s: it came back on %s after the second deletion" % (name, machine.name))
+
+    @step("same-text-delete", "a text two machines had before they met is deleted by the one that wrote it first", ["late-join"])
+    def _(rig):
+        a, c, d = (rig.machine(name) for name in "acd")
+        text = "PSLHOME the same text on both"
+        for name, harness in harnesses(a).items():
+            harness.forget(a, "shared")
+            if name == "codex":
+                # Every Codex note belongs to the machine that wrote it: d keeps its own, and c shows
+                # one of the two until both are deleted.
+                settled_everywhere(rig, name, (a, c, d))
+                kept = {machine.name: machine.wait(harnesses(machine)[name].folder + "/*.md", text, 0)["path"] for machine in (a, c, d)}
+                rig.measured("codex: after a deleted its note", kept)
+                need(kept["d"], "codex: the own note of d is gone")
+                harnesses(d)[name].forget(d, "shared")
+            leaves(rig, c, harnesses(c)[name], text, "%s: the shared text" % name)
+            leaves(rig, d, harnesses(d)[name], text, "%s: the shared text" % name)
+            settled_everywhere(rig, name, (a, c, d))
+            need(not a.wait(harness.folder + "/*.md", text, 0)["ok"], "%s: it came back on a" % name)
+
+    @step("late-conflict", "a text two machines had and another on the third: what the owner sees, and that it settles", ["late-join"])
+    def _(rig):
+        a, c, d = (rig.machine(name) for name in "acd")
+        for name in ("mhc", "claude_code"):
+            settle(rig, name, "differs", ("PSLHOME differs as two machines had it", "PSLHOME differs as d alone had it"), (a, c, d))
+
+    @step("windows", "the same notes with core.autocrlf=true on Windows", ["notes"])
+    def _(rig):
+        w, a = rig.machine("w"), rig.machine("a")
+        w.cli("supervisor", "bots", "sync-group", "default", "--json")
+        for name, harness in harnesses(a).items():
+            harness.put(a, "to-windows", "PSLHOME to Windows in %s" % name)
+            arrives(rig, w, harnesses(w)[name], "PSLHOME to Windows in %s" % name, "%s: note of a" % name, 150)
+            harnesses(w)[name].put(w, "from-windows", "PSLHOME line one\nPSLHOME from Windows in %s" % name)
+            path = arrives(rig, a, harness, "PSLHOME from Windows in %s" % name, "%s: note of w" % name)
+            need("\r" not in a.read(path), "%s: line endings of Windows reached a" % name)
+            need(not a("glob", pattern=harness.folder + "/*sync-conflict*")["paths"], "%s: line endings made a conflict" % name)
+
+    @step("work-down", "with b killed, `work` is unreachable and `default` goes on", ["open-cli", "chat"])
+    def _(rig):
+        a, b = rig.machine("a"), rig.machine("b")
+        b.stop(kill=True)
+        try:
+            def refused():
+                answer = a.ask({"type": "supervisorBots", "request": {"action": "forward", "supervisorId": WORK, "request": {"type": "supervisorSnapshot", "supervisorId": WORK}}})
+                # Until its lease runs out, the last read of work is answered with the error beside it.
+                view = ((((answer.get("result") or {}).get("snapshot") or {}).get("hub") or {}).get("holderView") or {}).get("error")
+                return answer if answer["type"] == "error" else view
+
+            said, _ = rig.until("a is told that work is not reachable", refused, 200)
+            rig.measured("answer", said)
+            shown = a.cli("supervisor", "goal", "show", "no-such-lane", "--bot", WORK, "--json", ok=False)
+            rig.measured("goal show --bot work", shown)
+            need(shown["_rc"] != 0 and shown.get("code") != "NOT_FOUND", "work still answers")
+            need(role(a) == ("holder", True), "default stopped too: %s" % (role(a),))
+            need(slack_ready(a), "the chat of default stopped too")
+            setup_project(a, "PSLALONE", "alone")
+            rig.until("the lease of work ran out", lambda: holder(a, WORK) is None, 200)
+            rig.measured("work as a lists it", a.bot(WORK))
+            browse(rig, "work-down", {"default": "Runs on", WORK: "not running"})
+        finally:
+            b.start()
+        rig.until("work is back on b", lambda: holder(a, WORK) == b.id and role(b) == ("holder", True), 200)
+        rig.until("a reads work again", lambda: "PSLWORK" in projects(a.snapshot(WORK)), 90)
+
+    @step("takeover-killed", "c is killed while it takes `default` over, and still ends with all of it", ["sync-ready"])
+    def _(rig):
+        a, c = rig.machine("a"), rig.machine("c")
+        killed = {}
+
+        def killer():
+            killed.update(c("kill-when", globs=["home/.ferryx/hub/hub.sqlite.incoming*", "home/.ferryx/hub/hub.sqlite.pre-move-*", "home/.ferryx/hub/hub.sqlite.staged*"], timeout=100))
+
+        watcher = threading.Thread(target=killer)
+        watcher.start()
+        try:
+            rig.until("the killer watches c", lambda: c("glob", pattern="tmp/watching")["paths"], 20)
+            moved = a.cli("supervisor", "bots", "move", "default", "--to", c.id, "--json", ok=False)
+        finally:
+            watcher.join()
+        rig.measured("the move answered", moved)
+        rig.measured("c was killed at", killed)
+        if not killed.get("killed"):
+            raise NotRun("the takeover was over before c could be killed")
+        rig.measured("hub files of c after the kill", c("glob", pattern="home/.ferryx/hub/hub.sqlite*")["paths"])
+        rig.measured("default as a lists it", a.bot("default"))
+        c.start()
+        rig.until("c holds default and runs it", lambda: holder(c, "default") == c.id and role(c) == ("holder", True), 200)
+        need(set(projects(c.snapshot())) >= {"PSLHOME"}, "c lost state: %s" % projects(c.snapshot()))
+        need(role(a)[0] != "holder", "a and c both hold default")
+        rig.measured("projects on c", projects(c.snapshot()))
+
+    @step("unhost-offline", "c gives `default` up without its relay, and a takes it with the last change", ["takeover-killed"])
+    def _(rig):
+        a, c = rig.machine("a"), rig.machine("c")
+        if not c.spec["namespaces"]:
+            raise NotRun("the host of c cannot cut the network of one machine")
+        with c.offline():
+            setup_project(c, "PSLLAST")
+            left = c.cli("supervisor", "bots", "unhost", "--json")
+            rig.measured("c is told", left)
+            need(left["hostedBot"] is None, "c still hosts %s" % left["hostedBot"])
+            need((left.get("handover") or {}).get("code") in ("HANDOVER_PENDING", "HANDOVER_FAILED"), "the owner is not told that the relay does not know yet: %s" % left)
+        rig.until("the relay learned that c hosts no bot", lambda: c.id not in a.bot("default")["hostedBy"] and holder(a, "default") != c.id, 200)
+        rig.measured("a hosts default", a.cli("supervisor", "bots", "host", "default", "--json"))
+        rig.until("a holds default and runs it", lambda: holder(a, "default") == a.id and role(a) == ("holder", True), 200)
+        rig.measured("projects on a", projects(a.snapshot()))
+        need("PSLLAST" in projects(a.snapshot()), "the change c made last is lost: %s" % projects(a.snapshot()))
+
+    @step("crossing", "after all of it nothing of home is on work and nothing of work is at home", ["notes"])
+    def _(rig):
+        found = {"home on b": rig.machine("b")("marker", marker="PSLHOME")["files"]}
+        for name in "acdw":
+            if name in rig.machines:
+                found["work on " + name] = rig.machine(name)("marker", marker="PSLWORK")["files"]
+        rig.measured("found", found)
+        need(not any(found.values()), "memory crossed the groups: %s" % found)
+
+    @step("kept", "every machine still has all it had at the start", ["sync-ready"])
+    def _(rig):
+        for machine in rig.machines.values():
+            for name, harness in harnesses(machine).items():
+                for index in range(4):
+                    have = machine.wait(harness.folder + "/*.md", "kept on %s %d" % (machine.name, index), 0)
+                    need(have["ok"], "%s lost its %s note %d" % (machine.name, name, index))
+
+
+def settled_everywhere(rig, name, machines):
+    """An exchange in both directions after now: a new note of the first is on all, and back."""
+    first, *others = machines
+    mark = "PSLHOME round %d" % time.time_ns()
+    harnesses(first)[name].put(first, "round", mark)
+    for other in others:
+        arrives(rig, other, harnesses(other)[name], mark, "%s: a round" % name)
+        answer = mark + " answered by " + other.name
+        harnesses(other)[name].put(other, "round-" + other.name, answer)
+        arrives(rig, first, harnesses(first)[name], answer, "%s: a round" % name)
+
+
+def settle(rig, name, topic, texts, machines):
+    """Copies and a notice first; then the owner removes the copies and one text is left."""
+    own = {machine.name: harnesses(machine)[name] for machine in machines}
+
+    def view():
+        seen = {}
+        for machine in machines:
+            harness = own[machine.name]
+            head = machine.read("%s/%s.md" % (harness.folder, topic)) or ""
+            copies = harness.copies(machine, topic)
+            seen[machine.name] = {"head": next((text for text in texts if text in head), head[-120:]), "copies": {path.rsplit("/", 1)[1]: next((text for text in texts if text in (machine.read(path) or "")), "?") for path in copies}}
+        return seen
+
+    def agreed(seen):
+        return not any(one["copies"] for one in seen.values()) and len({one["head"] for one in seen.values()}) == 1
+
+    rig.until("%s: a copy beside the note" % name, lambda: any(one["copies"] for one in view().values()), SYNC, every=3)
+    settled_everywhere(rig, name, machines)
+    seen = view()
+    rig.measured("%s: what the owner sees" % name, seen)
+    need(all(set(texts) <= {one["head"], *one["copies"].values()} for one in seen.values() if one["copies"]), "%s: a text is lost: %s" % (name, seen))
+    counted = {machine.name: conflicts(machine, own[machine.name]) for machine in machines}
+    rig.measured("%s: conflicts the snapshot reports" % name, counted)
+    need(any(counted.values()), "%s: no notice of the conflict" % name)
+    for turn in range(1, 4):
+        copies = [(machine, path) for machine in machines for path in own[machine.name].copies(machine, topic)]
+        if not copies:
+            break
+        # As an owner does it: every copy on the first machine that shows one.
+        machine = copies[0][0]
+        for path in [path for where, path in copies if where is machine]:
+            own[machine.name].drop(machine, path)
+            rig.measured("%s: removed by hand, turn %d" % (name, turn), "%s on %s" % (path.rsplit("/", 1)[1], machine.name))
+        # A removal counts from the second look on (one a minute), and the peers hear of it after that.
+        # Removing the copy of another machine before that would settle it twice, differently.
+        try:
+            rig.until("%s: every machine has one text and no copy" % name, lambda: agreed(view()), GONE, every=5)
+            break
+        except Failed as late:
+            rig.measured("%s: turn %d did not settle it" % (name, turn), str(late))
+    settled_everywhere(rig, name, machines)
+    seen = view()
+    rig.measured("%s: after removing the copies" % name, seen)
+    need(agreed(seen), "%s: it is not settled: %s" % (name, seen))
+    counted = {machine.name: conflicts(machine, own[machine.name]) for machine in machines}
+    need(not any(counted.values()), "%s: conflicts are still reported: %s" % (name, counted))
+
+
+def browse(rig, label, places):
+    host = rig.relay_host
+    for need_ in ("playwright", "chromium"):
+        if need_ not in host.bin:
+            raise NotRun("no %s is configured on %s" % (need_, host.name))
+    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "link": rig.browser_link(), "origin": rig.origin, "out": host.root, "tag": label, "bots": places}
+    done = host("exec", argv=["bun", host.root + "/browser.ts", json.dumps(ask)], timeout=400, wait=460)
+    for line in done["out"].splitlines():
+        rig.measured("browser", line)
+    rig.measured("screenshots", "%s:%s/%s-*.png" % (host.name, host.root, label))
+    need(done["rc"] == 0, "the browser check failed: %s" % (done["err"].strip()[-400:] or "see its lines"))
+
+
+def finish(rig):
+    """The owner's things once more, then everything this run started ends."""
+    for host in rig.hosts.values():
+        before = rig.facts.get("baseline " + host.name)
+        if before:
+            after = host("unharmed", before=before, marker="PSLHOME", wait=600)
+            rig.measured("%s after the run" % host.name, after)
+            need(not after["lost"] and not after["harm"] and not after["crossed"], "%s: %s" % (host.name, after))
+            work = host("unharmed", before=before, marker="PSLWORK", wait=600)
+            need(not work["crossed"], "%s: %s" % (host.name, work))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="changes one value of the config, for example hosts.omarchy.bin.cli=/path")
+    parser.add_argument("--log", required=True)
+    parser.add_argument("--only", help="run these steps only, by name; the others are reported as not run")
+    parser.add_argument("--keep", action="store_true", help="leave the machines running for a look; the next run stops them")
+    args = parser.parse_args()
+    rig = Rig(load_config(args.config, args.set), args.log)
+    rig.say("RUN %s of %s" % (rig.run, " ".join(sys.argv[1:])))
+    steps(rig)
+    rig.step("unharmed", "the owner's daemons run on and his memory lost and gained nothing", ["baseline"])(finish)
+    try:
+        rig.run_steps(set(args.only.split(",")) if args.only else None)
+    finally:
+        if args.keep:
+            rig.say("the machines are left running (--keep)")
+            for tunnel in rig.tunnels:
+                tunnel.terminate()
+        else:
+            rig.clean()
+    sys.exit(rig.verdict())
+
+
+if __name__ == "__main__":
+    main()
