@@ -204,34 +204,142 @@ export function envelopeMatch(sent, received) {
   return best;
 }
 
-/** Longest stretch of 5 ms windows far below the typical level, between the first and last sound. */
-export function longestGapMs(samples) {
+/** The signal at 8 kHz: plenty for finding where one copy of it lies in another. */
+const DECIMATE = 6;
+const coarse = (samples) =>
+  Float32Array.from({ length: Math.floor(samples.length / DECIMATE) }, (_, i) => {
+    let sum = 0;
+    for (let j = 0; j < DECIMATE; j += 1) sum += samples[i * DECIMATE + j];
+    return sum / DECIMATE;
+  });
+
+const COARSE_RATE = RATE / DECIMATE;
+const WINDOW = COARSE_RATE / 5;
+const HOP = COARSE_RATE / 10;
+// Below this the window's copy was not found: it was lost, silenced or never sent.
+const MATCH = 0.5;
+
+/** The offset in [from, to] at which `window` of `sent` best matches `received`, or null. */
+function offsetOf(sent, received, at, from, to) {
+  let template = 0;
+  for (let i = 0; i < WINDOW; i += 1) template += sent[at + i] ** 2;
+  if (Math.sqrt(template / WINDOW) < 1e-3) return null;
+  let best = null;
+  let score = MATCH;
+  for (let offset = from; offset <= to; offset += 1) {
+    const start = at + offset;
+    if (start < 0 || start + WINDOW > received.length) continue;
+    let dot = 0;
+    for (let i = 0; i < WINDOW; i += 1) dot += sent[at + i] * received[start + i];
+    if (dot <= 0) continue;
+    let energy = 0;
+    for (let i = 0; i < WINDOW; i += 1) energy += received[start + i] ** 2;
+    const match = dot / Math.sqrt(template * energy || 1);
+    if (match > score) [best, score] = [offset, match];
+  }
+  return best;
+}
+
+/**
+ * Where each 200 ms of `sent` turns up in `received`, every 100 ms. `offset` is in samples at
+ * 48 kHz and includes whatever the two recordings started apart, so only changes of it are a
+ * latency; it is null where the audio did not arrive.
+ */
+export function offsetTrack(sent, received) {
+  const [from, to] = [coarse(sent), coarse(received)];
+  let near = null;
+  // The first windows also find how far apart the two recordings started (up to 10 s).
+  for (let at = 0; near === null && at + WINDOW <= from.length; at += HOP) near = offsetOf(from, to, at, -COARSE_RATE / 2, 10 * COARSE_RATE);
+  const track = [];
+  for (let at = 0; at + WINDOW <= from.length; at += HOP) {
+    const offset = near === null ? null : offsetOf(from, to, at, near - COARSE_RATE / 2, near + (3 * COARSE_RATE) / 2);
+    track.push({ at: at * DECIMATE, end: (at + WINDOW) * DECIMATE, offset: offset === null ? null : offset * DECIMATE, sounding: rms(from, at, at + WINDOW) >= 1e-3 });
+  }
+  return track;
+}
+
+/**
+ * The longest silence, in ms, the listener got while `sent` was sounding, the two aligned by the
+ * typical offset. Silence at the start, at the end and throughout counts like any other.
+ */
+export function gapMs(sent, received) {
   const step = RATE / 200;
-  const levels = [];
-  for (let at = 0; at + step <= samples.length; at += step) levels.push(rms(samples, at, at + step));
-  const typical = percentile(levels.filter((level) => level > 1e-4), 0.5);
-  if (typical === null) return null;
-  const loud = levels.map((level) => level > typical / 10);
-  // Skip the onset and tail of the recording: neither is a gap in the stream.
-  const first = loud.indexOf(true) + 40;
-  const last = loud.lastIndexOf(true) - 40;
+  const levels = (samples) => Array.from({ length: Math.floor(samples.length / step) }, (_, i) => rms(samples, i * step, (i + 1) * step));
+  const said = levels(sent).map((level) => level > 1e-3);
+  const [first, last] = [said.indexOf(true), said.lastIndexOf(true)];
+  if (first < 0) return null;
+  const offsets = offsetTrack(sent, received).flatMap(({ offset }) => (offset === null ? [] : [offset]));
+  if (offsets.length === 0) return (last - first + 1) * 5;
+  const shift = Math.round(percentile(offsets, 0.5) / step);
+  const heard = levels(received);
+  const typical = percentile(heard.filter((level) => level > 1e-4), 0.5);
+  if (typical === null) return (last - first + 1) * 5;
   let longest = 0;
   let run = 0;
-  for (let i = first; i <= last; i += 1) {
-    run = loud[i] ? 0 : run + 1;
+  // Two windows are left off each end: the alignment is only that exact.
+  for (let i = first + 2; i <= last - 2; i += 1) {
+    run = said[i] && !((heard[i + shift] ?? 0) > typical / 10) ? run + 1 : 0;
     longest = Math.max(longest, run);
   }
   return longest * 5;
 }
 
+const BUFFERED_LIMIT_MS = 60;
+
+/**
+ * How long after a jitter spike the latency is really back: the end of the first 200 ms window
+ * from which, to the end of the recording, the audio arrives with the jitter buffer (its depth
+ * before the spike plus the latency still added) under 60 ms. `spikeStart` and `spikeEnd` are
+ * sample positions in `sent`. Null when that never happens or cannot be told.
+ */
+export function recovery(sent, received, { spikeStart, spikeEnd, bufferedMs }) {
+  const track = offsetTrack(sent, received).filter(({ sounding }) => sounding);
+  const before = track.filter(({ end, offset }) => end <= spikeStart && offset !== null);
+  const unmeasured = { recovery_ms: null, added_latency_ms: null };
+  if (before.length < 5 || !Number.isFinite(bufferedMs)) return unmeasured;
+  const base = percentile(before.map(({ offset }) => offset), 0.5);
+  const added = ({ offset }) => (offset === null ? null : ((offset - base) * 1000) / RATE);
+  const hit = track.filter(({ end }) => end > spikeStart);
+  const worst = Math.max(...hit.map((window) => added(window) ?? Number.POSITIVE_INFINITY));
+  // A spike that neither delayed nor cut the audio did not happen, and nothing recovered from it.
+  if (!(worst >= 50)) return unmeasured;
+  const back = (window) => added(window) !== null && bufferedMs + added(window) < BUFFERED_LIMIT_MS;
+  const after = track.filter(({ end }) => end > spikeEnd);
+  let first = after.length;
+  while (first > 0 && back(after[first - 1])) first -= 1;
+  // Three windows at least: one lucky window at the very end shows nothing.
+  return {
+    recovery_ms: after.length - first >= 3 ? Math.round(((after[first].end - spikeEnd) * 1000) / RATE) : null,
+    added_latency_ms: Number.isFinite(worst) ? Math.round(worst) : null,
+  };
+}
+
+/**
+ * The uplink from a round trip, when the two ends share no clock: what the round trip took, less
+ * the downlink the product reports and the delay of the harness's own loopback on the host.
+ * Without that delay the figure is only an upper bound.
+ */
+export function roundTripUplinkMs(roundTripMs, downstreamMs, hostLoopbackMs) {
+  if (!Number.isFinite(downstreamMs)) return [];
+  return roundTripMs.map((ms) => ms - downstreamMs - (hostLoopbackMs ?? 0));
+}
+
 const TARGET_MS = { p50: 40, p95: 70 };
 const SPEECH_MAX_DROP_DB = 10;
+const IMPAIRED_LIMITS_MS = { gap_ms_max: 30, recovery_ms: 2000 };
 // The share of sent chirps that must arrive: on a clean link, and through netem loss.
 const MIN_ARRIVED_PERCENT = { clean: 95, impaired: 90 };
 
 /** Why a run fails, from what its passes measured. The latency target binds the direct path only. */
-export function verdict({ passes, speech, directPath, p50, p95 }) {
+export function verdict({ passes, speech, directPath, p50, p95, impaired }) {
   const failures = [];
+  // Present only when the impaired pass was asked for: then both figures must exist and hold.
+  if (impaired) {
+    for (const [name, limit] of Object.entries(IMPAIRED_LIMITS_MS)) {
+      if (!Number.isFinite(impaired[name])) failures.push(`impaired: ${name} was not measured`);
+      else if (impaired[name] > limit) failures.push(`impaired: ${name} ${impaired[name]} is over ${limit}`);
+    }
+  }
   for (const { name, count, arrived, fault, holes } of passes) {
     if (fault) failures.push(`${name}: testbed fault, ${fault}`);
     const percent = MIN_ARRIVED_PERCENT[name === "impaired" ? "impaired" : "clean"];

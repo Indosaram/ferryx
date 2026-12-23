@@ -5,9 +5,14 @@
 //   bun scripts/qa/rd-mic-loopback.mjs --host <paired-host-id> --json out.json
 //     [--ferryx <ferryx binary>] [--cli <ferryx-cli binary>]
 //     [--same-graph]        the host is a test instance on this PipeWire graph: measure its
-//                           "Ferryx Microphone" directly on the recorder's clock
-//     [--netem-dev <dev>]   run the impaired pass with tc netem on this interface (only one
-//                           the caller created)
+//                           "Ferryx Microphone" directly on the recorder's clock. Without it
+//                           the ends share no clock and the uplink comes from the round trip,
+//                           less the downlink the product reports and the host loopback's delay
+//                           (measured on a Linux host; elsewhere the figure is an upper bound)
+//     [--netem-dev <dev>]   run the impaired pass with tc netem on this interface of this
+//                           machine, the one that carries traffic to the host. Needs tc and root
+//                           or passwordless sudo here, and nothing extra on the host. An
+//                           interface that already has a root qdisc of its own is refused
 //
 // The harness never grants the microphone and never changes a default device. It exits 2 with
 // {"error":"not_granted"} when the host owner has not allowed microphones.
@@ -18,7 +23,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, longestGapMs, percentile, readFloats, readWav, rms, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
+import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, gapMs, percentile, readFloats, readWav, recovery, rms, roundTripUplinkMs, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
+import { netem } from "./rd-mic-netem.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -41,7 +47,8 @@ const CHIRPS = Number(args.chirps);
 const IMPAIRED_CHIRPS = 30;
 const STEP_TIMEOUT_MS = 30_000;
 const SPEECH = "The quick brown fox jumps over the lazy dog. Please confirm that you can hear me clearly. One, two, three, four, five.";
-const NETEM = ["netem", "loss", "5%", "delay", "15ms", "30ms"];
+const NETEM = ["loss", "5%", "delay", "15ms", "30ms"];
+const SPIKE = ["delay", "200ms", "100ms"];
 const cleanups = [];
 const log = (message) => console.error(`[rd-mic] ${message}`);
 const round = (value) => (value === null || value === undefined ? null : Math.round(value * 10) / 10);
@@ -186,13 +193,33 @@ async function record(work, name, sources) {
     }),
     `recorder ${name}'s first samples`,
   );
-  return async () => {
+  const frames = async () => Math.floor((await stat(file)).size / (4 * sources.length));
+  const stop = async () => {
     child.kill("SIGINT");
     await bounded(exited, `recorder ${name} to stop`);
     // The recordings stay beside the report: a pass is judged from them.
     await copyFile(file, path.join(path.dirname(args.json), `${name}.f32`));
     return readFloats(await readFile(file), sources.length);
   };
+  /** Resolves with the recording's position, in samples, once it has reached `seconds`. */
+  stop.reaches = async (seconds) => {
+    let watcher;
+    try {
+      return await bounded(
+        new Promise((resolve, reject) => {
+          const check = () => frames().then((at) => at >= seconds * 48_000 && resolve(at), reject);
+          watcher = watch(file, check);
+          check();
+        }),
+        `recorder ${name} to reach ${seconds} s`,
+        (seconds + 30) * 1000,
+      );
+    } finally {
+      watcher?.close();
+    }
+  };
+  stop.position = frames;
+  return stop;
 }
 
 async function play(work, name, samples, sink = "rdmic_in") {
@@ -200,6 +227,27 @@ async function play(work, name, samples, sink = "rdmic_in") {
   await writeFile(file, wav(samples));
   await run("pw-play", ["--target", sink, file]);
 }
+
+/**
+ * The host's two channels in one pw-record, linked by port: `--target` can name only one source.
+ * It reports once samples are on disk and ends with the connection that runs it.
+ */
+const LINUX_HOST_RECORD = [
+  'pw-record --raw --target 0 --rate 48000 --channels 2 --format f32 -P "{ node.name=rdmic_hostrec }" "$1" &',
+  "recorder=$!",
+  'trap "kill $recorder 2>/dev/null" EXIT INT TERM HUP',
+  'link() { out=$(pw-link -o | grep -m1 "$1") && in=$(pw-link -i | grep "^rdmic_hostrec:" | sed -n "$2p") && [ -n "$in" ] && pw-link "$out" "$in"; }',
+  'bounded() { end=$(($(date +%s) + 20)); until "$@" 2>/dev/null; do [ "$(date +%s)" -lt "$end" ] && kill -0 $recorder || exit 3; done; }',
+  // The host loopback has to be playing before anything said can be timed through it.
+  'looping() { pw-link -l | grep -q pw-loopback; }',
+  "bounded looping",
+  'bounded link "^ferryx_mic:" 1',
+  'bounded link "^$(pactl get-default-sink):monitor_" 2',
+  'grown() { [ "$(stat -c %s "$1")" -gt 16384 ]; }',
+  'bounded grown "$1"',
+  "echo RD_HOST_RECORDING",
+  "wait $recorder",
+].join("\n");
 
 /** Commands on the host, through the paired connection. */
 function hostShell() {
@@ -244,7 +292,41 @@ function hostShell() {
         : ["sh", "-c", `base64 < '${file}' && rm '${file}'`];
       return Buffer.from((await exec(encode)).replace(/\s+/g, ""), "base64");
     };
-    return { os, commands, start, fetch, exec };
+    /**
+     * Records on the host until `stop()`: the Ferryx microphone and, on Linux, the output it is
+     * looped back to, side by side on the host's clock. Resolves once samples are on disk.
+     */
+    const recordOnHost = async (name) => {
+      const file = `rdmic-${name}-${process.pid}.${os === "linux" ? "raw" : "wav"}`;
+      const argv = os === "linux" ? ["sh", "-c", LINUX_HOST_RECORD, "sh", file] : [...commands.record(file), "-progress", "pipe:1"];
+      const child = spawn(args.cli, ["exec", "--host", args.host, "-n", "--", ...argv], { stdio: ["ignore", "pipe", "inherit"] });
+      const exited = new Promise((resolve) => child.on("close", resolve));
+      const halt = async () => {
+        if (child.exitCode === null) child.kill("SIGINT");
+        await bounded(exited, `the host recorder ${name} to stop`);
+      };
+      cleanups.push(halt);
+      await bounded(
+        new Promise((resolve, reject) => {
+          let said = "";
+          child.stdout.on("data", (chunk) => {
+            said += chunk;
+            if (/RD_HOST_RECORDING|out_time/.test(said)) resolve();
+          });
+          exited.then((code) => reject(new Error(`the host recorder ${name} exited ${code}`)));
+        }),
+        `the host recorder ${name}'s first samples`,
+      );
+      return async () => {
+        await halt();
+        const bytes = await fetch(file);
+        await writeFile(path.join(path.dirname(args.json), `host-${name}${path.extname(file)}`), bytes);
+        if (os !== "linux") return { microphone: readWav(bytes)[0], looped: null };
+        const [microphone, looped] = readFloats(bytes, 2);
+        return { microphone, looped };
+      };
+    };
+    return { os, commands, start, fetch, exec, recordOnHost };
   };
 }
 
@@ -296,17 +378,6 @@ function startViewer(env) {
   };
 }
 
-async function netem(device, rule) {
-  const tc = (...argv) => run(process.getuid() === 0 ? "tc" : "sudo", [...(process.getuid() === 0 ? [] : ["-n", "tc"]), ...argv]);
-  await tc("qdisc", "replace", "dev", device, "root", ...rule);
-  let applied = true;
-  return async () => {
-    if (!applied) return;
-    applied = false;
-    await tc("qdisc", "del", "dev", device, "root");
-  };
-}
-
 async function main() {
   const work = await mkdtemp(path.join(process.env.TMPDIR ?? tmpdir(), "rdmic-"));
   cleanups.push(() => rm(work, { recursive: true, force: true }));
@@ -323,6 +394,8 @@ async function main() {
     await graphReaches("Ferryx Microphone", async () => (await ports("-o")).some((port) => micPort.test(port)));
   }
   const viewerPorts = [/^rdmic_mic:capture_/, /^rdmic_out:monitor_FL/];
+  // The testbed's host loopback plays into this sink: its delay is read off the same recording.
+  const hostSink = args["same-graph"] ? (await host.exec(["pactl", "get-default-sink"])).trim() : null;
   // The testbed's own share: the same input through one plain PipeWire virtual source, no Ferryx.
   if (args["same-graph"]) {
     const bypass = spawn("pw-loopback", ["--capture-props={ node.name=rdmic_bypass_in node.target=rdmic_mic node.dont-fallback=true }",
@@ -330,7 +403,7 @@ async function main() {
     cleanups.push(async () => bypass.kill("SIGINT"));
     await graphReaches("the bypass source", async () => (await ports("-o")).some((port) => /^rdmic_bypass:/.test(port)));
   }
-  const sources = args["same-graph"] ? [...viewerPorts, micPort, /^rdmic_bypass:/] : viewerPorts;
+  const sources = args["same-graph"] ? [...viewerPorts, micPort, /^rdmic_bypass:/, new RegExp(`^${hostSink}:monitor_FL`)] : viewerPorts;
 
   // A later pass that fails must not cost the measurements before it.
   const failures = [];
@@ -348,6 +421,7 @@ async function main() {
 
   // Latency pass: chirps go in, come back through the host, and are timed on one clock.
   const chirpPass = async (name, count) => {
+    const stopHost = args["same-graph"] ? null : await host.recordOnHost(name);
     const stop = await record(work, name, sources);
     if (name === "latency") {
       log(`links:\n${await run("pw-link", ["-l"])}`);
@@ -358,8 +432,9 @@ async function main() {
     const until = Date.now();
     const channels = await stop();
     log(`${name} levels dB: ${channels.map((samples) => db(rms(samples)).toFixed(1)).join(" ")}`);
-    const [sent, returned, direct, bypass] = channels;
-    return { name, count, from, until, sent, returned, direct, bypass };
+    const [sent, returned, direct, bypass, looped] = channels;
+    const onHost = stopHost ? await stopHost() : { microphone: direct, looped };
+    return { name, count, from, until, sent, returned, direct, bypass, onHost };
   };
   const stopLoopback = host.start(host.commands.loopback);
   if (args["same-graph"]) {
@@ -406,27 +481,43 @@ async function main() {
     return db(coupledLevel / Math.max(rms(residual, skip), 1e-6));
   });
 
+  /** Plays `stimulus` into the microphone and returns what was sent and what the host got. */
+  const hear = async (name, stimulus, during) => {
+    const stopHost = args["same-graph"] ? null : await host.recordOnHost(name);
+    const stop = await record(work, name, sources);
+    const playing = play(work, name, stimulus);
+    const marks = during ? await during(stop) : null;
+    await playing;
+    // The listener's tail: silence after the last word, so what arrives late is still recorded.
+    await play(work, `${name}-tail`, new Float32Array(2 * 48_000));
+    const channels = await stop();
+    const onHost = stopHost ? await stopHost() : { microphone: channels[2] };
+    return { sent: channels[0], received: onHost.microphone, marks };
+  };
+  const hostLoopback = args["netem-dev"] ? host.start(host.commands.loopback) : null;
   const lossy = !args["netem-dev"] ? null : await pass("impaired", async () => {
-    if (!args["same-graph"]) throw new Error("the impaired pass records the host microphone and needs --same-graph");
-    const clear = await netem(args["netem-dev"], NETEM);
-    cleanups.push(clear);
+    const link = netem(args["netem-dev"]);
+    cleanups.push(link.clear);
+    await link.apply(NETEM);
     const chirps = await chirpPass("impaired", IMPAIRED_CHIRPS);
-    const stopImpaired = await record(work, "impaired-gaps", sources);
-    await play(work, "babble", babble(20));
-    const [, , heard] = await stopImpaired();
-    // A one second jitter spike; recovery is timed from its end.
-    const clearSpike = await netem(args["netem-dev"], ["netem", "delay", "200ms", "100ms"]);
-    cleanups.push(clearSpike);
-    await play(work, "spike", babble(1));
-    await clearSpike();
-    const spikeEnd = Date.now();
-    await play(work, "after-spike", babble(6));
-    return { chirps, gapMs: longestGapMs(heard), spikeEnd };
+    const loss = await hear("impaired-gaps", babble(20));
+    // A one second jitter spike four seconds into the audio; recovery is timed from its end.
+    const spike = await hear("impaired-spike", babble(14), async (recorder) => {
+      await recorder.reaches(5);
+      const spikeStart = await recorder.position();
+      await link.apply(SPIKE);
+      await recorder.reaches(spikeStart / 48_000 + 1);
+      await link.apply(NETEM);
+      return { spikeStart, spikeEnd: await recorder.position(), at: Date.now() };
+    });
+    await link.clear();
+    return { chirps, loss, spike };
   });
+  if (hostLoopback) await hostLoopback();
 
   const report = await viewer.finish();
   /** What one chirp pass measured, next to what the host reported meanwhile. */
-  const measure = ({ name, count, from, until, sent, returned, direct, bypass }) => {
+  const measure = ({ name, count, from, until, sent, returned, direct, bypass, onHost }) => {
     const during = (samples) => samples.filter(([at]) => at >= from && at <= until);
     const median = (values) => percentile(values, 0.5);
     const stats = during(report.mic.latency);
@@ -435,10 +526,13 @@ async function main() {
     const captureMs = report.mic.captureLatencyUs / 1000;
     const roundTrip = delaysMs(sent, returned, count);
     const downstreamMs = (median(during(report.mic.downlink).map(([, us]) => us)) ?? Number.NaN) / 1000;
-    const derived = roundTrip.map((ms) => ms - downstreamMs);
+    // The harness's own loopback on the host: not part of anything a user hears.
+    const loopbackMs = onHost.looped ? median(delaysMs(onHost.microphone, onHost.looped, count)) : null;
+    const derived = roundTripUplinkMs(roundTrip, downstreamMs, loopbackMs);
     const uplink = args["same-graph"] ? delaysMs(sent, direct, count) : derived;
     const p50 = median(uplink);
     const agreement = statsMs === null || p50 === null ? null : statsMs - p50;
+    // On the host's own recording the chirps are located from the sent ones only on a shared clock.
     const holes = args["same-graph"] ? chirpHoles(sent, direct, count) : null;
     checks.push({ name, count, arrived: uplink.length, fault: sentFault(sent, count), holes });
     const edge = Math.min(10, Math.floor(uplink.length / 2));
@@ -465,21 +559,28 @@ async function main() {
       round_trip: { chirps: roundTrip.length, p50: round(median(roundTrip)), p95: round(percentile(roundTrip, 0.95)) },
       downstream_ms: round(downstreamMs),
       derived_uplink_ms: round(median(derived)),
+      host_loopback_ms: round(loopbackMs),
+      // Round trip against the overlay: what the harness can check where no clock is shared.
+      round_trip_delta_ms: statsMs === null || !derived.length ? null : round(statsMs - median(derived)),
       snr_db: round(chirpSnrDb(args["same-graph"] ? direct : returned, count)),
     };
   };
   let impaired = null;
-  if (lossy) {
-    const settled = report.mic.latency.find(([at, , buffered]) => at >= lossy.spikeEnd && buffered < 60);
-    impaired = {
-      ...measure(lossy.chirps),
-      gap_ms_max: lossy.gapMs,
-      recovery_ms: settled ? settled[0] - lossy.spikeEnd : null,
-    };
+  if (args["netem-dev"]) {
+    impaired = { gap_ms_max: null, recovery_ms: null };
+    if (lossy) {
+      const { loss, spike } = lossy;
+      const buffered = report.mic.latency.filter(([at]) => at < spike.marks.at - 1000).map(([, , ms]) => ms).slice(-5);
+      impaired = {
+        ...measure(lossy.chirps),
+        gap_ms_max: gapMs(loss.sent, loss.received),
+        ...recovery(spike.sent, spike.received, { ...spike.marks, bufferedMs: percentile(buffered, 0.5) }),
+      };
+    }
   }
   const measured = measure(clean);
   const { p50, p95 } = measured.uplink_latency_ms;
-  const judged = verdict({ passes: checks, speech: speechLevels, directPath: report.directPath, p50, p95 });
+  const judged = verdict({ passes: checks, speech: speechLevels, directPath: report.directPath, p50, p95, impaired });
   const { target } = judged;
   failures.push(...judged.failures);
   log(`latency target: ${target ? (target.met ? "MET" : "MISSED") : "not applied to this path"} (p50 ${p50}, p95 ${p95})`);
@@ -489,7 +590,8 @@ async function main() {
     .map(([at, us, buffered]) => [at - clean.from, round(us / 1000), buffered]);
   return {
     host_os: host.os,
-    method: args["same-graph"] ? "direct-recording" : "round-trip-minus-downstream",
+    method: args["same-graph"] ? "direct-recording"
+      : measured.host_loopback_ms === null ? "round-trip-upper-bound" : "round-trip-minus-downstream-and-loopback",
     // Signalling and the TCP stream stay on `signalling_route`; microphone datagrams leave it
     // once the media has moved to a direct UDP path.
     signalling_route: report.route,

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { RATE, chirpStarts, chirpTrain, sentFault, verdict } from "./rd-mic-signal.mjs";
+import { RATE, babble, chirpStarts, chirpTrain, gapMs, recovery, roundTripUplinkMs, sentFault, verdict } from "./rd-mic-signal.mjs";
 
 test("a click as the recording opens does not hide the chirps", () => {
   const signal = chirpTrain(5);
@@ -81,4 +81,68 @@ test("a silent hole fails a clean pass but not the netem pass", () => {
   const holed = { ...clean, holes: { holes: 2, chirps: 2 } };
   expect(judge({ passes: [holed] })).toHaveLength(1);
   expect(judge({ passes: [clean, { ...holed, name: "impaired" }] })).toEqual([]);
+});
+
+/** `sent` as heard `delay(t)` seconds late, t being when each sample was said; `lost` is silent. */
+function heard(sent, delay, lost = () => false) {
+  const out = new Float32Array(sent.length + 2 * RATE);
+  for (let i = 0; i < sent.length; i += 1) {
+    const at = i + Math.round(delay(i / RATE) * RATE);
+    if (at < out.length && !lost(i / RATE)) out[at] = sent[i];
+  }
+  return out;
+}
+
+const said = babble(10);
+const late = () => 0.05;
+
+test("a dropout in the middle is measured", () => {
+  expect(gapMs(said, heard(said, late, (t) => t >= 4 && t < 4.5))).toBeGreaterThanOrEqual(480);
+  expect(gapMs(said, heard(said, late))).toBeLessThanOrEqual(5);
+});
+
+test("audio that stops and never returns is a gap to the end", () => {
+  expect(gapMs(said, heard(said, late, (t) => t >= 3))).toBeGreaterThan(6900);
+});
+
+test("no audio at all is a gap as long as what was said", () => {
+  expect(gapMs(said, new Float32Array(said.length))).toBeGreaterThan(9900);
+});
+
+// The spike runs from 3 s to 4 s; the buffer held 20 ms before it.
+const spike = { spikeStart: 3 * RATE, spikeEnd: 4 * RATE, bufferedMs: 20 };
+const spiked = (backAt) => (t) => (t >= 3 && t < backAt ? 0.25 : 0.05);
+
+test.each([
+  [4.6, 600],
+  [6.5, 2500],
+])("recovery is when the added latency is gone, to a tenth of a second (%s s)", (backAt, expected) => {
+  const measured = recovery(said, heard(said, spiked(backAt)), spike);
+
+  expect(Math.abs(measured.recovery_ms - expected)).toBeLessThanOrEqual(200);
+  expect(Math.abs(measured.added_latency_ms - 200)).toBeLessThanOrEqual(10);
+});
+
+test.each([
+  ["the audio dies in the spike", heard(said, late, (t) => t >= 3)],
+  ["the latency never comes down", heard(said, spiked(20))],
+  ["the spike never touched the audio", heard(said, late)],
+  ["nothing was heard", new Float32Array(said.length)],
+])("no recovery is claimed when %s", (_, received) => {
+  expect(recovery(said, received, spike).recovery_ms).toBeNull();
+});
+
+test.each([
+  ["a long gap", { gap_ms_max: 35, recovery_ms: 500 }],
+  ["a slow recovery", { gap_ms_max: 10, recovery_ms: 2100 }],
+  ["an unmeasured gap", { gap_ms_max: null, recovery_ms: 500 }],
+  ["an unmeasured recovery", { gap_ms_max: 10, recovery_ms: null }],
+])("the impaired pass fails the run on %s", (_, impaired) => {
+  expect(judge({ impaired })).toHaveLength(1);
+  expect(judge({ impaired: { gap_ms_max: 30, recovery_ms: 2000 } })).toEqual([]);
+});
+
+test("the host loopback's own delay is not part of the uplink", () => {
+  expect(roundTripUplinkMs([140, 150], 60, 22)).toEqual([58, 68]);
+  expect(roundTripUplinkMs([140], Number.NaN, 22)).toEqual([]);
 });
