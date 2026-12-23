@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
 use super::agent_memory_files::{
     blocking, config_dir, create_dirs, listing_version, load, names_in, portable, portable_name,
-    read_text, real_dir, save, shareable, slot, swap, sweep, Beside, ExportOf, FileError, Item, Known,
-    SyncState, CONFLICT_MARK,
+    read_text, real_dir, save, shareable, slot, swap, sweep, Beside, ExportOf, FileError, Item,
+    Known, SyncState, CONFLICT_MARK,
 };
 use super::agent_memory_project::repository;
 
