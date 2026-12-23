@@ -2024,6 +2024,7 @@ function WorkspaceApp({
   const [pendingAgentAutoResume, setPendingAgentAutoResume] = useState<{
     workspaceId: string;
     state: WorkspaceState;
+    stateBeforeRestore: WorkspaceState;
   } | null>(null);
   const lastRestoredSessionsRef = useRef<Record<string, TerminalSession>>({});
   const { settings: generalSettings } = useGeneralSettings();
@@ -2879,6 +2880,7 @@ function WorkspaceApp({
 
   const restoreWorkspaceAndReconnect = useCallback(
     (restoredState: WorkspaceState) => {
+      const stateBeforeRestore = stateRef.current;
       lastRestoredSessionsRef.current = restoredState.sessions;
       restoreWorkspace(restoredState);
 
@@ -2931,6 +2933,7 @@ function WorkspaceApp({
         setPendingAgentAutoResume({
           workspaceId: activeProjectRef.current.workspaceId,
           state: restoredState,
+          stateBeforeRestore,
         });
       }
     },
@@ -3879,10 +3882,12 @@ function WorkspaceApp({
     activeAutoResumeCancelRef.current = scheduleAgentAutoResume({
       workspaceId: activeProject.workspaceId,
       state: pending.state,
-      getState: () =>
-        (stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId) === activeProject.workspaceId
-          ? stateRef.current
-          : null,
+      getState: () => {
+        if ((stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId) !== activeProject.workspaceId) {
+          return null;
+        }
+        return stateRef.current === pending.stateBeforeRestore ? pending.state : stateRef.current;
+      },
       recoveredFromHmr,
       // An agent conversation is always resumed: the restore policy only decides when plain
       // shells start, since a pane left on "Session disconnected" has to be reopened by hand.
@@ -3935,6 +3940,7 @@ function WorkspaceApp({
     };
 
     const stopParkedRemoteRecovery = startParkedRemoteRecovery({
+      projects: projectsRef.current,
       listProjects: () => projectsRef.current,
       isMounted,
       getState: stateOf,
