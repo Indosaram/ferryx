@@ -810,31 +810,36 @@ pub(super) async fn live_lease(
 
 /// Account machines the relay has not seen speak `supervisorLeaseV1` (they run a daemon that
 /// predates the lease and would run a supervisor of their own). Only when the relay counts
-/// more account machines than lease-capable ones: the paired machine hosts it did not list are
-/// named by label, and any shortfall the paired hosts cannot name is counted. Empty without a
-/// relay answer carrying the list.
+/// more account machines than ones that speak it, whichever bot they run: the paired machine hosts
+/// it did not list are named by label, and any shortfall the paired hosts cannot name is counted.
+/// An unlisted paired host that is offline runs nothing now and is left out of both. Empty without
+/// a relay answer carrying that list: an older relay's per-bot list says nothing about a machine
+/// that runs another bot, so it is not compared.
 pub(super) fn machines_without_lease(
     peers: Option<&crate::daemon::supervisor_lease_client::LeasePeers>,
     hosts: &[crate::paired_host::inventory::HostView],
 ) -> Vec<String> {
     use crate::paired_host::inventory::GrantScope;
-    let Some(peers) = peers else {
+    let Some((peers, speaking)) = peers.and_then(|peers| Some((peers, peers.speaking.as_ref()?)))
+    else {
         return Vec::new();
     };
     let total = peers
         .account_machine_count
         .map_or(0, |count| count as usize);
-    let missing = total.saturating_sub(peers.capable.len());
+    let mut seen = std::collections::BTreeSet::new();
+    let (online, offline): (Vec<_>, Vec<_>) = hosts
+        .iter()
+        .filter(|host| host.grant_scope == GrantScope::Machine)
+        .filter(|host| !speaking.contains(&host.machine_id))
+        .filter(|host| seen.insert(host.machine_id.clone()))
+        .partition(|host| host.online);
+    let missing = total.saturating_sub(speaking.len() + offline.len());
     if missing == 0 {
         return Vec::new();
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let mut names: Vec<String> = hosts
-        .iter()
-        .filter(|host| host.grant_scope == GrantScope::Machine)
-        .filter(|host| host.online)
-        .filter(|host| !peers.capable.contains(&host.machine_id))
-        .filter(|host| seen.insert(host.machine_id.clone()))
+    let mut names: Vec<String> = online
+        .into_iter()
         .map(|host| {
             if host.display_label.is_empty() {
                 host.machine_id.clone()

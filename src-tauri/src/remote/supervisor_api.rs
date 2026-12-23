@@ -1348,10 +1348,14 @@ pub(crate) async fn checkpoint_answer(
     );
     let bot = match (admitted, raw) {
         (Ok(bot), _) => bot,
-        (Err(failure), Some(raw))
-            if failure.code == crate::hub_runtime::SUPERVISOR_NOT_HOSTED
-                && device.account_machine_id.is_some() =>
-        {
+        (Err(failure), Some(raw)) if failure.code == crate::hub_runtime::SUPERVISOR_NOT_HOSTED => {
+            // The ordinary account pairing does not carry the mark, so a machine of the account
+            // may ask without it: the refusal tells it to come back with a grant that does.
+            if device.account_machine_id.is_none() {
+                return agent_control_service::unvouched_grant_refusal(
+                    "only a machine the account vouched for may take the state of a supervisor bot this machine no longer hosts",
+                );
+            }
             let Ok(bot) = ferryx_hub::supervisor_home::SupervisorId::parse(raw) else {
                 return service_refusal(&failure);
             };

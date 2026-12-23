@@ -3214,6 +3214,30 @@ fn peer_memory_sync_and_chat_carry_a_full_page_and_a_full_recall() {
     assert!(chat.response_limit >= 2 * 8 * MEMORY_CONTENT_MAX_BYTES);
 }
 
+/// A chat turn is sent up to the holder's own limit, the bot id every current peer gets included,
+/// and refused one byte past it before anything is sent.
+#[test]
+fn a_chat_turn_is_sent_up_to_the_holders_limit() {
+    let limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+    let stamped = |image: usize| {
+        let mut route = Operation::SupervisorPeerChat {
+            op: json!({ "op": "sendTurn", "image": "x".repeat(image) }),
+            supervisor_id: None,
+        }
+        .route()?;
+        stamp_bot_id(&mut route, true)?;
+        route.check_body()?;
+        Ok::<_, ClientError>(route.body.unwrap().len())
+    };
+    let envelope = stamped(0).unwrap();
+
+    assert_eq!(stamped(limit - envelope).unwrap(), limit);
+    assert_eq!(
+        stamped(limit - envelope + 1).unwrap_err().code,
+        CHAT_TURN_TOO_LARGE
+    );
+}
+
 /// A pairing without the host's end-to-end attach key refuses a peer operation with
 /// `REPAIR_REQUIRED` before the capability probe: the holder receives no request at all.
 #[tokio::test]

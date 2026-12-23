@@ -108,6 +108,7 @@ impl Relay {
             account_machine_count: Some(2),
             reason_code: reason,
             lease_capable_machines: None,
+            account_lease_machines: None,
             released: row
                 .as_ref()
                 .and_then(|row| lease::release_report(row, epoch, now)),

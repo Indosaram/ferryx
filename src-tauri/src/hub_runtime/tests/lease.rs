@@ -302,10 +302,19 @@ fn machines_without_lease_names_paired_hosts_the_relay_did_not_list() {
     let mut desk = paired_host("mach-c");
     desk.display_label = "Desk".into();
     let hosts = [paired_host("mach-a"), desk.clone()];
-    let peers = |capable: &[&str], count| LeasePeers {
-        capable: capable.iter().map(|id| (*id).to_owned()).collect(),
+    let peers = |speaking: &[&str], count| LeasePeers {
+        capable: vec!["me".into()],
+        speaking: Some(speaking.iter().map(|id| (*id).to_owned()).collect()),
         account_machine_count: Some(count),
     };
+    let per_bot_only = LeasePeers {
+        speaking: None,
+        ..peers(&[], 3)
+    };
+    assert!(
+        machines_without_lease(Some(&per_bot_only), &hosts).is_empty(),
+        "a relay that lists machines only per bot cannot be compared with the account"
+    );
 
     assert!(
         machines_without_lease(None, &hosts).is_empty(),
@@ -331,12 +340,12 @@ fn machines_without_lease_names_paired_hosts_the_relay_did_not_list() {
     offline_desk.display_label = "Offline Desk".into();
     offline_desk.online = false;
     assert!(
-        !machines_without_lease(
+        machines_without_lease(
             Some(&peers(&["me", "mach-a", "mach-c"], 4)),
             &[paired_host("mach-a"), desk, offline_desk]
         )
-        .contains(&"Offline Desk".to_owned()),
-        "offline paired hosts are not running a competing supervisor"
+        .is_empty(),
+        "an offline paired host runs no competing supervisor and is not an unpaired machine"
     );
 }
 

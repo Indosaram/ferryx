@@ -4257,6 +4257,17 @@ pub(crate) fn machine_peer_permitted(
     }
 }
 
+/// The refusal of a grant that lacks the account's same-machine mark, marked so a machine of the
+/// account redeems one grant that carries it and asks again (`HolderLink::repair_refused`).
+pub(crate) fn unvouched_grant_refusal(message: &str) -> Response {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        crate::agent_control::policy::REFUSAL_DETAIL.into(),
+        crate::agent_control::policy::AGENT_CONTROL_REFUSAL.into(),
+    );
+    machine_error_with_details(StatusCode::FORBIDDEN, "FORBIDDEN", message, details)
+}
+
 fn authorize_http_machine_peer(
     state: &RemoteGatewayState,
     device: DeviceInfo,
@@ -4272,17 +4283,7 @@ fn authorize_http_machine_peer(
         && authorize_agent_control(&device, mutation, true).is_ok();
     authorize_agent_control(&device, mutation, allowed).map_err(|error| {
         if repairable && !allowed {
-            let mut details = serde_json::Map::new();
-            details.insert(
-                crate::agent_control::policy::REFUSAL_DETAIL.into(),
-                crate::agent_control::policy::AGENT_CONTROL_REFUSAL.into(),
-            );
-            Box::new(machine_error_with_details(
-                StatusCode::FORBIDDEN,
-                "FORBIDDEN",
-                &error.message,
-                details,
-            ))
+            Box::new(unvouched_grant_refusal(&error.message))
         } else {
             Box::new(reference_chat_refusal(&error))
         }

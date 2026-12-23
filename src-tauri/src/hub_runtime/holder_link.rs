@@ -177,6 +177,11 @@ impl HolderLink {
         self.pairing() == Pairing::Paired
     }
 
+    /// True while the holder refuses the grant this machine has on it and no new one was redeemed.
+    pub(crate) fn grant_refused(&self) -> bool {
+        self.refused_host().is_some()
+    }
+
     /// Why this machine is not paired to the holder, when the fix is the owner's: no account
     /// session ([`NEEDS_LOGIN_REASON`]). `None` otherwise.
     pub(crate) fn pairing_reason(&self) -> Option<&'static str> {
@@ -404,6 +409,18 @@ pub(super) fn failure_of(error: ClientError, holder: &Holder, peer: bool) -> Req
         );
     }
     let Some(machine) = error.machine_error else {
+        if error.code == crate::paired_host::client::CHAT_TURN_TOO_LARGE {
+            use ferryx_hub::supervisor_chat::{MAX_TURN_IMAGES, MAX_TURN_IMAGE_BYTES};
+            let mut failure = RequestFailure::new(
+                "PAYLOAD_TOO_LARGE",
+                format!(
+                    "this message is too large to send; a message takes up to {MAX_TURN_IMAGES} images of {} MB each: send fewer or smaller images, or shorter text",
+                    MAX_TURN_IMAGE_BYTES / (1024 * 1024)
+                ),
+            );
+            failure.status = 413;
+            return failure;
+        }
         if error.code == "REPAIR_REQUIRED" {
             return named(
                 SUPERVISOR_HOLDER_REPAIR_REQUIRED,
@@ -490,6 +507,15 @@ impl PairedHosts for ServicePairedHosts {
             OperationResult::Supervisor(value) => Ok(value),
             _ => Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE")),
         }
+    }
+}
+
+/// The paired hosts a chat call goes through: in process where the inventory is installed, since a
+/// turn with its images is larger than a request line to the daemon's own socket may be.
+pub(crate) fn chat_hosts() -> Box<dyn PairedHosts> {
+    match crate::supervisor_move::installed_hosts() {
+        Some(hosts) => Box::new(ServicePairedHosts(hosts)),
+        None => Box::new(DaemonPairedHosts(crate::daemon::client::DaemonClient::new())),
     }
 }
 
@@ -1249,6 +1275,17 @@ pub(crate) mod tests {
             1,
             "the next request goes out on the same grant"
         );
+    }
+
+    /// A turn past the holder's limit is reported as too large, not as an unreachable holder.
+    #[test]
+    fn a_turn_that_is_too_large_says_so() {
+        let error = ClientError::local(crate::paired_host::client::CHAT_TURN_TOO_LARGE);
+        let failure = failure_of(error, &holder(), true);
+        assert_eq!(failure.code, "PAYLOAD_TOO_LARGE");
+        assert_eq!(failure.status, 413);
+        assert!(failure.message.contains("too large"), "{}", failure.message);
+        assert!(!failure.message.contains("reached"), "{}", failure.message);
     }
 
     /// Without the holder's end-to-end attach key a peer route is refused locally; the standby

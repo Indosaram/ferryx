@@ -605,6 +605,11 @@ async fn adopt_rotation(
         )
         .await;
 }
+
+/// A supervisor chat turn over the holder's body limit, refused before anything is sent: a code of
+/// its own, because `PAYLOAD_TOO_LARGE` is also an answer too large to read.
+pub(crate) const CHAT_TURN_TOO_LARGE: &str = "CHAT_TURN_TOO_LARGE";
+
 struct Route {
     method: Method,
     segments: Vec<String>,
@@ -619,6 +624,9 @@ struct Route {
     bot_wire_id: Option<String>,
     request_id: Option<String>,
     response_limit: usize,
+    /// Largest body the host's route takes, and the code a larger one is refused with here.
+    request_limit: usize,
+    too_large: &'static str,
     /// Safe to resend over the relay after a direct transport loss.
     idempotent: bool,
     /// Overrides the default HTTP budget. `wait` needs up to five minutes.
@@ -634,6 +642,16 @@ struct Route {
     e2e_only: bool,
 }
 impl Route {
+    /// Refuses a body the host's route would not take, before anything is sent.
+    fn check_body(&self) -> Result<()> {
+        match &self.body {
+            Some(body) if body.len() > self.request_limit => {
+                Err(ClientError::local(self.too_large))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The HTTP budget of one attempt, and the whole budget of a direct attempt plus its relay
     /// retry. Read-only machine operations ride the relay tunnel, whose round trips can
     /// legitimately exceed 10s under tunnel churn; the mutation budget is larger because remote
@@ -692,6 +710,8 @@ impl Operation {
             bot_wire_id: None,
             request_id: None,
             response_limit: m::MACHINE_JSON_MAX_BYTES,
+            request_limit: m::MACHINE_JSON_MAX_BYTES,
+            too_large: "PAYLOAD_TOO_LARGE",
             idempotent: true,
             budget_secs: None,
             conflict_is_answer: false,
@@ -812,6 +832,9 @@ impl Operation {
                 r.e2e_only = true;
                 // A send runs the holder's harness turn (up to 600 s) before it answers.
                 r.budget_secs = Some(660);
+                // A turn carries its images inline.
+                r.request_limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+                r.too_large = CHAT_TURN_TOO_LARGE;
                 // A sent turn answers with up to 8 recalled memories of up to
                 // `MEMORY_CONTENT_MAX_BYTES` each beside the reply and its user turn, past the
                 // 64 KiB machine JSON default; the supervisor read cap holds several times that.
@@ -824,6 +847,7 @@ impl Operation {
                 r.e2e_only = true;
                 // Each direction carries one exchange page (`EXCHANGE_PAGE_BYTES`) plus its
                 // envelope: the bound the holder's route takes its body with.
+                r.request_limit = ferryx_hub::sync::EXCHANGE_BODY_MAX;
                 r.response_limit = ferryx_hub::sync::EXCHANGE_BODY_MAX;
             }
             Self::Directories {
@@ -1421,15 +1445,7 @@ impl Operation {
             }
             _ => {}
         }
-        // A memory exchange pushes one page, which the holder's route accepts up to
-        // `EXCHANGE_BODY_MAX`; every other body stays within the machine JSON bound.
-        let request_limit = match self {
-            Self::SupervisorPeerMemorySync { .. } => ferryx_hub::sync::EXCHANGE_BODY_MAX,
-            _ => m::MACHINE_JSON_MAX_BYTES,
-        };
-        if r.body.as_ref().is_some_and(|b| b.len() > request_limit) {
-            return Err(ClientError::local("PAYLOAD_TOO_LARGE"));
-        }
+        r.check_body()?;
         r.idempotent = r.method == Method::GET
             || matches!(
                 self,
@@ -2094,6 +2110,8 @@ impl MachineClient {
             bot_wire_id: None,
             request_id: None,
             response_limit: REMOTE_DESKTOP_PAIR_MAX_BYTES,
+            request_limit: m::MACHINE_JSON_MAX_BYTES,
+            too_large: "PAYLOAD_TOO_LARGE",
             // The host creates or returns the same record for this device.
             idempotent: true,
             budget_secs: Some(30),
@@ -3563,6 +3581,8 @@ impl MachineClient {
                 crate::remote::server::supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY,
             ),
         )?;
+        // The stamped bot id made the body longer.
+        route.check_body()?;
         let bytes = if matches!(request.operation, Operation::Capabilities) {
             serde_json::to_vec(&caps).expect("caps")
         } else {
