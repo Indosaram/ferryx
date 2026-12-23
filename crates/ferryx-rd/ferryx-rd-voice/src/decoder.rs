@@ -786,13 +786,18 @@ mod tests {
                 for jitter in [0u64, 300, 14_000] {
                     for onset in [Even, LostFirst, Reordered, Burst] {
                         let late = |seq: u32| u64::from(seq % 2) * jitter;
-                        let mut sent: Vec<_> = (0..20).map(|seq| (seq, seq, 0, late(seq))).collect();
+                        let mut sent: Vec<_> =
+                            (0..20).map(|seq| (seq, seq, 0, late(seq))).collect();
                         let first = 20 + gap;
                         for n in 0..30 {
                             let seq = first + n;
                             let flags = if n == 0 { MIC_FLAG_TALKSPURT_START } else { 0 };
                             // A burst: the first five frames arrive together.
-                            let tick = if onset == Burst && n < 5 { first + 4 } else { seq };
+                            let tick = if onset == Burst && n < 5 {
+                                first + 4
+                            } else {
+                                seq
+                            };
                             sent.push((tick, seq, flags, late(seq)));
                         }
                         if onset == Reordered {
@@ -808,7 +813,10 @@ mod tests {
                         // The talk before the pause is not under test.
                         played.retain(|&seq| seq >= 20);
                         expected.retain(|&seq| seq >= 20);
-                        assert_eq!(played, expected, "{dbfs} dBFS gap {gap} jitter {jitter} {onset:?}");
+                        assert_eq!(
+                            played, expected,
+                            "{dbfs} dBFS gap {gap} jitter {jitter} {onset:?}"
+                        );
                     }
                 }
             }
@@ -825,9 +833,14 @@ mod tests {
                     let flags = if n == 0 { MIC_FLAG_TALKSPURT_START } else { 0 };
                     sent.push((200 + n, first + n, flags, 0));
                 }
-                let played = play_schedule(&sent, level(dbfs), if first == 0 { 100 } else { first });
+                let played =
+                    play_schedule(&sent, level(dbfs), if first == 0 { 100 } else { first });
                 let after: Vec<u32> = played.into_iter().skip(20).collect();
-                assert_eq!(after, (first..first + 30).collect::<Vec<_>>(), "{dbfs} {first}");
+                assert_eq!(
+                    after,
+                    (first..first + 30).collect::<Vec<_>>(),
+                    "{dbfs} {first}"
+                );
             }
         }
     }
