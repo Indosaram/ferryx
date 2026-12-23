@@ -23,6 +23,10 @@ const DTX_KEEPALIVE_GAP_FRAMES: u16 = 50;
 /// A decoded frame quieter than this RMS (about -50 dBFS) is silence: catch-up
 /// may drop it without an audible cut.
 const SILENT_RMS: f32 = 0.003_16;
+/// Pulls (200 ms) after playout starts or resumes, or a talkspurt begins, in
+/// which no received frame is dropped for being quiet: a soft onset (a breathy
+/// vowel, h, f, s) is as quiet as silence.
+const ONSET_HOLD_PULLS: u16 = 20;
 /// Samples over which the output is ramped across a splice (into or out of
 /// silence, or after skipped audio) so it never steps.
 const SPLICE_RAMP: usize = 96;
@@ -119,6 +123,7 @@ struct Played {
     kind: FrameKind,
     seq: Option<u32>,
     capture_us: Option<u64>,
+    starts_talkspurt: bool,
 }
 
 impl Played {
@@ -126,6 +131,7 @@ impl Played {
         kind: FrameKind::Silence,
         seq: None,
         capture_us: None,
+        starts_talkspurt: false,
     };
 
     fn slot(kind: FrameKind, seq: u32) -> Self {
@@ -133,6 +139,7 @@ impl Played {
             kind,
             seq: Some(seq),
             capture_us: None,
+            starts_talkspurt: false,
         }
     }
 }
@@ -165,6 +172,8 @@ pub struct VoiceDecoder {
     dry_run: u16,
     /// Consecutive playing pulls that found more than the target buffered.
     excess_run: u16,
+    /// Pulls left in which received frames are kept whatever their level.
+    onset_hold: u16,
     /// The last frame decoded from a packet carried sound, not silence.
     talking: bool,
     far_behind_run: u8,
@@ -187,6 +196,7 @@ impl VoiceDecoder {
             jitter: JitterEstimator::new(),
             dry_run: 0,
             excess_run: 0,
+            onset_hold: 0,
             talking: false,
             far_behind_run: 0,
             continuous: false,
@@ -326,9 +336,17 @@ impl VoiceDecoder {
         let catch_up = self.slots.len() > target + CATCH_UP_MARGIN_FRAMES
             || self.excess_run >= STANDING_EXCESS_PULLS;
         let mut played = self.play_slot(out);
+        // `last_pull` is still the previous pull's.
+        let onset = played.kind == FrameKind::Decoded
+            && (played.starts_talkspurt || self.stats.last_pull != FrameKind::Decoded);
+        self.onset_hold = if onset {
+            ONSET_HOLD_PULLS
+        } else {
+            self.onset_hold.saturating_sub(1)
+        };
         let droppable = match played.kind {
             FrameKind::Plc => true,
-            FrameKind::Decoded => rms(out) < SILENT_RMS,
+            FrameKind::Decoded => self.onset_hold == 0 && rms(out) < SILENT_RMS,
             _ => false,
         };
         if catch_up && droppable {
@@ -373,6 +391,7 @@ impl VoiceDecoder {
                 self.loss.record(false);
                 Played {
                     capture_us: Some(packet.capture_us),
+                    starts_talkspurt: packet.starts_talkspurt(),
                     ..Played::slot(FrameKind::Decoded, seq)
                 }
             } else {
