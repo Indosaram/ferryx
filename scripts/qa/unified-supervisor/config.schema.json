@@ -63,7 +63,7 @@
     },
     "realEngine": {
       "type": ["object", "null"],
-      "description": "Opt-in real engines for the real-autonomy scenario (plan todo 17). Without it that scenario refuses with PREREQUISITE_MISSING and --all leaves it out (summary.json excluded). Only env var NAMES are configured: the runner reads the key values from its own environment and never writes them to disk or evidence. The isolated daemon runs from ferryxApp, which must then be the ferryx executable (it dispatches the agent-hook reporter the daemon installs into <run HOME>/.claude/settings.json).",
+      "description": "Opt-in real engines for the real-autonomy scenario (plan todo 17). Without it that scenario refuses with PREREQUISITE_MISSING and --all leaves it out (summary.json excluded). Only env var NAMES are configured: the runner reads the key values from its own environment and never writes them to disk or evidence. The isolated daemon runs from ferryxApp, which must then be the ferryx executable (the scenario covers the app build, whose daemon installs its agent hooks into <run HOME>/.claude/settings.json).",
       "additionalProperties": false,
       "required": ["provider", "api", "baseUrl", "model", "apiKeyEnv", "workerCli", "workerBin", "workerBaseUrl", "workerModel"],
       "properties": {

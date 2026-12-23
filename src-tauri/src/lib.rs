@@ -150,7 +150,8 @@ pub(crate) const RUNTIME_BLOCKING_KEEP_ALIVE: std::time::Duration =
 /// Raises the soft descriptor limit before a test binary reaches `main`.
 ///
 /// `cargo test --lib` links this library into an executable whose `main` belongs to libtest, not
-/// to [`main`] in `main.rs`, so nothing on a test run calls [`raise_file_descriptor_limit`](raise_file_descriptor_limit)
+/// to a Ferryx entry point (`cli/dispatch.rs`), so nothing on a test run calls
+/// [`raise_file_descriptor_limit`](raise_file_descriptor_limit)
 /// and the suite keeps launchd's soft limit of 256. A suite that runs thousands of cases four at
 /// a time, each holding sockets, pipes and PTY masters, exhausts that in the first few hundred and
 /// every later `open`/`spawn` fails with EMFILE: on 2026-11-18 at origin/main 558 of 705 failures

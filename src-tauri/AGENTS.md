@@ -9,6 +9,7 @@ Rust backend powering Ferryx: Tauri v2 desktop shell, headless background PTY da
 | Task / Subsystem | Location | Notes |
 |---|---|---|
 | Desktop app bootstrap & AppKit hooks | `src/lib.rs`, `src/main.rs` | Tauri builder, menu handlers, unshifted Cmd+W monitor |
+| Command dispatch | `src/cli/dispatch.rs`, `src/main.rs`, `src/bin/cli.rs` | Commands and launch modes `ferryx` and `ferryx-cli` share live in `dispatch.rs`; each entry point keeps its own (`mcp` differs) |
 | Headless daemon & UDS protocol | `src/daemon/` | Unix domain socket server/client, protocol v6, launchd agent |
 | Frontend IPC command layer | `src/ipc/` | Tauri invoke commands, binary stream framing, blocking offload |
 | Remote HTTP & WebSocket gateway | `src/remote/` | Axum server, pairing PIN auth, active session lock |
