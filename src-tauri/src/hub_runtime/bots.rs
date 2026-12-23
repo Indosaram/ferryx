@@ -1142,7 +1142,9 @@ fn confirmed_unhost(
         Some(expected) if hosted.map(SupervisorId::as_str) != Some(expected) => {
             Err(RequestFailure::new(
                 super::SUPERVISOR_NOT_HOSTED,
-                format!("this machine no longer hosts supervisor bot '{expected}'; nothing was stopped"),
+                format!(
+                    "this machine no longer hosts supervisor bot '{expected}'; nothing was stopped"
+                ),
             ))
         }
         _ => Ok(()),
