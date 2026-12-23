@@ -25,7 +25,7 @@
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "stop the old primary's relay, then its replicator so the last writes are shipped, and verify both are inactive; if unreachable, power it off in the provider console, confirm it is off, and rerun with --confirm-power-off",
-      "command": "for u in ferryx-tls-stage-sync; do sudo systemctl disable --now \"$u.timer\" 2>/dev/null || true; sudo systemctl stop \"$u.service\" 2>/dev/null || true; done; sudo systemctl disable --now ferryx-relay.service && sudo systemctl disable --now litestream.service && ! sudo systemctl is-active --quiet ferryx-relay.service && ! sudo systemctl is-active --quiet litestream.service",
+      "command": "for u in ferryx-machine-keys-sync ferryx-tls-stage-sync; do sudo systemctl disable --now \"$u.timer\" 2>/dev/null || true; sudo systemctl stop \"$u.service\" 2>/dev/null || true; done; sudo systemctl disable --now ferryx-relay.service && sudo systemctl disable --now litestream.service && ! sudo systemctl is-active --quiet ferryx-relay.service && ! sudo systemctl is-active --quiet litestream.service",
       "overridableBy": "--confirm-power-off"
     },
     {

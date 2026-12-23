@@ -11,6 +11,7 @@ import {
   TLS_STAGED_DIR,
   applyDnsStep,
   applyPlan,
+  backupStatusPlan,
   demotePlan,
   deployStandbyPlan,
   dnsPlan,
@@ -125,7 +126,7 @@ describe("relay-failover plans and fixtures", () => {
     expect(tlsCopy).toContain("/usr/local/bin/ferryx-tls-stage-sync.sh");
     expect(tlsCopy).toContain(`'${TLS_STAGED_DIR}'`);
     expect(plan.steps.find((step) => step.id === "primary-sync-timers").command).toContain(
-      "restart ferryx-tls-stage-sync.timer",
+      "restart ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer",
     );
   });
 
@@ -369,16 +370,101 @@ describe("relay-failover plans and fixtures", () => {
     }
   });
 
+  test("ferryx-machine-keys-sync.sh replaces the registry only on a standby and refuses a short copy", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-machine-keys-"));
+    try {
+      const binDir = join(dir, "bin");
+      const [relay, account, standbyAccount, standbyRelay] = ["relay", "account", "standby-account", "standby-relay"].map((name) => join(dir, name));
+      for (const path of [binDir, relay, account, standbyAccount, standbyRelay]) mkdirSync(path);
+      makeSshStub(binDir);
+      const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` };
+      const script = join(SCRIPTS, "relay", "ferryx-machine-keys-sync.sh");
+      const sync = () =>
+        spawnSync("bash", [script, relay, account, "standby", standbyAccount, standbyRelay, "ferryx"], { env, encoding: "utf8" });
+      const copy = join(standbyRelay, "machine_keys.json");
+      writeFileSync(join(standbyAccount, "standby.readonly"), "");
+
+      expect(sync().status).toBe(0);
+      expect(existsSync(copy)).toBe(false);
+
+      writeFileSync(join(relay, "machine_keys.json"), '{"m1":"k1"}');
+      expect(sync().status).toBe(0);
+      expect(readFileSync(copy, "utf8")).toBe('{"m1":"k1"}');
+      expect(statSync(copy).mode & 0o777).toBe(0o600);
+
+      writeFileSync(join(relay, "machine_keys.json"), '{"m1":"k1","m2":"k2"}');
+      writeFileSync(join(binDir, "ssh"), '#!/bin/sh\nshift\nhead -c 5 | sh -c "$*"\n');
+      const short = sync();
+      expect(short.status).not.toBe(0);
+      expect(short.stderr).toContain("incomplete copy");
+      expect(readFileSync(copy, "utf8")).toBe('{"m1":"k1"}');
+      expect(readdirSync(standbyRelay)).toEqual(["machine_keys.json"]);
+
+      makeSshStub(binDir);
+      rmSync(join(standbyAccount, "standby.readonly"));
+      const promoted = sync();
+      expect(promoted.status).not.toBe(0);
+      expect(promoted.stderr).toContain("receiver is not a standby");
+      expect(readFileSync(copy, "utf8")).toBe('{"m1":"k1"}');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("backup-status reports the newest replica time and fails when it is old, missing or unreadable", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-backup-status-"));
+    try {
+      const litestream = join(dir, "litestream");
+      const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+      const check = (rows, exit = 0) => {
+        writeFileSync(litestream, `#!/bin/sh\ncat <<'EOF'\nname generation lag start end\n${rows.join("\n")}\nEOF\nexit ${exit}\n`);
+        chmodSync(litestream, 0o755);
+        return spawnSync("bash", [join(SCRIPTS, "relay", "ferryx-backup-status.sh"), "/db"], { env, encoding: "utf8" });
+      };
+      const at = (secondsAgo) => `${new Date(Date.now() - secondsAgo * 1000).toISOString().slice(0, 19)}Z`;
+      const row = (generation, secondsAgo) => `s3 ${generation} 0s ${at(90_000)} ${at(secondsAgo)}`;
+
+      const fresh = check([row("00000000000000aa", 60), row("00000000000000bb", 86_400)]);
+      expect(fresh.stderr).toBe("");
+      expect(fresh.status).toBe(0);
+      expect(Number(fresh.stdout.match(/age_seconds=(\d+)/)[1])).toBeWithin(60, 70);
+
+      const stale = check([row("00000000000000aa", 130)]);
+      expect(stale.status).toBe(1);
+      expect(stale.stderr).toContain("BACKUP_STALE");
+      expect(check([]).stderr).toContain("BACKUP_MISSING");
+      expect(check([]).status).toBe(1);
+      const failed = check([row("00000000000000aa", 1)], 1);
+      expect(failed.status).toBe(1);
+      expect(failed.stderr).toContain("BACKUP_CHECK_FAILED");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const step = backupStatusPlan(validateConfig(baseConfig())).steps[0];
+    expect(step.host).toBe("root@primary.example.net");
+    expect(step.command).toContain("/usr/local/bin/ferryx-backup-status.sh");
+    const deploy = deployStandbyPlan(validateConfig(baseConfig())).steps;
+    for (const host of ["primary", "standby"]) {
+      expect(deploy.find((s) => s.id === `${host}-backup-status-unit`).content).toContain(
+        "ExecStart=/usr/local/bin/ferryx-backup-status.sh /var/lib/ferryx/account-data/account-store.sqlite3 120",
+      );
+      expect(deploy.find((s) => s.id === `${host}-backup-status-timer`).content).toContain("OnUnitActiveSec=60s");
+    }
+    expect(deploy.find((s) => s.id === "primary-machine-keys-sync-timer").content).toContain("OnUnitActiveSec=60s");
+  });
+
   test("files reach standby's private directories as root with sudo rsync, and demote enables relay and uses active generation", () => {
     const cfg = baseConfig();
     cfg.litestream.generation = 3;
     const plan = deployStandbyPlan(validateConfig(cfg));
-    for (const id of ["copy-ui", "copy-signing-key", "copy-relay-keys"]) {
+    for (const id of ["copy-ui", "copy-signing-key"]) {
       const command = plan.steps.find((step) => step.id === id).command;
       expect(command).toContain("sudo rsync");
       expect(command).toContain("--rsync-path='sudo rsync'");
       expect(command).toContain("--chown='ferryx:ferryx'");
     }
+    expect(plan.steps.find((s) => s.id === "copy-relay-keys").command).toContain("sudo /usr/local/bin/ferryx-machine-keys-sync.sh");
     expect(plan.steps.find((s) => s.id === "primary-replica-exists").command).toContain("litestream.env");
     expect(plan.steps.find((s) => s.id === "primary-replicate").command).toContain("restart litestream.service");
     expect(plan.steps.find((s) => s.id === "standby-start").command).toContain("restart ferryx-relay.service ferryx-standby-restore.timer");

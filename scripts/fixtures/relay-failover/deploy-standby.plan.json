@@ -44,6 +44,60 @@
       "content": "# Continuous replication of the account database. Enabled on the primary only; on the\n# standby it stays disabled until `relay-failover.mjs promote-standby` enables it.\n[Unit]\nDescription=Litestream replication of the Ferryx account database\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nEnvironmentFile=/etc/ferryx/litestream.env\nExecStart=/usr/local/bin/litestream replicate -config /etc/litestream.yml\nRestart=always\nRestartSec=5s\n\n[Install]\nWantedBy=multi-user.target\n"
     },
     {
+      "id": "primary-backup-status-script",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /usr/local/bin/ferryx-backup-status.sh",
+      "path": "/usr/local/bin/ferryx-backup-status.sh",
+      "mode": "0755",
+      "content": "#!/usr/bin/env bash\n# Reports the newest Litestream replica time and fails when it is missing or too old.\n#\n# `litestream generations` prints a header and exits 0 for an empty replica, so the rows are\n# what counts. Its `end` column is the time of the newest snapshot or WAL segment.\n#\n# Usage: ferryx-backup-status.sh <account-db-path> [max-age-secs]\nset -euo pipefail\n\nDB=\"${1:?usage: ferryx-backup-status.sh <account-db-path> [max-age-secs]}\"\nMAX_AGE=\"${2:-120}\"\n\nif ! output=\"$(litestream generations -config /etc/litestream.yml \"$DB\" 2>&1)\"; then\n  echo \"BACKUP_CHECK_FAILED: $output\" >&2\n  exit 1\nfi\n\n# RFC 3339 UTC times in one format sort as text; the day count is the standard civil-date sum.\nprintf '%s\\n' \"$output\" | awk -v now=\"$(date -u +%s)\" -v max=\"$MAX_AGE\" '\n  $2 ~ /^[0-9a-f]+$/ && length($2) == 16 && $5 > newest { newest = $5 }\n  END {\n    if (newest == \"\") { print \"BACKUP_MISSING: the replica has no generation\" > \"/dev/stderr\"; exit 1 }\n    if (newest !~ /^[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+Z$/) {\n      print \"BACKUP_CHECK_FAILED: unexpected replica time \" newest > \"/dev/stderr\"; exit 1\n    }\n    split(newest, t, /[-T:Z]/)\n    y = t[1]; m = t[2]\n    if (m <= 2) { y--; m += 12 }\n    days = 365 * y + int(y / 4) - int(y / 100) + int(y / 400) + int((153 * (m - 3) + 2) / 5) + t[3] - 719469\n    age = now - (days * 86400 + t[4] * 3600 + t[5] * 60 + t[6])\n    printf \"newest_replica_at=%s age_seconds=%d max_age_seconds=%d\\n\", newest, age, max\n    if (age > max) { print \"BACKUP_STALE: the replica is older than \" max \" s\" > \"/dev/stderr\"; exit 1 }\n  }\n'\n"
+    },
+    {
+      "id": "primary-backup-status-unit",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-backup-status.service",
+      "path": "/etc/systemd/system/ferryx-backup-status.service",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Check Ferryx Litestream backup freshness (backup-status)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser=ferryx\nEnvironmentFile=/etc/ferryx/litestream.env\nExecStart=/usr/local/bin/ferryx-backup-status.sh /var/lib/ferryx/account-data/account-store.sqlite3 120\n"
+    },
+    {
+      "id": "primary-backup-status-timer",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-backup-status.timer",
+      "path": "/etc/systemd/system/ferryx-backup-status.timer",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Check Ferryx Litestream backup freshness every minute\n\n[Timer]\nOnBootSec=90s\nOnUnitActiveSec=60s\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n"
+    },
+    {
+      "id": "primary-machine-keys-sync-script",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /usr/local/bin/ferryx-machine-keys-sync.sh",
+      "path": "/usr/local/bin/ferryx-machine-keys-sync.sh",
+      "mode": "0755",
+      "content": "#!/usr/bin/env bash\n# Copies the primary relay's machine_keys.json to the warm standby via atomic rename.\n#\n# Both ends are checked: this host must not carry `standby.readonly`, and the receiver must.\n# An old primary that boots again after a promotion therefore cannot overwrite the key registry\n# of the host that replaced it. The byte count refuses a copy cut short by a dropped connection.\n#\n# Usage: ferryx-machine-keys-sync.sh <relay-data-dir> <account-data-dir> <standby-ssh> <standby-account-data-dir> <standby-relay-data-dir> <standby-user>\nset -euo pipefail\n\nif [[ $# -ne 6 ]]; then\n  echo \"usage: ferryx-machine-keys-sync.sh <relay-data-dir> <account-data-dir> <standby-ssh> <standby-account-data-dir> <standby-relay-data-dir> <standby-user>\" >&2\n  exit 2\nfi\nSRC=\"$1/machine_keys.json\"\nACCOUNT_DATA_DIR=\"$2\"\nSTANDBY_SSH=\"$3\"\nSTANDBY_ACCOUNT_DIR=\"$4\"\nSTANDBY_RELAY_DIR=\"$5\"\nSTANDBY_USER=\"$6\"\n\nif [[ -f \"$ACCOUNT_DATA_DIR/standby.readonly\" ]]; then\n  echo \"ferryx-machine-keys-sync: standby.readonly present; skipping sync\" >&2\n  exit 0\nfi\nif [[ ! -f \"$SRC\" ]]; then\n  echo \"ferryx-machine-keys-sync: $SRC does not exist yet; nothing to sync\" >&2\n  exit 0\nfi\n\n# Runs on the standby inside single quotes, so it must not contain any.\nremote_script='\nset -euo pipefail\naccount_dir=\"$1\"; relay_dir=\"$2\"; user=\"$3\"; bytes=\"$4\"\nif [ ! -f \"$account_dir/standby.readonly\" ]; then\n  echo \"ferryx-machine-keys-sync: receiver is not a standby (no standby.readonly); refusing\" >&2\n  exit 1\nfi\ntmp=\"$(mktemp \"$relay_dir/.machine_keys.json.XXXXXXXX\")\"\ntrap \"rm -f \\\"$tmp\\\"\" EXIT\ncat > \"$tmp\"\nif [ \"$(wc -c < \"$tmp\")\" -ne \"$bytes\" ]; then\n  echo \"ferryx-machine-keys-sync: incomplete copy; keeping the current file\" >&2\n  exit 1\nfi\nchmod 0600 \"$tmp\"\nchown \"$user:$user\" \"$tmp\"\nmv -f \"$tmp\" \"$relay_dir/machine_keys.json\"\n'\n\nbytes=\"$(wc -c < \"$SRC\" | tr -d ' ')\"\nssh \"$STANDBY_SSH\" \\\n  \"sudo bash -c '$remote_script' -- '$STANDBY_ACCOUNT_DIR' '$STANDBY_RELAY_DIR' '$STANDBY_USER' '$bytes'\" < \"$SRC\"\necho \"ferryx-machine-keys-sync: synced $STANDBY_SSH:$STANDBY_RELAY_DIR/machine_keys.json\"\n"
+    },
+    {
+      "id": "primary-machine-keys-sync-unit",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-machine-keys-sync.service",
+      "path": "/etc/systemd/system/ferryx-machine-keys-sync.service",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Copy Ferryx relay machine_keys.json to warm standby atomically\nConditionPathExists=!/var/lib/ferryx/account-data/standby.readonly\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser=root\nExecStart=/usr/local/bin/ferryx-machine-keys-sync.sh /var/lib/ferryx/relay /var/lib/ferryx/account-data root@standby.example.net /var/lib/ferryx/account-data /var/lib/ferryx/relay ferryx\n"
+    },
+    {
+      "id": "primary-machine-keys-sync-timer",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-machine-keys-sync.timer",
+      "path": "/etc/systemd/system/ferryx-machine-keys-sync.timer",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Sync Ferryx relay machine_keys.json to warm standby every 60 seconds\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=60s\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n"
+    },
+    {
       "id": "primary-tls-stage-sync-script",
       "host": "root@primary.example.net",
       "kind": "file",
@@ -75,7 +129,7 @@
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "start replicating the primary account database",
-      "command": "sudo systemctl daemon-reload && sudo systemctl enable litestream.service && sudo systemctl restart litestream.service"
+      "command": "sudo systemctl daemon-reload && sudo systemctl enable litestream.service ferryx-backup-status.timer && sudo systemctl restart litestream.service ferryx-backup-status.timer"
     },
     {
       "id": "primary-replica-exists",
@@ -124,7 +178,7 @@
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "same durable machine key registry",
-      "command": "sudo rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' '/var/lib/ferryx/relay/machine_keys.json' 'root@standby.example.net:/var/lib/ferryx/relay/machine_keys.json'"
+      "command": "sudo /usr/local/bin/ferryx-machine-keys-sync.sh '/var/lib/ferryx/relay' '/var/lib/ferryx/account-data' 'root@standby.example.net' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' 'ferryx'"
     },
     {
       "id": "copy-tls-cache",
@@ -137,8 +191,8 @@
       "id": "primary-sync-timers",
       "host": "root@primary.example.net",
       "kind": "run",
-      "description": "enable the periodic staged TLS cache refresh",
-      "command": "sudo systemctl daemon-reload && sudo systemctl enable ferryx-tls-stage-sync.timer && sudo systemctl restart ferryx-tls-stage-sync.timer"
+      "description": "enable scheduled 60s machine_keys.json atomic sync and periodic staged TLS cache refresh",
+      "command": "sudo systemctl daemon-reload && sudo systemctl enable ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer && sudo systemctl restart ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer"
     },
     {
       "id": "copy-binary",
@@ -180,6 +234,15 @@
       "content": "#!/usr/bin/env bash\n# Refreshes a warm standby's account database from the Litestream replica.\n#\n# Runs only while the data directory carries the standby marker (`standby.readonly`). A\n# promoted host has no marker, so a stray timer run can never overwrite a writable database.\n# The restore lands in a temporary file in the same directory and replaces the live file with\n# an atomic rename; the relay opens a fresh SQLite connection per request, so the next read\n# sees the new copy.\n#\n# Usage: ferryx-standby-restore.sh <account data dir> [litestream config]\nset -euo pipefail\n\nDATA_DIR=\"${1:?usage: ferryx-standby-restore.sh <account data dir> [litestream config]}\"\nCONFIG=\"${2:-/etc/litestream.yml}\"\nDB=\"$DATA_DIR/account-store.sqlite3\"\nMARKER=\"$DATA_DIR/standby.readonly\"\n\nif [[ ! -f \"$MARKER\" ]]; then\n  echo \"ferryx-standby-restore: $MARKER is absent; this host is writable, refusing to restore\" >&2\n  exit 0\nfi\n\ntmp=\"$(mktemp \"$DATA_DIR/.restore.XXXXXXXX\")\"\nrm -f \"$tmp\"\ntrap 'rm -f \"$tmp\" \"$tmp-wal\" \"$tmp-shm\"' EXIT\ntrap 'exit 143' TERM\ntrap 'exit 130' INT\n\nlitestream restore -config \"$CONFIG\" -if-replica-exists -o \"$tmp\" \"$DB\"\nif [[ ! -f \"$tmp\" ]]; then\n  echo \"ferryx-standby-restore: no replica yet; keeping the current copy\" >&2\n  exit 0\nfi\n\nchmod 600 \"$tmp\"\nmv -f \"$tmp\" \"$DB\"\nrm -f \"$DB-wal\" \"$DB-shm\"\necho \"ferryx-standby-restore: refreshed $DB\"\n"
     },
     {
+      "id": "standby-backup-status-script",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /usr/local/bin/ferryx-backup-status.sh",
+      "path": "/usr/local/bin/ferryx-backup-status.sh",
+      "mode": "0755",
+      "content": "#!/usr/bin/env bash\n# Reports the newest Litestream replica time and fails when it is missing or too old.\n#\n# `litestream generations` prints a header and exits 0 for an empty replica, so the rows are\n# what counts. Its `end` column is the time of the newest snapshot or WAL segment.\n#\n# Usage: ferryx-backup-status.sh <account-db-path> [max-age-secs]\nset -euo pipefail\n\nDB=\"${1:?usage: ferryx-backup-status.sh <account-db-path> [max-age-secs]}\"\nMAX_AGE=\"${2:-120}\"\n\nif ! output=\"$(litestream generations -config /etc/litestream.yml \"$DB\" 2>&1)\"; then\n  echo \"BACKUP_CHECK_FAILED: $output\" >&2\n  exit 1\nfi\n\n# RFC 3339 UTC times in one format sort as text; the day count is the standard civil-date sum.\nprintf '%s\\n' \"$output\" | awk -v now=\"$(date -u +%s)\" -v max=\"$MAX_AGE\" '\n  $2 ~ /^[0-9a-f]+$/ && length($2) == 16 && $5 > newest { newest = $5 }\n  END {\n    if (newest == \"\") { print \"BACKUP_MISSING: the replica has no generation\" > \"/dev/stderr\"; exit 1 }\n    if (newest !~ /^[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+Z$/) {\n      print \"BACKUP_CHECK_FAILED: unexpected replica time \" newest > \"/dev/stderr\"; exit 1\n    }\n    split(newest, t, /[-T:Z]/)\n    y = t[1]; m = t[2]\n    if (m <= 2) { y--; m += 12 }\n    days = 365 * y + int(y / 4) - int(y / 100) + int(y / 400) + int((153 * (m - 3) + 2) / 5) + t[3] - 719469\n    age = now - (days * 86400 + t[4] * 3600 + t[5] * 60 + t[6])\n    printf \"newest_replica_at=%s age_seconds=%d max_age_seconds=%d\\n\", newest, age, max\n    if (age > max) { print \"BACKUP_STALE: the replica is older than \" max \" s\" > \"/dev/stderr\"; exit 1 }\n  }\n'\n"
+    },
+    {
       "id": "standby-relay-unit",
       "host": "root@standby.example.net",
       "kind": "file",
@@ -216,6 +279,24 @@
       "content": "[Unit]\nDescription=Refresh the Ferryx warm-standby account database every minute\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=60s\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n"
     },
     {
+      "id": "standby-backup-status-unit",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-backup-status.service",
+      "path": "/etc/systemd/system/ferryx-backup-status.service",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Check Ferryx Litestream backup freshness (backup-status)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser=ferryx\nEnvironmentFile=/etc/ferryx/litestream.env\nExecStart=/usr/local/bin/ferryx-backup-status.sh /var/lib/ferryx/account-data/account-store.sqlite3 120\n"
+    },
+    {
+      "id": "standby-backup-status-timer",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-backup-status.timer",
+      "path": "/etc/systemd/system/ferryx-backup-status.timer",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Check Ferryx Litestream backup freshness every minute\n\n[Timer]\nOnBootSec=90s\nOnUnitActiveSec=60s\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n"
+    },
+    {
       "id": "standby-litestream-unit",
       "host": "root@standby.example.net",
       "kind": "file",
@@ -235,8 +316,8 @@
       "id": "standby-start",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "start the relay and the restore timer; the standby never replicates",
-      "command": "sudo systemctl disable --now litestream.service && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer"
+      "description": "start the relay, the restore timer, and backup-status timer; the standby never replicates",
+      "command": "sudo systemctl disable --now litestream.service && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer ferryx-backup-status.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer ferryx-backup-status.timer"
     },
     {
       "id": "standby-health",

@@ -9,7 +9,7 @@
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "a standby never replicates or pushes standby state",
-      "command": "for u in ferryx-tls-stage-sync; do sudo systemctl disable --now \"$u.timer\" 2>/dev/null || true; sudo systemctl stop \"$u.service\" 2>/dev/null || true; done; sudo systemctl disable --now litestream.service"
+      "command": "for u in ferryx-machine-keys-sync ferryx-tls-stage-sync; do sudo systemctl disable --now \"$u.timer\" 2>/dev/null || true; sudo systemctl stop \"$u.service\" 2>/dev/null || true; done; sudo systemctl disable --now litestream.service"
     },
     {
       "id": "add-marker",
@@ -35,6 +35,15 @@
       "path": "/usr/local/bin/ferryx-standby-restore.sh",
       "mode": "0755",
       "content": "#!/usr/bin/env bash\n# Refreshes a warm standby's account database from the Litestream replica.\n#\n# Runs only while the data directory carries the standby marker (`standby.readonly`). A\n# promoted host has no marker, so a stray timer run can never overwrite a writable database.\n# The restore lands in a temporary file in the same directory and replaces the live file with\n# an atomic rename; the relay opens a fresh SQLite connection per request, so the next read\n# sees the new copy.\n#\n# Usage: ferryx-standby-restore.sh <account data dir> [litestream config]\nset -euo pipefail\n\nDATA_DIR=\"${1:?usage: ferryx-standby-restore.sh <account data dir> [litestream config]}\"\nCONFIG=\"${2:-/etc/litestream.yml}\"\nDB=\"$DATA_DIR/account-store.sqlite3\"\nMARKER=\"$DATA_DIR/standby.readonly\"\n\nif [[ ! -f \"$MARKER\" ]]; then\n  echo \"ferryx-standby-restore: $MARKER is absent; this host is writable, refusing to restore\" >&2\n  exit 0\nfi\n\ntmp=\"$(mktemp \"$DATA_DIR/.restore.XXXXXXXX\")\"\nrm -f \"$tmp\"\ntrap 'rm -f \"$tmp\" \"$tmp-wal\" \"$tmp-shm\"' EXIT\ntrap 'exit 143' TERM\ntrap 'exit 130' INT\n\nlitestream restore -config \"$CONFIG\" -if-replica-exists -o \"$tmp\" \"$DB\"\nif [[ ! -f \"$tmp\" ]]; then\n  echo \"ferryx-standby-restore: no replica yet; keeping the current copy\" >&2\n  exit 0\nfi\n\nchmod 600 \"$tmp\"\nmv -f \"$tmp\" \"$DB\"\nrm -f \"$DB-wal\" \"$DB-shm\"\necho \"ferryx-standby-restore: refreshed $DB\"\n"
+    },
+    {
+      "id": "backup-status-script",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /usr/local/bin/ferryx-backup-status.sh",
+      "path": "/usr/local/bin/ferryx-backup-status.sh",
+      "mode": "0755",
+      "content": "#!/usr/bin/env bash\n# Reports the newest Litestream replica time and fails when it is missing or too old.\n#\n# `litestream generations` prints a header and exits 0 for an empty replica, so the rows are\n# what counts. Its `end` column is the time of the newest snapshot or WAL segment.\n#\n# Usage: ferryx-backup-status.sh <account-db-path> [max-age-secs]\nset -euo pipefail\n\nDB=\"${1:?usage: ferryx-backup-status.sh <account-db-path> [max-age-secs]}\"\nMAX_AGE=\"${2:-120}\"\n\nif ! output=\"$(litestream generations -config /etc/litestream.yml \"$DB\" 2>&1)\"; then\n  echo \"BACKUP_CHECK_FAILED: $output\" >&2\n  exit 1\nfi\n\n# RFC 3339 UTC times in one format sort as text; the day count is the standard civil-date sum.\nprintf '%s\\n' \"$output\" | awk -v now=\"$(date -u +%s)\" -v max=\"$MAX_AGE\" '\n  $2 ~ /^[0-9a-f]+$/ && length($2) == 16 && $5 > newest { newest = $5 }\n  END {\n    if (newest == \"\") { print \"BACKUP_MISSING: the replica has no generation\" > \"/dev/stderr\"; exit 1 }\n    if (newest !~ /^[0-9]+-[0-9]+-[0-9]+T[0-9]+:[0-9]+:[0-9]+Z$/) {\n      print \"BACKUP_CHECK_FAILED: unexpected replica time \" newest > \"/dev/stderr\"; exit 1\n    }\n    split(newest, t, /[-T:Z]/)\n    y = t[1]; m = t[2]\n    if (m <= 2) { y--; m += 12 }\n    days = 365 * y + int(y / 4) - int(y / 100) + int(y / 400) + int((153 * (m - 3) + 2) / 5) + t[3] - 719469\n    age = now - (days * 86400 + t[4] * 3600 + t[5] * 60 + t[6])\n    printf \"newest_replica_at=%s age_seconds=%d max_age_seconds=%d\\n\", newest, age, max\n    if (age > max) { print \"BACKUP_STALE: the replica is older than \" max \" s\" > \"/dev/stderr\"; exit 1 }\n  }\n'\n"
     },
     {
       "id": "relay-unit",
@@ -73,11 +82,29 @@
       "content": "[Unit]\nDescription=Refresh the Ferryx warm-standby account database every minute\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=60s\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n"
     },
     {
+      "id": "backup-status-unit",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-backup-status.service",
+      "path": "/etc/systemd/system/ferryx-backup-status.service",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Check Ferryx Litestream backup freshness (backup-status)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser=ferryx\nEnvironmentFile=/etc/ferryx/litestream.env\nExecStart=/usr/local/bin/ferryx-backup-status.sh /var/lib/ferryx/account-data/account-store.sqlite3 120\n"
+    },
+    {
+      "id": "backup-status-timer",
+      "host": "root@primary.example.net",
+      "kind": "file",
+      "description": "write /etc/systemd/system/ferryx-backup-status.timer",
+      "path": "/etc/systemd/system/ferryx-backup-status.timer",
+      "mode": "0644",
+      "content": "[Unit]\nDescription=Check Ferryx Litestream backup freshness every minute\n\n[Timer]\nOnBootSec=90s\nOnUnitActiveSec=60s\nAccuracySec=5s\n\n[Install]\nWantedBy=timers.target\n"
+    },
+    {
       "id": "start-restore",
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "follow the new primary's replica",
-      "command": "sudo systemctl daemon-reload && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer"
+      "command": "sudo systemctl daemon-reload && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer ferryx-backup-status.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer ferryx-backup-status.timer"
     },
     {
       "id": "demoted-health",

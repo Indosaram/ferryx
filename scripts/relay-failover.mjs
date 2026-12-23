@@ -33,6 +33,7 @@
 //   bun scripts/relay-failover.mjs promote-standby --config <file> [--apply] [--confirm-power-off]
 //   bun scripts/relay-failover.mjs demote <primary|standby> --config <file> [--apply]
 //   bun scripts/relay-failover.mjs dns    <primary|standby> --config <file> [--apply]
+//   bun scripts/relay-failover.mjs backup-status   --config <file>   (read-only, runs at once)
 import { spawn } from "node:child_process";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isIPv4 } from "node:net";
@@ -427,7 +428,7 @@ function litestreamInstall(id, host, version) {
 
 /** The jobs a primary uses to push state to its standby; a fenced or demoted host must not run them. */
 const STOP_STANDBY_SYNC =
-  "for u in ferryx-tls-stage-sync; do " +
+  "for u in ferryx-machine-keys-sync ferryx-tls-stage-sync; do " +
   'sudo systemctl disable --now "$u.timer" 2>/dev/null || true; sudo systemctl stop "$u.service" 2>/dev/null || true; done; ';
 
 function dnsUpdateStep(config, role) {
@@ -469,6 +470,9 @@ export function deployStandbyPlan(config) {
   const vars = unitVars(config, s);
   const primarySyncVars = unitVars(config, p, {
     STANDBY_SSH: sh,
+    STANDBY_DATA_DIR: s.dataDir,
+    STANDBY_RELAY_DATA_DIR: s.relayDataDir,
+    STANDBY_USER: s.user,
     TLS_STAGED_DIR,
   });
   const marker = `${s.dataDir}/${STANDBY_MARKER}`;
@@ -484,10 +488,16 @@ export function deployStandbyPlan(config) {
       litestreamInstall("primary-install-litestream", ph, config.litestream.version),
       file(ph, "primary-litestream-config", "/etc/litestream.yml", litestreamYml(config, p)),
       file(ph, "primary-litestream-unit", "/etc/systemd/system/litestream.service", render(template("litestream.service"), unitVars(config, p))),
+      file(ph, "primary-backup-status-script", "/usr/local/bin/ferryx-backup-status.sh", template("ferryx-backup-status.sh"), "0755"),
+      file(ph, "primary-backup-status-unit", "/etc/systemd/system/ferryx-backup-status.service", render(template("ferryx-backup-status.service"), primarySyncVars)),
+      file(ph, "primary-backup-status-timer", "/etc/systemd/system/ferryx-backup-status.timer", template("ferryx-backup-status.timer")),
+      file(ph, "primary-machine-keys-sync-script", "/usr/local/bin/ferryx-machine-keys-sync.sh", template("ferryx-machine-keys-sync.sh"), "0755"),
+      file(ph, "primary-machine-keys-sync-unit", "/etc/systemd/system/ferryx-machine-keys-sync.service", render(template("ferryx-machine-keys-sync.service"), primarySyncVars)),
+      file(ph, "primary-machine-keys-sync-timer", "/etc/systemd/system/ferryx-machine-keys-sync.timer", template("ferryx-machine-keys-sync.timer")),
       file(ph, "primary-tls-stage-sync-script", "/usr/local/bin/ferryx-tls-stage-sync.sh", template("ferryx-tls-stage-sync.sh"), "0755"),
       file(ph, "primary-tls-stage-sync-unit", "/etc/systemd/system/ferryx-tls-stage-sync.service", render(template("ferryx-tls-stage-sync.service"), primarySyncVars)),
       file(ph, "primary-tls-stage-sync-timer", "/etc/systemd/system/ferryx-tls-stage-sync.timer", template("ferryx-tls-stage-sync.timer")),
-      run(ph, "primary-replicate", "start replicating the primary account database", "sudo systemctl daemon-reload && sudo systemctl enable litestream.service && sudo systemctl restart litestream.service"),
+      run(ph, "primary-replicate", "start replicating the primary account database", "sudo systemctl daemon-reload && sudo systemctl enable litestream.service ferryx-backup-status.timer && sudo systemctl restart litestream.service ferryx-backup-status.timer"),
       run(
         ph,
         "primary-replica-exists",
@@ -508,7 +518,7 @@ export function deployStandbyPlan(config) {
       run(sh, "standby-marker", "mark the data directory read-only before any database exists", `sudo -u ${q(s.user)} touch ${q(marker)}`),
       run(ph, "copy-ui", "copy the served remote web client from the primary", `${pushToStandby} --delete ${q(`${p.uiDistDir}/`)} ${q(`${sh}:${s.uiDistDir}/`)}`),
       run(ph, "copy-signing-key", "same account signing key, so grants verify on both hosts", `${pushToStandby} ${q(`${p.dataDir}/account-signing-key.json`)} ${q(`${sh}:${s.dataDir}/account-signing-key.json`)}`),
-      run(ph, "copy-relay-keys", "same durable machine key registry", `${pushToStandby} ${q(`${p.relayDataDir}/machine_keys.json`)} ${q(`${sh}:${s.relayDataDir}/machine_keys.json`)}`),
+      run(ph, "copy-relay-keys", "same durable machine key registry", `sudo /usr/local/bin/ferryx-machine-keys-sync.sh ${q(p.relayDataDir)} ${q(p.dataDir)} ${q(sh)} ${q(s.dataDir)} ${q(s.relayDataDir)} ${q(s.user)}`),
       run(
         ph,
         "copy-tls-cache",
@@ -518,27 +528,30 @@ export function deployStandbyPlan(config) {
       run(
         ph,
         "primary-sync-timers",
-        "enable the periodic staged TLS cache refresh",
-        "sudo systemctl daemon-reload && sudo systemctl enable ferryx-tls-stage-sync.timer && sudo systemctl restart ferryx-tls-stage-sync.timer",
+        "enable scheduled 60s machine_keys.json atomic sync and periodic staged TLS cache refresh",
+        "sudo systemctl daemon-reload && sudo systemctl enable ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer && sudo systemctl restart ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer",
       ),
       local("copy-binary", "ship the release binary", `scp src-tauri/target/release/ferryx-relay ${q(`${sh}:/tmp/ferryx-relay`)}`),
       run(sh, "install-binary", "install the relay binary", `sudo install -m 0755 /tmp/ferryx-relay ${q(s.binary)}`),
       litestreamInstall("standby-install-litestream", sh, config.litestream.version),
       file(sh, "standby-litestream-config", "/etc/litestream.yml", litestreamYml(config, s)),
       file(sh, "standby-restore-script", "/usr/local/bin/ferryx-standby-restore.sh", template("ferryx-standby-restore.sh"), "0755"),
+      file(sh, "standby-backup-status-script", "/usr/local/bin/ferryx-backup-status.sh", template("ferryx-backup-status.sh"), "0755"),
       file(sh, "standby-relay-unit", "/etc/systemd/system/ferryx-relay.service", render(template("ferryx-relay.service"), vars)),
       file(sh, "standby-relay-dropin", "/etc/systemd/system/ferryx-relay.service.d/standby.conf", render(template("standby.conf"), vars)),
       file(sh, "standby-restore-unit", "/etc/systemd/system/ferryx-standby-restore.service", render(template("ferryx-standby-restore.service"), vars)),
       file(sh, "standby-restore-timer", "/etc/systemd/system/ferryx-standby-restore.timer", template("ferryx-standby-restore.timer")),
+      file(sh, "standby-backup-status-unit", "/etc/systemd/system/ferryx-backup-status.service", render(template("ferryx-backup-status.service"), vars)),
+      file(sh, "standby-backup-status-timer", "/etc/systemd/system/ferryx-backup-status.timer", template("ferryx-backup-status.timer")),
       file(sh, "standby-litestream-unit", "/etc/systemd/system/litestream.service", render(template("litestream.service"), vars)),
       run(sh, "standby-first-restore", "restore the primary's database into the read-only data dir", "sudo systemctl daemon-reload && sudo systemctl start ferryx-standby-restore.service"),
       run(
         sh,
         "standby-start",
-        "start the relay and the restore timer; the standby never replicates",
+        "start the relay, the restore timer, and backup-status timer; the standby never replicates",
         "sudo systemctl disable --now litestream.service && " +
-          "sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer && " +
-          "sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer",
+          "sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer ferryx-backup-status.timer && " +
+          "sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer ferryx-backup-status.timer",
       ),
       healthCheck("standby-health", sh, config, s.directHostname, "standby"),
       run(
@@ -663,15 +676,18 @@ export function demotePlan(config, role) {
       run(target, "add-marker", "refuse account writes from here on", `sudo -u ${q(host.user)} touch ${q(`${host.dataDir}/${STANDBY_MARKER}`)}`),
       file(target, "demote-litestream-config", "/etc/litestream.yml", litestreamYml(config, host)),
       file(target, "restore-script", "/usr/local/bin/ferryx-standby-restore.sh", template("ferryx-standby-restore.sh"), "0755"),
+      file(target, "backup-status-script", "/usr/local/bin/ferryx-backup-status.sh", template("ferryx-backup-status.sh"), "0755"),
       file(target, "relay-unit", "/etc/systemd/system/ferryx-relay.service", render(template("ferryx-relay.service"), vars)),
       file(target, "relay-dropin", "/etc/systemd/system/ferryx-relay.service.d/standby.conf", render(template("standby.conf"), vars)),
       file(target, "restore-unit", "/etc/systemd/system/ferryx-standby-restore.service", render(template("ferryx-standby-restore.service"), vars)),
       file(target, "restore-timer", "/etc/systemd/system/ferryx-standby-restore.timer", template("ferryx-standby-restore.timer")),
+      file(target, "backup-status-unit", "/etc/systemd/system/ferryx-backup-status.service", render(template("ferryx-backup-status.service"), vars)),
+      file(target, "backup-status-timer", "/etc/systemd/system/ferryx-backup-status.timer", template("ferryx-backup-status.timer")),
       run(
         target,
         "start-restore",
         "follow the new primary's replica",
-        "sudo systemctl daemon-reload && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer",
+        "sudo systemctl daemon-reload && sudo systemctl enable ferryx-relay.service ferryx-standby-restore.timer ferryx-backup-status.timer && sudo systemctl restart ferryx-relay.service ferryx-standby-restore.timer ferryx-backup-status.timer",
       ),
       healthCheck("demoted-health", target, config, host.directHostname, "standby"),
     ],
@@ -692,6 +708,24 @@ export function dnsPlan(config, role) {
   };
 }
 
+/** Read-only: runs the primary's own freshness check, the one its systemd timer runs. */
+export function backupStatusPlan(config) {
+  const db = `${config.primary.dataDir}/${DB_FILENAME}`;
+  return {
+    command: "backup-status",
+    publicHostname: config.publicHostname,
+    blockedOn: null,
+    steps: [
+      run(
+        hostTarget(config, "primary"),
+        "backup-status",
+        "report the newest Litestream replica time; fails when it is missing or older than 120 s",
+        `sudo sh -c ${q(`set -a && . /etc/ferryx/litestream.env && set +a && /usr/local/bin/ferryx-backup-status.sh ${q(db)}`)}`,
+      ),
+    ],
+  };
+}
+
 export function planFor(command, config, arg) {
   switch (command) {
     case "deploy-standby":
@@ -702,6 +736,9 @@ export function planFor(command, config, arg) {
       return demotePlan(config, arg);
     case "dns":
       return dnsPlan(config, arg);
+    case "backup-status":
+      if (arg !== undefined) throw new FailoverConfigError("USAGE", "backup-status takes no argument");
+      return backupStatusPlan(config);
     default:
       throw new FailoverConfigError("USAGE", `unknown command ${command}`);
   }
@@ -935,13 +972,13 @@ export async function main(argv) {
   const config = loadConfig(resolvedConfigPath);
   const [command, arg, extra] = positional;
   if (!command || extra !== undefined) {
-    throw new FailoverConfigError("USAGE", "expected <deploy-standby|promote-standby|demote|dns> [role]");
+    throw new FailoverConfigError("USAGE", "expected <deploy-standby|promote-standby|demote|dns|backup-status> [role]");
   }
   if (confirmPowerOff && command !== "promote-standby") {
     throw new FailoverConfigError("USAGE", `${CONFIRM_POWER_OFF} applies only to promote-standby`);
   }
   const plan = planFor(command, config, arg);
-  if (!apply) {
+  if (!apply && command !== "backup-status") {
     console.log(JSON.stringify({ dryRun: true, ...plan }, null, 2));
     return;
   }

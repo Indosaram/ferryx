@@ -144,6 +144,7 @@ own supervisor.
 ```bash
 bun scripts/relay-failover.mjs deploy-standby  --config ~/ferryx-relay-failover.json   # dry run
 bun scripts/relay-failover.mjs deploy-standby  --config ~/ferryx-relay-failover.json --apply
+bun scripts/relay-failover.mjs backup-status   --config ~/ferryx-relay-failover.json
 bun scripts/relay-failover.mjs dns primary     --config ~/ferryx-relay-failover.json --apply
 bun scripts/relay-failover.mjs promote-standby --config ~/ferryx-relay-failover.json --apply
 bun scripts/relay-failover.mjs demote primary  --config ~/ferryx-relay-failover.json --apply
@@ -156,8 +157,8 @@ on purpose.
 
 Secrets never enter a plan, argv, or log. SSH logins for `primary.ssh` and `standby.ssh`
 must be root or have passwordless `sudo`, because `deploy-standby` reads mode-`0700` `ferryx`
-directories via `sudo rsync` (`copy-ui`, `copy-signing-key`, `copy-relay-keys`) and runs
-`ferryx-tls-stage-sync.sh` as root (`copy-tls-cache`) while managing systemd
+directories via `sudo rsync` (`copy-ui`, `copy-signing-key`) and runs `ferryx-machine-keys-sync.sh` and
+`ferryx-tls-stage-sync.sh` as root (`copy-relay-keys`, `copy-tls-cache`) while managing systemd
 units. The copies and the sync timers run `ssh <standby.ssh>` as root on the primary, so root there
 needs a key and a known host entry for the standby. Redeploying
 restarts `litestream.service`, `ferryx-relay.service`, and enabled timers so updated units take
@@ -172,9 +173,20 @@ effect. Before `deploy-standby`, create on both hosts:
 `deploy-standby` also copies the account signing key and the relay machine key registry from
 the primary, so grants and control-channel keys verify on either host. On the primary it enables:
 
+- `ferryx-machine-keys-sync.timer` (every 60 s): replaces `machine_keys.json` on the standby by
+  atomic rename, so machines without an account keep their key binding after a promotion. The
+  receiver must carry `standby.readonly`, so an old primary that boots again cannot overwrite the
+  registry of the host that replaced it;
 - `ferryx-tls-stage-sync.timer` (every 6 h): refreshes the root-only (`0700`) copy of the
   canonical TLS certificate cache at `/var/lib/ferryx-relay-tls-staged`, so renewed certificates
   are staged before a promotion without exposing private keys to the standby relay.
+
+Both hosts run `ferryx-backup-status.timer` (every 60 s). Its service fails when the newest
+Litestream replica time is missing or older than 120 s. `relay-failover.mjs backup-status` runs the
+same check on the primary over SSH; it is read-only, so it runs without `--apply`, and it exits
+non-zero when the check fails. The replica time advances only when the database changes. Supervisor
+lease renewals write every 20 s, so a stale result on a relay in use means replication stopped; a
+relay that nobody uses also reports `BACKUP_STALE`.
 
 ## Cloudflare DNS failover
 
@@ -207,6 +219,16 @@ standby causes an outage rather than automatic switchover. The readiness checks 
 `deploy-standby` (`standby-health` with `curl --resolve` on `standby.directHostname`, and
 `standby-refuses-writes` expecting `ACCOUNT_STORE_READ_ONLY`) verify the live standby without
 interrupting the primary.
+
+`scripts/relay-failover-drill.sh --relay-bin <path> [--evidence-dir <dir>]` rehearses the whole
+procedure on a Linux host with a real `ferryx-relay` (built with `--no-default-features --features
+server`) and Litestream 0.3.13, pinned by SHA-256. It needs no root and touches no real host. Every
+step goes through the real CLI with `--apply`: deploy, kill the primary under a fixed-rate writer,
+promote with `--confirm-power-off`, boot the old primary again, demote it, let the backup alarm
+fire, and fail back. Shims stand in for `ssh`, `sudo`, `systemctl`, the S3 bucket, TLS and the
+Cloudflare API; the header of the script lists them. The run fails unless the newest restored write
+is at most 60 s older than the kill, `PRAGMA integrity_check` is `ok`, the lease epoch rises by
+exactly one, and a machine registered during the drill is admitted after the promotion.
 
 ## Promotion and failback
 
@@ -270,7 +292,8 @@ host as a warm standby. Writes the old primary accepted after the promotion are 
 
 Then swap the `primary` and `standby` objects in the failover config and run
 `deploy-standby --apply`. The config now names the hosts by the roles they have, the new primary
-stages its TLS cache and machine keys on the new standby. To fail back later, run `promote-standby --apply` with that swapped config. Without the swap,
+stages its TLS cache and machine keys on the new standby, and `backup-status` checks the new
+primary. To fail back later, run `promote-standby --apply` with that swapped config. Without the swap,
 `promote-standby` refuses, because its target is already the primary.
 
 Never remove a marker by hand while the other host is writable, and never start a promoted relay
