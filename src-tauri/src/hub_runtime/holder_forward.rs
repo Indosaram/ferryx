@@ -41,11 +41,14 @@ pub(crate) fn holder_response<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DaemonResponse>> + Send + 'a>> {
     Box::pin(async move {
         let holder = current_holder()?;
-        let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
+        let hosts: Box<dyn PairedHosts> = match request {
+            DaemonRequest::SupervisorChatV1 { .. } => holder_link::chat_hosts(),
+            _ => Box::new(holder_link::DaemonPairedHosts(DaemonClient::new())),
+        };
         let route = HolderRoute {
             link: &holder_link::LINK,
             holder: &holder,
-            hosts: &hosts,
+            hosts: hosts.as_ref(),
             account: &holder_link::AccountService,
         };
         holder_response_via(&route, state, request, pane_peer).await

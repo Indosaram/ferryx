@@ -11897,6 +11897,112 @@ pub(crate) mod tests {
         raw.len() >= split + 4 + length
     }
 
+    /// A supervisor chat turn of the largest size crosses the relay inside the end-to-end session
+    /// and is answered by the holder's real route.
+    #[tokio::test]
+    async fn a_chat_turn_of_the_largest_size_crosses_the_relay_end_to_end() {
+        use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+        const MACHINE: &str = "e2e-machine";
+        const RELAY_TOKEN: &str = "e2e-device-token";
+
+        let root = tempfile::tempdir().unwrap();
+        let holder = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let auth = &holder.remote_state().auth_manager;
+        auth.register_account_machine_capability(
+            "peer-grant",
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            None,
+            Some("standby".to_owned()),
+        )
+        .unwrap();
+        let (bearer, _) = auth
+            .exchange_pairing_code_with_installation("peer-grant", "standby", Some("standby"))
+            .unwrap();
+        crate::hub_runtime::chat_dispatch::use_test_stores(Some((
+            ferryx_hub::storage::memory().await.unwrap(),
+            ferryx_hub::sync::MemoryStore::in_memory().await.unwrap(),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = listener.local_addr().unwrap();
+        let router = crate::remote::server::create_remote_router(holder.remote_state().clone());
+        let gateway = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let http = base.replace("ws://", "http://");
+        let (_generation, mut notices, _grants) = state.register_control_channel(MACHINE.into());
+        state.register_device_token(MACHINE, RELAY_TOKEN);
+        let machine = e2e_attach_identity();
+        let client_dir = tempfile::tempdir().unwrap();
+        let device_public = crate::remote::attach_client::load_or_generate_client_attach_identity(
+            client_dir.path(),
+        )
+        .unwrap()
+        .public_key;
+        let allocated = allocate_e2e(&http, RELAY_TOKEN, MACHINE).await;
+        notices.recv().await.expect("control notice");
+        let (mut to_gateway, gateway_local) = tokio::io::duplex(64 * 1024);
+        let bridge = tokio::spawn(async move {
+            let mut tcp = tokio::net::TcpStream::connect(gateway_addr).await.unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut to_gateway, &mut tcp).await;
+        });
+        let daemon = spawn_e2e_daemon(
+            base.clone(),
+            allocated.session_id.clone(),
+            MACHINE,
+            machine.clone(),
+            device_public,
+            gateway_local,
+        );
+        let mut secure = crate::paired_host::attach::attach_relay_session(
+            &base,
+            &allocated.session_id,
+            MACHINE,
+            &machine.public_key,
+            "7",
+            client_dir.path(),
+        )
+        .await
+        .expect("client attach handshake");
+
+        let op = |binding: &str| {
+            serde_json::json!({"op": "listThreads", "query": {"projectBinding": binding}})
+                .to_string()
+        };
+        let limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+        let body = op(&"x".repeat(limit - op("").len()));
+        assert_eq!(body.len(), limit);
+        let request = format!(
+            "POST /api/v1/supervisor/peer/chat HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {limit}\r\n\r\n{body}"
+        );
+        let answered = timeout(Duration::from_secs(600), async {
+            for chunk in request
+                .as_bytes()
+                .chunks(crate::remote::attach_crypto::MAX_ATTACH_FRAME)
+            {
+                secure.send_frame(chunk).await.expect("send the turn");
+            }
+            let mut response = Vec::new();
+            while !http_response_complete(&response) {
+                response.extend_from_slice(&secure.recv_frame().await.expect("response frame"));
+            }
+            String::from_utf8(response).unwrap()
+        })
+        .await
+        .expect("the turn is answered in time");
+        crate::hub_runtime::chat_dispatch::use_test_stores(None);
+
+        assert!(answered.starts_with("HTTP/1.1 200 OK\r\n"), "{answered}");
+        assert!(answered.contains(r#""threads":[]"#), "{answered}");
+        for task in [bridge, daemon, gateway, server] {
+            task.abort();
+        }
+    }
+
     #[tokio::test]
     async fn an_e2e_host_proxy_request_never_reaches_the_relay_in_plaintext() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
