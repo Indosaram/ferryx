@@ -6654,7 +6654,6 @@ impl DaemonServer {
                 allow_clipboard,
                 allow_microphone,
             } => host.set(enabled, allow_input, allow_clipboard, allow_microphone),
-            DaemonRequest::RemoteDesktopHostMicRefresh => Ok(host.refresh_mic()),
             DaemonRequest::RemoteDesktopHostRespond {
                 request_id,
                 approve,

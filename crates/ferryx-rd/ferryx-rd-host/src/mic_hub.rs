@@ -34,6 +34,9 @@ const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
 /// toward, and never reaches, full scale.
 const SOFT_CLIP_KNEE: f32 = 0.8;
 const SINK_STATE_UNKNOWN: u8 = u8::MAX;
+/// How long a reader waits for the probe before it keeps the last known state, because
+/// coreaudiod can hang. Shorter than the worker control client's timeout.
+const PROBE_LIMIT: Duration = Duration::from_secs(1);
 
 /// Creates the virtual microphone; called on the pacing thread.
 pub type SinkFactory = Arc<dyn Fn() -> Box<dyn VirtualMicSink> + Send + Sync>;
@@ -59,6 +62,9 @@ struct Shared {
     generation: AtomicU64,
     listener: OnceLock<ChangeListener>,
     sink_state: AtomicU8,
+    /// When the probe thread that is out started. At most one is, so a hung probe costs one.
+    probing: Mutex<Option<Instant>>,
+    probe_done: Condvar,
     active: AtomicUsize,
     control: Mutex<Control>,
     /// Wakes the pacer early when a guest stops.
@@ -138,6 +144,8 @@ impl MicMixerHub {
                 generation: AtomicU64::new(0),
                 listener: OnceLock::new(),
                 sink_state: AtomicU8::new(SINK_STATE_UNKNOWN),
+                probing: Mutex::new(None),
+                probe_done: Condvar::new(),
                 active: AtomicUsize::new(0),
                 control: Mutex::default(),
                 wake: Condvar::new(),
@@ -208,30 +216,47 @@ impl MicMixerHub {
         if let Ok(state) = MicSinkState::try_from(known) {
             return state;
         }
-        let probed = (self.shared.probe)();
-        // A pacer that published meanwhile knows better than the probe.
+        self.shared.probe_sink();
+        // No answer in time reads as failed until the probe answers, which signals a change.
         match self.shared.sink_state.compare_exchange(
             SINK_STATE_UNKNOWN,
-            probed as u8,
+            MicSinkState::Failed as u8,
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => probed,
-            Err(current) => MicSinkState::try_from(current).unwrap_or(probed),
+            Ok(_) => MicSinkState::Failed,
+            Err(current) => MicSinkState::try_from(current).unwrap_or(MicSinkState::Failed),
         }
     }
 
-    /// Probes again, e.g. after the virtual microphone was installed or
-    /// removed. A running sink reports its own state instead.
+    /// Probes again, because the virtual microphone may have been installed or
+    /// removed since. A running sink reports its own state instead. Blocks for
+    /// [`PROBE_LIMIT`] at most, so call it off the async runtime.
     pub fn refresh_sink_state(&self) {
-        if self.shared.lock().running {
-            return;
+        if !self.shared.lock().running {
+            self.shared.probe_sink();
         }
-        let probed = (self.shared.probe)();
-        let control = self.shared.lock();
-        if !control.running {
-            self.shared.publish_sink_state(probed);
+    }
+
+    /// [`Self::refresh_sink_state`] for a caller that must not wait, such as a
+    /// session starting: a changed answer reaches every session through
+    /// [`Self::generation`].
+    pub fn start_sink_refresh(&self) {
+        if !self.shared.lock().running {
+            drop(self.shared.start_probe());
         }
+    }
+
+    /// Whether [`Self::status`] answers without waiting. False only while the
+    /// first probe is out and within [`PROBE_LIMIT`].
+    pub fn status_ready(&self) -> bool {
+        self.shared.sink_state.load(Ordering::Acquire) != SINK_STATE_UNKNOWN
+            || !self
+                .shared
+                .probing
+                .lock()
+                .expect("mic probe poisoned")
+                .is_some_and(|started| started.elapsed() < PROBE_LIMIT)
     }
 
     /// `MicStatus` for a guest; `granted` is that guest's own grant.
@@ -254,6 +279,57 @@ impl Shared {
             .checked_duration_since(self.epoch)
             .unwrap_or_default()
             .as_micros() as u64
+    }
+
+    /// Starts the probe on a thread of its own unless one is already out. No
+    /// hub lock is held while it runs.
+    fn start_probe(self: &Arc<Self>) -> MutexGuard<'_, Option<Instant>> {
+        let mut probing = self.probing.lock().expect("mic probe poisoned");
+        if probing.is_none() {
+            let shared = Arc::clone(self);
+            match thread::Builder::new()
+                .name("ferryx-mic-probe".into())
+                .spawn(move || shared.run_probe())
+            {
+                Ok(_) => *probing = Some(Instant::now()),
+                Err(error) => warn!(%error, "microphone probe thread failed to start"),
+            }
+        }
+        probing
+    }
+
+    /// Waits for the probe until it is [`PROBE_LIMIT`] old.
+    fn probe_sink(self: &Arc<Self>) {
+        let probing = self.start_probe();
+        let Some(started) = *probing else {
+            return;
+        };
+        let left = PROBE_LIMIT.saturating_sub(started.elapsed());
+        drop(
+            self.probe_done
+                .wait_timeout_while(probing, left, |probing| probing.is_some())
+                .expect("mic probe poisoned"),
+        );
+    }
+
+    fn run_probe(&self) {
+        let probed = (self.probe)();
+        {
+            let control = self.lock();
+            // The first answer is no change: whoever asked reads it now. After that a
+            // running pacer knows better than the probe.
+            let first = self.sink_state.compare_exchange(
+                SINK_STATE_UNKNOWN,
+                probed as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            if first.is_err() && !control.running {
+                self.publish_sink_state(probed);
+            }
+        }
+        *self.probing.lock().expect("mic probe poisoned") = None;
+        self.probe_done.notify_all();
     }
 
     fn publish_sink_state(&self, state: MicSinkState) {
@@ -929,5 +1005,63 @@ mod tests {
         assert_eq!(hub.sink_state(), MicSinkState::Ready);
         assert_eq!(hub.status(true).sink, MicSinkState::Ready);
         assert!(hub.generation() > before, "sessions resend MicStatus");
+    }
+
+    #[test]
+    fn mic_hub_has_no_status_to_give_until_the_first_probe_answers() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let hub = MicMixerHub::new(
+            Arc::new(|| -> Box<dyn VirtualMicSink> { unreachable!("no guest is active") }),
+            Arc::new(move || {
+                let released = released.lock().expect("one probe at a time");
+                released.recv().expect("the test releases the probe");
+                MicSinkState::Ready
+            }),
+        );
+        hub.start_sink_refresh();
+        assert!(!hub.status_ready());
+        release.send(()).expect("the probe waits");
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+        assert!(hub.status_ready());
+    }
+
+    #[test]
+    fn mic_hub_keeps_the_last_state_while_the_probe_hangs() {
+        let hung = Arc::new(AtomicBool::new(false));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (probe_hung, probe_asked) = (Arc::clone(&hung), Arc::clone(&asked));
+        let hub = MicMixerHub::new(
+            Arc::new(|| -> Box<dyn VirtualMicSink> { unreachable!("no guest is active") }),
+            Arc::new(move || {
+                probe_asked.fetch_add(1, Ordering::SeqCst);
+                if !probe_hung.load(Ordering::SeqCst) {
+                    return MicSinkState::Ready;
+                }
+                let released = released.lock().expect("one probe at a time");
+                released.recv().expect("the test releases the probe");
+                MicSinkState::NotInstalled
+            }),
+        );
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+        let (changes, changed) = std::sync::mpsc::channel();
+        assert!(hub.set_change_listener(Box::new(move || {
+            let _ = changes.send(());
+        })));
+        hung.store(true, Ordering::SeqCst);
+
+        // Neither read gets an answer, and the second starts no second probe.
+        hub.refresh_sink_state();
+        hub.refresh_sink_state();
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+        release.send(()).expect("the probe still waits");
+        changed
+            .recv_timeout(BOUND)
+            .expect("the late answer is signalled");
+        assert_eq!(hub.sink_state(), MicSinkState::NotInstalled);
     }
 }

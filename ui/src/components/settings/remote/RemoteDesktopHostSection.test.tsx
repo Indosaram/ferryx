@@ -146,6 +146,52 @@ describe("RemoteDesktopHostSection microphone", () => {
     expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
   });
 
+  const noSink: RdHostMicState = {
+    ...readyMic, sink: "unsupported", installedVersion: null, bundledVersion: null, installable: false,
+  };
+
+  it("does not let an unsupported host grant the microphone or ask for the grant", async () => {
+    serveHost({ ...baseState, enabled: true, running: true, allowMicrophone: false, mic: noSink });
+    render(<RemoteDesktopHostSection />);
+    await screen.findByTestId("rd-host-microphone");
+    expect(screen.getByRole("switch", { name: "Allow input" })).toBeEnabled();
+    expect(screen.getByRole("switch", { name: "Allow microphone" })).toBeDisabled();
+    expect(screen.queryByTestId("rd-host-mic-grant-hint")).toBeNull();
+  });
+
+  it("keeps a saved grant on an unsupported host and still lets the owner revoke it", async () => {
+    let state: RdHostState = { ...baseState, enabled: true, running: true, allowMicrophone: true, mic: noSink };
+    serveHost(state, {
+      cmd_rd_host_set: (args) => (state = { ...state, ...args }),
+    });
+    render(<RemoteDesktopHostSection />);
+    await screen.findByTestId("rd-host-microphone");
+    fireEvent.click(screen.getByRole("switch", { name: "Allow input" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", {
+        enabled: true,
+        allowInput: true,
+        allowClipboard: false,
+        allowMicrophone: true,
+      }),
+    );
+    const grant = screen.getByRole("switch", { name: "Allow microphone" });
+    await waitFor(() => expect(grant).toBeEnabled());
+    expect(grant).toBeChecked();
+    fireEvent.click(grant);
+    await waitFor(() => expect(grant).not.toBeChecked());
+    expect(grant).toBeDisabled();
+  });
+
+  it("keeps the grant and the install path on a supported host without the driver", async () => {
+    const missing: RdHostMicState = { ...readyMic, sink: "notInstalled", installedVersion: null };
+    serveHost({ ...baseState, enabled: true, running: true, allowMicrophone: false, mic: missing });
+    render(<RemoteDesktopHostSection />);
+    expect(await screen.findByRole("button", { name: "Install" })).toBeEnabled();
+    expect(screen.getByRole("switch", { name: "Allow microphone" })).toBeEnabled();
+    expect(screen.getByTestId("rd-host-mic-grant-hint")).toBeInTheDocument();
+  });
+
   it("shows who is talking into the microphone and follows rd-host-mic", async () => {
     let state: RdHostState = { ...baseState, enabled: true, running: true, allowMicrophone: true, mic: readyMic };
     invoke.mockImplementation(async (command: string) => {
@@ -178,6 +224,25 @@ describe("RemoteDesktopHostSection microphone", () => {
     expect(await screen.findByText("Ferryx Microphone is installed.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Uninstall" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+  });
+
+  it("moves the status line and the driver buttons together when the host is read again", async () => {
+    let state: RdHostState = {
+      ...baseState,
+      enabled: true,
+      running: true,
+      mic: { ...readyMic, sink: "notInstalled", installedVersion: null },
+    };
+    serveHost(state, { cmd_rd_host_state: () => state });
+    render(<RemoteDesktopHostSection />);
+    expect(await screen.findByRole("button", { name: "Install" })).toBeEnabled();
+    await waitFor(() => expect(listeners.has("rd-host-mic")).toBe(true));
+    // Installed outside the app: the host's read probes again, so both halves are current.
+    state = { ...state, mic: readyMic };
+    act(() => listeners.get("rd-host-mic")?.({ payload: { activeGuests: [] } }));
+    expect(await screen.findByRole("button", { name: "Uninstall" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+    expect(screen.getByTestId("rd-host-mic-sink")).toHaveAttribute("data-sink", "ready");
   });
 
   it("shows the typed error and stays NotInstalled when the admin prompt is dismissed", async () => {
@@ -217,7 +282,10 @@ describe("RemoteDesktopHostSection microphone", () => {
     });
     render(<RemoteDesktopHostSection />);
     expect(await screen.findByTestId("rd-host-mic-notice")).toHaveTextContent(notice);
-    expect(screen.getByTestId("rd-host-mic-sink")).toHaveAttribute("data-sink", sink);
+    // A host without a virtual microphone shows the reason alone.
+    expect(screen.queryByTestId("rd-host-mic-sink")?.getAttribute("data-sink") ?? null).toBe(
+      sink === "unsupported" ? null : sink,
+    );
     expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Uninstall" })).toBeNull();
   });

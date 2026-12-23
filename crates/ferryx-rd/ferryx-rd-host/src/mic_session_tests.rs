@@ -54,6 +54,17 @@ struct MicRig {
 
 impl MicRig {
     fn start(peer_caps: Capabilities, granted: bool) -> Self {
+        let log = Log::new();
+        let hub = Arc::new(recording_hub(&log, MicSinkState::Ready));
+        Self::start_with_hub(peer_caps, granted, log, hub)
+    }
+
+    fn start_with_hub(
+        peer_caps: Capabilities,
+        granted: bool,
+        log: Log,
+        hub: Arc<MicMixerHub>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store = PairingStore::new(dir.path().join("pairing.json"));
         store
@@ -91,9 +102,8 @@ impl MicRig {
             allow_microphone: Arc::clone(&allow_microphone),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         };
-        let log = Log::new();
         let mut server = HostServer::bind_with_media(config, Arc::new(IdleMedia)).unwrap();
-        server.set_mic_hub(Arc::new(recording_hub(&log, MicSinkState::Ready)));
+        server.set_mic_hub(hub);
         let tcp_addr = server.tcp_addr().unwrap();
         let host_udp = server.udp_addr().unwrap();
         let server = thread::spawn(move || server.serve_n(1));
@@ -302,6 +312,34 @@ fn mic_session_grant_gates_frames_and_status_follows_every_toggle() {
     // Revoking the grant is reported too.
     rig.allow_microphone.store(false, Ordering::SeqCst);
     assert!(!rig.next_mic_status().granted);
+    rig.finish();
+}
+
+#[test]
+fn mic_session_start_probes_again_without_waiting_for_the_answer() {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let asked = AtomicBool::new(false);
+    let hub = Arc::new(MicMixerHub::new(
+        Arc::new(|| -> Box<dyn crate::virtual_mic::VirtualMicSink> {
+            unreachable!("no guest talks")
+        }),
+        Arc::new(move || {
+            if !asked.swap(true, Ordering::SeqCst) {
+                return MicSinkState::NotInstalled;
+            }
+            let released = released.lock().expect("one probe at a time");
+            released.recv().expect("the test releases the probe");
+            MicSinkState::Ready
+        }),
+    ));
+    // The host's last probe predates the install.
+    assert_eq!(hub.sink_state(), MicSinkState::NotInstalled);
+    let mut rig = MicRig::start_with_hub(Capabilities::MIC_UPLINK, true, Log::new(), hub);
+    // The session does not wait for its probe: the last known state goes out first.
+    assert_eq!(rig.next_mic_status().sink, MicSinkState::NotInstalled);
+    release.send(()).expect("the session started a probe");
+    assert_eq!(rig.next_mic_status().sink, MicSinkState::Ready);
     rig.finish();
 }
 

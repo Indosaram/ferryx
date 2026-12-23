@@ -637,17 +637,17 @@ impl RdMicUplink {
         if !self.peer_supported {
             return Some(MicUnavailable::PeerUnsupported);
         }
-        let status = match self.status {
-            Some(status) if status.granted => status,
-            _ => return Some(MicUnavailable::NotGranted),
+        let Some(status) = self.status else {
+            return Some(MicUnavailable::NotGranted);
         };
         match status.sink {
+            // Said first: allowing the microphone on such a host would change nothing.
+            MicSinkState::Unsupported => Some(MicUnavailable::HostUnsupported),
+            _ if !status.granted => Some(MicUnavailable::NotGranted),
             MicSinkState::Ready => None,
             MicSinkState::NotInstalled => Some(MicUnavailable::NotInstalled),
             MicSinkState::NeedsUpdate => Some(MicUnavailable::NeedsUpdate),
-            MicSinkState::Unsupported | MicSinkState::Failed => {
-                Some(MicUnavailable::HostUnsupported)
-            }
+            MicSinkState::Failed => Some(MicUnavailable::HostUnsupported),
         }
     }
 
@@ -1373,6 +1373,24 @@ pub(crate) mod tests {
             (MicSinkState::Failed, MicUnavailable::HostUnsupported),
         ] {
             uplink.on_status(granted(sink));
+            assert_eq!(uplink.state().reason, Some(reason));
+        }
+        assert_eq!(mic.opens(), 0);
+    }
+
+    #[test]
+    fn remote_desktop_mic_reports_an_unsupported_host_before_a_missing_grant() {
+        let (mut uplink, _host, mic) = uplink(true);
+        for (sink, reason) in [
+            (MicSinkState::Unsupported, MicUnavailable::HostUnsupported),
+            (MicSinkState::NotInstalled, MicUnavailable::NotGranted),
+            (MicSinkState::Failed, MicUnavailable::NotGranted),
+        ] {
+            uplink.on_status(MicStatus {
+                granted: false,
+                sink,
+                active_guests: 0,
+            });
             assert_eq!(uplink.state().reason, Some(reason));
         }
         assert_eq!(mic.opens(), 0);

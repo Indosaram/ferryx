@@ -5469,7 +5469,10 @@ impl HostServer {
                         let granted = self.config.allow_microphone.load(Ordering::SeqCst);
                         mic.set_active(granted && mic_enabled);
                         let generation = self.mic_hub.generation();
-                        if mic_status_sent != Some((granted, generation)) {
+                        // Nothing to say until the first probe answers; the loop asks again.
+                        if mic_status_sent != Some((granted, generation))
+                            && self.mic_hub.status_ready()
+                        {
                             send_tcp_control(
                                 &mut stream,
                                 ControlMessage::MicStatus(self.mic_hub.status(granted)),
@@ -6247,6 +6250,8 @@ impl HostServer {
                             && host_caps.contains(Capabilities::MIC_UPLINK)
                         {
                             mic = Some(self.mic_hub.join(guest.name.clone()));
+                            // The driver may have come or gone since the last probe.
+                            self.mic_hub.start_sink_refresh();
                         }
                         active_guest = Some(guest);
                         state = SessionState::Authenticated;
