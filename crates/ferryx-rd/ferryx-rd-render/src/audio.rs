@@ -17,6 +17,8 @@ use std::{
 };
 
 #[cfg(feature = "cpal-output")]
+use crate::devices::Direction;
+#[cfg(feature = "cpal-output")]
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     BufferSize, Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
@@ -826,10 +828,7 @@ pub struct AudioOutputDevice {
 #[cfg(feature = "cpal-output")]
 impl AudioOutputDevice {
     pub fn name(&self) -> Result<String, AudioError> {
-        self.device
-            .description()
-            .map(|description| description.name().to_owned())
-            .map_err(|error| AudioError::Device(error.to_string()))
+        crate::devices::name(&self.device)
     }
 
     /// True when the device offers any configuration the output path can
@@ -1166,9 +1165,8 @@ pub struct CpalAudioOutput {
 #[cfg(feature = "cpal-output")]
 impl CpalAudioOutput {
     pub fn output_devices() -> Result<Vec<AudioOutputDevice>, AudioError> {
-        Ok(cpal::default_host()
-            .output_devices()
-            .map_err(|error| AudioError::Device(error.to_string()))?
+        Ok(crate::devices::list(Direction::Output)?
+            .into_iter()
             .map(|device| AudioOutputDevice { device })
             .collect())
     }
@@ -1730,10 +1728,7 @@ pub struct AudioInputDevice {
 #[cfg(feature = "cpal-output")]
 impl AudioInputDevice {
     pub fn name(&self) -> Result<String, AudioError> {
-        self.device
-            .description()
-            .map(|description| description.name().to_owned())
-            .map_err(|error| AudioError::Device(error.to_string()))
+        crate::devices::name(&self.device)
     }
 
     /// True when the device offers any configuration the capture path can
@@ -1820,9 +1815,8 @@ pub struct CpalAudioInput {
 #[cfg(feature = "cpal-output")]
 impl CpalAudioInput {
     pub fn input_devices() -> Result<Vec<AudioInputDevice>, AudioError> {
-        Ok(cpal::default_host()
-            .input_devices()
-            .map_err(|error| AudioError::Device(error.to_string()))?
+        Ok(crate::devices::list(Direction::Input)?
+            .into_iter()
             .map(|device| AudioInputDevice { device })
             .collect())
     }

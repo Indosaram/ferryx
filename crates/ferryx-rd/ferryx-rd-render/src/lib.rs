@@ -7,6 +7,8 @@
 //! No alternative sink or format conversion is supplied by this crate.
 
 mod audio;
+#[cfg(feature = "cpal-output")]
+mod devices;
 #[cfg(feature = "voice-processing")]
 mod voice;
 
