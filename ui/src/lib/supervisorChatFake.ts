@@ -139,6 +139,7 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
           durationMs: role === "assistant" ? 1 : null,
           error: null,
           createdAt: AT,
+          requestId,
         });
         const userTurn = turn("user", op.input.prompt);
         const assistantTurn = turn("assistant", `echo: ${op.input.prompt}`);

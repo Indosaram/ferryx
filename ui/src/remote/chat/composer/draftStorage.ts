@@ -1,4 +1,5 @@
 import type { AttachmentReceipt, TargetRef } from "../../../lib/scopedContracts";
+import type { PermissionMode } from "../../../lib/supervisorChatTypes";
 
 export const DRAFT_KEY_PREFIX = "ferryx.chatDraft.";
 
@@ -132,39 +133,48 @@ export function revokeDrafts(storage: Storage): void {
   }
 }
 
-/** The request id a message was last sent under, kept beside its draft until the send is settled. */
-export type SentRequest = { readonly requestId: string; readonly digest: string };
+/** A send whose outcome is not known: kept whole, so that a retry is that very send. */
+export type UnconfirmedSend = {
+  readonly requestId: string;
+  readonly prompt: string;
+  readonly modelOverride: string | null;
+  readonly effortOverride: string | null;
+  readonly permissionOverride: PermissionMode | null;
+  /** The images are not stored: without them in hand there is nothing to retry with. */
+  readonly hadImages: boolean;
+  readonly sentAt: string;
+};
 
 // Under the draft's own key, so revoking drafts removes it too.
 const sentKey = (target: ChatDraftTarget) => `${draftKey(target)}.sent`;
 
-/** Tells whether two sends are the same one, without storing the message a second time. */
-export function sendDigest(parts: unknown): string {
-  const text = JSON.stringify(parts);
-  let low = 0x811c9dc5;
-  let high = 0x01000193;
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    low = Math.imul(low ^ code, 0x01000193);
-    high = Math.imul(high ^ code, 0x85ebca6b);
+export function loadUnconfirmed(storage: Storage, target: ChatDraftTarget): readonly UnconfirmedSend[] {
+  try {
+    const parsed: unknown = JSON.parse(storage.getItem(sentKey(target)) ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as Partial<UnconfirmedSend>[]).filter(
+      (send): send is UnconfirmedSend => typeof send?.requestId === "string" && typeof send.prompt === "string",
+    );
+  } catch {
+    return [];
   }
-  return `${text.length}:${(low >>> 0).toString(36)}:${(high >>> 0).toString(36)}`;
 }
 
-export function saveSentRequest(storage: Storage, target: ChatDraftTarget, sent: SentRequest | null): void {
+function writeUnconfirmed(storage: Storage, target: ChatDraftTarget, sends: readonly UnconfirmedSend[]): void {
   try {
-    if (sent) storage.setItem(sentKey(target), JSON.stringify(sent));
+    if (sends.length > 0) storage.setItem(sentKey(target), JSON.stringify(sends));
     else storage.removeItem(sentKey(target));
   } catch {
-    /* a full or blocked storage only loses the reuse of the id across a remount */
+    /* a full or blocked storage only loses the send across a remount */
   }
 }
 
-export function loadSentRequest(storage: Storage, target: ChatDraftTarget): SentRequest | null {
-  try {
-    const parsed = JSON.parse(storage.getItem(sentKey(target)) ?? "null") as Partial<SentRequest> | null;
-    return typeof parsed?.requestId === "string" && typeof parsed.digest === "string" ? { requestId: parsed.requestId, digest: parsed.digest } : null;
-  } catch {
-    return null;
-  }
+/** Keeps `send`, in the place of an earlier attempt under the same id. */
+export function keepUnconfirmed(storage: Storage, target: ChatDraftTarget, send: UnconfirmedSend): void {
+  const others = loadUnconfirmed(storage, target).filter((item) => item.requestId !== send.requestId);
+  writeUnconfirmed(storage, target, [...others, send]);
+}
+
+export function dropUnconfirmed(storage: Storage, target: ChatDraftTarget, requestIds: readonly string[]): void {
+  writeUnconfirmed(storage, target, loadUnconfirmed(storage, target).filter((item) => !requestIds.includes(item.requestId)));
 }

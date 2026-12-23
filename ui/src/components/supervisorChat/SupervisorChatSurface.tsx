@@ -13,7 +13,7 @@ import { cn } from "../../lib/cn";
 import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
 import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { ActivityIndicator, ChatProseMarkdown } from "../../remote/chat/MobileChatComponents";
-import { loadDraft, loadSentRequest, revokeDrafts, saveDraft, saveSentRequest, sendDigest } from "../../remote/chat/composer/draftStorage";
+import { dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, revokeDrafts, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
 import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
@@ -120,6 +120,10 @@ type DeferredQueuedRow = {
   /** Outbox reads numbered above this started after the daemon queued the send. */
   readonly outboxTicket: number;
 };
+
+/** Refusals decided before a turn could start. Any other error leaves open whether the send ran. */
+const REFUSED_BEFORE_THE_TURN: ReadonlySet<string> = new Set(["INVALID_REQUEST", "NOT_FOUND", "REQUEST_CONFLICT", SUPERVISOR_STANDBY]);
+const ALREADY_RAN = "This message had already run. It was not run again.";
 
 const QUEUED_COPY = "Queued, will be delivered automatically";
 const DEFAULT_OUTBOX_CAP = 200;
@@ -250,7 +254,11 @@ export function SupervisorChatSurface({
       : loadDraft(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: initialSelected ?? NEW_THREAD_KEY }).text,
   );
   const [images, setImages] = useState<readonly StagedImage[]>([]);
-  const [pending, setPending] = useState<PendingSend | null>(null);
+  // The send in flight is not yet "unconfirmed"; the stored ones are read again on every change.
+  const [sendingId, setSendingId] = useState<string | null>(null);
+  const [unconfirmedRevision, setUnconfirmedRevision] = useState(0);
+  /** The images of unconfirmed sends, for as long as this view lives. */
+  const heldImages = useRef(new Map<string, Pick<PendingSend, "attachments" | "imageIds">>());
   const [runningTurn, setRunningTurn] = useState<{ readonly threadId: string; readonly requestId: string } | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -292,7 +300,6 @@ export function SupervisorChatSurface({
   const selectThread = useCallback(
     (id: string | null) => {
       applySelection(id);
-      setPending(null);
       setSendError(null);
       setSendErrorCode(null);
       setStopError(null);
@@ -309,7 +316,6 @@ export function SupervisorChatSurface({
     if (next === lastThreadIdProp.current) return;
     lastThreadIdProp.current = next;
     applySelection(next);
-    setPending(null);
     setSendError(null);
     setSendErrorCode(null);
   }, [applySelection, threadId]);
@@ -488,14 +494,6 @@ export function SupervisorChatSurface({
   const clearStoredDraft = (threadId: string) => {
     if (typeof window !== "undefined") saveDraft(window.localStorage, storedTarget(threadId), { text: "", attachments: [] });
   };
-  /** What a request id stands for: sending anything else under it would not run. */
-  const digestOf = (send: Omit<PendingSend, "requestId" | "threadId" | "imageIds">) =>
-    sendDigest([send.prompt, send.modelOverride, send.effortOverride, send.permissionOverride, send.attachments.map((item) => [item.name, item.mime, item.data])]);
-  /** The id this send already went out under, so that the holder runs it at most once; else a new one. */
-  const requestIdFor = (threadId: string, send: Omit<PendingSend, "requestId" | "threadId" | "imageIds">) => {
-    const sent = typeof window === "undefined" ? null : loadSentRequest(window.localStorage, storedTarget(threadId));
-    return sent?.digest === digestOf(send) ? sent.requestId : newRequestId();
-  };
   /** Puts a refused message back under the bot and thread it was sent from. */
   const restoreDraft = (threadId: string, text: string) => {
     if (revoked || typeof window === "undefined") return;
@@ -538,10 +536,8 @@ export function SupervisorChatSurface({
       setStopError(result.error.status === 404 ? STOP_UNSUPPORTED : result.error.message);
     } else if (result.value.status === "not_running") {
       setStopError("There is no running reply to stop. It may have just finished.");
-    } else if (result.value.status !== "completed") {
-      // The holder stops whatever arrives under this id, so sending the words again needs a new one.
-      forgetRequestId(selectedId, stoppable);
-      setPending((current) => (current?.requestId === stoppable ? { ...current, requestId: newRequestId() } : current));
+    } else {
+      forget(selectedId, [stoppable]);
     }
   };
 
@@ -551,7 +547,8 @@ export function SupervisorChatSurface({
   const threadAccess = selectedId === null ? defaultHarness?.permissionMode : detail?.thread.permissionMode;
   const accessMode: PermissionMode = accessByThread[threadKey] ?? threadAccess ?? "supervised";
   // The thread keeps its stored mode (no op changes it); a different choice rides on every send.
-  const permissionOverride = selectedId !== null && accessMode !== threadAccess ? accessMode : null;
+  const accessKnown = threadAccess !== undefined || accessByThread[threadKey] !== undefined;
+  const permissionOverride = selectedId !== null && accessKnown && accessMode !== threadAccess ? accessMode : null;
   // The model the hub runs a reply on when the send names none; without one the composer shows the
   // harness's first listed model, and sends it so the reply runs on what is shown.
   const hubModel = (selectedId === null ? null : detail?.thread.modelOverride) ?? threadHarness?.defaultModel ?? null;
@@ -592,18 +589,30 @@ export function SupervisorChatSurface({
     return thread.threadId;
   };
 
-  /** Drops the id kept for a send: the words sent again are then a new message. */
-  const forgetRequestId = (threadId: string, requestId: string) => {
-    if (typeof window !== "undefined" && loadSentRequest(window.localStorage, storedTarget(threadId))?.requestId === requestId) {
-      saveSentRequest(window.localStorage, storedTarget(threadId), null);
-    }
+  const forget = (threadId: string, requestIds: readonly string[]) => {
+    if (typeof window === "undefined") return;
+    dropUnconfirmed(window.localStorage, storedTarget(threadId), requestIds);
+    setUnconfirmedRevision((revision) => revision + 1);
   };
 
   const runSend = async (send: PendingSend) => {
     if (sendingRef.current || readOnly) return;
     sendingRef.current = true;
     clearStoredDraft(send.threadId);
-    if (!revoked && typeof window !== "undefined") saveSentRequest(window.localStorage, storedTarget(send.threadId), { requestId: send.requestId, digest: digestOf(send) });
+    if (!revoked && typeof window !== "undefined") {
+      const earlier = loadUnconfirmed(window.localStorage, storedTarget(send.threadId)).find((item) => item.requestId === send.requestId);
+      keepUnconfirmed(window.localStorage, storedTarget(send.threadId), {
+        requestId: send.requestId,
+        prompt: send.prompt,
+        modelOverride: send.modelOverride,
+        effortOverride: send.effortOverride,
+        permissionOverride: send.permissionOverride,
+        hadImages: earlier?.hadImages ?? send.attachments.length > 0,
+        sentAt: earlier?.sentAt ?? new Date().toISOString(),
+      });
+    }
+    if (send.attachments.length > 0) heldImages.current.set(send.requestId, send);
+    setSendingId(send.requestId);
     setPending(send);
     setSending(true);
     setRunningTurn({ threadId: send.threadId, requestId: send.requestId });
@@ -620,21 +629,28 @@ export function SupervisorChatSurface({
     });
     sendingRef.current = false;
     setSending(false);
+    setSendingId(null);
     const stillRunning = result.ok
       ? isDeferredTurn(result.value) && result.value.status === "running"
       : result.error.code === TURN_IN_PROGRESS;
     if (!stillRunning) setRunningTurn(null);
     if (!result.ok) {
-      // The message is never lost: whether it was refused or its answer was, sending it unchanged
-      // again, now or after a remount, reuses its requestId so the holder runs it at most once.
-      restoreDraft(send.threadId, send.prompt);
+      if (REFUSED_BEFORE_THE_TURN.has(result.error.code)) {
+        // It did not run: the text is the composer's again, and nothing is left to retry.
+        forget(send.threadId, [send.requestId]);
+        restoreDraft(send.threadId, send.prompt);
+      } else if (selectedRef.current === send.threadId) {
+        // It may have run: it stays in the thread as unconfirmed, until the thread shows it.
+        void reloadDetail(send.threadId);
+      }
       setSendError(sendErrorCopy(result.error));
       setSendErrorCode(result.error.code);
       return;
     }
     const answer = result.value;
-    // The holder has it: the same words sent later are a new message.
-    forgetRequestId(send.threadId, send.requestId);
+    forget(send.threadId, [send.requestId]);
+    heldImages.current.delete(send.requestId);
+    if (isDeferredTurn(answer) === false && answer.replayed) setSendError(ALREADY_RAN);
     setDeferredQueued(null);
     const settled = !isDeferredTurn(answer);
     if (settled && answer.status === "error") {
@@ -642,7 +658,6 @@ export function SupervisorChatSurface({
     }
     // A queued or running send is no longer pending: it lives in the outbox or the thread feed.
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
-    setPending(null);
     setDraft((current) => (current.trim() === send.prompt ? "" : current));
     if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
     // The model choice was for this reply only: the next one runs on the thread's model again.
@@ -694,12 +709,19 @@ export function SupervisorChatSurface({
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
       setModelByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
-      const first = { prompt, modelOverride, effortOverride, permissionOverride: null, attachments };
-      void runSend({ ...first, requestId: requestIdFor(created, first), threadId: created, imageIds });
+      void runSend({ requestId: newRequestId(), prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments, imageIds });
       return;
     }
-    const next = { prompt, modelOverride: nextModelOverride(selectedId), effortOverride, permissionOverride, attachments };
-    void runSend({ ...next, requestId: requestIdFor(selectedId, next), threadId: selectedId, imageIds });
+    void runSend({
+      requestId: newRequestId(),
+      prompt,
+      threadId: selectedId,
+      modelOverride: nextModelOverride(selectedId),
+      effortOverride,
+      permissionOverride,
+      attachments,
+      imageIds,
+    });
   };
 
   const stageFiles = useCallback(
@@ -797,6 +819,30 @@ export function SupervisorChatSurface({
   const threadOutbox = selectedId && outbox ? outbox.entries.filter((entry) => entry.threadId === selectedId) : [];
   const queuedEntries = threadOutbox.filter((entry) => entry.state === "queued");
   const failedEntries = threadOutbox.filter((entry) => entry.state === "failed");
+  const unconfirmed = useMemo(
+    () =>
+      selectedId === null || revoked || typeof window === "undefined"
+        ? []
+        : loadUnconfirmed(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: selectedId }),
+    [hostId, revoked, selectedId, supervisorKey, unconfirmedRevision],
+  );
+  // A send the thread or the queue shows is confirmed.
+  const shownIds = [
+    ...(detail && detail.thread.threadId === selectedId ? detail.turns.map((turn) => turn.requestId) : []),
+    ...(outbox?.entries ?? []).map((entry) => entry.requestId),
+  ];
+  const confirmed = unconfirmed.filter((send) => shownIds.includes(send.requestId)).map((send) => send.requestId);
+  const confirmedKey = confirmed.join("\n");
+  useEffect(() => {
+    if (selectedId && confirmedKey) forget(selectedId, confirmedKey.split("\n"));
+  }, [confirmedKey, selectedId]);
+  const openSends = unconfirmed.filter((send) => send.requestId !== sendingId && !confirmed.includes(send.requestId));
+
+  const retry = (send: UnconfirmedSend, threadId: string) => {
+    const images = heldImages.current.get(send.requestId) ?? { attachments: [], imageIds: [] };
+    void runSend({ ...send, ...images, threadId });
+  };
+
   const localQueued =
     deferredQueued &&
     deferredQueued.threadId === selectedId &&
@@ -1081,9 +1127,39 @@ export function SupervisorChatSurface({
     }
     return items;
   }, [localQueued, mobile, queuedEntries, queueLabel, textSm, timeline]);
+  const feed: MobileChatMessageProps[] = [
+    ...workspaceMessages,
+    ...openSends.map((send) => ({
+      id: `unconfirmed:${send.requestId}`,
+      role: "user" as const,
+      content: send.prompt,
+      customContent: (
+        <div data-testid="chat-unconfirmed-turn" data-request-id={send.requestId} className="ml-auto flex max-w-[88%] flex-col items-end gap-1">
+          <p className={cn("max-w-full whitespace-pre-wrap break-words rounded-2xl bg-chat-user-bubble/60 px-3.5 leading-[1.6] text-chat-foreground", mobile ? "py-2.5 text-base" : "py-2 text-sm")}>
+            {send.prompt}
+          </p>
+          <span role="status" className="px-1 text-[11px] text-chat-foreground-secondary">
+            {send.hadImages && !heldImages.current.has(send.requestId)
+              ? "Not confirmed: it may have run. Add the images again to send it anew."
+              : "Not confirmed: it may have run."}
+          </span>
+          <span className="flex gap-2">
+            {effectiveReadOnly || (send.hadImages && !heldImages.current.has(send.requestId)) ? null : (
+              <Button type="button" size="sm" variant="outline" data-testid="chat-retry" disabled={sending} onClick={() => retry(send, selectedId!)} className={cn(mobile && "min-h-11 text-phone-body")}>
+                Retry
+              </Button>
+            )}
+            <Button type="button" size="sm" variant="ghost" data-testid="chat-unconfirmed-dismiss" onClick={() => forget(selectedId!, [send.requestId])} className={cn(mobile && "min-h-11 text-phone-body")}>
+              Dismiss
+            </Button>
+          </span>
+        </div>
+      ),
+    })),
+  ];
 
   const streamHeader: ReactNode =
-    selectedId !== null && detail && detail.turns.length === 0 && queuedEntries.length === 0 && failedEntries.length === 0 && localQueued === null ? (
+    selectedId !== null && detail && detail.turns.length === 0 && queuedEntries.length === 0 && failedEntries.length === 0 && localQueued === null && openSends.length === 0 ? (
       <p data-testid="chat-turns-empty" className={cn("py-6 text-center text-chat-foreground-tertiary", textSm)}>
         No messages in this chat yet.
       </p>
@@ -1269,21 +1345,6 @@ export function SupervisorChatSurface({
             <p role="alert" data-testid="chat-send-error" className={cn("min-w-0 flex-1 text-chat-danger", textSm)}>
               {sendError}
             </p>
-            {pending && !sending && !effectiveReadOnly ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                data-testid="chat-retry"
-                onClick={() => void runSend(pending)}
-                className={cn(
-                  "shrink-0 border-chat-border bg-chat-surface-raised text-chat-foreground hover:bg-chat-row-hover",
-                  mobile && "min-h-11 text-phone-body",
-                )}
-              >
-                Retry
-              </Button>
-            ) : null}
           </div>
         ) : null}
         {harnessError && !threadsError && !holderUnavailable ? (
@@ -1490,7 +1551,7 @@ export function SupervisorChatSurface({
     <div ref={mainPanelRef} data-testid="chat-main-panel" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
       {mobile ? null : memoryDrawer}
       <MobileChatWorkspace
-        messages={workspaceMessages}
+        messages={feed}
         onSendMessage={() => {
           void submit();
           return false;
