@@ -97,7 +97,7 @@ async fn forget(path: &Path) {
     FORGOTTEN.with(|forgotten| forgotten.notify_one());
 }
 
-/// Signalled when a kept release was dropped; one per test thread.
+// Signalled when a kept release was dropped; one per test thread.
 #[cfg(test)]
 thread_local! {
     pub(crate) static FORGOTTEN: std::sync::Arc<tokio::sync::Notify> =
