@@ -42,6 +42,8 @@ const PROBE_LIMIT: Duration = Duration::from_secs(1);
 pub type SinkFactory = Arc<dyn Fn() -> Box<dyn VirtualMicSink> + Send + Sync>;
 /// Reports what [`SinkFactory`] would produce, without creating a device.
 pub type SinkProbe = Arc<dyn Fn() -> MicSinkState + Send + Sync>;
+/// Reads the installed driver's contract version; it can hang like [`SinkProbe`].
+pub type DriverVersionProbe = Arc<dyn Fn() -> Option<u32> + Send + Sync>;
 /// Called whenever [`MicMixerHub::generation`] moves. It runs on whichever
 /// thread made the change, possibly under the hub's lock, so it must only hand
 /// the news on (send to a channel) and never call back into the hub.
@@ -56,6 +58,9 @@ pub struct MicMixerHub {
 struct Shared {
     open_sink: SinkFactory,
     probe: SinkProbe,
+    driver_probe: DriverVersionProbe,
+    /// What `driver_probe` last answered.
+    driver_version: Mutex<Option<u32>>,
     /// Origin of every `arrival_us` handed to the decoders.
     epoch: Instant,
     /// Bumped whenever the parts of `MicStatus` all sessions share change.
@@ -136,10 +141,21 @@ impl Playout {
 
 impl MicMixerHub {
     pub fn new(open_sink: SinkFactory, probe: SinkProbe) -> Self {
+        Self::with_driver_probe(open_sink, probe, Arc::new(|| None))
+    }
+
+    /// [`Self::new`] for a virtual microphone that is a driver with a version.
+    pub fn with_driver_probe(
+        open_sink: SinkFactory,
+        probe: SinkProbe,
+        driver_probe: DriverVersionProbe,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 open_sink,
                 probe,
+                driver_probe,
+                driver_version: Mutex::new(None),
                 epoch: Instant::now(),
                 generation: AtomicU64::new(0),
                 listener: OnceLock::new(),
@@ -155,9 +171,10 @@ impl MicMixerHub {
 
     /// The hub for this machine's own virtual microphone.
     pub fn system() -> Self {
-        Self::new(
+        Self::with_driver_probe(
             Arc::new(crate::virtual_mic::open_virtual_mic),
             Arc::new(crate::virtual_mic::probe_virtual_mic),
+            Arc::new(crate::virtual_mic::installed_driver_version),
         )
     }
 
@@ -230,12 +247,21 @@ impl MicMixerHub {
     }
 
     /// Probes again, because the virtual microphone may have been installed or
-    /// removed since. A running sink reports its own state instead. Blocks for
-    /// [`PROBE_LIMIT`] at most, so call it off the async runtime.
+    /// removed since. A running sink reports its own state instead, so only
+    /// the driver version is read again. Blocks for [`PROBE_LIMIT`] at most,
+    /// so call it off the async runtime.
     pub fn refresh_sink_state(&self) {
-        if !self.shared.lock().running {
-            self.shared.probe_sink();
-        }
+        self.shared.probe_sink();
+    }
+
+    /// The installed driver's contract version as of the last probe. Never
+    /// waits for the audio service.
+    pub fn driver_version(&self) -> Option<u32> {
+        *self
+            .shared
+            .driver_version
+            .lock()
+            .expect("mic driver version poisoned")
     }
 
     /// [`Self::refresh_sink_state`] for a caller that must not wait, such as a
@@ -313,8 +339,9 @@ impl Shared {
     }
 
     fn run_probe(&self) {
-        let probed = (self.probe)();
-        {
+        let known = self.sink_state.load(Ordering::Acquire) != SINK_STATE_UNKNOWN;
+        if !(known && self.lock().running) {
+            let probed = (self.probe)();
             let control = self.lock();
             // The first answer is no change: whoever asked reads it now. After that a
             // running pacer knows better than the probe.
@@ -328,6 +355,11 @@ impl Shared {
                 self.publish_sink_state(probed);
             }
         }
+        let version = (self.driver_probe)();
+        *self
+            .driver_version
+            .lock()
+            .expect("mic driver version poisoned") = version;
         *self.probing.lock().expect("mic probe poisoned") = None;
         self.probe_done.notify_all();
     }
@@ -1005,6 +1037,34 @@ mod tests {
         assert_eq!(hub.sink_state(), MicSinkState::Ready);
         assert_eq!(hub.status(true).sink, MicSinkState::Ready);
         assert!(hub.generation() > before, "sessions resend MicStatus");
+    }
+
+    #[test]
+    fn mic_hub_answers_with_the_last_driver_version_while_reading_it_hangs() {
+        let hung = Arc::new(AtomicBool::new(false));
+        let driver_hung = Arc::clone(&hung);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let hub = MicMixerHub::with_driver_probe(
+            Arc::new(|| -> Box<dyn VirtualMicSink> { unreachable!("no guest is active") }),
+            Arc::new(|| MicSinkState::Ready),
+            Arc::new(move || {
+                if driver_hung.load(Ordering::SeqCst) {
+                    // Answers only once the test is over.
+                    let _ = released.lock().expect("one probe at a time").recv();
+                }
+                Some(1)
+            }),
+        );
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+        hub.refresh_sink_state();
+        assert_eq!(hub.driver_version(), Some(1));
+        hung.store(true, Ordering::SeqCst);
+
+        hub.refresh_sink_state();
+        assert_eq!(hub.driver_version(), Some(1));
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+        drop(release);
     }
 
     #[test]
