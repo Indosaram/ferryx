@@ -817,3 +817,91 @@ describe("a sent message and the stored draft", () => {
     expect(screen.getByTestId("chat-composer-input")).toHaveValue("deploy it");
   });
 });
+
+// A lost answer looks like a refusal: the message comes back, and may already have run.
+describe("sending a message again", () => {
+  async function failOnce(code: string) {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Deploy");
+    fake.failNext("sendTurn", { code, message: "no answer" });
+    const client = createSupervisorChatClient(fake);
+    const view = render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    typeAndSend("deploy it");
+    await screen.findByTestId("chat-send-error");
+    view.unmount();
+    render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    return fake;
+  }
+
+  it.each(["OFFLINE", "SUPERVISOR_UNAVAILABLE", "OPERATION_OUTCOME_UNKNOWN", "TURN_IN_PROGRESS", "THREAD_BUSY"])(
+    "keeps the text and its request id across a remount after %s",
+    async (code) => {
+      const fake = await failOnce(code);
+      expect(screen.getByTestId("chat-composer-input")).toHaveValue("deploy it");
+      fireEvent.click(screen.getByTestId("chat-send"));
+      await screen.findByText("echo: deploy it");
+      expect(sends(fake)[1].input.requestId).toBe(sends(fake)[0].input.requestId);
+
+      // Delivered now: the same words are a new message.
+      typeAndSend("deploy it");
+      await waitFor(() => expect(sends(fake)).toHaveLength(3));
+      expect(sends(fake)[2].input.requestId).not.toBe(sends(fake)[0].input.requestId);
+    },
+  );
+
+  it("keeps the model picked in a new chat, and so the id, when the message is sent again", async () => {
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [
+      harnessView("claude", "Claude Code", "claude-opus-5-5", [
+        { id: "claude-opus-5-5", name: "Opus 5.5" },
+        { id: "claude-sonnet-5-5", name: "Sonnet 5.5" },
+      ]),
+    ];
+    fake.failNext("sendTurn", { code: "OFFLINE", message: "no answer" });
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" />);
+    await screen.findByTestId("chat-threads-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-model-label")).toHaveTextContent(/^Opus 5.5$/));
+    fireEvent.click(screen.getByTestId("chat-model-chip"));
+    fireEvent.click(within(screen.getByTestId("chat-model-picker")).getByRole("button", { name: "Sonnet 5.5" }));
+    typeAndSend("deploy it");
+    await screen.findByTestId("chat-send-error");
+    await waitFor(() => expect(screen.getByTestId("chat-send")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("chat-send"));
+    await screen.findByText("echo: deploy it");
+    expect(sends(fake)[1].input.modelOverride).toBe("claude-sonnet-5-5");
+    expect(sends(fake)[1].input.requestId).toBe(sends(fake)[0].input.requestId);
+  });
+
+  it("gives an edited message a new request id", async () => {
+    const fake = await failOnce("OFFLINE");
+    typeAndSend("deploy it now");
+    await screen.findByText("echo: deploy it now");
+    expect(sends(fake)[1].input.requestId).not.toBe(sends(fake)[0].input.requestId);
+  });
+
+  it("gives the same words without their attachment a new request id", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [harnessView("claude", "Claude Code", "claude-opus-5-5", [{ id: "claude-opus-5-5", name: "Opus 5.5", images: true }])];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Deploy", harnessId: "claude" } });
+    fake.calls.splice(0);
+    fake.failNext("sendTurn", { code: "OFFLINE", message: "no answer" });
+    const client = createSupervisorChatClient(fake);
+    const view = render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["PNG"], "shot.png", { type: "image/png" })] } });
+    typeAndSend("look");
+    await screen.findByTestId("chat-send-error");
+    view.unmount();
+
+    render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-send")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("chat-send"));
+    await waitFor(() => expect(sends(fake)).toHaveLength(2));
+    expect(sends(fake)[1].input.requestId).not.toBe(sends(fake)[0].input.requestId);
+  });
+});

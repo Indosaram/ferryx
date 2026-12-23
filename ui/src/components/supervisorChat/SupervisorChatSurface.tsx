@@ -13,7 +13,7 @@ import { cn } from "../../lib/cn";
 import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
 import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { ActivityIndicator, ChatProseMarkdown } from "../../remote/chat/MobileChatComponents";
-import { loadDraft, revokeDrafts, saveDraft } from "../../remote/chat/composer/draftStorage";
+import { loadDraft, loadSentRequest, revokeDrafts, saveDraft, saveSentRequest, sendDigest } from "../../remote/chat/composer/draftStorage";
 import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
 import {
@@ -484,13 +484,22 @@ export function SupervisorChatSurface({
 
   // A sent message leaves the stored draft at the moment it is sent: the surface may be gone (another
   // bot chosen) before the answer arrives, and a stored copy would offer the same message again.
+  const storedTarget = (threadId: string) => ({ hostId, supervisorId: supervisorKey, threadId });
   const clearStoredDraft = (threadId: string) => {
-    if (typeof window !== "undefined") saveDraft(window.localStorage, { hostId, supervisorId: supervisorKey, threadId }, { text: "", attachments: [] });
+    if (typeof window !== "undefined") saveDraft(window.localStorage, storedTarget(threadId), { text: "", attachments: [] });
+  };
+  /** What a request id stands for: sending anything else under it would not run. */
+  const digestOf = (send: Omit<PendingSend, "requestId" | "threadId" | "imageIds">) =>
+    sendDigest([send.prompt, send.modelOverride, send.effortOverride, send.permissionOverride, send.attachments.map((item) => [item.name, item.mime, item.data])]);
+  /** The id this send already went out under, so that the holder runs it at most once; else a new one. */
+  const requestIdFor = (threadId: string, send: Omit<PendingSend, "requestId" | "threadId" | "imageIds">) => {
+    const sent = typeof window === "undefined" ? null : loadSentRequest(window.localStorage, storedTarget(threadId));
+    return sent?.digest === digestOf(send) ? sent.requestId : newRequestId();
   };
   /** Puts a refused message back under the bot and thread it was sent from. */
   const restoreDraft = (threadId: string, text: string) => {
     if (revoked || typeof window === "undefined") return;
-    const target = { hostId, supervisorId: supervisorKey, threadId };
+    const target = storedTarget(threadId);
     if (!loadDraft(window.localStorage, target).text) saveDraft(window.localStorage, target, { text, attachments: [] });
     const shown = draftTargetRef.current;
     if (shown.supervisorId === supervisorKey && shown.threadId === threadId) setDraft((current) => current || text);
@@ -583,6 +592,7 @@ export function SupervisorChatSurface({
     if (sendingRef.current || readOnly) return;
     sendingRef.current = true;
     clearStoredDraft(send.threadId);
+    if (!revoked && typeof window !== "undefined") saveSentRequest(window.localStorage, storedTarget(send.threadId), { requestId: send.requestId, digest: digestOf(send) });
     setPending(send);
     setSending(true);
     setRunningTurn({ threadId: send.threadId, requestId: send.requestId });
@@ -604,14 +614,18 @@ export function SupervisorChatSurface({
       : result.error.code === TURN_IN_PROGRESS;
     if (!stillRunning) setRunningTurn(null);
     if (!result.ok) {
-      // The send stays pending: a retry reuses its requestId so the holder runs it at most once.
-      // A running turn, or a send that may have landed, is not offered again.
-      if (result.error.code !== TURN_IN_PROGRESS && result.error.code !== "OPERATION_OUTCOME_UNKNOWN") restoreDraft(send.threadId, send.prompt);
+      // The message is never lost: whether it was refused or its answer was, sending it unchanged
+      // again, now or after a remount, reuses its requestId so the holder runs it at most once.
+      restoreDraft(send.threadId, send.prompt);
       setSendError(sendErrorCopy(result.error));
       setSendErrorCode(result.error.code);
       return;
     }
     const answer = result.value;
+    // The holder has it: the same words sent later are a new message.
+    if (typeof window !== "undefined" && loadSentRequest(window.localStorage, storedTarget(send.threadId))?.requestId === send.requestId) {
+      saveSentRequest(window.localStorage, storedTarget(send.threadId), null);
+    }
     setDeferredQueued(null);
     const settled = !isDeferredTurn(answer);
     if (settled && answer.status === "error") {
@@ -650,17 +664,6 @@ export function SupervisorChatSurface({
     if (staged.length > 0 && !composerModel?.images) return;
     const imageIds = staged.map((image) => image.id);
     const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
-    // Re-sending the refused prompt with the same images is a retry of the same send, not a new one.
-    if (
-      selectedId &&
-      pending !== null &&
-      pending.threadId === selectedId &&
-      pending.prompt === prompt &&
-      pending.imageIds.join("\n") === imageIds.join("\n")
-    ) {
-      void runSend(pending);
-      return;
-    }
     const sentFrom = threadKey;
     clearStoredDraft(sentFrom);
     let attachments: readonly TurnAttachment[];
@@ -680,30 +683,14 @@ export function SupervisorChatSurface({
         return;
       }
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
-      setModelByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
+      setModelByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
-      void runSend({
-        requestId: newRequestId(),
-        prompt,
-        threadId: created,
-        modelOverride,
-        effortOverride,
-        permissionOverride: null,
-        attachments,
-        imageIds,
-      });
+      const first = { prompt, modelOverride, effortOverride, permissionOverride: null, attachments };
+      void runSend({ ...first, requestId: requestIdFor(created, first), threadId: created, imageIds });
       return;
     }
-    void runSend({
-      requestId: newRequestId(),
-      prompt,
-      threadId: selectedId,
-      modelOverride: nextModelOverride(selectedId),
-      effortOverride,
-      permissionOverride,
-      attachments,
-      imageIds,
-    });
+    const next = { prompt, modelOverride: nextModelOverride(selectedId), effortOverride, permissionOverride, attachments };
+    void runSend({ ...next, requestId: requestIdFor(selectedId, next), threadId: selectedId, imageIds });
   };
 
   const stageFiles = useCallback(

@@ -1,6 +1,7 @@
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { BotSwitcher } from "../../components/supervisorBots/BotSwitcher";
 import { botWorkOf, resetSelectedBotForTest, selectBot } from "../../lib/supervisorBots";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { createSupervisorFrameBus } from "../home/machineSupervisorSources";
@@ -173,4 +174,53 @@ it("keeps the shown bot when the listing computer disconnects, with nothing chos
   rerender({ online: ["box"] });
   await waitFor(() => expect(result.current.view?.machineId).toBe("box"));
   expect(result.current.bot?.id).toBe("default");
+});
+
+// Creating a bot reads the list again while the old one is still in hand: the old list does not
+// know the new bot, and must not put the hosted one back in its place.
+it("keeps a just-created bot chosen until a list asked for afterwards answers", async () => {
+  let bots = [bot("default", "mac", ["mac"])];
+  const lists: (() => void)[] = [];
+  let hold = false;
+  const fetchLike: SupervisorFetch = async (path, init) => {
+    if (init?.method === "POST") {
+      bots = [...bots, bot("ops", null, [])];
+      return ok({ requestId: "r", outcome: "applied", bot: { supervisorId: "ops" }, bots });
+    }
+    if (hold) await new Promise<void>((resolve) => lists.push(resolve));
+    return ok({ machineId: "mac", hostedBot: "default", bots });
+  };
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac")];
+  const fetchFor = () => fetchLike;
+  let phone!: ReturnType<typeof usePhoneBots>;
+  function Harness() {
+    phone = usePhoneBots({ enabled: true, machines, holderId: "mac", fetchFor, bus });
+    return phone.view && phone.bot && phone.directory ? (
+      <BotSwitcher view={phone.view} shownId={phone.bot.id} directory={phone.directory} onChanged={phone.reload} here={phone.here} />
+    ) : null;
+  }
+  render(<Harness />);
+  await waitFor(() => expect(phone.bot?.id).toBe("default"));
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("supervisor-bot-switcher"));
+  });
+  hold = true;
+  fireEvent.change(screen.getByPlaceholderText("New bot name"), { target: { value: "ops" } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+  });
+
+  expect(phone.bot?.id).toBe("ops");
+  expect(phone.view?.deletedBot).toBeUndefined();
+  await act(async () => lists.splice(0).forEach((answer) => answer()));
+  expect(phone.bot?.id).toBe("ops");
+  expect(phone.view?.deletedBot).toBeUndefined();
+
+  // Deleted elsewhere: a list asked for after the choice does drop it, and says so.
+  hold = false;
+  bots = [bot("default", "mac", ["mac"])];
+  await act(async () => phone.reload());
+  await waitFor(() => expect(phone.bot?.id).toBe("default"));
+  expect(phone.view?.deletedBot).toBe("ops");
 });

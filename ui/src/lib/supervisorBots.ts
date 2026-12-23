@@ -197,14 +197,16 @@ function rememberBot(bot: SupervisorBot): void {
  * another bot: the chosen one stays, as last known. Only a complete list without it may drop it,
  * and then `deletedBot` says which one was dropped.
  */
-export function settledView(view: BotsView | null, readFailed: string | null, selected: string | null): BotsView | null {
+export function settledView(view: BotsView | null, readFailed: string | null, selected: string | null, readBeforeChoice = false): BotsView | null {
   const trouble = readFailed
     ? { code: "BOT_LIST_UNREADABLE", message: readFailed }
     : (view?.registryError ?? view?.settingsError ?? null);
   if (!selected) return view;
   const listed = view?.bots.find((bot) => bot.id === selected);
   const last = rememberedBot(selected);
-  if (!trouble) {
+  // A list asked for before the choice was made cannot say the chosen bot is gone.
+  const unconfirmed = view !== null && !listed && readBeforeChoice;
+  if (!trouble && !unconfirmed) {
     if (listed) rememberBot(listed);
     if (view && listed && replacedBot?.id === selected) return { ...view, deletedBot: replacedBot.name };
     return view && !listed ? { ...view, deletedBot: last?.name ?? selected } : view;
@@ -221,7 +223,11 @@ export function settledView(view: BotsView | null, readFailed: string | null, se
 /** The deleted bot that `selectBot` replaced, told while its replacement is the chosen one. */
 let replacedBot: { readonly id: string; readonly name: string } | null = null;
 
+/** Counts choices, so a list can tell whether it was asked for before the current one. */
+let choices = 0;
+
 export function selectBot(id: string, replaced?: string): void {
+  choices += 1;
   replacedBot = replaced ? { id, name: replaced } : null;
   memorySelection = id;
   try {
@@ -324,28 +330,30 @@ export type SupervisorBots = {
 
 /** The bot list of `directory`, read again whenever it says so. Only the newest read lands. */
 export function useSupervisorBots(directory: BotDirectory | null): SupervisorBots {
-  const [state, setState] = useState<{ directory: BotDirectory | null; view: BotsView | null; loading: boolean; failed: string | null }>({
+  const [state, setState] = useState<{ directory: BotDirectory | null; view: BotsView | null; loading: boolean; failed: string | null; askedAt: number }>({
     directory,
     view: null,
     failed: null,
+    askedAt: 0,
     loading: directory !== null,
   });
   const seq = useRef(0);
   const reload = useCallback(() => {
     const mine = (seq.current += 1);
+    const askedAt = choices;
     if (!directory) {
-      setState({ directory, view: null, loading: false, failed: null });
+      setState({ directory, view: null, loading: false, failed: null, askedAt });
       return;
     }
     directory.list().then(
       (view) => {
-        if (seq.current === mine) setState({ directory, view, loading: false, failed: null });
+        if (seq.current === mine) setState({ directory, view, loading: false, failed: null, askedAt });
       },
       (error: unknown) => {
         // A failed read keeps what this same source answered before.
         if (seq.current !== mine) return;
         const failed = `The bot list could not be read: ${error instanceof Error ? error.message : String(error)}`;
-        setState((current) => ({ directory, view: current.directory === directory ? current.view : null, loading: false, failed }));
+        setState((current) => ({ directory, view: current.directory === directory ? current.view : null, loading: false, failed, askedAt: current.askedAt }));
       },
     );
   }, [directory]);
@@ -363,6 +371,7 @@ export function useSupervisorBots(directory: BotDirectory | null): SupervisorBot
   const selected = useSelectedBot();
   const listed = current ? state.view : null;
   const failed = current ? state.failed : null;
-  const view = useMemo(() => (loading ? listed : settledView(listed, failed, selected)), [loading, listed, failed, selected]);
+  const readBeforeChoice = state.askedAt < choices;
+  const view = useMemo(() => (loading ? listed : settledView(listed, failed, selected, readBeforeChoice)), [loading, listed, failed, selected, readBeforeChoice]);
   return { view, loading, reload };
 }
