@@ -35,18 +35,28 @@ export type EdgeSwipeBackOptions = {
   readonly forceEnabled?: boolean;
   /** The existing history back path; called at most once per gesture. */
   readonly onBack: () => void;
+  /**
+   * When true (for closing sheet overlays), keep gliding the panel off-screen to the right on
+   * commit instead of clearing the drag offset when `enabled` turns false during exit.
+   */
+  readonly exitOnCommit?: boolean;
 };
 
 /** Returns a callback ref for the element the gesture drives (the Session screen root). */
-export function useEdgeSwipeBack({ enabled, forceEnabled = false, onBack }: EdgeSwipeBackOptions): (element: HTMLElement | null) => void {
+export function useEdgeSwipeBack({
+  enabled,
+  forceEnabled = false,
+  onBack,
+  exitOnCommit = false,
+}: EdgeSwipeBackOptions): (element: HTMLElement | null) => void {
   const [element, setElement] = useState<HTMLElement | null>(null);
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
   const active = enabled || forceEnabled;
   useEffect(() => {
     if (!active || !element) return;
-    return installEdgeSwipe(element, () => onBackRef.current());
-  }, [active, element]);
+    return installEdgeSwipe(element, () => onBackRef.current(), exitOnCommit);
+  }, [active, element, exitOnCommit]);
   return setElement;
 }
 
@@ -89,11 +99,12 @@ function reducedMotion(): boolean {
   return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
+function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: boolean): () => void {
   let drag: Drag | null = null;
   let pointerId: number | undefined;
   let touchId: number | null = null;
   let ownsStyle = false;
+  let committedExit = false;
   let pendingTransitionEnd: ((event: TransitionEvent) => void) | null = null;
   let pendingTransitionCancel: ((event: TransitionEvent) => void) | null = null;
   let pendingTransitionTimer: ReturnType<typeof setTimeout> | null = null;
@@ -150,6 +161,8 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
     }
     clearPendingTransition();
     element.style.setProperty("transition", SPRING_BACK, "important");
+    // Capture the CSSOM-normalized value (engines may serialize `250ms` as `0.25s`).
+    const appliedTransition = element.style.transition;
     element.style.removeProperty("transform");
     const isOwnTransformTransition = (event: TransitionEvent) =>
       event.target === element && (!event.propertyName || event.propertyName === "transform");
@@ -175,7 +188,7 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
       clearPendingTransition();
       if (!ownsStyle) return;
       ownsStyle = false;
-      if (element.style.transition === SPRING_BACK) {
+      if (element.style.transition === appliedTransition) {
         element.style.removeProperty("transition");
       }
     }, SPRING_BACK_FALLBACK_MS);
@@ -234,6 +247,15 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
     const commit = dx > 0 && ((dx >= EDGE_SWIPE_COMMIT_PX && Math.abs(dx) > Math.abs(dy)) || fling);
     if (!commit) {
       springBack();
+      return;
+    }
+    if (exitOnCommit) {
+      committedExit = true;
+      ownsStyle = true;
+      clearPendingTransition();
+      element.style.setProperty("transition", reducedMotion() ? "none" : SPRING_BACK, "important");
+      element.style.setProperty("transform", "translate3d(100%, 0, 0)", "important");
+      back();
       return;
     }
     back();
@@ -316,6 +338,7 @@ function installEdgeSwipe(element: HTMLElement, back: () => void): () => void {
     stopTracking();
     drag = null;
     if (typeof cancelAnimationFrame === "function") frames.forEach((frame) => cancelAnimationFrame(frame));
-    clearStyle();
+    if (committedExit) clearPendingTransition();
+    else clearStyle();
   };
 }

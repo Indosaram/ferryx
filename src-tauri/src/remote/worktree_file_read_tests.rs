@@ -34,7 +34,9 @@ impl RemoteSessionBackend for Sessions {
         Box::pin(async { vec!["local".into(), "remote".into(), "feat".into()] })
     }
     fn live_cwd<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Option<PathBuf>> {
-        let cwd = (session_id == "local").then(|| self.live_cwd.lock().clone()).flatten();
+        let cwd = (session_id == "local")
+            .then(|| self.live_cwd.lock().clone())
+            .flatten();
         Box::pin(async move { cwd })
     }
     fn describe_session<'a>(
@@ -1030,9 +1032,15 @@ fn without_verbatim_prefix_handles_utf8_boundaries_and_nested_verbatim_prefixes(
         without_verbatim_prefix(Path::new("src/한글.rs")),
         PathBuf::from("src/한글.rs")
     );
+    // Non-drive / non-UNC verbatim paths with multi-byte UTF-8 must not panic and must stay
+    // verbatim rather than turning into relative paths.
     assert_eq!(
         without_verbatim_prefix(Path::new(r"\\?\한글")),
-        PathBuf::from("한글")
+        PathBuf::from(r"\\?\한글")
+    );
+    assert_eq!(
+        without_verbatim_prefix(Path::new(r"\\?\C:\한글\a.rs")),
+        PathBuf::from(r"C:\한글\a.rs")
     );
     assert_eq!(
         without_verbatim_prefix(Path::new(r"\\?\UNC\한글\share\a.rs")),
@@ -1182,4 +1190,100 @@ fn relative_root_never_admits_external_absolute_paths() {
         read_in_root(Path::new("."), external.to_str().unwrap(), None).unwrap_err(),
         WorktreeFileReadError::OutsideWorktree
     );
+}
+
+#[test]
+fn without_verbatim_prefix_preserves_volume_guid_and_non_drive_namespaces() {
+    use crate::remote::worktree_file_read::without_verbatim_prefix;
+    assert_eq!(
+        without_verbatim_prefix(Path::new(r"\\?\C:\Users\me\repo\a.rs")),
+        PathBuf::from(r"C:\Users\me\repo\a.rs")
+    );
+    assert_eq!(
+        without_verbatim_prefix(Path::new(r"\\?\UNC\files\share\repo\a.rs")),
+        PathBuf::from(r"\\files\share\repo\a.rs")
+    );
+    // Must never turn Volume GUID, GLOBALROOT, or arbitrary verbatim strings into relative paths.
+    for kept in [
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\outside\secret.txt",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows\win.ini",
+        r"\\?\src\a.rs",
+    ] {
+        assert_eq!(
+            without_verbatim_prefix(Path::new(kept)),
+            PathBuf::from(kept),
+            "must keep {kept} verbatim"
+        );
+    }
+}
+
+#[test]
+fn windows_short_root_candidate_rejects_unc_device_and_mismatched_prefixes() {
+    use crate::remote::worktree_file_read::windows_short_root_candidate;
+    let root = Path::new(r"C:\Users\runneradmin\ferryx");
+    // Same drive and at least as deep: returns ONLY the single ancestor at root depth.
+    assert_eq!(
+        windows_short_root_candidate(Path::new(r"C:\Users\RUNNER~1\ferryx\src\a.rs"), root),
+        Some(PathBuf::from(r"C:\Users\RUNNER~1\ferryx"))
+    );
+    // UNC, Win32 device, mismatched drive, root-relative, and shorter paths are rejected before
+    // any filesystem canonicalize syscall.
+    for rejected in [
+        r"\\attacker.example\share\x",
+        r"//attacker.example/share/x",
+        r"\\.\pipe\ferryx",
+        r"\\?\Volume{1234}\repo\a.rs",
+        r"D:\Users\RUNNER~1\ferryx\src\a.rs",
+        r"\Windows\System32\drivers\etc\hosts",
+        r"C:\Users\RUNNER~1",
+    ] {
+        assert_eq!(
+            windows_short_root_candidate(Path::new(rejected), root),
+            None,
+            "must reject {rejected}"
+        );
+    }
+    // Same UNC host+share root still yields only the single root-depth ancestor.
+    let unc_root = Path::new(r"\\corp\share\team\ferryx");
+    assert_eq!(
+        windows_short_root_candidate(Path::new(r"\\CORP\SHARE\TEAM~1\ferryx\src\a.rs"), unc_root),
+        Some(PathBuf::from(r"\\CORP\SHARE\TEAM~1\ferryx"))
+    );
+    assert_eq!(
+        windows_short_root_candidate(
+            Path::new(r"\\attacker\share\team\ferryx\src\a.rs"),
+            unc_root
+        ),
+        None
+    );
+}
+
+#[tokio::test]
+async fn live_cwd_takes_precedence_over_same_named_root_file_and_falls_back_to_root() {
+    let fixture = fixture().await;
+    let sub = fixture.tree.root.join("ui");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        fixture.tree.root.join("package.json"),
+        "{\"name\":\"root\"}\n",
+    )
+    .unwrap();
+    std::fs::write(sub.join("package.json"), "{\"name\":\"ui\"}\n").unwrap();
+    *fixture.live_cwd.lock() = Some(sub);
+
+    // Same-named file in live_cwd must not be shadowed by the root file.
+    let (status, body) = fixture
+        .read(json!({ "sessionId": "local", "path": "package.json" }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["relPath"], "ui/package.json");
+    assert_eq!(body["text"], "{\"name\":\"ui\"}\n");
+
+    // Root-relative path that does not exist under live_cwd still falls back to root.
+    let (status, body) = fixture
+        .read(json!({ "sessionId": "local", "path": "src/a.rs" }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["relPath"], "src/a.rs");
+    fixture.close().await;
 }
