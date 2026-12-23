@@ -437,6 +437,10 @@ pub(crate) async fn forward(
     call: HolderCall,
 ) -> Result<Value, RequestFailure> {
     let read_snapshot = matches!(call, HolderCall::Read(SupervisorReadAction::Snapshot));
+    let stops_a_turn = matches!(
+        call,
+        HolderCall::Chat(ferryx_hub::supervisor_chat::ops::ChatOp::CancelTurn { .. })
+    );
     let seen = match route.link.seen_from(route.holder) {
         Some(seen) if !read_snapshot => seen,
         _ => {
@@ -451,7 +455,14 @@ pub(crate) async fn forward(
     let mut value = route
         .link
         .forward(route.holder, route.hosts, route.account, operation)
-        .await?;
+        .await
+        .map_err(|failure| {
+            if stops_a_turn && failure.code == "INVALID_REQUEST" {
+                stop_unsupported(route.holder)
+            } else {
+                failure
+            }
+        })?;
     seen.names.localize(&mut value);
     Ok(value)
 }
@@ -496,6 +507,19 @@ pub(super) async fn read_holder_snapshot(
     };
     route.link.set_seen(seen.clone());
     Ok(seen)
+}
+
+/// The holder does not know `cancelTurn`: it is older than stopping a reply, which goes on there.
+fn stop_unsupported(holder: &Holder) -> RequestFailure {
+    let name = holder
+        .label
+        .as_deref()
+        .or(holder.machine_id.as_deref())
+        .unwrap_or("The computer running this bot");
+    RequestFailure::new(
+        "CHAT_STOP_UNSUPPORTED",
+        format!("{name} runs an older Ferryx that can't stop a reply. The reply goes on there; update Ferryx on it to stop replies from here"),
+    )
 }
 
 fn unmapped(code: &str, host: &str) -> RequestFailure {

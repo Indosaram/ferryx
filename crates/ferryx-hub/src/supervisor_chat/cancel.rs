@@ -143,6 +143,27 @@ impl TurnCancelHandle {
     }
 }
 
+/// A turn registered on the process-wide registry for as long as it runs: dropping it, on any
+/// path out of the turn (a refusal, an error, a panic), marks the turn finished.
+pub(crate) struct RunningTurn(TurnCancelHandle);
+
+impl RunningTurn {
+    pub(crate) fn enter(thread_id: &str, request_id: &str) -> Self {
+        Self(registry().register(thread_id, request_id))
+    }
+
+    /// Resolves once the owner stopped this turn.
+    pub(crate) async fn stopped(&self) {
+        self.0.cancelled().await;
+    }
+}
+
+impl Drop for RunningTurn {
+    fn drop(&mut self) {
+        self.0.mark_completed();
+    }
+}
+
 /// Thread-safe in-memory registry tracking active and recently finished turns by
 /// `(thread_id, request_id)`.
 #[derive(Clone, Default)]
