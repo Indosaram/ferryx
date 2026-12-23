@@ -945,19 +945,35 @@ async fn sync_recorded_now(
             channel: &hosts,
             bot,
         },
-        channel: &hosts,
     };
     cp::pull_recorded_from(&peer, &store, &sources, me, recorded, now).await
 }
 
 /// Where a recorded checkpoint is pulled from: the lease row's last holder through the holder
 /// link (paired to on demand, and followed, as a standby follows its holder), any other machine
-/// only over its existing pairing, so the link keeps following the holder.
+/// through a link of its own ([`source_link`]), so the holder link keeps following the holder and
+/// a refused grant is repaired there too.
 struct RecordedSources<'a> {
     holder: Option<String>,
     link_peer: PairedMovePeer<'a>,
-    channel: &'a dyn SecureChannel,
 }
+
+/// The link to a machine that may have a recorded checkpoint and is not its last holder, kept so
+/// its repair backoff holds from one pull to the next.
+fn source_link(machine_id: &str) -> std::sync::Arc<HolderLink> {
+    static LINKS: parking_lot::Mutex<
+        std::collections::BTreeMap<String, std::sync::Arc<HolderLink>>,
+    > = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+    let mut links = LINKS.lock();
+    let link = links
+        .entry(machine_id.to_owned())
+        .or_insert_with(|| std::sync::Arc::new(HolderLink::new()));
+    std::sync::Arc::clone(link)
+}
+
+/// What is left to do when the machine with the state keeps refusing this machine's grant.
+const GRANT_REFUSED_ADVICE: &str = "this machine asks the account for a new pairing by itself; if \
+     this stays, allow this machine in the agent control settings there";
 
 #[async_trait]
 impl cp::MovePeer for RecordedSources<'_> {
@@ -971,15 +987,30 @@ impl cp::MovePeer for RecordedSources<'_> {
 
     async fn fetch(&self, source: &str) -> Result<(String, Vec<u8>), MoveError> {
         if self.holder.as_deref() == Some(source) {
-            return self.link_peer.fetch(source).await;
+            let fetched = self.link_peer.fetch(source).await;
+            let link = self.link_peer.link;
+            // Within the repair backoff the link reports a refused machine as unreachable.
+            let refused = fetched
+                .as_ref()
+                .is_err_and(|error| error.status == 403 || link.grant_refused());
+            cp::shared().note_source_refusal(refused.then(|| cp::SourceRefusal {
+                machine_id: source.to_owned(),
+                advice: link
+                    .pairing_reason()
+                    .unwrap_or(GRANT_REFUSED_ADVICE)
+                    .to_owned(),
+            }));
+            return fetched;
         }
-        let path = checkpoint_path(wire_bot(self.channel, source, &self.link_peer.bot).await?);
-        let response = self
-            .channel
-            .request(source, "GET", &path, None, checkpoint_limit())
-            .await
-            .map_err(peer_error)?;
-        served_checkpoint(response)
+        let link = source_link(source);
+        let peer = PairedMovePeer {
+            link: &link,
+            hosts: self.link_peer.hosts,
+            account: self.link_peer.account,
+            channel: self.link_peer.channel,
+            bot: self.link_peer.bot.clone(),
+        };
+        peer.fetch(source).await
     }
 }
 
@@ -1002,7 +1033,6 @@ pub(crate) async fn fetch_recorded_over(
             channel,
             bot,
         },
-        channel,
     };
     cp::MovePeer::fetch(&sources, holder).await
 }
@@ -2434,7 +2464,6 @@ mod tests {
                 channel: &channel,
                 bot,
             },
-            channel: &channel,
         };
 
         cp::MovePeer::fetch(&sources, "mach-c").await.unwrap();

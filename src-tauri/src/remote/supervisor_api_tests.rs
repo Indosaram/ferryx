@@ -1527,6 +1527,32 @@ async fn a_phone_device_with_agent_control_off_is_still_forbidden_on_checkpoint_
     gateway.stop().await;
 }
 
+/// The state of a bot this machine no longer hosts goes only to a machine the account vouched for.
+/// A grant without the mark that the policy admits (a phone, or a machine paired by the ordinary
+/// account pairing) gets no archive but the refusal a machine repairs its grant on.
+#[tokio::test]
+async fn a_bot_no_longer_hosted_is_refused_to_an_unmarked_device_with_the_repair_marker() {
+    let gateway = Gateway::start().await;
+    gateway.state().agent_control_policy.set_enabled(true);
+    let path = "/api/v1/supervisor/checkpoint?supervisorId=work";
+
+    let unmarked = gateway.phone_token("mach-standby");
+    let (status, _, body) = gateway.get(path, &unmarked).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "FORBIDDEN");
+    assert_eq!(
+        body["error"]["details"]["refusal"], "agentControl",
+        "{body}"
+    );
+
+    // The bot is then looked up in the account, which this gateway has none of.
+    let marked = gateway.machine_peer_token("mach-standby");
+    let (status, _, body) = gateway.get(path, &marked).await;
+    assert_ne!(status, 403, "{body}");
+    assert_ne!(body["error"]["code"], "SUPERVISOR_NOT_HOSTED", "{body}");
+    gateway.stop().await;
+}
+
 /// The exemption covers the switch only: a view-only machine peer is still refused every
 /// mutation (checkpoint, release-to), and an owner's explicit exclusion still refuses a peer.
 #[tokio::test]

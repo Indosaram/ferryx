@@ -177,6 +177,11 @@ impl HolderLink {
         self.pairing() == Pairing::Paired
     }
 
+    /// True while the holder refuses the grant this machine has on it and no new one was redeemed.
+    pub(crate) fn grant_refused(&self) -> bool {
+        self.refused_host().is_some()
+    }
+
     /// Why this machine is not paired to the holder, when the fix is the owner's: no account
     /// session ([`NEEDS_LOGIN_REASON`]). `None` otherwise.
     pub(crate) fn pairing_reason(&self) -> Option<&'static str> {

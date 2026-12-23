@@ -285,8 +285,8 @@ async fn standing(state: &Arc<RemoteGatewayState>, bot: &SupervisorId) -> Value 
             "SUPERVISOR_HUB_STARTING".to_owned(),
             format!("this machine holds '{bot}' and is still taking over its state; `ferryx-cli supervisor bots list` shows when something is wrong with it"),
         ))
-    } else if let (false, Some(block)) = (runs_here, checkpoints.block_reason()) {
-        Some((block.code().to_owned(), block.to_string()))
+    } else if let (false, Some(block)) = (runs_here, checkpoints.explained_block()) {
+        Some((block.block.code().to_owned(), block.to_string()))
     } else if holder.is_some() {
         None
     } else if let Err(failure) = reported {
