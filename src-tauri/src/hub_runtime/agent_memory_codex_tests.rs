@@ -281,6 +281,54 @@ fn only_an_unedited_note_of_this_sync_is_replaced_or_removed() {
 }
 
 #[test]
+fn a_note_the_owner_removed_stays_away_after_the_memory_was_cleared() {
+    let b = Fixture::new();
+    let mut cursor = None;
+    b.export(&mut cursor);
+    let rows = [
+        row(NOTE_KIND, "removed.md", "removed\n", 6),
+        row(NOTE_KIND, "kept.md", "kept\n", 6),
+    ];
+    b.files.apply(&rows).unwrap();
+    b.export(&mut cursor);
+    let removed = b.notes().into_iter().find(|n| n.contains("-removed-"));
+    std::fs::remove_file(b.files.notes().join(removed.unwrap())).unwrap();
+    for _ in 0..2 {
+        b.export(&mut cursor);
+    }
+
+    std::fs::remove_dir_all(b.files.notes()).unwrap();
+    assert!(b.export(&mut cursor).export.restarted);
+    b.files.apply(&rows).unwrap();
+
+    let texts: Vec<String> = b.notes().iter().map(|name| b.read(name)).collect();
+    assert_eq!(texts, ["kept\n"]);
+}
+
+#[test]
+fn an_own_note_edited_while_most_others_went_follows_what_it_was() {
+    let b = Fixture::new();
+    let others = [1, 2].map(|at| format!("2026-12-20T10-11-1{at}-other.md"));
+    // First of all, so the folder is there at the first look.
+    put(&b.files.notes(), "2026-12-20T10-11-10-own.md", "one\n");
+    for name in &others {
+        put(&b.files.notes(), name, name);
+    }
+    let mut cursor = None;
+    b.export(&mut cursor);
+    put(&b.files.notes(), "2026-12-20T10-11-10-own.md", "two\n");
+    for name in &others {
+        std::fs::remove_file(b.files.notes().join(name)).unwrap();
+    }
+
+    let export = b.export(&mut cursor).export;
+
+    assert!(export.restarted);
+    assert_eq!(export.rows.len(), 1);
+    assert_eq!(export.rows[0].parent_sha256, Some(sha256_hex("one\n")));
+}
+
+#[test]
 fn one_text_that_two_machines_have_is_here_once_until_both_delete_it() {
     let b = Fixture::new();
     let from = |machine: &str, deleted: bool, at| {

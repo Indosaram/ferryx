@@ -442,14 +442,15 @@ describe("SupervisorChatSurface", () => {
   });
 
   it("names what a Claude Code project needs", async () => {
-    const identityErrors = { long: "INDEX_OVER_CAP: long\nOTHER_CHECKOUT: two", away: "CHECKOUT_AWAY: disk", twice: "OTHER_CHECKOUT: two", odd: "UNSUPPORTED_PATH: odd" };
-    await openMemoryWith(memorySync({ harnesses: [syncHarness({ harness: "claude_code", identityErrors })] }));
+    const identityErrors = { long: "INDEX_OVER_CAP: long\nOTHER_CHECKOUT: two", away: "CHECKOUT_AWAY: disk", gone: "CHECKOUT_AWAY: disk", stays: "DELETIONS_STAY: disk", odd: "UNSUPPORTED_PATH: odd" };
+    await openMemoryWith(memorySync({ harnesses: [syncHarness({ harness: "claude_code", identityErrors })] }, [syncIdentity({ harness: "claude_code", identityKey: "away", pending: 2 })]));
     expect(screen.getByTestId("memory-sync")).toHaveAttribute("open");
     const lines = screen.getAllByTestId("memory-sync-identity").map((line) => line.textContent);
+    // "gone" never synced from here.
     expect(lines).toEqual([
+      "away · Claude CodeWaiting: the checkout of this project cannot be reached. Its disk is not connected, or it was moved or deleted · 2 waiting",
       "long · Claude CodeMEMORY.md is too long: a session reads only its first 200 lines or 25 KB · Another checkout of this project keeps its own memory, which does not sync",
-      "away · Claude CodeWaiting: the disk with this project is not connected",
-      "twice · Claude CodeAnother checkout of this project keeps its own memory, which does not sync",
+      "stays · Claude CodeMemories deleted on this computer come back: its disk does not tell a deletion from a cleared folder",
       "odd · Claude CodeNot synced: its memory folder on this computer is not known",
     ]);
   });

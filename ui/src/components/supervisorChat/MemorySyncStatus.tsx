@@ -44,12 +44,15 @@ function absencesOf({ status, agentMemory = [] }: MemorySync): string[] {
   ];
 }
 
+const isAway = (error: string | undefined) => codeOf(error ?? "") === "CHECKOUT_AWAY";
+
 function identityProblem(error: string): string {
   const code = codeOf(error);
-  if (code === "CHECKOUT_AWAY") return COPY.checkoutAway;
+  if (isAway(error)) return COPY.checkoutAway;
   if (code === "UNSUPPORTED_PATH") return COPY.unknownFolder;
   if (code === "INDEX_OVER_CAP") return COPY.indexOverCap;
   if (code === "OTHER_CHECKOUT") return COPY.otherCheckout;
+  if (code === "DELETIONS_STAY") return COPY.deletionsStay;
   return COPY.unreadable;
 }
 
@@ -77,7 +80,8 @@ function linesOf({ status, agentMemory = [] }: MemorySync): IdentityLine[] {
     // One that never got as far as the store is known by its error only.
     ...status.harnesses.flatMap(({ harness, identityErrors, leftOut }) =>
       Object.keys({ ...identityErrors, ...leftOut })
-        .filter((identityKey) => !counted.has(`${harness}/${identityKey}`))
+        // One that is away and never synced is no loss: most are checkouts that are long gone.
+        .filter((identityKey) => !counted.has(`${harness}/${identityKey}`) && !isAway(identityErrors[identityKey]))
         .map((identityKey) => ({ harness, identityKey })),
     ),
   ];
@@ -99,7 +103,8 @@ function linesOf({ status, agentMemory = [] }: MemorySync): IdentityLine[] {
     ];
     // Rows of a project that has no memory here wait until it does.
     const elsewhere = report?.enabled && !report.identities.includes(identityKey);
-    const pending = elsewhere ? COPY.waiting : COPY.pending;
+    const waiting = isAway(error) ? COPY.waitingForCheckout : COPY.waiting;
+    const pending = elsewhere ? waiting : COPY.pending;
     const notes = [...problems, ...(counts.pending ? [pending(counts.pending)] : [])];
     const unchecked = report && !report.enabled && !report.error;
     const resting = report?.enabled ? COPY.synced : unchecked ? COPY.checking : COPY.notSynced;

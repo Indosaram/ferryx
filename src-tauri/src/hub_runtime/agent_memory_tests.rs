@@ -835,9 +835,20 @@ impl RealMachine {
             .collect()
     }
 
+    fn remove_copies(&self) {
+        for copy in self.copies() {
+            std::fs::remove_file(self.claude.join(copy)).unwrap();
+        }
+    }
+
     async fn conflicts(&self) -> i64 {
         let summary = sync::summary(&self.machine.store, &bot("work")).await;
         summary.unwrap().iter().map(|of| of.conflicts).sum()
+    }
+
+    async fn refused(&self) -> i64 {
+        let summary = sync::summary(&self.machine.store, &bot("work")).await;
+        summary.unwrap().iter().map(|of| of.refused).sum()
     }
 
     fn note(&self, name: &str, text: &str) {
@@ -1031,6 +1042,216 @@ async fn a_peer_without_codex_gets_no_codex_rows_and_the_other_harnesses_still_s
     assert!(error("cursor").starts_with("UNSUPPORTED:"));
 }
 
+/// `count` machines, each with texts and index lines of its own for the same `topics` topics.
+async fn machines_in_conflict(count: usize, topics: usize) -> Vec<RealMachine> {
+    let mut machines = Vec::new();
+    for id in ["a", "h", "b"].into_iter().take(count) {
+        let machine = RealMachine::new(id, id, false).await;
+        let mut index = String::new();
+        for topic in 0..topics {
+            machine.topic(&format!("t{topic}.md"), &format!("{topic} from {id}\n"));
+            index += &format!("- [T](t{topic}.md) — line of {id}\n");
+        }
+        machine.topic("MEMORY.md", &index);
+        machines.push(machine);
+    }
+    settle_all(&machines).await;
+    let conflicts = 2 * topics * (count - 1);
+    for machine in &machines {
+        assert_eq!(machine.copies().len(), conflicts, "{}", machine.machine.id);
+        assert_eq!(machine.conflicts().await, i64::try_from(conflicts).unwrap());
+    }
+    machines
+}
+
+#[tokio::test]
+async fn removing_every_copy_at_once_settles_all_on_every_machine() {
+    // Keeps the own text, takes the other one, or merges them.
+    for (count, topics, whose) in [2, 3]
+        .into_iter()
+        .flat_map(|count| [1, 2, 3].map(|topics| (count, topics)))
+        .flat_map(|(count, topics)| ["a", "h", "all"].map(|whose| (count, topics, whose)))
+    {
+        let machines = machines_in_conflict(count, topics).await;
+        let a = &machines[0];
+        if whose != "a" {
+            for topic in 0..topics {
+                a.topic(&format!("t{topic}.md"), &format!("{topic} from {whose}\n"));
+            }
+            let line = format!("line of {whose}");
+            a.topic("MEMORY.md", &a.index().replace("line of a", &line));
+        }
+        a.remove_copies();
+        let decided = RealMachine::files(&a.claude);
+        assert_eq!(decided.len(), topics + 1);
+
+        settle_all(&machines).await;
+
+        for machine in &machines {
+            let what = format!("{count} {topics} {whose} {}", machine.machine.id);
+            assert_eq!(RealMachine::files(&machine.claude), decided, "{what}");
+            assert_eq!(machine.conflicts().await, 0, "{what}");
+            assert_eq!(machine.refused().await, 0, "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn copies_removed_together_with_a_topic_are_settled_and_the_topic_is_deleted() {
+    let machines = machines_in_conflict(3, 3).await;
+    let a = &machines[0];
+    a.remove_copies();
+    std::fs::remove_file(a.claude.join("t2.md")).unwrap();
+
+    settle_all(&machines).await;
+
+    for machine in &machines {
+        let id = machine.machine.id;
+        assert_eq!(machine.topics(), set(&["0 from a\n", "1 from a\n"]), "{id}");
+        assert_eq!(machine.conflicts().await, 0, "{id}");
+    }
+    assert!(!machines[1].index().contains("t2.md"));
+}
+
+#[tokio::test]
+async fn copies_removed_with_the_whole_memory_settle_nothing() {
+    for topics in [1, 2] {
+        let machines = machines_in_conflict(2, topics).await;
+        let a = &machines[0];
+        let texts = |machine: &RealMachine| -> BTreeSet<String> {
+            let files = RealMachine::files(&machine.claude).into_values();
+            files
+                .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+                .collect()
+        };
+        let before = texts(a);
+        for name in RealMachine::files(&a.claude).into_keys() {
+            std::fs::remove_file(a.claude.join(name)).unwrap();
+        }
+
+        settle_all(&machines).await;
+
+        for machine in &machines {
+            assert_eq!(texts(machine), before, "{}", machine.machine.id);
+            let conflicts = i64::try_from(2 * topics).unwrap();
+            assert_eq!(machine.conflicts().await, conflicts);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_conflict_two_machines_settle_differently_stays_one_until_one_of_them_does_again() {
+    let machines = machines_in_conflict(3, 1).await;
+    machines[0].remove_copies();
+    settle_all(&machines).await;
+    for (machine, id) in [(&machines[0], "a"), (&machines[2], "b")] {
+        machine.topic("t0.md", &format!("0 by {id}\n"));
+    }
+    settle_all(&machines).await;
+    machines[0].remove_copies();
+    machines[2].remove_copies();
+
+    settle_all(&machines).await;
+
+    let disks = || -> Vec<_> {
+        let folders = machines.iter().map(|machine| &machine.claude);
+        folders.map(|folder| RealMachine::files(folder)).collect()
+    };
+    let after = disks();
+    for machine in &machines {
+        assert_eq!(machine.topics(), set(&["0 by a\n", "0 by b\n"]));
+        assert_eq!(machine.conflicts().await, 1);
+    }
+    settle_all(&machines).await;
+    assert_eq!(disks(), after, "nothing moves any more");
+
+    machines[0].remove_copies();
+    settle_all(&machines).await;
+    for machine in &machines {
+        assert_eq!(machine.topics(), set(&["0 by a\n"]));
+        assert_eq!(machine.conflicts().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn topics_merged_into_fewer_follow_what_they_were_when_they_are_the_same_files() {
+    for same_files in [true, false] {
+        let machines = [
+            RealMachine::new("a", "a", false).await,
+            RealMachine::new("b", "b", false).await,
+            RealMachine::new("h", "h", false).await,
+        ];
+        let a = &machines[0];
+        for topic in 0..5 {
+            a.topic(&format!("t{topic}.md"), &format!("{topic}\n"));
+        }
+        settle_all(&machines).await;
+
+        for topic in 0..5 {
+            let name = format!("t{topic}.md");
+            if topic >= 2 || !same_files {
+                std::fs::remove_file(a.claude.join(&name)).unwrap();
+            }
+            if topic < 2 {
+                a.topic(&name, &format!("{topic}, merged\n"));
+            }
+        }
+        settle_all(&machines).await;
+
+        for machine in &machines {
+            let files = RealMachine::files(&machine.claude);
+            // What was deleted with most of the others comes back.
+            for topic in 2..5 {
+                assert_eq!(files[&format!("t{topic}.md")], format!("{topic}\n"));
+            }
+            let texts = machine.topics();
+            for topic in 0..2 {
+                assert!(texts.contains(&format!("{topic}, merged\n")));
+                // Under a new file it may be another memory: both stay.
+                assert_eq!(texts.contains(&format!("{topic}\n")), !same_files);
+            }
+            assert_eq!(machine.conflicts().await, if same_files { 0 } else { 2 });
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_index_line_ends_with_its_topic_and_a_machine_that_joins_late_refuses_nothing() {
+    for in_conflict in [false, true] {
+        let mut machines = vec![
+            RealMachine::new("a", "a", false).await,
+            RealMachine::new("h", "h", false).await,
+        ];
+        for machine in &machines {
+            machine.topic("t.md", "t\n");
+            machine.topic("u.md", "u\n");
+            let id = if in_conflict { machine.machine.id } else { "a" };
+            machine.topic("MEMORY.md", &format!("- [T](t.md) — line of {id}\n"));
+        }
+        settle_all(&machines).await;
+        let a = &machines[0];
+        assert_eq!(a.copies().len(), usize::from(in_conflict));
+        if !in_conflict {
+            // The line goes a while before its topic.
+            a.topic("MEMORY.md", "# Notes\n");
+            settle_all(&machines).await;
+        }
+        std::fs::remove_file(a.claude.join("t.md")).unwrap();
+        settle_all(&machines).await;
+
+        machines.insert(0, RealMachine::new("c", "c", false).await);
+        settle_all(&machines).await;
+
+        for machine in &machines {
+            let what = format!("{in_conflict} {}", machine.machine.id);
+            assert_eq!(machine.topics(), set(&["u\n"]), "{what}");
+            assert_eq!(machine.conflicts().await, 0, "{what}");
+            assert_eq!(machine.refused().await, 0, "{what}");
+        }
+        assert!(!machines[2].index().contains("t.md"));
+    }
+}
+
 fn set(texts: &[&str]) -> BTreeSet<String> {
     texts.iter().map(|text| (*text).to_owned()).collect()
 }
@@ -1137,6 +1358,15 @@ async fn a_clone_on_a_disk_that_is_away_keeps_its_place_and_another_clone_replac
     let base = a.dir.path();
     a.topic("t.md", "of one\n");
     settle_all(&machines).await;
+    // Said also while there is no other clone.
+    std::fs::rename(base.join("disk"), base.join("away")).unwrap();
+    settle_all(&machines).await;
+    let status = a.machine.harness("claude_code");
+    assert!(status.identity_errors[PROJECT].starts_with("CHECKOUT_AWAY:"));
+    std::fs::rename(base.join("away"), base.join("disk")).unwrap();
+    settle_all(&machines).await;
+    let status = a.machine.harness("claude_code");
+    assert!(status.identity_errors.is_empty());
     let second = clone_with_session(&base.join("claude"), base, "two");
     std::fs::create_dir(&second).unwrap();
     std::fs::write(second.join("t.md"), "of two\n").unwrap();

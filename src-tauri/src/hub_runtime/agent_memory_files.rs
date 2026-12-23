@@ -10,12 +10,14 @@
 //!
 //! - the folder is the same directory as at the last export, by its inode (or file index) and
 //!   creation time. Where a platform has no such identity, no deletion leaves this machine;
-//! - at least half of the files known to the sync are still there. So the last one of a folder is
-//!   not deleted elsewhere either: that cannot be told from a cleared folder;
+//! - at least half of the memories known to the sync are still there. So the last one of a folder
+//!   is not deleted elsewhere either: that cannot be told from a cleared folder. Copies of other
+//!   versions do not count: the owner is told to remove those;
 //! - two looks in a row miss the file, so a folder that is being cleared is not seen halfway.
 //!
-//! Everything else starts the view over: nothing is deleted, the store forgets what this machine
-//! held (`AgentExport::restarted`), and what the group has comes back.
+//! Everything else starts the view over: nothing is deleted or settled, the store forgets what this
+//! machine held (`AgentExport::restarted`), and what the group has comes back. A memory that is
+//! still in its very file is known all the same, so an edit of it follows the version it changed.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -173,7 +175,7 @@ pub(super) struct Folder {
 impl Folder {
     pub(super) fn at(path: &Path) -> Result<Self, PortError> {
         let id = if real_dir(path)? {
-            directory_id(path)
+            file_id(path)
         } else {
             None
         };
@@ -182,11 +184,17 @@ impl Folder {
             id: id.unwrap_or_default(),
         })
     }
+
+    /// What the owner should know of a folder without an identity.
+    pub(super) fn problem(&self) -> Option<&'static str> {
+        (self.path.is_dir() && self.id.is_empty())
+            .then_some("DELETIONS_STAY: this disk does not tell a deletion from a cleared folder")
+    }
 }
 
 /// An inode alone is given to the next directory again, and Windows gives a directory of the same
 /// name the old creation time. The device is left out: it changes when a disk is mounted again.
-fn directory_id(path: &Path) -> Option<String> {
+pub(super) fn file_id(path: &Path) -> Option<String> {
     let metadata = std::fs::symlink_metadata(path).ok()?;
     let created = metadata.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
     let (_, index) = crate::remote::reference_chat::watch::file_identity(&metadata, path)?;
@@ -314,6 +322,9 @@ pub(super) struct Known {
     pub hlc: String,
     #[serde(default)]
     pub deleted: bool,
+    /// The file it was in at the last export; see [`file_id`].
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 /// A peer's version that was kept beside the memory.
@@ -347,6 +358,9 @@ pub(super) struct SyncState<X> {
     /// Versions the owner settled, by `<kind>/<key>`.
     #[serde(default)]
     merged: BTreeMap<String, Vec<Ancestor>>,
+    /// Memories whose settled versions no export named yet, by `<kind>/<key>`.
+    #[serde(default)]
+    unsaid: BTreeSet<String>,
     #[serde(default)]
     pub own: X,
 }
@@ -362,6 +376,8 @@ pub(super) struct Item {
     pub text: String,
     /// The hash of the part of the text whose change makes a new version.
     pub same: String,
+    /// The file it is in, taken before the text was read; see [`file_id`].
+    pub file: Option<String>,
 }
 
 /// Where an export comes from and what it covers.
@@ -372,48 +388,60 @@ pub(super) struct ExportOf<'a> {
 }
 
 impl<X> SyncState<X> {
-    /// The files this state knows: of the live memories whose slot starts with `prefix`, and the
-    /// copies beside them.
+    /// The files of the live memories this state knows whose slot starts with `prefix`.
     pub(super) fn files(&self, prefix: &str) -> BTreeSet<String> {
         let live = self.known.iter().filter(|(_, known)| !known.deleted);
         live.filter_map(|(slot, _)| slot.strip_prefix(prefix))
-            .chain(self.beside.iter().map(|copy| copy.file.as_str()))
             .map(str::to_owned)
             .collect()
     }
 
-    /// Whether `folder` with `names` in it is not the one of the last look any more, of which the
-    /// files `tracked` are known; see the module docs.
-    fn is_another(&self, folder: &Folder, names: &[String], tracked: &BTreeSet<String>) -> bool {
+    /// Whether `folder` with `names` in it is not the one of the last look any more, which had the
+    /// memories `live` and the copies beside them; see the module docs.
+    fn is_another(&self, folder: &Folder, names: &[String], live: &BTreeSet<String>) -> bool {
         if self.folder.path != folder.path {
             return !self.folder.path.as_os_str().is_empty();
         }
-        let gone = tracked.iter().filter(|name| !names.contains(name)).count();
-        !tracked.is_empty()
+        let gone = live.iter().filter(|name| !names.contains(name)).count();
+        let copy_gone = || self.beside.iter().any(|copy| !names.contains(&copy.file));
+        !(live.is_empty() && self.beside.is_empty())
             && (self.folder.id != folder.id
-                || (folder.id.is_empty() && gone > 0)
-                || 2 * gone > tracked.len())
+                || (folder.id.is_empty() && (gone > 0 || copy_gone()))
+                || 2 * gone > live.len())
     }
 
-    /// Takes in what is in `folder` now. Returns the files of `tracked` that were deleted, or `None`
-    /// when the view started over and nothing is known.
+    /// Takes in what is in `folder` now. Returns the memories of `live` and the copies that were
+    /// deleted, or `None` when the view started over. `file_of` tells which file a slot is in now.
     pub(super) fn look(
         &mut self,
         folder: Folder,
         names: &[String],
-        tracked: &BTreeSet<String>,
+        live: &BTreeSet<String>,
+        file_of: impl Fn(&str) -> Option<String>,
     ) -> Option<BTreeSet<String>> {
-        let another = self.is_another(&folder, names, tracked);
+        let another = self.is_another(&folder, names, live);
+        let same_folder = !folder.id.is_empty() && self.folder == folder;
         self.folder = folder;
         if another || self.view.is_empty() {
-            self.known.clear();
+            // Written anew it may be another memory under the old name.
+            self.known.retain(|slot, known| {
+                same_folder
+                    && !known.deleted
+                    && known.file.is_some()
+                    && known.file == file_of(slot)
+            });
             self.beside.clear();
             self.merged.clear();
+            self.unsaid.clear();
             self.missing.clear();
             self.view = uuid::Uuid::new_v4().simple().to_string();
             return None;
         }
-        let gone = tracked.iter().filter(|name| !names.contains(name));
+        let copies = self.beside.iter().map(|copy| &copy.file);
+        let gone = live
+            .iter()
+            .chain(copies)
+            .filter(|name| !names.contains(name));
         let (deleted, missing) = gone.cloned().partition(|name| self.missing.contains(name));
         self.missing = missing;
         Some(deleted)
@@ -430,9 +458,9 @@ impl<X> SyncState<X> {
         &self,
         folder: &Folder,
         names: &[String],
-        tracked: &BTreeSet<String>,
+        live: &BTreeSet<String>,
     ) -> Result<(), PortError> {
-        if self.is_another(folder, names, tracked) {
+        if self.is_another(folder, names, live) {
             return Err(PortError::new(
                 "CHANGED",
                 "the memory folder was replaced or cleared just now",
@@ -488,14 +516,13 @@ impl<X> SyncState<X> {
             })
     }
 
-    /// The owner removed copies: the versions in them are settled by what the memory is now.
-    /// Returns the memories that must name them.
-    pub(super) fn settle(&mut self, gone: impl Fn(&Beside) -> bool) -> BTreeSet<String> {
+    /// The owner removed copies: the versions in them are settled by what the memory is now, which
+    /// the next export of it says.
+    pub(super) fn settle(&mut self, gone: impl Fn(&Beside) -> bool) {
         let (settled, open) = std::mem::take(&mut self.beside)
             .into_iter()
             .partition::<Vec<_>, _>(gone);
         self.beside = open;
-        let mut touched = BTreeSet::new();
         for copy in settled {
             let slot = slot(&copy.kind, &copy.key);
             let versions = self.merged.entry(slot.clone()).or_default();
@@ -505,9 +532,13 @@ impl<X> SyncState<X> {
                 hlc: copy.hlc,
             });
             versions.drain(..versions.len().saturating_sub(MAX_MERGED));
-            touched.insert(slot);
+            self.unsaid.insert(slot);
         }
-        touched
+    }
+
+    /// Whether the memory `slot` has settled versions that no export named yet.
+    pub(super) fn settles(&self, slot: &str) -> bool {
+        self.unsaid.contains(slot)
     }
 
     /// The rows of an export: every item that is a new version, all of them when the cursor is not
@@ -517,7 +548,6 @@ impl<X> SyncState<X> {
         &mut self,
         of: &ExportOf<'_>,
         items: Vec<Item>,
-        settled: &BTreeSet<String>,
         gone: impl Fn(&str, &str) -> bool,
     ) -> AgentExport {
         let full = of.cursor != Some(self.cursor().as_str());
@@ -533,10 +563,13 @@ impl<X> SyncState<X> {
             let changed = known
                 .as_ref()
                 .is_none_or(|known| known.deleted || known.same != item.same);
-            let settles = settled.contains(&slot);
+            let settles = self.unsaid.remove(&slot);
             // A row that goes out anyway takes along what makes no version by itself.
             let sha = sha256_hex(&item.text);
             if !(changed || settles || full) {
+                if let Some(known) = self.known.get_mut(&slot) {
+                    known.file = item.file;
+                }
                 continue;
             }
             let moved = known
@@ -553,6 +586,7 @@ impl<X> SyncState<X> {
                     same: item.same,
                     hlc: hlc.clone(),
                     deleted: false,
+                    file: item.file,
                 },
             );
             rows.push(AgentMemoryRow {
@@ -576,7 +610,7 @@ impl<X> SyncState<X> {
             if !known.deleted && !gone(kind, key) {
                 continue;
             }
-            let settles = settled.contains(&slot);
+            let settles = self.unsaid.remove(&slot);
             if known.deleted && !full && !settles {
                 continue;
             }

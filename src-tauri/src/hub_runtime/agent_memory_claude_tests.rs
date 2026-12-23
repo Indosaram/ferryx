@@ -216,6 +216,67 @@ fn a_topic_changed_on_both_sides_keeps_both_until_the_copy_is_removed() {
 }
 
 #[test]
+fn a_copy_from_an_earlier_day_is_still_the_copy_after_a_start_over() {
+    let b = Fixture::new();
+    b.write(TOPIC, "ours\n");
+    let mut cursor = None;
+    b.export(&mut cursor);
+    let theirs = row(TOPIC_KIND, TOPIC, "theirs\n", 1);
+    b.apply(std::slice::from_ref(&theirs));
+    let copy = b.names().into_iter().find(|n| n.contains(CONFLICT_MARK));
+    let earlier = "deploy.sync-conflict-20200101-a.md";
+    std::fs::rename(b.memory.join(copy.unwrap()), b.memory.join(earlier)).unwrap();
+    std::fs::remove_file(b.files.state_path(PROJECT)).unwrap();
+    assert!(b.export(&mut cursor).export.restarted);
+
+    b.apply(std::slice::from_ref(&theirs));
+
+    assert_eq!(b.names(), [TOPIC, earlier]);
+    std::fs::remove_file(b.memory.join(earlier)).unwrap();
+    let rows = b.exports_after_two_looks(&mut cursor);
+    assert_eq!(rows[0].supersedes[0].content_sha256, theirs.content_sha256);
+}
+
+#[test]
+fn a_line_settled_by_removing_it_too_is_settled_by_the_made_one() {
+    let b = Fixture::new();
+    b.write(TOPIC, "text\n");
+    let ours = "- [Deploy](deploy.md) — ours";
+    b.write(INDEX, &format!("{ours}\n"));
+    let mut cursor = None;
+    b.export(&mut cursor);
+    let theirs = row(INDEX_KIND, TOPIC, "- [Deploy](deploy.md) — theirs", 1);
+    b.apply(std::slice::from_ref(&theirs));
+    let copy = b.names().into_iter().find(|n| n.contains(CONFLICT_MARK));
+    std::fs::remove_file(b.memory.join(copy.unwrap())).unwrap();
+    std::fs::remove_file(b.memory.join(INDEX)).unwrap();
+
+    // Without an index nobody can tell what the owner decided.
+    assert!(b.exports_after_two_looks(&mut cursor).is_empty());
+    b.write(INDEX, "# Notes\n");
+    let rows = b.export(&mut cursor).export.rows;
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].content, "- [deploy](deploy.md)");
+    assert_eq!(rows[0].parent_sha256, holds(ours));
+    assert_eq!(rows[0].supersedes[0].content_sha256, theirs.content_sha256);
+    assert!(b.export(&mut cursor).export.rows.is_empty());
+    assert_eq!(b.read(INDEX).as_deref(), Some("# Notes\n"));
+}
+
+#[test]
+fn a_folder_without_an_identity_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut folder = Folder::at(dir.path()).unwrap();
+    assert_eq!(folder.problem(), None);
+    folder.id.clear();
+    assert!(folder.problem().unwrap().starts_with("DELETIONS_STAY:"));
+    // Nothing is there yet.
+    folder.path.push("memory");
+    assert_eq!(folder.problem(), None);
+}
+
+#[test]
 fn a_copy_goes_when_a_version_that_replaces_it_arrives_unless_it_was_edited() {
     for edited in [false, true] {
         let b = Fixture::new();

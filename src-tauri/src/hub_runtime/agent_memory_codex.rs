@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use super::agent_memory::{AgentMemoryPort, PortError, PortExport, PortIdentities, PortIdentity};
 use super::agent_memory_files::{
-    blocking, config_dir, create_dirs, listing_version, load, names_in, portable, portable_name,
+    blocking, config_dir, create_dirs, file_id, listing_version, load, names_in, portable, portable_name,
     read_text, real_dir, save, shareable, slot, swap, sweep, ExportOf, FileError, Folder, Item,
     Known, SyncState,
 };
@@ -51,6 +51,9 @@ struct Written {
     hlc: String,
     #[serde(default)]
     deleted: bool,
+    /// The owner removed the note.
+    #[serde(default)]
+    removed: bool,
 }
 
 /// The adapter's part of the state.
@@ -271,7 +274,11 @@ impl Files {
                 version: (!waiting).then(|| format!("{version} {}", folder.id)),
                 watch: dirs.into_iter().filter(|dir| dir.is_dir()).collect(),
             }],
-            ..PortIdentities::default()
+            unreadable: folder
+                .problem()
+                .map(|problem| (IDENTITY.to_owned(), problem.to_owned()))
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -287,6 +294,7 @@ impl Files {
                 if !name.ends_with(".md") || state.own.names.contains(&name) {
                     continue;
                 }
+                let file = file_id(&dir.join(&name));
                 let text = match read_text(&dir.join(&name)) {
                     Ok(Some(text)) => text,
                     Ok(None) => continue,
@@ -336,6 +344,7 @@ impl Files {
                     key,
                     same: sha256_hex(&text),
                     text,
+                    file,
                 });
             }
         }
@@ -350,19 +359,25 @@ impl Files {
         sweep(&notes)?;
         let names = names_in(&notes)?;
         let tracked = self.tracked(&state);
-        let deleted = match state.look(folder, &names, &tracked) {
-            Some(deleted) => deleted,
-            None => {
-                // They are offered again. The names stay: what is still here is no memory of this
-                // machine.
-                state.own.notes.clear();
-                BTreeSet::new()
-            }
-        };
+        let own_note = format!("{NOTE_KIND}/{}/", self.machine);
+        let same_place = state.folder.path == folder.path;
+        let deleted = state.look(folder, &names, &tracked, |slot| {
+            file_id(&notes.join(slot.strip_prefix(&own_note)?))
+        });
+        let deleted = deleted.unwrap_or_else(|| {
+            // They are offered again, but for those the owner removed before. The names stay: what
+            // is still here is no memory of this machine.
+            state
+                .own
+                .notes
+                .retain(|_, note| note.removed && same_place);
+            BTreeSet::new()
+        });
         // A peer's note the owner removed stays away.
         for note in state.own.notes.values_mut() {
             if deleted.contains(&note.name) {
                 note.name.clear();
+                note.removed = true;
             }
         }
         let (items, left_out) = self.own_items(&state)?;
@@ -378,7 +393,7 @@ impl Files {
             machine: &self.machine,
             cursor,
         };
-        let export = state.export(&of, items, &BTreeSet::new(), gone);
+        let export = state.export(&of, items, gone);
         save(&path, &state)?;
         Ok(PortExport { export, left_out })
     }
@@ -472,6 +487,7 @@ impl Files {
                     sha: row.content_sha256.clone(),
                     hlc: row.hlc.clone(),
                     deleted: true,
+                    removed: false,
                 },
             );
             return landed(None, true);
@@ -521,6 +537,7 @@ impl Files {
                 sha: row.content_sha256.clone(),
                 hlc: row.hlc.clone(),
                 deleted: false,
+                removed: false,
             },
         );
         landed(Some(&row.content_sha256), true)
@@ -547,6 +564,7 @@ fn restore(
             same: sha.clone(),
             hlc: row.hlc.clone(),
             deleted: false,
+            file: None,
         },
     );
     Ok(RowOutcome::Landed {
