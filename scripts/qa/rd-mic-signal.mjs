@@ -291,6 +291,21 @@ export function gapMs(sent, received) {
   return longest * 5;
 }
 
+/**
+ * The impaired pass's audio figures, measured against the stimulus that was played rather than
+ * against the viewer's recording of it: that recording can repeat the last quarter second of a
+ * playback, which the microphone path never gets and which would then count as lost. The spike's
+ * marks are positions in the viewer's recording, `spike.sent`.
+ */
+export function impairedAudio(loss, spike) {
+  let lead = 0;
+  while (lead + RATE / 200 <= spike.sent.length && rms(spike.sent, lead, lead + RATE / 200) < 1e-3) lead += RATE / 200;
+  return {
+    gap_ms_max: gapMs(loss.stimulus, loss.received),
+    ...recovery(spike.stimulus, spike.received, { spikeStart: spike.spikeStart - lead, spikeEnd: spike.spikeEnd - lead, bufferedMs: spike.bufferedMs }),
+  };
+}
+
 const BUFFERED_LIMIT_MS = 60;
 
 /**
@@ -349,7 +364,10 @@ export function verdict({ passes, speech, directPath, p50, p95, impaired }) {
       else if (impaired[name] > limit) failures.push(`impaired: ${name} ${impaired[name]} is over ${limit}`);
     }
   }
-  for (const { name, count, arrived, fault, holes } of passes) {
+  for (const { name, count, arrived, fault, holes, agrees } of passes) {
+    // false: the report is off. null: no shared clock, so it could not be checked at all.
+    if (name === "latency" && agrees === false) failures.push(`${name}: stats latency is more than 10 ms from the recording`);
+    if (name === "latency" && agrees === null) failures.push(`${name}: stats latency was not checked, the two ends share no clock`);
     if (fault) failures.push(`${name}: testbed fault, ${fault}`);
     const percent = MIN_ARRIVED_PERCENT[name === "impaired" ? "impaired" : "clean"];
     if (arrived * 100 < count * percent) failures.push(`${name}: only ${arrived} of ${count} chirps arrived`);

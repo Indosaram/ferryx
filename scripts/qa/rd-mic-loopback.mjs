@@ -6,9 +6,11 @@
 //     [--ferryx <ferryx binary>] [--cli <ferryx-cli binary>]
 //     [--same-graph]        the host is a test instance on this PipeWire graph: measure its
 //                           "Ferryx Microphone" directly on the recorder's clock. Without it
-//                           the ends share no clock and the uplink comes from the round trip,
-//                           less the downlink the product reports and the host loopback's delay
-//                           (measured on a Linux host; elsewhere the figure is an upper bound)
+//                           the ends share no clock: the uplink is only an upper bound (round
+//                           trip less the reported downlink and, on Linux, the host loopback) and
+//                           the run fails because stats_latency_agree cannot be checked. A real
+//                           host is measured to 10 ms only with both ends on one recorder, e.g.
+//                           the host's line out cabled into a second input of the viewer machine
 //     [--netem-dev <dev>]   run the impaired pass with tc netem on this interface of this
 //                           machine, the one that carries traffic to the host. Needs tc and root
 //                           or passwordless sudo here, and nothing extra on the host. An
@@ -23,7 +25,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, gapMs, percentile, readFloats, readWav, recovery, rms, roundTripUplinkMs, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
+import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, impairedAudio, percentile, readFloats, readWav, rms, roundTripUplinkMs, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
 import { netem } from "./rd-mic-netem.mjs";
 
 const { values: args } = parseArgs({
@@ -492,7 +494,7 @@ async function main() {
     await play(work, `${name}-tail`, new Float32Array(2 * 48_000));
     const channels = await stop();
     const onHost = stopHost ? await stopHost() : { microphone: channels[2] };
-    return { sent: channels[0], received: onHost.microphone, marks };
+    return { stimulus, sent: channels[0], received: onHost.microphone, marks };
   };
   const hostLoopback = args["netem-dev"] ? host.start(host.commands.loopback) : null;
   const lossy = !args["netem-dev"] ? null : await pass("impaired", async () => {
@@ -534,7 +536,10 @@ async function main() {
     const agreement = statsMs === null || p50 === null ? null : statsMs - p50;
     // On the host's own recording the chirps are located from the sent ones only on a shared clock.
     const holes = args["same-graph"] ? chirpHoles(sent, direct, count) : null;
-    checks.push({ name, count, arrived: uplink.length, fault: sentFault(sent, count), holes });
+    // The round trip less the reported downlink is only an upper bound: that report leaves out
+    // 15 to 18 ms of the way back, so it cannot confirm the overlay to 10 ms.
+    const agrees = !args["same-graph"] ? null : agreement !== null && Math.abs(agreement) <= 10;
+    checks.push({ name, count, arrived: uplink.length, fault: sentFault(sent, count), holes, agrees });
     const edge = Math.min(10, Math.floor(uplink.length / 2));
     return {
       chirps_sent: count,
@@ -544,7 +549,7 @@ async function main() {
       stats_samples: stats.length,
       stats_latency_ms: round(statsMs),
       stats_latency_delta_ms: round(agreement),
-      stats_latency_agree: agreement !== null && Math.abs(agreement) <= 10,
+      stats_latency_agree: agrees,
       // Medians: device to callback; framing, voice processing, codec and network; the host's
       // jitter buffer; and what only the recording sees (the sink's and recorder's own delay).
       stages_ms: {
@@ -573,8 +578,7 @@ async function main() {
       const buffered = report.mic.latency.filter(([at]) => at < spike.marks.at - 1000).map(([, , ms]) => ms).slice(-5);
       impaired = {
         ...measure(lossy.chirps),
-        gap_ms_max: gapMs(loss.sent, loss.received),
-        ...recovery(spike.sent, spike.received, { ...spike.marks, bufferedMs: percentile(buffered, 0.5) }),
+        ...impairedAudio(loss, { ...spike, ...spike.marks, bufferedMs: percentile(buffered, 0.5) }),
       };
     }
   }
@@ -591,7 +595,7 @@ async function main() {
   return {
     host_os: host.os,
     method: args["same-graph"] ? "direct-recording"
-      : measured.host_loopback_ms === null ? "round-trip-upper-bound" : "round-trip-minus-downstream-and-loopback",
+      : "round-trip-upper-bound",
     // Signalling and the TCP stream stay on `signalling_route`; microphone datagrams leave it
     // once the media has moved to a direct UDP path.
     signalling_route: report.route,

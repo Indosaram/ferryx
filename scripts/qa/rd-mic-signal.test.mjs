@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { RATE, babble, chirpStarts, chirpTrain, gapMs, recovery, roundTripUplinkMs, sentFault, verdict } from "./rd-mic-signal.mjs";
+import { RATE, babble, chirpStarts, chirpTrain, gapMs, impairedAudio, recovery, roundTripUplinkMs, sentFault, verdict } from "./rd-mic-signal.mjs";
 
 test("a click as the recording opens does not hide the chirps", () => {
   const signal = chirpTrain(5);
@@ -145,4 +145,26 @@ test.each([
 test("the host loopback's own delay is not part of the uplink", () => {
   expect(roundTripUplinkMs([140, 150], 60, 22)).toEqual([58, 68]);
   expect(roundTripUplinkMs([140], Number.NaN, 22)).toEqual([]);
+});
+
+test("a repeat at the end of the viewer's recording is not a gap", () => {
+  const captured = heard(said, late);
+  captured.set(said.subarray(said.length - RATE / 4), said.length + 0.05 * RATE);
+  const received = heard(said, () => 0.1);
+
+  const figures = impairedAudio(
+    { stimulus: said, sent: captured, received },
+    { stimulus: said, sent: captured, received, spikeStart: 3 * RATE, spikeEnd: 4 * RATE, bufferedMs: 20 },
+  );
+
+  expect(figures.gap_ms_max).toBeLessThanOrEqual(5);
+});
+
+test.each([
+  [false, "more than 10 ms"],
+  [null, "not checked"],
+])("the run fails when stats agreement is %s", (agrees, reason) => {
+  const passes = good.passes.map((pass) => ({ ...pass, name: "latency", agrees }));
+
+  expect(judge({ passes })).toEqual([expect.stringContaining(reason)]);
 });
