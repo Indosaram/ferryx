@@ -487,6 +487,41 @@ mod tests {
         }
     }
 
+    /// The mixer and a 480-sample device in step, starting `surplus` samples
+    /// deeper than needed, as after a cycle the graph skipped.
+    fn run_in_step(surplus: usize, level: f32, seconds: usize) -> (usize, u64, Vec<f32>) {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(MIC_BLOCK_SAMPLES * 10);
+        let mut feed = SinkFeed::default();
+        let mut out = Vec::new();
+        for block in 0..seconds * 100 {
+            for _ in 0..MIC_BLOCK_SAMPLES {
+                producer.push(level).unwrap();
+            }
+            feed.fill(&mut consumer, MIC_BLOCK_SAMPLES, |sample| out.push(sample));
+            if block == 0 {
+                for _ in 0..surplus {
+                    producer.push(level).unwrap();
+                }
+            }
+        }
+        (consumer.slots(), feed.underruns().load(Ordering::Relaxed), out)
+    }
+
+    #[test]
+    fn mic_sink_sheds_a_standing_surplus_in_silence() {
+        let (left, underruns, _) = run_in_step(2 * MIC_BLOCK_SAMPLES - 48, 0.0, 5);
+        // Only the start-up margin of 1 ms stays, and nothing ran short.
+        assert_eq!((left, underruns), (48, 0));
+    }
+
+    #[test]
+    fn mic_sink_never_cuts_sound_to_shed_a_surplus() {
+        let (left, _, out) = run_in_step(2 * MIC_BLOCK_SAMPLES - 48, 0.5, 5);
+        assert_eq!(left, 2 * MIC_BLOCK_SAMPLES);
+        // Past the margin and the fade in, the sound plays unbroken.
+        assert!(out[96..].iter().all(|&sample| sample == 0.5));
+    }
+
     #[test]
     fn mic_sink_keeps_up_with_cycles_longer_than_a_block() {
         for cycle in [480, 1_024, 2_048] {
