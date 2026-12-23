@@ -276,6 +276,7 @@ fn settle_drain(
 
 /// Triggers an asynchronous idle-helper drain pass for `host` if a Tokio runtime is active
 /// and [`claim_drain`] allows it (throttled per host so repeated reconnects stay cheap).
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn trigger_helper_drain(host: &SshHost) {
     if tokio::runtime::Handle::try_current().is_ok() {
         drain_helpers_once(host);

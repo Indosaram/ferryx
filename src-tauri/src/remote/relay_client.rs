@@ -1913,10 +1913,6 @@ pub fn live_relay_url(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Proxies frames bidirectionally between a relay data-channel WebSocket
-/// and a local TCP connection (the loopback gateway) until either side
-/// closes or errors. Once one direction ends, the other gets
-/// [`PROXY_DRAIN_TIMEOUT`] to flush what is in flight and is then dropped, so a
 /// Resolves with the new local IP once the control channel reconnects on a different non-loopback
 /// address, proving this data channel's socket is bound to a stale network interface.
 async fn wait_until_local_ip_stale(
@@ -1942,6 +1938,10 @@ async fn wait_until_local_ip_stale(
     }
 }
 
+/// Proxies frames bidirectionally between a relay data-channel WebSocket
+/// and a local TCP connection (the loopback gateway) until either side
+/// closes or errors. Once one direction ends, the other gets
+/// [`PROXY_DRAIN_TIMEOUT`] to flush what is in flight and is then dropped, so a
 /// dead side cannot keep the other connection (and this task) alive.
 async fn proxy_ws_to_tcp(
     ws: tokio_tungstenite::WebSocketStream<
