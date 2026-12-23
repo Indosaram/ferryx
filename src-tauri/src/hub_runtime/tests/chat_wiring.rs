@@ -630,14 +630,8 @@ const NO_SLACK: &[(&str, &str)] = &[
 impl StandbyMachine {
     async fn new(gate: Follower, reachable: bool) -> Self {
         let (api, posts) = slack_stand_in().await;
-        let hub_home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
-        let hub_home = hub_home.join(".ferryx/hub");
-        std::fs::create_dir_all(&hub_home).unwrap();
-        std::fs::write(
-            hub_home.join("env"),
-            format!("FERRYX_HUB_SLACK_API={api}\n"),
-        )
-        .unwrap();
+        // A test never reads the hub env file; this process runs only this test.
+        std::env::set_var("FERRYX_HUB_SLACK_API", api);
         let relay = enrolled(&[]);
         relay.set_reachable(reachable);
         let (root, server) = daemon();
@@ -728,14 +722,14 @@ async fn a_failed_start_check_goes_out_once_the_relay_answers() {
     };
     let mut machine = StandbyMachine::new(gate, false).await;
     machine.self_check().await;
-    let mut wakes = ferryx_hub::chat_gate::gate().subscribe_wake();
-    let mut rounds = ferryx_hub::chat_gate::gate().subscribe_rounds();
     let retry = tokio::spawn(retry_unsent_lines_without_client());
     machine.publish();
-    // The attempt lent its token, and the round after that got no answer.
-    wakes.changed().await.unwrap();
-    rounds.borrow_and_update();
-    rounds.changed().await.unwrap();
+    // The attempt lent its token, and a round got no answer about it.
+    let gate = ferryx_hub::chat_gate::gate();
+    let mut rounds = gate.subscribe_rounds();
+    while gate.withheld("slack").is_none() {
+        rounds.changed().await.unwrap();
+    }
     assert!(machine.posts.try_recv().is_err());
     machine.relay.set_reachable(true);
     assert!(machine.posted().await.contains("relay-gone"));
