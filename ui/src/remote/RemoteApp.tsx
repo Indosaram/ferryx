@@ -4852,9 +4852,9 @@ export const RemoteHostConnection: React.FC<{
   // reachable standby that queues the send.
   const phoneChat = useMemo<PhoneChatInputs | null>(
     () => supervisorFeedEnabled
-      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus }
+      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus, botId: phoneBots.bot?.id ?? null }
       : null,
-    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus],
+    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus, phoneBots.bot?.id],
   );
   const stripChat = usePhoneChatPresence();
   // The panel lives on the computer serving the chosen bot. With only the default bot it is the

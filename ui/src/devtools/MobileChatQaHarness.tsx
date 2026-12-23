@@ -15,7 +15,6 @@ import { QA_KEYBOARD_HEIGHT, QaTerminalSurface, chatQaComposerProps, chatQaMessa
 import { PHONE_HOME_QA_STATES, PhoneHomeQaState, QaSessionStrip, SESSION_STRIP_QA_STATES } from "./phoneHomeQaStates";
 import { SIDEBAR_PARITY_QA_STATES, SidebarParityQaState } from "./sidebarParityQa";
 import { PHONE_NAV_QA_STATE, PhoneNavQaState } from "./phoneNavQa";
-import { BotRosterRail, type SupervisorBotSummary } from "../components/supervisorChat/BotRosterRail";
 import {
   createApprovalShelfItem,
   type ApprovalAction,
@@ -256,25 +255,6 @@ function buildMessages(state: string): MobileChatMessageProps[] {
   return base;
 }
 
-const PSL_QA_BOTS: readonly SupervisorBotSummary[] = [
-  {
-    supervisorId: "bot-alpha",
-    name: "Alpha Bot",
-    hostLabel: "maho-mac",
-    runningCount: 2,
-    waitingCount: 1,
-    reachable: true,
-  },
-  {
-    supervisorId: "bot-beta",
-    name: "Beta Bot",
-    hostLabel: "linux-dev",
-    runningCount: 0,
-    waitingCount: 3,
-    reachable: false,
-  },
-];
-
 const PSL_QA_STAGED_FILES: readonly ReferenceFileReceipt[] = [
   {
     receipt: {
@@ -290,7 +270,6 @@ const PSL_QA_STAGED_FILES: readonly ReferenceFileReceipt[] = [
 ];
 
 const PslUnificationQaState: React.FC = () => {
-  const [activeBotId, setActiveBotId] = useState<string>("bot-alpha");
   const [isRunning, setIsRunning] = useState<boolean>(true);
   const [draft, setDraft] = useState<string>("Keep this draft intact offline");
   const [stagedFiles, setStagedFiles] = useState<readonly ReferenceFileReceipt[]>(PSL_QA_STAGED_FILES);
@@ -314,7 +293,6 @@ const PslUnificationQaState: React.FC = () => {
     },
   ]);
 
-  const activeBot = PSL_QA_BOTS.find((b) => b.supervisorId === activeBotId) ?? PSL_QA_BOTS[0]!;
   const renderedMessages = useMemo(
     () =>
       messages.map((message) =>
@@ -359,25 +337,6 @@ const PslUnificationQaState: React.FC = () => {
       className="remote-app-root h-[100dvh] w-full bg-chat-screen flex flex-col overflow-hidden"
       data-testid="psl-unification-qa"
     >
-      <div className="shrink-0 border-b border-chat-border bg-chat-surface px-2 pt-2">
-        <div className="flex items-center justify-between gap-2 pb-1">
-          <span className="truncate text-sm font-medium text-chat-foreground" data-testid="psl-active-bot-name">
-            {activeBot.name}
-          </span>
-          <span className="shrink-0 text-xs text-chat-foreground-tertiary" data-testid="psl-active-bot-host">
-            {activeBot.hostLabel}
-          </span>
-        </div>
-        <BotRosterRail
-          bots={PSL_QA_BOTS}
-          activeBotId={activeBotId}
-          onSelectBot={(id) => {
-            setActiveBotId(id);
-          }}
-          variant="mobile"
-        />
-      </div>
-
       {outboxFull ? (
         <div
           role="alert"
@@ -411,8 +370,8 @@ const PslUnificationQaState: React.FC = () => {
       <div className="flex-1 min-h-0 w-full">
         <MobileChatWorkspace
           showHeader={false}
-          headerTitle={activeBot.name}
-          headerSubtitle={activeBot.hostLabel ?? undefined}
+          headerTitle="Alpha Bot"
+          headerSubtitle="maho-mac"
           workspaceLabel="ferryx"
           worktreeLabel="feat/psl-chat-ui-unification"
           messages={renderedMessages}

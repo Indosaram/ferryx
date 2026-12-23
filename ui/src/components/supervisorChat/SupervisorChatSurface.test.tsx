@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { polledChatTransport } from "../../lib/supervisorDesktopBot";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
 import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
@@ -12,7 +13,10 @@ import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
 const AT = "2026-12-16T00:00:00Z";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.localStorage.clear();
+});
 
 const STAMP: RuntimeStamp = {
   stampId: "stamp-1",
@@ -625,30 +629,76 @@ describe("SupervisorChatSurface", () => {
     expect(screen.getByTestId("chat-send")).toBeEnabled();
   });
 
-  it("renders multi-bot roster with split badges and switches active bot", async () => {
+  // The holder of a bot elsewhere sends this machine no live events: the reply is stopped by the
+  // request id of the send, not by a stream.
+  it("stops the reply it sent to a bot on another computer", async () => {
     const fake = createFakeChatTransport();
-    const onSelectBot = vi.fn();
-    render(
-      <SupervisorChatSurface
-        client={createSupervisorChatClient(fake)}
-        variant="desktop"
-        bots={[
-          { supervisorId: "default", name: "Primary", hostLabel: "Studio", runningCount: 2, waitingCount: 1 },
-          { supervisorId: "work", name: "Work", hostLabel: "Laptop", runningCount: 0, waitingCount: 3 },
-        ]}
-        activeBotId="default"
-        onSelectBot={onSelectBot}
-      />,
+    await seedThread(fake, "thr-a", "Release plan");
+    let settle!: (value: unknown) => void;
+    const answer = new Promise((resolve) => {
+      settle = resolve;
+    });
+    const transport = polledChatTransport({
+      ...fake,
+      run: (op) => (op.op === "sendTurn" ? (fake.calls.push(op), answer) : fake.run(op)) as never,
+    });
+    render(<SupervisorChatSurface client={{ ...createSupervisorChatClient(transport), botId: "work", computer: "omarchy" }} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    expect(screen.queryByTestId("chat-stop")).toBeNull();
+    typeAndSend("a long job");
+    fireEvent.click(await screen.findByTestId("chat-stop"));
+    await waitFor(() => expect(fake.calls.filter((op) => op.op === "cancelTurn")).toHaveLength(1));
+    const [sent] = sends(fake);
+    expect(fake.calls.find((op) => op.op === "cancelTurn")).toEqual({ op: "cancelTurn", threadId: "thr-a", requestId: sent!.input.requestId });
+    await act(async () => settle({ ok: false, error: { code: "INTERNAL", message: "over", status: null, holderMachineId: null, holderLabel: null } }));
+    expect(screen.queryByTestId("chat-stop")).toBeNull();
+  });
+
+  it("says that the reply goes on when its computer cannot stop it", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    const never = new Promise(() => undefined);
+    const run = (op: ChatOp) =>
+      op.op === "sendTurn"
+        ? never
+        : op.op === "cancelTurn"
+          ? Promise.resolve({ ok: false, error: { code: "HTTP_404", message: "x", status: 404, holderMachineId: null, holderLabel: null } })
+          : fake.run(op);
+    render(<SupervisorChatSurface client={createSupervisorChatClient({ ...fake, run: run as FakeChatTransport["run"] })} variant="mobile" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    typeAndSend("a long job");
+    fireEvent.click(await screen.findByTestId("chat-stop"));
+    expect(await screen.findByTestId("chat-stop-error")).toHaveTextContent("older Ferryx");
+    expect(screen.getByTestId("chat-stop")).toBeInTheDocument();
+  });
+
+  // The hosts mount one surface per bot: a draft for one bot must not be sent to another.
+  it("keeps a draft with the bot it was typed for", async () => {
+    const open = (botId: string) => (
+      <SupervisorChatSurface key={botId} client={{ ...createSupervisorChatClient(createFakeChatTransport()), botId }} variant="desktop" />
     );
+    const view = render(open("default"));
+    const input = () => screen.getByTestId<HTMLTextAreaElement>("chat-composer-input");
+    await waitFor(() => expect(input()).toBeEnabled());
+    fireEvent.change(input(), { target: { value: "only for default" } });
+    view.rerender(open("work"));
+    await waitFor(() => expect(input().value).toBe(""));
+    view.rerender(open("default"));
+    await waitFor(() => expect(input().value).toBe("only for default"));
+  });
 
-    const rail = await screen.findByTestId("bot-roster-rail");
-    const items = within(rail).getAllByTestId("bot-roster-item");
-    expect(items[0]).toHaveTextContent("2 running");
-    expect(items[0]).toHaveTextContent("1 waiting");
-    expect(items[1]).toHaveTextContent("3 waiting");
-
-    fireEvent.click(items[1]!);
-    expect(onSelectBot).toHaveBeenCalledWith("work");
+  // The hub refuses any attachment that is not an image, so a long pasted text goes in the message.
+  it("puts an attached text file in the message and stages only images", async () => {
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [harnessView("claude", "Claude Code", "opus", [{ id: "opus", name: "Opus", images: true }])];
+    await seedThread(fake, "thr-a", "Release plan");
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="mobile" threadId="thr-a" />);
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+    const input = screen.getByTestId<HTMLInputElement>("chat-composer-file-input");
+    expect(input.accept).not.toContain("pdf");
+    fireEvent.change(input, { target: { files: [new File(["pasted log"], "pasted.txt", { type: "text/plain" })] } });
+    await waitFor(() => expect(screen.getByTestId<HTMLTextAreaElement>("chat-composer-input").value).toBe("pasted log"));
+    expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
   });
 
   it("pins Goal Contract and approval shelf above composer outside scrollable feed and guards composer digits", async () => {

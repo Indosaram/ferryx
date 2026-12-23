@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { CancelTurnResult, ChatEvent } from "../../lib/supervisorChatTypes";
+import type { CancelTurnResult, ChatEvent, ChatResult } from "../../lib/supervisorChatTypes";
 import type { ActivityState } from "./MobileChatComponents";
 
 export interface UseStreamingTurnOptions {
@@ -29,7 +29,8 @@ export interface UseStreamingTurnResult {
   usingFallback: boolean;
   lastError: string | null;
   lastCancelResult: CancelTurnResult | null;
-  cancelTurn: (targetThreadId?: string, targetRequestId?: string) => Promise<CancelTurnResult | null>;
+  /** Null when there is nothing to stop, or a stop of the same turn is already on its way. */
+  cancelTurn: (targetThreadId?: string, targetRequestId?: string) => Promise<ChatResult<CancelTurnResult> | null>;
   setSocketConnected: (connected: boolean) => void;
   reset: () => void;
 }
@@ -297,7 +298,7 @@ export function useStreamingTurn({
     async (
       targetThreadId?: string,
       targetRequestId?: string,
-    ): Promise<CancelTurnResult | null> => {
+    ): Promise<ChatResult<CancelTurnResult> | null> => {
       const tid = targetThreadId ?? threadId;
       if (!tid) return null;
       const key = scopeKey(supervisorId, tid);
@@ -305,17 +306,18 @@ export function useStreamingTurn({
       const rid = targetRequestId ?? entry.requestId;
       if (!rid) return null;
 
-      // Idempotent guard against rapid double-click while cancel is already in flight.
-      if (entry.stopInFlight || entry.isStopping) {
-        return entry.lastCancelResult;
+      // Idempotent guard against rapid double-click while this turn's cancel is already in flight.
+      if (entry.requestId === rid && (entry.stopInFlight || entry.isStopping)) {
+        return null;
       }
 
+      entry.requestId = rid;
       entry.isStopping = true;
       entry.stopInFlight = true;
       commitIfActive(key, entry);
 
       const res = await client.cancelTurn(tid, rid);
-      if (!mountedRef.current) return res.ok ? res.value : null;
+      if (!mountedRef.current) return res;
       entry.stopInFlight = false;
 
       if (res.ok) {
@@ -336,7 +338,7 @@ export function useStreamingTurn({
         entry.lastError = res.error.message;
       }
       commitIfActive(key, entry);
-      return res.ok ? res.value : null;
+      return res;
     },
     [client, commitIfActive, getOrCreateEntry, supervisorId, threadId],
   );
