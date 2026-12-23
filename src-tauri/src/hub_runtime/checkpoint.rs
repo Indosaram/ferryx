@@ -394,11 +394,14 @@ pub(super) async fn publish_checkpoint_naming(
             .map_err(|error| error.to_string())
             .and_then(|saved| saved.map_err(|error| error.to_string()));
             match saved {
-                Ok(entry) if cp::shared().publish_from(&base, entry) => Ok((id, named)),
-                Ok(_) => {
-                    // A grant came in meanwhile. This export must not count as the newest here.
-                    let _ = tokio::fs::remove_file(&archive).await;
-                    Err(NOT_TAKEN_OVER.to_owned())
+                Ok(entry) => {
+                    if cp::shared().publish_from(&base, entry) {
+                        Ok((id, named))
+                    } else {
+                        // A grant came in meanwhile. This export must not count as the newest here.
+                        let _ = tokio::fs::remove_file(&archive).await;
+                        Err(NOT_TAKEN_OVER.to_owned())
+                    }
                 }
                 Err(error) => Err(error),
             }

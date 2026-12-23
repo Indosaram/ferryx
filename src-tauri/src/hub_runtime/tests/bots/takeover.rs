@@ -71,8 +71,11 @@ impl Leased {
     /// The daemon starts again on the disk under `home` and runs `work`.
     async fn start_again(&self, home: &std::path::Path) {
         use crate::hub_runtime::{bots, lifecycle};
-        lifecycle::seed_local_checkpoint_for_boot_in(Some(home.to_owned()), Some(home.join("data")))
-            .await;
+        lifecycle::seed_local_checkpoint_for_boot_in(
+            Some(home.to_owned()),
+            Some(home.join("data")),
+        )
+        .await;
         assert_eq!(hosted_state(), HostedBot::Bot(bot("work")));
         let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, &bot("work"));
         let config = HubConfig::load_for(&bot_home, &bot("work")).unwrap();
@@ -207,7 +210,11 @@ async fn a_takeover_cut_short_by_a_kill_is_finished_after_the_restart() {
         // A second restart does not import again over what B wrote since.
         die_for_test().await;
         leased.start_again(b.path()).await;
-        assert_eq!(ran_on(b.path()).as_deref(), Some("machine B, later"), "{at}");
+        assert_eq!(
+            ran_on(b.path()).as_deref(),
+            Some("machine B, later"),
+            "{at}"
+        );
         let (ran, reason) = leased.next_machine_runs(b.path()).await;
         assert_eq!(ran.as_deref(), Some("machine B, later"), "{at}: {reason}");
     }

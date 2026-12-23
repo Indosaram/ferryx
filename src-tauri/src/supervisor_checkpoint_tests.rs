@@ -865,8 +865,11 @@ async fn a_clean_stop_publishes_the_final_checkpoint_before_it_releases() {
     assert_eq!(*log.lock(), vec!["publish", "release"]);
 
     // The relay did not release: reported, not hidden.
-    let outcome =
-        publish_then_release(|| async { Ok(Some("final".to_owned())) }, || async { false }).await;
+    let outcome = publish_then_release(
+        || async { Ok(Some("final".to_owned())) },
+        || async { false },
+    )
+    .await;
     assert_eq!(
         outcome,
         CleanStop::NotReleased {

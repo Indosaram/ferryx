@@ -885,7 +885,8 @@ impl CheckpointState {
         let same_hold = earlier.filter(|takeover| {
             takeover.fence == fence
                 || takeover.step == Step::Unreadable
-                || (takeover.step == Step::Owed && fence_epoch(takeover.fence) != fence_epoch(fence))
+                || (takeover.step == Step::Owed
+                    && fence_epoch(takeover.fence) != fence_epoch(fence))
         });
         if same_hold.as_ref().is_some_and(|t| t.step == Step::Done) {
             inner.takeover = same_hold;
@@ -1275,15 +1276,9 @@ pub async fn move_here(
                 // a hub holding its own different supervisor is refused before the lease moves.
                 let mut imported = false;
                 if let Some(local) = local.as_ref().filter(|local| local.pulled) {
-                    imported = import_local(
-                        importer,
-                        store,
-                        state,
-                        &local.id,
-                        ImportKind::Restore,
-                        None,
-                    )
-                    .await?;
+                    imported =
+                        import_local(importer, store, state, &local.id, ImportKind::Restore, None)
+                            .await?;
                 }
                 return acquire_or_discard(lease, importer, state, imported, true).await;
             }
@@ -1298,7 +1293,9 @@ pub async fn move_here(
             } else {
                 ImportKind::Restore
             };
-            let granted = ack.fence.map(|fence| if holder == me { fence } else { fence + 1 });
+            let granted = ack
+                .fence
+                .map(|fence| if holder == me { fence } else { fence + 1 });
             let mut imported = false;
             if let (Some(id), Some(local)) = (&ack.checkpoint_id, &local) {
                 if local.pulled {
@@ -1381,8 +1378,7 @@ async fn take_released(
             let saved = save_blocking(store, id, bytes, now).await?;
             state.set_local(Some(saved));
         }
-        imported =
-            import_local(importer, store, state, id, ImportKind::Handoff, granted).await?;
+        imported = import_local(importer, store, state, id, ImportKind::Handoff, granted).await?;
     }
     acquire_or_discard(lease, importer, state, imported, false).await
 }
@@ -1464,10 +1460,16 @@ where
         }
     };
     if release().await {
-        tracing::info!(?checkpoint, "hub stop: supervisor lease released with the final checkpoint");
+        tracing::info!(
+            ?checkpoint,
+            "hub stop: supervisor lease released with the final checkpoint"
+        );
         CleanStop::Released { checkpoint }
     } else {
-        tracing::warn!(?checkpoint, "hub stop: the supervisor lease was not released");
+        tracing::warn!(
+            ?checkpoint,
+            "hub stop: the supervisor lease was not released"
+        );
         CleanStop::NotReleased { checkpoint }
     }
 }

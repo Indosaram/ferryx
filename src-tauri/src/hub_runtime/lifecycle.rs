@@ -1474,7 +1474,10 @@ pub(super) async fn open_booted<C, R, B, Fut, S>(
     state
         .load_takeover(crate::supervisor_takeover::path_for(bot))
         .await;
-    if state.takeover().is_some_and(|takeover| takeover.owes_running()) {
+    if state
+        .takeover()
+        .is_some_and(|takeover| takeover.owes_running())
+    {
         // The open may have swapped the database of an unfinished takeover in, with its last
         // holder's stop.
         if let Err(error) = ferryx_hub::control::clear_stopped(&launch.hub.pool).await {

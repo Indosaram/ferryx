@@ -384,7 +384,9 @@ impl cp::MovePeer for Disks {
     async fn fetch(&self, holder: &str) -> Result<(String, Vec<u8>), cp::MoveError> {
         let home = self.0.iter().find(|(machine, _)| *machine == holder);
         let (_, home) = home.expect("a machine of the account");
-        let dir = home.join("data").join(cp::checkpoint_dir_name(&bot("work")));
+        let dir = home
+            .join("data")
+            .join(cp::checkpoint_dir_name(&bot("work")));
         let store = cp::CheckpointStore::new(dir);
         let id = store.newest().expect("a checkpoint of work").id;
         let bytes = std::fs::read(store.path_of(&id)).unwrap();
@@ -699,7 +701,11 @@ async fn a_final_release_the_relay_missed_is_sent_when_it_answers_again() {
             }
         }
         leased.relay_is_back().await;
-        assert_eq!(final_release::kept(&bot("work")).await, Ok(None), "{missed:?}");
+        assert_eq!(
+            final_release::kept(&bot("work")).await,
+            Ok(None),
+            "{missed:?}"
+        );
         let a = leased.first_machine();
         let home = leased.become_b(a).await;
 
