@@ -608,10 +608,14 @@ export function SupervisorChatSurface({
     setUnconfirmedRevision((revision) => revision + 1);
   };
 
-  const runSend = async (send: PendingSend) => {
+  /**
+   * `retry`: this id already went out and may have run. No answer to a retry can unsay that, and the
+   * composer's text is not part of it.
+   */
+  const runSend = async (send: PendingSend, retry = false) => {
     if (sendingRef.current || readOnly) return;
     sendingRef.current = true;
-    clearStoredDraft(send.threadId);
+    if (!retry) clearStoredDraft(send.threadId);
     if (!revoked && typeof window !== "undefined") {
       const earlier =
         ownSends.current.get(send.requestId)?.send ??
@@ -650,7 +654,7 @@ export function SupervisorChatSurface({
       : result.error.code === TURN_IN_PROGRESS;
     if (!stillRunning) setRunningTurn(null);
     if (!result.ok) {
-      if (REFUSED_BEFORE_THE_TURN.has(result.error.code)) {
+      if (!retry && REFUSED_BEFORE_THE_TURN.has(result.error.code)) {
         // It did not run: the text is the composer's again, and nothing is left to retry.
         forget(send.threadId, [send.requestId]);
         restoreDraft(send.threadId, send.prompt);
@@ -672,7 +676,7 @@ export function SupervisorChatSurface({
     }
     // A queued or running send is no longer pending: it lives in the outbox or the thread feed.
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
-    setDraft((current) => (current.trim() === send.prompt ? "" : current));
+    if (!retry) setDraft((current) => (current.trim() === send.prompt ? "" : current));
     if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
     // The model choice was for this reply only: the next one runs on the thread's model again.
     if (send.modelOverride) setModelByThread(({ [send.threadId]: _spent, ...rest }) => rest);
@@ -857,7 +861,7 @@ export function SupervisorChatSurface({
 
   const retry = (send: UnconfirmedSend, threadId: string) => {
     const images = ownSends.current.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
-    void runSend({ ...send, ...images, threadId });
+    void runSend({ ...send, ...images, threadId }, true);
   };
 
   const localQueued =

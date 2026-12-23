@@ -911,6 +911,23 @@ describe("a send that was not confirmed", () => {
     },
   );
 
+  // The first attempt may have run: a refusal of the retry says nothing about it.
+  it("stays under its id when a retry is refused", async () => {
+    const { fake } = await lose();
+    fake.failNext("sendTurn", { code: "SUPERVISOR_STANDBY", message: "moved" });
+    fireEvent.click(screen.getByTestId("chat-retry"));
+    await waitFor(() => expect(sends(fake)).toHaveLength(2));
+    await waitFor(() => expect(screen.getByTestId("chat-retry")).toBeEnabled());
+    expect(screen.getByTestId("chat-send-error")).toBeInTheDocument();
+    expect(unconfirmed()).toHaveTextContent("deploy it");
+    expect(input()).toHaveValue("");
+
+    fireEvent.click(screen.getByTestId("chat-retry"));
+    await screen.findByText("echo: deploy it");
+    expect(new Set(sends(fake).map((op) => op.input.requestId)).size).toBe(1);
+    expect(screen.getAllByText("echo: deploy it")).toHaveLength(1);
+  });
+
   it("stays on screen when storage takes nothing", async () => {
     const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
