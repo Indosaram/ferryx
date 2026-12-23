@@ -29,6 +29,15 @@ const LOCK_FILE: &str = "token-claims.lock";
 /// How long a running connector goes without re-reading its token.
 const RECHECK: Duration = Duration::from_secs(5);
 
+/// Every secret name [`platform_of`] knows.
+const NAMES: [&str; 5] = [
+    "SLACK_APP_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "DISCORD_BOT_TOKEN",
+    "DISCORD_TOKEN",
+    "FERRYX_HUB_TELEGRAM_TOKEN",
+];
+
 /// The platform whose chat token the secret `name` is, `None` for any other secret.
 pub fn platform_of(name: &str) -> Option<&'static str> {
     match name {
@@ -124,12 +133,38 @@ pub fn needs_check(bot: &SupervisorId) -> bool {
 pub struct Withheld {
     pub code: &'static str,
     pub message: String,
+    /// The bot and the tokens it is about; it says nothing about any other token.
+    pub bot: SupervisorId,
+    pub tokens: Vec<Claim>,
+    /// The secret name the token was read as, when it is a borrowed one (see [`ChatGate::admit`]).
+    pub borrowed: Option<String>,
+}
+
+impl Withheld {
+    /// Whether `read` still gives the tokens this is about. A replaced token leaves no refusal.
+    pub fn is_current(&self, read: impl Fn(&str) -> Option<String>) -> bool {
+        if self.borrowed.as_ref().is_some_and(|name| read(name).is_none()) {
+            return true;
+        }
+        self.tokens.iter().all(|token| {
+            NAMES
+                .iter()
+                .filter(|name| platform_of(name) == Some(token.platform.as_str()))
+                .filter_map(|name| read(name))
+                .any(|value| sha256_hex(&value) == token.sha256)
+        })
+    }
+}
+
+/// A rejected token that asked for a claim round.
+struct Wanted {
+    borrowed: Option<String>,
+    taken: bool,
 }
 
 pub struct ChatGate {
     reasons: Mutex<BTreeMap<&'static str, Withheld>>,
-    /// Rejected tokens, with whether a claim round has taken them.
-    wanted: Mutex<BTreeMap<(SupervisorId, Claim), bool>>,
+    wanted: Mutex<BTreeMap<(SupervisorId, Claim), Wanted>>,
     /// Bumped to ask the daemon for a claim round.
     wake: watch::Sender<u64>,
     /// Bumped after every claim round.
@@ -167,7 +202,9 @@ impl Drop for Running<'_> {
 }
 
 impl ChatGate {
-    /// `token` when `bot` may use it, else `None` after asking for a claim.
+    /// `token` when `bot` may use it, else `None` after asking for a claim. A round reads the
+    /// bot's own tokens itself, so only a borrowed one (another machine's, lent to one task) is
+    /// remembered for it, with `borrowed` its secret name.
     pub fn admit(
         &self,
         platform: &str,
@@ -175,35 +212,52 @@ impl ChatGate {
         bot_home: &Path,
         bot: &SupervisorId,
         checked: bool,
+        borrowed: Option<&str>,
     ) -> Option<String> {
         if !checked {
             return Some(token);
         }
         let claim = Claim::new(platform, sha256_hex(&token));
         let claims = load_claims(bot_home);
-        if (claims.unchecked && bot.is_default()) || claims.tokens.contains(&claim) {
+        let confirmed = (claims.unchecked && bot.is_default()) || claims.tokens.contains(&claim);
+        // A refusal the claims file could not record still holds.
+        if confirmed && self.refusal(bot, &claim).is_none() {
             return Some(token);
         }
         let key = (bot.clone(), claim);
         let mut wanted = locked(&self.wanted);
         if !wanted.contains_key(&key) {
-            wanted.insert(key, false);
+            let borrowed = borrowed.map(str::to_owned);
+            let taken = false;
+            wanted.insert(key, Wanted { borrowed, taken });
             drop(wanted);
             self.wake();
         }
         None
     }
 
-    /// The rejected tokens of `bot` no round has taken yet.
-    pub fn take_wanted(&self, bot: &SupervisorId) -> Vec<Claim> {
+    /// The rejected borrowed tokens of `bot` no round has taken yet, with their secret names.
+    pub fn take_wanted(&self, bot: &SupervisorId) -> Vec<(String, Claim)> {
         locked(&self.wanted)
             .iter_mut()
-            .filter(|((owner, _), taken)| owner == bot && !**taken)
-            .map(|((_, claim), taken)| {
-                *taken = true;
-                claim.clone()
+            .filter(|((owner, _), wanted)| owner == bot && !wanted.taken)
+            .filter_map(|((_, claim), wanted)| {
+                wanted.taken = true;
+                Some((wanted.borrowed.clone()?, claim.clone()))
             })
             .collect()
+    }
+
+    /// The standing refusal of `bot`'s `token`: another bot uses it.
+    pub fn refusal(&self, bot: &SupervisorId, token: &Claim) -> Option<Withheld> {
+        locked(&self.reasons)
+            .values()
+            .find(|reason| {
+                reason.code == CHAT_TOKEN_IN_USE
+                    && reason.bot == *bot
+                    && reason.tokens.contains(token)
+            })
+            .cloned()
     }
 
     /// Lets every rejected token ask again.
@@ -279,7 +333,13 @@ impl ChatGate {
             tokio::pin!(connector);
             loop {
                 tokio::select! {
-                    () = &mut connector => return,
+                    // A connector that reconnects before the recheck ends on the changed token.
+                    () = &mut connector => {
+                        if current() == tokens {
+                            return;
+                        }
+                        break;
+                    }
                     _ = rounds.changed() => {}
                     () = tokio::time::sleep(RECHECK) => {}
                 }
@@ -339,7 +399,7 @@ mod tests {
         let work = SupervisorId::parse("work").unwrap();
         let (home, other) = (TempHome::new(), TempHome::new());
         confirm(home.path(), "xoxb-one");
-        let admit = |dir: &Path, token: &str| gate.admit(SLACK, token.to_owned(), dir, &work, true);
+        let admit = |dir: &Path, token: &str| gate.admit(SLACK, token.to_owned(), dir, &work, true, Some("SLACK_BOT_TOKEN"));
         assert!(admit(home.path(), "xoxb-one").is_some());
         // Replaced while running, or read from another bot's home.
         assert_eq!(admit(home.path(), "xoxb-two"), None);
@@ -347,7 +407,7 @@ mod tests {
         assert_eq!(gate.take_wanted(&work).len(), 2);
         assert!(gate.take_wanted(&work).is_empty());
         assert!(gate
-            .admit(SLACK, "xoxb-two".into(), home.path(), &work, false)
+            .admit(SLACK, "xoxb-two".into(), home.path(), &work, false, None)
             .is_some());
     }
 
@@ -360,9 +420,42 @@ mod tests {
             tokens: Vec::new(),
         };
         store_claims(home.path(), &claims).unwrap();
-        let admit = |bot: &SupervisorId| gate.admit(SLACK, "xoxb".into(), home.path(), bot, true);
+        let admit = |bot: &SupervisorId| gate.admit(SLACK, "xoxb".into(), home.path(), bot, true, None);
         assert!(admit(&SupervisorId::default()).is_some());
         assert!(admit(&SupervisorId::parse("work").unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connector_that_ends_on_a_changed_token_starts_again_when_it_is_confirmed() {
+        let gate = ChatGate::default();
+        let token = Mutex::new(Some("one".to_owned()));
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let supervised = gate.supervise(
+            || vec![locked(&token).clone()],
+            || {
+                started.send(()).unwrap();
+                // The reconnect that finds the new token unconfirmed.
+                let first = locked(&token).as_deref() == Some("one");
+                if first {
+                    *locked(&token) = None;
+                }
+                async move {
+                    if !first {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            },
+        );
+        let confirming = async {
+            starts.recv().await.unwrap();
+            *locked(&token) = Some("two".to_owned());
+            gate.publish(BTreeMap::new());
+            starts.recv().await.unwrap();
+        };
+        tokio::select! {
+            () = supervised => panic!("the connector was given up"),
+            done = tokio::time::timeout(BOUND, confirming) => done.expect("started again"),
+        }
     }
 
     #[tokio::test]

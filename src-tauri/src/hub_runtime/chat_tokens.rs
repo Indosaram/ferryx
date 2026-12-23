@@ -154,6 +154,16 @@ struct Check {
 }
 
 impl Check {
+    fn withheld(&self, code: &'static str, message: String, tokens: &[Claim]) -> Withheld {
+        Withheld {
+            code,
+            message,
+            bot: self.bot.clone(),
+            tokens: tokens.to_vec(),
+            borrowed: None,
+        }
+    }
+
     /// Whether the gate hands `token` out while `claims` is the bot's file.
     fn usable(&self, claims: &Claims, token: &Claim) -> bool {
         (claims.unchecked && self.bot.is_default()) || claims.tokens.contains(token)
@@ -183,8 +193,8 @@ fn view(check: &Check) -> (Vec<Vec<Claim>>, Claims) {
     )
 }
 
-/// Ends a round that could not lock or write the claims file: every configured token the file
-/// does not already confirm stays withheld, and says why.
+/// Ends a round that could not lock or write the claims file: a refusal the file may still
+/// contradict stands, and every other configured token it does not confirm says why.
 fn publish_unrecorded(
     check: &Check,
     gate: &ChatGate,
@@ -195,14 +205,17 @@ fn publish_unrecorded(
         let Some(platform) = platform_name(&token.platform) else {
             continue;
         };
-        if !check.usable(&confirmed, token) {
-            reasons.entry(platform).or_insert_with(|| Withheld {
-                code: chat_gate::CHAT_TOKEN_UNCONFIRMED,
-                message: format!(
-                    "{}: the token claims file of bot '{}' could not be locked or written; its {platform} token is not used until it can",
-                    chat_gate::CHAT_TOKEN_UNCONFIRMED,
-                    check.bot
-                ),
+        if let Some(refused) = gate.refusal(&check.bot, token) {
+            reasons.entry(platform).or_insert(refused);
+        } else if !check.usable(&confirmed, token) {
+            let message = format!(
+                "{}: the token claims file of bot '{}' could not be locked or written; its {platform} token is not used until it can",
+                chat_gate::CHAT_TOKEN_UNCONFIRMED,
+                check.bot
+            );
+            let token = std::slice::from_ref(token);
+            reasons.entry(platform).or_insert_with(|| {
+                check.withheld(chat_gate::CHAT_TOKEN_UNCONFIRMED, message, token)
             });
         }
     }
@@ -238,10 +251,16 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
     };
     let seen = view(check);
     drop(held);
-    let (mut groups, confirmed) = seen.clone();
-    for wanted in gate.take_wanted(&check.bot) {
-        if !groups.iter().flatten().any(|token| *token == wanted) {
-            groups.push(vec![wanted]);
+    let (own, mut confirmed) = seen.clone();
+    if matches!(opened, Answer::Ok(_)) {
+        // The relay has a registry now, so what an older one left unchecked is not confirmed.
+        confirmed.unchecked = false;
+    }
+    let mut groups: Vec<_> = own.into_iter().map(|group| (None, group)).collect();
+    for (name, wanted) in gate.take_wanted(&check.bot) {
+        // The bot's own token replaces a borrowed one.
+        if (check.lookup)(&name).is_none() {
+            groups.push((Some(name), vec![wanted]));
         }
     }
     // Without a registry `default` is the account's only bot, so nothing of it is withheld.
@@ -249,7 +268,7 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
     let mut kept = Vec::new();
     let mut reasons = BTreeMap::new();
     let mut unanswered = false;
-    for group in groups.iter().filter(|_| !only_bot) {
+    for (borrowed, group) in groups.iter().filter(|_| !only_bot) {
         let Some(platform) = group.first().and_then(|t| platform_name(&t.platform)) else {
             continue;
         };
@@ -264,21 +283,29 @@ async fn round(check: &Check, gate: &ChatGate, transport: &Transport) {
         match answer {
             Answer::Ok(_) => kept.extend(group.iter().cloned()),
             Answer::InUse(conflict) => {
-                let withheld = Withheld {
-                    code: chat_gate::CHAT_TOKEN_IN_USE,
-                    message: in_use(&conflict),
-                };
+                let message = in_use(&conflict);
+                let mut withheld = check.withheld(chat_gate::CHAT_TOKEN_IN_USE, message, group);
+                withheld.borrowed = borrowed.clone();
                 reasons.insert(platform, withheld);
             }
             Answer::NoRegistry | Answer::Unreachable => {
                 unanswered = true;
+                // No answer does not take an earlier refusal back.
+                let refused = group.iter().find_map(|t| gate.refusal(&check.bot, t));
+                if let Some(refused) = refused {
+                    reasons.insert(platform, refused);
+                    continue;
+                }
                 let usable = group.iter().filter(|t| check.usable(&confirmed, t));
                 let before = kept.len();
                 kept.extend(usable.cloned());
                 if kept.len() - before < group.len() {
-                    reasons.entry(platform).or_insert_with(|| Withheld {
-                        code: chat_gate::CHAT_TOKEN_UNCONFIRMED,
-                        message: unconfirmed(platform, &check.bot),
+                    reasons.entry(platform).or_insert_with(|| {
+                        let message = unconfirmed(platform, &check.bot);
+                        let code = chat_gate::CHAT_TOKEN_UNCONFIRMED;
+                        let mut withheld = check.withheld(code, message, group);
+                        withheld.borrowed = borrowed.clone();
+                        withheld
                     });
                 }
             }
@@ -361,11 +388,13 @@ async fn follow(
 }
 
 /// Tells [`ferryx_hub::chat_gate`] how to tell an enrolled machine; every entry point that
-/// serves the hub calls it. Unit tests never read the machine's real enrollment.
+/// serves the hub calls it, the daemon by setting its hosted bot. A record that cannot be read
+/// still means enrolled. Unit tests never read the machine's real enrollment.
 pub(super) fn install_enrollment() {
-    if !cfg!(test) {
+    if !cfg!(test) || std::env::var_os(WIRING_CHILD).is_some() {
         chat_gate::install_enrollment(|| {
-            crate::account::enroll_client::load_enrollment_record().is_some()
+            crate::account::enroll_client::enrollment_record_path()
+                .is_some_and(|path| path.try_exists().unwrap_or(true))
         });
     }
 }
@@ -416,7 +445,6 @@ pub(super) async fn start(remote: Arc<RemoteGatewayState>) {
     }
     chat_gate::gate().forget_wanted();
     chat_gate::gate().publish(BTreeMap::new());
-    install_enrollment();
     let published = super::RELAY_PUBLISHED.subscribe();
     if let Some(check) = hosted_check() {
         let first = relay_transport(&remote);
@@ -439,6 +467,7 @@ pub(super) async fn start(remote: Arc<RemoteGatewayState>) {
 async fn settle_with(
     gate: &ChatGate,
     platform: &str,
+    read: impl Fn(&str) -> Option<String>,
     withheld_now: impl Fn() -> bool,
     bot: &SupervisorId,
     bound: Duration,
@@ -451,7 +480,7 @@ async fn settle_with(
                 return None;
             }
             if let Some(reason) = gate.withheld(platform) {
-                if reason.code == chat_gate::CHAT_TOKEN_IN_USE {
+                if reason.code == chat_gate::CHAT_TOKEN_IN_USE && reason.is_current(&read) {
                     return Some(reason.message);
                 }
             }
@@ -471,6 +500,7 @@ pub(super) async fn settle(platform: &'static str) -> Option<String> {
     settle_with(
         chat_gate::gate(),
         platform,
+        |name| ferryx_hub::config::configured_secret_for(name, &bot),
         || {
             names.iter().any(|name| {
                 ferryx_hub::config::configured_secret_for(name, &bot).is_some()
@@ -484,19 +514,23 @@ pub(super) async fn settle(platform: &'static str) -> Option<String> {
 }
 
 /// The refusals one fresh claim round leaves, for a command that has to report them.
-async fn reasons_after_round(gate: &ChatGate, bound: Duration) -> Vec<String> {
+async fn reasons_after_round(gate: &ChatGate, read: Lookup, bound: Duration) -> Vec<String> {
     let mut rounds = gate.subscribe_rounds();
     rounds.borrow_and_update();
     gate.wake();
     let _ = tokio::time::timeout(bound, rounds.changed()).await;
-    gate.all().into_iter().map(|w| w.message).collect()
+    gate.all()
+        .into_iter()
+        .filter(|withheld| withheld.is_current(&*read))
+        .map(|withheld| withheld.message)
+        .collect()
 }
 
 pub(super) async fn start_warnings() -> Vec<String> {
-    if hosted_check().is_none() {
+    let Some(check) = hosted_check() else {
         return Vec::new();
-    }
-    reasons_after_round(chat_gate::gate(), START_WAIT).await
+    };
+    reasons_after_round(chat_gate::gate(), check.lookup, START_WAIT).await
 }
 
 /// Claims the Telegram token about to be saved. It adds only that claim, so a refusal changes
@@ -510,7 +544,7 @@ async fn claim_saved(bot: &SupervisorId, transport: &Transport, sha256: String) 
             "code": chat_gate::CHAT_TOKEN_IN_USE,
             "error": in_use(&conflict),
         }),
-        Answer::NoRegistry if bot.is_default() => json!({"status": "ok"}),
+        Answer::NoRegistry if bot.is_default() => json!({"status": "ok", "unchecked": true}),
         Answer::NoRegistry | Answer::Unreachable => not_asked(),
     }
 }
@@ -524,7 +558,8 @@ fn not_asked() -> Value {
 }
 
 /// The daemon's answer to `SupervisorChatToken` for the bot the request was admitted for:
-/// `sha256` is the token about to be saved, `None` says one was removed.
+/// `sha256` is the token about to be saved, `None` says one was removed. "ok" to a hash is
+/// always the relay's answer, whatever this process knows of the enrollment or the hub.
 pub(crate) async fn chat_token_request(
     remote: &RemoteGatewayState,
     sha256: Option<String>,
@@ -536,10 +571,13 @@ pub(crate) async fn chat_token_request(
         return not_asked();
     }
     match sha256 {
-        Some(sha256) if chat_gate::needs_check(&bot) => {
-            claim_saved(&bot, &relay_transport(remote), sha256).await
+        Some(sha256) => {
+            let answer = claim_saved(&bot, &relay_transport(remote), sha256).await;
+            // The round after the save drops what was said about the token before it.
+            chat_gate::gate().wake();
+            answer
         }
-        _ => {
+        None => {
             chat_gate::gate().wake();
             json!({"status": "ok"})
         }
@@ -553,14 +591,23 @@ pub(super) enum Saved {
     Inactive(PathBuf),
 }
 
-/// Saves a Telegram token for `bot`. `ask` claims its hash: `Ok(Some)` is a refusal, which
-/// changes nothing; `Err` means nobody could answer.
+/// What came back for the hash of a token about to be saved.
+pub(super) enum Asked {
+    Confirmed,
+    /// The relay has no bot registry: usable by `default`, but not confirmed.
+    Unchecked,
+    /// Why nothing is stored.
+    Refused(String),
+    Unanswered,
+}
+
+/// Saves a Telegram token for `bot`. `ask` claims its hash; a refusal changes nothing.
 pub(super) fn save_telegram(
     token: &str,
     home: &Path,
     bot: &SupervisorId,
     checked: bool,
-    ask: impl FnOnce(String) -> Result<Option<String>, ()>,
+    ask: impl FnOnce(String) -> Asked,
 ) -> Result<Saved, String> {
     let write = || {
         ferryx_hub::config::store_secret_for(
@@ -578,29 +625,27 @@ pub(super) fn save_telegram(
     // Held until the file is written, so a claim round that may release the claim sees the token.
     let _lock = chat_gate::lock_claims(&bot_home).map_err(|error| error.to_string())?;
     let sha256 = sha256_hex(token);
+    let mut claims = chat_gate::load_claims(&bot_home);
     match ask(sha256.clone()) {
-        Ok(Some(refusal)) => Err(format!("{refusal}; nothing was stored")),
-        Ok(None) => {
-            let mut claims = chat_gate::load_claims(&bot_home);
-            claims.tokens.push(Claim::new(chat_gate::TELEGRAM, sha256));
-            chat_gate::store_claims(&bot_home, &claims).map_err(|error| error.to_string())?;
-            write().map(Saved::Active)
-        }
-        Err(()) => write().map(Saved::Inactive),
+        Asked::Refused(refusal) => return Err(format!("{refusal}; nothing was stored")),
+        Asked::Unanswered => return write().map(Saved::Inactive),
+        Asked::Confirmed => claims.tokens.push(Claim::new(chat_gate::TELEGRAM, sha256)),
+        Asked::Unchecked => claims.unchecked = true,
     }
+    chat_gate::store_claims(&bot_home, &claims).map_err(|error| error.to_string())?;
+    write().map(Saved::Active)
 }
 
-/// `Err` when the daemon did not confirm the claim either way.
-pub(super) fn claim_refusal(reply: &Value) -> Result<Option<String>, ()> {
+/// The daemon's reply to a `SupervisorChatToken` with a hash.
+pub(super) fn read_answer(reply: &Value) -> Asked {
     match reply["status"].as_str() {
-        Some("ok") => Ok(None),
-        Some("failed") if reply["code"] == chat_gate::CHAT_TOKEN_IN_USE => Ok(Some(
-            reply["error"]
-                .as_str()
-                .unwrap_or(chat_gate::CHAT_TOKEN_IN_USE)
-                .to_owned(),
-        )),
-        _ => Err(()),
+        Some("ok") if reply["unchecked"] == true => Asked::Unchecked,
+        Some("ok") => Asked::Confirmed,
+        Some("failed") if reply["code"] == chat_gate::CHAT_TOKEN_IN_USE => {
+            let error = reply["error"].as_str();
+            Asked::Refused(error.unwrap_or(chat_gate::CHAT_TOKEN_IN_USE).to_owned())
+        }
+        _ => Asked::Unanswered,
     }
 }
 

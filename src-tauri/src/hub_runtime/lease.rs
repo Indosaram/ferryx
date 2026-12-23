@@ -243,6 +243,8 @@ pub(crate) fn hosted_state() -> HostedBot {
 
 /// Updates the daemon's hosted bot state (and the hub env active bot outside unit tests).
 pub(crate) fn set_hosted_state(hosted: HostedBot) {
+    // First, so no bot is ever served whose tokens the gate takes for an unenrolled machine's.
+    super::chat_tokens::install_enrollment();
     #[cfg(not(test))]
     ferryx_hub::hub_env::set_active_bot(hosted.bot().cloned().unwrap_or_default());
     with_hosted(|slot| *slot = Some(hosted));

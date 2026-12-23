@@ -283,6 +283,35 @@ async fn set_token_is_unconfirmed_while_the_daemon_hosts_no_bot() {
 }
 
 #[tokio::test]
+async fn set_token_on_a_parked_hub_is_refused_by_the_relay_and_keeps_the_old_token() {
+    if !in_child("set_token_on_a_parked_hub_is_refused_by_the_relay_and_keeps_the_old_token") {
+        return;
+    }
+    let default = SupervisorId::default();
+    let relay = Relay::new(true);
+    relay.taken_by_work("telegram", "1:new");
+    *TEST_TRANSPORT.lock() = relay.machine("mach-holder");
+    let record = crate::account::enroll_client::enrollment_record_path().unwrap();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    // Unreadable, which is still not the same as never enrolled.
+    std::fs::write(record, "{").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let key = ferryx_hub::chat::telegram::TOKEN_KEY;
+    ferryx_hub::config::store_secret_for(key, "1:old", home.path(), &default).unwrap();
+
+    // The boot of a parked hub: it learns its bot and opens nothing.
+    let hosted = seed_local_checkpoint_for_boot_in(Some(home.path().to_path_buf()), None).await;
+    assert_eq!(hosted.bot(), Some(&default));
+    assert!(ferryx_hub::chat_gate::needs_check(&default));
+    let (_root, server) = daemon();
+    let refused = set_token(&server, home.path(), &default).await;
+    let refused = refused.expect_err("refused");
+    assert!(refused.contains("CHAT_TOKEN_IN_USE"), "{refused}");
+    let stored = ferryx_hub::config::secret_file_path_for(key, home.path(), &default).unwrap();
+    assert_eq!(std::fs::read_to_string(stored).unwrap().trim(), "1:old");
+}
+
+#[tokio::test]
 async fn set_token_for_a_bot_that_is_not_hosted_claims_and_stores_nothing() {
     if !in_child("set_token_for_a_bot_that_is_not_hosted_claims_and_stores_nothing") {
         return;

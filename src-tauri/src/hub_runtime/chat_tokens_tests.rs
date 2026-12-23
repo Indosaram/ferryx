@@ -297,6 +297,7 @@ impl Host {
             &self.bot_home(),
             &self.bot,
             true,
+            None,
         )
     }
 
@@ -310,7 +311,7 @@ impl Host {
                 // A claim round cannot run between the claim and the file.
                 let held = std::fs::File::open(lock.join("token-claims.lock")).unwrap();
                 assert!(held.try_lock().is_err(), "saved without the claims lock");
-                claim_refusal(&runtime.block_on(claim_saved(&bot, &transport, sha256)))
+                read_answer(&runtime.block_on(claim_saved(&bot, &transport, sha256)))
             })
         })
         .await
@@ -518,7 +519,8 @@ async fn a_rejected_token_is_claimed_and_a_waiting_send_goes_on() {
         .unwrap();
     work.set(&[(BOT, "xoxb-added")]);
     let held = || work.read("slack", "xoxb-added").is_none();
-    let waited = settle_with(&work.gate, chat_gate::SLACK, held, &work.bot, BOUND).await;
+    let read = |name: &str| (work.check().lookup)(name);
+    let waited = settle_with(&work.gate, chat_gate::SLACK, read, held, &work.bot, BOUND).await;
     assert_eq!(waited, None);
     following.abort();
 }
@@ -530,15 +532,25 @@ async fn a_send_and_a_hub_start_report_the_refusal() {
         .round()
         .await;
     let work = Host::new(&relay, HOLDER, &relay.work, PAIR);
-    let reported = tokio::join!(reasons_after_round(&work.gate, BOUND), async {
+    let reported = tokio::join!(reasons_after_round(&work.gate, work.check().lookup, BOUND), async {
         let mut wake = work.gate.subscribe_wake();
         wake.wait_for(|n| *n > 0).await.unwrap();
         work.round().await;
     })
     .0;
     assert!(reported[0].contains("CHAT_TOKEN_IN_USE"), "{reported:?}");
-    let waited = settle_with(&work.gate, chat_gate::SLACK, || true, &work.bot, BOUND).await;
+    let read = |name: &str| (work.check().lookup)(name);
+    let waited = settle_with(&work.gate, chat_gate::SLACK, read, || true, &work.bot, BOUND).await;
     assert!(waited.unwrap().contains("(default)"));
+
+    // The refusal is about the old token: a send with its replacement waits for a round.
+    work.set(&[(BOT, "xoxb-replacement")]);
+    let held = || work.read("slack", "xoxb-replacement").is_none();
+    let (waited, ()) = tokio::join!(
+        settle_with(&work.gate, chat_gate::SLACK, read, held, &work.bot, BOUND),
+        work.round()
+    );
+    assert_eq!(waited, None);
 }
 
 #[tokio::test]
@@ -607,6 +619,72 @@ async fn a_refused_token_is_withheld_though_another_platform_got_no_answer() {
     assert!(work.read("slack", "xoxb-shared-secret").is_none());
     assert_eq!(work.refusal("discord"), None);
     assert!(work.read("discord", "discord-work").is_some());
+}
+
+#[tokio::test]
+async fn a_token_replaced_during_a_round_leaves_no_refusal() {
+    let relay = Relay::new(true);
+    let default = Host::new(&relay, HOLDER, &SupervisorId::default(), PAIR);
+    default.round().await;
+    let work = Host::new(&relay, HOLDER, &relay.work, PAIR);
+    let replacing = async {
+        assert!(work.read("slack", "xoxb-shared-secret").is_none());
+        work.set(&[(BOT, "xoxb-work")]);
+    };
+    relay
+        .while_parked(
+            |claim| !claim.fingerprints.is_empty(),
+            work.round(),
+            replacing,
+        )
+        .await;
+    assert!(work.gate.all().is_empty());
+    work.round().await;
+    assert!(work.gate.all().is_empty());
+    assert!(work.read("slack", "xoxb-work").is_some());
+}
+
+#[tokio::test]
+async fn a_refusal_holds_while_it_cannot_be_recorded() {
+    let relay = Relay::new(true);
+    let default = Host::new(&relay, HOLDER, &SupervisorId::default(), PAIR);
+    default.round().await;
+    let work = Host::new(&relay, HOLDER, &relay.work, PAIR);
+    let earlier = Claims {
+        unchecked: false,
+        tokens: configured(&*work.check().lookup).concat(),
+    };
+    chat_gate::store_claims(&work.bot_home(), &earlier).unwrap();
+    // A directory where the file is staged, so it is readable and cannot be replaced.
+    let staged = format!("token-claims.tmp-{}", std::process::id());
+    std::fs::create_dir(work.bot_home().join(staged)).unwrap();
+    work.round().await;
+    assert_eq!(chat_gate::load_claims(&work.bot_home()), earlier);
+    assert!(work.read("slack", "xoxb-shared-secret").is_none());
+    // Nor does a relay that stopped answering take it back.
+    relay.set_reachable(false);
+    work.round().await;
+    assert_eq!(work.refusal("slack"), Some("CHAT_TOKEN_IN_USE"));
+    assert!(work.read("slack", "xoxb-shared-secret").is_none());
+}
+
+#[tokio::test]
+async fn a_token_an_older_relay_left_unchecked_is_not_confirmed_without_an_answer() {
+    let old = Relay::new(false);
+    let default = Host::new(&old, HOLDER, &SupervisorId::default(), PAIR);
+    assert!(matches!(default.save("1:saved").await, Ok(Saved::Active(_))));
+    default.round().await;
+    assert!(default.read("telegram", "1:saved").is_some());
+
+    let upgraded = Relay::new(true);
+    *upgraded.cut.lock() = Some(chat_gate::TELEGRAM);
+    let check = default.check();
+    round(&check, &default.gate, &upgraded.machine(HOLDER)).await;
+    let claims = chat_gate::load_claims(&default.bot_home());
+    assert!(!claims.unchecked);
+    assert!(claims.tokens.iter().all(|t| t.platform == chat_gate::SLACK));
+    assert_eq!(default.refusal("telegram"), Some("CHAT_TOKEN_UNCONFIRMED"));
+    assert!(default.read("slack", "xoxb-shared-secret").is_some());
 }
 
 #[tokio::test]

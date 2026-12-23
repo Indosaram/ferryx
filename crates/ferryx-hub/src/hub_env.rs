@@ -309,6 +309,11 @@ pub async fn with_fallback<F: std::future::Future>(
     FALLBACK.scope(entries, future).await
 }
 
+/// What `read` gives without the task's [`with_fallback`] entries.
+pub fn without_fallback<T>(read: impl FnOnce() -> T) -> T {
+    FALLBACK.sync_scope(BTreeMap::new(), read)
+}
+
 fn fallback(key: &str) -> Option<String> {
     FALLBACK
         .try_with(|entries| entries.get(key).cloned())

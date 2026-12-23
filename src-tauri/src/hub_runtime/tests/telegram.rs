@@ -134,7 +134,8 @@ fn telegram_setup_stores_the_token_as_a_hub_secret_and_the_owner_in_the_env_file
     let work = ferryx_hub::supervisor_home::SupervisorId::parse("work").unwrap();
     let save = |raw: &str, bot: &ferryx_hub::supervisor_home::SupervisorId| {
         let token = check_telegram_token(raw).unwrap();
-        match chat_tokens::save_telegram(token, home.path(), bot, false, |_| Err(())).unwrap() {
+        let unanswered = |_| chat_tokens::Asked::Unanswered;
+        match chat_tokens::save_telegram(token, home.path(), bot, false, unanswered).unwrap() {
             chat_tokens::Saved::Active(path) | chat_tokens::Saved::Inactive(path) => path,
         }
     };

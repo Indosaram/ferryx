@@ -869,15 +869,17 @@ pub(super) fn save_checked_token(
         };
         match send(request) {
             Some(DaemonResponse::SupervisorChatTokenOk { value }) => {
-                chat_tokens::claim_refusal(&value)
+                chat_tokens::read_answer(&value)
             }
             // The daemon hosts another bot by now, so the token is not saved for this one.
             Some(DaemonResponse::Error {
                 message,
                 code: Some(code),
                 ..
-            }) if code == SUPERVISOR_NOT_HOSTED => Ok(Some(format!("{code}: {message}"))),
-            _ => Err(()),
+            }) if code == SUPERVISOR_NOT_HOSTED => {
+                chat_tokens::Asked::Refused(format!("{code}: {message}"))
+            }
+            _ => chat_tokens::Asked::Unanswered,
         }
     };
     chat_tokens::save_telegram(token, home, bot, checked, ask)

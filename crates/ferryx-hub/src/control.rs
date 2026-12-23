@@ -641,6 +641,7 @@ pub async fn status_report_with(
         crate::chat_gate::gate()
             .all()
             .into_iter()
+            .filter(|withheld| withheld.is_current(crate::config::configured_secret))
             .map(|withheld| withheld.message),
     );
     if live.running && !live.http_bound {

@@ -327,7 +327,9 @@ pub fn usable_secret_for(name: &str, bot: &crate::supervisor_home::SupervisorId)
         return Some(value);
     }
     let bot_home = crate::supervisor_home::supervisor_home_in(&secret_home_for(bot)?, bot);
-    crate::chat_gate::gate().admit(platform, value, &bot_home, bot, true)
+    let own = crate::hub_env::without_fallback(|| configured_secret_for(name, bot));
+    let borrowed = own.is_none().then_some(name);
+    crate::chat_gate::gate().admit(platform, value, &bot_home, bot, true, borrowed)
 }
 
 /// Token from `NAME_FILE`, then `NAME`, then `secrets/<file>` in the active bot's home for the
