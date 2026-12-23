@@ -141,8 +141,11 @@ pub async fn cmd_supervisor_snapshot(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     snapshot_from(
-        send(&daemon_client, DaemonRequest::SupervisorSnapshot { supervisor_id })
-            .await?,
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorSnapshot { supervisor_id },
+        )
+        .await?,
     )
 }
 
@@ -154,12 +157,15 @@ pub async fn cmd_supervisor_set_paused(
     supervisor_id: Option<String>,
 ) -> Result<bool, IpcError> {
     paused_from(
-        send(&daemon_client, DaemonRequest::SupervisorSetPaused {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorSetPaused {
                 lane_key,
                 paused,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -173,13 +179,16 @@ pub async fn cmd_supervisor_hand_over(
     supervisor_id: Option<String>,
 ) -> Result<String, IpcError> {
     hand_over_goal_from(
-        send(&daemon_client, DaemonRequest::SupervisorHandOver {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorHandOver {
                 host_id,
                 session_id,
                 instruction,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -191,11 +200,14 @@ pub async fn cmd_supervisor_goal(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     goal_from(
-        send(&daemon_client, DaemonRequest::SupervisorGoal {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorGoal {
                 request,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -227,13 +239,16 @@ pub async fn cmd_supervisor_request(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     receipt_from(
-        send(&daemon_client, DaemonRequest::SupervisorRequestV1 {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorRequestV1 {
                 envelope,
                 cli: false,
                 mcp: false,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -314,11 +329,14 @@ pub async fn cmd_supervisor_read(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     read_from(
-        send(&daemon_client, DaemonRequest::SupervisorReadV1 {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorReadV1 {
                 request,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -676,14 +694,17 @@ pub async fn cmd_supervisor_converse(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     converse_from(
-        send(&daemon_client, DaemonRequest::SupervisorConverseV1 {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorConverseV1 {
                 text,
                 mentions,
                 request_id,
                 question_id,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -708,11 +729,14 @@ pub async fn cmd_supervisor_setup_status(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        send(&daemon_client, DaemonRequest::SupervisorSetup {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::Status,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -724,11 +748,14 @@ pub async fn cmd_supervisor_panel(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     read_from(
-        send(&daemon_client, DaemonRequest::SupervisorReadV1 {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorReadV1 {
                 request: SupervisorReadAction::Panel,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -740,11 +767,14 @@ pub async fn cmd_supervisor_prs(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     read_from(
-        send(&daemon_client, DaemonRequest::SupervisorReadV1 {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorReadV1 {
                 request: SupervisorReadAction::Prs,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -801,8 +831,11 @@ pub async fn cmd_agent_deliver(
     request_id: String,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        send(&daemon_client, deliver_request(session_id, text, request_id))
-            .await?,
+        send(
+            &daemon_client,
+            deliver_request(session_id, text, request_id),
+        )
+        .await?,
     )
 }
 
@@ -931,14 +964,17 @@ pub async fn cmd_supervisor_setup_run(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        send(&daemon_client, DaemonRequest::SupervisorSetup {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::Run {
                     import_memory,
                     projects,
                 },
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -950,11 +986,14 @@ pub async fn cmd_supervisor_project_memory(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        send(&daemon_client, DaemonRequest::SupervisorSetup {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::ProjectMemory,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -967,14 +1006,17 @@ pub async fn cmd_supervisor_set_project_memory(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        send(&daemon_client, DaemonRequest::SupervisorSetup {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::SetProjectMemory {
                     repo_identity,
                     enabled,
                 },
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -985,11 +1027,14 @@ pub async fn cmd_supervisor_adopt_all(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
-        send(&daemon_client, DaemonRequest::SupervisorSetup {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorSetup {
                 request: SupervisorSetupAction::AdoptAll,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -1176,11 +1221,14 @@ pub async fn cmd_supervisor_pause(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        send(&daemon_client, DaemonRequest::SupervisorGlobalPause {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorGlobalPause {
                 paused,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -1193,11 +1241,14 @@ pub async fn cmd_supervisor_settings(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        send(&daemon_client, DaemonRequest::SupervisorSettings {
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorSettings {
                 enabled,
                 supervisor_id,
-            })
-            .await?,
+            },
+        )
+        .await?,
     )
 }
 
@@ -1209,8 +1260,11 @@ pub async fn cmd_supervisor_action_undo(
     supervisor_id: Option<String>,
 ) -> Result<serde_json::Value, IpcError> {
     control_result(
-        send(&daemon_client, DaemonRequest::SupervisorActionUndo { id, supervisor_id })
-            .await?,
+        send(
+            &daemon_client,
+            DaemonRequest::SupervisorActionUndo { id, supervisor_id },
+        )
+        .await?,
     )
 }
 
@@ -1281,10 +1335,13 @@ pub async fn cmd_supervisor_start(
 ) -> Result<bool, IpcError> {
     if cfg!(not(unix)) {
         if let Some(started) = hub_start_from(
-            send(&daemon_client, DaemonRequest::SupervisorHubStart {
+            send(
+                &daemon_client,
+                DaemonRequest::SupervisorHubStart {
                     supervisor_id: supervisor_id.clone(),
-                })
-                .await?,
+                },
+            )
+            .await?,
         )? {
             return Ok(started);
         }

@@ -189,9 +189,7 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
     let (work_link, ops_link) = (HolderLink::new(), HolderLink::new());
     let ask = |link, bot, request| {
         let (lookup, relay, hosts, account, state) = (&lookup, &relay, &hosts, &account, &state);
-        async move {
-            forward_over(lookup, link, relay, hosts, account, state, bot, &request).await
-        }
+        async move { forward_over(lookup, link, relay, hosts, account, state, bot, &request).await }
     };
     let snapshot = || DaemonRequest::SupervisorSnapshot {
         supervisor_id: Some("work".into()),
@@ -251,13 +249,9 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
     assert_eq!(named, vec![Some("work".to_string()); 2]);
 
     // Another bot whose holder cannot be read shows nothing of the first.
-    hosts
-        .hosts
-        .replies
-        .lock()
-        .push_back(Err(crate::hub_runtime::holder_link::tests::service_forbidden(
-            Default::default(),
-        )));
+    hosts.hosts.replies.lock().push_back(Err(
+        crate::hub_runtime::holder_link::tests::service_forbidden(Default::default()),
+    ));
     let answer = ask(
         &ops_link,
         &ops,
@@ -271,5 +265,8 @@ async fn a_bot_held_elsewhere_is_read_and_written_on_its_holder_by_name() {
         panic!("{answer:?}");
     };
     assert_eq!(view["lanes"], json!([]));
-    assert!(view["hub"]["holderView"]["error"]["code"].is_string(), "{view}");
+    assert!(
+        view["hub"]["holderView"]["error"]["code"].is_string(),
+        "{view}"
+    );
 }

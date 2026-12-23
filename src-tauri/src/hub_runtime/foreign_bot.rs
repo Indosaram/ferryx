@@ -160,11 +160,8 @@ pub(crate) async fn forward_over(
             hosts,
             account,
         };
-        let (answer, refusal) = super::with_admitted(
-            Some(bot.clone()),
-            foreign_response(&route, state, request),
-        )
-        .await;
+        let (answer, refusal) =
+            super::with_admitted(Some(bot.clone()), foreign_response(&route, state, request)).await;
         if let Some(refusal) = refusal {
             return Err(refusal);
         }

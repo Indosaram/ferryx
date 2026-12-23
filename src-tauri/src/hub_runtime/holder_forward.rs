@@ -136,16 +136,16 @@ pub(crate) async fn foreign_response(
             op: ChatOp::OutboxDiscard { .. },
             ..
         } => None,
-        DaemonRequest::SupervisorChatV1 { op, .. } => Some(
-            match forward(route, HolderCall::Chat(op.clone())).await {
+        DaemonRequest::SupervisorChatV1 { op, .. } => {
+            Some(match forward(route, HolderCall::Chat(op.clone())).await {
                 Ok(value) => DaemonResponse::SupervisorChatOk { value },
                 Err(failure) => DaemonResponse::Error {
                     message: failure.message.clone(),
                     code: Some(failure.code.clone()),
                     details: Some(failure.to_json()),
                 },
-            },
-        ),
+            })
+        }
         _ => holder_response_via(route, state, request, false).await,
     }
 }
