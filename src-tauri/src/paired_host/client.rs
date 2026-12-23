@@ -645,7 +645,9 @@ impl Route {
     /// Refuses a body the host's route would not take, before anything is sent.
     fn check_body(&self) -> Result<()> {
         match &self.body {
-            Some(body) if body.len() > self.request_limit => Err(ClientError::local(self.too_large)),
+            Some(body) if body.len() > self.request_limit => {
+                Err(ClientError::local(self.too_large))
+            }
             _ => Ok(()),
         }
     }

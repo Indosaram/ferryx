@@ -4,8 +4,8 @@ use crate::daemon::supervisor_lease_client::{
     LeaseClientConfig, LeaseTransport, RecordedCheckpointSync,
 };
 use crate::daemon::supervisor_peer::PeerOrigin;
-use crate::paired_host::secure_http::HttpResponse;
 use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
+use crate::paired_host::secure_http::HttpResponse;
 use crate::remote::protocol::{
     SupervisorBotDelete, SupervisorBotOutcome, SupervisorBotRequest, SupervisorLeaseAcquire,
     SupervisorLeaseOutcome, SupervisorLeaseRelease, SupervisorLeaseRequest,

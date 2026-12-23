@@ -993,12 +993,14 @@ impl cp::MovePeer for RecordedSources<'_> {
             let refused = fetched
                 .as_ref()
                 .is_err_and(|error| error.status == 403 || link.grant_refused());
-            cp::shared().note_source_refusal(refused.then(|| cp::SourceRefusal {
-                machine_id: source.to_owned(),
-                advice: link
-                    .pairing_reason()
-                    .unwrap_or(GRANT_REFUSED_ADVICE)
-                    .to_owned(),
+            cp::shared().note_source_refusal(refused.then(|| {
+                cp::SourceRefusal {
+                    machine_id: source.to_owned(),
+                    advice: link
+                        .pairing_reason()
+                        .unwrap_or(GRANT_REFUSED_ADVICE)
+                        .to_owned(),
+                }
             }));
             return fetched;
         }
