@@ -456,7 +456,7 @@ const SETTING_PREFIXES: &[&str] = &[
 ];
 
 /// The variables a child of the active bot must not inherit from the daemon: for a bot other than
-/// `default`, every hub setting and chat credential that is no fact of the machine.
+/// `default`, every hub setting, chat credential and model key that is no fact of the machine.
 pub fn withheld_from_children() -> Vec<OsString> {
     if active_bot().is_default() {
         return Vec::new();
@@ -465,10 +465,11 @@ pub fn withheld_from_children() -> Vec<OsString> {
         .map(|(key, _)| key)
         .filter(|key| {
             key.to_str().is_some_and(|key| {
-                SETTING_PREFIXES
-                    .iter()
-                    .any(|prefix| key.starts_with(prefix))
-                    && !MACHINE_KEYS.contains(&key)
+                let setting = key.ends_with("_API_KEY")
+                    || SETTING_PREFIXES
+                        .iter()
+                        .any(|prefix| key.starts_with(prefix));
+                setting && !MACHINE_KEYS.contains(&key)
             })
         })
         .collect()
