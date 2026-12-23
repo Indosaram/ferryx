@@ -1331,6 +1331,9 @@ pub enum AudioInputEvent {
     /// The device was removed or its stream invalidated. Capture has stopped;
     /// start a new input (same or another device) to resume.
     Disconnected(String),
+    /// The operating system refused the microphone while the stream started or ran. Capture has
+    /// stopped, and opening it again is refused as well until the user allows it.
+    PermissionDenied(String),
     /// A stream error that does not end capture by itself. Some backends lose their device with
     /// only this, or with no event at all, so a consumer also watches that frames keep arriving.
     Error(String),
@@ -1395,7 +1398,9 @@ impl InputState {
     fn record(&self, event: AudioInputEvent) {
         let (message, lost) = match &event {
             AudioInputEvent::Disconnected(message) => (message, true),
-            AudioInputEvent::Error(message) => (message, false),
+            AudioInputEvent::PermissionDenied(message) | AudioInputEvent::Error(message) => {
+                (message, false)
+            }
         };
         tracing::error!(error = %message, lost, "CPAL input failed");
         self.error_count.fetch_add(1, Ordering::Relaxed);
@@ -1417,6 +1422,7 @@ impl InputState {
             cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated => {
                 AudioInputEvent::Disconnected(message)
             }
+            _ if microphone_refused(&message) => AudioInputEvent::PermissionDenied(message),
             _ => AudioInputEvent::Error(message),
         });
     }
@@ -1742,8 +1748,27 @@ impl AudioInputDevice {
         Ok(select_input_plan(
             self.device
                 .supported_input_configs()
-                .map_err(|error| AudioError::Device(error.to_string()))?,
+                .map_err(input_error)?,
         ))
+    }
+}
+
+/// True when Windows refused the microphone: `E_ACCESSDENIED` from WASAPI. cpal reports a WASAPI
+/// failure only as text, the system's localized message followed by the code; only the code is
+/// matched. Elsewhere [`ensure_microphone_access`] is the one source of a refusal.
+#[cfg(feature = "cpal-output")]
+fn microphone_refused(error: &str) -> bool {
+    cfg!(target_os = "windows") && error.contains("0x80070005")
+}
+
+/// The error of any step that opens or starts capture.
+#[cfg(feature = "cpal-output")]
+fn input_error(error: impl std::fmt::Display) -> AudioError {
+    let message = error.to_string();
+    if microphone_refused(&message) {
+        AudioError::PermissionDenied
+    } else {
+        AudioError::Device(message)
     }
 }
 
@@ -1798,7 +1823,7 @@ fn build_input_stream(
         SampleFormat::U8 => build_typed_input_stream::<u8>(device, config, writer, state),
         _ => return Err(AudioError::UnsupportedInputConfig),
     };
-    built.map_err(|error| AudioError::Device(error.to_string()))
+    built.map_err(input_error)
 }
 
 /// Active CPAL microphone capture. Device audio of any rate, layout and common
@@ -1907,10 +1932,7 @@ impl CpalAudioInput {
             state,
             _framer: worker,
         };
-        input
-            .stream()
-            .play()
-            .map_err(|error| AudioError::Device(error.to_string()))?;
+        input.stream().play().map_err(input_error)?;
         Ok(input)
     }
 
@@ -2586,6 +2608,51 @@ mod tests {
         assert_eq!(
             status.last_error,
             Some(cpal::StreamError::StreamInvalidated.to_string())
+        );
+    }
+
+    #[cfg(feature = "cpal-output")]
+    #[test]
+    fn mic_access_denied_is_a_refused_permission_on_windows_only() {
+        let backend = |description: &str| cpal::BackendSpecificError {
+            description: description.into(),
+        };
+        let windows = cfg!(target_os = "windows");
+        for denied in [
+            "Access is denied. (0x80070005)",
+            "Zugriff verweigert (0x80070005)",
+        ] {
+            for error in [
+                input_error(cpal::SupportedStreamConfigsError::from(backend(denied))),
+                input_error(cpal::BuildStreamError::from(backend(denied))),
+                input_error(cpal::PlayStreamError::from(backend(denied))),
+            ] {
+                assert_eq!(
+                    matches!(error, AudioError::PermissionDenied),
+                    windows,
+                    "{error}"
+                );
+            }
+        }
+        let other = "The device is in use. (0x8889000A)";
+        assert!(matches!(
+            input_error(cpal::BuildStreamError::from(backend(other))),
+            AudioError::Device(message) if message.contains(other)
+        ));
+
+        // WASAPI starts the stream on its own thread, so a refusal there arrives as an event.
+        let (sender, events) = sync_channel(1);
+        let state = InputState {
+            events: Some(sender),
+            ..InputState::default()
+        };
+        state.record_stream_error(backend("Access is denied. (0x80070005)").into());
+        assert_eq!(
+            matches!(
+                events.try_recv().unwrap(),
+                AudioInputEvent::PermissionDenied(_)
+            ),
+            windows
         );
     }
 

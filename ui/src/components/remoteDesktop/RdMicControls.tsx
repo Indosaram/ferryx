@@ -11,6 +11,7 @@ import {
   type RdMicReason,
   type RdMicState,
 } from "../../lib/remoteDesktop";
+import { getHostPlatform } from "../../lib/platform";
 import { RD_MIC_DEVICE_STORAGE_KEY } from "../../lib/storageKeys";
 import { openPermissionsSystemSettings } from "../../lib/tauri";
 
@@ -24,6 +25,10 @@ const REASON_TEXT: Record<RdMicReason, string> = {
   device_error: "The microphone could not be opened. Check that it is connected, or choose another input.",
   other_pane_active: "Another remote desktop pane is using the microphone. Turn it on here to take over.",
 };
+
+/** Windows keeps refusing a running program after the user allows it. */
+const WINDOWS_PERMISSION_DENIED_TEXT =
+  "Ferryx may not use this computer's microphone. Allow it in your system privacy settings, then restart Ferryx.";
 
 /** Reasons only the host can clear: the switch does nothing while one of them holds. */
 const BLOCKING: readonly RdMicReason[] = ["peer_unsupported", "not_granted", "not_installed", "needs_update", "host_unsupported"];
@@ -51,9 +56,8 @@ function writeMicDevice(name: string): void {
 
 /** A switched-on microphone that fails stays on while the backend retries it. */
 function reasonText(state: RdMicState, reason: RdMicReason): string {
-  return state.enabled
-    ? `Microphone is on but not working. ${REASON_TEXT[reason]} Select the microphone button to turn it off.`
-    : REASON_TEXT[reason];
+  const text = reason === "permission_denied" && getHostPlatform() === "windows" ? WINDOWS_PERMISSION_DENIED_TEXT : REASON_TEXT[reason];
+  return state.enabled ? `Microphone is on but not working. ${text} Select the microphone button to turn it off.` : text;
 }
 
 function describe(state: RdMicState | null): string {
