@@ -468,7 +468,9 @@ export function SupervisorPanelHost({
   const holderFailure = holderShown ? (readFailure ?? hub.hub.holderView?.error ?? null) : awayBot ? readFailure : null;
   // The base view (the holder's last one read while this panel has none of its own, else this
   // panel's read), with the owner's pending triage marks painted on.
-  const baseSnapshot = holderShown && !fromRead ? store.getLastPanelSnapshot(holderMachineId) : snapshot;
+  // Before anything was read from another machine's bot, the empty view would offer to turn it on.
+  const baseSnapshot =
+    holderShown && !fromRead ? store.getLastPanelSnapshot(holderMachineId) : awayBot && readKey === null ? null : snapshot;
   const shownSnapshot = useMemo(() => (baseSnapshot ? applyTriage(baseSnapshot) : null), [baseSnapshot, applyTriage]);
   const shownReadError = holderFailure ? null : readError;
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
@@ -514,7 +516,11 @@ export function SupervisorPanelHost({
         adoptArchived={adopt}
       />
     ) : undefined;
-    const offlineText = holderFailure ? holderFailureText(holderFailure.code, holder) : null;
+    const offlineText = !holderFailure
+      ? null
+      : awayBot
+        ? awayBotText(awayBot, holder, holderFailure)
+        : holderFailureText(holderFailure.code, holder);
     return (
       <DesktopSupervisorWorkspace
         snapshot={shownSnapshot}
@@ -590,7 +596,7 @@ export function SupervisorPanelHost({
             <ProjectMemorySwitches actions={projectMemory} />
           </fieldset>
         </div>
-      ) : holderShown ? (
+      ) : holderShown || holderFailure ? (
         <div className="flex flex-col gap-3">
           <LeaseNotices hub={hub.hub} here={here} />
           {holderBanner('card')}

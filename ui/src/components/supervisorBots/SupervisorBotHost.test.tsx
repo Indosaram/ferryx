@@ -86,6 +86,8 @@ it("says why a bot on an unreachable machine is read-only", async () => {
   });
   await act(async () => selectBot("work"));
   expect(screen.getByTestId("supervisor-holder-banner").getAttribute("data-code")).toBe("SUPERVISOR_HOLDER_UNREACHABLE");
+  // Nothing was read from it, so whether its supervisor is on is not known.
+  expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
 });
 
 // What was typed for one bot would otherwise be sent to the next one.

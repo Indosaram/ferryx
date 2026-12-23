@@ -54,7 +54,10 @@ export function holderFailureText(code: string, holder: string): string {
 
 /** Why a bot held on another machine is read-only, in the backend's own words. */
 export function awayBotText(bot: string, holder: string, failure: HolderFailure): string {
-  return `${bot} on ${holder} is read-only: ${failure.message || holderFailureText(failure.code, holder)}`;
+  // The standby's sentence says sends are queued here, and none are for another machine's bot.
+  const outOfReach = failure.code === 'SUPERVISOR_UNAVAILABLE' || failure.code === 'SUPERVISOR_HOLDER_UNREACHABLE';
+  const why = failure.message || (outOfReach ? `${holder} is unreachable.` : holderFailureText(failure.code, holder));
+  return `${bot} on ${holder} is read-only: ${why}`;
 }
 
 /** One Adopt per archived goal, for the workspace's overflow menu. */
