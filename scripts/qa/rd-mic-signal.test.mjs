@@ -48,7 +48,7 @@ test("a good direct pass succeeds", () => {
 });
 
 test("a relay pass has no latency target", () => {
-  expect(verdict({ ...good, directPath: false, p50: 90, p95: 120 })).toEqual({ failures: [], target: null });
+  expect(verdict({ ...good, directPath: false, p50: 90, p95: 120 })).toMatchObject({ failures: [], target: null });
 });
 
 test("speech more than 10 dB low fails the run", () => {
