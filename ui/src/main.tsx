@@ -8,6 +8,8 @@ import ReactDOM from "react-dom/client";
 import { BUILD_STAMP } from "./lib/buildStamp";
 import { SERVICE_WORKER_PATH } from "./lib/pushSubscription";
 import { installSettingsRuntimeBridge } from "./lib/settingsRuntimeBridge";
+import { installContextMenuGuard } from "./lib/contextMenuGuard";
+import { ContextMenuHost } from "./components/ui/ContextMenuHost";
 import { isMacShortcutPlatform } from "./lib/shortcuts";
 import { installShortcutDiagnostics } from "./lib/shortcutDiagnostics";
 import { installPageHiddenAttribute } from "./lib/pageVisibility";
@@ -30,6 +32,8 @@ if (import.meta.env.DEV && import.meta.env.VITE_DISABLE_REACT_DEVTOOLS !== "1") 
 }
 
 const isTauriApp = isDesktopShell(typeof window !== "undefined" && Boolean((window as any).__TAURI_INTERNALS__));
+const stopContextMenuGuard = installContextMenuGuard(isTauriApp);
+import.meta.hot?.dispose(stopContextMenuGuard);
 // Build identity is exposed for support: a stale phone bundle is then visible on the device itself.
 document.documentElement.dataset.ferryxBuild = BUILD_STAMP;
 console.info(`Ferryx ${isTauriApp ? "desktop" : "remote client"} build ${BUILD_STAMP}`);
@@ -69,6 +73,7 @@ async function boot() {
     ReactDOM.createRoot(el).render(
       <React.StrictMode>
         <MailPopoutShell />
+        <ContextMenuHost />
       </React.StrictMode>,
     );
     void bootTrace("mail.popout.render.done");
@@ -150,6 +155,7 @@ async function boot() {
     ReactDOM.createRoot(el).render(
       <React.StrictMode>
         <App />
+        <ContextMenuHost />
       </React.StrictMode>,
     );
     void bootTrace("render.done");
@@ -160,6 +166,7 @@ async function boot() {
   ReactDOM.createRoot(el).render(
     <React.StrictMode>
       <RemoteApp />
+      <ContextMenuHost />
     </React.StrictMode>,
   );
 }

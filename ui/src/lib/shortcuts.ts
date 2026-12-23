@@ -1058,8 +1058,13 @@ export function useShortcuts(
       // A remote desktop pane capturing keys sends menu chords to the remote host.
       if (isRemoteDesktopCapturingKeys()) return;
       const id: unknown = event.detail.id;
-      const shortcut = shortcuts.find((candidate) => candidate.id === id);
-      if (shortcut?.handledByNativeMenu) dispatch(shortcut.id, "menu", enabled(shortcut));
+      const force = event.detail.force === true;
+      const shortcut =
+        shortcuts.find((candidate) => candidate.id === id) ??
+        (force ? SHORTCUTS.find((candidate) => candidate.id === id && candidate.id !== "global.summonFerryx") : undefined);
+      if (shortcut && (shortcut.handledByNativeMenu || force)) {
+        dispatch(shortcut.id, "menu", enabled(shortcut));
+      }
     };
     let disposed = false;
     let unlistenMenu: UnlistenFn | undefined;

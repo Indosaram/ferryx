@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Copy, Download, Minus, Plus, RotateCcw, X } from "lucide-react";
 import { cn } from "../../../lib/cn";
 
@@ -41,6 +42,30 @@ function saveViaAnchor(src: string, name?: string): void {
   anchor.remove();
 }
 
+function handleMenuArrowKeys(
+  event: React.KeyboardEvent<HTMLDivElement>,
+  container: HTMLDivElement | null,
+  onClose: () => void,
+): void {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+    return;
+  }
+  const items = Array.from(container?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
+  if (items.length === 0) return;
+  const current = items.indexOf(document.activeElement as HTMLButtonElement);
+  let next: number;
+  if (event.key === "ArrowDown") next = current < 0 ? 0 : (current + 1) % items.length;
+  else if (event.key === "ArrowUp") next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = items.length - 1;
+  else return;
+  event.preventDefault();
+  items[next]?.focus();
+}
+
 export const ExpandedImageDialog: React.FC<{
   src: string;
   alt?: string;
@@ -49,7 +74,13 @@ export const ExpandedImageDialog: React.FC<{
   const [zoom, setZoom] = useState(1);
   const [menuOpen, setMenuOpen] = useState(false);
   const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const actions = useImageActions();
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+  }, [menuOpen]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -92,8 +123,18 @@ export const ExpandedImageDialog: React.FC<{
       role="dialog"
       aria-modal="true"
       aria-label={alt ?? "Image preview"}
-      onClick={onClose}
+      onClick={() => {
+        if (menuOpen) {
+          closeMenu();
+          return;
+        }
+        onClose();
+      }}
       onContextMenu={(event) => {
+        if (event.target instanceof Element && event.target.closest("button")) {
+          event.preventDefault();
+          return;
+        }
         event.preventDefault();
         openMenu();
       }}
@@ -145,7 +186,10 @@ export const ExpandedImageDialog: React.FC<{
           type="button"
           data-testid="expanded-image-close"
           aria-label="Close image preview"
-          onClick={onClose}
+          onClick={(event) => {
+            event.stopPropagation();
+            onClose();
+          }}
           className="flex size-11 items-center justify-center rounded text-chat-foreground transition-colors hover:bg-chat-surface-hover"
         >
           <X aria-hidden="true" className="size-4" />
@@ -161,9 +205,11 @@ export const ExpandedImageDialog: React.FC<{
       />
       {menuOpen && (
         <div
+          ref={menuRef}
           data-testid="image-action-menu"
           role="menu"
           onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => handleMenuArrowKeys(event, menuRef.current, closeMenu)}
           className="absolute bottom-6 flex flex-col overflow-hidden rounded-xl border border-chat-border bg-chat-surface shadow-xl"
         >
           <button
@@ -174,7 +220,7 @@ export const ExpandedImageDialog: React.FC<{
             className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
           >
             <Download aria-hidden="true" className="size-4" />
-            Save or share
+            Save or Share
           </button>
           <button
             type="button"
@@ -184,7 +230,7 @@ export const ExpandedImageDialog: React.FC<{
             className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
           >
             <Copy aria-hidden="true" className="size-4" />
-            Copy image
+            Copy Image
           </button>
           <button
             type="button"
@@ -233,10 +279,12 @@ export const ZoomableImage: React.FC<{
   // A menu that cannot be dismissed is a trap: Escape and a tap outside close it.
   useEffect(() => {
     if (!menuOpen) return;
+    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
         setMenuOpen(false);
+        buttonRef.current?.focus();
       }
     };
     const onPointerDown = (event: PointerEvent) => {
@@ -250,7 +298,16 @@ export const ZoomableImage: React.FC<{
     };
   }, [menuOpen]);
 
-  const openMenu = () => {
+  const openMenu = (point?: { x: number; y: number }) => {
+    const width = 176;
+    const height = 132;
+    if (point && (point.x !== 0 || point.y !== 0)) {
+      const left = Math.max(8, Math.min(point.x, window.innerWidth - width - 8));
+      const top = Math.max(8, Math.min(point.y, window.innerHeight - height - 8));
+      setMenuAt({ top, left });
+      setMenuOpen(true);
+      return;
+    }
     const box = buttonRef.current?.getBoundingClientRect();
     if (!box) {
       setMenuAt(null);
@@ -258,8 +315,6 @@ export const ZoomableImage: React.FC<{
       return;
     }
     // Keep the menu on screen: it opens below the thumbnail unless that overflows the viewport.
-    const width = 176;
-    const height = 132;
     const left = Math.max(8, Math.min(box.left, window.innerWidth - width - 8));
     const below = box.bottom + 4;
     const top = below + height > window.innerHeight ? Math.max(8, box.top - height - 4) : below;
@@ -303,7 +358,13 @@ export const ZoomableImage: React.FC<{
         }}
         onContextMenu={(event) => {
           event.preventDefault();
-          openMenu();
+          event.stopPropagation();
+          cancelLongPress();
+          const pointerType = (event.nativeEvent as { pointerType?: string }).pointerType;
+          if (pointerType === "touch") {
+            longPressOpened.current = true;
+          }
+          openMenu({ x: event.clientX, y: event.clientY });
         }}
         onTouchStart={startLongPress}
         onTouchEnd={cancelLongPress}
@@ -323,50 +384,57 @@ export const ZoomableImage: React.FC<{
           className="my-1 max-w-full rounded-md"
         />
       </button>
-      {menuOpen && (
-        <div
-          ref={menuRef}
-          data-testid="image-action-menu"
-          role="menu"
-          style={menuAt ? { top: menuAt.top, left: menuAt.left } : undefined}
-          className={cn(
-            "z-40 flex flex-col overflow-hidden rounded-xl border border-chat-border bg-chat-surface shadow-xl",
-            menuAt ? "fixed w-44" : "absolute",
-          )}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            data-testid="image-save"
-            onClick={handleSave}
-            className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
-          >
-            <Download aria-hidden="true" className="size-4" />
-            Save or share
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            data-testid="image-copy"
-            onClick={() => {
-              actions?.onCopyImage?.(src);
+      {menuOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            data-testid="image-action-menu"
+            role="menu"
+            onKeyDown={(event) => handleMenuArrowKeys(event, menuRef.current, () => {
               setMenuOpen(false);
-            }}
-            className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+              buttonRef.current?.focus();
+            })}
+            style={menuAt ? { top: menuAt.top, left: menuAt.left } : undefined}
+            className={cn(
+              "z-50 flex flex-col overflow-hidden rounded-xl border border-chat-border bg-chat-surface shadow-xl",
+              menuAt ? "fixed w-44" : "fixed",
+            )}
           >
-            <Copy aria-hidden="true" className="size-4" />
-            Copy image
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => setMenuOpen(false)}
-            className="flex min-h-11 items-center px-4 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover"
-          >
-            Cancel
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="image-save"
+              onClick={handleSave}
+              className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+            >
+              <Download aria-hidden="true" className="size-4" />
+              Save or Share
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="image-copy"
+              onClick={() => {
+                actions?.onCopyImage?.(src);
+                setMenuOpen(false);
+              }}
+              className="flex min-h-11 items-center gap-2 px-4 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+            >
+              <Copy aria-hidden="true" className="size-4" />
+              Copy Image
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => setMenuOpen(false)}
+              className="flex min-h-11 items-center px-4 text-sm text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover"
+            >
+              Cancel
+            </button>
+          </div>,
+          document.body,
+        )}
       {expanded && (
         <ExpandedImageDialog src={src} alt={alt} onClose={() => setExpanded(false)} />
       )}

@@ -108,6 +108,9 @@ pub trait TerminalEngine {
     /// Clear the active selection.
     fn clear_selection(&mut self) -> Result<(), NativeTerminalError>;
 
+    /// Whether the terminal currently holds any active selection (even if scrolled out of view).
+    fn has_selection(&self) -> Result<bool, NativeTerminalError>;
+
     /// Return ordered full-screen selection bounds as (start_col, start_row, end_col, end_row).
     fn selection_range(&self) -> Result<Option<(u16, u16, u16, u16)>, NativeTerminalError>;
 

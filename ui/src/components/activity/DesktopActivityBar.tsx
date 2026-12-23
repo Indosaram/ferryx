@@ -1,7 +1,8 @@
 import { Activity, Bot, FolderGit2, Globe, Mail, Monitor, PanelLeft, PanelLeftClose, Settings2, type LucideIcon } from "lucide-react";
-import { useRef, type KeyboardEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent } from "react";
 
 import { cn } from "../../lib/cn";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
 import { shortcutLabel, type ShortcutActionId } from "../../lib/shortcuts";
 import { useShortcutOverrides, useShortcutPreset } from "../../lib/shortcutOverrides";
 import type { ActivityMode } from "../../lib/sidebarPersistence";
@@ -131,6 +132,8 @@ export function DesktopActivityBar({
   className,
 }: DesktopActivityBarProps) {
   const tabRefs = useRef(new Map<ActivityMode, HTMLButtonElement>());
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const { overrides } = useShortcutOverrides();
   const { preset } = useShortcutPreset();
   const settingsShortcut = shortcutLabel("settings.toggle", isMac, overrides, preset);
@@ -164,6 +167,37 @@ export function DesktopActivityBar({
     // Always reported: the shell reopens a collapsed drawer when the already-active mode is
     // clicked, which is how the Supervisor badge reveals its panel.
     onModeChange(next);
+  };
+
+  const openModeMenu = (entry: ActivityMode, position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const { label } = ACTIVITY_MODE_META[entry];
+    const items: NativeMenuEntry[] = [
+      ...(entry !== mode ? [{ kind: "item" as const, id: "switch", label: `Switch to ${label}` }] : []),
+      ...(onToggleSidebar
+        ? [{ kind: "item" as const, id: "toggle-sidebar", label: sidebarOpen ? "Collapse Sidebar" : "Show Sidebar", shortcut: toggleSidebarShortcut || undefined }]
+        : []),
+      { kind: "separator" },
+      ...(onOpenResources ? [{ kind: "item" as const, id: "resources", label: "System Resources" }] : []),
+      ...(onOpenSettings
+        ? [{ kind: "item" as const, id: "settings", label: "Settings", shortcut: settingsShortcut || undefined, icon: "settings" }]
+        : []),
+    ];
+    if (items.length === 0) return;
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "switch") activate(entry);
+        else if (id === "toggle-sidebar") onToggleSidebar?.();
+        else if (id === "resources") onOpenResources?.();
+        else if (id === "settings") onOpenSettings?.();
+      },
+      { signal: controller.signal, ariaLabel: `${label} actions` },
+    ).catch(() => undefined);
   };
 
   return (
@@ -219,7 +253,13 @@ export function DesktopActivityBar({
               title={tooltipWithShortcut(label, shortcutText, description)}
               tabIndex={selected ? 0 : -1}
               onClick={() => activate(entry)}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openModeMenu(entry, { x: event.clientX, y: event.clientY });
+              }}
               onKeyDown={(event) => {
+                if (handleContextMenuKeyDown(event, (position) => openModeMenu(entry, position))) return;
                 if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
                   activate(entry);

@@ -27,6 +27,7 @@ import { memo, useMemo, type KeyboardEvent, type MouseEvent, type PointerEvent }
 import { resolveActivityIndicator, type ActivitySummary } from "../../lib/activity";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
+import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../lib/contextMenu";
 import { fileTabIconKind, type FileTabIconKind } from "../../lib/fileTabIcon";
 import type { WorkspaceTab } from "../../lib/types";
 import { StatusDot } from "../ui/StatusDot";
@@ -66,6 +67,7 @@ type SortableTabProps = {
   onActivate: (tabId: string) => void;
   onClose: (tabId: string) => void;
   onContextMenu: (event: MouseEvent, tab: WorkspaceTab) => void;
+  onOpenContextMenuAt?: (position: NativeMenuPoint, tab: WorkspaceTab) => void;
 };
 
 export const SortableTab = memo(function SortableTab({
@@ -89,6 +91,7 @@ export const SortableTab = memo(function SortableTab({
   onActivate,
   onClose,
   onContextMenu,
+  onOpenContextMenuAt,
 }: SortableTabProps) {
   const sortableData = useMemo(
     () => ({ type: "tab", tabId: tab.id, groupId, index }),
@@ -143,7 +146,10 @@ export const SortableTab = memo(function SortableTab({
           e.preventDefault();
         }
       }}
-      onKeyDown={(event: KeyboardEvent) => {
+      onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+        if (onOpenContextMenuAt && handleContextMenuKeyDown(event, (position) => onOpenContextMenuAt(position, tab))) {
+          return;
+        }
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           onActivate(tab.id);

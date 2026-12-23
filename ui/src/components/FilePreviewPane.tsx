@@ -18,9 +18,20 @@ import type { FilePreviewOpenRequest, FilePreviewSource } from "../lib/filePrevi
 import { filePreviewErrorReason } from "../lib/filePreviewTypes";
 import { failureHeadline } from "../lib/filePreviewFailureCopy";
 import { extractIpcErrorMessage } from "../lib/sshHosts";
-import { openPermissionsSystemSettings } from "../lib/tauri";
+import { openPermissionsSystemSettings, revealPath } from "../lib/tauri";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
+import { hasSelectionAtPoint } from "../lib/contextMenuGuard";
 import { listOpenWithApps, openWithApp, printCurrentWebview, type OpenWithApps } from "../lib/fileOpenWith";
+import { getHostPlatform } from "../lib/platform";
 import "../styles/filePreviewPrint.css";
+
+function revealFileLabel(): string {
+  const platform = getHostPlatform();
+  if (platform === "macos") return "Reveal in Finder";
+  if (platform === "windows") return "Show in Explorer";
+  return "Show in File Manager";
+}
 
 export type FilePreviewPaneProps = {
   remote?: FilePreviewOpenRequest["remote"];
@@ -74,18 +85,26 @@ export function FilePreviewPane(props: FilePreviewPaneProps) {
     return <div data-testid="file-preview-pane-missing" className="h-full w-full" />;
   }
   return (
-    <FilePreviewPaneBody previewId={props.previewId} path={props.path} controller={controller} visible={visible} />
+    <FilePreviewPaneBody
+      previewId={props.previewId}
+      path={props.path}
+      isRemote={Boolean(props.remote)}
+      controller={controller}
+      visible={visible}
+    />
   );
 }
 
 function FilePreviewPaneBody({
   previewId,
   path,
+  isRemote,
   controller,
   visible,
 }: {
   previewId: string;
   path: string;
+  isRemote: boolean;
   controller: FilePreviewController;
   visible: boolean;
 }) {
@@ -101,6 +120,8 @@ function FilePreviewPaneBody({
   const openWithMenuRef = useRef<HTMLDivElement | null>(null);
   const hiddenWhileReadyRef = useRef(false);
   const paneRef = useRef<HTMLDivElement | null>(null);
+  const contextMenuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => contextMenuAbortRef.current?.abort(), []);
 
   useEffect(() => {
     setHasDiskChange(false);
@@ -258,6 +279,49 @@ function FilePreviewPaneBody({
     }
   }, []);
 
+  const isMarkdownReady = state.status === "ready" && state.payload.kind === "markdown";
+
+  const openFilePreviewMenu = useCallback((position: NativeMenuPoint) => {
+    contextMenuAbortRef.current?.abort();
+    const controllerAbort = new AbortController();
+    contextMenuAbortRef.current = controllerAbort;
+    const items: NativeMenuEntry[] = [
+      { kind: "item", id: "copy-path", label: "Copy File Path" },
+      ...(!isRemote ? [{ kind: "item" as const, id: "reveal", label: revealFileLabel(), icon: "reveal" }] : []),
+      { kind: "item", id: "open-external", label: "Open Externally" },
+      { kind: "separator" },
+      { kind: "item", id: "reload", label: "Reload", icon: "refresh" },
+      ...(isMarkdownReady ? [{ kind: "item" as const, id: "export-pdf", label: "Export PDF" }] : []),
+    ];
+    void openContextMenu(
+      "cmd_native_popup_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "copy-path") {
+          void copyTextToClipboard(filePath).then(
+            (ok) => {
+              if (ok) toast.success("Path copied to clipboard");
+              else toast.error("Failed to copy to clipboard");
+            },
+            () => toast.error("Failed to copy to clipboard"),
+          );
+        } else if (id === "reveal") {
+          void revealPath(filePath).catch((error) => {
+            toast.error(extractIpcErrorMessage(error, "Could not reveal file."));
+          });
+        } else if (id === "open-external") {
+          void handleOpenDefault();
+        } else if (id === "reload") {
+          void controller.reload();
+        } else if (id === "export-pdf") {
+          void handleExportPdf();
+        }
+      },
+      { signal: controllerAbort.signal, ariaLabel: "File preview actions" },
+    ).catch(() => undefined);
+  }, [controller, filePath, handleExportPdf, handleOpenDefault, isMarkdownReady, isRemote]);
+
   // Every hook above runs on every render: the closed state returns only here,
   // so a closed <-> loading transition never changes the hook order.
   if (state.status === "closed") {
@@ -278,7 +342,20 @@ function FilePreviewPaneBody({
 
   return (
     <div ref={paneRef} data-testid="file-preview-pane" data-preview-id={previewId} className="flex h-full min-h-0 w-full flex-col bg-background">
-      <div className="flex h-8 shrink-0 items-center justify-between border-b border-border px-2">
+      <div
+        className="flex h-8 shrink-0 items-center justify-between border-b border-border px-2"
+        onKeyDown={(event) => {
+          if (menuRef.current?.contains(event.target as Node)) return;
+          handleContextMenuKeyDown(event, openFilePreviewMenu);
+        }}
+        onContextMenu={(event) => {
+          if (event.defaultPrevented) return;
+          if (menuRef.current?.contains(event.target as Node)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          openFilePreviewMenu({ x: event.clientX, y: event.clientY });
+        }}
+      >
         <span
           data-testid="file-preview-path"
           title={filePath}
@@ -414,7 +491,47 @@ function FilePreviewPaneBody({
       {state.status === "ready" && state.refreshFailure && (
         <p role="alert" className="selectable px-3 py-2 text-[12px] text-foreground">{state.refreshFailure.message}</p>
       )}
-      <div className="min-h-0 flex-1 overflow-hidden">
+      <div
+        className="min-h-0 flex-1 overflow-hidden"
+        onKeyDown={(event) => {
+          const targetEl =
+            event.target instanceof Element
+              ? event.target
+              : event.target instanceof Node
+                ? event.target.parentElement
+                : null;
+          if (
+            targetEl?.closest(
+              'input, textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+            )
+          ) {
+            return;
+          }
+          handleContextMenuKeyDown(event, openFilePreviewMenu);
+        }}
+        onContextMenu={(event) => {
+          if (event.defaultPrevented) return;
+          const targetEl =
+            event.target instanceof Element
+              ? event.target
+              : event.target instanceof Node
+                ? event.target.parentElement
+                : null;
+          if (
+            targetEl?.closest(
+              'input, textarea, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+            )
+          ) {
+            return;
+          }
+          if (hasSelectionAtPoint(targetEl, event.clientX, event.clientY, event.currentTarget)) {
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          openFilePreviewMenu({ x: event.clientX, y: event.clientY });
+        }}
+      >
         {state.status === "failed" ? (
           <div data-testid="file-preview-failure" data-reason={state.failure.reason ?? "unknown"} className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
             <p className="text-[13px] font-semibold text-foreground">{failureHeadline(state.failure.reason)}</p>

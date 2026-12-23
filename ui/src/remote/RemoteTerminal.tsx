@@ -32,6 +32,8 @@ import {
   stripTerminalControlSequences,
 } from "./remoteTerminalFrames";
 import { useTerminalSettings } from "../lib/terminalSettings";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { isTauriRuntime } from "../lib/tauri";
 import { composeJamoRuns, isUncomposedJamoRun } from "./hangulComposition";
 import { haptic } from "./haptics";
@@ -945,6 +947,8 @@ export function RemoteTerminal({
   const machineTransport = isAccountSession === true && createWebSocket !== undefined;
   const wheelRemainderRowsRef = useRef(0);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const cellMeasureRef = useRef<HTMLSpanElement>(null);
   const inputSinkRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
@@ -3467,6 +3471,72 @@ export function RemoteTerminal({
         // Suppress the native/compatibility mouse focus transfer to the grid.
         // Touch focus belongs exclusively to the completed tap handler.
         onMouseDown={(event) => event.preventDefault()}
+        onContextMenu={(event) => {
+          if (outcomeVisible || (event.target instanceof Element && event.target.closest("button, a, input, textarea"))) {
+            return;
+          }
+          const nativePointerType = (event.nativeEvent as { pointerType?: string }).pointerType;
+          if (activePointerTypeRef.current === "touch" || nativePointerType === "touch") {
+            event.preventDefault();
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          let selectedText = "";
+          let fromGridSelection = false;
+          if (selection !== null && grid) {
+            selectedText = extractSelectionText(
+              grid.lines.map((line) => line.runs.map((run) => run.text).join("")),
+              normalizeSelectionRange(selection),
+            );
+            fromGridSelection = selectedText.length > 0;
+          }
+          if (!selectedText) {
+            const domSelection = window.getSelection?.();
+            const surface = surfaceRef.current;
+            if (
+              domSelection &&
+              !domSelection.isCollapsed &&
+              domSelection.rangeCount > 0 &&
+              surface &&
+              surface.contains(domSelection.getRangeAt(0).commonAncestorContainer)
+            ) {
+              selectedText = domSelection.toString();
+            }
+          }
+          const hasSelection = selectedText.length > 0;
+          const items: NativeMenuEntry[] = [
+            ...(hasSelection ? [{ kind: "item" as const, id: "copy-selection", label: "Copy" }] : []),
+            { kind: "item", id: "copy-screen", label: "Copy Screen", enabled: Boolean(grid) },
+            { kind: "item", id: "paste", label: "Paste" },
+            ...(userFontSize !== null
+              ? [{ kind: "separator" as const }, { kind: "item" as const, id: "reset-font", label: "Reset Text Size" }]
+              : []),
+          ];
+          menuAbortRef.current?.abort();
+          const controller = new AbortController();
+          menuAbortRef.current = controller;
+          void openContextMenu(
+            "cmd_native_terminal_context_menu",
+            items,
+            { x: event.clientX, y: event.clientY },
+            (id) => {
+              if (id === "copy-selection" && hasSelection) {
+                void copyTextToClipboard(selectedText);
+                if (fromGridSelection) setSelection(null);
+              } else if (id === "copy-screen") {
+                copyScreen();
+              } else if (id === "paste") {
+                void navigator.clipboard?.readText?.().then((text) => {
+                  if (text) pasteText(text);
+                }).catch(() => undefined);
+              } else if (id === "reset-font") {
+                setUserFontSize(null);
+              }
+            },
+            { signal: controller.signal, ariaLabel: "Terminal actions" },
+          ).catch(() => undefined);
+        }}
         onWheel={handleWheel}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}

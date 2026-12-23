@@ -11,11 +11,12 @@ import { Bot, CircleAlert, EyeOff, Globe, GripVertical, Minus, PanelRight, X } f
 import { useEffect, useId, useRef } from "react";
 import { toast } from "sonner";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
-import { openNativePopupMenu } from "../../../lib/nativeMenu";
-import { requestBrowserAgentAction, useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
+import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../../lib/contextMenu";
+import { useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
 
 import { browserStore, type BrowserStore, type BrowserStoreTab } from "../../../state/browserStore";
-import { activateMahoTab, addTabToFavorites, displayUrl, mahoDragId, moveTabToPinned, moveTabToToday, suspendMahoTab, tabErrorText, worktreeTagLabel } from "./mahoBrowserTabActions";
+import { activateMahoTab, displayUrl, mahoDragId, suspendMahoTab, tabErrorText, worktreeTagLabel } from "./mahoBrowserTabActions";
+import { openMahoTabContextMenu } from "./mahoTabContextMenu";
 
 export type MahoBrowserTabRowProps = {
   tab: BrowserStoreTab;
@@ -51,6 +52,21 @@ export function MahoBrowserTabRow({
   const errorTextId = useId();
   const attachment = useBrowserAgentAttachment(tab.browserId);
 
+  const openTabMenu = (position: NativeMenuPoint) => {
+    menuAbort.current?.abort();
+    const controller = new AbortController();
+    menuAbort.current = controller;
+    void openMahoTabContextMenu({
+      tab,
+      store,
+      position,
+      signal: controller.signal,
+      attachment,
+      onOpenBesideTerminal,
+      onClose,
+    }).catch(() => toast.error("Could not open tab menu"));
+  };
+
   return (
     <div
       ref={setNodeRef}
@@ -61,37 +77,12 @@ export function MahoBrowserTabRow({
       data-error={tab.hydrationError ?? undefined}
       data-beside={onOpenBesideTerminal ? "true" : undefined}
       onKeyDown={(event) => {
-        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-          event.preventDefault();
-          const rect = event.currentTarget.getBoundingClientRect();
-          event.currentTarget.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: rect.left, clientY: rect.bottom }));
-        }
+        handleContextMenuKeyDown(event, openTabMenu);
       }}
       onContextMenu={(event) => {
         event.preventDefault();
-        menuAbort.current?.abort();
-        const controller = new AbortController();
-        menuAbort.current = controller;
-        void openNativePopupMenu("cmd_native_sidebar_context_menu", [
-          { kind: "item", id: "pin", label: tab.section === "pinned" ? "Unpin to Today" : "Pin tab" },
-          { kind: "item", id: "favorite", label: "Add to Favorites" },
-          { kind: "separator" },
-          attachment
-            ? { kind: "item", id: "agent-detach", label: `Detach ${attachment.label}` }
-            : { kind: "item", id: "agent-attach", label: "Attach agent to this tab…" },
-          { kind: "item", id: "agent-ask-selection", label: "Ask agent about selection" },
-          { kind: "separator" },
-          { kind: "item", id: "close", label: "Close tab" },
-        ], { x: event.clientX, y: event.clientY }, (id) => {
-          if (id === "pin") {
-            if (tab.section === "pinned") moveTabToToday(store, tab.browserId);
-            else moveTabToPinned(store, tab.browserId);
-          } else if (id === "favorite") addTabToFavorites(store, tab.browserId);
-          else if (id === "agent-attach") requestBrowserAgentAction({ browserId: tab.browserId, action: "attach" });
-          else if (id === "agent-detach") requestBrowserAgentAction({ browserId: tab.browserId, action: "detach" });
-          else if (id === "agent-ask-selection") requestBrowserAgentAction({ browserId: tab.browserId, action: "ask-selection" });
-          else if (id === "close") onClose?.(tab.browserId);
-        }, controller.signal).catch(() => toast.error("Could not open tab menu"));
+        event.stopPropagation();
+        openTabMenu({ x: event.clientX, y: event.clientY });
       }}
       style={{ transform: CSS.Transform.toString(transform), transition }}
     >

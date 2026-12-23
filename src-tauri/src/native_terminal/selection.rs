@@ -780,6 +780,26 @@ pub fn clear_selection(handle: NonNull<GhosttyTerminalImpl>) -> Result<(), Nativ
     NativeTerminalError::from_c_result(result, "ghostty_terminal_set(ClearSelection)")
 }
 
+/// Whether the terminal currently holds any active selection, regardless of whether it is
+/// currently scrolled inside the visible viewport.
+pub fn has_selection(handle: NonNull<GhosttyTerminalImpl>) -> Result<bool, NativeTerminalError> {
+    let mut selection = GhosttySelection::default();
+    // SAFETY: Category: Foreign Selection Query.
+    // Invariant: output points to initialized writable GhosttySelection stack storage.
+    let result = unsafe {
+        ghostty_terminal_get(
+            handle.as_ptr(),
+            GHOSTTY_TERMINAL_DATA_SELECTION,
+            &mut selection as *mut GhosttySelection as *mut c_void,
+        )
+    };
+    if result == GHOSTTY_NO_VALUE {
+        return Ok(false);
+    }
+    NativeTerminalError::from_c_result(result, "ghostty_terminal_get(Selection)")?;
+    Ok(true)
+}
+
 pub fn selection_range(
     handle: NonNull<GhosttyTerminalImpl>,
 ) -> Result<Option<(u16, u16, u16, u16)>, NativeTerminalError> {
@@ -907,10 +927,9 @@ pub fn apply_mouse_gesture(
         ));
     }
 
-    if event.action == MouseAction::Press
-        && event.button.is_some()
-        && event.button != Some(MouseButton::Left)
-    {
+    // Non-left buttons (right-click context menu, middle-click) never start, extend, or clear a
+    // left-button selection gesture.
+    if event.button.is_some() && event.button != Some(MouseButton::Left) {
         return Ok(());
     }
 
@@ -1208,6 +1227,7 @@ pub fn apply_mouse_gesture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_terminal::engine::TerminalEngine;
     use crate::native_terminal::{MousePosition, NativeTerminal};
 
     #[test]
@@ -1232,5 +1252,33 @@ mod tests {
                 "mouse gesture requires authoritative renderer size".to_string()
             )
         );
+    }
+
+    #[test]
+    fn non_left_mouse_gestures_preserve_existing_selection() {
+        let mut terminal = NativeTerminal::new(80, 24).expect("create native terminal");
+        terminal.feed(b"hello world").expect("feed text");
+        terminal.select_all().expect("select all");
+        assert!(terminal.has_selection().expect("has selection"));
+        let before = terminal.selection_text().expect("selection text");
+        assert!(before.as_deref().is_some_and(|s| s.contains("hello world")));
+
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            for action in [MouseAction::Press, MouseAction::Motion, MouseAction::Release] {
+                let event = MouseEvent {
+                    action,
+                    button: Some(button),
+                    position: MousePosition { x: 12.0, y: 12.0 },
+                    modifiers: Default::default(),
+                    size: None,
+                    timestamp_ns: None,
+                };
+                terminal
+                    .handle_mouse_gesture(&event)
+                    .expect("non-left gesture must be ignored without clearing selection");
+            }
+        }
+        assert!(terminal.has_selection().expect("selection stays active"));
+        assert_eq!(terminal.selection_text().expect("selection text"), before);
     }
 }

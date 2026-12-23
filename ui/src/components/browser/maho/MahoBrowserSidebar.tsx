@@ -168,6 +168,7 @@ export function MahoBrowserSidebar({
               activeBrowserId={selectedBrowserId}
               onActivateTab={onActivateTab}
               onOpenBesideTerminal={onOpenBesideTerminal}
+              onSessionClosed={onSessionClosed}
             />
             <MahoSpaceHeader store={store} space={space} />
             {agentSection ? <div className="maho-sidebar__agents">{agentSection}</div> : null}

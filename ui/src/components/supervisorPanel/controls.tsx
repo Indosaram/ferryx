@@ -1,9 +1,10 @@
 // Behaviour every supervisor surface shares: menus that close on outside press and Escape, the
 // grace window before an answer or a stop is sent, the pause and setup calls, and the one-line
 // feedback that says what an action did.
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 
 import { cn } from '../../lib/cn';
+import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from '../../lib/contextMenu';
 import { useOverlayHistory } from '../../remote/home/usePhoneNavigation';
 import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import { stoppedNotice, SUPERVISOR_COPY } from './copy';
@@ -38,7 +39,34 @@ export interface MenuItem {
   readonly icon?: ReactNode;
   readonly onSelect: () => void;
   readonly disabled?: boolean;
+  readonly destructive?: boolean;
   readonly testId?: string;
+}
+
+/** Opens a `MenuItem[]` list through the unified context menu adapter (native on desktop, clamped DOM on web). */
+export function openSupervisorMenuItems(
+  items: readonly MenuItem[],
+  position: NativeMenuPoint,
+  ariaLabel: string,
+  signal?: AbortSignal,
+): Promise<() => void> {
+  const entries: NativeMenuEntry[] = items.map((item, index) => ({
+    kind: 'item',
+    id: String(index),
+    label: item.label,
+    enabled: !item.disabled,
+    ...(item.destructive ? { destructive: true } : {}),
+  }));
+  return openContextMenu(
+    'cmd_native_popup_menu',
+    entries,
+    position,
+    (id) => {
+      const idx = Number.parseInt(id, 10);
+      if (Number.isFinite(idx)) items[idx]?.onSelect();
+    },
+    { signal, ariaLabel },
+  );
 }
 
 /**
@@ -61,12 +89,34 @@ export function OverflowMenu({
   triggerTestId?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const ref = useDismissableMenu<HTMLDivElement>(open, () => setOpen(false));
-  useOverlayHistory(open && touch === true, () => setOpen(false));
+  const [openUpward, setOpenUpward] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const ref = useDismissableMenu<HTMLDivElement>(open, close);
+  useOverlayHistory(open && touch === true, close);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect || typeof window === 'undefined') {
+      setOpenUpward(false);
+      return;
+    }
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const estimatedHeight = items.length * (touch ? 44 : 32) + 16;
+    setOpenUpward(spaceBelow < estimatedHeight && rect.top > spaceBelow);
+  }, [open, items.length, touch]);
+
+  useEffect(() => {
+    if (!open) return;
+    menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
+  }, [open]);
   if (items.length === 0) return null;
   return (
     <div ref={ref} className="relative shrink-0">
       <button
+        ref={triggerRef}
         type="button"
         aria-label={label}
         aria-haspopup="menu"
@@ -82,10 +132,35 @@ export function OverflowMenu({
       </button>
       {open ? (
         <div
+          ref={menuRef}
           role="menu"
           aria-label={label}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              setOpen(false);
+              triggerRef.current?.focus();
+              return;
+            }
+            const menuItems = Array.from(
+              menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+            );
+            if (menuItems.length === 0) return;
+            const current = menuItems.indexOf(document.activeElement as HTMLButtonElement);
+            let next = -1;
+            if (event.key === 'ArrowDown') next = current < 0 ? 0 : (current + 1) % menuItems.length;
+            else if (event.key === 'ArrowUp') next = current < 0 ? menuItems.length - 1 : (current - 1 + menuItems.length) % menuItems.length;
+            else if (event.key === 'Home') next = 0;
+            else if (event.key === 'End') next = menuItems.length - 1;
+            if (next >= 0) {
+              event.preventDefault();
+              menuItems[next]?.focus();
+            }
+          }}
           className={cn(
-            'absolute right-0 top-full z-30 mt-1 overflow-hidden border p-1 shadow-elevation-4',
+            'absolute right-0 z-30 overflow-hidden border p-1 shadow-elevation-4',
+            openUpward ? 'bottom-full mb-1' : 'top-full mt-1',
             touch
               ? 'min-w-[250px] rounded-xl border-chat-border bg-chat-surface-raised [&_svg]:text-chat-foreground-secondary'
               : 'min-w-[180px] rounded-lg border-border bg-popover',
@@ -255,13 +330,16 @@ export function StopControl({
   onStop,
   feedback,
   touch,
+  grace: externalGrace,
 }: {
   title: string;
   onStop: () => Promise<PanelActionResult>;
   feedback?: ActionFeedback;
   touch?: boolean;
+  grace?: ReturnType<typeof useGraceAction<true>>;
 }) {
-  const grace = useGraceAction<true>();
+  const internalGrace = useGraceAction<true>();
+  const grace = externalGrace ?? internalGrace;
   const size = touch ? 'min-h-11 px-3.5 text-sm' : 'h-7 px-3 text-xs';
   if (grace.queued) {
     return (

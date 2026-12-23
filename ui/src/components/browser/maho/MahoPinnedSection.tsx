@@ -8,7 +8,8 @@
 import { useDndContext, useDroppable } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { FolderOpen, FolderPlus, Folder as FolderIcon, Palette, Trash2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuPoint } from "../../../lib/contextMenu";
 
 import {
   browserStore,
@@ -154,6 +155,8 @@ function FolderRow({
 }) {
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(folder.name);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "pinned", folderId: folder.id }) });
 
   const commitName = () => {
@@ -161,9 +164,47 @@ function FolderRow({
     setRenaming(false);
   };
 
+  const openFolderMenu = (position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      [
+        { kind: "item", id: "toggle", label: collapsed ? "Expand Folder" : "Collapse Folder" },
+        { kind: "item", id: "rename", label: "Rename Folder" },
+        { kind: "separator" },
+        { kind: "item", id: "delete", label: "Delete Folder", destructive: true },
+      ],
+      position,
+      (id) => {
+        if (id === "toggle") onToggleCollapsed(folder.id);
+        else if (id === "rename") {
+          setDraftName(folder.name);
+          setRenaming(true);
+        } else if (id === "delete") {
+          store.deleteFolder(folder.id);
+        }
+      },
+      { signal: controller.signal, ariaLabel: `Folder actions for ${folder.name}` },
+    ).catch(() => undefined);
+  };
+
   return (
     <div ref={setNodeRef} className="maho-folder" data-over={isOver ? "true" : undefined} data-folder-id={folder.id}>
-      <div className="maho-row maho-folder__row">
+      <div
+        className="maho-row maho-folder__row"
+        onKeyDown={(event) => {
+          if (renaming) return;
+          handleContextMenuKeyDown(event, openFolderMenu);
+        }}
+        onContextMenu={(event) => {
+          if (renaming) return;
+          event.preventDefault();
+          event.stopPropagation();
+          openFolderMenu({ x: event.clientX, y: event.clientY });
+        }}
+      >
         <button
           type="button"
           className="maho-folder__toggle"

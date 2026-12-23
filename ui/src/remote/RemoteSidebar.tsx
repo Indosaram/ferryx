@@ -3,7 +3,7 @@
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, SquarePen, Terminal } from "lucide-react";
-import { Fragment, useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
 import { SIDEBAR_EMPTY_TEXT } from "../components/sidebar/sidebarLabels";
@@ -13,7 +13,9 @@ import { SidebarFilter } from "../components/sidebar/SidebarFilter";
 import { SidebarView } from "../components/sidebar/SidebarView";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/SidebarWorktreeRow";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
+import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
 import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
@@ -844,6 +846,8 @@ function PhoneThreadList({ sections, sidebar, query }: {
 function MachineSection({ section, sidebar, first, heading, sharedQuery }: SectionProps) {
   const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
   const [ownQuery, setQuery] = useState("");
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const query = sharedQuery ?? ownQuery;
   const touch = sidebar.density === "touch";
   const model: SidebarModel | null = section.model
@@ -932,6 +936,35 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
                   : {})}
                 hoverDetail={node.stale ? "Out of date: reconnect to open this worktree." : node.path}
                 onSelect={() => { if (locked || node.stale) return; select(project, node); }}
+                onContextMenu={
+                  touch
+                    ? undefined
+                    : (event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        menuAbortRef.current?.abort();
+                        const controller = new AbortController();
+                        menuAbortRef.current = controller;
+                        const items: NativeMenuEntry[] = [
+                          { kind: "item", id: "open", label: "Open Worktree", enabled: !locked && !node.stale },
+                          { kind: "item", id: "copy-path", label: "Copy Path" },
+                          ...(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale
+                            ? [{ kind: "separator" as const }, { kind: "item" as const, id: "delete", label: "Delete Worktree", enabled: !locked, destructive: true }]
+                            : []),
+                        ];
+                        void openContextMenu(
+                          "cmd_native_sidebar_context_menu",
+                          items,
+                          { x: event.clientX, y: event.clientY },
+                          (id) => {
+                            if (id === "open" && !locked && !node.stale) select(project, node);
+                            else if (id === "copy-path") void copyTextToClipboard(node.path);
+                            else if (id === "delete" && !locked) sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node });
+                          },
+                          { signal: controller.signal, ariaLabel: `Worktree actions for ${node.label}` },
+                        ).catch(() => undefined);
+                      }
+                }
               />
             </div>
           )}

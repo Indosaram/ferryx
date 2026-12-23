@@ -1,7 +1,8 @@
 import { toast } from "sonner";
 
 import { isExternalWorktreePromptMuted, setExternalWorktreePromptMuted } from "../lib/externalWorktrees";
-import { openNativePopupMenu, type NativeMenuEntry } from "../lib/nativeMenu";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { revealPath, type RegisteredProject } from "../lib/tauri";
 import { fileManagerActionLabel } from "./WorktreeList";
 
@@ -41,9 +42,9 @@ export function openProjectMenu(
     },
     { kind: "item", id: "copy-path", label: "Copy Project Path" },
     { kind: "separator" },
-    { kind: "item", id: "remove", label: "Remove Project", enabled: Boolean(actions.onRemoveProject), icon: "trash" },
+    { kind: "item", id: "remove", label: "Remove Project", enabled: Boolean(actions.onRemoveProject), icon: "trash", destructive: true },
   ];
-  void openNativePopupMenu(
+  void openContextMenu(
     "cmd_native_sidebar_context_menu",
     items,
     position,
@@ -57,16 +58,12 @@ export function openProjectMenu(
           toast.error(`Failed to reveal path: ${err instanceof Error ? err.message : String(err)}`);
         });
       } else if (id === "copy-path") {
-        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-          navigator.clipboard
-            .writeText(project.repoRoot)
-            .then(() => toast.success("Path copied to clipboard"))
-            .catch(() => toast.error("Failed to copy to clipboard"));
-        } else {
-          toast.error("Clipboard API unavailable");
-        }
+        void copyTextToClipboard(project.repoRoot).then((ok) => {
+          if (ok) toast.success("Path copied to clipboard");
+          else toast.error("Failed to copy to clipboard");
+        });
       } else if (id === "remove") actions.onRemoveProject?.();
     },
-    signal,
+    { signal, ariaLabel: `Project actions for ${project.workspaceId}` },
   ).catch((error: unknown) => console.warn("Could not open native project menu", error));
 }

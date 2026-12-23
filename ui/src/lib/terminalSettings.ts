@@ -10,6 +10,8 @@ import {
   type TerminalThemeColors,
 } from "./tauri";
 
+export type TerminalRightClickAction = "context-menu" | "paste" | "copy-or-paste";
+
 export type TerminalSettings = {
   fontFamily: string | null;
   macosOptionAsAlt: boolean | null;
@@ -18,6 +20,7 @@ export type TerminalSettings = {
   /** Local override for idle scrollback compression; `null` follows Ghostty (default on). */
   scrollbackCompression: boolean | null;
   shell: string | null;
+  rightClickAction: TerminalRightClickAction;
 };
 
 export type TerminalSettingSource = "local" | "ghostty" | "fallback";
@@ -46,6 +49,7 @@ export const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   scrollback: 50_000,
   scrollbackCompression: null,
   shell: null,
+  rightClickAction: "context-menu",
 };
 
 const TERMINAL_SETTINGS_EVENT = "orca:terminal-settings";
@@ -313,6 +317,13 @@ export function useTerminalSettings(remote?: RemotePreferenceTarget) {
   return { settings, localSettings, nativePreferences, updateSettings, refreshNativePreferences };
 }
 
+function normalizeRightClickAction(value: unknown): TerminalRightClickAction {
+  if (value === "paste" || value === "copy-or-paste" || value === "context-menu") {
+    return value;
+  }
+  return DEFAULT_TERMINAL_SETTINGS.rightClickAction;
+}
+
 function normalizeTerminalSettings(settings: Partial<TerminalSettings>): TerminalSettings {
   return {
     fontFamily: normalizeOptionalFontFamily(settings.fontFamily),
@@ -323,6 +334,7 @@ function normalizeTerminalSettings(settings: Partial<TerminalSettings>): Termina
     scrollback: clampInteger(settings.scrollback, DEFAULT_TERMINAL_SETTINGS.scrollback, SCROLLBACK_MIN, SCROLLBACK_MAX),
     scrollbackCompression: typeof settings.scrollbackCompression === "boolean" ? settings.scrollbackCompression : null,
     shell: normalizeOptionalString(settings.shell),
+    rightClickAction: normalizeRightClickAction(settings.rightClickAction),
   };
 }
 

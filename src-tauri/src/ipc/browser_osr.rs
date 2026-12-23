@@ -15,6 +15,8 @@ use serde::Deserialize;
 pub const BROWSER_OSR_CURSOR_EVENT: &str = "browser_osr_cursor";
 /// `{ browserId, x, y, width, height }`: where an off-screen tab's text caret is, in page pixels.
 pub const BROWSER_OSR_CARET_EVENT: &str = "browser_osr_caret";
+/// `{ browserId, requestId, x, y, items }`: an off-screen page requested a context menu.
+pub const BROWSER_OSR_CONTEXT_MENU_EVENT: &str = "browser_osr_context_menu";
 
 /// One input event from the pane, tagged by `kind`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -57,6 +59,11 @@ pub enum OffscreenInput {
     },
     Focus {
         focused: bool,
+    },
+    ContextMenuSelect {
+        request_id: u64,
+        #[serde(default)]
+        command_id: Option<i32>,
     },
 }
 
@@ -181,6 +188,14 @@ impl OffscreenInput {
                 },
             },
             Self::Focus { focused } => Command::OsrFocus { tab, focused },
+            Self::ContextMenuSelect {
+                request_id,
+                command_id,
+            } => Command::OsrContextMenuSelect {
+                tab,
+                request_id,
+                command_id,
+            },
         }
     }
 }
@@ -275,6 +290,39 @@ mod tests {
             Command::OsrFocus {
                 tab: "t".into(),
                 focused: true
+            }
+        );
+        let select = parse(serde_json::json!({
+            "kind": "contextMenuSelect", "requestId": 7, "commandId": 110
+        }));
+        assert_eq!(
+            select.command("t".into()),
+            Command::OsrContextMenuSelect {
+                tab: "t".into(),
+                request_id: 7,
+                command_id: Some(110),
+            }
+        );
+        let cancel_menu = parse(serde_json::json!({
+            "kind": "contextMenuSelect", "requestId": 8
+        }));
+        assert_eq!(
+            cancel_menu.command("t".into()),
+            Command::OsrContextMenuSelect {
+                tab: "t".into(),
+                request_id: 8,
+                command_id: None,
+            }
+        );
+        let null_cancel = parse(serde_json::json!({
+            "kind": "contextMenuSelect", "requestId": 9, "commandId": null
+        }));
+        assert_eq!(
+            null_cancel.command("t".into()),
+            Command::OsrContextMenuSelect {
+                tab: "t".into(),
+                request_id: 9,
+                command_id: None,
             }
         );
     }

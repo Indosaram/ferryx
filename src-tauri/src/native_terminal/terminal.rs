@@ -29,9 +29,9 @@ use super::render_pass::capture_render_snapshot;
 use super::search::{search_grid, search_with_ghostty};
 use super::selection;
 use super::selection::{
-    apply_mouse_gesture, clear_selection, create_selection_gesture, line_text_at, line_wrap_at,
-    reset_selection_gesture, select_all, select_line_at, select_word_at, selection_range,
-    selection_text,
+    apply_mouse_gesture, clear_selection, create_selection_gesture, has_selection, line_text_at,
+    line_wrap_at, reset_selection_gesture, select_all, select_line_at, select_word_at,
+    selection_range, selection_text,
 };
 use super::snapshot::RenderSnapshot;
 use super::sys::ffi::{
@@ -846,6 +846,10 @@ impl TerminalEngine for NativeTerminal {
 
     fn clear_selection(&mut self) -> Result<(), NativeTerminalError> {
         clear_selection(self.handle)
+    }
+
+    fn has_selection(&self) -> Result<bool, NativeTerminalError> {
+        has_selection(self.handle)
     }
 
     fn selection_range(&self) -> Result<Option<(u16, u16, u16, u16)>, NativeTerminalError> {

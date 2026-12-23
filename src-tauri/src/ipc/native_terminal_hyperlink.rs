@@ -1,6 +1,42 @@
 use crate::ipc::IpcError;
 use crate::native_terminal::surface_host::NativeTerminalSurfaceHostState;
+use crate::native_terminal::TerminalEngine;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTerminalContextProbeReceipt {
+    pub has_selection: bool,
+    pub mouse_tracking_enabled: bool,
+    pub hyperlink: Option<String>,
+}
+
+#[tauri::command]
+pub async fn cmd_native_terminal_context_probe(
+    state: tauri::State<'_, NativeTerminalSurfaceHostState>,
+    session_id: String,
+    col: Option<u16>,
+    row: Option<u16>,
+) -> Result<NativeTerminalContextProbeReceipt, IpcError> {
+    let (has_selection, mouse_tracking_enabled, hyperlink) = state
+        .inner()
+        .with_session_terminal(&session_id, |t| {
+            let has_selection = t.has_selection()?;
+            let mouse_tracking_enabled = t.mouse_tracking_enabled()?;
+            let hyperlink = match (col, row) {
+                (Some(c), Some(r)) => t.hyperlink_uri_at(c, r).ok().flatten(),
+                _ => None,
+            };
+            Ok((has_selection, mouse_tracking_enabled, hyperlink))
+        })
+        .map_err(|e| IpcError::internal(e.to_string()))?;
+    Ok(NativeTerminalContextProbeReceipt {
+        has_selection,
+        mouse_tracking_enabled,
+        hyperlink: hyperlink.map(|uri| normalize_local_file_uri(&uri, local_host_names())),
+    })
+}
 
 #[tauri::command]
 pub async fn cmd_native_terminal_hyperlink_at(

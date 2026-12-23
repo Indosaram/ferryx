@@ -119,6 +119,20 @@ pub async fn cmd_native_terminal_line_at() -> Result<(), IpcError> {
     Err(IpcError::native_terminal_unsupported())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTerminalContextProbeReceipt {
+    pub has_selection: bool,
+    pub mouse_tracking_enabled: bool,
+    pub hyperlink: Option<String>,
+}
+
+#[tauri::command]
+pub async fn cmd_native_terminal_context_probe(
+) -> Result<NativeTerminalContextProbeReceipt, IpcError> {
+    Err(IpcError::native_terminal_unsupported())
+}
+
 #[tauri::command]
 pub async fn cmd_native_terminal_hyperlink_at() -> Result<Option<String>, IpcError> {
     Err(IpcError::native_terminal_unsupported())
@@ -165,6 +179,7 @@ mod tests {
             cmd_native_terminal_paste().await,
             cmd_native_terminal_mouse().await,
             cmd_native_terminal_search().await,
+            cmd_native_terminal_context_probe().await.map(|_| ()),
             cmd_native_terminal_hyperlink_at().await.map(|_| ()),
             cmd_native_terminal_clipboard_content().await.map(|_| ()),
         ];
