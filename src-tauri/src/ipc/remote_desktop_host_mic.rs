@@ -12,6 +12,7 @@
 use crate::daemon::protocol::RdHostMicState;
 use ferryx_rd_host::virtual_mic::MicInstallError;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 /// Where the packaging step puts the driver, relative to the app's resource directory.
 #[cfg(any(target_os = "macos", test))]
@@ -132,6 +133,7 @@ pub fn run(action: MicDriverAction, resource_dir: &Path) -> Result<(), MicInstal
         ),
         MicDriverAction::Uninstall => None,
     };
+    let _change = claim_driver_change()?;
     // The default input is the owner's preference, so it is kept here rather than by the
     // privileged step.
     ferryx_rd_host::virtual_mic_default::keeping_default_input(
@@ -141,10 +143,35 @@ pub fn run(action: MicDriverAction, resource_dir: &Path) -> Result<(), MicInstal
     )
 }
 
+/// Held while a driver change runs; host settings forget theirs when they are closed.
+static DRIVER_CHANGE: Mutex<()> = Mutex::new(());
+
+fn claim_driver_change() -> Result<MutexGuard<'static, ()>, MicInstallError> {
+    match DRIVER_CHANGE.try_lock() {
+        Ok(claim) => Ok(claim),
+        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(MicInstallError::Failed(
+            "another install, update or uninstall is still running".into(),
+        )),
+    }
+}
+
 /// Remembers across an uninstall that the owner's default input was the virtual microphone.
 fn chosen_input_marker() -> Option<PathBuf> {
     crate::worktree::naming::data_dir_with_env(|name| std::env::var_os(name))
         .map(|data| data.join("rd-mic-default-input"))
+}
+
+#[cfg(test)]
+mod driver_change_tests {
+    #[test]
+    fn rd_mic_installer_refuses_a_second_driver_change_while_one_runs() {
+        let first = super::claim_driver_change().expect("nothing runs");
+        let second = super::claim_driver_change().expect_err("the first still runs");
+        assert_eq!(second.code(), "MIC_INSTALL_FAILED");
+        drop(first);
+        super::claim_driver_change().expect("the first ended");
+    }
 }
 
 #[cfg(target_os = "windows")]

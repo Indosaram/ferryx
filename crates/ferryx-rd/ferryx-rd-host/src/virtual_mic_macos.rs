@@ -8,7 +8,10 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{atomic::AtomicBool, Arc, Mutex, PoisonError};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, PoisonError,
+};
 use std::time::Duration;
 
 use core_foundation::base::{CFType, CFTypeRef, TCFType};
@@ -206,18 +209,21 @@ const INPUT_NOTIFICATIONS: [u32; 3] = [DEVICES, DEFAULT_INPUT_DEVICE, SERVICE_RE
 
 /// Where the HAL's notification thread delivers. A static, not the listener's client data: a
 /// notification already in flight when the listener is removed must have nothing to dangle.
-static INPUT_CHANGES: Mutex<Option<Sender<AudioChange>>> = Mutex::new(None);
+/// The client data only numbers the subscription, so one abandoned to a hung audio service
+/// cannot deliver to, or remove the listeners of, a later one.
+static INPUT_CHANGES: Mutex<Option<(usize, Sender<AudioChange>)>> = Mutex::new(None);
+static SUBSCRIPTIONS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn input_changed(
     _object: AudioObjectId,
     count: u32,
     addresses: *const PropertyAddress,
-    _client_data: *mut c_void,
+    client_data: *mut c_void,
 ) -> OsStatus {
     // SAFETY: the HAL passes `count` addresses, valid for this call.
     let addresses = unsafe { std::slice::from_raw_parts(addresses, count as usize) };
-    let changes = INPUT_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(changes) = changes.as_ref() {
+    let current = INPUT_CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, changes)) = current.as_ref().filter(|(id, _)| *id == client_data as usize) {
         for address in addresses {
             let change = if address.selector == SERVICE_RESTARTED {
                 AudioChange::ServiceRestarted
@@ -232,24 +238,31 @@ unsafe extern "C" fn input_changed(
 }
 
 /// The HAL's inputs and their notifications, for one driver install at a time.
-pub struct HalInputs(Receiver<AudioChange>);
+pub struct HalInputs {
+    id: usize,
+    changes: Receiver<AudioChange>,
+}
 
 impl HalInputs {
     /// Starts listening; subscribe before whatever restarts the audio service.
     pub fn subscribe() -> Result<Self, OsStatus> {
         let (sender, receiver) = mpsc::channel();
-        *INPUT_CHANGES.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        let id = SUBSCRIPTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        *INPUT_CHANGES.lock().unwrap_or_else(PoisonError::into_inner) = Some((id, sender));
         // Dropping removes whatever was added if a later listener fails.
-        let inputs = Self(receiver);
+        let inputs = Self {
+            id,
+            changes: receiver,
+        };
         for selector in INPUT_NOTIFICATIONS {
             // SAFETY: the address is read during the call, and the listener is a plain
-            // function that uses no client data.
+            // function that never dereferences its client data.
             let status = unsafe {
                 AudioObjectAddPropertyListener(
                     SYSTEM_OBJECT,
                     &global(selector),
                     input_changed,
-                    ptr::null_mut(),
+                    id as *mut c_void,
                 )
             };
             if status != 0 {
@@ -269,14 +282,14 @@ impl Drop for HalInputs {
                     SYSTEM_OBJECT,
                     &global(selector),
                     input_changed,
-                    ptr::null_mut(),
+                    self.id as *mut c_void,
                 );
             }
         }
         INPUT_CHANGES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
+            .take_if(|(id, _)| *id == self.id);
     }
 }
 
@@ -344,7 +357,7 @@ impl AudioInputs for HalInputs {
     }
 
     fn next_change(&self, quiet: Duration) -> Option<AudioChange> {
-        self.0.recv_timeout(quiet).ok()
+        self.changes.recv_timeout(quiet).ok()
     }
 }
 
