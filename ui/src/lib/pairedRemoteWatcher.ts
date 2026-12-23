@@ -74,7 +74,7 @@ const TRANSIENT_RECONNECT_CODES = new Set([
 ]);
 
 const TRANSIENT_MESSAGE_RE =
-  /\b(timed?\s*out|timeout|unavailable|unreachable|connection\s+(refused|reset|closed|lost|aborted)|network|offline|econnrefused|econnreset|broken pipe|eof|socket hang up|reboot|restarting)\b/i;
+  /\b(timed?\s*out|timeout|(host|daemon|remote|service|temporarily)\s+unavailable|unreachable|connection\s+(refused|reset|closed|lost|aborted)|network|offline|econnrefused|econnreset|broken pipe|eof|socket hang up|reboot|restarting)\b/i;
 
 /**
  * Codes proving the remote daemon no longer holds this PTY (for example after a host reboot or
@@ -139,6 +139,8 @@ export type PairedRemoteWatcherOptions = {
   subscribeStatus?: typeof onTerminalRemoteStatus;
   subscribeReachability?: typeof subscribePairedHostReachability;
   getReachability?: typeof getPairedHostReachability;
+  /** Optional subscription invoked when workspace snapshots / project lists change. */
+  subscribeSnapshots?: (listener: () => void) => () => void;
   onHostOnline?: (hostId: string | null) => void;
   retryIntervalMs?: number;
 };
@@ -232,8 +234,26 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
 
   let stopped = false;
   let unlistenStatus: (() => void) | null = null;
+  let statusSubscriptionRequested = false;
   const inFlight = new Map<string, () => void>();
   const lastReachability = new Map<string, ReachabilityState>();
+
+  const ensureStatusSubscription = () => {
+    if (stopped || statusSubscriptionRequested || typeof subscribeStatus !== "function") return;
+    if (!options.listProjects().some(isPairedProject)) return;
+    statusSubscriptionRequested = true;
+    void Promise.resolve(subscribeStatus(handleStatus))
+      .then((unlisten) => {
+        if (stopped) {
+          unlisten?.();
+          return;
+        }
+        unlistenStatus = typeof unlisten === "function" ? unlisten : null;
+      })
+      .catch(() => {
+        statusSubscriptionRequested = false;
+      });
+  };
 
   const seedReachability = () => {
     for (const project of options.listProjects()) {
@@ -430,21 +450,17 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
   };
 
   seedReachability();
+  ensureStatusSubscription();
 
-  if (typeof subscribeStatus === "function") {
-    void Promise.resolve(subscribeStatus(handleStatus))
-      .then((unlisten) => {
-        if (stopped) {
-          unlisten?.();
-          return;
-        }
-        unlistenStatus = typeof unlisten === "function" ? unlisten : null;
-      })
-      .catch(() => undefined);
-  }
+  const unsubscribeSnapshots = options.subscribeSnapshots?.(() => {
+    if (stopped) return;
+    seedReachability();
+    ensureStatusSubscription();
+  });
 
   const unsubscribeReachability = subscribeReachability(() => {
     if (stopped) return;
+    ensureStatusSubscription();
     const seenHosts = new Set<string>();
     for (const project of options.listProjects()) {
       const hostId = pairedProjectHostId(project);
@@ -463,11 +479,13 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
 
   const handleWindowOnline = () => {
     if (stopped) return;
+    ensureStatusSubscription();
     options.onHostOnline?.(null);
     nudgePairedSessions(null);
   };
   const handleWindowFocus = () => {
     if (stopped) return;
+    ensureStatusSubscription();
     nudgePairedSessions(null);
   };
   const eventTarget = typeof window === "undefined" ? null : window;
@@ -475,7 +493,10 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
   eventTarget?.addEventListener("focus", handleWindowFocus);
 
   const retryTimer = retryIntervalMs > 0
-    ? setInterval(() => nudgePairedSessions(null), retryIntervalMs)
+    ? setInterval(() => {
+      ensureStatusSubscription();
+      nudgePairedSessions(null);
+    }, retryIntervalMs)
     : null;
 
   return () => {
@@ -484,6 +505,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (retryTimer !== null) clearInterval(retryTimer);
     eventTarget?.removeEventListener("online", handleWindowOnline);
     eventTarget?.removeEventListener("focus", handleWindowFocus);
+    unsubscribeSnapshots?.();
     unsubscribeReachability();
     unlistenStatus?.();
     unlistenStatus = null;

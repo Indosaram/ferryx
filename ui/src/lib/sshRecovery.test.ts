@@ -1988,7 +1988,7 @@ describe("SSH recovery auto-retry limit", () => {
       onError: error => { throw error; },
       subscribe: async () => () => {},
       status: async () => hostOnline
-        ? { type: "remoteSessionDetailsOk", details: { ...details, state: "connected", generation: 101, failure: null }, legacyDirectSsh: false }
+        ? { type: "remoteSessionDetailsOk", details: { ...parked(101).details!, state: "connected", generation: 101, failure: null }, legacyDirectSsh: false }
         : parked(100),
       retry,
       list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],

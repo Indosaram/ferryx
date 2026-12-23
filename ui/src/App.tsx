@@ -3898,6 +3898,7 @@ function WorkspaceApp({
       listProjects: () => projectsRef.current,
       getState: stateOf,
       dispatch: dispatchTo,
+      subscribeSnapshots: subscribeWorkspaceSnapshots,
       refreshPaired: (workspaceId, sessionId, onResult) =>
         handleRefreshSessionIdentity(sessionId, onResult, workspaceId),
       onHostOnline: notifyHostOnline,

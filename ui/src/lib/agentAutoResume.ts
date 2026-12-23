@@ -281,13 +281,13 @@ export function startAgentAutoResumeWatcher({
     const retryTimer = setTimeout(() => {
       retryTimers.delete(key);
       pendingTimeouts.delete(retryTimer);
-      scan();
+      scan(true);
     }, delay);
     retryTimers.set(key, retryTimer);
     pendingTimeouts.add(retryTimer);
   };
 
-  const scan = () => {
+  const scan = (immediateIfZero = false) => {
     if (stopped) return;
     const mounted = mountedWorkspaceId();
     for (const workspaceId of listWorkspaceIds()) {
@@ -304,9 +304,7 @@ export function startAgentAutoResumeWatcher({
         const now = Date.now();
         const delay = Math.max(0, nextSlotAt - now);
         nextSlotAt = now + delay + staggerIntervalMs;
-        const timeoutId = setTimeout(() => {
-          localTimeouts.delete(timeoutId);
-          pendingTimeouts.delete(timeoutId);
+        const runAttempt = () => {
           if (stopped) return;
           void reconnect(workspaceId, sessionId).then(
             () => {
@@ -318,6 +316,15 @@ export function startAgentAutoResumeWatcher({
               }
             },
           );
+        };
+        if (immediateIfZero && delay === 0) {
+          runAttempt();
+          continue;
+        }
+        const timeoutId = setTimeout(() => {
+          localTimeouts.delete(timeoutId);
+          pendingTimeouts.delete(timeoutId);
+          runAttempt();
         }, delay);
         localTimeouts.add(timeoutId);
         pendingTimeouts.add(timeoutId);
@@ -337,14 +344,14 @@ export function startAgentAutoResumeWatcher({
         transientAttempts.delete(key);
       }
     }
-    scan();
+    scan(true);
   };
 
-  const unsubscribe = subscribe(scan);
+  const unsubscribe = subscribe(() => scan(false));
   const unsubscribeHostOnline = subscribeHostOnline?.(wakeTransientRetries);
   const onlineTarget = typeof window === "undefined" ? null : window;
   onlineTarget?.addEventListener("online", wakeTransientRetries);
-  scan();
+  scan(false);
   return () => {
     stopped = true;
     unsubscribe();

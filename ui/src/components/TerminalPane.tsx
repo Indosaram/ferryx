@@ -456,7 +456,6 @@ export function TerminalPane({
 
     const scheduleTransientAutoResumeRetry = (error: unknown) => {
       if (!isRemoteGone || !isTransientRemoteReconnectError(error)) return;
-      autoResumeKeyRef.current = null;
       if (autoResumeRetryTimerRef.current !== null) {
         clearTimeout(autoResumeRetryTimerRef.current);
       }
@@ -466,6 +465,7 @@ export function TerminalPane({
       autoResumeRetryCountRef.current += 1;
       autoResumeRetryTimerRef.current = setTimeout(() => {
         autoResumeRetryTimerRef.current = null;
+        autoResumeKeyRef.current = null;
         setAutoResumeRetryTick((n) => n + 1);
       }, delay);
     };
