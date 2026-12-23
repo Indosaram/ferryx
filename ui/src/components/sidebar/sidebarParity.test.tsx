@@ -309,12 +309,15 @@ describe("desktop and remote sidebar parity", () => {
 
   it("draws a lone SSH project's row the same on both apps once it is unfolded", async () => {
     const trees = await renderBoth(true);
+    const rowCount = (tree: string[]) => tree.filter((line) => line.startsWith("listitem")).length;
+    const foldedRows = rowCount(serializeSidebar(trees.desktop));
     for (const root of [trees.desktop, trees.remote]) {
       fireEvent.click(within(root as HTMLElement).getByRole("button", { name: /^Expand relay/ }));
     }
 
     const desktopTree = serializeSidebar(trees.desktop);
-    expect(desktopTree.some((line) => line.includes("aria-expanded=false"))).toBe(false);
+    expect(desktopTree.some((line) => line.startsWith('button name="Collapse relay') && line.includes("aria-expanded=true"))).toBe(true);
+    expect(rowCount(desktopTree)).toBe(foldedRows + 1);
     expect(serializeSidebar(trees.remote)).toEqual(desktopTree);
   });
 
