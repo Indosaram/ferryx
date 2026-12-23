@@ -108,7 +108,10 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
     setBotDialog({ busy: true, report: null });
     const chosen = readSelectedBot();
     const outcome = await directory.run(action);
-    // The list is read again whatever the answer: an unknown outcome is settled by looking.
+    // A bot chosen while this one was being created stays chosen.
+    if (outcome.ok && action.action === "create" && outcome.botId && readSelectedBot() === chosen) selectBot(outcome.botId);
+    // The list is read again whatever the answer: an unknown outcome is settled by looking. It is
+    // asked for after the choice above, so its answer may speak about the new bot.
     onChanged();
     setBotDialog({ busy: false });
     setPending(null);
@@ -117,11 +120,7 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
       setBotDialog({ report: { failed: true, notes: [outcome.error] } });
       return;
     }
-    if (action.action === "create") {
-      setName("");
-      // A bot chosen while this one was being created stays chosen.
-      if (outcome.botId && readSelectedBot() === chosen) selectBot(outcome.botId);
-    }
+    if (action.action === "create") setName("");
     setBotDialog({ report: { failed: false, notes: outcome.notes } });
   };
 

@@ -131,3 +131,40 @@ export function revokeDrafts(storage: Storage): void {
     }
   }
 }
+
+/** The request id a message was last sent under, kept beside its draft until the send is settled. */
+export type SentRequest = { readonly requestId: string; readonly digest: string };
+
+// Under the draft's own key, so revoking drafts removes it too.
+const sentKey = (target: ChatDraftTarget) => `${draftKey(target)}.sent`;
+
+/** Tells whether two sends are the same one, without storing the message a second time. */
+export function sendDigest(parts: unknown): string {
+  const text = JSON.stringify(parts);
+  let low = 0x811c9dc5;
+  let high = 0x01000193;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    low = Math.imul(low ^ code, 0x01000193);
+    high = Math.imul(high ^ code, 0x85ebca6b);
+  }
+  return `${text.length}:${(low >>> 0).toString(36)}:${(high >>> 0).toString(36)}`;
+}
+
+export function saveSentRequest(storage: Storage, target: ChatDraftTarget, sent: SentRequest | null): void {
+  try {
+    if (sent) storage.setItem(sentKey(target), JSON.stringify(sent));
+    else storage.removeItem(sentKey(target));
+  } catch {
+    /* a full or blocked storage only loses the reuse of the id across a remount */
+  }
+}
+
+export function loadSentRequest(storage: Storage, target: ChatDraftTarget): SentRequest | null {
+  try {
+    const parsed = JSON.parse(storage.getItem(sentKey(target)) ?? "null") as Partial<SentRequest> | null;
+    return typeof parsed?.requestId === "string" && typeof parsed.digest === "string" ? { requestId: parsed.requestId, digest: parsed.digest } : null;
+  } catch {
+    return null;
+  }
+}
