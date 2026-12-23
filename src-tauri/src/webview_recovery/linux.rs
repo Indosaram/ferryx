@@ -9,10 +9,12 @@ pub(super) fn watch<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
     let watched = webview.with_webview(move |platform| {
         use webkit2gtk::WebViewExt;
 
-        platform.inner().connect_web_process_terminated(move |_, reason| {
-            tracing::warn!(label = %label, ?reason, "app page's web process died");
-            super::end_remote_desktop_page(&app, &label);
-        });
+        platform
+            .inner()
+            .connect_web_process_terminated(move |_, reason| {
+                tracing::warn!(label = %label, ?reason, "app page's web process died");
+                super::end_remote_desktop_page(&app, &label);
+            });
     });
     if let Err(error) = watched {
         tracing::warn!(%error, "could not watch the app page's web process");

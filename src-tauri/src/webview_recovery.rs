@@ -168,7 +168,7 @@ fn detach_window_viewers<R: tauri::Runtime>(
 
 /// Ends the remote desktop sessions of an app window whose page is gone, microphones first. A
 /// guest `browser-*` webview shows none, and its page loads leave its window's sessions alone.
-#[cfg(feature = "remote-desktop")]
+#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 fn end_remote_desktop_page<R: tauri::Runtime>(manager: &impl tauri::Manager<R>, label: &str) {
     if !crate::window_registry::is_app_window_label(label) {
         return;
@@ -180,7 +180,7 @@ fn end_remote_desktop_page<R: tauri::Runtime>(manager: &impl tauri::Manager<R>, 
 
 /// The start of a page load means the window's previous page is gone, whatever the reason: a
 /// reload key, crash recovery or a dev server.
-#[cfg(feature = "remote-desktop")]
+#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 fn page_load_changed<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     event: tauri::webview::PageLoadEvent,
@@ -193,7 +193,7 @@ fn page_load_changed<R: tauri::Runtime>(
 /// Ends a page's remote desktop sessions when the page is replaced or its process dies. It also
 /// owns the state every remote desktop command needs, so without these hooks no session can start
 /// that would outlive its page.
-#[cfg(feature = "remote-desktop")]
+#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 pub fn remote_desktop_pages<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     use tauri::Manager;
 
