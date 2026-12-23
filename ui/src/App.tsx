@@ -294,8 +294,14 @@ import { findSessionByBackendId, localBackendSessionId } from "./components/supe
 import { extractNormalizedProviderSession, getAgentReconnectAffordance, getContinuationAffordance, getInPlaceRestartStartup, isExitedContinuationSource } from "./lib/agentResumeAffordance";
 import { persistActiveProjectId, persistProjects, persistSidebarOpen } from "./lib/appShellPersistence";
 import { createAppReconnectDependencies } from "./lib/appReconnectDependencies";
-import { startSshRecovery } from "./lib/sshRecovery";
+import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./lib/sshRecovery";
 import { startParkedRemoteRecovery } from "./lib/parkedRemoteRecovery";
+import {
+  isRemoteSessionGoneCode,
+  isTransientRemoteReconnectError,
+  pairedHostMachineId,
+  startPairedRemoteWatcher,
+} from "./lib/pairedRemoteWatcher";
 import { reconnectLocalSession, replaceExitedShellSession, restartPaneSession } from "./lib/shellReplacement";
 import { initialGridFields, measureInitialGeometry } from "./lib/initialPtyGeometry";
 import { enqueueStrictPersistence } from "./lib/persistenceQueue";
@@ -716,12 +722,6 @@ async function movedProxyBinding(captured: {
   const daemonEpoch = details.targetEpoch ?? captured.daemonEpoch;
   return details.incarnation !== captured.incarnation || daemonEpoch !== captured.daemonEpoch
     ? { daemonEpoch, incarnation: details.incarnation } : null;
-}
-
-/** A paired host key is `<relay origin>/host/<machineId>`; a descriptor's target names the bare machine id. */
-function pairedHostMachineId(hostId: string): string {
-  const marker = hostId.lastIndexOf("/host/");
-  return marker < 0 ? hostId : decodeURIComponent(hostId.slice(marker + "/host/".length));
 }
 
 /**
@@ -3479,8 +3479,10 @@ function WorkspaceApp({
         const handleStatus = (status: import("./lib/types").TerminalRemoteStatus) => {
           if (!live || settled || !checkCurrent()) return;
           if (status.sessionId !== captured.backendSessionId) return;
+          const isGoneStatus = status.state === "expired" || isRemoteSessionGoneCode(status.failure?.message);
+          const controllerlessGone = status.generation === 0 && isGoneStatus;
           if (!Number.isSafeInteger(status.generation) || status.generation < 0 ||
-              status.generation < (captured.remoteGeneration ?? 0)) return;
+              (!controllerlessGone && status.generation < (captured.remoteGeneration ?? 0))) return;
           const descriptor = status.descriptor;
           const pairedDescriptor = descriptor && "hostId" in descriptor ? descriptor : null;
           const target = pairedDescriptor?.target;
@@ -3495,19 +3497,21 @@ function WorkspaceApp({
               pairedDescriptor.hostId !== expectedTarget.hostId || target.machineId !== pairedHostMachineId(expectedTarget.hostId) ||
               target.daemonEpoch !== captured.daemonEpoch || !target.sessionId) return;
 
+          if (isGoneStatus) {
+            // The owning host says this exact target (descriptor tuple checked above) is gone
+            // (expired, not found, or daemon restarted with a new epoch): recover the pane on the
+            // same host instead of blocking or retrying the vanished backend forever.
+            if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
+                admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
+            dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
+            settle({ kind: "exited" });
+            return;
+          }
+
           if (status.state === "disconnected" && status.failure?.kind === "disconnected") {
             // Exact codes from paired_daemon::Proxy::recovery_failed, not transport error prose.
             const reason = status.failure.message;
             switch (reason) {
-              case "SESSION_EXPIRED": {
-                // The owning host says this exact target (descriptor tuple checked above) expired:
-                // the backend is gone, so the pane recovers like a local one instead of blocking.
-                if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
-                    admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation)) return;
-                dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
-                settle({ kind: "exited" });
-                return;
-              }
               case "CONTROL_CONFLICT": case "STALE_GENERATION":
               case "PAIRED_HOST_STALE_GENERATION": case "PAIRED_HOST_UNAUTHORIZED":
               case "UNAUTHORIZED": case "PERMISSION_DENIED": case "PAIRED_HOST_WRONG_MACHINE":
@@ -3623,9 +3627,14 @@ function WorkspaceApp({
           }
           if (outcome.blocked) {
             // A block carries the owner's own reason (a revoked pairing, a control conflict, a
-            // protocol rejection). Naming the real cause is the difference between an actionable
-            // message and "identity conflict" for every distinct failure.
+            // protocol rejection). A reboot/expiry block means the remote PTY is gone, so convert
+            // it to REMOTE_SESSION_GONE so the pane resumes/respawns instead of staying blocked.
             const reason = localRecoveryBlockReason(outcome.blockedCode);
+            if (isRemoteSessionGoneCode(reason)) {
+              dispatchToWorkspace(captured.workspaceId, { type: "REMOTE_SESSION_GONE", sessionId, backendSessionId: captured.backendSessionId });
+              settle({ kind: "exited" });
+              return;
+            }
             settle({ kind: "blocked", reason });
           } else if (outcome.affirmativeExit) {
             // retry_owned matched the exact (backend, epoch, incarnation) tuple before reporting
@@ -3821,9 +3830,17 @@ function WorkspaceApp({
         dispatchWorkspaceAction({ type: "SUPPRESS_NEXT_ATTENTION", sessionId });
         try {
           await handleReconnectAgentSession(sessionId, { silent: true });
-        } catch {
-          // If auto-resume fails in background, fallback to fresh shell in that worktree
-          // so user never lands on a dead "Session disconnected / Reconnect" screen.
+        } catch (error) {
+          // On a remote workspace (paired or SSH), a transient error during reboot/network outage
+          // must NOT overwrite the agent conversation with a plain shell: rethrow so the scheduler
+          // retries resuming the actual agent once the remote host returns.
+          const isRemoteWorkspace =
+            isPairedWorkspaceId(activeProject.workspaceId) || isRemoteWorkspaceId(activeProject.workspaceId);
+          if (isRemoteWorkspace && isTransientRemoteReconnectError(error)) {
+            throw error;
+          }
+          // If auto-resume fails permanently in background, fallback to fresh shell in that
+          // worktree so user never lands on a dead "Session disconnected / Reconnect" screen.
           await ensureSessionBackends?.([sessionId], { fallbackToShell: true })?.catch((fallbackError) => {
             reportRuntimeError(fallbackError);
           });
@@ -3849,6 +3866,11 @@ function WorkspaceApp({
     const stateOf = workspaceStateFor;
     const dispatchTo = dispatchToWorkspace;
 
+    const hostOnlineListeners = new Set<() => void>();
+    const notifyHostOnline = () => {
+      for (const listener of hostOnlineListeners) listener();
+    };
+
     const stopParkedRemoteRecovery = startParkedRemoteRecovery({
       projects: projectsRef.current,
       isMounted,
@@ -3860,14 +3882,25 @@ function WorkspaceApp({
           sessions,
           dispatch: (action) => dispatchTo(workspaceId, action),
           onError: (error) => console.error("Parked SSH session reconciliation failed:", error),
+          slowProbeIntervalMs: SSH_PAUSED_PROBE_INTERVAL_MS,
         });
         void recovery.ready.catch((error) => console.error("Parked SSH status subscription failed:", error));
         return recovery.stop;
       },
-      refreshPaired: (workspaceId, sessionId, onReady) =>
+      refreshPaired: (workspaceId, sessionId, onReady, onCancelled) =>
         handleRefreshSessionIdentity(sessionId, (result) => {
           if (result.kind === "ready") onReady(result.session);
+          else if (result.kind === "cancelled") onCancelled?.();
         }, workspaceId),
+    });
+
+    const stopPairedRemoteWatcher = startPairedRemoteWatcher({
+      listProjects: () => projectsRef.current,
+      getState: stateOf,
+      dispatch: dispatchTo,
+      refreshPaired: (workspaceId, sessionId, onResult) =>
+        handleRefreshSessionIdentity(sessionId, onResult, workspaceId),
+      onHostOnline: notifyHostOnline,
     });
 
     const stopWatcher = startAgentAutoResumeWatcher({
@@ -3875,6 +3908,10 @@ function WorkspaceApp({
       getState: stateOf,
       mountedWorkspaceId: () => stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId,
       subscribe: subscribeWorkspaceSnapshots,
+      subscribeHostOnline: (listener) => {
+        hostOnlineListeners.add(listener);
+        return () => hostOnlineListeners.delete(listener);
+      },
       reconnect: (workspaceId, sessionId) => {
         const project = projectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
         if (!project) return Promise.resolve();
@@ -3903,8 +3940,10 @@ function WorkspaceApp({
       },
     });
     agentAutoResumeStopRef.current = () => {
+      stopPairedRemoteWatcher();
       stopWatcher();
       stopParkedRemoteRecovery();
+      hostOnlineListeners.clear();
     };
     // Started once per app launch, the first moment the mounted project has restored.
     // eslint-disable-next-line react-hooks/exhaustive-deps

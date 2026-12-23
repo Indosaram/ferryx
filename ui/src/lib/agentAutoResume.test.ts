@@ -354,5 +354,76 @@ describe("agentAutoResume", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(reconnect).toHaveBeenCalledTimes(1);
     });
+
+    it("retries transient reconnect failures with backoff and wakes immediately when host comes online", async () => {
+      const listeners = new Set<() => void>();
+      const onlineListeners = new Set<() => void>();
+      const remote = createMockState({ workspaceId: "daemon:host-a", sessions: {} });
+      const entries: Record<string, WorkspaceState> = { "daemon:host-a": remote };
+      let attempts = 0;
+      const reconnect = vi.fn().mockImplementation(async () => {
+        attempts += 1;
+        if (attempts < 3) {
+          throw { code: "HOST_UNAVAILABLE", message: "Remote host is still rebooting" };
+        }
+      });
+      const stop = startAgentAutoResumeWatcher({
+        listWorkspaceIds: () => Object.keys(entries),
+        getState: (workspaceId) => entries[workspaceId] ?? null,
+        mountedWorkspaceId: () => "local",
+        subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+        subscribeHostOnline: (listener) => { onlineListeners.add(listener); return () => onlineListeners.delete(listener); },
+        reconnect,
+        transientRetryDelaysMs: [2_000, 10_000],
+      });
+
+      const gone = { ...agentSession("sess-reboot"), backendUnavailableReason: REMOTE_SESSION_GONE_REASON } as TerminalSession;
+      entries["daemon:host-a"] = { ...remote, sessions: { "sess-reboot": gone } };
+      for (const listener of listeners) listener();
+
+      // Attempt 1 fails with HOST_UNAVAILABLE -> schedules 2s backoff retry.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+
+      // Attempt 2 runs at 2s and fails -> schedules 10s backoff retry.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(reconnect).toHaveBeenCalledTimes(2);
+
+      // Host comes online at +500ms (well before 10s backoff) -> wakes and succeeds immediately.
+      await vi.advanceTimersByTimeAsync(500);
+      for (const listener of onlineListeners) listener();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reconnect).toHaveBeenCalledTimes(3);
+
+      // Once succeeded, no further retries run.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(reconnect).toHaveBeenCalledTimes(3);
+      stop();
+    });
+
+    it("does not retry permanent non-transient reconnect errors", async () => {
+      const listeners = new Set<() => void>();
+      const remote = createMockState({ workspaceId: "daemon:host-a", sessions: {} });
+      const entries: Record<string, WorkspaceState> = { "daemon:host-a": remote };
+      const reconnect = vi.fn().mockRejectedValue({ code: "AGENT_RESUME_INVALID", message: "Invalid ref" });
+      const stop = startAgentAutoResumeWatcher({
+        listWorkspaceIds: () => Object.keys(entries),
+        getState: (workspaceId) => entries[workspaceId] ?? null,
+        mountedWorkspaceId: () => "local",
+        subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+        reconnect,
+        transientRetryDelaysMs: [1_000],
+      });
+
+      const gone = { ...agentSession("sess-bad"), backendUnavailableReason: REMOTE_SESSION_GONE_REASON } as TerminalSession;
+      entries["daemon:host-a"] = { ...remote, sessions: { "sess-bad": gone } };
+      for (const listener of listeners) listener();
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      stop();
+    });
   });
 });

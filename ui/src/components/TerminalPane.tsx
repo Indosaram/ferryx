@@ -13,6 +13,9 @@ import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
 import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { pairedHostInventory } from "../lib/pairedHostInventory";
+import { subscribePairedHostReachability } from "../lib/pairedHostReachability";
+import { isTransientRemoteReconnectError } from "../lib/pairedRemoteWatcher";
+import { TRANSIENT_AUTO_RESUME_RETRY_DELAYS_MS } from "../lib/agentAutoResume";
 import { usePageHidden } from "../lib/pageVisibility";
 import { openSettingsSection } from "../lib/browserExtensions";
 import {
@@ -142,6 +145,9 @@ export function TerminalPane({
   const titleId = useId();
   const descId = useId();
   const autoResumeKeyRef = useRef<string | null>(null);
+  const autoResumeRetryCountRef = useRef(0);
+  const autoResumeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [autoResumeRetryTick, setAutoResumeRetryTick] = useState(0);
   const admissionDisposeRef = useRef<(() => void) | null>(null);
   // Connection and exit states dock to the pane's bottom edge instead of covering it. The bar's
   // measured height is taken out of the native viewport, so a native child surface (which stacks
@@ -158,6 +164,10 @@ export function TerminalPane({
     return () => {
       admissionDisposeRef.current?.();
       admissionDisposeRef.current = null;
+      if (autoResumeRetryTimerRef.current !== null) {
+        clearTimeout(autoResumeRetryTimerRef.current);
+        autoResumeRetryTimerRef.current = null;
+      }
     };
   }, [session.id, session.backendSessionId]);
   const sleepingSessionIds = useSleepingSessionIds();
@@ -389,12 +399,40 @@ export function TerminalPane({
   useEffect(() => {
     registerSessionSnapshot(session, activity?.state);
     setSessionActive(session.id, active);
-    if (!isExited && session.backendSessionId && !isStandbyBackendSessionId(session.backendSessionId) && autoResumeKeyRef.current !== null) {
-      setSessionSleeping(session.id, false);
-      autoResumeKeyRef.current = null;
+    if (!isExited && session.backendSessionId && !isStandbyBackendSessionId(session.backendSessionId)) {
+      if (autoResumeKeyRef.current !== null) {
+        setSessionSleeping(session.id, false);
+        autoResumeKeyRef.current = null;
+      }
+      autoResumeRetryCountRef.current = 0;
+      if (autoResumeRetryTimerRef.current !== null) {
+        clearTimeout(autoResumeRetryTimerRef.current);
+        autoResumeRetryTimerRef.current = null;
+      }
     }
     return () => setSessionActive(session.id, false);
   }, [active, activity?.state, isExited, session]);
+
+  useEffect(() => {
+    if (!active || !isRemoteGone) return;
+    const wake = () => {
+      if (autoResumeRetryTimerRef.current === null && autoResumeKeyRef.current !== null) return;
+      if (autoResumeRetryTimerRef.current !== null) {
+        clearTimeout(autoResumeRetryTimerRef.current);
+        autoResumeRetryTimerRef.current = null;
+      }
+      autoResumeKeyRef.current = null;
+      autoResumeRetryCountRef.current = 0;
+      setAutoResumeRetryTick((n) => n + 1);
+    };
+    const unsubscribeReachability = subscribePairedHostReachability(wake);
+    const eventTarget = typeof window === "undefined" ? null : window;
+    eventTarget?.addEventListener("online", wake);
+    return () => {
+      unsubscribeReachability();
+      eventTarget?.removeEventListener("online", wake);
+    };
+  }, [active, isRemoteGone]);
 
   // The gate both the status bar and the lazy-restore effect below use, declared first so the
   // effect's dependency list can name it.
@@ -415,6 +453,23 @@ export function TerminalPane({
     if (!active || splitIntent || !isExited || isPending || isRecoveryBlocked || (isRecoveryExited && !restartable) || isSshSession || !(isSessionSleeping(session.id) || isRemoteGone || restartable) || isSessionAutoResumeHeld(session.id)) return;
     const key = `${session.id}:${session.backendSessionId ?? "none"}`;
     if (autoResumeKeyRef.current === key) return;
+
+    const scheduleTransientAutoResumeRetry = (error: unknown) => {
+      if (!isRemoteGone || !isTransientRemoteReconnectError(error)) return;
+      autoResumeKeyRef.current = null;
+      if (autoResumeRetryTimerRef.current !== null) {
+        clearTimeout(autoResumeRetryTimerRef.current);
+      }
+      const delay = TRANSIENT_AUTO_RESUME_RETRY_DELAYS_MS[
+        Math.min(autoResumeRetryCountRef.current, TRANSIENT_AUTO_RESUME_RETRY_DELAYS_MS.length - 1)
+      ];
+      autoResumeRetryCountRef.current += 1;
+      autoResumeRetryTimerRef.current = setTimeout(() => {
+        autoResumeRetryTimerRef.current = null;
+        setAutoResumeRetryTick((n) => n + 1);
+      }, delay);
+    };
+
     // An agent pane whose conversation was never captured has nothing to resume. Leaving it
     // dead lost the pane after a crash; it gets its shell back in the same cwd instead (the agent
     // label goes, because no conversation can come back with it). A pane that does hold a
@@ -426,8 +481,14 @@ export function TerminalPane({
       setPendingLocal(true);
       setReplacementError(null);
       void Promise.resolve(onReconnect(session.id))
-        .then(() => setSessionSleeping(session.id, false))
-        .catch((error) => setReplacementError(toIpcError(error).message))
+        .then(() => {
+          autoResumeRetryCountRef.current = 0;
+          setSessionSleeping(session.id, false);
+        })
+        .catch((error) => {
+          setReplacementError(toIpcError(error).message);
+          scheduleTransientAutoResumeRetry(error);
+        })
         .finally(() => setPendingLocal(false));
       return;
     }
@@ -436,10 +497,16 @@ export function TerminalPane({
     setPendingLocal(true);
     setReplacementError(null);
     void Promise.resolve(onOpenNewShell(session.id))
-      .then(() => setSessionSleeping(session.id, false))
-      .catch((error) => setReplacementError(toIpcError(error).message))
+      .then(() => {
+        autoResumeRetryCountRef.current = 0;
+        setSessionSleeping(session.id, false);
+      })
+      .catch((error) => {
+        setReplacementError(spawnFailureReason(toIpcError(error)));
+        scheduleTransientAutoResumeRetry(error);
+      })
       .finally(() => setPendingLocal(false));
-  }, [active, affordance.canReconnect, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.agentSessionId, session.backendSessionId, session.backendUnavailableReason, session.id, session.providerSession, session.reconnectLifecycle]);
+  }, [active, affordance.canReconnect, autoResumeRetryTick, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.agentSessionId, session.backendSessionId, session.backendUnavailableReason, session.id, session.providerSession, session.reconnectLifecycle]);
 
   const splitStatusShown = Boolean(splitIntent && session.reconnectLifecycle !== "idle");
   const [graceElapsed, setGraceElapsed] = useState(false);

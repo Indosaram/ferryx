@@ -35,7 +35,7 @@ import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { listedProjects } from "../lib/effectiveProjects";
-import { startSshRecovery } from "../lib/sshRecovery";
+import { SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "../lib/sshRecovery";
 import { spawnFailureReason } from "../lib/recoveryReasonCopy";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
@@ -105,10 +105,10 @@ import { formatRecoveryKey, RecoveryScheduler, type AuthorityCorrectionReceipt, 
 const LAST_TAB_EXIT_TIMEOUT_MS = 5_000;
 /** The block reasons `retry_owned` can report from a paired owner, verbatim from the daemon. */
 const PAIRED_BLOCK_REASONS = [
-  "SESSION_EXPIRED", "CONTROL_CONFLICT", "STALE_GENERATION", "PAIRED_HOST_STALE_GENERATION",
-  "PAIRED_HOST_UNAUTHORIZED", "UNAUTHORIZED", "PERMISSION_DENIED", "PAIRED_HOST_WRONG_MACHINE",
-  "PAIRED_HOST_INVALID_RESPONSE", "PAIRED_HOST_MIGRATION_PENDING", "UNSUPPORTED_PROTOCOL",
-  "PAIRED_PROXY_BLOCKED",
+  "SESSION_EXPIRED", "SESSION_NOT_FOUND", "STALE_EPOCH", "CONTROL_CONFLICT", "STALE_GENERATION",
+  "PAIRED_HOST_STALE_GENERATION", "PAIRED_HOST_UNAUTHORIZED", "UNAUTHORIZED", "PERMISSION_DENIED",
+  "PAIRED_HOST_WRONG_MACHINE", "PAIRED_HOST_INVALID_RESPONSE", "PAIRED_HOST_MIGRATION_PENDING",
+  "UNSUPPORTED_PROTOCOL", "PAIRED_PROXY_BLOCKED",
 ] as const;
 /** A block reason this build can name itself. */
 export type KnownLocalRecoveryBlockReason = "identity_conflict" | (typeof PAIRED_BLOCK_REASONS)[number];
@@ -2264,6 +2264,7 @@ function useWorkspaceStoreCore({
       dispatch,
       onError: error => console.error("SSH session reconciliation failed:", error),
       rearms: sshRearmsRef.current,
+      slowProbeIntervalMs: SSH_PAUSED_PROBE_INTERVAL_MS,
     });
     sshRecoveryRef.current = recovery;
     void recovery.ready.catch(error => console.error("SSH status subscription failed:", error));

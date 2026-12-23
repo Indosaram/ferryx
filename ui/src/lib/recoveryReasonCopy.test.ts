@@ -6,6 +6,8 @@ describe("recoveryReasonCopy", () => {
     expect(recoveryReasonCopy("identity_conflict")).not.toContain("identity_conflict");
     expect(recoveryReasonCopy("PAIRED_HOST_UNAUTHORIZED")).not.toContain("PAIRED_HOST_UNAUTHORIZED");
     expect(recoveryReasonCode("PAIRED_HOST_UNAUTHORIZED")).toBe("PAIRED_HOST_UNAUTHORIZED");
+    expect(recoveryReasonCopy("SESSION_NOT_FOUND")).not.toContain("SESSION_NOT_FOUND");
+    expect(recoveryReasonCopy("STALE_EPOCH")).not.toContain("STALE_EPOCH");
   });
 
   it("hides unknown code-like tokens behind a generic sentence and preserves plain sentences", () => {

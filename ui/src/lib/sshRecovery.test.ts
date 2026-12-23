@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { coalesceListCalls, SSH_AUTO_RETRY_LIMIT, SSH_MISSING_CONFIRMATIONS, startSshRecovery } from "./sshRecovery";
+import { coalesceListCalls, SSH_AUTO_RETRY_LIMIT, SSH_MISSING_CONFIRMATIONS, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./sshRecovery";
 import { deserializeWorkspaceState, serializeWorkspaceState } from "./sessionPersistence";
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { createLayoutState } from "../state/layout";
@@ -1939,6 +1939,109 @@ describe("SSH recovery auto-retry limit", () => {
     });
     expect(dispatch).toHaveBeenCalledExactlyOnceWith({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "stable", paused: false });
     recovery.stop();
+  });
+
+  it("resumes paused recovery when the window regains focus", async () => {
+    const h = harness();
+    try {
+      await h.driveToPause();
+      const resumed = h.pauses.next(paused => !paused, "resumed dispatch on focus");
+      const dialed = h.retries.next(count => count === SSH_AUTO_RETRY_LIMIT + 1, "retry after focus");
+      window.dispatchEvent(new Event("focus"));
+      await resumed;
+      await dialed;
+      expect(h.pausedDispatches(false)).toBe(1);
+    } finally {
+      h.recovery.stop();
+    }
+  });
+
+  it("slow-probes paused SSH sessions across long outages and reconnects once the host returns", async () => {
+    let virtualTime = 0;
+    let nextTimerId = 1;
+    const timers = new Map<number, { id: number; cb: () => void; due: number }>();
+    const clock: RecoveryClock = {
+      now: () => virtualTime,
+      setTimeout: (cb, ms) => {
+        const id = nextTimerId++;
+        timers.set(id, { id, cb, due: virtualTime + ms });
+        return id;
+      },
+      clearTimeout: (id: unknown) => {
+        if (typeof id === "number") timers.delete(id);
+      },
+    };
+    const outcomes = observations<Outcome>();
+    const pauses = observations<boolean>();
+    let hostOnline = false;
+    let retryCount = 0;
+    const retry = vi.fn(async () => {
+      retryCount += 1;
+      return { type: "retryRemoteSessionOk" as const };
+    });
+    const dispatch = vi.fn((action: any) => {
+      if (action.type === "SESSION_REMOTE_RECOVERY_PAUSED") pauses.publish(action.paused);
+    });
+    const recovery = startSshRecovery({
+      sessions: [session],
+      dispatch,
+      onError: error => { throw error; },
+      subscribe: async () => () => {},
+      status: async () => hostOnline
+        ? { type: "remoteSessionDetailsOk", details: { ...details, state: "connected", generation: 101, failure: null }, legacyDirectSsh: false }
+        : parked(100),
+      retry,
+      list: async () => [{ sessionId: "stable", daemonEpoch: "new" }],
+      clock,
+      initialDelayMs: 250,
+      maxDelayMs: 4000,
+      backoffFactor: 2,
+      slowProbeIntervalMs: SSH_PAUSED_PROBE_INTERVAL_MS,
+      onOutcome: outcome => outcomes.publish(outcome),
+    });
+    const advance = (ms: number) => {
+      virtualTime += ms;
+      for (const timer of [...timers.values()].sort((a, b) => a.due - b.due)) {
+        if (timer.due > virtualTime || !timers.has(timer.id)) continue;
+        timers.delete(timer.id);
+        timer.cb();
+      }
+    };
+
+    try {
+      const pausedSignal = pauses.next(paused => paused, "paused");
+      let next = outcomes.next(o => o.backendSessionId === "stable" && o.phase === "retryable" && o.attempt === 1, "attempt 1");
+      await recovery.subscribed;
+      for (let attempt = 1; attempt <= SSH_AUTO_RETRY_LIMIT; attempt++) {
+        await next;
+        if (attempt === SSH_AUTO_RETRY_LIMIT) break;
+        next = outcomes.next(o => o.backendSessionId === "stable" && o.phase === "retryable" && o.attempt === attempt + 1, `attempt ${attempt + 1}`);
+        const backoff = [...timers.values()][0];
+        advance(backoff.due - virtualTime);
+      }
+      await pausedSignal;
+      expect(retryCount).toBe(SSH_AUTO_RETRY_LIMIT);
+      // One slow-probe timer is scheduled at SSH_PAUSED_PROBE_INTERVAL_MS (30s).
+      expect(timers.size).toBe(1);
+
+      // Still offline after 30s: slow probe runs once and reschedules without flapping paused state.
+      advance(SSH_PAUSED_PROBE_INTERVAL_MS);
+      await vi.waitFor(() => expect(retryCount).toBe(SSH_AUTO_RETRY_LIMIT + 1));
+      await vi.waitFor(() => expect(timers.size).toBe(1));
+
+      // Host comes back at 60s: next slow probe connects and clears paused state automatically.
+      hostOnline = true;
+      const resumed = pauses.next(paused => !paused, "resumed after slow probe");
+      advance(SSH_PAUSED_PROBE_INTERVAL_MS);
+      await resumed;
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+        type: "SESSION_REMOTE_STATUS",
+        status: expect.objectContaining({ sessionId: "stable", state: "connected", generation: 101 }),
+      }));
+      expect(timers.size).toBe(0);
+    } finally {
+      recovery.stop();
+    }
   });
 
   it("stores the pause on the SSH session and clears it on connected", () => {

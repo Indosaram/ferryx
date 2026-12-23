@@ -1377,5 +1377,112 @@ describe("App paired recovery boundary", () => {
     expect(outcomes).toEqual([{ kind: "pending" }]);
     expect(outcomes.some((o) => o.kind === "ready")).toBe(false);
   });
+
+  it.each(["SESSION_NOT_FOUND", "STALE_EPOCH", "SESSION_EXPIRED"] as const)(
+    "transitions paired pane to REMOTE_SESSION_GONE instead of blocked when retry reports %s",
+    async (goneCode) => {
+      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
+      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+      const persisted: PersistedWorkspaceSession = {
+        version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
+        workspaces: {
+          [pairedProject.workspaceId]: {
+            activeWorktreePath: pairedProject.repoRoot, workspaceId: pairedProject.workspaceId,
+            repoRoot: pairedProject.repoRoot, target: pairedProject.target, remoteWorkspaceId: "remote-project",
+            worktrees: [{ path: pairedProject.repoRoot, branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+            terminalSessions: {
+              "paired-session": {
+                localSessionId: "paired-session", backendSessionId: "paired-proxy-123",
+                worktreePath: pairedProject.repoRoot, cwd: pairedProject.repoRoot, createdAt: Date.now(),
+                daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+              },
+            },
+            layout: {
+              splitMode: "none", primaryTabId: "tab-1", secondaryTabId: null, activeTabId: "tab-1",
+              tabs: [{ id: "tab-1", label: "paired terminal", sessionId: "paired-session", kind: "terminal" }],
+            },
+          },
+        },
+      };
+      native.loadSession.mockResolvedValue(persisted);
+      native.retryPairedSession.mockResolvedValue({
+        admitted: false, ownerUnavailable: false, staleTuple: false, blocked: true,
+        affirmativeExit: false, blockedCode: goneCode, actorIdentity: null,
+      });
+      await renderRestoredApp();
+      const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+      const settled = nextFixtureEvent("gone-settled");
+      try {
+        await requestPairedAdmission((result) => {
+          outcomes.push(result);
+          if (result.kind !== "pending") fixtureEvents.dispatchEvent(new Event("gone-settled"));
+        });
+        await act(async () => { await settled.promise; });
+      } finally {
+        settled.dispose();
+      }
+      expect(outcomes.at(-1)).toEqual({ kind: "exited" });
+      expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+        backendUnavailableReason: "remote_session_gone",
+        lifecycle: "exited",
+      });
+      expect(storeObservation.state?.sessions["paired-session"].backendSessionId).toMatch(/^standby:/);
+    },
+  );
+
+  it("transitions paired pane to REMOTE_SESSION_GONE on expired status with SESSION_NOT_FOUND at generation 0", async () => {
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([pairedProject]));
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, pairedProject.workspaceId);
+    const persisted: PersistedWorkspaceSession = {
+      version: 2, timestamp: Date.now(), activeWorkspaceId: pairedProject.workspaceId,
+      workspaces: {
+        [pairedProject.workspaceId]: {
+          activeWorktreePath: pairedProject.repoRoot, workspaceId: pairedProject.workspaceId,
+          repoRoot: pairedProject.repoRoot, target: pairedProject.target, remoteWorkspaceId: "remote-project",
+          worktrees: [{ path: pairedProject.repoRoot, branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+          terminalSessions: {
+            "paired-session": {
+              localSessionId: "paired-session", backendSessionId: "paired-proxy-123",
+              worktreePath: pairedProject.repoRoot, cwd: pairedProject.repoRoot, createdAt: Date.now(),
+              daemonEpoch: "epoch-paired", incarnation: "inc-paired",
+            },
+          },
+          layout: {
+            splitMode: "none", primaryTabId: "tab-1", secondaryTabId: null, activeTabId: "tab-1",
+            tabs: [{ id: "tab-1", label: "paired terminal", sessionId: "paired-session", kind: "terminal" }],
+          },
+        },
+      },
+    };
+    native.loadSession.mockResolvedValue(persisted);
+    native.retryPairedSession.mockResolvedValue({
+      admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false,
+      actorIdentity: { backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation: "inc-paired", generation: 1 },
+    });
+    await renderRestoredApp();
+    const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+    await requestPairedAdmission((result) => outcomes.push(result));
+    await act(async () => {
+      native.terminalRemoteStatusHandler?.({
+        sessionId: "paired-proxy-123",
+        descriptor: {
+          backendSessionId: "paired-proxy-123",
+          hostId: PAIRED_HOST_ID,
+          daemonEpoch: "epoch-paired",
+          incarnation: "inc-paired",
+          target: { machineId: "host-a", daemonEpoch: "epoch-paired", sessionId: "host-session-1" },
+        },
+        generation: 0,
+        state: "expired",
+        failure: { kind: "expired", message: "SESSION_NOT_FOUND" },
+        replayGap: null,
+      });
+    });
+    expect(outcomes.at(-1)).toEqual({ kind: "exited" });
+    expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+      backendUnavailableReason: "remote_session_gone",
+      lifecycle: "exited",
+    });
+  });
 });
 

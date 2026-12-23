@@ -8,6 +8,8 @@ export type ParkedRemoteProject = {
   target?: { kind: string } | null;
 };
 
+export const PARKED_PAIRED_RETRY_INTERVAL_MS = 30_000;
+
 export type ParkedRemoteRecoveryOptions = {
   projects: readonly ParkedRemoteProject[];
   isMounted: (workspaceId: string) => boolean;
@@ -20,7 +22,10 @@ export type ParkedRemoteRecoveryOptions = {
     workspaceId: string,
     sessionId: string,
     onReady: (session: TerminalSession) => void,
+    onCancelled?: () => void,
   ) => () => void;
+  /** Delay before retrying a parked paired refresh whose admission timed out ("cancelled"). */
+  pairedRetryIntervalMs?: number;
 };
 
 function isPairedProject(project: ParkedRemoteProject): boolean {
@@ -37,9 +42,72 @@ function isPairedProject(project: ParkedRemoteProject): boolean {
  */
 export function startParkedRemoteRecovery(options: ParkedRemoteRecoveryOptions): () => void {
   const sshStops = new Map<string, () => void>();
-  const pairedDisposers = new Map<string, Array<() => void>>();
+  const pairedDisposers = new Map<string, Map<string, () => void>>();
+  const pairedRetryTimers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
   const disposedWorkspaces = new Set<string>();
+  const pairedRetryIntervalMs = options.pairedRetryIntervalMs ?? PARKED_PAIRED_RETRY_INTERVAL_MS;
   let stopped = false;
+
+  const isSessionStillRecoverable = (workspaceId: string, sessionId: string): boolean => {
+    if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return false;
+    const current = options.getState(workspaceId)?.sessions[sessionId];
+    if (!current || !current.backendSessionId || isStandbyBackendSessionId(current.backendSessionId)) return false;
+    if (current.lifecycle === "exited") return false;
+    if (current.recoveryState?.phase === "blocked") return false;
+    return current.remoteConnectionState === "reconnecting" || current.remoteConnectionState === "disconnected";
+  };
+
+  const clearWorkspacePaired = (workspaceId: string) => {
+    const disposers = pairedDisposers.get(workspaceId);
+    if (disposers) {
+      pairedDisposers.delete(workspaceId);
+      for (const dispose of disposers.values()) dispose();
+    }
+    const timers = pairedRetryTimers.get(workspaceId);
+    if (timers) {
+      pairedRetryTimers.delete(workspaceId);
+      for (const timer of timers.values()) clearTimeout(timer);
+    }
+  };
+
+  const startPairedRefresh = (workspaceId: string, sessionId: string) => {
+    if (!isSessionStillRecoverable(workspaceId, sessionId)) return;
+    let disposers = pairedDisposers.get(workspaceId);
+    if (!disposers) {
+      disposers = new Map();
+      pairedDisposers.set(workspaceId, disposers);
+    }
+    const dispose = options.refreshPaired(
+      workspaceId,
+      sessionId,
+      (ready) => {
+        if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return;
+        const current = options.getState(workspaceId);
+        if (!current?.sessions[sessionId]) return;
+        options.dispatch(workspaceId, {
+          type: "RESTORE_WORKSPACE",
+          state: { ...current, sessions: { ...current.sessions, [sessionId]: ready } },
+        });
+      },
+      () => {
+        if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return;
+        if (pairedRetryIntervalMs <= 0 || !isSessionStillRecoverable(workspaceId, sessionId)) return;
+        let timers = pairedRetryTimers.get(workspaceId);
+        if (!timers) {
+          timers = new Map();
+          pairedRetryTimers.set(workspaceId, timers);
+        }
+        const existing = timers.get(sessionId);
+        if (existing) clearTimeout(existing);
+        const timer = setTimeout(() => {
+          timers?.delete(sessionId);
+          startPairedRefresh(workspaceId, sessionId);
+        }, pairedRetryIntervalMs);
+        timers.set(sessionId, timer);
+      },
+    );
+    disposers.set(sessionId, dispose);
+  };
 
   for (const project of options.projects) {
     const { workspaceId } = project;
@@ -59,26 +127,15 @@ export function startParkedRemoteRecovery(options: ParkedRemoteRecoveryOptions):
       if (!session.backendSessionId || isStandbyBackendSessionId(session.backendSessionId)) continue;
       if (session.lifecycle === "exited") continue;
       if (session.remoteConnectionState !== "reconnecting" && session.remoteConnectionState !== "disconnected") continue;
-      const disposers = pairedDisposers.get(workspaceId) ?? [];
-      pairedDisposers.set(workspaceId, disposers);
-      disposers.push(options.refreshPaired(workspaceId, session.id, (ready) => {
-        if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return;
-        const current = options.getState(workspaceId);
-        if (!current?.sessions[session.id]) return;
-        options.dispatch(workspaceId, {
-          type: "RESTORE_WORKSPACE",
-          state: { ...current, sessions: { ...current.sessions, [session.id]: ready } },
-        });
-      }));
+      startPairedRefresh(workspaceId, session.id);
     }
   }
 
   const unsubscribe = options.subscribe(() => {
-    for (const [workspaceId, disposers] of pairedDisposers) {
+    for (const workspaceId of [...pairedDisposers.keys(), ...pairedRetryTimers.keys()]) {
       if (!options.isMounted(workspaceId)) continue;
       disposedWorkspaces.add(workspaceId);
-      pairedDisposers.delete(workspaceId);
-      for (const dispose of disposers) dispose();
+      clearWorkspacePaired(workspaceId);
     }
     for (const [workspaceId, stop] of sshStops) {
       if (!options.isMounted(workspaceId)) continue;
@@ -91,10 +148,9 @@ export function startParkedRemoteRecovery(options: ParkedRemoteRecoveryOptions):
     if (stopped) return;
     stopped = true;
     unsubscribe();
-    for (const disposers of pairedDisposers.values()) {
-      for (const dispose of disposers) dispose();
+    for (const workspaceId of [...pairedDisposers.keys(), ...pairedRetryTimers.keys()]) {
+      clearWorkspacePaired(workspaceId);
     }
-    pairedDisposers.clear();
     for (const stop of sshStops.values()) stop();
     sshStops.clear();
   };
