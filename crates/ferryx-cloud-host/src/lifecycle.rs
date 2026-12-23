@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use ferryx_foundation::ipc_error::IpcError;
 
-use super::catalog::{seconds_to_ms, Catalog, CatalogRow, CatalogStore};
+use super::catalog::{seconds_to_ms, Catalog, CatalogRow, CatalogStore, Profile};
 use super::reaper::{HostReaper, ReaperError, ReaperScheduler};
 use super::slots::{SlotError, SlotLease, SlotRegistry};
 use super::{
@@ -327,9 +327,10 @@ pub async fn create_with_reaper(
     request: CreateSandbox,
     catalog: &CatalogStore,
     slots: &SlotRegistry,
+    profile: Profile,
 ) -> Result<Created, LifecycleError> {
     let reaper = HostReaper::from_env().map_err(LifecycleError::Reaper)?;
-    create_with_scheduler(provider, provider_name, request, catalog, slots, &reaper).await
+    create_with_scheduler(provider, provider_name, request, catalog, slots, &reaper, profile).await
 }
 
 /// [`create_with_reaper`] against an explicit scheduler, so a test can control what is loaded.
@@ -340,6 +341,7 @@ pub async fn create_with_scheduler(
     catalog: &CatalogStore,
     slots: &SlotRegistry,
     scheduler: &dyn ReaperScheduler,
+    profile: Profile,
 ) -> Result<Created, LifecycleError> {
     let capabilities = provider.capabilities();
     let _ = catalog.load().await?;
@@ -374,8 +376,9 @@ pub async fn create_with_scheduler(
     //    own (the account is at its record limit, no route deletes a record, and the relay pins a
     //    machineId's key at its first connection), so it must claim a record from the pool. Leasing
     //    before `create` is what turns a dry pool into a refusal instead of a paid machine nobody
-    //    can attach to. An SSH machine has its own route in and takes no record.
-    let lease = if capabilities.transport == Transport::Relay {
+    //    can attach to. An SSH machine has its own route in and takes no record, and a bare machine
+    //    is reached through the provider's own API, never the relay.
+    let lease = if capabilities.transport == Transport::Relay && profile == Profile::Omo {
         Some(slots.lease(&request.name).await?)
     } else {
         None
@@ -424,6 +427,7 @@ pub async fn create_with_scheduler(
         // The record this machine connects through, so a later verb can prove the record is
         // reachable without guessing which slot it took. Kept on the tombstone by `delete`.
         slot: lease.as_ref().map(|lease| lease.slot().to_string()),
+        profile,
     };
     let row_to_save = row.clone();
     if let Err(error) = catalog
@@ -1059,6 +1063,7 @@ mod tests {
             state,
             socket_path: None,
             slot: None,
+            profile: Profile::Omo,
         }
     }
 
@@ -1094,6 +1099,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("create");
@@ -1138,6 +1144,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect_err("REAPER_REQUIRED");
@@ -1169,6 +1176,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("create with a loaded reaper");
@@ -1191,6 +1199,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("native auto-stop needs no reaper");
@@ -1214,6 +1223,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("create");
@@ -1245,6 +1255,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("create");
@@ -1274,6 +1285,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect_err("REAPER_REQUIRED");
@@ -1306,6 +1318,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect_err("NO_RELAY_SLOT");
@@ -1342,11 +1355,38 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect_err("NO_RELAY_SLOT");
         assert_eq!(error.code(), "NO_RELAY_SLOT");
         assert!(provider.call_methods().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bare_relay_create_needs_no_slot_and_records_its_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let slots = empty_pool(&dir);
+        let provider = Arc::new(FakeProvider::new());
+        let scheduler = FakeScheduler::loaded();
+
+        let created = create_with_scheduler(
+            &*provider,
+            "fake",
+            request("fx-a"),
+            &store,
+            &slots,
+            &scheduler,
+            Profile::Bare,
+        )
+        .await
+        .expect("a bare machine never uses the relay");
+
+        assert_eq!(created.row.transport, Transport::Relay);
+        assert!(created.slot.is_none());
+        let saved = store.load().await.expect("catalog");
+        assert_eq!(saved.row("fx-a").expect("row").profile, Profile::Bare);
     }
 
     #[tokio::test]
@@ -1364,6 +1404,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("create");
@@ -1391,6 +1432,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("second create");
@@ -1419,6 +1461,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("third create");
@@ -1445,6 +1488,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect_err("the provider failed");
@@ -1462,6 +1506,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("a retried create takes the freed slot");
@@ -1482,6 +1527,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("an ssh create needs no machine record");
@@ -1507,6 +1553,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("an ssh machine never asks the relay pool");
@@ -1527,6 +1574,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("create");
@@ -1538,6 +1586,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("retried create");
@@ -1570,6 +1619,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("create");
@@ -1617,6 +1667,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("a");
@@ -1627,6 +1678,7 @@ mod tests {
             &store,
             &pool(&dir, &["record-1", "record-2"]),
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("b");
@@ -1777,6 +1829,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect_err("the catalog could not be written");
@@ -1804,6 +1857,7 @@ mod tests {
             &store,
             &slots,
             &scheduler,
+            Profile::Omo,
         )
         .await
         .expect("a retried create after the catalog is writable");
@@ -1837,6 +1891,7 @@ mod tests {
             &store(&dir),
             &pool(&dir, &["record-1"]),
             &FakeScheduler::loaded(),
+            Profile::Omo,
         )
         .await
         .expect("create"); // 31 minutes of no use on a 30-minute idle window.

@@ -93,6 +93,7 @@ async fn launchd_acceptance_the_job_loads_with_interval_300_and_leaves_with_the_
         },
         &store,
         &slots,
+        crate::catalog::Profile::Omo,
     )
     .await
     .expect("create_with_reaper");

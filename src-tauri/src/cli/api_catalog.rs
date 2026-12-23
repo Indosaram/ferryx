@@ -901,7 +901,7 @@ pub const CATALOG: &[Command] = &[
                 ],
             ),
             sub!("providers", &[], &[JSON]),
-            sub!("create", &[], &[required!("--provider"), required!("--name"), value!("--ttl"), JSON]),
+            sub!("create", &[], &[required!("--provider"), required!("--name"), value!("--profile"), value!("--ttl"), JSON]),
             sub!("list", &[], &[JSON]),
             sub!("stop", &[CLOUD_NAME], &[]),
             sub!("resume", &[CLOUD_NAME], &[]),

@@ -84,7 +84,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::bootstrap::{self, Pins, Role};
-use super::catalog::{Catalog, CatalogRow, CatalogStore};
+use super::catalog::{Catalog, CatalogRow, CatalogStore, Profile};
 use super::enroll::{self, AttachProver, EnrollmentCodeIssuer, ProvePolicy};
 use super::lifecycle::{self, LifecycleError, ProviderRegistry};
 use super::pool::PoolRegistry;
@@ -209,7 +209,7 @@ sync-in <name> --local-cwd <dir> --task-id <id> [--json]\n  \
 sync-out <name> --task-id <id> --patch-out <file> [--cleanup] [--json]\n  \
 run [--provider <p|auto>] [--name <n>] [--ttl 30m] [--cwd <dir>] [--model <m>] [--keep] [--json] --prompt <text>\n  \
 providers [--json]\n  \
-create --provider <p> --name <n> [--ttl 30m] [--json]\n  \
+create --provider <p> --name <n> [--profile omo|bare] [--ttl 30m] [--json]\n  \
 list [--json]\n  \
 stop <name> | resume <name> | delete <name>\n  \
 socket <name>            (MODE=A: prints the local socket path)\n  \
@@ -264,6 +264,7 @@ pub enum CloudCliCommand {
         provider: String,
         name: String,
         ttl: Option<u64>,
+        profile: Profile,
         json: bool,
     },
     List {
@@ -581,6 +582,7 @@ where
             let mut provider: Option<String> = None;
             let mut name: Option<String> = None;
             let mut ttl: Option<u64> = None;
+            let mut profile: Option<Profile> = None;
             let mut json = false;
             let mut index = 0;
             while index < rest.len() {
@@ -591,6 +593,18 @@ where
                     }
                     "--name" if name.is_none() => {
                         name = Some(value_after(rest, index, "--name")?);
+                        index += 2;
+                    }
+                    "--profile" if profile.is_none() => {
+                        profile = Some(match value_after(rest, index, "--profile")?.as_str() {
+                            "omo" => Profile::Omo,
+                            "bare" => Profile::Bare,
+                            other => {
+                                return Err(format!(
+                                    "--profile must be bare or omo, got `{other}`\n{CLOUD_USAGE}"
+                                ))
+                            }
+                        });
                         index += 2;
                     }
                     "--ttl" if ttl.is_none() => {
@@ -616,6 +630,7 @@ where
                 provider,
                 name,
                 ttl,
+                profile: profile.unwrap_or_default(),
                 json,
             })
         }
@@ -886,8 +901,9 @@ async fn run(command: CloudCliCommand) -> i32 {
             provider,
             name,
             ttl,
+            profile,
             json,
-        } => create(&registry, &provider, &name, ttl, json).await,
+        } => create(&registry, &provider, &name, ttl, profile, json).await,
         CloudCliCommand::List { json } => list(&registry, json).await,
         CloudCliCommand::Stop { name } => stop(&registry, &name).await,
         CloudCliCommand::Resume { name } => resume(&registry, &name).await,
@@ -954,6 +970,8 @@ enum CreateStep {
     Enroll,
     /// The host daemon answers, so the first dispatch is not the first failure.
     EnsureHost,
+    /// A bare machine has the one thing the tunnel needs: `python3`.
+    VerifyBare,
 }
 
 impl CreateStep {
@@ -968,6 +986,7 @@ impl CreateStep {
             CreateStep::ModelEgress => "model_egress",
             CreateStep::Enroll => "enroll",
             CreateStep::EnsureHost => "ensure_host",
+            CreateStep::VerifyBare => "verify_bare",
         }
     }
 }
@@ -988,15 +1007,26 @@ trait ProvisionSteps: Send + Sync {
     async fn model_egress(&self, home: &str) -> Result<ModelEgress, StepFailure>;
     async fn enroll(&self) -> Result<Option<String>, StepFailure>;
     async fn ensure_host(&self) -> Result<(), StepFailure>;
+    async fn verify_bare(&self) -> Result<(), StepFailure>;
 }
 
 /// Run every step in order, stopping at the first failure.
 ///
+/// A bare machine takes none of the steps that install something or push a credential.
 async fn run_steps<S: ProvisionSteps + ?Sized>(
     steps: &S,
     role: Role,
     transport: Transport,
+    profile: Profile,
 ) -> Result<ModelEgress, StepFailure> {
+    if profile == Profile::Bare {
+        eprintln!("[cloud 1/2] waiting for sandbox ready...");
+        steps.wait_ready().await?;
+        eprintln!("[cloud 2/2] checking the bare sandbox...");
+        steps.connect().await?;
+        steps.verify_bare().await?;
+        return Ok(ModelEgress::Direct);
+    }
     eprintln!("[cloud 1/5] waiting for sandbox ready...");
     steps.wait_ready().await?;
     eprintln!("[cloud 2/5] connecting and pushing agent credentials...");
@@ -1040,7 +1070,12 @@ async fn finish_create(
     steps: &dyn ProvisionSteps,
 ) -> Result<ModelEgress, StepFailure> {
     let rollback = MachineRollback { context, provider };
-    rollback_on_failure(&rollback, &row.name, run_steps(steps, role, transport)).await
+    rollback_on_failure(
+        &rollback,
+        &row.name,
+        run_steps(steps, role, transport, row.profile),
+    )
+    .await
 }
 
 /// The production rollback: [`discard`], which deletes the machine and releases its slot.
@@ -1212,6 +1247,13 @@ impl ProvisionSteps for LiveSteps<'_> {
         let access = self.access().await?;
         ensure_host(access).await.map_err(|error| {
             StepFailure::new(format!("{}: {error}", CreateStep::EnsureHost.as_str()))
+        })
+    }
+
+    async fn verify_bare(&self) -> Result<(), StepFailure> {
+        let access = self.access().await?;
+        verify_bare(access).await.map_err(|error| {
+            StepFailure::new(format!("{}: {error}", CreateStep::VerifyBare.as_str()))
         })
     }
 }
@@ -1392,6 +1434,8 @@ async fn acquire_box(
             .rows
             .iter()
             .filter(|r| !r.is_tombstone() && r.state == SandboxState::Ready)
+            // The caller gets a dispatch socket, which only an omo machine can answer.
+            .filter(|r| r.profile == Profile::Omo)
             .filter(|r| explicit_provider.is_none_or(|p| r.provider == p))
             .map(|r| r.name.clone())
             .collect();
@@ -1468,7 +1512,7 @@ async fn acquire_box(
             Err(error) => return fail(EXIT_FAILURE, &error),
         };
         eprintln!("[cloud] provisioning pooled box `{machine_name}` on {provider_name}...");
-        match provision_machine(&context, provider_name, &machine_name, ttl).await {
+        match provision_machine(&context, provider_name, &machine_name, ttl, Profile::Omo).await {
             Ok((row, _egress)) => {
                 let Some(provider) = registry.get(&row.provider) else {
                     let _ = pool.release(&row.name, Some(&lease.lease_id), true);
@@ -1711,6 +1755,7 @@ async fn provision_machine(
     provider_name: &str,
     name: &str,
     ttl: Option<u64>,
+    profile: Profile,
 ) -> Result<(CatalogRow, ModelEgress), (i32, String)> {
     let CreateContext {
         registry,
@@ -1742,6 +1787,7 @@ async fn provision_machine(
         catalog,
         slots,
         scheduler,
+        profile,
     )
     .await
     .map_err(|error| {
@@ -1821,7 +1867,7 @@ async fn run_task(
             .map(str::to_string)
             .unwrap_or_else(|| format!("fx-run-{}-{attempt}", unix_seconds()));
         eprintln!("[cloud] provisioning `{machine_name}` on {provider_name}...");
-        match provision_machine(&context, provider_name, &machine_name, ttl).await {
+        match provision_machine(&context, provider_name, &machine_name, ttl, Profile::Omo).await {
             Ok(result) => {
                 provisioned = Some(result);
                 break;
@@ -2133,6 +2179,7 @@ async fn create(
     provider_name: &str,
     name: &str,
     ttl: Option<u64>,
+    profile: Profile,
     json: bool,
 ) -> i32 {
     let catalog = match catalog_store() {
@@ -2153,7 +2200,7 @@ async fn create(
         slots: &slots,
         scheduler: &scheduler,
     };
-    create_with(&context, provider_name, name, ttl, json).await
+    create_with(&context, provider_name, name, ttl, profile, json).await
 }
 
 async fn create_with(
@@ -2161,9 +2208,10 @@ async fn create_with(
     provider_name: &str,
     name: &str,
     ttl: Option<u64>,
+    profile: Profile,
     json: bool,
 ) -> i32 {
-    let (row, egress) = match provision_machine(context, provider_name, name, ttl).await {
+    let (row, egress) = match provision_machine(context, provider_name, name, ttl, profile).await {
         Ok(pair) => pair,
         Err((code, detail)) => return fail(code, &detail),
     };
@@ -2181,7 +2229,11 @@ async fn create_with(
         println!("sandbox   {}", row.sandbox_id);
         println!("transport {}", transport_token(transport));
         println!("egress    {}", egress.as_str());
-        println!("socket    ferryx-cli cloud socket {}", row.name);
+        println!("profile   {}", row.profile.as_str());
+        match row.profile {
+            Profile::Omo => println!("socket    ferryx-cli cloud socket {}", row.name),
+            Profile::Bare => println!("exec      ferryx-cli cloud exec {} -- <cmd...>", row.name),
+        }
     }
     sweep_after(context.registry, context.catalog).await;
     EXIT_OK
@@ -2449,6 +2501,9 @@ async fn socket(registry: &ProviderRegistry, name: &str) -> i32 {
         Ok(found) => found,
         Err(code) => return code,
     };
+    if let Err(code) = require_omo(&row) {
+        return code;
+    }
     let access = match open_access(&provider, &row).await {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
@@ -2493,6 +2548,9 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
         Ok(found) => found,
         Err(code) => return code,
     };
+    if let Err(code) = require_omo(&row) {
+        return code;
+    }
     match row.transport {
         Transport::Ssh => {
             #[cfg(not(unix))]
@@ -2961,6 +3019,9 @@ async fn mhc(registry: &ProviderRegistry, name: &str, argv: &[String]) -> i32 {
         Ok(found) => found,
         Err(code) => return code,
     };
+    if let Err(code) = require_omo(&row) {
+        return code;
+    }
     let access = match open_access(&provider, &row).await {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
@@ -2994,7 +3055,7 @@ async fn exec(registry: &ProviderRegistry, name: &str, argv: &[String], timeout_
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
     let command = exec_command_line(argv);
-    let result = match access.run(&command, timeout_secs).await {
+    let result = match while_in_use(&catalog, name, access.run(&command, timeout_secs)).await {
         Ok(result) => result,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
@@ -3461,6 +3522,64 @@ async fn establish_model_egress(
         ));
     }
     Ok(egress)
+}
+
+/// The tunnel's box half is a stdlib Python script, so `python3` is all a bare machine must have.
+async fn verify_bare(access: &Access) -> Result<(), String> {
+    let result = access.run("command -v python3 >/dev/null", 60).await?;
+    if result.exit_code != Some(0) {
+        return Err(format!(
+            "the sandbox image has no python3, which the credential tunnel needs: {}",
+            tail(&result.stderr, 300)
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a verb that talks to the omo runtime on a machine that was created without one.
+fn require_omo(row: &CatalogRow) -> Result<(), i32> {
+    match row.profile {
+        Profile::Omo => Ok(()),
+        Profile::Bare => Err(fail(
+            EXIT_REFUSED,
+            &format!(
+                "BARE_MACHINE: {} has no agent runtime; run a command with `ferryx-cli cloud exec {} -- <cmd...>`",
+                row.name, row.name
+            ),
+        )),
+    }
+}
+
+/// How often a running command marks its machine as used. Below the 60 s floor of an idle window,
+/// so no permitted window can expire under a live command.
+const USE_HEARTBEAT: Duration = Duration::from_secs(20);
+
+/// Drive `work` while keeping `name` out of the sweep's idle stop. The hard deadline still holds.
+async fn while_in_use<T>(
+    catalog: &CatalogStore,
+    name: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let mut work = std::pin::pin!(work);
+    let mut beat = tokio::time::interval(USE_HEARTBEAT);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = beat.tick() => {
+                let row_name = name.to_string();
+                let used_at = now_ms();
+                if let Err(error) = catalog
+                    .modify(move |latest| {
+                        latest.touch(&row_name, used_at);
+                    })
+                    .await
+                {
+                    eprintln!("[cloud] cannot mark {name} as in use: {error:?}");
+                }
+            }
+        }
+    }
 }
 
 /// `omo host ensure`, run before any dispatch: the host daemon exits after 15 minutes idle.
@@ -4016,6 +4135,7 @@ fn row_json(row: &CatalogRow, live: Option<SandboxState>) -> Value {
         "hardDeadline": row.hard_deadline,
         "socketPath": row.socket_path,
         "slot": row.slot,
+        "profile": row.profile.as_str(),
     })
 }
 
@@ -4255,9 +4375,18 @@ mod tests {
                 provider: "e2b".into(),
                 name: "box-1".into(),
                 ttl: None,
+                profile: Profile::Omo,
                 json: false,
             })
         );
+        assert!(matches!(
+            parse(&["ferryx-cli", "cloud", "create", "--provider", "e2b", "--name", "b", "--profile", "bare"]),
+            Ok(CloudCliCommand::Create {
+                profile: Profile::Bare,
+                ..
+            })
+        ));
+        assert!(parse(&["ferryx-cli", "cloud", "create", "--provider", "e2b", "--name", "b", "--profile", "x"]).is_err());
         assert_eq!(
             parse(&[
                 "ferryx-cli",
@@ -4275,6 +4404,7 @@ mod tests {
                 provider: "e2b".into(),
                 name: "box-1".into(),
                 ttl: Some(1_800),
+                profile: Profile::Omo,
                 json: true,
             })
         );
@@ -4524,6 +4654,7 @@ mod tests {
             state: SandboxState::Ready,
             socket_path: None,
             slot: Some("record-1".into()),
+            profile: Profile::Omo,
         };
         let live = row_json(&row, Some(SandboxState::Stopped));
         assert_eq!(live["state"], "stopped");
@@ -4978,6 +5109,58 @@ mod housekeeping_tests {
         async fn ensure_host(&self) -> Result<(), StepFailure> {
             self.step(CreateStep::EnsureHost)
         }
+
+        async fn verify_bare(&self) -> Result<(), StepFailure> {
+            self.step(CreateStep::VerifyBare)
+        }
+    }
+
+    /// The whole point of a bare machine: no step that installs an engine, pushes a credential or
+    /// enrolls a relay record is ever reached, and a failure still deletes the machine.
+    #[tokio::test]
+    async fn a_bare_create_runs_no_credential_step_and_rolls_back_on_failure() {
+        let fixture = Fixture::new();
+        let provider = std::sync::Arc::new(crate::cloud_host::provider::fake::FakeProvider::new());
+        let mut registry = ProviderRegistry::new();
+        registry.insert("fake", provider.clone());
+        let created = lifecycle::create_with_scheduler(
+            provider.as_ref(),
+            "fake",
+            CreateSandbox {
+                idempotency_key: "fx-bare".to_string(),
+                name: "bare-1".to_string(),
+                ttl_seconds: None,
+                env: BTreeMap::new(),
+            },
+            &fixture.catalog,
+            &fixture.slots,
+            &fixture.scheduler,
+            Profile::Bare,
+        )
+        .await
+        .expect("created");
+
+        let steps = FaultySteps::failing_at(CreateStep::VerifyBare);
+        let failure = finish_create(
+            fixture.context(&registry),
+            provider.as_ref(),
+            &created.row,
+            Role::Relay,
+            Transport::Relay,
+            &steps,
+        )
+        .await
+        .expect_err("verify_bare failed");
+        assert!(failure.detail.starts_with("verify_bare"), "{}", failure.detail);
+        assert_eq!(
+            steps.reached(),
+            vec![
+                CreateStep::WaitReady,
+                CreateStep::Connect,
+                CreateStep::VerifyBare
+            ]
+        );
+        assert!(provider.live_ids().is_empty(), "the bare machine is still billing");
     }
 
     /// Every step a relay create runs, in order, so a step added to `run_steps` without a case
@@ -5018,6 +5201,7 @@ mod housekeeping_tests {
                 &fixture.catalog,
                 &fixture.slots,
                 &fixture.scheduler,
+                Profile::Omo,
             )
             .await
             .expect("created");
@@ -5094,6 +5278,7 @@ mod housekeeping_tests {
             &fixture.catalog,
             &fixture.slots,
             &fixture.scheduler,
+            Profile::Omo,
         )
         .await
         .expect("created");
@@ -5154,6 +5339,7 @@ mod housekeeping_tests {
             &fixture.catalog,
             &fixture.slots,
             &fixture.scheduler,
+            Profile::Omo,
         )
         .await
         .expect("created");
@@ -5217,6 +5403,7 @@ mod housekeeping_tests {
             &fixture.catalog,
             &fixture.slots,
             &fixture.scheduler,
+            Profile::Omo,
         )
         .await
         .expect("created");
@@ -5316,6 +5503,7 @@ mod housekeeping_tests {
             state: SandboxState::Stopped,
             socket_path: None,
             slot: None,
+            profile: Profile::Omo,
         });
         fixture.catalog.save(&catalog).await.expect("saved");
 

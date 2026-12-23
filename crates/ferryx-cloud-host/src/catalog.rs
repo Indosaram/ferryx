@@ -35,6 +35,27 @@ pub const CATALOG_FILE: &str = "cloud-hosts.json";
 /// Schema version this build writes. A file carrying a newer one is refused, never rewritten.
 pub const CATALOG_VERSION: u32 = 1;
 
+/// What `create` puts on a machine, and so which verbs may use it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    /// The omo runtime, the filtered agent files and a dispatch socket. Rows written before
+    /// profiles existed are all of this kind, which is why it is the default.
+    #[default]
+    Omo,
+    /// Nothing of ours: no engine, no credential, no relay record.
+    Bare,
+}
+
+impl Profile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Profile::Omo => "omo",
+            Profile::Bare => "bare",
+        }
+    }
+}
+
 /// One machine we created, from `create` until the provider confirms it is gone.
 ///
 /// Times are unix milliseconds so they line up with [`super::ListedSandbox::created_at`] and a
@@ -68,6 +89,9 @@ pub struct CatalogRow {
     /// cannot drift, and the keypair never enters the catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    /// What `create` installed. A bare machine has no engine to dispatch to.
+    #[serde(default)]
+    pub profile: Profile,
 }
 
 impl CatalogRow {
@@ -442,6 +466,7 @@ mod tests {
             state,
             socket_path: None,
             slot: None,
+            profile: Profile::Omo,
         }
     }
 
@@ -455,6 +480,15 @@ mod tests {
             location_in(Path::new("/Users/someone")),
             PathBuf::from("/Users/someone/.ferryx/cloud-hosts.json")
         );
+    }
+
+    #[test]
+    fn a_row_written_before_profiles_existed_is_an_omo_machine() {
+        let mut value =
+            serde_json::to_value(row("fx-a", SandboxState::Ready)).expect("serialize");
+        value.as_object_mut().expect("object").remove("profile");
+        let old: CatalogRow = serde_json::from_value(value).expect("an old row still loads");
+        assert_eq!(old.profile, Profile::Omo);
     }
 
     #[tokio::test]
