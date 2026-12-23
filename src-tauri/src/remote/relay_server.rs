@@ -11852,32 +11852,46 @@ pub(crate) mod tests {
         device_public: String,
         gateway: tokio::io::DuplexStream,
     ) -> tokio::task::JoinHandle<()> {
-        use crate::remote::attach_crypto::WebSocketByteStream;
-        use crate::remote::session_transport::{
-            establish_session, proxy_secure_to_gateway, SessionTransport,
-        };
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
         tokio::spawn(async move {
-            let (ws, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
-                .await
-                .expect("daemon data half");
-            let expected = STANDARD.decode(&device_public).expect("device key");
-            let transport = establish_session(
-                WebSocketByteStream::new(ws),
-                true,
-                Some(&machine),
-                machine_id,
-                &session,
-                "7",
-                move |key: &[u8; 32]| key.as_slice() == expected.as_slice(),
-            )
-            .await
-            .expect("attached session");
-            let SessionTransport::Attached { secure, .. } = transport else {
-                panic!("expected an attached transport");
-            };
-            let _ = proxy_secure_to_gateway(secure, gateway).await;
+            let secure = accept_e2e_session(base, session, machine_id, machine, device_public);
+            let secure = secure.await;
+            let _ =
+                crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await;
         })
+    }
+
+    /// The daemon's side of the attach handshake of `session`, over the relay's data route.
+    async fn accept_e2e_session(
+        base: String,
+        session: String,
+        machine_id: &'static str,
+        machine: crate::remote::attach_identity::AttachIdentity,
+        device_public: String,
+    ) -> crate::remote::attach_crypto::SecureStream<
+        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    > {
+        use crate::remote::attach_crypto::WebSocketByteStream;
+        use crate::remote::session_transport::{establish_session, SessionTransport};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let (ws, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
+            .await
+            .expect("daemon data half");
+        let expected = STANDARD.decode(&device_public).expect("device key");
+        let transport = establish_session(
+            WebSocketByteStream::new(ws),
+            true,
+            Some(&machine),
+            machine_id,
+            &session,
+            "7",
+            move |key: &[u8; 32]| key.as_slice() == expected.as_slice(),
+        )
+        .await
+        .expect("attached session");
+        let SessionTransport::Attached { secure, .. } = transport else {
+            panic!("expected an attached transport");
+        };
+        secure
     }
 
     fn http_response_complete(raw: &[u8]) -> bool {
@@ -11897,8 +11911,9 @@ pub(crate) mod tests {
         raw.len() >= split + 4 + length
     }
 
-    /// A supervisor chat turn of the largest size crosses the relay inside the end-to-end session
-    /// and is answered by the holder's real route.
+    /// A supervisor chat turn of the largest size crosses the relay inside the end-to-end session,
+    /// over the shared multiplexed stream and over the legacy tunnel that stands in for it, and is
+    /// answered by the holder's real route.
     #[tokio::test]
     async fn a_chat_turn_of_the_largest_size_crosses_the_relay_end_to_end() {
         use crate::remote::auth::{DeviceAccessScope, DevicePermission};
@@ -11943,32 +11958,6 @@ pub(crate) mod tests {
         )
         .unwrap()
         .public_key;
-        let allocated = allocate_e2e(&http, RELAY_TOKEN, MACHINE).await;
-        notices.recv().await.expect("control notice");
-        let (mut to_gateway, gateway_local) = tokio::io::duplex(64 * 1024);
-        let bridge = tokio::spawn(async move {
-            let mut tcp = tokio::net::TcpStream::connect(gateway_addr).await.unwrap();
-            let _ = tokio::io::copy_bidirectional(&mut to_gateway, &mut tcp).await;
-        });
-        let daemon = spawn_e2e_daemon(
-            base.clone(),
-            allocated.session_id.clone(),
-            MACHINE,
-            machine.clone(),
-            device_public,
-            gateway_local,
-        );
-        let mut secure = crate::paired_host::attach::attach_relay_session(
-            &base,
-            &allocated.session_id,
-            MACHINE,
-            &machine.public_key,
-            "7",
-            client_dir.path(),
-        )
-        .await
-        .expect("client attach handshake");
-
         let op = |binding: &str| {
             serde_json::json!({"op": "listThreads", "query": {"projectBinding": binding}})
                 .to_string()
@@ -11976,31 +11965,71 @@ pub(crate) mod tests {
         let limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
         let body = op(&"x".repeat(limit - op("").len()));
         assert_eq!(body.len(), limit);
-        let request = format!(
-            "POST /api/v1/supervisor/peer/chat HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {limit}\r\n\r\n{body}"
-        );
-        let answered = timeout(Duration::from_secs(600), async {
-            for chunk in request
-                .as_bytes()
-                .chunks(crate::remote::attach_crypto::MAX_ATTACH_FRAME)
-            {
-                secure.send_frame(chunk).await.expect("send the turn");
-            }
-            let mut response = Vec::new();
-            while !http_response_complete(&response) {
-                response.extend_from_slice(&secure.recv_frame().await.expect("response frame"));
-            }
-            String::from_utf8(response).unwrap()
-        })
-        .await
-        .expect("the turn is answered in time");
-        crate::hub_runtime::chat_dispatch::use_test_stores(None);
+        let headers = [
+            ("Authorization", format!("Bearer {bearer}")),
+            ("Content-Type", "application/json".to_owned()),
+        ];
 
-        assert!(answered.starts_with("HTTP/1.1 200 OK\r\n"), "{answered}");
-        assert!(answered.contains(r#""threads":[]"#), "{answered}");
-        for task in [bridge, daemon, gateway, server] {
-            task.abort();
+        for multiplexed in [true, false] {
+            let allocated = allocate_e2e(&http, RELAY_TOKEN, MACHINE).await;
+            notices.recv().await.expect("control notice");
+            let accepted = accept_e2e_session(
+                base.clone(),
+                allocated.session_id.clone(),
+                MACHINE,
+                machine.clone(),
+                device_public.clone(),
+            );
+            let daemon = tokio::spawn(async move {
+                let connect = move || tokio::net::TcpStream::connect(gateway_addr);
+                crate::remote::session_transport::serve_secure_gateway(accepted.await, connect)
+                    .await
+            });
+            let secure = crate::paired_host::attach::attach_relay_session(
+                &base,
+                &allocated.session_id,
+                MACHINE,
+                &machine.public_key,
+                "7",
+                client_dir.path(),
+            )
+            .await
+            .expect("client attach handshake");
+            let (method, path) = ("POST", "/api/v1/supervisor/peer/chat");
+            let sent = Some(body.as_bytes());
+            let answered = timeout(Duration::from_secs(300), async {
+                if multiplexed {
+                    let mux = crate::paired_host::relay_mux::handshake_stream(secure)
+                        .await
+                        .unwrap_or_else(|error| panic!("{error:?}"));
+                    let mut stream = mux.open_stream().unwrap();
+                    crate::paired_host::secure_http::mux_http_request(
+                        &mut stream,
+                        method,
+                        path,
+                        &headers,
+                        sent,
+                        64 * 1024,
+                    )
+                    .await
+                } else {
+                    crate::paired_host::secure_http::SecureHttpSession::over(secure)
+                        .request(method, path, &headers, sent, 64 * 1024)
+                        .await
+                        .map(|(response, _)| response)
+                }
+            })
+            .await
+            .expect("the turn is answered in time")
+            .unwrap_or_else(|(error, _)| panic!("multiplexed {multiplexed}: {}", error.code));
+            daemon.abort();
+            let answer = String::from_utf8_lossy(&answered.body);
+            assert_eq!(answered.status, 200, "multiplexed {multiplexed}: {answer}");
+            assert_eq!(answer, r#"{"threads":[]}"#, "multiplexed {multiplexed}");
         }
+        crate::hub_runtime::chat_dispatch::use_test_stores(None);
+        gateway.abort();
+        server.abort();
     }
 
     #[tokio::test]

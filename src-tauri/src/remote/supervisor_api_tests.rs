@@ -2506,8 +2506,8 @@ async fn a_kept_checkpoint_is_served_only_to_a_machine_of_the_account_that_names
 
         // A device the account did not vouch for: a phone, or a machine of another account.
         let (status, id, body) = read("?supervisorId=work", &outsider).await;
-        assert_eq!((status, id), (409, None));
-        assert_eq!(code(&body), crate::hub_runtime::SUPERVISOR_NOT_HOSTED);
+        assert_eq!((status, id), (403, None));
+        assert_eq!(code(&body), "FORBIDDEN");
 
         for (query, status, refusal) in [
             ("?supervisorId=gone", 404, "SUPERVISOR_UNKNOWN"),
