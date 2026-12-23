@@ -2385,18 +2385,13 @@ async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
         }
         Err(error) => return fail(EXIT_FAILURE, &format!("stop failed: {error}")),
     }
-    let mut updated = row;
-    updated.state = state_after(provider.as_ref(), &updated).await;
-    let updated_to_save = updated.clone();
-    if let Err(error) = catalog
-        .modify(move |latest| {
-            latest.upsert(updated_to_save);
-        })
-        .await
+    let new_state = state_after(provider.as_ref(), &row).await;
+    if let Err(error) =
+        update_row_state(&catalog, &row.name, &row.sandbox_id, new_state, None).await
     {
         return fail(EXIT_FAILURE, &format!("cannot record the stop: {error:?}"));
     }
-    println!("{} {}", updated.name, updated.state);
+    println!("{} {}", row.name, new_state);
     sweep_after(registry, &catalog).await;
     EXIT_OK
 }
@@ -2411,25 +2406,55 @@ async fn resume(registry: &ProviderRegistry, name: &str) -> i32 {
         Ok(()) => {}
         Err(error) => return fail(EXIT_FAILURE, &format!("resume failed: {error}")),
     }
-    let mut updated = row;
-    updated.state = state_after(provider.as_ref(), &updated).await;
+    let new_state = state_after(provider.as_ref(), &row).await;
     // Resuming is use: the idle clock starts again from here.
-    updated.last_used_at = now_ms();
-    let updated_to_save = updated.clone();
-    if let Err(error) = catalog
-        .modify(move |latest| {
-            latest.upsert(updated_to_save);
-        })
-        .await
+    let touched_at = now_ms();
+    if let Err(error) = update_row_state(
+        &catalog,
+        &row.name,
+        &row.sandbox_id,
+        new_state,
+        Some(touched_at),
+    )
+    .await
     {
         return fail(
             EXIT_FAILURE,
             &format!("cannot record the resume: {error:?}"),
         );
     }
-    println!("{} {}", updated.name, updated.state);
+    println!("{} {}", row.name, new_state);
     sweep_after(registry, &catalog).await;
     EXIT_OK
+}
+
+/// Update `state` (and optionally advance `last_used_at`) only when the catalog still holds the
+/// exact same live sandbox, so a concurrent delete/recreate/touch is never overwritten by a stale
+/// pre-RPC row snapshot.
+async fn update_row_state(
+    catalog: &CatalogStore,
+    name: &str,
+    sandbox_id: &str,
+    state: SandboxState,
+    touched_at: Option<i64>,
+) -> Result<(), crate::ipc::IpcError> {
+    let name = name.to_string();
+    let sandbox_id = sandbox_id.to_string();
+    catalog
+        .modify(move |latest| {
+            if let Some(existing) = latest.rows.iter_mut().find(|existing| {
+                existing.name == name
+                    && existing.sandbox_id == sandbox_id
+                    && !existing.is_tombstone()
+            }) {
+                existing.state = state;
+                if let Some(ts) = touched_at {
+                    existing.last_used_at = existing.last_used_at.max(ts);
+                }
+            }
+        })
+        .await
+        .map(|_| ())
 }
 
 async fn delete(registry: &ProviderRegistry, name: &str) -> i32 {
@@ -2508,28 +2533,62 @@ async fn wait_for_socket(path: &Path, budget: Duration) -> Result<(), String> {
     }
 }
 
-/// Wait until a scoped socket holder answers on `path`, surfacing its stderr immediately if the
-/// child exits early instead of waiting out the entire timeout.
+/// Wait until a scoped socket holder answers on `path`, draining its stderr continuously from the
+/// start so verbose startup logs never deadlock the pipe and both early exits and timeouts report
+/// the holder's diagnostic tail.
 async fn wait_for_scoped_socket(
     path: &Path,
     child: &mut tokio::process::Child,
     budget: Duration,
 ) -> Result<(), String> {
+    const STDERR_TAIL_CAP: usize = 8 * 1024;
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let drain_task = child.stderr.take().map(|mut stderr| {
+        let captured = std::sync::Arc::clone(&captured);
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut chunk = [0u8; 2048];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let mut buf = captured
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        buf.extend_from_slice(&chunk[..read]);
+                        if buf.len() > STDERR_TAIL_CAP {
+                            let excess = buf.len() - STDERR_TAIL_CAP;
+                            buf.drain(..excess);
+                        }
+                    }
+                }
+            }
+        })
+    });
+
+    let read_tail = |buf: &std::sync::Mutex<Vec<u8>>| -> String {
+        let bytes = buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tail(&String::from_utf8_lossy(&bytes), 400)
+    };
+
     let deadline = Instant::now() + budget;
     loop {
         if crate::paired_host::socket_forward::probe(path)
             .await
             .is_ok()
         {
-            if let Some(mut stderr) = child.stderr.take() {
-                tokio::spawn(async move {
-                    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-                });
-            }
+            // Keep the background task running until child stderr hits EOF so the holder never
+            // blocks on a full pipe later either.
+            let _ = drain_task;
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
-            let detail = drain_child_stderr(child).await;
+            if let Some(task) = drain_task {
+                let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+            }
+            let detail = read_tail(&captured);
             return Err(if detail.is_empty() {
                 format!(
                     "the dispatch socket holder exited with {status} before {} answered",
@@ -2543,24 +2602,56 @@ async fn wait_for_scoped_socket(
             });
         }
         if Instant::now() >= deadline {
-            return Err(format!(
-                "the dispatch socket {} did not answer within {}ms",
-                path.display(),
-                budget.as_millis()
-            ));
+            if let Some(task) = drain_task {
+                task.abort();
+            }
+            let detail = read_tail(&captured);
+            return Err(if detail.is_empty() {
+                format!(
+                    "the dispatch socket {} did not answer within {}ms",
+                    path.display(),
+                    budget.as_millis()
+                )
+            } else {
+                format!(
+                    "the dispatch socket {} did not answer within {}ms: {detail}",
+                    path.display(),
+                    budget.as_millis()
+                )
+            });
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-async fn drain_child_stderr(child: &mut tokio::process::Child) -> String {
-    use tokio::io::AsyncReadExt as _;
-    let Some(mut stderr) = child.stderr.take() else {
-        return String::new();
+/// Wait until the model bridge signals readiness, or surface the real exit error when the bridge
+/// task stops before sending `ready` (even if `ready_tx` drops slightly before the `JoinHandle`
+/// resolves).
+#[cfg(any(unix, test))]
+async fn wait_for_model_bridge_ready(
+    ready_rx: tokio::sync::oneshot::Receiver<()>,
+    bridge: &mut tokio::task::JoinHandle<Result<(), String>>,
+    budget: Duration,
+) -> Result<(), String> {
+    let format_join = |joined: Result<Result<(), String>, tokio::task::JoinError>| match joined {
+        Ok(Ok(())) => "the channel closed before listening".to_string(),
+        Ok(Err(error)) => error,
+        Err(error) => error.to_string(),
     };
-    let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_millis(500), stderr.read_to_end(&mut buf)).await;
-    tail(&String::from_utf8_lossy(&buf), 400)
+    tokio::select! {
+        waited = tokio::time::timeout(budget, ready_rx) => match waited {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => match tokio::time::timeout(Duration::from_secs(2), bridge).await {
+                Ok(joined) => Err(format_join(joined)),
+                Err(_) => Err("the bridge channel closed before listening".to_string()),
+            },
+            Err(_) => Err(format!(
+                "the model bridge did not report ready within {}s",
+                budget.as_secs()
+            )),
+        },
+        joined = &mut *bridge => Err(format_join(joined)),
+    }
 }
 
 /// MODE=A: publish a local socket that answers the box's RPC protocol, print it, and let the
@@ -2685,21 +2776,9 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                     // Wait until `model-bridge.py` binds its loopback listener and sends its
                     // `ready` frame before running the in-box `--probe`; launching both at once
                     // races and fails with Connection refused.
-                    let listening = tokio::select! {
-                        waited = tokio::time::timeout(Duration::from_secs(30), ready_rx) => match waited {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(_)) => Err("the bridge channel closed before listening".to_string()),
-                            Err(_) => Err("the model bridge did not report ready within 30s".to_string()),
-                        },
-                        joined = &mut bridge => {
-                            let detail = match joined {
-                                Ok(Ok(())) => "the channel closed before listening".to_string(),
-                                Ok(Err(error)) => error,
-                                Err(error) => error.to_string(),
-                            };
-                            Err(detail)
-                        }
-                    };
+                    let listening =
+                        wait_for_model_bridge_ready(ready_rx, &mut bridge, Duration::from_secs(30))
+                            .await;
                     if let Err(error) = listening {
                         eprintln!("cannot bridge {name}'s model calls: {error}");
                         bridge.abort();
@@ -6273,6 +6352,155 @@ mod housekeeping_tests {
             }))
             .as_deref(),
             Some("hello cloud")
+        );
+    }
+
+    #[tokio::test]
+    async fn update_row_state_ignores_deleted_or_replaced_sandboxes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CatalogStore::at(dir.path().join("cloud-hosts.json"));
+        let base = CatalogRow {
+            name: "fx-state".into(),
+            provider: "daytona".into(),
+            sandbox_id: "sbx-1".into(),
+            transport: Transport::Ssh,
+            created_at: 100,
+            last_used_at: 500,
+            ttl_seconds: 1800,
+            hard_deadline: 10_000,
+            state: SandboxState::Ready,
+            socket_path: None,
+            slot: None,
+            profile: Profile::Omo,
+        };
+        store
+            .modify({
+                let base = base.clone();
+                move |catalog| {
+                    catalog.upsert(base);
+                }
+            })
+            .await
+            .expect("seed");
+
+        // Normal update advances state without regressing a newer last_used_at.
+        update_row_state(
+            &store,
+            "fx-state",
+            "sbx-1",
+            SandboxState::Stopped,
+            Some(200),
+        )
+        .await
+        .expect("update live row");
+        let after = store.load().await.expect("load");
+        let row = after.row("fx-state").expect("row");
+        assert_eq!(row.state, SandboxState::Stopped);
+        assert_eq!(row.last_used_at, 500);
+
+        // Tombstone must never be resurrected by a late stop/resume write.
+        store
+            .modify(|catalog| {
+                catalog.rows[0].state = SandboxState::Deleted;
+            })
+            .await
+            .expect("mark deleted");
+        update_row_state(&store, "fx-state", "sbx-1", SandboxState::Ready, Some(900))
+            .await
+            .expect("skip deleted row");
+        assert_eq!(
+            store
+                .load()
+                .await
+                .expect("load")
+                .row("fx-state")
+                .unwrap()
+                .state,
+            SandboxState::Deleted
+        );
+
+        // A recreated row with a new sandbox_id must not be clobbered by an old sandbox_id write.
+        store
+            .modify(|catalog| {
+                catalog.rows[0].sandbox_id = "sbx-2".into();
+                catalog.rows[0].state = SandboxState::Ready;
+            })
+            .await
+            .expect("recreate");
+        update_row_state(&store, "fx-state", "sbx-1", SandboxState::Stopped, None)
+            .await
+            .expect("skip mismatched sandbox_id");
+        let final_row = store
+            .load()
+            .await
+            .expect("load")
+            .row("fx-state")
+            .unwrap()
+            .clone();
+        assert_eq!(final_row.sandbox_id, "sbx-2");
+        assert_eq!(final_row.state, SandboxState::Ready);
+    }
+
+    #[tokio::test]
+    async fn wait_for_model_bridge_ready_surfaces_task_error_after_sender_drop() {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut bridge = tokio::spawn(async move {
+            drop(ready_tx);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Err::<(), String>("cannot read models.json: missing".to_string())
+        });
+        let err = wait_for_model_bridge_ready(ready_rx, &mut bridge, Duration::from_secs(5))
+            .await
+            .expect_err("must surface real bridge error");
+        assert!(
+            err.contains("cannot read models.json: missing"),
+            "expected real error instead of generic channel-closed message: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_scoped_socket_drains_large_stderr_and_reports_timeout_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_socket = dir.path().join("never-created.sock");
+
+        // 1. Heavy stderr (>128 KiB) before exiting must never deadlock the pipe and must surface
+        //    the trailing diagnostic text immediately.
+        let mut noisy = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do printf 'noise-line-0123456789012345678901234567890123456789\\n' >&2; i=$((i+1)); done; printf 'FINAL_BRIDGE_REASON\\n' >&2; exit 2",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn noisy child");
+        let err = wait_for_scoped_socket(&missing_socket, &mut noisy, Duration::from_secs(10))
+            .await
+            .expect_err("exited child must fail");
+        assert!(
+            err.contains("FINAL_BRIDGE_REASON"),
+            "early exit must keep stderr tail without deadlocking: {err}"
+        );
+
+        // 2. Hung child that writes stderr and stays alive must include its stderr tail on timeout.
+        let mut hung = tokio::process::Command::new("sh")
+            .args(["-c", "printf 'WAITING_ON_TUNNEL\\n' >&2; sleep 10"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn hung child");
+        let err = wait_for_scoped_socket(&missing_socket, &mut hung, Duration::from_millis(250))
+            .await
+            .expect_err("hung child must time out");
+        let _ = hung.kill().await;
+        assert!(
+            err.contains("WAITING_ON_TUNNEL"),
+            "timeout must include accumulated stderr tail: {err}"
         );
     }
 }
