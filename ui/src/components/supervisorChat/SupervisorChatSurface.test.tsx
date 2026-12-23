@@ -902,10 +902,29 @@ describe("a send that was not confirmed", () => {
     expect(await screen.findByText("This message had already run. It was not run again.")).toBeInTheDocument();
   });
 
-  it("returns to the composer when it was refused before the turn", async () => {
-    await lose("INVALID_REQUEST");
-    expect(input()).toHaveValue("deploy it");
-    expect(unconfirmed()).toBeNull();
+  it.each(["INVALID_REQUEST", "NOT_FOUND", "REQUEST_CONFLICT", "SUPERVISOR_STANDBY", "SUPERVISOR_NOT_HOSTED", "FORBIDDEN"])(
+    "is not called unconfirmed after %s, which the holder decides before any turn",
+    async (code) => {
+      await lose(code);
+      expect(input()).toHaveValue("deploy it");
+      expect(unconfirmed()).toBeNull();
+    },
+  );
+
+  it("stays on screen when storage takes nothing", async () => {
+    const full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    try {
+      const { fake } = await lose();
+      expect(unconfirmed()).toHaveTextContent("deploy it");
+      fireEvent.click(screen.getByTestId("chat-retry"));
+      await screen.findByText("echo: deploy it");
+      expect(sends(fake)[1]!.input).toEqual(sends(fake)[0]!.input);
+      expect(unconfirmed()).toBeNull();
+    } finally {
+      full.mockRestore();
+    }
   });
 
   it("goes with a revoked account", async () => {

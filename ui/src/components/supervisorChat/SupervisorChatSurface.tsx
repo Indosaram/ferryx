@@ -122,7 +122,14 @@ type DeferredQueuedRow = {
 };
 
 /** Refusals decided before a turn could start. Any other error leaves open whether the send ran. */
-const REFUSED_BEFORE_THE_TURN: ReadonlySet<string> = new Set(["INVALID_REQUEST", "NOT_FOUND", "REQUEST_CONFLICT", SUPERVISOR_STANDBY]);
+const REFUSED_BEFORE_THE_TURN: ReadonlySet<string> = new Set([
+  "INVALID_REQUEST", // prompt, effort and images are checked before the turn is stored
+  "NOT_FOUND", // the thread is looked up before the turn is stored
+  "REQUEST_CONFLICT", // the id belongs to a turn of another thread: this send makes none
+  SUPERVISOR_STANDBY, // a machine that does not hold the supervisor runs nothing
+  "SUPERVISOR_NOT_HOSTED", // nor does one that hosts no such bot
+  "FORBIDDEN", // the caller may not do this at all
+]);
 const ALREADY_RAN = "This message had already run. It was not run again.";
 
 const QUEUED_COPY = "Queued, will be delivered automatically";
@@ -257,8 +264,11 @@ export function SupervisorChatSurface({
   // The send in flight is not yet "unconfirmed"; the stored ones are read again on every change.
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [unconfirmedRevision, setUnconfirmedRevision] = useState(0);
-  /** The images of unconfirmed sends, for as long as this view lives. */
-  const heldImages = useRef(new Map<string, Pick<PendingSend, "attachments" | "imageIds">>());
+  /**
+   * The unconfirmed sends this view made, with their images: storage may be full or blocked, and
+   * the message must not leave the screen with it.
+   */
+  const ownSends = useRef(new Map<string, { readonly scope: string; readonly send: UnconfirmedSend; readonly images: Pick<PendingSend, "attachments" | "imageIds"> }>());
   const [runningTurn, setRunningTurn] = useState<{ readonly threadId: string; readonly requestId: string } | null>(null);
   const [stopError, setStopError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -589,8 +599,10 @@ export function SupervisorChatSurface({
     return thread.threadId;
   };
 
+  const scopeOf = (threadId: string) => `${hostId}\0${supervisorKey}\0${threadId}`;
   const forget = (threadId: string, requestIds: readonly string[]) => {
     if (typeof window === "undefined") return;
+    for (const id of requestIds) ownSends.current.delete(id);
     dropUnconfirmed(window.localStorage, storedTarget(threadId), requestIds);
     setUnconfirmedRevision((revision) => revision + 1);
   };
@@ -600,8 +612,10 @@ export function SupervisorChatSurface({
     sendingRef.current = true;
     clearStoredDraft(send.threadId);
     if (!revoked && typeof window !== "undefined") {
-      const earlier = loadUnconfirmed(window.localStorage, storedTarget(send.threadId)).find((item) => item.requestId === send.requestId);
-      keepUnconfirmed(window.localStorage, storedTarget(send.threadId), {
+      const earlier =
+        ownSends.current.get(send.requestId)?.send ??
+        loadUnconfirmed(window.localStorage, storedTarget(send.threadId)).find((item) => item.requestId === send.requestId);
+      const kept: UnconfirmedSend = {
         requestId: send.requestId,
         prompt: send.prompt,
         modelOverride: send.modelOverride,
@@ -609,11 +623,11 @@ export function SupervisorChatSurface({
         permissionOverride: send.permissionOverride,
         hadImages: earlier?.hadImages ?? send.attachments.length > 0,
         sentAt: earlier?.sentAt ?? new Date().toISOString(),
-      });
+      };
+      ownSends.current.set(send.requestId, { scope: scopeOf(send.threadId), send: kept, images: send });
+      keepUnconfirmed(window.localStorage, storedTarget(send.threadId), kept);
     }
-    if (send.attachments.length > 0) heldImages.current.set(send.requestId, send);
     setSendingId(send.requestId);
-    setPending(send);
     setSending(true);
     setRunningTurn({ threadId: send.threadId, requestId: send.requestId });
     setStopError(null);
@@ -649,7 +663,6 @@ export function SupervisorChatSurface({
     }
     const answer = result.value;
     forget(send.threadId, [send.requestId]);
-    heldImages.current.delete(send.requestId);
     if (isDeferredTurn(answer) === false && answer.replayed) setSendError(ALREADY_RAN);
     setDeferredQueued(null);
     const settled = !isDeferredTurn(answer);
@@ -819,13 +832,16 @@ export function SupervisorChatSurface({
   const threadOutbox = selectedId && outbox ? outbox.entries.filter((entry) => entry.threadId === selectedId) : [];
   const queuedEntries = threadOutbox.filter((entry) => entry.state === "queued");
   const failedEntries = threadOutbox.filter((entry) => entry.state === "failed");
-  const unconfirmed = useMemo(
-    () =>
-      selectedId === null || revoked || typeof window === "undefined"
-        ? []
-        : loadUnconfirmed(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: selectedId }),
-    [hostId, revoked, selectedId, supervisorKey, unconfirmedRevision],
-  );
+  const unconfirmed = useMemo(() => {
+    if (revoked) ownSends.current.clear();
+    if (selectedId === null || revoked || typeof window === "undefined") return [];
+    const stored = loadUnconfirmed(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: selectedId });
+    const scope = `${hostId}\0${supervisorKey}\0${selectedId}`;
+    const unsaved = [...ownSends.current.values()]
+      .filter((own) => own.scope === scope && !stored.some((item) => item.requestId === own.send.requestId))
+      .map((own) => own.send);
+    return [...stored, ...unsaved];
+  }, [hostId, revoked, selectedId, supervisorKey, unconfirmedRevision, sendingId]);
   // A send the thread or the queue shows is confirmed.
   const shownIds = [
     ...(detail && detail.thread.threadId === selectedId ? detail.turns.map((turn) => turn.requestId) : []),
@@ -839,7 +855,7 @@ export function SupervisorChatSurface({
   const openSends = unconfirmed.filter((send) => send.requestId !== sendingId && !confirmed.includes(send.requestId));
 
   const retry = (send: UnconfirmedSend, threadId: string) => {
-    const images = heldImages.current.get(send.requestId) ?? { attachments: [], imageIds: [] };
+    const images = ownSends.current.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
     void runSend({ ...send, ...images, threadId });
   };
 
@@ -1127,7 +1143,7 @@ export function SupervisorChatSurface({
     }
     return items;
   }, [localQueued, mobile, queuedEntries, queueLabel, textSm, timeline]);
-  const feed: MobileChatMessageProps[] = [
+  const messages: MobileChatMessageProps[] = [
     ...workspaceMessages,
     ...openSends.map((send) => ({
       id: `unconfirmed:${send.requestId}`,
@@ -1139,12 +1155,12 @@ export function SupervisorChatSurface({
             {send.prompt}
           </p>
           <span role="status" className="px-1 text-[11px] text-chat-foreground-secondary">
-            {send.hadImages && !heldImages.current.has(send.requestId)
+            {send.hadImages && !ownSends.current.get(send.requestId)?.images.attachments.length
               ? "Not confirmed: it may have run. Add the images again to send it anew."
               : "Not confirmed: it may have run."}
           </span>
           <span className="flex gap-2">
-            {effectiveReadOnly || (send.hadImages && !heldImages.current.has(send.requestId)) ? null : (
+            {effectiveReadOnly || (send.hadImages && !ownSends.current.get(send.requestId)?.images.attachments.length) ? null : (
               <Button type="button" size="sm" variant="outline" data-testid="chat-retry" disabled={sending} onClick={() => retry(send, selectedId!)} className={cn(mobile && "min-h-11 text-phone-body")}>
                 Retry
               </Button>
@@ -1551,7 +1567,7 @@ export function SupervisorChatSurface({
     <div ref={mainPanelRef} data-testid="chat-main-panel" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
       {mobile ? null : memoryDrawer}
       <MobileChatWorkspace
-        messages={feed}
+        messages={messages}
         onSendMessage={() => {
           void submit();
           return false;

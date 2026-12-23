@@ -1409,7 +1409,10 @@ mod tests {
         assert_eq!(res.user_turn.content, "what is this");
         let detail = get_thread_detail(&pool, thread_id).await.unwrap().unwrap();
         assert_eq!(detail.turns.len(), 2);
-        assert!(detail.turns.iter().all(|turn| turn.request_id.as_deref() == Some(res.request_id.as_str())));
+        assert!(detail
+            .turns
+            .iter()
+            .all(|turn| turn.request_id.as_deref() == Some(res.request_id.as_str())));
     }
 
     #[cfg(unix)]
@@ -2016,7 +2019,6 @@ mod tests {
                 permission_mode: PermissionMode::Supervised,
                 workspace_path: None,
                 created_at: created_at.to_owned(),
-                request_id: None,
             };
             let old = stamp("stamp-old".to_owned(), "2026-01-01T00:00:00Z");
             harness::record_runtime_stamp(&pool, &old).await.unwrap();
