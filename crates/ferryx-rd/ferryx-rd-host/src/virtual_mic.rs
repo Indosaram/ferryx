@@ -77,9 +77,24 @@ const JITTER_MARGIN_SAMPLES: usize = 48;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 const FADE_SAMPLES: usize = 48;
 
+/// How long the ring must have held more than it needs before the surplus is
+/// shed: 2 s.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const SURPLUS_WINDOW_SAMPLES: usize = 2 * MIC_SAMPLE_RATE as usize;
+/// Only samples below this level (-80 dBFS) are dropped. A DTX pause is exact
+/// zeros; a quiet talker, a word's soft end or a fricative is far above it.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const SILENT_LEVEL: f32 = 0.000_1;
+/// What a shed leaves queued: one mixer block. With only the 1 ms margin left,
+/// a mixer tick later than the worst of the last window runs the ring short.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+const SHED_KEEP_SAMPLES: usize = MIC_BLOCK_SAMPLES;
+
 /// Hands a sink's ring to its device callback. The mixer's tick and the
 /// device's cycle have no fixed phase and the ring keeps nothing spare, so a
-/// late tick can leave a cycle short.
+/// late tick can leave a cycle short. A cycle the device skipped leaves the
+/// opposite: audio that would stay queued, and delay everything after it, for
+/// as long as both sides keep pace. It is shed in silence.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Default)]
 pub(crate) struct SinkFeed {
@@ -90,6 +105,12 @@ pub(crate) struct SinkFeed {
     /// Silent samples since `last`, saturating at the end of the fade.
     faded_out: usize,
     underruns: Arc<AtomicU64>,
+    /// Least audio any cycle of the current window left queued.
+    floor: Option<usize>,
+    /// Samples handed out in the current window.
+    window: usize,
+    /// Queued audio the last window showed to be unneeded, not yet dropped.
+    surplus: usize,
     /// Set by [`write_block`] when it had to drop a block.
     overflowed: Arc<AtomicBool>,
 }
@@ -121,8 +142,14 @@ impl SinkFeed {
                 stale.commit_all();
             }
             self.primed = false;
+            self.forget_surplus();
         }
+        let queued = consumer.slots();
         discard_backlog(consumer, frames);
+        if consumer.slots() < queued {
+            self.forget_surplus();
+        }
+        self.shed_surplus(consumer, frames);
         let queued = consumer.slots();
         if !self.primed && queued >= frames {
             self.primed = true;
@@ -140,6 +167,7 @@ impl SinkFeed {
             if queued < frames - silent {
                 self.underruns.fetch_add(1, Ordering::Relaxed);
                 self.primed = false;
+                self.forget_surplus();
             }
             while written < frames {
                 let Ok(sample) = consumer.pop() else { break };
@@ -154,6 +182,57 @@ impl SinkFeed {
         for _ in written..frames {
             put(self.silence());
         }
+        if self.primed {
+            self.measure_surplus(consumer.slots(), frames);
+        }
+    }
+
+    /// What was measured no longer describes the ring.
+    fn forget_surplus(&mut self) {
+        (self.floor, self.window, self.surplus) = (None, 0, 0);
+    }
+
+    /// Audio every cycle of a whole window left behind, beyond one block, was
+    /// never needed to cover a late tick.
+    fn measure_surplus(&mut self, left: usize, frames: usize) {
+        let floor = self.floor.map_or(left, |floor| floor.min(left));
+        self.floor = Some(floor);
+        self.window += frames;
+        if self.window >= SURPLUS_WINDOW_SAMPLES {
+            self.surplus = floor.saturating_sub(SHED_KEEP_SAMPLES);
+            (self.floor, self.window) = (None, 0);
+        }
+    }
+
+    /// Drops as much of the surplus as is silent and not needed by this cycle.
+    fn shed_surplus(&mut self, consumer: &mut rtrb::Consumer<f32>, frames: usize) {
+        let spare = self
+            .surplus
+            .min(consumer.slots().saturating_sub(frames + SHED_KEEP_SAMPLES));
+        if spare == 0 {
+            return;
+        }
+        let looked = (spare + FADE_SAMPLES).min(consumer.slots());
+        let Ok(chunk) = consumer.read_chunk(looked) else {
+            return;
+        };
+        let (first, second) = chunk.as_slices();
+        let silent = first
+            .iter()
+            .chain(second)
+            .take_while(|sample| sample.abs() < SILENT_LEVEL)
+            .count();
+        // Only the inside of a pause: what stays before the next sound joins
+        // silence to silence.
+        let silent = if silent < 2 * FADE_SAMPLES {
+            0
+        } else {
+            spare.min(silent - FADE_SAMPLES)
+        };
+        chunk.commit(silent);
+        self.surplus -= silent;
+        // What is dropped must not count against the window being measured.
+        self.floor = self.floor.map(|floor| floor.saturating_sub(silent));
     }
 
     /// The next sample of a gap: the last one played, decaying to silence over
@@ -468,7 +547,7 @@ impl std::error::Error for MicInstallError {}
 mod tests {
     use super::{
         discard_backlog, reported_sink_state, samples_duration, write_block, MicInstallError,
-        MicSinkState, SinkFeed, MIC_BLOCK_SAMPLES, RING_SAMPLES,
+        MicSinkState, SinkFeed, MIC_BLOCK_SAMPLES, RING_SAMPLES, SHED_KEEP_SAMPLES,
     };
     use std::sync::atomic::Ordering;
 
@@ -529,6 +608,45 @@ mod tests {
             assert!(step <= 0.5 / 48.0 + 1e-6, "cycle {cycle}: step {step}");
             assert_eq!(out[out.len() - 1], 0.5, "cycle {cycle}");
         }
+    }
+
+    /// The mixer and a 480-sample device in step, starting `surplus` samples
+    /// deeper than needed, as after a cycle the graph skipped.
+    fn run_in_step(surplus: usize, level: f32, seconds: usize) -> (usize, u64, Vec<f32>) {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(MIC_BLOCK_SAMPLES * 10);
+        let mut feed = SinkFeed::default();
+        let mut out = Vec::new();
+        for block in 0..seconds * 100 {
+            for _ in 0..MIC_BLOCK_SAMPLES {
+                producer.push(level).unwrap();
+            }
+            feed.fill(&mut consumer, MIC_BLOCK_SAMPLES, |sample| out.push(sample));
+            if block == 0 {
+                for _ in 0..surplus {
+                    producer.push(level).unwrap();
+                }
+            }
+        }
+        (
+            consumer.slots(),
+            feed.underruns().load(Ordering::Relaxed),
+            out,
+        )
+    }
+
+    #[test]
+    fn mic_sink_sheds_a_standing_surplus_in_silence() {
+        let (left, underruns, _) = run_in_step(2 * MIC_BLOCK_SAMPLES - 48, 0.0, 5);
+        // Only the block a shed keeps stays, and nothing ran short.
+        assert_eq!((left, underruns), (SHED_KEEP_SAMPLES, 0));
+    }
+
+    #[test]
+    fn mic_sink_never_cuts_sound_to_shed_a_surplus() {
+        let (left, _, out) = run_in_step(2 * MIC_BLOCK_SAMPLES - 48, 0.5, 5);
+        assert_eq!(left, 2 * MIC_BLOCK_SAMPLES);
+        // Past the margin and the fade in, the sound plays unbroken.
+        assert!(out[96..].iter().all(|&sample| sample == 0.5));
     }
 
     fn cycle_of(feed: &mut SinkFeed, consumer: &mut rtrb::Consumer<f32>) -> Vec<f32> {
@@ -635,6 +753,93 @@ mod tests {
             }
         }
         assert!(started.is_some_and(|at| at <= 3), "{case}: {started:?}");
+    }
+
+    /// A feed with a measurement under way and a shed pending.
+    fn measuring() -> SinkFeed {
+        SinkFeed {
+            primed: true,
+            floor: Some(900),
+            window: 4_800,
+            surplus: 400,
+            ..SinkFeed::default()
+        }
+    }
+
+    fn after_one_cycle(feed: &mut SinkFeed, queued: usize) -> (Option<usize>, usize, usize) {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(RING_SAMPLES);
+        for _ in 0..queued {
+            producer.push(0.0).unwrap();
+        }
+        feed.fill(&mut consumer, 256, |_| {});
+        (feed.floor, feed.window, feed.surplus)
+    }
+
+    #[test]
+    fn mic_sink_forgets_its_surplus_after_an_overflow_flush() {
+        let mut feed = measuring();
+        feed.overflowed().store(true, Ordering::Release);
+        assert_eq!(after_one_cycle(&mut feed, 2_000), (None, 0, 0));
+    }
+
+    #[test]
+    fn mic_sink_forgets_its_surplus_after_an_underrun() {
+        assert_eq!(after_one_cycle(&mut measuring(), 100), (None, 0, 0));
+    }
+
+    #[test]
+    fn mic_sink_forgets_its_surplus_after_dropping_a_backlog() {
+        // Only what this cycle left is measured, and nothing is pending.
+        let left = MIC_BLOCK_SAMPLES;
+        assert_eq!(
+            after_one_cycle(&mut measuring(), 3_000),
+            (Some(left), 256, 0)
+        );
+    }
+
+    #[test]
+    fn mic_sink_stale_surplus_leaves_the_kept_block() {
+        let mut feed = measuring();
+        after_one_cycle(&mut feed, 256 + SHED_KEEP_SAMPLES);
+        assert_eq!(feed.floor, Some(SHED_KEEP_SAMPLES));
+    }
+
+    /// Samples a pending shed of two blocks takes from `queued` audio.
+    fn shed_from(queued: impl Fn(usize) -> f32) -> usize {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(RING_SAMPLES);
+        for i in 0..1_440 {
+            producer.push(queued(i)).unwrap();
+        }
+        let mut feed = SinkFeed {
+            surplus: 2 * MIC_BLOCK_SAMPLES,
+            ..SinkFeed::default()
+        };
+        feed.shed_surplus(&mut consumer, 256);
+        1_440 - consumer.slots()
+    }
+
+    #[test]
+    fn mic_sink_never_sheds_quiet_speech() {
+        use std::f32::consts::TAU;
+        // A -50 dBFS talker at 200 Hz, a word decaying from there to -70 dBFS,
+        // and a fricative (noise) at -50 dBFS.
+        let talker = |i: usize| 0.004_47 * (TAU * 200.0 * i as f32 / 48_000.0).sin();
+        let ending = |i: usize| talker(i) * 0.1f32.powf(i as f32 / 1_440.0);
+        let fricative = |i: usize| {
+            let noise = (i as u32).wrapping_mul(2_654_435_761) >> 16;
+            0.005_5 * (noise as f32 / 32_768.0 - 1.0)
+        };
+        assert_eq!(shed_from(talker), 0);
+        assert_eq!(shed_from(ending), 0);
+        assert_eq!(shed_from(fricative), 0);
+    }
+
+    #[test]
+    fn mic_sink_sheds_only_inside_a_pause() {
+        // 4 ms of pause, then sound: 1 ms of the pause stays in front of it.
+        assert_eq!(shed_from(|i| if i < 192 { 0.0 } else { 0.5 }), 144);
+        // Shorter than 2 ms is not a pause.
+        assert_eq!(shed_from(|i| if i < 95 { 0.0 } else { 0.5 }), 0);
     }
 
     #[test]
