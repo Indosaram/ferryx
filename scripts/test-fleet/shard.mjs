@@ -1,9 +1,8 @@
 #!/usr/bin/env bun
 // Splits the src-tauri library tests over machines without compiling per shard.
-//   build --out DIR [--bundle FILE]        compile once, write DIR/test-bin (the executable's
-//                                          path); FILE packs what a machine needs to run it
-//   run --bin EXE --shards N --index A,B --out DIR
-//                                          run those shards of EXE, one DIR/shard-<i>.json each
+//   build --out DIR [--bundle FILE]        compile once, write DIR/bins.json; FILE packs what a machine needs to run it
+//   run --from DIR --shards N --index A,B --out DIR
+//                                          run those shards of the build in DIR, one DIR/shard-<i>.json each
 //   merge --shards N DIR...                one verdict; fails on a missing, doubled or failed test
 // Every machine derives the same split from the sorted `--list` output, so nothing but the
 // shard number has to be agreed on. merge proves it: all shards must report the same list hash.
@@ -15,6 +14,8 @@ import { join, relative, resolve } from "node:path";
 const SKIP = ["native_terminal::renderer::", "terminal::tests::test_spawn_startup_command_omo"];
 // Windows caps a command line at 32,767 characters.
 const MAX_ARGS = 24_000;
+// A whole shard takes one to three minutes, so a process still running after this is stuck.
+const CHUNK_TIMEOUT_MS = 600_000;
 
 export function parseList(text) {
   return text.split(/\r?\n/).filter(l => l.endsWith(": test")).map(l => l.slice(0, -": test".length))
@@ -47,6 +48,13 @@ export function parseRun(text, expected) {
   return { complete: passed + failedCount + ignored === expected && failed.length === failedCount, passed, ignored, failed };
 }
 
+// With one test thread libtest prints the name before it runs the test: the last one announced is
+// the one a killed or crashed process died in.
+export function lastStarted(text, names) {
+  const known = new Set(names);
+  return [...text.matchAll(/^test (\S+)(?: - should panic)? \.\.\. /gm)].map(m => m[1]).filter(n => known.has(n)).at(-1);
+}
+
 export function merge(results, shards) {
   const problems = [];
   const seen = new Map();
@@ -75,26 +83,52 @@ async function capture(cmd, opts = {}) {
   return { text, code: await p.exited };
 }
 
-async function build(out, bundle) {
-  const { text, code } = await capture(["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "--no-run", "--locked", "--message-format=json-render-diagnostics"]);
+// Children a killed test leaves behind keep the pipe open, so reading stops with the process.
+async function readUntilExit(stream, exited) {
+  const reader = stream.getReader(), decoder = new TextDecoder();
+  const gone = exited.then(() => Bun.sleep(1000)).then(() => ({ done: true }));
+  let text = "";
+  for (;;) {
+    const { done, value } = await Promise.race([reader.read(), gone]);
+    if (done) { reader.cancel().catch(() => {}); return text + decoder.decode(); }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
+async function cargo(...args) {
+  const { text, code } = await capture(["cargo", ...args, "--locked", "--message-format=json-render-diagnostics"]);
   if (code) process.exit(code);
-  const exe = text.split("\n").filter(l => l.startsWith("{")).map(l => JSON.parse(l))
-    .find(m => m.reason === "compiler-artifact" && m.target.name === "ferryx_lib" && m.profile.test && m.executable)?.executable;
-  if (!exe) throw new Error("cargo reported no ferryx_lib test executable");
+  const built = text.split("\n").filter(l => l.startsWith("{")).map(l => JSON.parse(l)).filter(m => m.reason === "compiler-artifact" && m.executable);
+  return (name, test) => {
+    const m = built.find(m => m.target.name === name && m.profile.test === test);
+    if (!m) throw new Error(`cargo reported no executable for ${name}`);
+    return m.executable;
+  };
+}
+
+async function build(out, bundle) {
+  // cli_help_version is what makes cargo build ferryx-cli in this profile; library tests spawn
+  // both helper programs.
+  const main = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "--test", "cli_help_version", "--no-run");
+  const bins = { exe: main("ferryx_lib", true), cli: main("ferryx-cli", false) };
+  // The keeper is a Unix program.
+  if (process.platform !== "win32") bins.keeper = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", false);
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, "test-bin"), exe);
-  console.log(`fleet: test binary ${exe}`);
+  writeFileSync(join(out, "bins.json"), JSON.stringify(bins));
+  console.log(`fleet: test binary ${bins.exe}`);
   if (!bundle) return;
   // Paths stay relative to the checkout: the binary embeds absolute source paths, so it only
   // runs in a checkout at the same place, which hosted runners of one OS share.
   const libs = [...new Bun.Glob("src-tauri/target/debug/**/*.{so,so.*,dylib,dll}").scanSync(".")].filter(f => !f.includes("/deps/") && !f.includes("/incremental/"));
   const sdk = [...new Bun.Glob("src-tauri/resources/ffmpeg/sdk/{bin,lib}/*.{dylib,dll}").scanSync(".")];
-  writeFileSync(join(out, "bundle.txt"), [relative(process.cwd(), exe), relative(process.cwd(), join(out, "test-bin")), "ui/dist", ...libs, ...sdk].map(f => f.replaceAll("\\", "/")).join("\n"));
+  writeFileSync(join(out, "bundle.txt"), [...Object.values(bins), join(out, "bins.json")].map(f => relative(process.cwd(), resolve(f))).concat("ui/dist", libs, sdk).map(f => f.replaceAll("\\", "/")).join("\n"));
   const packed = await capture(["tar", "-czf", bundle, "-T", join(out, "bundle.txt")]);
   if (packed.code) throw new Error(`tar exited ${packed.code}`);
 }
 
-async function run({ bin, shards, index, out }) {
+async function run({ from, shards, index, out }) {
+  const { exe: bin, cli, keeper } = JSON.parse(readFileSync(join(from, "bins.json"), "utf8"));
+  const env = { ...process.env, "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
   const listed = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri" });
   if (listed.code) throw new Error(`${bin} --list exited ${listed.code}`);
   const all = parseList(listed.text);
@@ -108,12 +142,23 @@ async function run({ bin, shards, index, out }) {
     const r = { index: i, shards, commit, listSha, total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests, passed: 0, ignored: 0, failed: [], complete: true };
     const started = Date.now();
     let log = "";
-    for (const names of chunk(tests)) {
-      const p = Bun.spawn([bin, "--exact", "--test-threads=1", ...names], { cwd: "src-tauri", stdout: "pipe", stderr: "pipe" });
-      const [so, se] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
-      log += so + se;
-      const c = parseRun(so, names.length);
-      r.passed += c.passed; r.ignored += c.ignored; r.failed.push(...c.failed); r.complete &&= c.complete;
+    for (let names of chunk(tests)) {
+      for (;;) {
+        const p = Bun.spawn([bin, "--exact", "--test-threads=1", ...names], { cwd: "src-tauri", env, stdout: "pipe", stderr: "pipe", timeout: CHUNK_TIMEOUT_MS, killSignal: "SIGKILL" });
+        const [so, se] = await Promise.all([readUntilExit(p.stdout, p.exited), readUntilExit(p.stderr, p.exited)]);
+        log += so + se;
+        const c = parseRun(so, names.length);
+        const culprit = c.complete ? undefined : lastStarted(so, names);
+        if (!culprit) {
+          r.passed += c.passed; r.ignored += c.ignored; r.failed.push(...c.failed); r.complete &&= c.complete;
+          break;
+        }
+        // The process never reported, so nothing it ran counts: fail the culprit, run the rest again.
+        console.log(`fleet: ${p.signalCode === "SIGKILL" ? "STUCK" : "CRASHED"} ${culprit}`);
+        r.failed.push(culprit);
+        names = names.filter(n => n !== culprit);
+        if (!names.length) break;
+      }
     }
     r.seconds = (Date.now() - started) / 1000;
     writeFileSync(join(out, `shard-${i}.log`), log);
@@ -132,10 +177,10 @@ if (import.meta.main) {
   for (let i = 0; i < rest.length; i++) rest[i].startsWith("--") ? (opt[rest[i].slice(2)] = rest[++i]) : dirs.push(rest[i]);
   const shards = Number(opt.shards);
   if (mode === "build" && opt.out) await build(opt.out, opt.bundle);
-  else if (mode === "run" && opt.bin && opt.out && shards > 0 && opt.index) {
+  else if (mode === "run" && opt.from && opt.out && shards > 0 && opt.index) {
     const index = opt.index.split(",").map(Number);
     if (index.some(i => !Number.isInteger(i) || i < 0 || i >= shards)) throw new Error(`--index outside 0..${shards - 1}`);
-    process.exit(await run({ bin: resolve(opt.bin), shards, index, out: opt.out }));
+    process.exit(await run({ from: opt.from, shards, index, out: opt.out }));
   } else if (mode === "merge" && shards > 0 && dirs.length) {
     const files = dirs.flatMap(d => readdirSync(d, { recursive: true }).filter(f => /shard-\d+\.json$/.test(f)).map(f => join(d, f)));
     const v = merge(files.map(f => JSON.parse(readFileSync(f, "utf8"))), shards);
@@ -143,7 +188,7 @@ if (import.meta.main) {
     console.log(`fleet: ${v.total} tests, ${v.passed} passed, ${v.failed.length} failed, ${v.ignored} ignored over ${shards} shards: ${v.problems.length ? "FAIL" : "PASS"}`);
     process.exit(v.problems.length ? 1 : 0);
   } else {
-    console.error("usage: shard.mjs build --out DIR [--bundle FILE] | run --bin EXE --shards N --index A,B --out DIR | merge --shards N DIR...");
+    console.error("usage: shard.mjs build --out DIR [--bundle FILE] | run --from DIR --shards N --index A,B --out DIR | merge --shards N DIR...");
     process.exit(2);
   }
 }

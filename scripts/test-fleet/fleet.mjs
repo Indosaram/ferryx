@@ -68,14 +68,14 @@ bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile
 [ "$(uname -s)" = Linux ] || bun scripts/fetch-ffmpeg.mjs
 sdk="$w/src-tauri/resources/ffmpeg/sdk"; export PATH="$sdk/bin:$PATH" DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib" CARGO_INCREMENTAL=0
 bun scripts/test-fleet/shard.mjs build --out fleet-out
-rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --bin "$(cat fleet-out/test-bin)" --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
+rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fleet-out --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
 for f in fleet-results/shard-*.json; do echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
 exit $rc`;
-  const p = Bun.spawn(["bash", join(import.meta.dir, "../build-remote.sh"), "--os", os, "--no-preflight", slug, "--", script], { stdout: "pipe", stderr: "pipe", env: { ...process.env, FERRYX_BUILD_NO_CLOUD: "1" } });
-  const [so, se] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-  const code = await p.exited, log = join(dir, `host-${slug}.log`);
-  writeFileSync(log, so + se);
-  const got = [...(so + se).matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => JSON.parse(gunzipSync(Buffer.from(m[1], "base64")).toString()));
+  // Written as it runs, so a stuck host can be looked at.
+  const log = join(dir, `host-${slug}.log`);
+  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, "bash", join(import.meta.dir, "../build-remote.sh"), "--os", os, "--no-preflight", slug, "--", "bash", "-c", script], { env: { ...process.env, FERRYX_BUILD_NO_CLOUD: "1" } });
+  const code = await p.exited, text = readFileSync(log, "utf8");
+  const got = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => JSON.parse(gunzipSync(Buffer.from(m[1], "base64")).toString()));
   console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${index.length} shards, log ${log}`);
   return got;
 }

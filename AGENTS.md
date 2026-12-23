@@ -188,6 +188,12 @@ Linux build facts that cost a full experiment to learn — apply them when a rem
 - `crates/split-crates.txt` lists the crates split out of `src-tauri`. Each has its own `[workspace]` and a committed lockfile; `.gitignore` ignores `Cargo.lock`, so add a new one with `git add -f`. Never move them under one workspace root: with equal metadata hashes in a shared target, cargo can run another worktree's build.
 - A split keeps `cargo check` of `src-tauri` about as slow as before (any real edit re-checks `ferryx_lib`), so after an edit in a split crate, run that crate's own tests first: `cargo test --locked --manifest-path crates/<crate>/Cargo.toml` (measured on nirvana-build after a one-function edit: 1.5-4 s to rebuild, against about 103 s for the `src-tauri --lib` test build). `src-tauri --lib` no longer contains them, so a full gate runs both.
 
+### Test fleet
+- `bun scripts/test-fleet/fleet.mjs --ref <rev> [--os linux|darwin|windows] [--shards 24] [--gha 6] [--hosts 1] [--host-shards 8]` runs the whole `src-tauri --lib` suite on hosted runners and our build hosts at once. The revision must be pushed.
+- GitHub compiles the test binary once and hands it to its runners; every build host compiles its own, because the binary embeds source paths and links that machine's libraries. Hosts go through `build-remote.sh`, so claims and sccache apply as usual.
+- PASS means every listed test ran exactly once and none failed. Shards of a lost machine are run again once; a failed test is not retried. Results and logs are in `~/.cache/test-fleet/<run>`.
+- The renderer (real GPU) and omo CLI tests that `ci-native-tests.sh` skips are skipped here too. Integration tests and the split crates are not covered.
+
 ### Batch gate
 - Merge several finished branches and gate once: repeat `--ref <branch>` (`--base`, default `origin/main`). The merge happens in a throwaway worktree and `ci/*` ref. Exit 12: merge conflict. Exit 13: worktree setup failed and the command did not run. `--attribute` reruns each ref alone after a failure.
 - An unfiltered `src-tauri --lib` run goes to a real host through `build-remote.sh`; hosted runners die on it. Use `farm-test.sh` for checks and filtered tests.

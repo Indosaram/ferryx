@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { plan } from "./fleet.mjs";
-import { chunk, merge, parseList, parseRun, shardOf } from "./shard.mjs";
+import { chunk, lastStarted, merge, parseList, parseRun, shardOf } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -41,4 +41,9 @@ test("the plan hands every shard to exactly one machine", () => {
     const { host, runners } = plan({ shards: 24, gha, hosts, hostShards: 8 });
     expect([...host, ...runners].flat().sort((a, b) => a - b)).toEqual(Array.from({ length: 24 }, (_, i) => i));
   }
+});
+
+test("a process that died is blamed on the test it was running", () => {
+  expect(lastStarted("test a::one ... ok\ntest fake::x ... ok\ntest a::two ... half a line", ["a::one", "a::two", "a::three"])).toBe("a::two");
+  expect(lastStarted("no output", ["a::one"])).toBeUndefined();
 });

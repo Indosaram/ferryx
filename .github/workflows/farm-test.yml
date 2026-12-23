@@ -171,7 +171,7 @@ jobs:
           git config --global init.defaultBranch main
           mkdir -p "$RUNNER_TEMP/fleet-tmp"
           export TMPDIR="$RUNNER_TEMP/fleet-tmp" GIT_CEILING_DIRECTORIES="$RUNNER_TEMP/fleet-tmp"
-          bun scripts/test-fleet/shard.mjs run --bin "$(cat fleet-out/test-bin)" --shards "$SHARDS" --index "$INDEX" --out fleet-results
+          bun scripts/test-fleet/shard.mjs run --from fleet-out --shards "$SHARDS" --index "$INDEX" --out fleet-results
 
       - name: Upload shard results
         if: always()
