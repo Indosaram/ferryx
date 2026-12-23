@@ -5500,18 +5500,18 @@ mod tests {
         assert_eq!(token.supervisor_bot_scope(), Some(Some("work")));
         token.set_supervisor_id(None);
         assert_eq!(token.supervisor_bot_scope(), Some(None));
+        let pane = |fence: Option<u64>| DaemonRequest::AgentControl {
+            host_id: None,
+            request: crate::agent_control::AgentControlOp::List,
+            supervisor_fence: fence,
+            supervisor_account: fence.map(|_| "user-1".into()),
+            supervisor_id: Some("work".into()),
+        };
         assert!(
-            DaemonRequest::AgentControl {
-                host_id: None,
-                request: crate::agent_control::AgentControlOp::List,
-                supervisor_fence: None,
-                supervisor_account: None,
-                supervisor_id: Some("work".into()),
-            }
-            .supervisor_bot_scope()
-            .is_none(),
-            "AgentControl carries a per-pane fence, not the machine's hosted hub scope"
+            pane(Some(1)).supervisor_bot_scope().is_none(),
+            "a fenced AgentControl carries a per-pane fence, not the machine's hosted hub scope"
         );
+        assert_eq!(pane(None).supervisor_bot_scope(), Some(Some("work")));
         let chat_ok = serde_json::to_string(&DaemonResponse::SupervisorChatOk {
             value: serde_json::json!({"threads": []}),
         })
@@ -7470,24 +7470,5 @@ mod tests {
                 "DaemonRequest::AgentControl must refuse supervisorId {bad}"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod owner_pane_bot_scope_tests {
-    use super::*;
-    use crate::agent_control::AgentControlOp;
-
-    #[test]
-    fn an_owner_pane_operation_belongs_to_its_bot_and_a_forward_keeps_the_fence_out() {
-        let request = |fence: Option<u64>| DaemonRequest::AgentControl {
-            request: AgentControlOp::List,
-            host_id: Some("h".into()),
-            supervisor_fence: fence,
-            supervisor_account: fence.map(|_| "a".into()),
-            supervisor_id: Some("work".into()),
-        };
-        assert_eq!(request(None).supervisor_bot_scope(), Some(Some("work")));
-        assert_eq!(request(Some(1)).supervisor_bot_scope(), None);
     }
 }

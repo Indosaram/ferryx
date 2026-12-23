@@ -8,7 +8,7 @@ import "../settings-runtime.css";
 import { SupervisorBotHost } from "../components/supervisorBots/SupervisorBotHost";
 import { BotSwitcher } from "../components/supervisorBots/BotSwitcher";
 import { createSupervisorStore } from "../lib/supervisor";
-import { selectBot, shownBot, type BotDirectory, type BotsView, type SupervisorBot } from "../lib/supervisorBots";
+import { selectBot, settledView, shownBot, type BotDirectory, type BotsView, type SupervisorBot } from "../lib/supervisorBots";
 import type { DesktopBotSources } from "../lib/supervisorDesktopBot";
 import type { PanelActions } from "../lib/supervisorPanel/actions";
 import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
@@ -44,13 +44,19 @@ const many: SupervisorBot[] = [
   bot("studio", "Studio", { holder: { machineId: "gone", label: "Studio iMac" }, hostedBy: ["gone"] }),
   ...Array.from({ length: 4 }, (_, index) => bot(`extra-${index}`, `Project bot ${index + 1}`)),
 ];
-const view: BotsView = {
+let view: BotsView = {
   machineId: "mac",
   hostedBot: "default",
   bots: params.get("bots") === "one" ? many.slice(0, 1) : many,
   registryError: null,
   settingsError: null,
 };
+// The relay does not answer: the list holds this machine only, and the chosen bot is kept as last known.
+if (params.has("registry")) {
+  localStorage.setItem("ferryx.supervisor.bot.last", JSON.stringify(many[1]));
+  view = { ...view, bots: many.slice(0, 1), registryError: { code: "SUPERVISOR_REGISTRY_UNREACHABLE", message: "The relay did not answer." } };
+  view = settledView(view, null, params.get("shown")) ?? view;
+}
 const directory: BotDirectory = {
   list: async () => view,
   run: async () => ({ ok: true, notes: [{ code: "HANDOVER_PENDING", message: "omarchy still holds this bot; it takes over when released." }], botId: null }),
@@ -104,6 +110,9 @@ function Phone() {
         onSelectTab={() => undefined}
         worktrees={null}
         panel={{
+          ...(params.has("unreachable")
+            ? { notices: [{ key: "bot-unreadable", tone: "warning" as const, body: <p className="text-phone-body text-status-warning">omarchy is unreachable, so this bot is read-only here.</p> }] }
+            : {}),
           state: { kind: "ready", snapshot: panelSnapshotFixture },
           now: QA_NOW,
           actions,

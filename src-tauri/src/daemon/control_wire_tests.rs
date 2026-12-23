@@ -1933,20 +1933,22 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
         DaemonResponse::SupervisorSnapshotOk { .. }
     ));
 
-    // AgentControl with a foreign supervisor_id is a per-pane fence and is NOT blocked by
-    // the hosted-bot check.
-    match unix_exchange(
-        &server,
-        DaemonRequest::AgentControl {
-            host_id: None,
-            request: crate::agent_control::AgentControlOp::List,
-            supervisor_fence: None,
-            supervisor_account: None,
-            supervisor_id: Some("ops".into()),
-        },
-    )
-    .await
-    {
+    // The owner's own pane operation naming a bot held elsewhere belongs to that bot's machine.
+    let pane = |fence: Option<u64>| DaemonRequest::AgentControl {
+        host_id: None,
+        request: crate::agent_control::AgentControlOp::List,
+        supervisor_fence: fence,
+        supervisor_account: fence.map(|_| "user-1".into()),
+        supervisor_id: Some("ops".into()),
+    };
+    assert!(matches!(
+        unix_exchange(&server, pane(None)).await,
+        DaemonResponse::Error { code: Some(code), .. }
+            if code == crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+    ));
+
+    // A fenced one keeps the per-pane meaning and is NOT blocked by the hosted-bot check.
+    match unix_exchange(&server, pane(Some(1))).await {
         DaemonResponse::Error { code, .. } => {
             assert_ne!(
                 code.as_deref(),

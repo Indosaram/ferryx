@@ -165,6 +165,83 @@ impl PairedHosts for Recorded {
     }
 }
 
+/// A decision card shown for a bot held elsewhere is answered by its holder, not refused here.
+#[tokio::test]
+async fn a_recovery_card_answer_for_a_bot_held_elsewhere_reaches_its_holder() {
+    let relay = Relay {
+        holders: Mutex::new(vec!["mach-b"; 2]),
+        capability: watch::channel(Some(true)).0,
+    };
+    let lookup = HolderLookup::new();
+    let hosts = Recorded::default();
+    let account = FakeAccount {
+        session: true,
+        grants: Default::default(),
+    };
+    let state = Arc::new(RemoteGatewayState::new(
+        Arc::new(crate::terminal::TerminalService::default()),
+        crate::WorkspaceRegistry::new(),
+    ));
+    let work = SupervisorId::parse("work").unwrap();
+    // The holder's names are read first, then the answer is sent.
+    hosts.hosts.replies.lock().push_back(Ok(json!({})));
+    hosts.hosts.replies.lock().push_back(Ok(json!({})));
+    let request = DaemonRequest::AgentControl {
+        request: crate::agent_control::AgentControlOp::Answer {
+            session_id: "session".into(),
+            prompt_id: format!("{}1", ferryx_hub::supervisor::recovery::CARD_PREFIX),
+            screen_revision: "r1".into(),
+            answer: crate::remote::reference_chat::types::ReferencePromptAnswer {
+                option_index: Some(1),
+                ..Default::default()
+            },
+            request_id: Some("request".into()),
+        },
+        host_id: None,
+        supervisor_fence: None,
+        supervisor_account: None,
+        supervisor_id: Some("work".into()),
+    };
+
+    let answer = forward_over(
+        &lookup,
+        &HolderLink::new(),
+        &relay,
+        &hosts,
+        &account,
+        &state,
+        &work,
+        &request,
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(answer, Some(DaemonResponse::AgentControlOk { .. })),
+        "{answer:?}"
+    );
+
+    // A standby of the bot sends the same owner answer to the holder, not to its own scheduler.
+    let holder = resolve_holder(&lookup, &relay, &work).await.unwrap();
+    let link = HolderLink::new();
+    let route = crate::hub_runtime::holder_forward::HolderRoute {
+        link: &link,
+        holder: &holder,
+        hosts: &hosts,
+        account: &account,
+    };
+    hosts.hosts.replies.lock().push_back(Ok(json!({})));
+    hosts.hosts.replies.lock().push_back(Ok(json!({})));
+    let standby = crate::hub_runtime::holder_forward::holder_response_via(
+        &route, &state, &request, false,
+    )
+    .await;
+    assert!(
+        matches!(standby, Some(DaemonResponse::AgentControlOk { .. })),
+        "{standby:?}"
+    );
+}
+
 /// The desktop's request for a bot held elsewhere is sent to its holder naming that bot, and the
 /// view of one bot never falls back to what was read of another.
 #[tokio::test]
