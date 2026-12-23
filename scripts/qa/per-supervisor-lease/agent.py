@@ -212,7 +212,7 @@ class Instance:
             env["FERRYX_QA_RUN_ID"] = spec["run"]
             env["FERRYX_QA_GATEWAY_PORT"] = str(spec["gateway_port"])
         if WINDOWS:
-            for key in ("SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "windir", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"):
+            for key in ("SystemRoot", "SystemDrive", "ComSpec", "PATHEXT", "windir", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "USERNAME"):
                 if key in os.environ:
                     env[key] = os.environ[key]
             env.update(USERPROFILE=self.home, LOCALAPPDATA=self.at("tmp"), APPDATA=self.at("tmp"), TEMP=self.at("tmp"), TMP=self.at("tmp"))

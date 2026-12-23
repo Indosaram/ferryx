@@ -322,6 +322,7 @@ def steps(rig):
             rig.sign_in(machine)
             saved = machine("glob", pattern="account/**")["paths"] + machine("glob", pattern="data/**/*account*")["paths"]
             rig.measured("%s keeps" % machine.name, saved)
+            need(any(path.endswith("account-session.json") for path in saved), "%s kept no session after its sign-in" % machine.name)
         tables = rig.relay_host("sql", path="relay/account/account-store.sqlite3", query="select name from sqlite_master where name like 'supervisor%' order by name")["rows"]
         rig.measured("supervisor tables of the relay", [row[0] for row in tables])
         need(["supervisor_hosting"] in tables, "the relay's store has no supervisor_hosting")
