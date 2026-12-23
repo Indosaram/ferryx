@@ -2,7 +2,6 @@
 // harnesses, memories and an outbox, with the same codes and answers the hub gives. A send
 // replies `echo: <prompt>` and emits turnUser/turnAssistant; a repeated requestId is replayed.
 import {
-  type AttachmentRef,
   type ChatAnswer,
   type ChatError,
   type ChatEvent,
@@ -11,7 +10,6 @@ import {
   type HarnessView,
   type OutboxEntry,
   type SendTurnResult,
-  type StageAttachmentInput,
   type SupervisorChatTransport,
   type SupervisorThread,
   type SupervisorTurn,
@@ -256,18 +254,6 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
       return subscribe((event) => {
         if (chatEventTouchesThread(event, threadId)) onChange();
       });
-    },
-    async stageAttachment(input: StageAttachmentInput): Promise<ChatResult<AttachmentRef>> {
-      return {
-        ok: true,
-        value: {
-          attachmentId: next("att"),
-          mediaType: input.mediaType,
-          name: input.name,
-          sizeBytes: Math.floor((input.data.length * 3) / 4),
-          sha256: "fake-sha256",
-        },
-      };
     },
     failNext(op, error) {
       failures.set(op, {

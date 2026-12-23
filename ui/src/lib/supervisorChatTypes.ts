@@ -15,8 +15,6 @@ export const CHAT_ATTACHMENTS_NOT_QUEUEABLE = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
 export const CHAT_OFFLINE = "OFFLINE";
 /** The op has no route on this transport (harness writes on the phone). */
 export const CHAT_OP_UNAVAILABLE = "OP_UNAVAILABLE";
-/** Wave 0 stub returned until Wave 1 implements the owning handler. */
-export const CHAT_NOT_IMPLEMENTED = "NOT_IMPLEMENTED";
 
 export type PermissionMode = "supervised" | "auto" | "plan" | "full_access";
 export type HarnessKind = "mhc" | "claude_code" | "codex" | "opencode" | "cursor" | "acp" | "custom";
@@ -227,14 +225,6 @@ export type AttachmentRef = {
 export type CancelTurnResult = {
   readonly cancelled: boolean;
   readonly status: string;
-};
-
-/** Payload sent when staging an attachment before `sendTurn`. */
-export type StageAttachmentInput = {
-  readonly name: string;
-  readonly mediaType: string;
-  /** Standard base64 of the bytes, without a `data:` prefix. */
-  readonly data: string;
 };
 
 /** The hub's limits on a turn's images (supervisor_chat MAX_TURN_IMAGES / MAX_TURN_IMAGE_BYTES). */
@@ -473,8 +463,6 @@ export interface SupervisorChatTransport {
    * on the phone a changed `threadEvents` read while no `supervisorChat` frame has arrived yet.
    */
   watchThread(threadId: string, onChange: () => void): () => void;
-  /** Stages an attachment before `sendTurn` (stubbed `NOT_IMPLEMENTED` until Wave 1). */
-  stageAttachment?(input: StageAttachmentInput): Promise<ChatResult<AttachmentRef>>;
 }
 
 const CHAT_EVENT_KINDS = new Set([
