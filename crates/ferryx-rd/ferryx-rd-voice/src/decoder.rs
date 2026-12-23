@@ -834,12 +834,7 @@ mod tests {
 
     /// Plays `frames` frames, then returns the decoder. Every other one is
     /// `uneven_us` late, and frame `hiccup` is 40 ms late.
-    fn played(
-        tone: &[Vec<u8>],
-        frames: u32,
-        uneven_us: u64,
-        hiccup: Option<u32>,
-    ) -> VoiceDecoder {
+    fn played(tone: &[Vec<u8>], frames: u32, uneven_us: u64, hiccup: Option<u32>) -> VoiceDecoder {
         let mut decoder = VoiceDecoder::new().unwrap();
         for seq in 0..frames {
             let late = if hiccup == Some(seq) {
