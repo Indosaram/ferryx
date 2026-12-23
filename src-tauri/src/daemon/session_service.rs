@@ -3247,14 +3247,24 @@ impl DaemonSessionService {
         let Some(mut record) = self.workspace_service.journal.session(id)? else {
             return self.desktop_gui_detail(id, epoch);
         };
-        if let Some(exit) = record.exit {
-            record.session.running = false;
-            return Ok(SessionDetail::Exited {
-                session: record.session,
-                exit,
-            });
+        let process = self.machine_process(id);
+        if let Some(exit) = record.exit.take() {
+            let handed_over_alive = matches!(&process, Some(MachineProcess::Pty(pty))
+                if pty.is_adopted() && pty.state() == PtySessionState::Running);
+            if !handed_over_alive {
+                record.session.running = false;
+                return Ok(SessionDetail::Exited {
+                    session: record.session,
+                    exit,
+                });
+            }
+            // Daemons before 2026.1223.4 recorded the end of a session they were only handing over.
+            record.session.running = true;
+            self.workspace_service
+                .journal
+                .save_session(record.clone())?;
         }
-        match self.machine_process(id) {
+        match process {
             None => {
                 return Ok(SessionDetail::Expired {
                     target: record.session.target,
@@ -5609,6 +5619,12 @@ impl DaemonSessionService {
                 };
                 tokio::spawn(async move {
                     let _ = lifecycle_rx.changed().await;
+                    // A session handed to a successor daemon is still running there: its worktree
+                    // stays held, and neither the journal nor a client may learn of an exit.
+                    let handed_over = exited_pty
+                        .as_ref()
+                        .is_some_and(|pty| pty.is_relinquished());
+                    let on_worktree_exit = on_worktree_exit.filter(|_| !handed_over);
                     if let (Some(callback), Some(path)) = (on_worktree_exit, custody_path) {
                         let id = cleanup_session_id.clone();
                         if let Err(error) = crate::ipc::run_blocking(move || {
@@ -5631,7 +5647,7 @@ impl DaemonSessionService {
                     }
                     let had_durable_exit = durable_exit.is_some();
                     let gui_exit_workspaces = Arc::clone(&lifecycle_workspaces);
-                    if let Some(mut record) = durable_exit {
+                    if let Some(mut record) = durable_exit.filter(|_| !handed_over) {
                         record.session.running = false;
                         record.exit = Some(crate::remote::machine_protocol::ExitMetadata {
                             code: exited_pty.as_ref().and_then(|p| match p.state() {
@@ -5675,7 +5691,7 @@ impl DaemonSessionService {
                         .retain(|_, entry| entry.session_id != cleanup_session_id);
                     let removed_meta = cleanup_metadata.write().remove(&cleanup_session_id);
                     if let Some(meta) = removed_meta {
-                        if !had_durable_exit {
+                        if !had_durable_exit && !handed_over {
                             // A desktop GUI session has no machine journal record, but the machine
                             // inventory still has to learn it exited.
                             let exit_workspaces = Arc::clone(&gui_exit_workspaces);

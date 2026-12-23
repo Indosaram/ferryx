@@ -1082,6 +1082,53 @@ async fn a_session_adopted_across_a_rolling_handover_details_as_running() {
         }
         other => panic!("an adopted live session must detail as running, got {other:?}"),
     }
+
+    // The predecessor lets its copy go. That ends its watch over the session, not the session.
+    let mut ended = owner
+        .session_service
+        .machine_lifecycles
+        .lock()
+        .get(&id)
+        .cloned()
+        .expect("the predecessor watches the session it spawned");
+    owner
+        .session_service
+        .terminal_service
+        .pty_manager()
+        .relinquish_transferred_session(&id)
+        .await
+        .expect("the predecessor lets the transferred session go");
+    tokio::time::timeout(Duration::from_secs(10), ended.wait_for(|done| *done))
+        .await
+        .expect("the predecessor's watch ends")
+        .expect("the watch reports its end");
+    let mut record = owner
+        .session_service
+        .workspace_service
+        .journal
+        .session(&id)
+        .unwrap()
+        .unwrap();
+    assert!(record.exit.is_none(), "a handover recorded an exit");
+    assert!(record.session.running);
+
+    // What an earlier build recorded at that point is undone, for detail and in the journal.
+    record.session.running = false;
+    record.exit = Some(ExitMetadata {
+        code: None,
+        signal: None,
+    });
+    let journal = &successor.session_service.workspace_service.journal;
+    journal.save_session(record).unwrap();
+    let detail = successor
+        .session_service
+        .machine_detail(&id, serving)
+        .unwrap();
+    assert!(
+        matches!(&detail, SessionDetail::Running { session } if session.running),
+        "{detail:?}"
+    );
+    assert!(journal.session(&id).unwrap().unwrap().exit.is_none());
     drop(successor);
     drop(owner);
     tokio::task::spawn_blocking(move || crate::test_support::remove_root(root).unwrap())
