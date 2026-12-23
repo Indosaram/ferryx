@@ -1,0 +1,61 @@
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+
+import { readSelectedBot, resetSelectedBotForTest } from "../../lib/supervisorBots";
+import { botFixture, fakeDirectory, twoBots } from "./botFixtures";
+import { BotSwitcher } from "./BotSwitcher";
+
+afterEach(() => {
+  cleanup();
+  resetSelectedBotForTest();
+  localStorage.clear();
+});
+
+async function open(view = twoBots(), answer?: Parameters<typeof fakeDirectory>[1]) {
+  const fake = fakeDirectory(view, answer);
+  const onChanged = vi.fn();
+  render(<BotSwitcher view={view} shownId="default" directory={fake.directory} onChanged={onChanged} here="This computer" />);
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("supervisor-bot-switcher"));
+  });
+  const row = (id: string) => screen.getAllByTestId("bot-row").find((item) => item.getAttribute("data-bot") === id)!;
+  return { ...fake, onChanged, row };
+}
+
+// Choosing only changes what is shown: a run() here would move or host a bot by browsing.
+it("shows the chosen bot without any action on it, and remembers the choice", async () => {
+  const { runs, row } = await open();
+  expect(within(row("work")).getByTestId("bot-place").textContent).toContain("omarchy");
+  fireEvent.click(within(row("work")).getByText("Work"));
+  expect(readSelectedBot()).toBe("work");
+  expect(runs).toEqual([]);
+});
+
+// Hosting stops another bot here: nothing runs before the owner has read that and continued.
+it("says what hosting stops before it runs it", async () => {
+  const { runs, row } = await open();
+  fireEvent.click(within(row("work")).getByRole("button", { name: "Host Work on This computer" }));
+  expect(within(row("work")).getByTestId("bot-consequence").textContent).toContain("stops hosting Default");
+  expect(runs).toEqual([]);
+  await act(async () => {
+    fireEvent.click(within(row("work")).getByRole("button", { name: "Continue" }));
+  });
+  expect(runs).toEqual([{ action: "host", supervisorId: "work" }]);
+});
+
+it("shows a refusal in the backend's words and reads the list again", async () => {
+  const { row, onChanged } = await open(twoBots(), () => ({ ok: false, error: { code: "OPERATION_OUTCOME_UNKNOWN", message: "list the bots again" } }));
+  const before = onChanged.mock.calls.length;
+  fireEvent.click(within(row("default")).getByRole("button", { name: "Stop hosting Default" }));
+  await act(async () => {
+    fireEvent.click(within(row("default")).getByRole("button", { name: "Continue" }));
+  });
+  expect(within(screen.getByTestId("bot-report")).getByText("list the bots again").getAttribute("data-code")).toBe("OPERATION_OUTCOME_UNKNOWN");
+  expect(onChanged.mock.calls.length).toBeGreaterThan(before);
+});
+
+it("is an unnamed icon for an owner who only has the default bot", () => {
+  const view = twoBots({ bots: [botFixture({ id: "default", name: "Default", hostedHere: true })] });
+  render(<BotSwitcher view={view} shownId="default" directory={fakeDirectory(view).directory} onChanged={() => undefined} here="This computer" />);
+  expect(screen.getByRole("button", { name: "Supervisor bots" }).textContent).toBe("");
+});
