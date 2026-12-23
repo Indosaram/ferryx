@@ -204,7 +204,7 @@ pub(crate) async fn seed_owner_memory(
 
 /// The hub workspace where legacy Slack turns run, resolved by the same ungated rule the bot
 /// uses ([`ferryx_hub::hub_env::workspace_root_from`]): `configured_root`
-/// (`OMON_WORKSPACE_ROOT`), else `<home>/.ferryx/hub/workspace`. Every bot session runs
+/// (`OMON_WORKSPACE_ROOT`), else `workspace` in the default bot's home. Every bot session runs
 /// under it, with or without a persona.
 ///
 /// Without `hub-slack`/`hub-discord` the Slack connector is not compiled, so the same rule is
@@ -212,7 +212,7 @@ pub(crate) async fn seed_owner_memory(
 #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
 fn hub_workspace(configured_root: Option<String>, home: &Path) -> PathBuf {
     ferryx_hub::hub_env::workspace_root_from(configured_root, Some(home))
-        .unwrap_or_else(|| home.join(".ferryx").join("hub").join("workspace"))
+        .unwrap_or_else(|| default_workspace(home))
 }
 
 #[cfg(not(any(feature = "hub-slack", feature = "hub-discord")))]
@@ -220,7 +220,12 @@ fn hub_workspace(configured_root: Option<String>, home: &Path) -> PathBuf {
     configured_root
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".ferryx").join("hub").join("workspace"))
+        .unwrap_or_else(|| default_workspace(home))
+}
+
+fn default_workspace(home: &Path) -> PathBuf {
+    ferryx_hub::supervisor_home::supervisor_home_in(home, &super::hosted_bot_or_default())
+        .join(ferryx_hub::supervisor_home::WORKSPACE_DIR)
 }
 
 /// The result of the blocking session read. A read that panicked or was cancelled is an error,

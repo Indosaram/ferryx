@@ -2285,13 +2285,17 @@ impl HubRuntime {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
+        let hub_dir = crate::supervisor_home::supervisor_home_in(
+            &home,
+            &crate::supervisor_home::SupervisorId::default(),
+        );
         Self {
             pool,
-            briefs: home.join(".ferryx/hub/cron-briefs"),
+            briefs: hub_dir.join("cron-briefs"),
             owner_session,
             home_session: None,
             quota_url: quota_url_setting(),
-            log_paths: vec![home.join(".ferryx/hub/hub.log")],
+            log_paths: vec![hub_dir.join("hub.log")],
             transport: true,
             supervisor: crate::supervisor::SupervisorRuntime::new(),
         }

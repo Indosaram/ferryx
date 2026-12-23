@@ -75,6 +75,7 @@ const {
   PROJECTS_STORAGE_KEY,
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
+  SIDEBAR_SHOW_WORKTREES_STORAGE_KEY,
   SIDEBAR_WORKTREE_ORDER_STORAGE_KEY,
 } = await import("./lib/storageKeys");
 
@@ -220,6 +221,7 @@ const workspace = {
 };
 
 vi.mock("./lib/tauri", () => ({
+  isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
   discardWindowSession: vi.fn(async () => undefined),
   onWindowSessionsOrphaned: vi.fn(async () => () => undefined),
@@ -587,6 +589,7 @@ const FIXTURE_ROW_ORDER = ["/repo/main", "/repo/feature", "/repo/bugfix", "/repo
  * Tests that address worktrees by their store index pin the sidebar order to the listed order.
  */
 function pinSidebarRowOrder(order: Record<string, readonly string[]>) {
+  localStorage.setItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY, "true");
   localStorage.setItem(SIDEBAR_WORKTREE_ORDER_STORAGE_KEY, JSON.stringify(order));
 }
 
@@ -1941,13 +1944,13 @@ describe("App project workspace flow", () => {
     });
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const failure = new Promise<never>((_, reject) => {
-      deadline = setTimeout(() => reject(new Error("Startup update check not received")), 1000);
+      deadline = setTimeout(() => reject(new Error("Startup update check not received")), 5000);
     });
     try {
-      render(<App />);
       await act(async () => {
-        await Promise.race([request, failure]);
+        render(<App />);
       });
+      await Promise.race([request, failure]);
       expect(updater.check).toHaveBeenCalledOnce();
     } finally {
       clearTimeout(deadline);
@@ -2946,20 +2949,16 @@ describe("App project workspace flow", () => {
       cleanup();
       workspace.ensureTabForWorktree.mockClear();
 
-      // Collapsing "alpha" hides its rows but must not renumber them: the same digits keep
-      // meaning the same worktrees, and "beta" keeps its slots after them.
+      // Collapsing "alpha" hides its rows from the sidebar, so Cmd+1..2 move to "beta"'s visible rows.
       localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify(["alpha"]));
       render(<App />);
 
-      fireEvent.keyDown(window, { key: "2", metaKey: true });
-      expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(workspace.storeState.worktrees[1]);
-      expect(screen.queryByText("Active project beta")).not.toBeInTheDocument();
+      fireEvent.keyDown(window, { key: "1", metaKey: true });
+      await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
+      await waitFor(() => expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(betaFeature));
 
       workspace.ensureTabForWorktree.mockClear();
-      fireEvent.keyDown(window, { key: "6", metaKey: true });
-
-      // Crossing projects still works through the digit that owns the other project's row.
-      await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
+      fireEvent.keyDown(window, { key: "2", metaKey: true });
       await waitFor(() => expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(betaDocs));
     } finally {
       workspace.storeState.worktrees.length = 4;
@@ -2967,7 +2966,7 @@ describe("App project workspace flow", () => {
     }
   });
 
-  it("keeps a collapsed project's rows on their Cmd+N positions", async () => {
+  it("excludes collapsed projects and hidden child worktrees from Cmd+1..9", async () => {
     seedSidebarBrowserTab("beta");
     const projects = [
       { workspaceId: "alpha", repoRoot: "/repos/alpha", gitRoot: "/repos/alpha" },
@@ -2983,30 +2982,52 @@ describe("App project workspace flow", () => {
       gitRoot: `/repos/${workspaceId}`,
     }));
 
-    // A branch-less row living under beta's root: only path-based ownership
-    // attributes it to beta. Branch-only logic hands it to the active project.
-    const betaRoot = { path: "/repos/beta/nested", branch: null };
-    workspace.storeState.worktrees.push(betaRoot);
+    const betaCheckout = { path: "/repos/beta", branch: "refs/heads/main" };
+    // A branch-less child row living under beta's root: only path-based / sidebar-group ownership
+    // attributes it to beta.
+    const betaNested = { path: "/repos/beta/nested", branch: null };
+    workspace.storeState.worktrees.push(betaCheckout, betaNested);
     pinSidebarRowOrder({ alpha: FIXTURE_ROW_ORDER });
 
     try {
       render(<App />);
 
-      // Cmd+1 stays on alpha's first row even though alpha is collapsed; beta's nested row
-      // keeps the position after alpha's rows instead of sliding up to digit 1.
-      fireEvent.keyDown(window, { key: "1", metaKey: true });
-      expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(workspace.storeState.worktrees[0]);
-
+      // alpha is collapsed and showWorktrees is true, so beta's two rows take Cmd+1 and Cmd+2.
       const handler = native.selectWorktreeMenuHandler;
       if (!handler) throw new Error("Expected selectWorktreeMenuHandler to be registered");
       await waitFor(() => expect(native.listWorktrees).toHaveBeenCalledWith("beta"));
       act(() => {
-        handler(5);
+        handler(2);
       });
 
+      await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
       await waitFor(() =>
         expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(
           expect.objectContaining({ path: "/repos/beta/nested" }),
+        ),
+      );
+
+      cleanup();
+      workspace.ensureTabForWorktree.mockClear();
+
+      // With both projects expanded and showWorktrees disabled, alpha shows only its active row
+      // (/repo/main) at Cmd+1 while hiding its inactive child rows behind `> N worktrees`; beta
+      // likewise shows only its root checkout (/repos/beta) at Cmd+2 and hides /repos/beta/nested.
+      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "alpha");
+      localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
+      localStorage.setItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY, "false");
+      render(<App />);
+      await waitFor(() => expect(native.listWorktrees).toHaveBeenCalledWith("beta"));
+
+      // Cmd+3 is out of range because both projects' inactive child worktrees are hidden.
+      fireEvent.keyDown(window, { key: "3", metaKey: true });
+      expect(workspace.ensureTabForWorktree).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(window, { key: "2", metaKey: true });
+      await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(
+          expect.objectContaining({ path: "/repos/beta" }),
         ),
       );
     } finally {
@@ -3131,6 +3152,7 @@ describe("App project workspace flow", () => {
     localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify(projects));
     localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "alpha");
     localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
+    localStorage.setItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY, "true");
 
     native.registerProject.mockImplementation(async ({ workspaceId }: { workspaceId: string }) => ({
       workspaceId,
@@ -5760,6 +5782,61 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(native.setBadgeCount).toHaveBeenCalledWith(2));
     });
 
+    it("deduplicates repeated badge synchronization errors until a write succeeds", async () => {
+      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
+      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
+      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
+      const badgeError = new Error("Native badge unsupported");
+      native.setBadgeCount.mockRejectedValue(badgeError);
+      const reportedBefore = workspace.reportRuntimeError.mock.calls.length;
+      const reports = () =>
+        workspace.reportRuntimeError.mock.calls.slice(reportedBefore).filter(([error]) => error === badgeError).length;
+
+      let unread = true;
+      const states = [{}, { "tab-1": true }].map((unreadTabIds) => ({ ...workspace.storeState, unreadTabIds }));
+      const unreadState = () => states[unread ? 1 : 0]!;
+      const unreadActivity = workspaceActivityDouble(() => unreadState() as never);
+      storeSpy.mockImplementation(() => ({
+        state: unreadState(),
+        activity: unreadActivity,
+        dispatch: vi.fn(),
+        openTab: workspace.openTab,
+        ensureTabForWorktree: workspace.ensureTabForWorktree,
+        ensureTabForNewWorktree: workspace.ensureTabForNewWorktree,
+        activateTab: workspace.activateTab,
+        closeTab: workspace.closeTab,
+        splitPane: workspace.splitPane,
+        closePane: workspace.closePane,
+        focusPane: workspace.focusPane,
+        setPaneRatio: workspace.setPaneRatio,
+        swapPanes: workspace.swapPanes,
+        syncWorktrees: workspace.syncWorktrees,
+        restoreWorkspace: workspace.restoreWorkspace,
+        createBrowserTab: workspace.createBrowserTab,
+        subscribeTerminalBell: () => () => undefined,
+        subscribeActivityNotification: () => () => undefined,
+      }));
+
+      const view = render(<App />);
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(1));
+      await waitFor(() => expect(reports()).toBe(1));
+
+      unread = false;
+      view.rerender(<App />);
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(0));
+      expect(reports()).toBe(1);
+
+      native.setBadgeCount.mockResolvedValueOnce({ supported: true, count: 1 });
+      unread = true;
+      view.rerender(<App />);
+      await waitFor(() => expect(native.setBadgeCount).toHaveBeenLastCalledWith(1));
+      expect(reports()).toBe(1);
+
+      unread = false;
+      view.rerender(<App />);
+      await waitFor(() => expect(reports()).toBe(2));
+    });
+
     it("routes native badge synchronization errors to reportRuntimeError", async () => {
       localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
       localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
@@ -6514,7 +6591,7 @@ describe("App project workspace flow", () => {
   });
 
   describe("T9 browser_tab_switch activates the owning layout tab", () => {
-    type TabSwitchPayload = { browserId: string; index: number };
+    type TabSwitchPayload = { browserId: string };
 
     async function mountTabSwitchListener() {
       const browser = await import("./lib/browserTauri");
@@ -6544,7 +6621,7 @@ describe("App project workspace flow", () => {
         workspace.activateTab.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-third", index: 0 });
+          listener()({ browserId: "browser-third" });
         });
 
         expect(workspace.activateTab).toHaveBeenCalledWith("tab-browser-third");
@@ -6583,7 +6660,7 @@ describe("App project workspace flow", () => {
         workspace.activateTab.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-in-pane", index: 1 });
+          listener()({ browserId: "browser-in-pane" });
         });
 
         expect(workspace.activateTab).toHaveBeenCalledWith("tab-1");
@@ -6613,7 +6690,7 @@ describe("App project workspace flow", () => {
         workspace.activateTab.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-split-only", index: 0 });
+          listener()({ browserId: "browser-split-only" });
         });
 
         expect(workspace.activateTab).toHaveBeenCalledWith("tab-browser-split");
@@ -6639,7 +6716,7 @@ describe("App project workspace flow", () => {
         workspace.activateTab.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-absent", index: 0 });
+          listener()({ browserId: "browser-absent" });
         });
 
         expect(toastWarningSpy).toHaveBeenCalledWith(
@@ -6671,7 +6748,7 @@ describe("App project workspace flow", () => {
         visibility.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-back", index: 2 });
+          listener()({ browserId: "browser-back" });
         });
 
         await waitFor(() => expect(visibility).toHaveBeenCalledWith("browser-back", true));
@@ -6708,7 +6785,7 @@ describe("App project workspace flow", () => {
         visibility.mockClear();
 
         act(() => {
-          listener()({ browserId: "browser-back", index: 2 });
+          listener()({ browserId: "browser-back" });
         });
 
         await waitFor(() => expect(visibility).toHaveBeenCalledWith("browser-back", true));

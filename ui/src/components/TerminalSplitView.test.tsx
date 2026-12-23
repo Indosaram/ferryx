@@ -1369,7 +1369,11 @@ describe("TerminalSplitView tab strip leading content", () => {
     const button = buttons[0]!;
     expect(button.closest("[data-tab-group-id]")).toHaveAttribute("data-tab-group-id", "group-a");
     expect(button).toHaveAttribute("aria-label", "Command palette");
+    expect(button.getAttribute("title")).toMatch(/^Command palette \(.+\)$/);
     expect(button).toHaveAttribute("data-shortcut", "commandPalette.open");
+    expect(button.querySelector("svg.lucide-command")).toBeInTheDocument();
+    expect(button.querySelector("svg.lucide-search")).not.toBeInTheDocument();
+    expect(button.querySelector("kbd")).toBeNull();
     fireEvent.click(button);
     expect(onOpenCommandPalette).toHaveBeenCalledTimes(1);
   });

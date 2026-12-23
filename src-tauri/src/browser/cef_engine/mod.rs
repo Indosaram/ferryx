@@ -1031,6 +1031,7 @@ fn engine_command(launch: &EngineLaunch<'_>, debug_args: Vec<String>) -> Command
     } else {
         platform::configure(&mut command, launch.parent);
     }
+    platform::configure_launch(&mut command, launch.engine_dir);
     command.args(launch_switches(debug_args));
     command
 }
@@ -1558,6 +1559,16 @@ fn read_events(
                 }
                 continue;
             }
+            Event::OsrContextMenu {
+                tab, request_id, ..
+            } if headless => {
+                let _ = offscreen_input(EngineCommand::OsrContextMenuSelect {
+                    tab: tab.clone(),
+                    request_id: *request_id,
+                    command_id: None,
+                });
+                continue;
+            }
             // A new load clears the old document's dialog; the event still reaches the sink.
             Event::Loading { loading: true, .. } => note_dialog(&event),
             _ => {}
@@ -1648,6 +1659,16 @@ fn merge_feature_lists(switches: Vec<String>) -> Vec<String> {
 
 /// The app theme every engine follows: the last [`set_engine_appearance`] for all profiles.
 static APPEARANCE: Mutex<Option<BrowserAppearance>> = Mutex::new(None);
+
+/// The colour an engine tab shows behind a page that sets no background of its own.
+pub fn page_background() -> [u8; 3] {
+    APPEARANCE
+        .lock()
+        .as_ref()
+        .and_then(|appearance| appearance.background.as_deref())
+        .and_then(crate::ipc::browser::parse_hex_color)
+        .map_or([255; 3], |color| [color.0, color.1, color.2])
+}
 
 fn appearance_command(appearance: &BrowserAppearance) -> EngineCommand {
     EngineCommand::Appearance {
@@ -1884,7 +1905,8 @@ pub fn offscreen_input(command: EngineCommand) -> Result<(), BrowserError> {
         | EngineCommand::OsrWheel { tab, .. }
         | EngineCommand::OsrKey { tab, .. }
         | EngineCommand::OsrIme { tab, .. }
-        | EngineCommand::OsrFocus { tab, .. } => tab.clone(),
+        | EngineCommand::OsrFocus { tab, .. }
+        | EngineCommand::OsrContextMenuSelect { tab, .. } => tab.clone(),
         _ => {
             return Err(BrowserError::Internal(
                 "not an off-screen input command".into(),
@@ -3371,6 +3393,85 @@ mod tests {
             }
             assert_eq!(command.get_program(), dir.join(ENGINE_EXE).as_os_str());
         }
+    }
+
+    /// macOS engines installed under `.../com.ferryx.app/browser-engine/...` have a `.app`
+    /// ancestor directory, which tricks Chromium's `GetAppBundlePath` into picking
+    /// `com.ferryx.app` unless `--main-bundle-path` and `--framework-dir-path` are explicit.
+    #[test]
+    fn macos_engine_command_passes_explicit_bundle_and_framework_paths() {
+        let dir = Path::new(
+            "/Users/example/Library/Application Support/com.ferryx.app/browser-engine/156.2.0-ferryx.3_fc677214fdee",
+        );
+        for parent in [7, HEADLESS_PARENT] {
+            let launch = EngineLaunch {
+                engine_dir: dir,
+                cache_dir: None,
+                parent,
+            };
+            let command = engine_command(&launch, Vec::new());
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let main_bundle = format!("--main-bundle-path={}/ferryx_engine.app", dir.display());
+            let framework_dir = format!(
+                "--framework-dir-path={}/ferryx_engine.app/Contents/Frameworks/Chromium Embedded Framework.framework",
+                dir.display()
+            );
+            if cfg!(target_os = "macos") {
+                assert!(
+                    args.contains(&main_bundle),
+                    "parent {parent}: missing {main_bundle} in {args:?}"
+                );
+                assert!(
+                    args.contains(&framework_dir),
+                    "parent {parent}: missing {framework_dir} in {args:?}"
+                );
+            } else {
+                assert!(
+                    !args.iter().any(|arg| arg.starts_with("--main-bundle-path=")
+                        || arg.starts_with("--framework-dir-path=")),
+                    "parent {parent}: unexpected macOS bundle flags in {args:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_relative_engine_dir_resolves_to_absolute_bundle_paths() {
+        let dir = Path::new("relative-engine");
+        let launch = EngineLaunch {
+            engine_dir: dir,
+            cache_dir: None,
+            parent: HEADLESS_PARENT,
+        };
+        let command = engine_command(&launch, Vec::new());
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let main = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--main-bundle-path="))
+            .expect("main bundle switch");
+        let framework = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--framework-dir-path="))
+            .expect("framework dir switch");
+        assert!(Path::new(main).is_absolute(), "{main}");
+        assert!(Path::new(framework).is_absolute(), "{framework}");
+        assert!(
+            main.ends_with("/relative-engine/ferryx_engine.app"),
+            "{main}"
+        );
+        assert!(
+            framework.ends_with(
+                "/relative-engine/ferryx_engine.app/Contents/Frameworks/Chromium Embedded Framework.framework"
+            ),
+            "{framework}"
+        );
     }
 
     #[test]

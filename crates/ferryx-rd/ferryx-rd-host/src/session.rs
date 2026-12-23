@@ -1891,6 +1891,36 @@ impl MacRecoveryBudget {
     }
 }
 
+/// Changes that arrive while a replacement pipeline is still starting. They are
+/// kept until it settles; dropping them leaves the viewer on a dead stream.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct DeferredMacChanges {
+    media_failed: bool,
+    resized: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl DeferredMacChanges {
+    /// Whether the active pipeline's failure can be recovered from now.
+    fn take_media_failure(&mut self, replacing: bool, failed: bool) -> bool {
+        self.media_failed |= failed;
+        !replacing && std::mem::take(&mut self.media_failed)
+    }
+
+    /// The replacement took over, so failures of the pipeline it replaced are moot.
+    fn replaced(&mut self) {
+        self.media_failed = false;
+    }
+}
+
+/// Stream size for a display at `scale_permille`, rounded down to even sides.
+fn scaled_stream_size(display: &HostDisplay, scale_permille: u16) -> (u32, u32) {
+    let side =
+        |side: u32| ((u64::from(side) * u64::from(scale_permille) / 1000) as u32 & !1).max(2);
+    (side(display.width), side(display.height))
+}
+
 #[cfg(target_os = "macos")]
 struct PendingMacPipeline {
     handle: Box<dyn MediaHandle>,
@@ -4888,6 +4918,10 @@ impl HostServer {
         let mut pending_mac: Option<PendingMacPipeline> = None;
         #[cfg(target_os = "macos")]
         let mut mac_recovery = MacRecoveryBudget::default();
+        #[cfg(target_os = "macos")]
+        let mut mac_deferred = DeferredMacChanges::default();
+        #[cfg(target_os = "macos")]
+        let mut mac_input_display = self.config.display;
         let mut topology_check = Instant::now() + Duration::from_secs(2);
         let mut sleep_guard = None;
         let mut clipboard_sync = false;
@@ -4974,6 +5008,8 @@ impl HostServer {
                             if let Some(response) = pending.response.as_mut() {
                                 response.codec = actual_codec;
                             }
+                            while media_status_rx.try_recv().is_ok() {}
+                            mac_deferred.replaced();
                             let restart = &pending.restart;
                             let (_, empty) = mpsc::sync_channel(1);
                             let rx = std::mem::replace(&mut pending.receiver, empty);
@@ -5076,6 +5112,9 @@ impl HostServer {
                 // Observe media termination before reading control, so a queued
                 // orderly Disconnect wins over the sender's terminal status.
                 let media_failed = media_status_rx.try_recv().is_ok();
+                #[cfg(target_os = "macos")]
+                let media_failed =
+                    mac_deferred.take_media_failure(pending_mac.is_some(), media_failed);
                 #[cfg(target_os = "macos")]
                 mac_recovery.observe_health(Instant::now(), media_failed);
                 let read = if state == SessionState::Authenticated {
@@ -5262,11 +5301,41 @@ impl HostServer {
                         )?;
                     }
                     topology = displays;
+                    // Moving a display or changing its scale shifts where clicks land
+                    // without always changing the captured size.
+                    #[cfg(target_os = "macos")]
+                    if let Some(info) = selected_output
+                        .as_deref()
+                        .and_then(|id| id.parse().ok())
+                        .and_then(|id| ScreenCapture::display_info_for(id).ok())
+                        .filter(|info| *info != mac_input_display)
+                    {
+                        mac_input_display = info;
+                        input.dispatch(move |input| {
+                            reset_input(input);
+                            *input = InputInjector::with_origin(
+                                info.logical_width as f32,
+                                info.logical_height as f32,
+                                info.desktop_x as f32,
+                                info.desktop_y as f32,
+                            );
+                        })?;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let resized = if let Some(pending) = &pending_mac {
+                        let restart = &pending.restart;
+                        mac_deferred.resized = topology
+                            .iter()
+                            .find(|d| Some(&d.name) == restart.output_name.as_ref())
+                            .is_some_and(|d| {
+                                scaled_stream_size(d, restart.scale_permille)
+                                    != (restart.width, restart.height)
+                            });
+                        continue;
+                    } else {
+                        std::mem::take(&mut mac_deferred.resized) || resized
+                    };
                     if media_failed || disappeared || resized {
-                        #[cfg(target_os = "macos")]
-                        if pending_mac.is_some() {
-                            continue;
-                        }
                         let Some(factory) = &self.restart_factory else {
                             if media_failed {
                                 return Err(SessionError::MediaStopped);
@@ -5281,14 +5350,7 @@ impl HostServer {
                         else {
                             return Err(SessionError::MediaStopped);
                         };
-                        let width = ((u64::from(display.width) * u64::from(active_scale) / 1000)
-                            as u32
-                            & !1)
-                            .max(2);
-                        let height = ((u64::from(display.height) * u64::from(active_scale) / 1000)
-                            as u32
-                            & !1)
-                            .max(2);
+                        let (width, height) = scaled_stream_size(display, active_scale);
                         let restart = StreamRestart {
                             width,
                             height,
@@ -5301,7 +5363,12 @@ impl HostServer {
                         let (tx, rx) = mpsc::sync_channel(SESSION_MEDIA_QUEUE_DEPTH);
                         let source = factory(&restart);
                         #[cfg(target_os = "macos")]
-                        let handle = mac_recovery.start(source.as_ref(), tx)?;
+                        let handle = if media_failed || disappeared {
+                            mac_recovery.start(source.as_ref(), tx)?
+                        } else {
+                            // A healthy stream changing size is not a failed capture.
+                            source.start_with_capabilities(tx, peer_caps)?
+                        };
                         #[cfg(not(target_os = "macos"))]
                         let handle = source.start_with_capabilities(tx, peer_caps)?;
                         #[cfg(target_os = "macos")]
@@ -8204,6 +8271,7 @@ fn run_input_worker(
     worker_ack_tx: &mpsc::Sender<InputAckMessage>,
 ) {
     let (lock, changed) = &**worker_queue;
+    let mut mirror = ferryx_rd_proto::PointerMirrorDetector::default();
     loop {
         let mut queue = lock.lock().expect("input queue poisoned");
         while queue.pending.is_empty() && !queue.closed {
@@ -8233,6 +8301,13 @@ fn run_input_worker(
                 InputWorker::RecordOnly => {}
             },
             QueuedInput::Event(sequence, event) => {
+                if let Some((x, y)) = mirror.observe(&event, Instant::now()) {
+                    warn!(
+                        sequence, kind = ?event.event_type, from_x = x, from_y = y,
+                        to_x = event.x, to_y = event.y,
+                        "remote desktop host received a vertically mirrored pointer"
+                    );
+                }
                 let success = input.inject(&event);
                 if let Some(ack) = input_ack(sequence, &event, success) {
                     if worker_ack_tx.send(ack).is_err() {
@@ -13843,6 +13918,22 @@ mod tests {
         assert_eq!(&dst[8..12], &[255, 0, 0, 255]);
         // Pixel (1,1) sampled from (2,2) -> White
         assert_eq!(&dst[12..16], &[255, 255, 255, 255]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failure_during_replacement_is_recovered_once_the_replacement_settles() {
+        // The active pipeline dies while its replacement is still starting.
+        let mut deferred = DeferredMacChanges::default();
+        assert!(!deferred.take_media_failure(true, true));
+        assert!(!deferred.take_media_failure(true, false));
+        // The replacement fails too: the earlier failure must start a recovery, once.
+        assert!(deferred.take_media_failure(false, false));
+        assert!(!deferred.take_media_failure(false, false));
+        // A replacement that takes over makes the old failure moot.
+        assert!(!deferred.take_media_failure(true, true));
+        deferred.replaced();
+        assert!(!deferred.take_media_failure(false, false));
     }
 
     #[test]

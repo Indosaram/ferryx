@@ -929,7 +929,7 @@ describe("RemoteBrowser component", () => {
       sendAck: vi.fn(),
       confirmPresented: vi.fn(),
     };
-    render(<RemoteBrowser baseUrl="http://localhost:8080" browserId="b1" deviceToken="t" session={mockSession} onPointClick={onPointClick} />);
+    const { rerender } = render(<RemoteBrowser baseUrl="http://localhost:8080" browserId="b1" deviceToken="t" session={mockSession} onPointClick={onPointClick} />);
     await act(async () => {
       fireEvent.load(screen.getByAltText("Remote browser stream"));
     });
@@ -950,6 +950,12 @@ describe("RemoteBrowser component", () => {
     });
     expect(onPointClick).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId("remote-browser-tap-marker")).toBeDefined();
+
+    // Reconnect sits over the last frame: pressing it must not also click the page.
+    rerender(<RemoteBrowser baseUrl="http://localhost:8080" browserId="b1" deviceToken="t" session={{ ...mockSession, status: "closed" }} onPointClick={onPointClick} />);
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }), { clientX: 400, clientY: 300 });
+    expect(mockSession.reconnect).toHaveBeenCalledTimes(1);
+    expect(onPointClick).toHaveBeenCalledTimes(1);
   });
 
   it("focuses the Reconnect button when the connection closes", async () => {
@@ -1474,7 +1480,7 @@ describe("RemoteBrowser component", () => {
 
       expect(screen.getByTestId("remote-browser-refusal-banner")).toBeDefined();
       expect(screen.getByTestId("remote-browser-refusal-code").textContent).toBe("UNSUPPORTED");
-      expect(screen.getByTestId("remote-browser-refusal-reason").textContent).toBe(rejection.message);
+      expect(screen.getByTestId("remote-browser-refusal-reason").textContent).toBe("That computer's Ferryx version doesn't support this yet. Update Ferryx on it.");
       expect(screen.queryByTestId("remote-browser-refusal-remediation")).toBeNull();
     });
   });
@@ -2053,6 +2059,25 @@ describe("RemoteBrowser component", () => {
       // Prior to R4-13 fix, viewer sends 0 heartbeats when not driving!
       // With R4-13 fix, viewer heartbeat is emitted
       expect(afterCount).toBeGreaterThan(beforeCount);
+
+      // The host answers that the tab is gone: say so instead of leaving the last frame up as live.
+      const heartbeat = JSON.parse(ws.sentMessages[ws.sentMessages.length - 1] as string);
+      ws.close = () => {
+        ws.readyState = 3; // like a tunnelled socket: no close event for our own close
+      };
+      await act(async () => {
+        ws.onmessage?.({
+          data: JSON.stringify({
+            type: "browserError",
+            requestId: heartbeat.requestId,
+            code: "BROWSER_NOT_FOUND",
+            message: "gone",
+            retryable: true,
+          }),
+        });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
     } finally {
       vi.useRealTimers();
     }
@@ -2101,9 +2126,9 @@ describe("RemoteBrowser component", () => {
       // Readiness deadline fires and tears down socket
       expect(ws.readyState).toBe(MockWebSocket.CLOSED);
       expect(screen.getByText("Something went wrong. Try again.")).toBeDefined();
-      expect(screen.getByTestId("remote-browser-closed-reason").textContent).toMatch(/Readiness deadline expired/i);
-      expect(screen.getByTestId("remote-browser-closed-reason").closest("details")).not.toHaveAttribute("open");
-      // The closed overlay is the only copy: no second line sits under its Details toggle.
+      // The transport's own text stays in diagnostics, never on screen.
+      expect(screen.queryByText(/Readiness deadline expired/i)).toBeNull();
+      // The closed overlay is the only copy: no second line sits under it.
       expect(screen.queryByText("The browser disconnected")).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -2178,8 +2203,7 @@ describe("RemoteBrowser component", () => {
       // ACK sweeper fires, tearing down stalled client
       expect(ws.readyState).toBe(MockWebSocket.CLOSED);
       expect(screen.getByText("Something went wrong. Try again.")).toBeDefined();
-      expect(screen.getByTestId("remote-browser-closed-reason").textContent).toMatch(/ACK deadline expired/i);
-      expect(screen.getByTestId("remote-browser-closed-reason").closest("details")).not.toHaveAttribute("open");
+      expect(screen.queryByText(/ACK deadline expired/i)).toBeNull();
     } finally {
       vi.useRealTimers();
     }

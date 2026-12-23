@@ -14,17 +14,24 @@ export function referencePanePositivelyIdle(activity: string | null): boolean {
   return activity === null || activity === "idle" || activity === "done";
 }
 
+export function referencePaneExplicitlyIdle(activity: string | null): boolean {
+  return activity === "idle" || activity === "done";
+}
+
 export function referenceChatObservedIdle(input: {
   readonly tabPresent: boolean;
   readonly activity: string | null;
   readonly promptPresent: boolean;
   readonly promptKnown: boolean;
+  readonly requireExplicitIdle?: boolean;
 }): boolean {
   return (
     input.tabPresent &&
     !input.promptPresent &&
     input.promptKnown &&
-    referencePanePositivelyIdle(input.activity)
+    (input.requireExplicitIdle
+      ? referencePaneExplicitlyIdle(input.activity)
+      : referencePanePositivelyIdle(input.activity))
   );
 }
 

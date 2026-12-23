@@ -40,11 +40,28 @@ function screenFromState(state: unknown): PhoneScreen | null {
   return null;
 }
 
+function overlayIdFromState(state: unknown): string | null {
+  if (!state || typeof state !== "object") return null;
+  const raw = (state as Record<string, unknown>)[OVERLAY_HISTORY_KEY];
+  return typeof raw === "string" ? raw : null;
+}
+
 function writeHistory(screen: PhoneScreen, mode: "push" | "replace"): void {
   const base = window.history.state && typeof window.history.state === "object" ? window.history.state : {};
-  const next = { ...base, [PHONE_HISTORY_KEY]: screen };
-  if (mode === "push") window.history.pushState(next, "");
-  else window.history.replaceState(next, "");
+  const { [OVERLAY_HISTORY_KEY]: overlay, ...page } = base as Record<string, unknown>;
+  const overlayDead =
+    typeof overlay === "string" && (closedOverlayIds.delete(overlay) || inFlightOverlayIds.delete(overlay));
+  // A session opened from an open menu or sheet takes over that overlay's entry, so the overlay's
+  // own cleanup has nothing to pop and one back gesture returns home. A closed or already-popping
+  // overlay no longer owns the entry: push a fresh one so pending history traversals cancel.
+  if (mode === "push" && (overlay === undefined || overlayDead)) {
+    inFlightOverlayIds.clear();
+    window.history.pushState({ ...page, [PHONE_HISTORY_KEY]: screen }, "");
+  } else if (mode === "push") {
+    window.history.replaceState({ ...page, [PHONE_HISTORY_KEY]: screen }, "");
+  } else {
+    window.history.replaceState({ ...base, [PHONE_HISTORY_KEY]: screen }, "");
+  }
 }
 
 export type PhoneNavigation = {
@@ -65,6 +82,7 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
   const [screen, setScreen] = useState<PhoneScreen>(HOME_DEFAULT);
   /** A screen a view transition has committed to but not yet rendered (its update runs async). */
   const pendingRef = useRef<PhoneScreen | null>(null);
+  const pendingBackToHomeRef = useRef(false);
   const moveSeqRef = useRef(0);
   const screenRef = useRef(screen);
   screenRef.current = pendingRef.current ?? screen;
@@ -93,6 +111,7 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
     if (!enabled) {
       // Widened past the phone layout: keep the person's tab and drop only the pushed Session
       // screen, whose history entry the wide layout does not own. Sign-out calls reset().
+      pendingBackToHomeRef.current = false;
       const current = screenRef.current;
       if (current.kind === "session") moveTo({ kind: "home", destination: current.from }, true);
       return;
@@ -100,9 +119,33 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
     // Anchor the current entry as the home the back gesture lands on.
     writeHistory(screenRef.current, "replace");
     const onPop = (event: PopStateEvent) => {
+      const activeOverlay = overlayIdFromState(event.state);
+      for (const id of inFlightOverlayIds) {
+        if (id !== activeOverlay) inFlightOverlayIds.delete(id);
+      }
       // An entry this hook did not write is the one it anchored on: that is the home.
       const next = screenFromState(event.state);
       const current = screenRef.current;
+      if (pendingBackToHomeRef.current && current.kind === "home") {
+        if (next?.kind === "session") {
+          // Back ran while a closing overlay (or stacked session entry) was still unwinding; keep
+          // the UI on home and step back once more to reach the home entry.
+          if (!activeOverlay || !inFlightOverlayIds.has(activeOverlay)) {
+            if (activeOverlay) closedOverlayIds.delete(activeOverlay);
+            window.history.back();
+          }
+          return;
+        }
+        pendingBackToHomeRef.current = false;
+        if (next?.kind === "home" && !sameScreen(current, next)) writeHistory(current, "replace");
+        return;
+      }
+      // Home tabs replace their entry and never stack, so an entry naming another tab is one an
+      // overlay covered while the tab changed: the tab stays and the entry is brought up to date.
+      if (current.kind === "home" && next?.kind === "home") {
+        if (!sameScreen(current, next)) writeHistory(current, "replace");
+        return;
+      }
       moveTo(next ?? { kind: "home", destination: current.kind === "home" ? current.destination : current.from });
     };
     window.addEventListener("popstate", onPop);
@@ -123,6 +166,7 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
   const openSession = useCallback(() => {
     const current = screenRef.current;
     if (current.kind === "session") return;
+    pendingBackToHomeRef.current = false;
     const next: PhoneScreen = { kind: "session", from: current.destination };
     moveTo(next, !enabled);
     if (enabled) writeHistory(next, "push");
@@ -132,11 +176,30 @@ export function usePhoneNavigation(enabled: boolean): PhoneNavigation {
     const current = screenRef.current;
     if (current.kind !== "session") return;
     moveTo({ kind: "home", destination: current.from }, !enabled);
+    if (!enabled) return;
+    const state = window.history.state;
+    const overlayId = overlayIdFromState(state);
+    if (overlayId && inFlightOverlayIds.has(overlayId)) {
+      // Wait for the closing overlay's in-flight history.back() to land on the session entry before
+      // popping the session entry itself.
+      pendingBackToHomeRef.current = true;
+      return;
+    }
+    if (overlayId && closedOverlayIds.delete(overlayId)) {
+      // Take over the pending overlay pop so only one history.back() is in flight at a time.
+      pendingBackToHomeRef.current = true;
+      window.history.back();
+      return;
+    }
     // Pop the entry openSession pushed so the back gesture does not revisit the session.
-    if (enabled && screenFromState(window.history.state)?.kind === "session") window.history.back();
+    if (screenFromState(state)?.kind === "session") {
+      pendingBackToHomeRef.current = true;
+      window.history.back();
+    }
   }, [enabled, moveTo]);
 
   const reset = useCallback(() => {
+    pendingBackToHomeRef.current = false;
     moveTo(HOME_DEFAULT, true);
     if (enabled) writeHistory(HOME_DEFAULT, "replace");
   }, [enabled, moveTo]);
@@ -156,6 +219,7 @@ export const OVERLAY_HISTORY_KEY = "ferryxOverlay";
 
 let overlaySeq = 0;
 const closedOverlayIds = new Set<string>();
+const inFlightOverlayIds = new Set<string>();
 
 /**
  * Gives an open sheet or drawer its own history entry, so the platform back gesture closes it
@@ -182,6 +246,7 @@ export function useOverlayHistory(open: boolean, onClose: () => void): void {
     const onPop = (event: PopStateEvent) => {
       const state = event.state as Record<string, unknown> | null;
       if (state?.[OVERLAY_HISTORY_KEY] === id) return;
+      inFlightOverlayIds.delete(id);
       owned = false;
       closeRef.current();
     };
@@ -194,7 +259,11 @@ export function useOverlayHistory(open: boolean, onClose: () => void): void {
         queueMicrotask(() => {
           if (!closedOverlayIds.delete(id)) return;
           const latest = window.history.state as Record<string, unknown> | null;
-          if (latest?.[OVERLAY_HISTORY_KEY] === id) window.history.back();
+          if (latest?.[OVERLAY_HISTORY_KEY] === id) {
+            inFlightOverlayIds.add(id);
+            window.addEventListener("popstate", () => inFlightOverlayIds.delete(id), { once: true });
+            window.history.back();
+          }
         });
       }
     };

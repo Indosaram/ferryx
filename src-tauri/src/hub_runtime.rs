@@ -5,6 +5,8 @@
 //! which uses the shared reference-chat input queue and refuses a pane a person just typed in.
 use std::sync::Arc;
 
+pub(crate) mod bots;
+pub(crate) mod foreign_bot;
 mod holder_events;
 mod holder_forward;
 pub(crate) mod holder_link;
@@ -12,11 +14,17 @@ pub(crate) mod holder_refs;
 
 // Supervisor chat (plan `goat-supervisor-lease-chat-ui` rev 4). `chat_seams` is the frozen
 // contract; each other module is owned by the lane its doc comment names.
+mod agent_memory;
+mod agent_memory_mhc;
+pub mod chat_attachments;
 pub(crate) mod chat_dispatch;
 pub(crate) mod chat_events;
 pub(crate) mod chat_outbox;
 pub(crate) mod chat_push;
 pub(crate) mod chat_seams;
+mod chat_tokens;
+pub(crate) use chat_tokens::chat_token_request;
+mod group_holder;
 pub(crate) mod memory_sync;
 
 /// Daemon start, every lease role: opens this machine's memory store and starts the chat outbox
@@ -25,15 +33,15 @@ pub(crate) fn spawn_chat_runtime(state: &Arc<RemoteGatewayState>) {
     // Held weakly, as every other task the daemon starts with its gateway: a dropped daemon
     // drops its gateway (and the machine services the parent-notice watcher waits on).
     let gateway = Arc::downgrade(state);
+    memory_sync::register_gateway(gateway.clone());
     tokio::spawn(async move {
-        if let Err(failure) = memory_sync::open_daemon_store().await {
+        if let Err(failure) = memory_sync::reload_active_bot().await {
             tracing::debug!(code = %failure.code, "the supervisor memory store was not opened");
         }
-        let Some(state) = gateway.upgrade() else {
+        if gateway.upgrade().is_none() {
             return;
-        };
+        }
         chat_outbox::spawn_driver(gateway);
-        memory_sync::spawn_driver(state);
     });
 }
 
@@ -133,9 +141,60 @@ struct RunNow {
     started_by: String,
 }
 
-/// Every hub task in this daemon: the generation (Slack, cron, HTTP, watchers) and the control
-/// listener. A handover commit retires it from a synchronous callback.
-static HUB_TASKS: ferryx_hub::lifecycle::TaskRegistry = ferryx_hub::lifecycle::TaskRegistry::new();
+/// A [`TaskRegistry`](ferryx_hub::lifecycle::TaskRegistry) of this test thread, as [`hub_slot!`]
+/// scopes the hub's other state: a test neither counts nor ends the tasks of one beside it.
+#[cfg(test)]
+struct ThreadTasks(fn() -> &'static ferryx_hub::lifecycle::TaskRegistry);
+
+#[cfg(test)]
+impl std::ops::Deref for ThreadTasks {
+    type Target = ferryx_hub::lifecycle::TaskRegistry;
+
+    fn deref(&self) -> &Self::Target {
+        (self.0)()
+    }
+}
+
+/// Declares a process-wide task registry, one per thread under `cfg(test)`.
+macro_rules! hub_tasks {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[cfg(not(test))]
+        static $name: ferryx_hub::lifecycle::TaskRegistry = ferryx_hub::lifecycle::TaskRegistry::new();
+        $(#[$meta])*
+        #[cfg(test)]
+        static $name: ThreadTasks = ThreadTasks(|| {
+            thread_local! {
+                static TASKS: &'static ferryx_hub::lifecycle::TaskRegistry = Box::leak(Box::default());
+            }
+            TASKS.with(|tasks| *tasks)
+        });
+    };
+}
+
+hub_tasks! {
+    /// Every hub task in this daemon: the generation (Slack, cron, HTTP, watchers) and the control
+    /// listener. A handover commit retires it from a synchronous callback.
+    HUB_TASKS
+}
+
+hub_tasks! {
+    /// The tasks an open hub runs besides its generation and the control listener: the checkpoint
+    /// publisher and the lease client's followers. Aborted when the hub parks again.
+    BOOT_TASKS
+}
+
+hub_tasks! {
+    /// The lease client itself, apart from [`BOOT_TASKS`]: a bot switch ends the followers first
+    /// and the client only after it sent the release.
+    LEASE_CLIENT
+}
+
+hub_tasks! {
+    /// The scheduler and cron sockets of the open hub: restarted on the new pool when a promotion
+    /// swaps an imported database in, aborted when the hub parks, retired at a handover commit.
+    CRON_TASKS
+}
 
 /// The opened hub and its running generation, for the desktop's Supervisor view.
 type SupervisorView = (Arc<Hub>, Arc<tokio::sync::Mutex<Option<Generation>>>);
@@ -182,6 +241,17 @@ macro_rules! hub_slot {
 }
 
 hub_slot! {
+    /// The lease client handle a move drives, installed with the lease gate.
+    LEASE_HANDLE: crate::daemon::supervisor_lease_client::SupervisorLeaseHandle
+}
+
+hub_slot! {
+    /// The lease client's stop signal (the `wanted` watch [`follow_lease`] follows), installed by
+    /// [`spawn_lease_client`].
+    LEASE_STOP: Arc<tokio::sync::watch::Sender<bool>>
+}
+
+hub_slot! {
     /// The opened hub and its running generation, for the desktop's Supervisor view. Swappable:
     /// a promotion that imports a staged hub database replaces the hub (see [`promote_generation`]).
     SUPERVISOR_VIEW: SupervisorView
@@ -195,12 +265,21 @@ hub_slot! {
 
 /// The current hub and running slot, `None` until this daemon opened the hub.
 fn supervisor_view() -> Option<SupervisorView> {
-    slot_get(&SUPERVISOR_VIEW)
+    // Read first, checked after: a switch stops hosting the bot before it swaps this slot.
+    let view = slot_get(&SUPERVISOR_VIEW);
+    if !admitted_is_hosted() {
+        return None;
+    }
+    view
 }
 
 /// What a start needs besides the running slot, swapped together with [`SUPERVISOR_VIEW`].
 fn supervisor_launch() -> Option<HubLaunch> {
-    slot_get(&SUPERVISOR_LAUNCH)
+    let launch = slot_get(&SUPERVISOR_LAUNCH);
+    if !admitted_is_hosted() {
+        return None;
+    }
+    launch
 }
 
 /// Publishes the hub and launch inputs the view, the phone and control.sock act on.
@@ -218,6 +297,12 @@ fn publish_hub(launch: &HubLaunch, running: &Arc<tokio::sync::Mutex<Option<Gener
 struct HubInputs {
     server: Arc<DaemonServer>,
     config: HubConfig,
+}
+
+hub_slot! {
+    /// The daemon whose hub a bot switch replaces, set once `start` made it the hub's owner. Unlike
+    /// [`HUB_INPUTS`] it is set even when the hosted bot's config cannot be read.
+    HUB_SERVER: Arc<DaemonServer>
 }
 
 hub_slot! {
@@ -257,13 +342,17 @@ struct PendingLease {
     boot_wait_passed: std::sync::atomic::AtomicBool,
     /// Whether the remote gateway mode is not Relay (read at each status).
     relay_mode_off: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Why this pending lease never runs a generation (no hosted bot, or a bot that needs an
+    /// account); `None` for a lease the relay will arbitrate.
+    blocked: Option<(&'static str, &'static str)>,
 }
 
 /// What boot reads to decide whether this machine needs the lease: whether it is enrolled in
-/// an account, and its persisted lease state.
+/// an account, the one bot it hosts, and that bot's persisted lease state.
 struct BootLeaseFacts {
     enrolled: bool,
     persisted: Option<crate::daemon::supervisor_lease_role::PersistedLease>,
+    hosted: HostedBot,
 }
 
 hub_slot! {

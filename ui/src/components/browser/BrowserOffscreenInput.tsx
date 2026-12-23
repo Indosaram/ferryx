@@ -5,12 +5,14 @@ import {
   keyInputs,
   mouseButton,
   onOffscreenCaret,
+  onOffscreenContextMenu,
   onOffscreenCursor,
   sendOffscreenInput,
   wheelDelta,
   type OffscreenCaret,
   type OffscreenInput,
 } from "../../lib/browserOffscreen";
+import { openContextMenu } from "../../lib/contextMenu";
 
 /**
  * The input layer of an off-screen Chromium tab: covers the pane under the page's subsurface
@@ -36,6 +38,7 @@ export function BrowserOffscreenInput({ browserId }: { browserId: string }) {
   useEffect(() => {
     let disposed = false;
     const cleanups: Array<() => void> = [];
+    let menuAbort: AbortController | null = null;
     const keep = (promise: Promise<() => void>) => {
       void promise
         .then((cleanup) => (disposed ? cleanup() : cleanups.push(cleanup)))
@@ -47,8 +50,57 @@ export function BrowserOffscreenInput({ browserId }: { browserId: string }) {
     keep(onOffscreenCaret((payload) => {
       if (payload.browserId === browserId) setCaret(payload);
     }));
+    keep(onOffscreenContextMenu((payload) => {
+      if (payload.browserId !== browserId) return;
+      menuAbort?.abort();
+      const abort = new AbortController();
+      menuAbort = abort;
+      let replied = false;
+      const reply = (commandId: number | null) => {
+        if (replied) return;
+        replied = true;
+        void sendOffscreenInput(browserId, {
+          kind: "contextMenuSelect",
+          requestId: payload.requestId,
+          commandId,
+        }).catch(() => undefined);
+      };
+      const layer = layerRef.current;
+      if (
+        !layer ||
+        !layer.isConnected ||
+        (typeof getComputedStyle === "function" &&
+          (getComputedStyle(layer).display === "none" ||
+            getComputedStyle(layer).visibility === "hidden"))
+      ) {
+        reply(null);
+        return;
+      }
+      const rect = layer.getBoundingClientRect();
+      const position = {
+        x: rect.left + payload.x,
+        y: rect.top + payload.y,
+      };
+      void openContextMenu(
+        "cmd_native_popup_menu",
+        payload.items,
+        position,
+        (id) => {
+          const parsed = Number.parseInt(id, 10);
+          reply(Number.isFinite(parsed) ? parsed : null);
+        },
+        {
+          signal: abort.signal,
+          ariaLabel: "Page context menu",
+          nativeYield: "off",
+          onDismiss: () => reply(null),
+        },
+      ).catch(() => reply(null));
+    }));
     return () => {
       disposed = true;
+      menuAbort?.abort();
+      menuAbort = null;
       cleanups.forEach((cleanup) => cleanup());
       if (moveFrameRef.current !== null) cancelAnimationFrame(moveFrameRef.current);
     };

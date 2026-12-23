@@ -61,3 +61,26 @@ it("refetches the panel once on the restart boundary, and never mistook the moun
   expect(result.current.state).toMatchObject({ kind: "ready", snapshot: { paused: true } });
   expect(reads).toBe(2);
 });
+
+// A busy computer sends session frames faster than the first read answers. Dropping that read
+// left the phone without the panel until it happened to go quiet.
+it("keeps the initial read when a session changes meanwhile, and shows the newer session", async () => {
+  const bus = createSupervisorFrameBus();
+  let answer!: (response: SupervisorHttpResponse) => void;
+  const panel = new Promise<SupervisorHttpResponse>((resolve) => { answer = resolve; });
+  const fetchLike = vi.fn<SupervisorFetch>((path) => {
+    if (path === "/api/v1/supervisor/panel") return panel;
+    if (path === "/api/v1/supervisor/prs") return Promise.resolve({ status: 200, body: JSON.stringify({ prs: [], outage: null, refreshedAtMs: 1 }) });
+    if (path.startsWith("/api/v1/supervisor/transcript")) return Promise.resolve({ status: 200, body: JSON.stringify({ messages: [], nextCursor: 0, hasMore: false }) });
+    throw new Error(`Unexpected route ${path}`);
+  });
+  const fetchFor = () => fetchLike;
+  const { result } = renderHook(() => usePhonePanel({ hostId: "owner", fetchFor, bus, enabled: true }));
+  const read = panelSnapshotFixture.sessions[0];
+  const newer = { ...read, updatedAtMs: read.updatedAtMs + 1 };
+  act(() => bus.emit("owner", { type: "panel.session", session: newer }));
+  await act(async () => { answer({ status: 200, body: JSON.stringify(panelSnapshotFixture) }); await panel; });
+  const state = result.current.state;
+  if (state.kind !== "ready") throw new Error(`panel is ${state.kind}`);
+  expect(state.snapshot.sessions.find((session) => session.sessionRef === read.sessionRef)?.updatedAtMs).toBe(newer.updatedAtMs);
+});

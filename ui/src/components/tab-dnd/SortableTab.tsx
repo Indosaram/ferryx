@@ -27,6 +27,7 @@ import { memo, useMemo, type KeyboardEvent, type MouseEvent, type PointerEvent }
 import { resolveActivityIndicator, type ActivitySummary } from "../../lib/activity";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
 import { cn } from "../../lib/cn";
+import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../lib/contextMenu";
 import { fileTabIconKind, type FileTabIconKind } from "../../lib/fileTabIcon";
 import type { WorkspaceTab } from "../../lib/types";
 import { StatusDot } from "../ui/StatusDot";
@@ -66,6 +67,7 @@ type SortableTabProps = {
   onActivate: (tabId: string) => void;
   onClose: (tabId: string) => void;
   onContextMenu: (event: MouseEvent, tab: WorkspaceTab) => void;
+  onOpenContextMenuAt?: (position: NativeMenuPoint, tab: WorkspaceTab) => void;
 };
 
 export const SortableTab = memo(function SortableTab({
@@ -89,6 +91,7 @@ export const SortableTab = memo(function SortableTab({
   onActivate,
   onClose,
   onContextMenu,
+  onOpenContextMenuAt,
 }: SortableTabProps) {
   const sortableData = useMemo(
     () => ({ type: "tab", tabId: tab.id, groupId, index }),
@@ -99,7 +102,7 @@ export const SortableTab = memo(function SortableTab({
     disabled: isRenaming,
     data: sortableData,
   });
-  const resolvedActivity = tab.kind === "browser" || tab.kind === "file" || tab.kind === "remoteDesktop" || tab.kind === "mail" ? null : resolveActivityIndicator(activity);
+  const resolvedActivity = tab.kind === "browser" || tab.kind === "file" || tab.kind === "remoteDesktop" || tab.kind === "remoteBrowser" || tab.kind === "mail" ? null : resolveActivityIndicator(activity);
   const activityIndicator = unread && (resolvedActivity === null || resolvedActivity === "done") ? "unread" : resolvedActivity;
   const isPinned = Boolean(tab.pinned);
   const agentType = activity?.agentType;
@@ -143,7 +146,10 @@ export const SortableTab = memo(function SortableTab({
           e.preventDefault();
         }
       }}
-      onKeyDown={(event: KeyboardEvent) => {
+      onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
+        if (onOpenContextMenuAt && handleContextMenuKeyDown(event, (position) => onOpenContextMenuAt(position, tab))) {
+          return;
+        }
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           onActivate(tab.id);
@@ -156,7 +162,7 @@ export const SortableTab = memo(function SortableTab({
         sortable.isDragging && "z-40 opacity-30",
       )}
     >
-      {tab.kind === "browser" ? (
+      {tab.kind === "browser" || tab.kind === "remoteBrowser" ? (
         <Globe className="size-3 shrink-0 text-primary" />
       ) : tab.kind === "remoteDesktop" ? (
         <Monitor data-testid="tab-remote-desktop-icon" className="size-3 shrink-0 text-primary" />

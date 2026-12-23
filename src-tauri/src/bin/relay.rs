@@ -371,6 +371,12 @@ async fn main() {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| origin.clone());
     let data_dir = account_data_dir_or_exit();
+    // Migrations are forward-only: an older relay must never run on a store a newer one
+    // migrated (a rollback), so refuse to start before serving anything.
+    if let Err(err) = ferryx_lib::account::store::store_sqlite::check_schema_version(&data_dir) {
+        eprintln!("ferryx-relay: {err}");
+        std::process::exit(1);
+    }
     let proxy_headers = match ferryx_lib::account::machine_requests::ProxyHeaders::from_env() {
         Ok(proxy_headers) => proxy_headers,
         Err(err) => {

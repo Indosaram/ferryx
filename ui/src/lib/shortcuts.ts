@@ -661,11 +661,12 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     : shortcut.id === "tab.next" || shortcut.id === "tab.previous" ? "hasMultipleTabs"
     : shortcut.id === "terminal.splitRight" || shortcut.id === "terminal.splitDown" ? "canSplitActiveLeaf"
     : shortcut.id.startsWith("terminal.") ? "hasActiveWorktree" : undefined;
+  const defaultPaletteInclude = !/^(?:tab|workspace)\.select[1-9]$/.test(shortcut.id);
   return {
     ...shortcut,
     // The global summon hotkey is an OS-level registration configured in Settings, not a menu item.
     menu: shortcut.id === "global.summonFerryx" ? undefined : { section, order, ...shortcut.menu },
-    palette: { include: true, ...shortcut.palette },
+    palette: { include: defaultPaletteInclude, ...shortcut.palette },
     when: shortcut.when ?? when,
     handledByNativeMenu: shortcut.id !== "global.summonFerryx",
   };
@@ -1057,8 +1058,13 @@ export function useShortcuts(
       // A remote desktop pane capturing keys sends menu chords to the remote host.
       if (isRemoteDesktopCapturingKeys()) return;
       const id: unknown = event.detail.id;
-      const shortcut = shortcuts.find((candidate) => candidate.id === id);
-      if (shortcut?.handledByNativeMenu) dispatch(shortcut.id, "menu", enabled(shortcut));
+      const force = event.detail.force === true;
+      const shortcut =
+        shortcuts.find((candidate) => candidate.id === id) ??
+        (force ? SHORTCUTS.find((candidate) => candidate.id === id && candidate.id !== "global.summonFerryx") : undefined);
+      if (shortcut && (shortcut.handledByNativeMenu || force)) {
+        dispatch(shortcut.id, "menu", enabled(shortcut));
+      }
     };
     let disposed = false;
     let unlistenMenu: UnlistenFn | undefined;

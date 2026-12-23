@@ -187,6 +187,8 @@ export type SupervisorHubState = {
   promotionBlockReason?: string;
   /** Machine-readable block code paired with `promotionBlockReason` when present. */
   promotionBlockCode?: string;
+  /** Why this holder runs no hub, or runs without its previous machine's last state. */
+  takeoverProblem?: string;
   /** Machines the holder could not push its fence to; their sessions wait. */
   unreachableHosts?: string[];
   /** Account machines whose daemon does not speak the supervisor lease (each would run its own supervisor). */
@@ -229,6 +231,7 @@ export type LeaseNotice = {
   kind:
     | "unreachable-hosts"
     | "promotion-blocked"
+    | "takeover-problem"
     | "machines-without-lease"
     | "telegram-no-owner"
     | "telegram-conflict"
@@ -286,6 +289,9 @@ export function leaseNotices(hub: SupervisorHubState, here: string, nameHost: Ho
   }
   if (promotionBlockMatters(hub)) {
     notices.push({ kind: "promotion-blocked", text: `${here} will not take over the supervisor: ${hub.promotionBlockReason}` });
+  }
+  if (hub.takeoverProblem) {
+    notices.push({ kind: "takeover-problem", text: `The supervisor on ${here} did not continue from its last state: ${hub.takeoverProblem}` });
   }
   // Generic "N unpaired machine(s)" comes from subtracting online lease contacts from every
   // historically enrolled account machine; offline/retired VMs should not warn on every open.
@@ -386,6 +392,8 @@ function leaseStatus(raw: Record<string, unknown>): Partial<SupervisorHubState> 
   if (promotionBlockReason) status.promotionBlockReason = promotionBlockReason;
   const promotionBlockCode = blockCode(raw.promotionBlockReason);
   if (promotionBlockCode) status.promotionBlockCode = promotionBlockCode;
+  const takeoverProblem = blockReason(raw.takeoverProblem);
+  if (takeoverProblem) status.takeoverProblem = takeoverProblem;
   const unreachableHosts = hostList(raw.unreachableHosts);
   if (unreachableHosts) status.unreachableHosts = unreachableHosts;
   const machinesWithoutLease = Array.isArray(raw.machinesWithoutLease)

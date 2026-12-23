@@ -19,6 +19,7 @@ import {
   type BookmarkTree,
   type HostHistoryEntry,
 } from "../lib/browserLibrary";
+import { browserErrorText } from "../lib/browserErrorText";
 import { BrowserDownloadRow } from "./BrowserDownloadRow";
 import { useBrowserDownloadActions, useBrowserDownloads } from "./BrowserDownloadsShelf";
 
@@ -90,7 +91,7 @@ function DownloadsPage() {
     <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto p-3" data-testid="browser-library-downloads">
       {loadErrorCode ? (
         <div className="rounded border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive">
-          Could not read the download list <span className="font-mono text-[10px]">{loadErrorCode}</span>
+          Could not read the download list. {browserErrorText(loadErrorCode)}
         </div>
       ) : null}
       {sorted.length === 0 && !loading && !loadErrorCode ? (

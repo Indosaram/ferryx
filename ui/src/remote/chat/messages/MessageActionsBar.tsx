@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { AlertCircle, Check, Copy } from "lucide-react";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { cn } from "../../../lib/cn";
-import { useChatDensity } from "../ChatDensityContext";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
 /**
  * The quiet row under a turn: its time and a copy button that morphs into a check. On a desktop
@@ -14,7 +14,7 @@ export const MessageActionsBar: React.FC<{
   copyText: string;
   formattedTime: string | null;
 }> = ({ copyText, formattedTime }) => {
-  const desktop = useChatDensity() === "desktop";
+  const dc = chatDensityClasses(useChatDensity());
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -45,9 +45,8 @@ export const MessageActionsBar: React.FC<{
       data-testid="message-actions-bar"
       className={cn(
         "flex items-center gap-1",
-        desktop &&
-          "opacity-0 transition-opacity duration-150 focus-within:opacity-100 group-hover/message:opacity-100 motion-reduce:transition-none",
-        desktop && (copied || copyFailed) && "opacity-100",
+        dc.messageActionsBar,
+        (copied || copyFailed) && dc.messageActionsPinned,
       )}
     >
       {formattedTime && (
@@ -63,7 +62,7 @@ export const MessageActionsBar: React.FC<{
         aria-label={copyFailed ? "Copy failed" : "Copy message"}
         className={cn(
           "flex items-center justify-center rounded text-chat-foreground-secondary hover:text-chat-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          desktop ? "size-7 hover:bg-chat-surface-hover" : "-my-2.5 size-11",
+          dc.messageCopyButton,
         )}
       >
         {copied ? (

@@ -2,6 +2,10 @@ use crate::daemon::protocol::{
     AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentStateOrigin,
 };
 use crate::terminal::program_status::{BlockedKind, ProgramState, ProgramStatusSummary};
+use ferryx_core::protocol_kernels::{
+    resolve_agent_state, AgentActivity, AgentStateEffect, AgentStateInput, ProgramReport,
+    ProgramReportState,
+};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,6 +27,84 @@ pub(crate) struct AgentState {
     pub outcome: Option<AgentOutcome>,
     /// What a `blocked` session needs from the user, when the producer said so.
     pub kind: Option<AgentBlockedKind>,
+}
+
+impl AgentState {
+    /// A session state the daemon produced: `activity` from the kernel, the identity from the caller.
+    fn produced(
+        session_id: &str,
+        activity: AgentActivity,
+        agent: Option<String>,
+        provider_session: Option<AgentProviderSession>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            state: activity.word,
+            agent,
+            provider_session,
+            detail,
+            origin: activity.origin,
+            outcome: activity.outcome,
+            kind: activity.kind,
+        }
+    }
+
+    fn activity(&self) -> AgentActivity {
+        AgentActivity {
+            word: self.state.clone(),
+            origin: self.origin,
+            outcome: self.outcome,
+            kind: self.kind,
+        }
+    }
+
+    fn with_activity(self, activity: AgentActivity) -> Self {
+        Self {
+            state: activity.word,
+            origin: activity.origin,
+            outcome: activity.outcome,
+            kind: activity.kind,
+            ..self
+        }
+    }
+}
+
+/// Every kernel decision a hub made, as `specs/AgentStateTrace.tla` records, for trace export.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct AgentStateDecision {
+    input: AgentStateInput,
+    incoming: Option<AgentActivity>,
+    effect: AgentStateEffect,
+    after: Option<AgentActivity>,
+}
+
+/// Whether a session's state word says its agent is mid-turn.
+pub(crate) fn is_working(word: &str) -> bool {
+    ferryx_core::protocol_kernels::AgentStateWord::parse(word)
+        == Some(ferryx_core::protocol_kernels::AgentStateWord::Working)
+}
+
+/// The kernel's view of an OSC 7501 summary; `None` once its records are cleared.
+fn program_report(summary: Option<&ProgramStatusSummary>) -> Option<ProgramReport> {
+    let summary = summary?;
+    let state = match summary.state {
+        ProgramState::Clear => return None,
+        ProgramState::Working => ProgramReportState::Working,
+        ProgramState::Blocked => ProgramReportState::Blocked,
+        ProgramState::Done => ProgramReportState::Done,
+        ProgramState::Error => ProgramReportState::Error,
+        ProgramState::Idle => ProgramReportState::Idle,
+    };
+    Some(ProgramReport {
+        state,
+        kind: summary.kind.map(|kind| match kind {
+            BlockedKind::Permission => AgentBlockedKind::Permission,
+            BlockedKind::Question => AgentBlockedKind::Question,
+            BlockedKind::Auth => AgentBlockedKind::Auth,
+        }),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +142,8 @@ pub(crate) struct AgentStateHub {
     /// `retained` is held, so a broadcast always carries the action current at its state.
     last_actions: Mutex<HashMap<String, String>>,
     tx: broadcast::Sender<AgentStateUpdate>,
+    #[cfg(test)]
+    decisions: Mutex<Vec<AgentStateDecision>>,
 }
 
 impl Default for AgentStateHub {
@@ -75,7 +159,53 @@ impl AgentStateHub {
             protocol_revisions: Mutex::new(HashMap::new()),
             last_actions: Mutex::new(HashMap::new()),
             tx: broadcast::channel(capacity).0,
+            #[cfg(test)]
+            decisions: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Runs one input through the precedence kernel (`ferryx_core::protocol_kernels`) and returns
+    /// what it does and the activity it leaves, or `None` when it changes nothing.
+    fn decide(
+        &self,
+        previous: Option<&AgentState>,
+        input: AgentStateInput,
+        incoming: Option<&AgentState>,
+    ) -> Option<(AgentStateEffect, AgentActivity)> {
+        let previous = previous.map(AgentState::activity);
+        let incoming = incoming.map(AgentState::activity);
+        let effect = resolve_agent_state(previous.as_ref(), input);
+        let after = effect.apply(previous.as_ref(), incoming.as_ref());
+        #[cfg(test)]
+        self.decisions.lock().push(AgentStateDecision {
+            input,
+            incoming: incoming.clone(),
+            effect: effect.clone(),
+            after: after.clone(),
+        });
+        if effect == AgentStateEffect::Ignore {
+            return None;
+        }
+        Some((effect, after?))
+    }
+
+    /// The decisions made since the last call, as `specs/AgentStateTrace.tla` records numbered
+    /// from `first_step`.
+    #[cfg(test)]
+    pub(crate) fn take_trace_records(&self, first_step: u64) -> Vec<String> {
+        std::mem::take(&mut *self.decisions.lock())
+            .into_iter()
+            .zip(first_step..)
+            .map(|(decision, step)| {
+                ferryx_core::protocol_kernels::agent_state_trace_record(
+                    step,
+                    decision.input,
+                    decision.incoming.as_ref(),
+                    &decision.effect,
+                    decision.after.as_ref(),
+                )
+            })
+            .collect()
     }
 
     /// Sends one update with the session's current last action. Callers hold `retained`.
@@ -101,6 +231,12 @@ impl AgentStateHub {
     ) {
         let mut retained = self.retained.lock();
         self.note_last_action_locked(&state.session_id, last_action);
+        let previous = retained.get(&state.session_id);
+        let Some((_, activity)) = self.decide(previous, AgentStateInput::Report, Some(&state))
+        else {
+            return;
+        };
+        let state = state.with_activity(activity);
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, false);
     }
@@ -167,26 +303,26 @@ impl AgentStateHub {
     /// be replaced by the identity the next agent in the pane is discovered to hold.
     ///
     /// Discovery names the session only. The retained state word and detail are kept, and a
-    /// session whose agent reports its own state keeps that origin, so a discovered id never lifts
-    /// the screen-inference suppression a self-report installed.
+    /// session whose agent reports its own state (or whose activity the user reset) keeps that
+    /// origin, so a discovered id never lifts the screen-inference suppression a self-report
+    /// installed, nor undoes a manual reset.
     pub(crate) fn publish_discovered(
         &self,
         mut state: AgentState,
         baseline: Option<&AgentProviderSession>,
     ) -> bool {
         let mut retained = self.retained.lock();
-        if let Some(previous) = retained.get(&state.session_id) {
-            if holds_live_provider(Some(previous), baseline) {
-                return false;
-            }
-            state.state = previous.state.clone();
+        let previous = retained.get(&state.session_id);
+        let input = AgentStateInput::Discovered {
+            holds_live_provider: holds_live_provider(previous, baseline),
+        };
+        let Some((_, activity)) = self.decide(previous, input, Some(&state)) else {
+            return false;
+        };
+        if let Some(previous) = previous {
             state.detail = previous.detail.clone();
-            state.outcome = previous.outcome;
-            state.kind = previous.kind;
-            if previous.origin.is_provider_report() {
-                state.origin = previous.origin;
-            }
         }
+        let state = state.with_activity(activity);
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, false);
         true
@@ -221,62 +357,25 @@ impl AgentStateHub {
             *newest = revision;
         }
         let previous = retained.get(session_id);
-        if previous.is_some_and(|state| state.origin == AgentStateOrigin::Agent) {
+        let report = program_report(summary);
+        let Some((_, activity)) = self.decide(previous, AgentStateInput::Protocol(report), None)
+        else {
             return false;
-        }
-        let state = match summary.filter(|summary| summary.state != ProgramState::Clear) {
-            Some(reported) => {
-                let (word, outcome) = match reported.state {
-                    ProgramState::Working => ("working", None),
-                    ProgramState::Blocked => ("blocked", None),
-                    ProgramState::Done => ("idle", Some(AgentOutcome::Done)),
-                    ProgramState::Error => ("idle", Some(AgentOutcome::Error)),
-                    ProgramState::Idle | ProgramState::Clear => ("idle", None),
-                };
-                let blocked =
-                    Some(reported).filter(|summary| summary.state == ProgramState::Blocked);
-                AgentState {
-                    session_id: session_id.to_string(),
-                    state: word.to_string(),
-                    agent: reported
-                        .app
-                        .clone()
-                        .or_else(|| previous.and_then(|state| state.agent.clone())),
-                    provider_session: previous.and_then(|state| state.provider_session.clone()),
-                    detail: blocked.and_then(|summary| summary.message.clone()),
-                    origin: AgentStateOrigin::Protocol,
-                    outcome,
-                    kind: blocked
-                        .and_then(|summary| summary.kind)
-                        .map(|kind| match kind {
-                            BlockedKind::Permission => AgentBlockedKind::Permission,
-                            BlockedKind::Question => AgentBlockedKind::Question,
-                            BlockedKind::Auth => AgentBlockedKind::Auth,
-                        }),
-                }
-            }
-            None => {
-                let Some(previous) =
-                    previous.filter(|state| state.origin == AgentStateOrigin::Protocol)
-                else {
-                    return false;
-                };
-                // No record is left, so the program claims nothing any more. A `Protocol`
-                // origin here would suppress screen inference forever. `ProcessObserved` is the
-                // existing wire origin that carries no activity of its own and re-arms
-                // inference, exactly as a process sighting does after a release.
-                AgentState {
-                    session_id: session_id.to_string(),
-                    state: "idle".to_string(),
-                    agent: previous.agent.clone(),
-                    provider_session: previous.provider_session.clone(),
-                    detail: None,
-                    origin: AgentStateOrigin::ProcessObserved,
-                    outcome: None,
-                    kind: None,
-                }
-            }
         };
+        // A report names its own program and question; a clear hands the session back to screen
+        // inference with the identity it had.
+        let reported = summary.filter(|_| report.is_some());
+        let state = AgentState::produced(
+            session_id,
+            activity,
+            reported
+                .and_then(|summary| summary.app.clone())
+                .or_else(|| previous.and_then(|state| state.agent.clone())),
+            previous.and_then(|state| state.provider_session.clone()),
+            reported
+                .filter(|summary| summary.state == ProgramState::Blocked)
+                .and_then(|summary| summary.message.clone()),
+        );
         if previous == Some(&state) {
             return false;
         }
@@ -288,16 +387,18 @@ impl AgentStateHub {
     pub(crate) fn release_manual(&self, session_id: &str) {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
-        let state = AgentState {
-            session_id: session_id.to_string(),
-            state: "idle".to_string(),
-            agent: previous.as_ref().and_then(|s| s.agent.clone()),
-            provider_session: previous.as_ref().and_then(|s| s.provider_session.clone()),
-            detail: None,
-            origin: AgentStateOrigin::ManualReset,
-            outcome: None,
-            kind: None,
+        let Some((_, activity)) =
+            self.decide(previous.as_ref(), AgentStateInput::ManualReset, None)
+        else {
+            return;
         };
+        let state = AgentState::produced(
+            session_id,
+            activity,
+            previous.as_ref().and_then(|s| s.agent.clone()),
+            previous.as_ref().and_then(|s| s.provider_session.clone()),
+            None,
+        );
         tracing::info!(session_id, reason = "manual_reset",
             previous_state = ?previous.as_ref().map(|s| &s.state),
             "agent activity released");
@@ -310,19 +411,18 @@ impl AgentStateHub {
         let Some(previous) = retained.get(session_id).cloned() else {
             return;
         };
-        if previous.origin == AgentStateOrigin::ProcessReleased && previous.state == "idle" {
+        let Some((_, activity)) =
+            self.decide(Some(&previous), AgentStateInput::RemoteRelease, None)
+        else {
             return;
-        }
-        let state = AgentState {
-            session_id: session_id.to_string(),
-            state: "idle".to_string(),
-            agent: previous.agent,
-            provider_session: previous.provider_session,
-            detail: None,
-            origin: AgentStateOrigin::ProcessReleased,
-            outcome: None,
-            kind: None,
         };
+        let state = AgentState::produced(
+            session_id,
+            activity,
+            previous.agent,
+            previous.provider_session,
+            None,
+        );
         tracing::info!(
             session_id,
             reason = "remote_session_released",
@@ -337,21 +437,20 @@ impl AgentStateHub {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
         // An agent that left the foreground while its own report still said `working` never
-        // finished its turn: a finished or stopped turn reports `idle` first. That is the
-        // telemetry of a killed or crashed agent, carried as `Error` on the released frame.
-        let died_mid_turn = previous.as_ref().is_some_and(|state| {
-            state.state.trim().eq_ignore_ascii_case("working") && state.origin.is_provider_report()
-        });
-        let state = AgentState {
-            session_id: session_id.to_string(),
-            state: "idle".to_string(),
-            agent: previous.as_ref().and_then(|s| s.agent.clone()),
-            provider_session: previous.as_ref().and_then(|s| s.provider_session.clone()),
-            detail: None,
-            origin: AgentStateOrigin::ProcessReleased,
-            outcome: died_mid_turn.then_some(AgentOutcome::Error),
-            kind: None,
+        // finished its turn: a finished or stopped turn reports `idle` first. The kernel carries
+        // that killed or crashed agent's telemetry as `Error` on the released frame.
+        let Some((_, activity)) =
+            self.decide(previous.as_ref(), AgentStateInput::ForegroundRelease, None)
+        else {
+            return;
         };
+        let state = AgentState::produced(
+            session_id,
+            activity,
+            previous.as_ref().and_then(|s| s.agent.clone()),
+            previous.as_ref().and_then(|s| s.provider_session.clone()),
+            None,
+        );
         tracing::info!(session_id, reason = "foreground_agent_to_shell",
             previous_state = ?previous.as_ref().map(|s| &s.state),
             "agent activity released");
@@ -384,57 +483,28 @@ impl AgentStateHub {
         let mut retained = self.retained.lock();
         let previous = retained.get(session_id).cloned();
         let sighted_id = sighted.map(crate::terminal::foreground::published_agent_id);
-        let state = match previous {
-            // First sighting of any agent in this pane: name it, so a pane whose agent never
-            // reports is tracked from process evidence instead of the screen alone.
-            None => {
-                let Some(agent) = sighted_id else {
-                    return;
-                };
-                AgentState {
-                    session_id: session_id.to_string(),
-                    state: "idle".to_string(),
-                    agent: Some(agent),
-                    provider_session: None,
-                    detail: None,
-                    origin: AgentStateOrigin::ProcessObserved,
-                    outcome: None,
-                    kind: None,
-                }
-            }
-            Some(previous) => {
-                let other_agent = sighted_id.as_deref().is_some_and(|sighted| {
-                    previous.agent.as_deref().is_none_or(|retained| {
-                        !crate::terminal::foreground::same_agent_family(retained, sighted)
-                    })
-                });
-                let released = previous.origin == AgentStateOrigin::ProcessReleased;
-                // A live self-report or protocol report is the sighted process speaking.
-                let reporting = previous.origin.is_provider_report();
-                let rename = other_agent && (replaced || released || !reporting);
-                if !released && !rename {
-                    return;
-                }
-                if rename {
-                    AgentState {
-                        session_id: session_id.to_string(),
-                        state: "idle".to_string(),
-                        agent: sighted_id,
-                        provider_session: None,
-                        detail: None,
-                        origin: AgentStateOrigin::ProcessObserved,
-                        outcome: None,
-                        kind: None,
-                    }
-                } else {
-                    AgentState {
-                        origin: AgentStateOrigin::ProcessObserved,
-                        // A new agent owns the pane: the previous one's failure is history.
-                        outcome: None,
-                        ..previous
-                    }
-                }
-            }
+        let other_agent = sighted_id.as_deref().is_some_and(|sighted| {
+            previous
+                .as_ref()
+                .and_then(|previous| previous.agent.as_deref())
+                .is_none_or(|retained| {
+                    !crate::terminal::foreground::same_agent_family(retained, sighted)
+                })
+        });
+        let input = AgentStateInput::ForegroundObserved {
+            sighted: sighted_id.is_some(),
+            other_agent,
+            replaced,
+        };
+        let Some((effect, activity)) = self.decide(previous.as_ref(), input, None) else {
+            return;
+        };
+        let state = match (effect, previous) {
+            // The same agent owns the pane again: its identity and detail stay.
+            (AgentStateEffect::Relabel { .. }, Some(previous)) => previous.with_activity(activity),
+            // A first sighting or a different program: the sighted agent is the identity now, and
+            // the previous agent's provider session named the old agent's conversation.
+            _ => AgentState::produced(session_id, activity, sighted_id, None, None),
         };
         tracing::info!(
             session_id,
@@ -457,11 +527,16 @@ impl AgentStateHub {
     /// second attach stream) is not re-broadcast.
     pub fn publish_legacy(&self, state: AgentState, is_snapshot: bool) -> bool {
         let mut retained = self.retained.lock();
-        let baseline = match retained.get(&state.session_id) {
-            None => true,
-            Some(current) if is_snapshot || *current == state => return false,
-            Some(_) => false,
+        let previous = retained.get(&state.session_id);
+        let input = AgentStateInput::Legacy {
+            is_snapshot,
+            unchanged: previous == Some(&state),
         };
+        let Some((effect, activity)) = self.decide(previous, input, Some(&state)) else {
+            return false;
+        };
+        let baseline = effect == AgentStateEffect::PublishIncoming { baseline: true };
+        let state = state.with_activity(activity);
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, baseline);
         true
@@ -1518,5 +1593,184 @@ mod tests {
         assert_eq!(hub.last_action("pty-1").as_deref(), Some("Ran cargo test"));
         hub.remove("pty-1");
         assert_eq!(hub.last_action("pty-1"), None);
+    }
+
+    #[test]
+    fn a_discovered_identity_never_undoes_a_manual_reset() {
+        let hub = AgentStateHub::new(8);
+        hub.publish_canonical(state("s1", "working"));
+        hub.release_manual("s1");
+        assert!(hub.publish_discovered(discovered("s1", "omo", "id-1"), None));
+        let current = hub.current("s1").unwrap();
+        assert_eq!(current.provider_session, Some(provider("id-1")));
+        assert_eq!(current.origin, AgentStateOrigin::ManualReset);
+        assert_eq!(current.state, "idle");
+    }
+
+    /// Writes one NDJSON trace for `specs/AgentStateTrace.tla` into `$FERRYX_TRACE_OUT_DIR`.
+    fn write_trace(name: &str, lines: &[String]) {
+        let dir = std::env::var_os("FERRYX_TRACE_OUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ferryx-t5-traces"));
+        std::fs::create_dir_all(&dir).expect("create trace output dir");
+        let mut content = lines.join("\n");
+        content.push('\n');
+        std::fs::write(dir.join(name), content).expect("write ndjson trace");
+    }
+
+    #[test]
+    fn a_remote_release_re_releases_a_predecessors_differently_spelled_release() {
+        let hub = Arc::new(AgentStateHub::new(8));
+        hub.publish_legacy(
+            AgentState {
+                origin: AgentStateOrigin::ProcessReleased,
+                ..state("s1", "IDLE")
+            },
+            false,
+        );
+        let mut subscription = hub.subscribe("s1");
+        hub.release_remote("s1");
+        let update = subscription
+            .receiver
+            .try_recv()
+            .expect("a re-release broadcast");
+        assert_eq!(update.state.state, "idle");
+        assert_eq!(update.state.origin, AgentStateOrigin::ProcessReleased);
+        hub.release_remote("s1");
+        assert!(matches!(
+            subscription.receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Drives every producer through the hub's real publication methods. The records are the
+    /// decisions the hub itself made (input, effect, resulting state), so TLC checks the daemon,
+    /// not a copy of its rules, against the model.
+    #[test]
+    fn trace_export_agent_state_hub() {
+        const ID: &str = "trace";
+        fn step(hub: &AgentStateHub, lines: &mut Vec<String>) {
+            let records = hub.take_trace_records(lines.len() as u64 + 1);
+            assert_eq!(records.len(), 1, "one kernel decision per publication");
+            lines.extend(records);
+        }
+        fn discover(hub: &AgentStateHub, agent: &str, provider_id: &str, own_baseline: bool) {
+            let baseline = hub
+                .current(ID)
+                .and_then(|state| state.provider_session)
+                .filter(|_| own_baseline);
+            hub.publish_discovered(discovered(ID, agent, provider_id), baseline.as_ref());
+        }
+
+        let hub = AgentStateHub::new(64);
+        let mut lines = Vec::new();
+        let claude = AgentState {
+            agent: Some("claude".into()),
+            ..state(ID, "working")
+        };
+        hub.publish_legacy(claude.clone(), true);
+        step(&hub, &mut lines);
+        hub.publish_legacy(claude.clone(), true);
+        step(&hub, &mut lines);
+        let protocol_over_agent = lines.len();
+        protocol(&hub, ID, Some(&summary(ProgramState::Working)));
+        step(&hub, &mut lines);
+        hub.observe_foreground_agent(ID, Some("claude"), false);
+        step(&hub, &mut lines);
+        discover(&hub, "claude", "id-1", false);
+        step(&hub, &mut lines);
+        hub.release_foreground(ID);
+        step(&hub, &mut lines);
+        hub.release_remote(ID);
+        step(&hub, &mut lines);
+        hub.observe_foreground_agent(ID, Some("claude"), false);
+        step(&hub, &mut lines);
+        protocol(&hub, ID, Some(&summary(ProgramState::Blocked)));
+        step(&hub, &mut lines);
+        protocol(&hub, ID, Some(&summary(ProgramState::Done)));
+        step(&hub, &mut lines);
+        discover(&hub, "claude", "id-1", true);
+        step(&hub, &mut lines);
+        protocol(&hub, ID, None);
+        step(&hub, &mut lines);
+        let manual_reset = lines.len();
+        hub.release_manual(ID);
+        step(&hub, &mut lines);
+        discover(&hub, "claude", "id-1", true);
+        step(&hub, &mut lines);
+        hub.observe_foreground_agent(ID, Some("codex"), false);
+        step(&hub, &mut lines);
+        hub.publish_canonical(AgentState {
+            agent: Some("codex".into()),
+            ..state(ID, "working")
+        });
+        step(&hub, &mut lines);
+        hub.release_remote(ID);
+        step(&hub, &mut lines);
+        discover(&hub, "codex", "id-2", false);
+        step(&hub, &mut lines);
+
+        let current = hub.current(ID).unwrap();
+        assert_eq!(current.origin, AgentStateOrigin::ProcessDiscovered);
+        assert_eq!(current.provider_session, Some(provider("id-2")));
+        for (index, expected) in [
+            (0, "baseline"),
+            (1, "ignore"),
+            (protocol_over_agent, "ignore"),
+            (manual_reset, "replace"),
+        ] {
+            assert!(
+                lines[index].contains(&format!("\"effect\":\"{expected}\"")),
+                "{}",
+                lines[index]
+            );
+        }
+        write_trace("agent_state.hub.ndjson", &lines);
+
+        let rewrite = |index: usize, effect: AgentStateEffect, after: Option<AgentActivity>| {
+            let mut value: serde_json::Value = serde_json::from_str(&lines[index]).unwrap();
+            let record = ferryx_core::protocol_kernels::agent_state_trace_record(
+                0,
+                AgentStateInput::Report,
+                None,
+                &effect,
+                after.as_ref(),
+            );
+            let replacement: serde_json::Value = serde_json::from_str(&record).unwrap();
+            for field in ["effect", "present", "origin", "word", "outcome", "kind"] {
+                value[field] = replacement[field].clone();
+            }
+            let mut negative = lines.clone();
+            negative[index] = value.to_string();
+            assert_ne!(negative, lines);
+            negative
+        };
+        // Negative: the OSC 7501 report is recorded as replacing the live extension report.
+        let protocol_working = AgentState {
+            origin: AgentStateOrigin::Protocol,
+            ..state(ID, "working")
+        }
+        .activity();
+        write_trace(
+            "agent_state.hub.negative.ndjson",
+            &rewrite(
+                protocol_over_agent,
+                AgentStateEffect::Replace(protocol_working.clone()),
+                Some(protocol_working),
+            ),
+        );
+        // Negative: the manual reset is recorded as ignored.
+        let before: serde_json::Value = serde_json::from_str(&lines[manual_reset - 1]).unwrap();
+        let kept = AgentActivity {
+            word: before["word"].as_str().unwrap().to_string(),
+            origin: AgentStateOrigin::ProcessObserved,
+            outcome: None,
+            kind: None,
+        };
+        assert_eq!(before["origin"], "ProcessObserved");
+        write_trace(
+            "agent_state.hub.negative_manual_reset.ndjson",
+            &rewrite(manual_reset, AgentStateEffect::Ignore, Some(kept)),
+        );
     }
 }

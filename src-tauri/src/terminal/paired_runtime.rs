@@ -542,6 +542,79 @@ pub struct PairedRecoveryOutcome {
     pub exit_code: Option<i32>,
 }
 
+impl PairedRecoveryOutcome {
+    /// This outcome in the connection terms SSH panes report.
+    pub(crate) fn connection(
+        &self,
+    ) -> (
+        super::remote::RemoteConnectionState,
+        Option<super::remote::RemoteFailure>,
+    ) {
+        use super::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        let state = match self.state.as_str() {
+            "proxy_attached" => RemoteConnectionState::Connected,
+            "affirmative_exit" => RemoteConnectionState::Expired,
+            "blocked" => RemoteConnectionState::Disconnected,
+            _ => RemoteConnectionState::Reconnecting,
+        };
+        let reason = self
+            .blocked_reason
+            .clone()
+            .or_else(|| (self.state == "blocked").then(|| "blocked".to_owned()));
+        let failure = reason.map(|message| RemoteFailure {
+            kind: RemoteFailureKind::Disconnected,
+            message,
+        });
+        (state, failure)
+    }
+}
+
+/// Connection status of a paired proxy, as `RemoteSessionDetails` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedSessionStatus {
+    pub state: super::remote::RemoteConnectionState,
+    pub generation: u64,
+    pub failure: Option<super::remote::RemoteFailure>,
+}
+
+impl PairedSessionStatus {
+    /// The target's daemon is known but no proxy runs for it here; a retry installs one.
+    pub(crate) fn owner_unavailable() -> Self {
+        Self {
+            state: super::remote::RemoteConnectionState::Disconnected,
+            generation: 0,
+            failure: Some(super::remote::RemoteFailure {
+                kind: super::remote::RemoteFailureKind::Disconnected,
+                message: "OWNER_UNAVAILABLE".into(),
+            }),
+        }
+    }
+}
+
+impl From<&PairedRecoveryOutcome> for PairedSessionStatus {
+    fn from(outcome: &PairedRecoveryOutcome) -> Self {
+        use super::remote::{RemoteConnectionState, RemoteFailure, RemoteFailureKind};
+        let (mut state, mut failure) = outcome.connection();
+        if state == RemoteConnectionState::Connected && outcome.generation.is_none() {
+            state = RemoteConnectionState::Reconnecting;
+        }
+        // The target's daemon says this exact session is gone, so no retry can reach it.
+        if outcome.blocked_reason.as_deref() == Some("SESSION_EXPIRED") {
+            state = RemoteConnectionState::Expired;
+            failure = Some(RemoteFailure {
+                kind: RemoteFailureKind::Expired,
+                message: "SESSION_EXPIRED".into(),
+            });
+        }
+        Self {
+            state,
+            generation: outcome.generation.unwrap_or(0),
+            failure,
+        }
+    }
+}
+
 /// Publishes `next` only when it differs from the current outcome, so a subscriber wakes once
 /// per real change and never for a republish of the same tuple.
 fn publish_outcome(
@@ -1574,7 +1647,10 @@ impl Runtime {
                 result = proxy.receive(), if proxy.controller().is_some() => {
                         match result {
                             Ok(_) => {
-                                keepalive.reset();
+                                // Do not reset the outbound keepalive timer on inbound frames:
+                                // the paired server websocket reader times out after 60s without
+                                // any client->server frame, so resetting on output starves the 5s
+                                // ping on active panes and triggers deterministic 60s disconnects.
                             }
                             Err(failure) => {
                                 proxy.recovery_failed(&failure);
@@ -3022,9 +3098,9 @@ mod tests {
             ))
             .await
             .unwrap();
-        let status = published_status(&mut events, &id, "blocked").await;
+        let status = published_status(&mut events, &id, "owner_unavailable").await;
         assert_eq!(status.1, None);
-        assert_eq!(status.3.as_deref(), Some("PAIRED_HOST_INVALID_RESPONSE"));
+        assert_eq!(status.3, None);
         runtime.detach(&id).await.unwrap();
         shutdown.send(()).unwrap();
         server.await.unwrap();
@@ -4038,5 +4114,162 @@ mod tests {
                 .and_then(|d| d.after_sequence),
             Some(Epoch(20))
         );
+    }
+
+    #[tokio::test]
+    async fn paired_terminal_outcome_ownership_changed_recovers_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service, None)
+            .unwrap();
+        let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
+        let first = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first.commands.send(FixtureCommand::Attach).await.unwrap();
+        first.commands.send(FixtureCommand::Output(11)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first
+            .commands
+            .send(FixtureCommand::Frame(serde_json::json!({
+                "type": "terminalOutcome",
+                "target": {
+                    "sessionId": "s",
+                    "backendSessionId": "s",
+                    "daemonEpoch": "1"
+                },
+                "incarnation": "a:1",
+                "generation": "7",
+                "state": "blocked",
+                "blockedReason": "SESSION_OWNERSHIP_CHANGED",
+                "exitCode": null
+            })))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("proxy must reconnect instead of blocking on terminalOutcome")
+            .unwrap();
+        second.commands.send(FixtureCommand::Attach).await.unwrap();
+        second.commands.send(FixtureCommand::Output(12)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let status = actor_barrier(&runtime, &id).await;
+        assert_eq!(status.0, "proxy_attached");
+        assert_eq!(status.3, None);
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paired_status_disconnected_recovers_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service, None)
+            .unwrap();
+        let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
+        let first = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first.commands.send(FixtureCommand::Attach).await.unwrap();
+        first.commands.send(FixtureCommand::Output(11)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        first
+            .commands
+            .send(FixtureCommand::Frame(serde_json::json!({
+                "type": "status",
+                "status": "disconnected",
+                "target": {"machineId": "a", "daemonEpoch": "1", "sessionId": "s"}
+            })))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("proxy must reconnect on status:disconnected")
+            .unwrap();
+        second.commands.send(FixtureCommand::Attach).await.unwrap();
+        second.commands.send(FixtureCommand::Output(12)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let status = actor_barrier(&runtime, &id).await;
+        assert_eq!(status.0, "proxy_attached");
+        assert_eq!(status.3, None);
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn paired_keepalive_still_sends_ping_under_continuous_output() {
+        let root = tempfile::tempdir().unwrap();
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service, None)
+            .unwrap();
+        let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
+        let mut socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        socket.commands.send(FixtureCommand::Attach).await.unwrap();
+        socket.commands.send(FixtureCommand::Output(11)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let cmds = socket.commands.clone();
+        let feeder = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(800));
+            for seq in 12u64..25u64 {
+                tick.tick().await;
+                if cmds.send(FixtureCommand::Output(seq)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let saw_ping = tokio::time::timeout(Duration::from_secs(7), async {
+            while let Some(msg) = socket.received.recv().await {
+                if let axum::extract::ws::Message::Text(text) = msg {
+                    if text.contains(r#""ping""#) {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        feeder.abort();
+        assert!(saw_ping, "outbound keepalive ping must not be starved by inbound output");
+        runtime.detach(&id).await.unwrap();
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
     }
 }

@@ -1,4 +1,4 @@
-//! Who runs the hub when two daemons share one `~/.ferryx/hub`.
+//! Who runs the hub when two daemons share one bot home (`crate::supervisor_home`).
 //!
 //! A v5 handover commits while the predecessor keeps serving retained SSH/paired sessions,
 //! sometimes for days. Before 2026.1022.7 the predecessor's hub kept running through that

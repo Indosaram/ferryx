@@ -140,6 +140,16 @@ pub enum Operation {
     },
     /// Host and per-session resource sample (`resourceUsageV1`); read-only.
     Resources,
+    /// The browser tabs the paired host shares (`browserRemoteV1`); read-only.
+    BrowserSessions,
+    /// Opens a headless browser tab on the paired host (`browserHeadlessV1`).
+    BrowserOpen {
+        url: String,
+    },
+    /// Closes a headless browser tab on the paired host (`browserHeadlessV1`).
+    BrowserClose {
+        browser_id: String,
+    },
     /// One browser command on the paired host (`browserRemoteV1`). The host's browser backend
     /// validates it exactly as it validates a remote UI client: a closed command whitelist,
     /// `eval` refused because a forwarded operation never carries an approval, and every
@@ -165,10 +175,18 @@ pub enum Operation {
         document_generation: Option<String>,
     },
     /// A new supervisor lease holder raises the host's fence for its account
-    /// (`POST supervisor/fence`, `supervisorFenceV1`).
+    /// (`POST supervisor/fence`, `supervisorFenceV1`). `supervisor_id` names a bot other than
+    /// `default` and is sent only to a `supervisorBotsV1` host; an older host is refused
+    /// `SUPERVISOR_PEER_TOO_OLD` before anything is sent.
     SupervisorFence {
         account: String,
         fence: u64,
+        #[serde(
+            default,
+            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        supervisor_id: Option<String>,
     },
     /// One supervisor request envelope for the machine holding the supervisor lease
     /// (`POST supervisor/request`), sent by a standby on behalf of its owner's CLI or MCP.
@@ -191,22 +209,30 @@ pub enum Operation {
     /// End-to-end only, like the other two peer operations.
     SupervisorRead {
         request: crate::daemon::protocol::SupervisorReadAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One owner message from a standby desktop's composer for the holder's supervisor
     /// (`POST supervisor/peer/converse`): `{text, mentions, requestId, questionId}`.
     SupervisorConverse {
         input: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One panel control from a standby desktop run on the holder
     /// (`POST supervisor/peer/control`): a tagged `action` such as `setPaused` or `handOver`.
     SupervisorControl {
         action: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One supervisor chat op from a standby for the holder's hub
     /// (`POST supervisor/peer/chat`, `supervisorChatPeerV1`, end-to-end only): a tagged
     /// `ferryx_hub::supervisor_chat::ops::ChatOp`.
     SupervisorPeerChat {
         op: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
     },
     /// One synced-memory exchange round (`POST supervisor/peer/memory-sync`,
     /// `supervisorMemorySyncV1`, end-to-end only): a `ferryx_hub::sync::MemoryExchangeRequest`.
@@ -261,7 +287,7 @@ pub enum OperationResult {
     /// A layout write whose base revision the host had already moved past.
     LayoutConflict(m::SharedLayout),
     AgentControl(serde_json::Value),
-    /// One browser command's answer from the paired host.
+    /// The paired host's answer to a browser command, tab listing or tab open.
     Browser(serde_json::Value),
     Resources(crate::daemon::resource_usage::HostResourceSnapshot),
     /// The holder's answer to a supervisor request or observation.
@@ -429,6 +455,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "SESSION_NOT_FOUND"
         | "SESSION_OWNERSHIP_CHANGED"
         | "AGENT_RESUME_UNSUPPORTED"
+        | "AGENT_LAUNCH_UNSUPPORTED"
         | "AGENT_SESSION_CONFLICT"
         | "PARENT_SESSION_MISMATCH"
         | "CONTROL_CONFLICT"
@@ -469,7 +496,15 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "DAEMON_RETIRING"
         | "HANDOVER_BUSY"
         | "SPAWN_FAILED"
-        | "STALE_SUPERVISOR_FENCE" => error.code.as_str(),
+        | "STALE_SUPERVISOR_FENCE"
+        // Browser tab refusals of the session routes (`headless_browser_refusal`).
+        | "BROWSER_NOT_FOUND"
+        | "BROWSER_UNAVAILABLE"
+        | "BROWSER_FORBIDDEN"
+        | "BROWSER_INVALID_REQUEST"
+        | "BROWSER_URL_SCHEME_DENIED"
+        | "BROWSER_ENGINE_NOT_INSTALLED"
+        | "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
         // a code of the wire shape passes; the contract's prefix rules accept any suffix.
@@ -576,6 +611,12 @@ struct Route {
     query: Vec<(String, String)>,
     body: Option<Vec<u8>>,
     capability: Option<&'static str>,
+    /// `supervisorBotsV1` when the body names a supervisor bot other than `default`: a host
+    /// without it is refused `SUPERVISOR_PEER_TOO_OLD` before anything is sent (D21).
+    bots_capability: Option<&'static str>,
+    /// Bot id to serialize on `"supervisorId"` when the peer advertises `supervisorBotsV1` (D20),
+    /// or strip when the peer lacks it.
+    bot_wire_id: Option<String>,
     request_id: Option<String>,
     response_limit: usize,
     /// Safe to resend over the relay after a direct transport loss.
@@ -647,6 +688,8 @@ impl Operation {
             query: vec![],
             body: None,
             capability: None,
+            bots_capability: None,
+            bot_wire_id: None,
             request_id: None,
             response_limit: m::MACHINE_JSON_MAX_BYTES,
             idempotent: true,
@@ -655,6 +698,7 @@ impl Operation {
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: false,
         };
+        let close_path;
         let mut path;
         match self {
             Self::Capabilities => {
@@ -663,6 +707,34 @@ impl Operation {
             Self::Resources => {
                 path = "resources";
                 r.capability = Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+            }
+            Self::BrowserSessions => {
+                path = "browser/sessions";
+                r.capability = Some(crate::remote::server::BROWSER_REMOTE_CAPABILITY);
+            }
+            Self::BrowserOpen { url } => {
+                path = "browser/sessions";
+                r.method = Method::POST;
+                r.capability =
+                    Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
+                // A replay would open a second tab.
+                r.idempotent = false;
+                r.body = Some(
+                    serde_json::to_vec(&serde_json::json!({ "url": url }))
+                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::BrowserClose { browser_id } => {
+                if !crate::remote::server::valid_socket_target(&format!(
+                    "/api/v1/browser/{browser_id}"
+                )) {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                close_path = format!("browser/sessions/{browser_id}");
+                path = &close_path;
+                r.method = Method::DELETE;
+                r.capability =
+                    Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
             }
             Self::Browser {
                 browser_id,
@@ -834,6 +906,7 @@ impl Operation {
                     m::Startup::AgentContinue { .. } => {
                         crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY
                     }
+                    m::Startup::AgentLaunch { .. } => m::SESSION_AGENT_LAUNCH_CAPABILITY,
                     // An older host would refuse the unknown key; ask it only of a host that
                     // reads it, and never drop the user's shell silently.
                     _ if request.shell.is_some() => m::SHELL_PREFERENCE_CAPABILITY,
@@ -908,9 +981,13 @@ impl Operation {
                 path = "capabilities";
                 r.capability = Some(crate::remote::ssh_server::SSH_CAPABILITY);
             }
-            Self::SupervisorFence { .. } => {
+            Self::SupervisorFence { supervisor_id, .. } => {
                 path = "supervisor/fence";
                 r.capability = Some(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+                if supervisor_id.is_some() {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                }
             }
             Self::VaultLeaseRequest { .. } => {
                 path = "vault/lease";
@@ -1163,21 +1240,116 @@ impl Operation {
                 );
             }
             Self::SupervisorRequest { envelope: body }
-            | Self::SupervisorObserve { observation: body }
-            | Self::SupervisorConverse { input: body }
-            | Self::SupervisorControl { action: body }
-            | Self::SupervisorPeerChat { op: body }
-            | Self::SupervisorPeerMemorySync { exchange: body } => {
+            | Self::SupervisorObserve { observation: body } => {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
+                if let Some(bot) = body
+                    .get("supervisorId")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|bot| !bot.is_empty())
+                {
+                    if bot != "default" {
+                        r.bots_capability =
+                            Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    }
+                    r.bot_wire_id = Some(bot.to_owned());
+                }
             }
-            Self::SupervisorRead { request } => {
+            Self::SupervisorPeerMemorySync { exchange: body } => {
                 r.method = Method::POST;
+                // A non-default bot exchange must never reach an older peer that would ignore
+                // `supervisorId` and merge rows into its `default` store (D20/D8). Absent means
+                // `default`; explicit JSON `null`, non-strings, malformed, and over-long ids are
+                // refused before sending.
+                if !body.is_object() {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                match body.get("supervisorId") {
+                    None => {}
+                    Some(serde_json::Value::String(raw)) => {
+                        let bot = ferryx_hub::supervisor_home::SupervisorId::parse(raw)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                        r.bot_wire_id = Some(raw.clone());
+                        if !bot.is_default() {
+                            r.bots_capability =
+                                Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                        }
+                    }
+                    Some(_) => return Err(ClientError::local("INVALID_REQUEST")),
+                }
                 r.body = Some(
-                    serde_json::to_vec(request)
+                    serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+            }
+            Self::SupervisorConverse {
+                input: body,
+                supervisor_id,
+            }
+            | Self::SupervisorControl {
+                action: body,
+                supervisor_id,
+            }
+            | Self::SupervisorPeerChat {
+                op: body,
+                supervisor_id,
+            } => {
+                r.method = Method::POST;
+                let effective = supervisor_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        body.get("supervisorId")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(bot) = effective.filter(|bot| *bot != "default") {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    let mut owned = body.clone();
+                    if let Some(obj) = owned.as_object_mut() {
+                        obj.insert("supervisorId".to_owned(), serde_json::json!(bot));
+                    }
+                    r.body = Some(
+                        serde_json::to_vec(&owned)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    );
+                } else {
+                    r.body = Some(
+                        serde_json::to_vec(body)
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    );
+                }
+                r.bot_wire_id = Some(effective.unwrap_or("default").to_owned());
+            }
+            Self::SupervisorRead {
+                request,
+                supervisor_id,
+            } => {
+                r.method = Method::POST;
+                let mut value = serde_json::to_value(request)
+                    .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                if let Some(bot) = supervisor_id
+                    .as_deref()
+                    .filter(|bot| !bot.is_empty() && *bot != "default")
+                {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("supervisorId".to_owned(), serde_json::json!(bot));
+                    }
+                }
+                r.body = Some(
+                    serde_json::to_vec(&value)
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
+                r.bot_wire_id = Some(
+                    supervisor_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default")
+                        .to_owned(),
                 );
             }
             Self::LaneLifecycle { operation, body } => {
@@ -1218,6 +1390,13 @@ impl Operation {
                     serde_json::to_vec(&agent_control_body(op, fence.as_ref()))
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
+                if fence
+                    .as_ref()
+                    .is_some_and(|fence| fence.peer_supervisor_id().is_some())
+                {
+                    r.bots_capability =
+                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                }
             }
             Self::VaultLeaseRequest { request } => {
                 r.method = Method::POST;
@@ -1226,11 +1405,18 @@ impl Operation {
                         .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
-            Self::SupervisorFence { account, fence } => {
+            Self::SupervisorFence {
+                account,
+                fence,
+                supervisor_id,
+            } => {
                 r.method = Method::POST;
+                let mut body = serde_json::json!({ "account": account, "fence": fence });
+                if let Some(supervisor_id) = supervisor_id {
+                    body["supervisorId"] = serde_json::json!(supervisor_id);
+                }
                 r.body = Some(
-                    serde_json::to_vec(&serde_json::json!({ "account": account, "fence": fence }))
-                        .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                    serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
                 );
             }
             _ => {}
@@ -1439,6 +1625,56 @@ fn blocking_dialog_type(bytes: &[u8]) -> Option<&'static str> {
     ["alert", "confirm", "prompt", "beforeunload"]
         .into_iter()
         .find(|known| *known == kind)
+}
+
+/// D20: serialize `supervisorId` (including `default`) to every `supervisorBotsV1` peer, and
+/// omit it only when the peer lacks `supervisorBotsV1`.
+fn stamp_bot_id(
+    route: &mut Route,
+    peer_tells_bots_apart: bool,
+) -> std::result::Result<(), ClientError> {
+    let Some(bot_id) = route.bot_wire_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(raw) = route.body.take() else {
+        return Ok(());
+    };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        route.body = Some(raw);
+        return Ok(());
+    };
+    if let Some(obj) = value.as_object_mut() {
+        if peer_tells_bots_apart {
+            obj.insert("supervisorId".to_owned(), serde_json::json!(bot_id));
+        } else {
+            obj.remove("supervisorId");
+        }
+    }
+    route.body =
+        Some(serde_json::to_vec(&value).map_err(|_| ClientError::local("INVALID_REQUEST"))?);
+    Ok(())
+}
+
+/// A peer without `supervisorAgentMemorySyncV1` gets exactly the memory exchange it knows.
+fn strip_agent_memory(
+    route: &mut Route,
+    operation: &Operation,
+    peer_syncs_agents: bool,
+) -> std::result::Result<(), ClientError> {
+    if peer_syncs_agents || !matches!(operation, Operation::SupervisorPeerMemorySync { .. }) {
+        return Ok(());
+    }
+    let Some(raw) = &route.body else {
+        return Ok(());
+    };
+    let mut exchange: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+    if let Some(fields) = exchange.as_object_mut() {
+        fields.remove("agentMemory");
+    }
+    route.body =
+        Some(serde_json::to_vec(&exchange).map_err(|_| ClientError::local("INVALID_REQUEST"))?);
+    Ok(())
 }
 
 pub(crate) fn map_operation_http_error(
@@ -1666,6 +1902,15 @@ pub(crate) fn map_websocket_upgrade_error(
     }
 }
 
+/// A refused upgrade carries no request id, and a body without one does not parse on the other side
+/// of the daemon socket. The code alone says what the caller needs.
+fn without_unidentified_body(mut error: ClientError) -> ClientError {
+    error.machine_error = error
+        .machine_error
+        .filter(|body| !body.request_id.is_empty());
+    error
+}
+
 /// Records a non-revoking probe outcome for one exact generation. Returns the state now
 /// recorded (`Checking` when the generation is no longer current).
 async fn record_outcome(
@@ -1705,6 +1950,12 @@ pub struct PairedExecStream {
     pub lease: CredentialLease,
 }
 
+/// A live authenticated screencast and input stream of one browser tab (`browserRemoteV1`).
+pub struct PairedBrowserStream {
+    pub socket: super::secure_http::PairedSocket,
+    pub lease: CredentialLease,
+}
+
 /// A live authenticated generic TCP forward stream (`tcp_forward_v1`).
 pub struct PairedTcpForward {
     pub socket: super::secure_http::PairedSocket,
@@ -1723,6 +1974,9 @@ pub struct PairedDagStream {
     pub socket: super::secure_http::PairedSocket,
     pub lease: CredentialLease,
 }
+
+/// Largest browser message, the gateway's own limit: one encoded frame plus its metadata.
+pub(crate) const BROWSER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Ticket target of the machine event socket.
 pub const MACHINE_EVENTS_SOCKET_TARGET: &str = "/api/v1/events";
@@ -1842,6 +2096,8 @@ impl MachineClient {
             query: vec![],
             body: Some(b"{}".to_vec()),
             capability: None,
+            bots_capability: None,
+            bot_wire_id: None,
             request_id: None,
             response_limit: REMOTE_DESKTOP_PAIR_MAX_BYTES,
             // The host creates or returns the same record for this device.
@@ -1907,8 +2163,8 @@ impl MachineClient {
             None => {
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                let socket = self
-                    .open_relay_socket(
+                let (socket, _) = self
+                    .open_relay_socket_with_path(
                         &host,
                         &lease,
                         &relay,
@@ -1916,6 +2172,7 @@ impl MachineClient {
                         &[],
                         REMOTE_DESKTOP_STREAM_TARGET,
                         REMOTE_DESKTOP_MAX_FRAME_BYTES,
+                        false,
                     )
                     .await?;
                 RdStreamConnection {
@@ -2277,6 +2534,49 @@ impl MachineClient {
         Ok(PairedExecStream { socket, lease })
     }
 
+    /// Opens the screencast and input socket of one browser tab on the paired host. The host
+    /// decides whether the tab is in its shared inventory; the capability round trip binds its
+    /// identity and grant before a socket exists.
+    pub async fn attach_browser(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+        browser_id: &str,
+    ) -> Result<PairedBrowserStream> {
+        let target = format!("/api/v1/browser/{browser_id}");
+        if !crate::remote::server::valid_socket_target(&target) {
+            return Err(ClientError::local("INVALID_REQUEST"));
+        }
+        self.execute_with_capability(
+            service,
+            OperationRequest {
+                host_id: host_id.clone(),
+                generation,
+                operation: Operation::Capabilities,
+            },
+            Some(crate::remote::server::BROWSER_REMOTE_CAPABILITY),
+        )
+        .await?;
+
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        let (socket, _) = self
+            .open_socket(
+                &host,
+                &lease,
+                &["api", "v1", "browser", browser_id].map(str::to_owned),
+                &[],
+                &target,
+                BROWSER_MAX_FRAME_BYTES,
+            )
+            .await
+            .map_err(without_unidentified_body)?;
+        service
+            .current_generation(host.host_id.clone(), generation)
+            .await?;
+        Ok(PairedBrowserStream { socket, lease })
+    }
+
     pub async fn attach_tcp_forward(
         &self,
         service: &PairedHostService,
@@ -2407,7 +2707,7 @@ impl MachineClient {
     /// The paired host's `/api/v1/events` machine socket for a standby desktop's supervisor
     /// relay, over end-to-end transport only: a generation paired without the machine attach
     /// key is refused (`REPAIR_REQUIRED`) before anything is opened, never downgraded to the
-    /// plaintext relay socket [`Self::open_relay_socket`] falls back to.
+    /// plaintext relay socket [`Self::open_relay_socket_with_path`] falls back to.
     pub async fn open_supervisor_events(
         &self,
         service: &PairedHostService,
@@ -2502,9 +2802,13 @@ impl MachineClient {
         max_frame: usize,
     ) -> Result<(super::secure_http::PairedSocket, Option<u64>)> {
         let base = super::direct_client::request_base(host)?;
-        if base.direct_epoch.is_none() {
-            return self
-                .open_relay_socket(
+        // E2E-paired hosts multiplex all terminals and control sockets over one shared `FXMUX1`
+        // tunnel (including over `AttachPath::Direct`), instead of opening one raw QUIC stream
+        // per pane. Legacy hosts paired without an attach key keep the raw direct path.
+        let use_mux = lease.attach().is_some() && super::relay_mux::mux_enabled();
+        if base.direct_epoch.is_none() || use_mux {
+            let (socket, path) = self
+                .open_relay_socket_with_path(
                     host,
                     lease,
                     &base.url,
@@ -2512,9 +2816,18 @@ impl MachineClient {
                     query,
                     ticket_target,
                     max_frame,
+                    base.direct_epoch.is_some(),
                 )
-                .await
-                .map(|socket| (socket, None));
+                .await?;
+            let direct_epoch = if path == super::path_select::AttachPath::Direct {
+                super::direct_route::GLOBAL_DIRECT_ROUTES
+                    .direct_for(&host.host_id)
+                    .map(|(_, epoch)| epoch)
+                    .or(base.direct_epoch)
+            } else {
+                None
+            };
+            return Ok((socket, direct_epoch));
         }
         let first = self
             .open_socket_at(&base.url, lease, segments, query, ticket_target, max_frame)
@@ -2524,7 +2837,7 @@ impl MachineClient {
                 super::direct_client::report_direct_loss(host, epoch);
                 let relay = Url::parse(&crate::remote::relay_client::live_relay_url(&host.host_id))
                     .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                self.open_relay_socket(
+                self.open_relay_socket_with_path(
                     host,
                     lease,
                     &relay,
@@ -2532,20 +2845,21 @@ impl MachineClient {
                     query,
                     ticket_target,
                     max_frame,
+                    false,
                 )
                 .await
-                .map(|socket| (socket, None))
+                .map(|(socket, _)| (socket, None))
             }
             (result, epoch) => result.map(|socket| (socket, epoch)),
         }
     }
 
-    /// A relay socket: end-to-end encrypted when this generation was paired with the
+    /// A secure multiplexed socket: end-to-end encrypted when this generation was paired with the
     /// machine's attach key (the bearer travels inside the tunnel, no ticket), else the
     /// legacy plaintext relay path with a one-time `REPAIR_REQUIRED` warning. A relay that
     /// cannot allocate an encrypted session (`E2E_UNSUPPORTED`) is a hard error.
     #[allow(clippy::too_many_arguments)]
-    async fn open_relay_socket(
+    async fn open_relay_socket_with_path(
         &self,
         host: &HostView,
         lease: &CredentialLease,
@@ -2554,12 +2868,17 @@ impl MachineClient {
         query: &[(String, String)],
         ticket_target: &str,
         max_frame: usize,
-    ) -> Result<super::secure_http::PairedSocket> {
+        prefer_direct_mux: bool,
+    ) -> Result<(
+        super::secure_http::PairedSocket,
+        super::path_select::AttachPath,
+    )> {
         let Some(attach) = lease.attach() else {
             super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
             return self
                 .open_socket_at(relay, lease, segments, query, ticket_target, max_frame)
-                .await;
+                .await
+                .map(|socket| (socket, super::path_select::AttachPath::Relay));
         };
         let path = gateway_path(segments, query)?;
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -2583,7 +2902,12 @@ impl MachineClient {
         let mut cancelled = lease.cancellation();
         tokio::select! { biased;
             _ = cancelled.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
-            result = super::secure_http::open_secure_websocket(&target, &path, config) => result,
+            result = async {
+                if prefer_direct_mux {
+                    let _ = super::secure_http::promote_mux_to_direct(&target).await;
+                }
+                super::secure_http::open_secure_websocket_with_path(&target, &path, config).await
+            } => result,
         }
     }
 
@@ -2752,7 +3076,8 @@ impl MachineClient {
         // the encrypted session or refuses it. One `http_relay` call site rather than a second
         // `http_secure` one keeps this function's poll frame, which every paired operation
         // stacks on the daemon's request loop, from growing by another secure-request future.
-        if route.e2e_only || base.direct_epoch.is_none() {
+        let use_mux = lease.attach().is_some() && super::relay_mux::mux_enabled();
+        if route.e2e_only || base.direct_epoch.is_none() || use_mux {
             return self
                 .http_relay(host, base.url, lease, route, directory)
                 .await;
@@ -3130,7 +3455,7 @@ impl MachineClient {
         let request: OperationRequest = decode(
             &serde_json::to_vec(&request).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
         )?;
-        let route = request.operation.route()?;
+        let mut route = request.operation.route()?;
         let (host, lease) = service
             .capture_operation(request.host_id.clone(), request.generation)
             .await?;
@@ -3212,11 +3537,18 @@ impl MachineClient {
             false
         };
         if let Some(missing) = route
-            .capability
+            .bots_capability
             .into_iter()
+            .chain(route.capability)
             .chain(additional_capability)
             .find(|c| !satisfies_capability(c))
         {
+            // A bot other than `default` is never fenced on a host that cannot tell bots apart.
+            if Some(missing) == route.bots_capability {
+                return Err(ClientError::local(
+                    crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+                ));
+            }
             // An old peer without sealed remote leases gets the plan's stable code, before any
             // lease payload is built or sent.
             if missing == crate::vault::VAULT_REMOTE_LEASE_CAPABILITY {
@@ -3226,6 +3558,17 @@ impl MachineClient {
             }
             return Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE"));
         }
+        stamp_bot_id(
+            &mut route,
+            satisfies_capability(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY),
+        )?;
+        strip_agent_memory(
+            &mut route,
+            &request.operation,
+            satisfies_capability(
+                crate::remote::server::supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY,
+            ),
+        )?;
         let bytes = if matches!(request.operation, Operation::Capabilities) {
             serde_json::to_vec(&caps).expect("caps")
         } else {
@@ -3687,7 +4030,10 @@ fn map_result(
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),
-        Operation::Browser { .. } => OperationResult::Browser(decode(bytes)?),
+        Operation::Browser { .. }
+        | Operation::BrowserSessions
+        | Operation::BrowserOpen { .. }
+        | Operation::BrowserClose { .. } => OperationResult::Browser(decode(bytes)?),
         Operation::SupervisorRequest { .. }
         | Operation::SupervisorObserve { .. }
         | Operation::LaneLifecycle { .. }
@@ -3778,6 +4124,9 @@ fn agent_control_body(
     if let (Some(fence), Some(fields)) = (fence, body.as_object_mut()) {
         fields.insert("supervisorFence".into(), serde_json::json!(fence.fence));
         fields.insert("supervisorAccount".into(), serde_json::json!(fence.account));
+        if let Some(supervisor_id) = fence.peer_supervisor_id() {
+            fields.insert("supervisorId".into(), serde_json::json!(supervisor_id));
+        }
     }
     body
 }
@@ -4079,6 +4428,26 @@ mod rd_dgram_header_tests {
             "overflows u64"
         );
         assert_eq!(rd_dgram_channel_id(&HeaderMap::new()), None);
+    }
+}
+
+#[cfg(test)]
+mod browser_attach_tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_browser_upgrade_keeps_its_code_over_the_daemon_socket() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(403)
+            .body(Some(br#"{"code":"BROWSER_FORBIDDEN"}"#.to_vec()))
+            .unwrap();
+        let refused = without_unidentified_body(map_websocket_upgrade_error(
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(response)),
+            true,
+        ));
+        let wire = serde_json::to_string(&refused).unwrap();
+        let read: ClientError = serde_json::from_str(&wire).unwrap();
+        assert_eq!(read.code, "BROWSER_FORBIDDEN");
     }
 }
 

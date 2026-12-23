@@ -54,6 +54,17 @@ fn error(code: &str) -> ClientError {
     ClientError::local(code)
 }
 
+fn invalid_response(session_id: &str, reason: &'static str, sample: &str) -> ClientError {
+    let snippet: String = sample.chars().take(160).collect();
+    tracing::warn!(
+        session_id,
+        reason,
+        sample = %snippet,
+        "paired proxy received unreadable frame"
+    );
+    error("PAIRED_HOST_INVALID_RESPONSE")
+}
+
 /// Credential-free durable identity. Local output cursors are never remote cursors.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -304,6 +315,9 @@ impl Proxy {
         self.mark_disconnected();
         match failure.code.as_str() {
             "PAIRED_SESSION_EXITED" => self.exited = true,
+            // PAIRED_HOST_INVALID_RESPONSE is intentionally retryable (not permanently blocked):
+            // transient framing/tunnel glitches or unrecognized control frames must recover with
+            // exponential backoff instead of bricking live remote panes until daemon restart.
             "SESSION_EXPIRED"
             | "CONTROL_CONFLICT"
             | "STALE_GENERATION"
@@ -312,7 +326,6 @@ impl Proxy {
             | "UNAUTHORIZED"
             | "PERMISSION_DENIED"
             | "PAIRED_HOST_WRONG_MACHINE"
-            | "PAIRED_HOST_INVALID_RESPONSE"
             | "PAIRED_HOST_MIGRATION_PENDING"
             | "UNSUPPORTED_PROTOCOL" => {
                 self.blocked = Some(failure.code.clone());
@@ -373,7 +386,7 @@ impl Proxy {
         self.recovery = Some(service.clone());
         let mut transport = client.attach_terminal(service, &self.descriptor).await?;
         let Message::Text(text) = transport.receive().await? else {
-            return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+            return Err(invalid_response(&self.id, "attach_non_text_frame", "<non-text>"));
         };
         if let Ok(m::Control::Error { error: rejection }) = serde_json::from_str(&text) {
             return Err(ClientError {
@@ -391,7 +404,8 @@ impl Proxy {
             host_answers_vt_queries,
             deferred_history,
             ..
-        } = serde_json::from_str(&text).map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+        } = serde_json::from_str(&text)
+            .map_err(|_| invalid_response(&self.id, "attach_invalid_json", &text))?;
         if target != self.descriptor.target {
             return Err(error("PAIRED_HOST_WRONG_MACHINE"));
         }
@@ -401,7 +415,7 @@ impl Proxy {
             .await?;
         transport.lease.token()?;
         if cols == 0 || rows == 0 || cols > 1000 || rows > 1000 {
-            return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+            return Err(invalid_response(&self.id, "attach_invalid_geometry", &text));
         }
         if let Some((cols, rows)) = self.desired_geometry {
             transport.send(Message::Text(serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows}).to_string().into())).await?;
@@ -762,11 +776,11 @@ impl Proxy {
             .await?;
         match message {
             Message::Binary(bytes) => {
-                let frame =
-                    decode_frame(&bytes).map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                let frame = decode_frame(&bytes)
+                    .map_err(|_| invalid_response(&self.id, "binary_frame_decode", "<binary>"))?;
                 if let Metadata::History { last, .. } = frame.metadata {
                     let Some(backfill) = self.backfill.as_mut() else {
-                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                        return Err(invalid_response(&self.id, "unexpected_history_frame", "<history>"));
                     };
                     backfill.append(false, frame.terminal_bytes);
                     if last {
@@ -779,7 +793,13 @@ impl Proxy {
                 let (end, gap) = match frame.metadata {
                     Metadata::Replay { end, gap, .. } if self.replay_pending => (end, gap),
                     Metadata::Output { sequence, gap } => (Some(sequence), gap),
-                    _ => return Err(error("PAIRED_HOST_INVALID_RESPONSE")),
+                    _ => {
+                        return Err(invalid_response(
+                            &self.id,
+                            "unexpected_binary_metadata",
+                            "<binary>",
+                        ));
+                    }
                 };
                 let live = matches!(frame.metadata, Metadata::Output { .. });
                 self.replay_pending = false;
@@ -811,10 +831,53 @@ impl Proxy {
                     return Err(error("PAYLOAD_TOO_LARGE"));
                 }
                 let value: serde_json::Value = serde_json::from_str(&text)
-                    .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                    .map_err(|_| invalid_response(&self.id, "text_invalid_json", &text))?;
+                // terminalOutcome (remote/server.rs::terminal_outcome_message) carries a
+                // compact {sessionId, backendSessionId, daemonEpoch} target without machineId,
+                // e.g. when a newer direct attach displaces an older relay stream with
+                // blockedReason: SESSION_OWNERSHIP_CHANGED. Validate it before the full
+                // RemoteTerminalTarget check and recover cleanly without retiring direct QUIC.
+                if value["type"].as_str() == Some("terminalOutcome") {
+                    if let Some(target) = value.get("target") {
+                        let sid = target.get("sessionId").and_then(serde_json::Value::as_str);
+                        if sid != Some(self.descriptor.target.session_id.as_str()) {
+                            return Err(error("PAIRED_HOST_WRONG_MACHINE"));
+                        }
+                        if let Some(mid) = target.get("machineId").and_then(serde_json::Value::as_str) {
+                            if mid != self.descriptor.target.machine_id {
+                                return Err(error("PAIRED_HOST_WRONG_MACHINE"));
+                            }
+                        }
+                        let backend_sid = target
+                            .get("backendSessionId")
+                            .and_then(serde_json::Value::as_str);
+                        if backend_sid == Some(self.descriptor.target.session_id.as_str()) {
+                            let expected_epoch = self.descriptor.target.daemon_epoch.0;
+                            let epoch_ok = match target.get("daemonEpoch") {
+                                Some(serde_json::Value::String(s)) => s == &expected_epoch.to_string(),
+                                Some(serde_json::Value::Number(n)) => n.as_u64() == Some(expected_epoch),
+                                _ => false,
+                            };
+                            if !epoch_ok {
+                                return Err(error("PAIRED_HOST_WRONG_MACHINE"));
+                            }
+                        }
+                    }
+                    let state = value["state"].as_str();
+                    let blocked_reason = value["blockedReason"].as_str();
+                    if blocked_reason == Some("SESSION_OWNERSHIP_CHANGED") {
+                        tracing::info!(
+                            session_id = %self.id,
+                            state = state.unwrap_or("unknown"),
+                            "paired proxy stream displaced by owner terminalOutcome; reconnecting",
+                        );
+                        return Err(error("SESSION_OWNERSHIP_CHANGED"));
+                    }
+                    return Ok(Some(value));
+                }
                 if let Some(target) = value.get("target") {
                     let target: m::RemoteTerminalTarget = serde_json::from_value(target.clone())
-                        .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                        .map_err(|_| invalid_response(&self.id, "target_decode_failed", &text))?;
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));
                     }
@@ -822,9 +885,9 @@ impl Proxy {
                 if matches!(value["type"].as_str(), Some("exit")) {
                     let m::Control::Exit { target, exit } =
                         serde_json::from_value(value.clone())
-                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
+                            .map_err(|_| invalid_response(&self.id, "exit_decode_failed", &text))?
                     else {
-                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                        return Err(invalid_response(&self.id, "exit_unexpected_variant", &text));
                     };
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));
@@ -842,24 +905,36 @@ impl Proxy {
                         );
                         return Ok(None);
                     }
-                    let m::Control::Error { error: rejection } =
+                    if let Ok(m::Control::Error { error: rejection }) =
                         serde_json::from_value(value.clone())
-                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
-                    else {
-                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
-                    };
-                    return Err(ClientError {
-                        code: rejection.code.clone(),
-                        machine_error: Some(Box::new(rejection)),
-                        request_id: None,
-                        ambiguous: false,
-                    });
+                    {
+                        return Err(ClientError {
+                            code: rejection.code.clone(),
+                            machine_error: Some(Box::new(rejection)),
+                            request_id: None,
+                            ambiguous: false,
+                        });
+                    }
+                    // The paired server (remote/server.rs) also emits flat {"type":"error","code":...}
+                    // frames for stream-level errors (e.g. STALE_GENERATION, CONTROL_OVERFLOW).
+                    if let Some(code) = value.get("code").and_then(serde_json::Value::as_str) {
+                        if code == "STALE_GENERATION" || code == "SESSION_OWNERSHIP_CHANGED" {
+                            return Err(error("SESSION_OWNERSHIP_CHANGED"));
+                        }
+                        return Err(error(code));
+                    }
+                    return Err(invalid_response(&self.id, "error_decode_failed", &text));
                 } else if value["type"].as_str() == Some("status") {
+                    // remote/server.rs sends status: "disconnected" when the output hub closes
+                    // without a confirmed exit; reconnect cleanly instead of failing frame decode.
+                    if value["status"].as_str() == Some("disconnected") {
+                        return Err(error("HOST_UNAVAILABLE"));
+                    }
                     let m::Control::Status { target, status } =
                         serde_json::from_value(value.clone())
-                            .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?
+                            .map_err(|_| invalid_response(&self.id, "status_decode_failed", &text))?
                     else {
-                        return Err(error("PAIRED_HOST_INVALID_RESPONSE"));
+                        return Err(invalid_response(&self.id, "status_unexpected_variant", &text));
                     };
                     if target != self.descriptor.target {
                         return Err(error("PAIRED_HOST_WRONG_MACHINE"));
@@ -882,7 +957,7 @@ impl Proxy {
                     let msg = serde_json::from_value::<
                         crate::remote::machine_agent_state::MachineAgentStateMessage,
                     >(value.clone())
-                    .map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
+                    .map_err(|_| invalid_response(&self.id, "agent_state_decode_failed", &text))?;
                     // Exact compare kept as a backstop: the shared target check above
                     // only runs when the frame carries `target`, so this frame must
                     // still prove it belongs to this descriptor before its state lands.

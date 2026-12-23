@@ -4,9 +4,11 @@
 // only address entry, which opens the Command Bar, led by the connection marker as in
 // Chrome's omnibox) and copy URL. Geometry is in `maho.css`.
 
-import { ChevronLeft, ChevronRight, Link, RotateCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, EyeOff, Link, RotateCw } from "lucide-react";
 import type { ReactNode } from "react";
 
+import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
+import { useBrowserTabNavigation } from "../../../lib/browserTabNavigation";
 import type { BrowserStoreTab } from "../../../state/browserStore";
 import { UrlSecurityIcon, useUrlSecurity } from "../UrlSecurityIcon";
 import { useEngineDrawsChrome } from "../useEngineDrawsChrome";
@@ -51,6 +53,12 @@ export function MahoContentsHeader({
   const hasPage = Boolean(tab && tab.url && tab.url !== "about:blank");
   const security = useUrlSecurity(tab?.url ?? "", tab?.browserId);
   const address = security ? `${host}, ${security.label}` : host;
+  const navigation = useBrowserTabNavigation(
+    tab?.browserId ?? "",
+    Boolean(tab?.canGoBack),
+    Boolean(tab?.canGoForward),
+  );
+  const isPrivate = Boolean(tab && (tab.private || isPrivateBrowserProfileId(tab.profileId)));
   // The engine of a Chromium tab draws its own back/forward, reload and address bar right below
   // this strip: a second set here was the double chrome of todo 61.
   const engineDrawsChrome = useEngineDrawsChrome(tab?.engine);
@@ -64,6 +72,7 @@ export function MahoContentsHeader({
       data-active={active ? "true" : "false"}
       data-engine-chrome={engineDrawsChrome ? "true" : "false"}
       onPointerDown={onActivate}
+      onFocusCapture={onActivate}
     >
       {engineDrawsChrome ? null : (
         <>
@@ -72,7 +81,7 @@ export function MahoContentsHeader({
             className="maho-contents-header__button"
             aria-label="Back"
             title="Back"
-            disabled={!tab?.canGoBack}
+            disabled={!tab || !navigation.canGoBack}
             onClick={onBack}
           >
             <ChevronLeft aria-hidden="true" />
@@ -82,7 +91,7 @@ export function MahoContentsHeader({
             className="maho-contents-header__button"
             aria-label="Forward"
             title="Forward"
-            disabled={!tab?.canGoForward}
+            disabled={!tab || !navigation.canGoForward}
             onClick={onForward}
           >
             <ChevronRight aria-hidden="true" />
@@ -110,6 +119,15 @@ export function MahoContentsHeader({
         </>
       )}
       <span className="maho-contents-header__spacer" />
+      {isPrivate ? (
+        <span
+          className="maho-contents-header__private"
+          title="Private tab"
+          data-testid="maho-contents-header-private"
+        >
+          <EyeOff role="img" aria-label="Private tab" />
+        </span>
+      ) : null}
       <button
         type="button"
         className="maho-contents-header__button"

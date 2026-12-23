@@ -190,6 +190,23 @@ pub(crate) fn pane_end_sequence(writes: &[Vec<u8>]) -> u64 {
     1 + writes.len() as u64
 }
 
+/// Removes a fixture root. A dropped owner's background writers can still add a file while the
+/// tree is being removed, so a directory found non-empty again is removed again, for up to 10 s.
+pub(crate) fn remove_root(root: tempfile::TempDir) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match std::fs::remove_dir_all(root.path()) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::yield_now();
+            }
+            result => return result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

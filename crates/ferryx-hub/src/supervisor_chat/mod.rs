@@ -2,7 +2,11 @@
 //! G2 multi-machine scoped memory + append-only synced session events.
 
 pub mod api;
+pub mod cancel;
 pub mod ops;
+
+pub use cancel::CancelTurnResult;
+pub use ops::CHAT_ATTACHMENTS_NOT_QUEUEABLE;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -165,6 +169,17 @@ pub struct SendTurnInput {
     /// [`MAX_TURN_IMAGE_BYTES`] decoded. The thread keeps only the prompt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<TurnAttachment>,
+}
+
+/// Metadata reference to a staged chat attachment (contract frozen in Wave 0; disk staging in Wave 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRef {
+    pub attachment_id: String,
+    pub media_type: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
 }
 
 /// One image sent with a turn.

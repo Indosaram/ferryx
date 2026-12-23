@@ -241,6 +241,15 @@ impl AgentControlOp {
         }
     }
 
+    /// Whether an accepted op changed a pane or stored state; the rest only read.
+    pub fn mutates(&self) -> bool {
+        self.is_input_mutation()
+            || matches!(self, Self::Acknowledge { .. })
+            || self
+                .team_machine_op()
+                .is_some_and(TeamMachineOp::is_state_mutation)
+    }
+
     pub fn mutation_request_id(&self) -> Option<String> {
         let id = match self {
             Self::Send { request_id, .. }
@@ -642,12 +651,12 @@ pub struct DerivedStatus {
 }
 
 fn provider_state(word: &str) -> Option<AgentControlState> {
-    match word.trim().to_ascii_lowercase().as_str() {
-        "working" => Some(AgentControlState::Working),
-        "blocked" | "waiting" => Some(AgentControlState::Blocked),
-        "idle" | "done" => Some(AgentControlState::Idle),
-        _ => None,
-    }
+    use ferryx_core::protocol_kernels::AgentStateWord;
+    Some(match AgentStateWord::parse(word)? {
+        AgentStateWord::Working => AgentControlState::Working,
+        AgentStateWord::Blocked => AgentControlState::Blocked,
+        AgentStateWord::Idle => AgentControlState::Idle,
+    })
 }
 
 /// Combine the provider report, the screen detection and a detected pending prompt.
@@ -1049,6 +1058,7 @@ pub async fn request_daemon(op: AgentControlOp, host_id: Option<String>) -> (Val
         host_id,
         supervisor_fence: None,
         supervisor_account: None,
+        supervisor_id: None,
     };
     match serde_json::to_value(&request) {
         Ok(request) => request_daemon_value(request, required).await,
@@ -1230,6 +1240,7 @@ mod tests {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
@@ -1250,6 +1261,7 @@ mod tests {
             crate::daemon::protocol::DaemonRequest::AgentControl {
                 supervisor_fence: None,
                 supervisor_account: None,
+                supervisor_id: None,
                 ..
             }
         ));
@@ -1261,6 +1273,7 @@ mod tests {
             host_id: None,
             supervisor_fence: Some(3),
             supervisor_account: Some("user-1".into()),
+            supervisor_id: None,
         };
         let json = serde_json::to_string(&fenced).unwrap();
         assert_eq!(

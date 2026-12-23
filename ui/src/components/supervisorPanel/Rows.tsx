@@ -2,14 +2,15 @@ import { ChevronDown } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
 
 import { cn } from '../../lib/cn';
+import { handleContextMenuKeyDown, type NativeMenuPoint } from '../../lib/contextMenu';
 import { DESKTOP_CHAT_SEND_CHOICES, desktopChatSendMode, type DesktopChatSendChoice } from '../../lib/desktopChat';
 import type { SendMode } from '../../lib/scopedContracts';
 import type { RankBand } from '../../lib/supervisorPanel/holdOrder';
 import { SESSION_TRIAGE_LABELS, type DeliveryPillView } from '../../lib/supervisorPanel/model';
 import type { FleetSession } from '../../lib/supervisorPanel/contract';
 import { useHeldRows, type SessionTriageApi } from '../../lib/supervisorPanel/usePanelAttention';
-import { SUPERVISOR_COPY } from './copy';
-import { OverflowMenu, StopControl, type MenuItem } from './controls';
+import { stoppedNotice, SUPERVISOR_COPY } from './copy';
+import { OverflowMenu, StopControl, openSupervisorMenuItems, useGraceAction, type MenuItem } from './controls';
 import { StatusGlyph } from './StatusGlyph';
 import type { HandlingRowProps, SessionRowProps } from './types';
 
@@ -141,6 +142,21 @@ export function SessionRow({
   testId,
   className,
 }: SessionRowProps & SessionRowExtraProps) {
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
+  const items: MenuItem[] = [
+    ...(triage ? triageMenuItems(triage) : []),
+    ...(goal
+      ? [{ label: goal.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause, disabled: goal.pending, onSelect: goal.onTogglePaused }]
+      : []),
+  ];
+  const openRowMenu = (position: NativeMenuPoint) => {
+    if (items.length === 0) return;
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    void openSupervisorMenuItems(items, position, `Actions for ${title}`, controller.signal).catch(() => undefined);
+  };
   const pills = snoozedLabel || delivery ? (
     <span className="mt-0.5 flex flex-wrap gap-1">
       {snoozedLabel ? <SnoozedPill label={snoozedLabel} /> : null}
@@ -151,6 +167,16 @@ export function SessionRow({
     <button
       type="button"
       onClick={onOpen}
+      onKeyDown={items.length > 0 ? (event) => { handleContextMenuKeyDown(event, openRowMenu); } : undefined}
+      onContextMenu={
+        items.length > 0
+          ? (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              openRowMenu({ x: event.clientX, y: event.clientY });
+            }
+          : undefined
+      }
       data-testid={testId ? undefined : 'session-row'}
       data-state={state}
       aria-current={selected ? 'true' : undefined}
@@ -171,12 +197,6 @@ export function SessionRow({
       <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">{computer}</span>
     </button>
   );
-  const items: MenuItem[] = [
-    ...(triage ? triageMenuItems(triage) : []),
-    ...(goal
-      ? [{ label: goal.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause, disabled: goal.pending, onSelect: goal.onTogglePaused }]
-      : []),
-  ];
   if (items.length === 0 && !heldDraft && !trailing && !testId && !className) return button;
   const row = (
     <div className="flex items-start gap-1">
@@ -302,14 +322,52 @@ export function HeldRowList<T>({
 }
 
 export function HandlingRow({ title, detail, computer, touch, onOpen, onStop, feedback }: HandlingRowProps) {
+  const menuAbortRef = useRef<AbortController | null>(null);
+  const stopGrace = useGraceAction<true>();
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
+  const openMenu = (position: NativeMenuPoint) => {
+    const items: MenuItem[] = [
+      { label: 'Open Session', onSelect: onOpen },
+      ...(onStop
+        ? [{
+            label: `Stop ${title}`,
+            destructive: true,
+            disabled: stopGrace.queued !== null,
+            onSelect: () => {
+              stopGrace.queue(true, () => {
+                const call = onStop();
+                if (feedback) void feedback.report(call, stoppedNotice(title));
+              });
+            },
+          }]
+        : []),
+    ];
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    void openSupervisorMenuItems(items, position, `Actions for ${title}`, controller.signal).catch(() => undefined);
+  };
   return (
-    <div className="flex items-start gap-1" data-testid="handling-row">
-      <button type="button" onClick={onOpen} className={cn(ROW_BASE, touch && 'min-h-11 py-2 text-sm')}>
+    <div
+      className="flex items-start gap-1"
+      data-testid="handling-row"
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openMenu({ x: event.clientX, y: event.clientY });
+      }}
+    >
+      <button
+        type="button"
+        onClick={onOpen}
+        onKeyDown={(event) => { handleContextMenuKeyDown(event, openMenu); }}
+        className={cn(ROW_BASE, touch && 'min-h-11 py-2 text-sm')}
+      >
         <StatusGlyph state="working" className="mt-0.5" />
         <RowText title={title} detail={detail} />
         {computer ? <span className="mt-0.5 shrink-0 text-xs text-muted-foreground">{computer}</span> : null}
       </button>
-      {onStop ? <StopControl title={title} onStop={onStop} feedback={feedback} touch={touch} /> : null}
+      {onStop ? <StopControl title={title} onStop={onStop} feedback={feedback} touch={touch} grace={stopGrace} /> : null}
     </div>
   );
 }

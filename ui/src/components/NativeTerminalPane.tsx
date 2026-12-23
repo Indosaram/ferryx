@@ -30,8 +30,19 @@ import {
   type NativeTerminalPresentationReceipt,
 } from "../lib/nativeTerminalLifecycle";
 import { switchDebug } from "../lib/switchDebug";
-import { isMacShortcutPlatform } from "../lib/shortcuts";
+import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
+import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { isWindowsHost } from "../lib/platform";
+import { copyTextToClipboard } from "../lib/clipboard";
+import {
+  isContextMenuKeyEvent,
+  markContextMenuKeyHandled,
+  openContextMenu,
+  wasContextMenuKeyJustHandled,
+  type NativeMenuEntry,
+} from "../lib/contextMenu";
+import { loadTerminalSettings } from "../lib/terminalSettings";
+import { fileManagerActionLabel } from "./WorktreeList";
 import {
   TERMINAL_COPY_MODE_EVENT,
   TerminalCopyModeBadge,
@@ -39,8 +50,9 @@ import {
   type CopyModeGridSize,
   type TerminalCopyModeEventDetail,
 } from "./TerminalCopyMode";
-import { openTerminalToken } from "../lib/linkRouting";
+import { openTerminalToken, routeHttpLink } from "../lib/linkRouting";
 import { loadFileLinkEditor } from "../lib/fileLinkSettings";
+import { revealPath } from "../lib/tauri";
 import { acknowledgeOutcomeOnce, agentOutcomeKey, localOutcomeAckKey } from "../lib/agentOutcomeAck";
 import {
   attachTerminal,
@@ -127,6 +139,21 @@ export interface TerminalBounds {
   height: number;
 }
 
+export interface TerminalPaneContextActions {
+  readonly onSplitRight?: () => void;
+  readonly onSplitDown?: () => void;
+  readonly broadcastActive?: boolean;
+  readonly onToggleBroadcast?: () => void;
+  readonly isExpanded?: boolean;
+  readonly canExpand?: boolean;
+  readonly onToggleExpanded?: () => void;
+  readonly onRestartPane?: () => void;
+  readonly restartBusy?: boolean;
+  readonly onCopyDebugInfo?: () => void;
+  readonly canClosePane?: boolean;
+  readonly onClosePane?: () => void;
+}
+
 export interface NativeTerminalPaneProps {
   sessionId?: string;
   session?: TerminalSession;
@@ -139,6 +166,7 @@ export interface NativeTerminalPaneProps {
   activity?: TerminalActivity;
   needsAttention?: boolean;
   active?: boolean;
+  paneContextActions?: TerminalPaneContextActions;
   onRefreshSessionIdentity?: (sessionId: string, onResult: (result: LocalRecoveryAdmissionResult) => void) => () => void;
   onBackendSessionUnavailable?: (backendSessionId: string, reason: string, bindingKey?: string | null) => void;
 }
@@ -685,6 +713,7 @@ export function NativeTerminalPane({
   activity,
   needsAttention = false,
   active,
+  paneContextActions,
   onRefreshSessionIdentity,
   onBackendSessionUnavailable,
 }: NativeTerminalPaneProps): ReactElement {
@@ -715,6 +744,11 @@ export function NativeTerminalPane({
   const compositionTailArmedAtRef = useRef(0);
   const scrollbarDragRef = useRef<ScrollbarDrag | null>(null);
   const pointerDragRef = useRef<TerminalPointerDrag | null>(null);
+  const nonLeftButtonRef = useRef<{ pointerId: number; button: "Middle" | "Right" } | null>(null);
+  const rightClickForwardedRef = useRef(false);
+  const contextMenuAbortRef = useRef<AbortController | null>(null);
+  const openTerminalContextMenuAtCursorRef = useRef<() => void>(() => undefined);
+  useEffect(() => () => contextMenuAbortRef.current?.abort(), []);
   const pendingMotionRef = useRef<{
     pointerId: number;
     clientX: number;
@@ -726,7 +760,11 @@ export function NativeTerminalPane({
   } | null>(null);
   const motionFrameRef = useRef<number | null>(null);
   const scaleFactorRef = useRef(1);
+  const cellScaleFactorRef = useRef<number | null>(null);
   const cellSizeRef = useRef<NativeCellSize | null>(null);
+  const isMacShortcuts = isMacShortcutPlatform();
+  const { overrides: shortcutOverrides } = useShortcutOverrides();
+  const { preset: shortcutPreset } = useShortcutPreset(isMacShortcuts);
   const { visible: surfaceVisible, interactive } = useNativeTerminalVisibilityState();
   const externalInputOwned = useExternalInputOwner();
   const [imeAnchor, setImeAnchor] = useState<ImeAnchor | null>(null);
@@ -1067,6 +1105,7 @@ export function NativeTerminalPane({
     // Receipt pixels use the native presentation density, which may differ from
     // the raw WebView DPR retained for geometry requests (e.g. Wayland 1.5 -> 2).
     const scaleFactor = receipt.effectiveScaleFactor ?? scaleFactorRef.current;
+    cellScaleFactorRef.current = scaleFactor;
     cellSizeRef.current = {
       width: receipt.cellWidthPx,
       height: receipt.cellHeightPx,
@@ -2203,11 +2242,13 @@ export function NativeTerminalPane({
 
   const suppressNextPasteRef = useRef(false);
 
-  const performNativePasteFallback = useCallback(() => {
+  const performNativePasteFallback = useCallback((suppressDomPaste = false) => {
     if (!visible || !isTauri() || !targetSessionId) {
       return;
     }
-    suppressNextPasteRef.current = true;
+    if (suppressDomPaste) {
+      suppressNextPasteRef.current = true;
+    }
     switchDebug("terminal.surface.paste.native.start", {
       backendSessionId: targetSessionId,
     });
@@ -2238,7 +2279,7 @@ export function NativeTerminalPane({
   const sendMouse = useCallback((
     event: NativeMouseEvent,
     action: "Press" | "Motion" | "Release",
-    button: "Left" | "Right" | null,
+    button: "Left" | "Middle" | "Right" | null,
   ) => {
     const viewport = viewportRef.current;
     if (copyModeActiveRef.current || !visible || !isTauri() || !targetSessionId || !viewport) return;
@@ -2431,7 +2472,7 @@ export function NativeTerminalPane({
         }
         return;
       }
-      if (pointerDragRef.current?.pointerId === event.pointerId) {
+      if (pointerDragRef.current !== null && pointerDragRef.current.pointerId === event.pointerId) {
         pendingMotionRef.current = {
           pointerId: event.pointerId,
           clientX: event.clientX,
@@ -2482,7 +2523,7 @@ export function NativeTerminalPane({
           }
         }
       }
-      if (scrollbarDragRef.current?.pointerId === event.pointerId) {
+      if (scrollbarDragRef.current !== null && scrollbarDragRef.current.pointerId === event.pointerId) {
         if (scrollDragFrameRef.current !== null) {
           cancelAnimationFrame(scrollDragFrameRef.current);
           scrollDragFrameRef.current = null;
@@ -2497,7 +2538,7 @@ export function NativeTerminalPane({
           scheduleScrollbarHide();
         }
       }
-      if (pointerDragRef.current?.pointerId === event.pointerId) {
+      if (pointerDragRef.current !== null && pointerDragRef.current.pointerId === event.pointerId) {
         if (motionFrameRef.current !== null) {
           cancelAnimationFrame(motionFrameRef.current);
           motionFrameRef.current = null;
@@ -2518,6 +2559,11 @@ export function NativeTerminalPane({
         // code 3), so a tracking TUI sees press 0 / release 0 for the same left click.
         sendMouse(event, "Release", "Left");
       }
+      if (nonLeftButtonRef.current !== null && nonLeftButtonRef.current.pointerId === event.pointerId) {
+        const button = nonLeftButtonRef.current.button;
+        nonLeftButtonRef.current = null;
+        sendMouse(event, "Release", button);
+      }
     };
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("pointermove", move);
@@ -2533,6 +2579,8 @@ export function NativeTerminalPane({
         motionFrameRef.current = null;
       }
       pendingMotionRef.current = null;
+      nonLeftButtonRef.current = null;
+      rightClickForwardedRef.current = false;
       document.body.style.cursor = "";
     };
   }, [handleTerminalClick, refreshScrollbar, scheduleScrollbarHide, sendMouse, targetSessionId, visible]);
@@ -2655,6 +2703,13 @@ export function NativeTerminalPane({
         }
         return;
       }
+      if (isContextMenuKeyEvent(event) && canClaimInput && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        markContextMenuKeyHandled();
+        openTerminalContextMenuAtCursorRef.current();
+        return;
+      }
       // Copy mode gate (after the IME/AltGr gate): keys become motions, never PTY input. A chord
       // an app shortcut already claimed (the copy-mode toggle itself) is left alone, and the
       // platform copy chord keeps its usual meaning.
@@ -2698,7 +2753,7 @@ export function NativeTerminalPane({
       ) {
         event.preventDefault();
         inputRef.current?.focus();
-        performNativePasteFallback();
+        performNativePasteFallback(true);
         return;
       }
       if (
@@ -2749,11 +2804,6 @@ export function NativeTerminalPane({
 
     const handleCapturePaste = (event: globalThis.ClipboardEvent) => {
       if (event.defaultPrevented) return;
-      if (suppressNextPasteRef.current) {
-        suppressNextPasteRef.current = false;
-        event.preventDefault();
-        return;
-      }
       const activeEl = typeof document !== "undefined" ? document.activeElement : null;
       const targetEl = event.target instanceof Element ? event.target : null;
       const targetedPane = closestVisibleTerminalPane(event.target);
@@ -2781,6 +2831,11 @@ export function NativeTerminalPane({
         return;
       }
       if (!ownsPaste) {
+        return;
+      }
+      if (suppressNextPasteRef.current) {
+        suppressNextPasteRef.current = false;
+        event.preventDefault();
         return;
       }
 
@@ -2850,7 +2905,7 @@ export function NativeTerminalPane({
       }
 
       inputRef.current?.focus();
-      performNativePasteFallback();
+      performNativePasteFallback(true);
     }).then((listener) => {
       if (disposed) listener();
       else unlisten = listener;
@@ -3525,8 +3580,9 @@ export function NativeTerminalPane({
           if (!isSubscribed || attachmentOwnerRef.current !== owner || !owner?.live) return false;
           if (result.kind !== "ready") {
             // A cancelled admission is transient (the owner was superseded or the recovery
-            // window moved on): let the caller's backoff retry admit again.
-            if (result.kind === "cancelled") return false;
+            // window moved on): let the caller's backoff retry admit again. A rebound session
+            // re-keys this pane's binding, and the attachment for that binding takes over.
+            if (result.kind === "cancelled" || result.kind === "rebound") return false;
             // Blocked and exited are final for this attachment, so the pane must say so with
             // a clickable error instead of sitting blank.
             refreshBlocked = true;
@@ -4005,6 +4061,375 @@ export function NativeTerminalPane({
     };
   }, [targetSessionId]);
 
+  const openTerminalContextMenu = useCallback(
+    async (
+      clientX: number,
+      clientY: number,
+      shiftKey: boolean,
+      nativeEvent?: MouseEvent | null,
+      alreadyForwarded = false,
+    ) => {
+      if (!visible || !targetSessionId) return;
+      contextMenuAbortRef.current?.abort();
+      const controller = new AbortController();
+      contextMenuAbortRef.current = controller;
+
+      const geoViewport = viewportRef.current;
+      const geoRect = geoViewport?.getBoundingClientRect();
+      const scale =
+        cellScaleFactorRef.current ||
+        scaleFactorRef.current ||
+        (typeof window !== "undefined" ? window.devicePixelRatio : 1) ||
+        1;
+      const cellMetrics = cellSizeRef.current;
+      const cellW = cellMetrics && cellMetrics.width > 0 ? cellMetrics.width / scale : 8;
+      const cellH = cellMetrics && cellMetrics.height > 0 ? cellMetrics.height / scale : 16;
+      const hasCellGeo = Boolean(
+        geoRect && geoRect.width > 0 && geoRect.height > 0 && cellW > 0 && cellH > 0,
+      );
+      const cols = hasCellGeo && geoRect ? Math.max(1, Math.floor(geoRect.width / cellW)) : 80;
+      const rows = hasCellGeo && geoRect ? Math.max(1, Math.floor(geoRect.height / cellH)) : 24;
+      const col = hasCellGeo && geoRect
+        ? Math.min(cols - 1, Math.max(0, Math.floor((clientX - geoRect.left) / cellW)))
+        : 0;
+      const row = hasCellGeo && geoRect
+        ? Math.min(rows - 1, Math.max(0, Math.floor((clientY - geoRect.top) / cellH)))
+        : 0;
+
+      type ProbeReceipt = {
+        readonly hasSelection: boolean;
+        readonly mouseTrackingEnabled: boolean;
+        readonly hyperlink: string | null;
+      };
+      let probe: ProbeReceipt = {
+        hasSelection: false,
+        mouseTrackingEnabled: isSessionMouseTrackingEnabled(targetSessionId),
+        hyperlink: null,
+      };
+      if (isTauri()) {
+        let probeTimer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          const raceResult = await Promise.race<ProbeReceipt | null>([
+            invoke<ProbeReceipt>("cmd_native_terminal_context_probe", {
+              sessionId: targetSessionId,
+              ...(hasCellGeo ? { col, row } : {}),
+            }).catch(() => null),
+            new Promise<null>((resolve) => {
+              probeTimer = setTimeout(() => resolve(null), 60);
+            }),
+          ]);
+          if (controller.signal.aborted) return;
+          if (raceResult) {
+            probe = raceResult;
+            setSessionMouseTracking(targetSessionId, raceResult.mouseTrackingEnabled);
+          }
+        } catch {
+        } finally {
+          if (probeTimer !== null) clearTimeout(probeTimer);
+        }
+      }
+
+      if (probe.mouseTrackingEnabled && !shiftKey) {
+        if (!alreadyForwarded && !nonLeftButtonRef.current && nativeEvent) {
+          sendMouse(nativeEvent, "Press", "Right");
+          sendMouse(nativeEvent, "Release", "Right");
+        }
+        return;
+      }
+
+      const rightClickAction = loadTerminalSettings().rightClickAction;
+      if (!shiftKey && rightClickAction === "paste") {
+        if (!copyModeActiveRef.current) performNativePasteFallback(false);
+        return;
+      }
+      if (!shiftKey && rightClickAction === "copy-or-paste") {
+        if (probe.hasSelection) copySelectionOrInterrupt();
+        else if (!copyModeActiveRef.current) performNativePasteFallback(false);
+        return;
+      }
+
+      const isRemoteHost = Boolean(
+        session?.workspaceId &&
+          (isRemoteWorkspaceId(session.workspaceId) || isPairedWorkspaceId(session.workspaceId)),
+      );
+      let token: TerminalToken | null = probe.hyperlink
+        ? tokenFromHyperlink(probe.hyperlink, { remote: isRemoteHost })
+        : null;
+      if (!token && isTauri() && hasCellGeo) {
+        let linkTimer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          const resolvedToken = await Promise.race<TerminalToken | null>([
+            (async () => {
+              const line = await readLinkLine(invoke, targetSessionId, col, row, rows, cols);
+              if (!line || !line.text) return null;
+              const resolved = await resolveLinkLine(
+                line,
+                wrappedLinkConfirmer(targetSessionId, session?.workspaceId ?? null, isRemoteHost),
+              );
+              return resolved?.token ?? null;
+            })().catch(() => null),
+            new Promise<null>((resolve) => {
+              linkTimer = setTimeout(() => resolve(null), 50);
+            }),
+          ]);
+          if (controller.signal.aborted) return;
+          token = resolvedToken;
+        } catch {
+        } finally {
+          if (linkTimer !== null) clearTimeout(linkTimer);
+        }
+      }
+
+      const isMac = isMacShortcuts;
+      const inCopyMode = copyModeActiveRef.current;
+      const items: NativeMenuEntry[] = [];
+      const actions: Record<string, () => void> = {};
+
+      if (token) {
+        const container = containerRef.current;
+        const leafId =
+          container?.closest("[data-leaf-id]")?.getAttribute("data-leaf-id") ??
+          session?.id ??
+          targetSessionId;
+        const openToken = async (openShiftKey: boolean, overrides?: TerminalLinkOpenOverrides) => {
+          const tokenOptions = {
+            shiftKey: openShiftKey,
+            preview: !openShiftKey,
+            source: {
+              leafId,
+              sessionId: session?.id ?? targetSessionId,
+              backendSessionId: targetSessionId,
+              workspaceId: session?.workspaceId ?? null,
+            },
+            cwd: session?.cwd || session?.worktreePath,
+            sessionId: targetSessionId,
+            editor: overrides?.editor ?? loadFileLinkEditor(),
+          };
+          if (token!.type === "file" && session?.workspaceId && isRemoteHost) {
+            const opened = await openRemoteFileToken(token!, {
+              workspaceId: session.workspaceId,
+              cwd: remoteFetchCwd(session),
+              sessionId: targetSessionId,
+              shiftKey: openShiftKey,
+              openLocal: (localToken) => openTerminalToken(localToken, tokenOptions),
+              invokeFn: invoke,
+            });
+            if (!opened) toast.error("This file could not be opened in the current client.");
+          } else {
+            await openTerminalToken(token!, tokenOptions);
+          }
+        };
+
+        if (token.type === "url") {
+          const urlTarget = token.target;
+          items.push(
+            { kind: "item", id: "link-open", label: "Open Link", icon: "external" },
+            { kind: "item", id: "link-open-builtin", label: "Open in Built-in Browser" },
+            { kind: "item", id: "link-open-external", label: "Open in External Browser" },
+            { kind: "item", id: "link-copy", label: "Copy Link" },
+            { kind: "separator" },
+          );
+          actions["link-open"] = () => {
+            void openToken(false).catch(() => toast.error("Could not open link"));
+          };
+          actions["link-open-builtin"] = () => {
+            void routeHttpLink(urlTarget, { source: "terminal", destination: "builtin" }).catch(() =>
+              toast.error("Could not open link in built-in browser"),
+            );
+          };
+          actions["link-open-external"] = () => {
+            void routeHttpLink(urlTarget, { source: "terminal", destination: "external" }).catch(() =>
+              toast.error("Could not open link externally"),
+            );
+          };
+          actions["link-copy"] = () => {
+            void copyTextToClipboard(urlTarget).then((ok) => {
+              if (ok) toast.success("Link copied to clipboard");
+              else toast.error("Failed to copy link");
+            });
+          };
+        } else if (token.type === "file") {
+          const fileTarget = token.path;
+          items.push({ kind: "item", id: "file-open", label: "Open File", icon: "external" });
+          actions["file-open"] = () => {
+            void openToken(false).catch(() => toast.error("Could not open file"));
+          };
+          if (!isRemoteHost) {
+            items.push({ kind: "item", id: "file-reveal", label: fileManagerActionLabel(), icon: "reveal" });
+            actions["file-reveal"] = () => {
+              void resolveFilePreviewPath(fileTarget, targetSessionId, session?.workspaceId ?? null)
+                .then((resolved) => revealPath(resolved?.resolvedPath ?? fileTarget))
+                .catch(() => toast.error("Could not reveal file"));
+            };
+          }
+          items.push({ kind: "item", id: "file-copy-path", label: "Copy Path" }, { kind: "separator" });
+          actions["file-copy-path"] = () => {
+            void copyTextToClipboard(fileTarget).then((ok) => {
+              if (ok) toast.success("Path copied to clipboard");
+              else toast.error("Failed to copy path");
+            });
+          };
+        }
+      }
+
+      const findShortcut = shortcutLabel("terminal.search", isMac, shortcutOverrides, shortcutPreset);
+      const splitRightShortcut = shortcutLabel("terminal.splitRight", isMac, shortcutOverrides, shortcutPreset);
+      const splitDownShortcut = shortcutLabel("terminal.splitDown", isMac, shortcutOverrides, shortcutPreset);
+
+      items.push(
+        {
+          kind: "item",
+          id: "copy",
+          label: "Copy",
+          enabled: probe.hasSelection,
+          shortcut: isMac ? "Cmd+C" : "Ctrl+Shift+C",
+        },
+        {
+          kind: "item",
+          id: "paste",
+          label: "Paste",
+          enabled: !inCopyMode,
+          shortcut: isMac ? "Cmd+V" : "Ctrl+Shift+V",
+        },
+        { kind: "item", id: "select-all", label: "Select All" },
+        {
+          kind: "item",
+          id: "find",
+          label: "Find…",
+          ...(findShortcut ? { shortcut: findShortcut } : {}),
+        },
+        {
+          kind: "item",
+          id: "copy-mode",
+          label: inCopyMode ? "Exit Copy Mode" : "Copy Mode",
+          checked: inCopyMode,
+        },
+      );
+      actions["copy"] = () => copySelectionOrInterrupt();
+      actions["paste"] = () => {
+        if (!copyModeActiveRef.current) performNativePasteFallback(false);
+      };
+      actions["select-all"] = () => {
+        if (!isTauri()) return;
+        void invoke("cmd_native_terminal_select", {
+          sessionId: targetSessionId,
+          mode: { type: "all" },
+        }).catch(() => {});
+      };
+      actions["find"] = () => {
+        window.dispatchEvent(new CustomEvent("ferryx://menu-action", { detail: { id: "terminal.search", force: true } }));
+      };
+      actions["copy-mode"] = () => {
+        window.dispatchEvent(
+          new CustomEvent<TerminalCopyModeEventDetail>(TERMINAL_COPY_MODE_EVENT, {
+            detail: { sessionId: paneIdentity ?? targetSessionId },
+          }),
+        );
+      };
+
+      items.push({ kind: "separator" });
+      if (paneContextActions?.onSplitRight) {
+        items.push({
+          kind: "item",
+          id: "split-right",
+          label: "Split Right",
+          ...(splitRightShortcut ? { shortcut: splitRightShortcut } : {}),
+        });
+        actions["split-right"] = paneContextActions.onSplitRight;
+      }
+      if (paneContextActions?.onSplitDown) {
+        items.push({
+          kind: "item",
+          id: "split-down",
+          label: "Split Down",
+          ...(splitDownShortcut ? { shortcut: splitDownShortcut } : {}),
+        });
+        actions["split-down"] = paneContextActions.onSplitDown;
+      }
+      items.push({ kind: "item", id: "clear-screen", label: "Clear Screen", enabled: !inCopyMode });
+      actions["clear-screen"] = () => {
+        if (!copyModeActiveRef.current) sendInput({ text: "\u000c" });
+      };
+
+      if (paneContextActions?.onToggleBroadcast) {
+        items.push({
+          kind: "item",
+          id: "toggle-broadcast",
+          label: "Broadcast Input",
+          checked: Boolean(paneContextActions.broadcastActive),
+        });
+        actions["toggle-broadcast"] = paneContextActions.onToggleBroadcast;
+      }
+      if (paneContextActions?.canExpand && paneContextActions.onToggleExpanded) {
+        items.push({
+          kind: "item",
+          id: "toggle-expand",
+          label: paneContextActions.isExpanded ? "Restore Split View" : "Maximize Pane",
+        });
+        actions["toggle-expand"] = paneContextActions.onToggleExpanded;
+      }
+      if (paneContextActions?.onRestartPane) {
+        items.push({
+          kind: "item",
+          id: "restart-pane",
+          label: "Restart Pane",
+          enabled: !paneContextActions.restartBusy,
+          icon: "refresh",
+        });
+        actions["restart-pane"] = paneContextActions.onRestartPane;
+      }
+      if (paneContextActions?.onCopyDebugInfo) {
+        items.push({ kind: "item", id: "copy-debug-info", label: "Copy Debug Info", icon: "info" });
+        actions["copy-debug-info"] = paneContextActions.onCopyDebugInfo;
+      }
+      if (paneContextActions?.canClosePane && paneContextActions.onClosePane) {
+        items.push(
+          { kind: "separator" },
+          { kind: "item", id: "close-pane", label: "Close Pane", destructive: true },
+        );
+        actions["close-pane"] = paneContextActions.onClosePane;
+      }
+
+      if (controller.signal.aborted) return;
+      void openContextMenu(
+        "cmd_native_terminal_context_menu",
+        items,
+        { x: clientX, y: clientY },
+        (id) => actions[id]?.(),
+        {
+          signal: controller.signal,
+          ariaLabel: "Terminal context menu",
+          testId: "terminal-context-menu",
+        },
+      ).catch((err: unknown) => console.warn("Could not open terminal context menu", err));
+    },
+    [
+      copyModeActiveRef,
+      copySelectionOrInterrupt,
+      isMacShortcuts,
+      paneContextActions,
+      paneIdentity,
+      performNativePasteFallback,
+      sendInput,
+      sendMouse,
+      session,
+      shortcutOverrides,
+      shortcutPreset,
+      targetSessionId,
+      visible,
+    ],
+  );
+
+  const openTerminalContextMenuAtCursor = useCallback(() => {
+    if (!visible || !targetSessionId) return;
+    const rect = viewportRef.current?.getBoundingClientRect();
+    const x = rect ? rect.left + (imeAnchor ? imeAnchor.left : Math.min(48, rect.width / 2)) : 48;
+    const y = rect ? rect.top + (imeAnchor ? imeAnchor.top + imeAnchor.height : Math.min(48, rect.height / 2)) : 48;
+    void openTerminalContextMenu(x, y, true, null, false);
+  }, [imeAnchor, openTerminalContextMenu, targetSessionId, visible]);
+
+  openTerminalContextMenuAtCursorRef.current = openTerminalContextMenuAtCursor;
+
   return (
     <div
       ref={containerRef}
@@ -4100,6 +4525,45 @@ export function NativeTerminalPane({
         if (event.button === 0) {
           pointerDragRef.current = { pointerId: event.pointerId };
           sendMouse(event, "Press", "Left");
+        } else if (
+          (event.button === 1 || event.button === 2) &&
+          targetSessionId &&
+          isSessionMouseTrackingEnabled(targetSessionId) &&
+          !event.shiftKey
+        ) {
+          const button = event.button === 1 ? "Middle" : "Right";
+          nonLeftButtonRef.current = { pointerId: event.pointerId, button };
+          if (button === "Right") rightClickForwardedRef.current = true;
+          sendMouse(event, "Press", button);
+        } else if (event.button === 2) {
+          rightClickForwardedRef.current = false;
+        }
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!visible || !targetSessionId) return;
+        if (event.clientX === 0 && event.clientY === 0 && wasContextMenuKeyJustHandled()) {
+          return;
+        }
+        const alreadyForwarded = rightClickForwardedRef.current;
+        rightClickForwardedRef.current = false;
+        inputRef.current?.focus();
+        void openTerminalContextMenu(
+          event.clientX,
+          event.clientY,
+          event.shiftKey,
+          event.nativeEvent,
+          alreadyForwarded,
+        );
+      }}
+      onKeyDown={(event) => {
+        if (!event.defaultPrevented && isContextMenuKeyEvent(event.nativeEvent)) {
+          if (!visible || !targetSessionId) return;
+          event.preventDefault();
+          event.stopPropagation();
+          markContextMenuKeyHandled();
+          openTerminalContextMenuAtCursor();
         }
       }}
       onWheel={(event) => {
@@ -4276,6 +4740,16 @@ export function NativeTerminalPane({
               return;
             }
 
+            if (isContextMenuKeyEvent(event.nativeEvent)) {
+              if (visible && targetSessionId) {
+                event.preventDefault();
+                event.stopPropagation();
+                markContextMenuKeyHandled();
+                openTerminalContextMenuAtCursor();
+              }
+              return;
+            }
+
             if (copyModeActiveRef.current) {
               if (isCopyShortcut(event)) {
                 event.preventDefault();
@@ -4289,7 +4763,7 @@ export function NativeTerminalPane({
 
             if (isPasteShortcut(event)) {
               event.preventDefault();
-              performNativePasteFallback();
+              performNativePasteFallback(true);
               return;
             }
 

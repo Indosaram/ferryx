@@ -18,7 +18,7 @@ import {
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { getEventCoordinates } from "@dnd-kit/utilities";
-import { Columns2, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, Search, SquareTerminal, X } from "lucide-react";
+import { Columns2, Command, Copy, Globe, Mail, Maximize2, MessageSquare, Minimize2, Monitor, Radio, RotateCcw, Rows2, SquareTerminal, X } from "lucide-react";
 import { continuationOutcomeUnknown, continuationUnknownHeld } from "../lib/agentResume";
 import { getContinuationAffordance } from "../lib/agentResumeAffordance";
 import type { AgentContinueMode, SpawnTerminalRequest } from "../lib/tauri";
@@ -48,6 +48,7 @@ import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
+import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
 import { getFilePreview } from "../lib/filePreviewTabRegistry";
 import { revealPath, toIpcError } from "../lib/tauri";
@@ -62,11 +63,13 @@ import {
 } from "../state/paneTree";
 import { BrowserPane } from "./BrowserPane";
 import { FilePreviewPane } from "./FilePreviewPane";
+import { RemoteBrowserPane } from "./RemoteBrowserPane";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
 import { TabBar } from "./TabBar";
 import type { TabConnectionState } from "./tab-dnd/SortableTab";
+import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { NativeTerminalVisibilityProvider } from "../lib/nativeTerminalVisibility";
 import { isChatSupportedAgent } from "../lib/paneChatPreferences";
 import { useAttentionFrameEnabled } from "../lib/notificationSettings";
@@ -257,6 +260,8 @@ type TerminalSplitViewProps = {
   /** Multi-window: omit to hide the "Move to Window" tab menu entries. */
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
+  /** Opens the picker of browser tabs on paired machines. Omit to hide its menu entry. */
+  onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab?: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -268,7 +273,7 @@ type TerminalSplitViewProps = {
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
   onNavigateBrowserTab?: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab?: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab?: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane?: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   /** Places a fresh browser surface beside this pane instead of in its own tab. */
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -346,6 +351,7 @@ export function TerminalSplitView({
   onMoveTabToWindow,
   listOtherWindows,
   onAddBrowserTab = NOOP,
+  onAddRemoteBrowserTab,
   onDuplicateBrowserTab = NOOP,
   onAddMarkdown,
   onAddMobileEmulator,
@@ -620,22 +626,17 @@ export function TerminalSplitView({
   const commandPaletteAction = useMemo(
     () =>
       onOpenCommandPalette ? (
-        <button
-          type="button"
+        <IconButton
           data-testid="tabbar-command-palette-button"
-          aria-label="Command palette"
+          label="Command palette"
           title={paletteChord ? `Command palette (${paletteChord})` : "Command palette"}
           data-shortcut="commandPalette.open"
+          size="sm"
+          className="no-drag"
           onClick={onOpenCommandPalette}
-          className="no-drag inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
-          <Search className="size-3 shrink-0" aria-hidden="true" />
-          {paletteChord ? (
-            <kbd aria-hidden="true" className="rounded border border-border bg-muted px-1 py-px text-[10px] leading-none text-muted-foreground">
-              {paletteChord}
-            </kbd>
-          ) : null}
-        </button>
+          <Command className="size-3.5" aria-hidden="true" />
+        </IconButton>
       ) : undefined,
     [onOpenCommandPalette, paletteChord],
   );
@@ -658,6 +659,7 @@ export function TerminalSplitView({
     onMoveTabToWindow,
     listOtherWindows,
     onAddBrowserTab,
+    onAddRemoteBrowserTab,
     onDuplicateBrowserTab,
     onAddMarkdown,
     onAddMobileEmulator,
@@ -753,6 +755,7 @@ export function TerminalSplitView({
             onClose={onCloseTab}
             onAdd={onAddTab}
             onAddBrowser={onAddBrowserTab}
+            onAddRemoteBrowser={onAddRemoteBrowserTab}
             onDuplicateBrowser={onDuplicateBrowserTab}
             onAddMarkdown={onAddMarkdown}
             onAddMobileEmulator={onAddMobileEmulator}
@@ -903,6 +906,7 @@ type TabGroupViewProps = {
   onMoveTabToWindow?: (tabId: string, targetLabel: string | null) => void;
   listOtherWindows?: () => Promise<string[]>;
   onAddBrowserTab: (url?: string, profileId?: string) => void;
+  onAddRemoteBrowserTab?: () => void;
   onDuplicateBrowserTab: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -913,7 +917,7 @@ type TabGroupViewProps = {
   onSplitChat?: (tabId: string, direction: PaneDirection, agent: ChatAgent) => void;
   defaultAgentId?: string | null;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   onMoveTabToSplit?: (
     tabId: string,
@@ -989,6 +993,7 @@ function TabGroupView({
   onMoveTabToWindow,
   listOtherWindows,
   onAddBrowserTab,
+  onAddRemoteBrowserTab,
   onAddMarkdown,
   onDuplicateBrowserTab,
   onAddMobileEmulator,
@@ -1180,6 +1185,14 @@ function TabGroupView({
           focusGroup();
           onAddBrowserTab(url, profileId);
         }}
+        onAddRemoteBrowser={
+          onAddRemoteBrowserTab
+            ? () => {
+                focusGroup();
+                onAddRemoteBrowserTab();
+              }
+            : undefined
+        }
         onDuplicateBrowser={onDuplicateBrowserTab}
         onAddMarkdown={
           onAddMarkdown
@@ -1340,7 +1353,7 @@ type PaneRendererProps = {
     bindingKey?: string | null,
   ) => void;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   /** Places a browser surface beside this leaf instead of in its own tab. */
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -1421,6 +1434,8 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
       return b.kind === "terminal" && a.sessionId === b.sessionId;
     case "remoteDesktop":
       return b.kind === "remoteDesktop" && a.hostId === b.hostId;
+    case "remoteBrowser":
+      return b.kind === "remoteBrowser" && a.hostId === b.hostId && a.browserId === b.browserId;
     case "mail":
       return b.kind === "mail";
     case "dag":
@@ -1654,7 +1669,7 @@ type PaneLeafViewProps = {
     bindingKey?: string | null,
   ) => void;
   onNavigateBrowserTab: (tabId: string, url: string, browserId?: string) => void;
-  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void;
+  onReloadBrowserTab: (tabId: string, browserId?: string, options?: BrowserReloadOptions) => void | Promise<void>;
   onSplitPane: (tabId: string, leafId: string, direction: PaneDirection, options?: SplitPaneOptions) => void;
   onSplitWithBrowser?: (tabId: string, leafId: string, direction: PaneDirection) => void;
   onSplitWithRemoteDesktop?: (tabId: string, leafId: string, direction: PaneDirection) => void;
@@ -1677,8 +1692,6 @@ type PaneLeafViewProps = {
 const PANE_TOOLBAR_PX = 20;
 // How long a remote pane shown in chat may stay unbound before it reports that chat did not connect.
 const CHAT_BINDING_TIMEOUT_MS = 30_000;
-
-type BrowserPaneMenuState = { browserId: string; x: number; y: number } | null;
 
 function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps): boolean {
   if (prev.tabVisible || next.tabVisible) {
@@ -1767,8 +1780,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const [isHoveredTop, setIsHoveredTop] = React.useState(false);
   const broadcastSelection = usePaneBroadcastSelection();
   const broadcastSelected = broadcastSelection.has(leafId);
-  const [browserMenu, setBrowserMenu] = React.useState<BrowserPaneMenuState>(null);
+  const paneMenuAbortRef = React.useRef<AbortController | null>(null);
+  React.useEffect(() => () => paneMenuAbortRef.current?.abort(), []);
   const [isFocusedWithin, setIsFocusedWithin] = React.useState(false);
+  const advancedFeatures = useAdvancedFeatures();
   // A pointer press focuses the drag handle (browser panes have no terminal focus sink to take
   // it back); Enter/Space typed afterwards belongs to the page, not to a keyboard pane drag.
   const handleFocusedByPointerRef = React.useRef(false);
@@ -1807,31 +1822,132 @@ const PaneLeafView = React.memo(function PaneLeafView({
     onClosePane(tab.id, leafId);
   };
 
-  /** Menu coordinates are pane-relative: the popover is positioned inside this leaf. */
-  const openBrowserMenu = (event: React.MouseEvent) => {
+  const openPaneContextMenu = (
+    event: React.MouseEvent,
+    browserOnly = false,
+  ) => {
     event.preventDefault();
     event.stopPropagation();
-    const rect = leafRef.current?.getBoundingClientRect();
-    setBrowserMenu({
-      browserId: paneBrowserId,
-      x: rect ? event.clientX - rect.left : 0,
-      y: rect ? event.clientY - rect.top : 0,
-    });
-  };
+    paneMenuAbortRef.current?.abort();
+    const controller = new AbortController();
+    paneMenuAbortRef.current = controller;
 
-  React.useEffect(() => {
-    if (!browserMenu) return;
-    const dismiss = () => setBrowserMenu(null);
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") dismiss();
-    };
-    window.addEventListener("pointerdown", dismiss);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("pointerdown", dismiss);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [browserMenu]);
+    const items: NativeMenuEntry[] = [];
+    const actions: Record<string, () => void> = {};
+
+    if (paneBrowserId) {
+      items.push({
+        kind: "item",
+        id: "open-browser-fullscreen",
+        label: "Open in Browser Fullscreen",
+        enabled: Boolean(onOpenBrowserFullscreen),
+      });
+      if (!isOnlyLeaf) {
+        items.push({
+          kind: "item",
+          id: "detach-browser-pane",
+          label: "Detach From Split",
+          enabled: Boolean(onDetachBrowserPane),
+        });
+      }
+      items.push(
+        { kind: "separator" },
+        {
+          kind: "item",
+          id: "close-browser-session",
+          label: "Close Browser Session",
+          enabled: Boolean(onCloseBrowserSession),
+          destructive: true,
+        },
+      );
+      actions["open-browser-fullscreen"] = () => onOpenBrowserFullscreen?.(paneBrowserId);
+      actions["detach-browser-pane"] = () => onDetachBrowserPane?.(paneBrowserId, tab.id, leafId);
+      actions["close-browser-session"] = () => onCloseBrowserSession?.(paneBrowserId);
+    }
+
+    if (!browserOnly) {
+      if (paneBrowserId) items.push({ kind: "separator" });
+      if (content.kind === "terminal") {
+        items.push({ kind: "item", id: "copy-debug-info", label: "Copy Debug Info", icon: "info" });
+        actions["copy-debug-info"] = () => {
+          const debugInfo = formatPaneDebugInfo(leafId, session);
+          void copyTextToClipboard(debugInfo).then((ok) => {
+            if (!ok) console.warn("Could not copy pane debug info to clipboard");
+          });
+        };
+      }
+      if (showViewToggle) {
+        items.push({ kind: "item", id: "toggle-view", label: chatShown ? "Show Terminal" : "Show Chat" });
+        actions["toggle-view"] = toggleView;
+      }
+      if (content.kind === "terminal" && session) {
+        items.push({
+          kind: "item",
+          id: "toggle-broadcast",
+          label: "Broadcast Input",
+          checked: broadcastSelected,
+        });
+        actions["toggle-broadcast"] = () => paneBroadcastStore.toggle(leafId);
+      }
+      if (content.kind === "terminal" && onRestartPane && session) {
+        items.push({
+          kind: "item",
+          id: "restart-pane",
+          label: "Restart Pane",
+          enabled: !restartBusy,
+          icon: "refresh",
+        });
+        actions["restart-pane"] = runRestart;
+      }
+      items.push({ kind: "separator" });
+      if (onTogglePaneExpanded && !isOnlyLeaf) {
+        items.push({
+          kind: "item",
+          id: "toggle-expand",
+          label: isExpanded ? "Restore Split View" : "Maximize Pane",
+        });
+        actions["toggle-expand"] = () => onTogglePaneExpanded(tab.id, leafId);
+      }
+      items.push(
+        { kind: "item", id: "split-right", label: "Split Pane Right" },
+        { kind: "item", id: "split-down", label: "Split Pane Down" },
+      );
+      actions["split-right"] = () => onSplitPane(tab.id, leafId, "horizontal");
+      actions["split-down"] = () => onSplitPane(tab.id, leafId, "vertical");
+      if (advancedFeatures && onSplitWithBrowser) {
+        items.push({ kind: "item", id: "split-browser", label: "Split With Browser" });
+        actions["split-browser"] = () => onSplitWithBrowser(tab.id, leafId, "horizontal");
+      }
+      if (onSplitWithRemoteDesktop) {
+        items.push({ kind: "item", id: "split-rd", label: "Split With Remote Desktop" });
+        actions["split-rd"] = () => onSplitWithRemoteDesktop(tab.id, leafId, "horizontal");
+      }
+      if (onSplitWithMail) {
+        items.push({ kind: "item", id: "split-mail", label: "Split With Mail" });
+        actions["split-mail"] = () => onSplitWithMail(tab.id, leafId, "horizontal");
+      }
+      if (!isOnlyLeaf && !paneBrowserId) {
+        items.push(
+          { kind: "separator" },
+          { kind: "item", id: "close-pane", label: "Close Split View", destructive: true },
+        );
+        actions["close-pane"] = closePaneOrDetachBrowser;
+      }
+    }
+
+    void openContextMenu(
+      "cmd_native_tab_context_menu",
+      items,
+      { x: event.clientX, y: event.clientY },
+      (id) => actions[id]?.(),
+      {
+        signal: controller.signal,
+        ariaLabel: paneBrowserId ? "Browser pane actions" : "Pane actions",
+        testId: paneBrowserId ? "pane-browser-menu" : "pane-context-menu",
+        nativeYield: paneBrowserId ? "force" : "rect",
+      },
+    ).catch((err: unknown) => console.warn("Could not open pane context menu", err));
+  };
 
   React.useEffect(() => {
     return () => {
@@ -1889,6 +2005,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
     void Promise.resolve(onRestartPane(session.id)).then(
       () => setRestartError(null),
       (error: unknown) => {
+        // A pane without a process shows the failed start in its own status bar.
+        if (session.backendSessionId === null) return;
         // The pane keeps its original process: surface the failure here instead of closing it.
         // The restart path rejects with the structured { code, message, details } shape, which is
         // not an Error instance, so read the message through the shared parser rather than
@@ -1973,6 +2091,47 @@ const PaneLeafView = React.memo(function PaneLeafView({
     setChatBindingAttempt((attempt) => attempt + 1);
   };
 
+  const paneContextCallbacksRef = React.useRef({
+    onSplitPane,
+    onTogglePaneExpanded,
+    runRestart,
+    closePaneOrDetachBrowser,
+    session,
+  });
+  paneContextCallbacksRef.current = {
+    onSplitPane,
+    onTogglePaneExpanded,
+    runRestart,
+    closePaneOrDetachBrowser,
+    session,
+  };
+  const hasToggleExpanded = Boolean(onTogglePaneExpanded);
+  const hasRestartPane = Boolean(onRestartPane);
+  const terminalPaneContextActions = React.useMemo(
+    () => ({
+      onSplitRight: () => paneContextCallbacksRef.current.onSplitPane(tab.id, leafId, "horizontal"),
+      onSplitDown: () => paneContextCallbacksRef.current.onSplitPane(tab.id, leafId, "vertical"),
+      broadcastActive: broadcastSelected,
+      onToggleBroadcast: () => paneBroadcastStore.toggle(leafId),
+      isExpanded,
+      canExpand: hasToggleExpanded && !isOnlyLeaf,
+      onToggleExpanded: hasToggleExpanded
+        ? () => paneContextCallbacksRef.current.onTogglePaneExpanded?.(tab.id, leafId)
+        : undefined,
+      onRestartPane: hasRestartPane ? () => paneContextCallbacksRef.current.runRestart() : undefined,
+      restartBusy,
+      onCopyDebugInfo: () => {
+        const debugInfo = formatPaneDebugInfo(leafId, paneContextCallbacksRef.current.session);
+        void copyTextToClipboard(debugInfo).then((ok) => {
+          if (!ok) console.warn("Could not copy pane debug info to clipboard");
+        });
+      },
+      canClosePane: !isOnlyLeaf,
+      onClosePane: !isOnlyLeaf ? () => paneContextCallbacksRef.current.closePaneOrDetachBrowser() : undefined,
+    }),
+    [broadcastSelected, hasRestartPane, hasToggleExpanded, isExpanded, isOnlyLeaf, leafId, restartBusy, tab.id],
+  );
+
   return (
     <NativeTerminalVisibilityProvider visible={tabVisible && !hiddenByZoom} occluded={showsDropFeedback}>
     <div
@@ -1990,6 +2149,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
       data-tab-id={tab.id}
       data-dnd-type="pane-leaf"
       onPointerDown={(event) => {
+        if (event.button !== 0) return;
         // React portals bubble through this pane without belonging to its DOM surface.
         if (!event.currentTarget.contains(event.target as Node)) return;
         if (isInteractiveTarget(event.target as HTMLElement | null)) return;
@@ -2073,6 +2233,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
         data-testid="pane-toolbar"
         data-dnd-type="pane"
         onPointerDown={(event) => {
+          if (event.button !== 0) return;
           if (isInteractiveTarget(event.target as HTMLElement | null)) return;
           handleFocusedByPointerRef.current = true;
           focusPaneInput();
@@ -2088,6 +2249,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
           if (isInteractiveTarget(event.target as HTMLElement | null)) return;
           focusPaneInput();
         }}
+        onContextMenu={(event) => openPaneContextMenu(event, false)}
         onMouseEnter={() => setIsHoveredTop(true)}
         onMouseLeave={() => setIsHoveredTop(false)}
         onFocusCapture={() => setIsFocusedWithin(true)}
@@ -2216,7 +2378,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
           >
             <Rows2 className="size-3" />
           </IconButton>
-          {onSplitWithBrowser ? (
+          {advancedFeatures && onSplitWithBrowser ? (
             <IconButton
               label="Split pane right with browser"
               data-testid="pane-split-browser"
@@ -2275,7 +2437,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
               }}
               onContextMenu={(event) => {
                 if (!paneBrowserId) return;
-                openBrowserMenu(event);
+                openPaneContextMenu(event, true);
               }}
             >
               <X className="size-3" />
@@ -2284,64 +2446,11 @@ const PaneLeafView = React.memo(function PaneLeafView({
         </div>
       </div>
 
-      {browserMenu ? (
-        // The menu is drawn over this leaf's native browser surface. `role="dialog"` is what
-        // nativeTerminalVisibility treats as input-owning, so the host yields (hides) the native
-        // surface underneath on Windows/Linux while the menu is open; force-yield keeps that true
-        // even if an ancestor is later marked hidden.
-        <div
-          data-testid="pane-browser-menu"
-          role="dialog"
-          aria-label="Browser pane actions"
-          data-native-terminal-force-yield="true"
-          className="absolute z-40 min-w-[200px] rounded-md border border-border bg-popover py-1 text-[11px] text-popover-foreground shadow-md"
-          style={{ left: browserMenu.x, top: Math.max(browserMenu.y, 24) }}
-          onPointerDown={(event) => event.stopPropagation()}
-          onContextMenu={(event) => event.preventDefault()}
-        >
-          <div role="menu">
-            <button
-              type="button"
-              role="menuitem"
-              className="flex w-full items-center px-2 py-1 text-left hover:bg-accent/60"
-              onClick={() => {
-                setBrowserMenu(null);
-                onOpenBrowserFullscreen?.(browserMenu.browserId);
-              }}
-            >
-              Open in Browser fullscreen
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="flex w-full items-center px-2 py-1 text-left hover:bg-accent/60"
-              onClick={() => {
-                setBrowserMenu(null);
-                onDetachBrowserPane?.(browserMenu.browserId, tab.id, leafId);
-              }}
-            >
-              Detach from split
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="flex w-full items-center px-2 py-1 text-left text-destructive hover:bg-accent/60"
-              onClick={() => {
-                setBrowserMenu(null);
-                onCloseBrowserSession?.(browserMenu.browserId);
-              }}
-            >
-              Close browser session
-            </button>
-          </div>
-        </div>
-      ) : null}
-
       {restartError ? (
         <div
           data-testid="pane-restart-error"
           role="alert"
-          className="absolute inset-x-0 top-5 z-30 flex items-center gap-2 border-b border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive"
+          className="absolute inset-x-0 top-5 z-30 flex items-center gap-2 border-b border-destructive/40 bg-card px-2 py-1 text-[11px] text-destructive"
         >
           <span className="min-w-0 flex-1 truncate">{restartError}</span>
           <button type="button" className="rounded px-1.5 py-0.5 underline hover:bg-destructive/20" onClick={() => { setRestartError(null); runRestart(); }}>
@@ -2387,6 +2496,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         continuationModes={continuation?.availableModes}
                         onContinueInNewPane={continueInNewPane}
                         continuationHeld={continuationHeld}
+                        paneContextActions={terminalPaneContextActions}
                       />
                     </NativeTerminalVisibilityProvider>
                   </div>
@@ -2496,6 +2606,14 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   label={tab.label}
                   visible={tabVisible && !hiddenByZoom}
                   occluded={showsDropFeedback}
+                />
+              );
+            case "remoteBrowser":
+              return (
+                <RemoteBrowserPane
+                  hostId={content.hostId}
+                  browserId={content.browserId}
+                  visible={tabVisible && !hiddenByZoom}
                 />
               );
             case "dag": {

@@ -657,6 +657,8 @@ pub struct PtySession {
     vault_principal: Option<String>,
     vault_capability: Option<String>,
     vault_revoked: AtomicBool,
+    /// Another daemon serves this session's process now, so its end here is no exit.
+    relinquished: AtomicBool,
     reader_finished: Arc<AtomicBool>,
     /// Signalled once right after `reader_finished` is set, so the lifecycle watcher wakes
     /// immediately instead of on its next poll.
@@ -1073,6 +1075,7 @@ impl PtySession {
             vault_principal: config.vault_principal,
             vault_capability: config.vault_capability,
             vault_revoked: AtomicBool::new(false),
+            relinquished: AtomicBool::new(false),
             reader_finished,
             reader_finished_notify,
             reader_stop_requested,
@@ -1629,6 +1632,22 @@ impl PtySession {
 
     pub fn vault_capability(&self) -> Option<&str> {
         self.vault_capability.as_deref()
+    }
+
+    pub(crate) fn mark_relinquished(&self) {
+        self.relinquished.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_relinquished(&self) -> bool {
+        self.relinquished.load(Ordering::Acquire)
+    }
+
+    /// Whether a predecessor daemon spawned this session's process and handed it over.
+    pub(crate) fn is_adopted(&self) -> bool {
+        #[cfg(unix)]
+        return matches!(*self.child.lock(), Some(ProcessHandle::Adopted(_)));
+        #[cfg(not(unix))]
+        false
     }
 
     /// Claims this session's one revocation. Natural exit and explicit close can race, but only
@@ -2727,6 +2746,7 @@ impl PtySession {
                 vault_principal: adopted_vault_principal,
                 vault_capability: None,
                 vault_revoked: adopted_vault_revoked,
+                relinquished: AtomicBool::new(false),
                 reader_finished,
                 reader_finished_notify,
                 reader_stop_requested,

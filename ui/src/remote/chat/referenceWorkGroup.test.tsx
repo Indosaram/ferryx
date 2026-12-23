@@ -1,9 +1,11 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { ChatDensityProvider } from "./ChatDensityContext";
 import { ReferencePartList } from "./MobileChatComponents";
 import { MobileChatMessage } from "./MobileChatMessage";
 import {
+  latestReferenceTokenUsage,
   referencePartKey,
   referenceWorkGroupKey,
   type ReferenceWorkMember,
@@ -335,6 +337,66 @@ describe("rev2 reference page", () => {
     expect(screen.getByText("Here is the answer.")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("work-row"));
     expect(screen.getByTestId("reference-tool-output")).toHaveTextContent("file body");
+  });
+});
+
+describe("desktop flat work log and token summary", () => {
+  it("renders a flat indented work log on desktop and keeps bordered cards and 44px rows on mobile", () => {
+    const parts: ReferencePart[] = [
+      tool({ id: "tool-1", status: "completed" }),
+      { kind: "taskResult", id: "tasks-1", tasks: [task({ id: "task-1", status: "completed" })] },
+    ];
+
+    render(
+      <ChatDensityProvider value="desktop">
+        <ReferencePartList parts={parts} />
+      </ChatDensityProvider>,
+    );
+
+    const toggle = screen.getByTestId("reference-work-group-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveClass("min-h-6", "text-sm", "leading-relaxed");
+    expect(screen.getByTestId("reference-work-group-body")).toHaveClass("pl-4", "gap-0.5");
+    fireEvent.click(toggle);
+    const taskDetails = screen.getByTestId("reference-task-result");
+    expect(taskDetails).not.toHaveClass("border");
+    expect(taskDetails).not.toHaveClass("bg-chat-surface");
+    cleanup();
+
+    render(<ReferencePartList parts={parts} />);
+    const mobileToggle = screen.getByTestId("reference-work-group-toggle");
+    expect(mobileToggle).toHaveClass("min-h-11", "text-sm");
+    expect(screen.getByTestId("reference-work-group-body")).toHaveClass("gap-1");
+    expect(screen.getByTestId("reference-work-group-body")).not.toHaveClass("pl-4");
+    fireEvent.click(mobileToggle);
+    expect(screen.getByTestId("reference-task-result")).toHaveClass("border", "bg-chat-surface");
+  });
+
+  it("summarizes recorded token usage without guessing a context window", () => {
+    expect(
+      latestReferenceTokenUsage([
+        { referenceMeta: { provider: "claude", model: "opus", usage: { inputTokens: 0, outputTokens: 0 } } },
+        { referenceMeta: { provider: "claude", model: "opus" } },
+      ]),
+    ).toBeNull();
+
+    expect(
+      latestReferenceTokenUsage([
+        { referenceMeta: { provider: "claude", model: "opus", usage: { inputTokens: 500, outputTokens: 100 } } },
+        {
+          referenceMeta: {
+            provider: "claude",
+            model: "opus",
+            usage: { inputTokens: 1000, outputTokens: 250, cacheReadTokens: 2000 },
+          },
+        },
+        { referenceMeta: null },
+      ]),
+    ).toEqual({
+      totalTokens: 3250,
+      compactLabel: "3.3k tok",
+      detailLabel: "opus · 1000 in · 250 out · 2000 cache read",
+    });
   });
 });
 

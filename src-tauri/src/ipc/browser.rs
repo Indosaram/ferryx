@@ -6,14 +6,14 @@ use crate::browser::{
     BrowserDialogEntry, BrowserDialogHandleRequest, BrowserDialogPolicyRequest,
     BrowserDownloadRequest, BrowserDownloadRequestedPayload, BrowserElementPickedPayload,
     BrowserError, BrowserFindResult, BrowserGuestAction, BrowserLinkClickedPayload, BrowserManager,
-    BrowserMediaControlResult, BrowserOpenRequestedPayload, BrowserProfileId,
-    BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
+    BrowserMediaControlResult, BrowserOpenRequestedPayload, BrowserPageFocusedPayload,
+    BrowserProfileId, BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
     BrowserStateChangedPayload, CreateBrowserRequest, ImportBrowserCookiesRequest,
     ImportBrowserCookiesResult, ImportInstalledBrowserCookiesRequest,
     ImportInstalledBrowserCookiesResult, InstalledCookieImportBlock, LogicalRect,
     MediaControlAction, SnapshotOptions, BROWSER_CLEAR_FIND_SCRIPT,
     BROWSER_DOWNLOAD_REQUESTED_EVENT, BROWSER_ELEMENT_PICKED_EVENT, BROWSER_LINK_CLICKED_EVENT,
-    BROWSER_OPEN_REQUESTED_EVENT, BROWSER_SHORTCUT_REQUESTED_EVENT,
+    BROWSER_OPEN_REQUESTED_EVENT, BROWSER_PAGE_FOCUSED_EVENT, BROWSER_SHORTCUT_REQUESTED_EVENT,
 };
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use base64::Engine;
@@ -1266,10 +1266,19 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
                 Err(_) => tauri::WebviewUrl::App("about:blank".into()),
             };
 
+            let focused_on_create = focus_new_webview(host_minimized);
+            if focused_on_create {
+                new_window_manager.begin_programmatic_page_focus_for(
+                    Some(window_clone.label()),
+                    &new_window_browser_id,
+                    std::time::Duration::from_millis(500),
+                    false,
+                );
+            }
             let builder = tauri::WebviewBuilder::new(label, parsed_url)
                 // OS file drops go to the page (drop zones, <input type=file>), not to Tauri's DragDrop event.
                 .disable_drag_drop_handler()
-                .focused(focus_new_webview(host_minimized))
+                .focused(focused_on_create)
                 .user_agent(crate::browser::default_desktop_user_agent())
                 .incognito(incognito)
                 .devtools(true)
@@ -1817,6 +1826,14 @@ async fn open_cef_tab<R: tauri::Runtime>(
     let session_sequence = Some(state.session_sequence);
     let request = cef_engine::OpenRequest::default();
     let open_request = request.clone();
+    if visible {
+        manager.begin_programmatic_page_focus_for(
+            Some(host_window.label()),
+            &browser_id,
+            std::time::Duration::from_millis(500),
+            false,
+        );
+    }
     let open = crate::ipc::run_blocking(move || {
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
@@ -2313,6 +2330,57 @@ fn cef_event_sink<R: tauri::Runtime>(
                 );
                 return;
             }
+            Event::OsrContextMenu {
+                tab,
+                request_id,
+                x,
+                y,
+                payload_json,
+            } => {
+                let parsed = serde_json::from_str::<serde_json::Value>(&payload_json)
+                    .ok()
+                    .and_then(|value| match value {
+                        serde_json::Value::Array(items)
+                            if !items.is_empty() && items.len() <= 256 =>
+                        {
+                            Some(serde_json::Value::Array(items))
+                        }
+                        _ => None,
+                    });
+                let Some(items) = parsed else {
+                    tracing::warn!(%tab, request_id, "dropping malformed or empty OSR context menu payload");
+                    let _ = cef_engine::offscreen_input(
+                        ferryx_browser_engine_protocol::Command::OsrContextMenuSelect {
+                            tab,
+                            request_id,
+                            command_id: None,
+                        },
+                    );
+                    return;
+                };
+                if app
+                    .emit(
+                        crate::ipc::browser_osr::BROWSER_OSR_CONTEXT_MENU_EVENT,
+                        serde_json::json!({
+                            "browserId": tab,
+                            "requestId": request_id,
+                            "x": x,
+                            "y": y,
+                            "items": items,
+                        }),
+                    )
+                    .is_err()
+                {
+                    let _ = cef_engine::offscreen_input(
+                        ferryx_browser_engine_protocol::Command::OsrContextMenuSelect {
+                            tab,
+                            request_id,
+                            command_id: None,
+                        },
+                    );
+                }
+                return;
+            }
             Event::FormSubmitted { tab, payload } => {
                 crate::ipc::browser_vault::handle_form_submitted(&app, &manager, &tab, &payload);
                 return;
@@ -2335,6 +2403,10 @@ fn cef_event_sink<R: tauri::Runtime>(
                     }
                     None => {}
                 }
+                return;
+            }
+            Event::Focused { tab } => {
+                note_user_page_focused(&app, &manager, None, &tab);
                 return;
             }
             // Cmd+Q or the Quit item of a macOS engine, an application of its own (F3 todo 36):
@@ -3428,6 +3500,56 @@ mod trusted_dispatch_tests {
         );
     }
 
+    #[test]
+    fn a_browser_page_focus_reaches_only_the_owning_window_and_skips_programmatic() {
+        let app = tauri::test::mock_builder()
+            .manage(crate::window_registry::WindowRegistry::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = |label: &str| {
+            let built = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+            let win = built.as_ref().window();
+            let (sender, received) = std::sync::mpsc::channel::<String>();
+            let sender = StdMutex::new(sender);
+            win.listen(BROWSER_PAGE_FOCUSED_EVENT, move |event| {
+                let _ = sender.lock().unwrap().send(event.payload().to_string());
+            });
+            (built, received)
+        };
+        let (_main, main_focuses) = window("main");
+        let (_second, second_focuses) = window("ws-second");
+        let manager = Arc::new(BrowserManager::new());
+        session(&manager, "pane-a", TrustedBridgeKind::Isolated);
+        session(&manager, "pane-b", TrustedBridgeKind::Isolated);
+        crate::window_registry::record_owner(app.handle(), "pane-a", "ws-second");
+        crate::window_registry::record_owner(app.handle(), "pane-b", "ws-second");
+
+        note_user_page_focused(app.handle(), &manager, None, "pane-b");
+        let payload = second_focuses
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("owning window gets browser_page_focused");
+        assert_eq!(
+            serde_json::from_str::<BrowserPageFocusedPayload>(&payload).unwrap(),
+            BrowserPageFocusedPayload {
+                browser_id: "pane-b".into(),
+            }
+        );
+        assert!(
+            main_focuses.try_recv().is_err(),
+            "unrelated window must not get browser_page_focused"
+        );
+
+        // Repeat focus on the same pane does not spam, and programmatic focus does not bounce.
+        note_user_page_focused(app.handle(), &manager, Some("ws-second"), "pane-b");
+        assert!(second_focuses.try_recv().is_err());
+
+        manager.begin_programmatic_page_focus(Some("ws-second"), "pane-a", false);
+        note_user_page_focused(app.handle(), &manager, Some("ws-second"), "pane-a");
+        assert!(second_focuses.try_recv().is_err());
+    }
+
     /// F_links r6 D3: a system-webview opener tab has no recorded owner unless its creation
     /// records one, so its open requests must follow the window hosting its webview, not fall
     /// back to the primary window.
@@ -4432,6 +4554,14 @@ pub fn set_browser_session_visible<R: tauri::Runtime>(
     browser_id: &str,
     visible: bool,
 ) -> Result<(), IpcError> {
+    if visible {
+        manager.begin_programmatic_page_focus_for(
+            opener_window_label(app, browser_id).as_deref(),
+            browser_id,
+            std::time::Duration::from_millis(150),
+            false,
+        );
+    }
     manager.set_visible(browser_id, visible)?;
     // A remote viewer's producer parks while the page is hidden; wake it now instead of at its
     // slow re-check, so frames resume the moment the desktop shows the page.
@@ -4483,7 +4613,7 @@ pub async fn cmd_browser_set_visible<R: tauri::Runtime>(
 }
 
 /// `#rrggbb` (the app theme's CSS background) as an opaque tauri colour.
-fn parse_hex_color(css: &str) -> Option<tauri::window::Color> {
+pub(crate) fn parse_hex_color(css: &str) -> Option<tauri::window::Color> {
     let hex = css.trim().strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -4730,12 +4860,15 @@ pub fn focus_browser_session<R: tauri::Runtime>(
     // address bar. Its window is not shown from here: its pane shows it only while no Ferryx
     // modal, overlay or drag masks it, and a window forced visible would paint over those. The
     // engine keeps a focus for a hidden window until the pane shows it.
+    let window_label = opener_window_label(app, browser_id);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::is_cef_tab(browser_id) {
         present_browser_session_window(app, manager, browser_id)?;
+        manager.begin_programmatic_page_focus(window_label.as_deref(), browser_id, true);
         crate::browser::cef_engine::focus(browser_id, address)?;
         return Ok(());
     }
+    manager.begin_programmatic_page_focus(window_label.as_deref(), browser_id, true);
     set_browser_session_visible(app, manager, browser_id, true)?;
     present_browser_session_window(app, manager, browser_id)?;
     let state = manager.get_state(browser_id)?;
@@ -4746,6 +4879,29 @@ pub fn focus_browser_session<R: tauri::Runtime>(
         BrowserError::Internal(format!("failed to focus browser webview: {error}"))
     })?;
     Ok(())
+}
+
+/// Selects the tab that owns `browser_id` in the app window.
+///
+/// Which page view is on screen is the GUI's call: it shows this tab and hides the one it was
+/// showing in one handoff. Revealing the tab here as well left both on screen whenever the GUI
+/// drew the tab somewhere else (or could not draw it at all).
+pub fn switch_to_browser_tab<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<(), IpcError> {
+    present_browser_session_window(app, manager, browser_id)?;
+    app.emit(
+        "browser_tab_switch",
+        serde_json::json!({ "browserId": browser_id }),
+    )
+    .map_err(|error| {
+        IpcError::new(
+            IpcErrorCode::BrowserHostUnavailable,
+            format!("failed to ask the GUI to activate the tab: {error}"),
+        )
+    })
 }
 
 /// Raises the app window that hosts `browser_id` and makes it the CLI's most recent tab, without
@@ -6712,7 +6868,6 @@ pub async fn cmd_browser_engine_remove<R: tauri::Runtime>(
     use crate::browser::engine_install;
     let data_dir = engine_data_dir(&app)?;
     crate::ipc::run_blocking(move || {
-        let _guard = engine_install::InstallGuard::acquire().map_err(engine_install_error)?;
         engine_install::remove_all(&data_dir).map_err(engine_install_error)?;
         Ok(engine_install::status(&data_dir, ENGINE_EXECUTABLE))
     })
@@ -7065,6 +7220,36 @@ fn emit_to_opener_window<R: tauri::Runtime, S: serde::Serialize + Clone>(
     };
     if let Err(error) = sent {
         tracing::warn!(%error, opener = %opener_browser_id, event, "could not send a browser open request");
+    }
+}
+
+/// Emits `browser_page_focused` to the app window owning `browser_id` when native focus
+/// enters that page due to user interaction (change-only, programmatic-focus suppressed).
+pub(crate) fn note_user_page_focused<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    window_label: Option<&str>,
+    browser_id: &str,
+) {
+    if manager.get_state(browser_id).is_err() {
+        return;
+    }
+    let resolved_label = window_label
+        .filter(|label| crate::window_registry::is_app_window_label(label))
+        .map(str::to_string)
+        .or_else(|| opener_window_label(app, browser_id));
+    if !manager.record_user_page_focus(resolved_label.as_deref(), browser_id) {
+        return;
+    }
+    let payload = BrowserPageFocusedPayload {
+        browser_id: browser_id.to_string(),
+    };
+    let sent = match resolved_label.as_deref() {
+        Some(label) => app.emit_to(label, BROWSER_PAGE_FOCUSED_EVENT, payload),
+        None => app.emit(BROWSER_PAGE_FOCUSED_EVENT, payload),
+    };
+    if let Err(error) = sent {
+        tracing::warn!(%error, browser_id = %browser_id, "could not emit browser_page_focused");
     }
 }
 
@@ -9072,6 +9257,35 @@ pub async fn cmd_browser_capture_thumbnail<R: tauri::Runtime>(
     encode_browser_thumbnail(&snapshot.bytes)
 }
 
+/// A page-sized still the pane shows while an app overlay hides the native page. The image only
+/// ever lives in the returned data URL: a private tab must not leave a copy on disk.
+#[tauri::command]
+pub async fn cmd_browser_capture_still<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+    width: u32,
+    height: u32,
+) -> Result<String, IpcError> {
+    let snapshot = crate::browser::agent::page::capture(
+        &app,
+        manager.inner(),
+        &browser_id,
+        SnapshotOptions::jpeg(80).with_bounds(width, height),
+    )
+    .await?;
+    // An engine tab picks its own format, so the type comes from the snapshot, not the request.
+    use crate::browser::snapshot_source::SnapshotFormat;
+    let mime = match snapshot.format {
+        SnapshotFormat::Png => "image/png",
+        SnapshotFormat::Jpeg { .. } => "image/jpeg",
+    };
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&snapshot.bytes)
+    ))
+}
+
 #[cfg(test)]
 mod thumbnail_tests {
     #[test]
@@ -9875,6 +10089,7 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
         >,
     > {
         Box::pin(async move {
+            use crate::browser::agent::page;
             use crate::remote::browser_backend::{BrowserCommandResult, RemoteBrowserError};
 
             // Only a driver (a lease holder) is an agent at work: a remote viewer's reads leave
@@ -9935,12 +10150,9 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                     })
                 }
                 "show" => {
-                    // The phone's "Show on computer" for a page the desktop is not showing (its
-                    // viewer is parked while hidden): the `browser focus` CLI step without moving
-                    // keyboard focus into the page.
-                    set_browser_session_visible(&self.app, &self.manager, &ctx.browser_id, true)
-                        .map_err(ipc_to_remote)?;
-                    present_browser_session_window(&self.app, &self.manager, &ctx.browser_id)
+                    // A viewer's "Show on computer" for a page the desktop is not showing (the
+                    // viewer is parked while it is hidden).
+                    switch_to_browser_tab(&self.app, &self.manager, &ctx.browser_id)
                         .map_err(ipc_to_remote)?;
                     Ok(BrowserCommandResult {
                         success: true,
@@ -10036,17 +10248,9 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         RemoteBrowserError::InvalidRequest("click requires params".into())
                     })?;
                     let script = remote_click_script(&self.manager, &ctx.browser_id, p)?;
-                    let state = self
-                        .manager
-                        .get_state(&ctx.browser_id)
-                        .map_err(|_| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&state.webview_label)
-                        .ok_or_else(|| RemoteBrowserError::NotFound(state.webview_label.clone()))?;
-                    let res_str = eval_webview(webview, script)
+                    let res_str = page::eval(&self.app, &self.manager, &ctx.browser_id, script)
                         .await
-                        .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
+                        .map_err(|e| ipc_to_remote(e.into()))?;
                     crate::browser::remote_input::decode_point_click_result(&res_str)
                         .map_err(point_click_decode_error_to_remote)?;
                     Ok(BrowserCommandResult {
@@ -10055,22 +10259,14 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                     })
                 }
                 "fill" => {
-                    let state = self
-                        .manager
-                        .get_state(&ctx.browser_id)
-                        .map_err(|_| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&state.webview_label)
-                        .ok_or_else(|| RemoteBrowserError::NotFound(state.webview_label.clone()))?;
                     let p = ctx.params.as_ref().ok_or_else(|| {
                         RemoteBrowserError::InvalidRequest("fill requires params".into())
                     })?;
 
                     let script = build_fill_script(Some(&self.manager), &ctx.browser_id, p)?;
-                    let res_str = eval_webview(webview, script)
+                    let res_str = page::eval(&self.app, &self.manager, &ctx.browser_id, script)
                         .await
-                        .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
+                        .map_err(|e| ipc_to_remote(e.into()))?;
                     crate::browser::remote_input::decode_action_result(&res_str)
                         .map_err(fill_decode_error_to_remote)?;
                     Ok(BrowserCommandResult {
@@ -10078,24 +10274,18 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         value: Some(serde_json::json!({ "filled": true })),
                     })
                 }
-                "keypress" => {
+                "keypress" | "scroll" | "insertText" => {
                     let p = ctx.params.as_ref().ok_or_else(|| {
-                        RemoteBrowserError::InvalidRequest("keypress requires params".into())
+                        RemoteBrowserError::InvalidRequest(format!(
+                            "{} requires params",
+                            ctx.command
+                        ))
                     })?;
-                    let key = p.get("key").and_then(|v| v.as_str()).unwrap_or("");
-                    let script = remote_keypress_script(key)
+                    let script = crate::browser::remote_input::build_input_script(&ctx.command, p)
                         .map_err(|e| RemoteBrowserError::InvalidRequest(e.to_string()))?;
-                    let state = self
-                        .manager
-                        .get_state(&ctx.browser_id)
-                        .map_err(|_| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&state.webview_label)
-                        .ok_or_else(|| RemoteBrowserError::NotFound(state.webview_label.clone()))?;
-                    let _ = eval_webview(webview, script)
+                    let _ = page::eval(&self.app, &self.manager, &ctx.browser_id, script)
                         .await
-                        .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
+                        .map_err(|e| ipc_to_remote(e.into()))?;
                     Ok(BrowserCommandResult {
                         success: true,
                         value: Some(serde_json::json!({ "dispatched": true })),
@@ -10189,13 +10379,14 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         .manager
                         .get_state(&ctx.browser_id)
                         .map_err(|_| RemoteBrowserError::NotFound(ctx.browser_id.clone()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&state.webview_label)
-                        .ok_or_else(|| RemoteBrowserError::NotFound(state.webview_label.clone()))?;
-                    let result = eval_webview(webview, AUTOMATION_SNAPSHOT_SCRIPT.to_string())
-                        .await
-                        .map_err(|e| RemoteBrowserError::ExecutionFailed(e.to_string()))?;
+                    let result = page::eval(
+                        &self.app,
+                        &self.manager,
+                        &ctx.browser_id,
+                        AUTOMATION_SNAPSHOT_SCRIPT.to_string(),
+                    )
+                    .await
+                    .map_err(|e| ipc_to_remote(e.into()))?;
                     remote_snapshot_result(
                         &self.manager,
                         &ctx.browser_id,
@@ -10232,23 +10423,6 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
             }
         })
     }
-}
-
-/// Validates a remote page keypress against the page-key allowlist and builds the
-/// script that dispatches it to the focused element.
-pub(crate) fn remote_keypress_script(
-    key: &str,
-) -> Result<String, crate::browser::remote_input::RemoteInputError> {
-    let key = crate::browser::remote_input::validate_page_key(key)?;
-    let key_json = serde_json::to_string(&key).unwrap_or_default();
-    Ok(format!(
-        r#"(function() {{
-            const target = document.activeElement || document.body;
-            target.dispatchEvent(new KeyboardEvent("keydown", {{ key: {key_json}, bubbles: true }}));
-            target.dispatchEvent(new KeyboardEvent("keyup", {{ key: {key_json}, bubbles: true }}));
-            return JSON.stringify({{ ok: true }});
-        }})()"#
-    ))
 }
 
 /// The script a remote `click` runs in the page: a recorded reference (`snapshotId` and
@@ -11144,6 +11318,45 @@ mod r6_fill_tests {
         assert!(!after.loading);
     }
 
+    #[tokio::test]
+    async fn show_selects_the_tab_and_leaves_revealing_it_to_the_gui() {
+        use crate::remote::browser_backend::{BrowserCommandContext, BrowserCommandExecutor};
+        use tauri::Listener;
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+        let state = manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: Some("b-remote-show".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com/".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(false),
+            })
+            .unwrap();
+        let _webview = open_mock_webview(&app, &state.webview_label);
+        let (switched_tx, switched_rx) = std::sync::mpsc::channel();
+        app.listen("browser_tab_switch", move |event| {
+            let _ = switched_tx.send(event.payload().to_string());
+        });
+        GuiBrowserCommandExecutor::new(app.handle().clone(), Arc::clone(&manager))
+            .execute(BrowserCommandContext {
+                browser_id: state.browser_id.clone(),
+                command: "show".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("show the tab");
+        let payload: serde_json::Value =
+            serde_json::from_str(&switched_rx.try_recv().expect("a tab switch request")).unwrap();
+        assert_eq!(payload["browserId"], "b-remote-show");
+        assert!(!manager.is_visible("b-remote-show").unwrap());
+    }
+
     /// r3 D: a generation mismatch is a stale generation, never Forbidden, so a client keeps its
     /// lease after a navigation; the command does not run.
     #[tokio::test]
@@ -11316,20 +11529,6 @@ mod r6_fill_tests {
             matches!(res, Err(RemoteBrowserError::InvalidRequest(_))),
             "remote keypress with a control character must be InvalidRequest, got {res:?}"
         );
-    }
-
-    #[test]
-    fn remote_keypress_dispatches_the_validated_trimmed_key() {
-        let script = remote_keypress_script(" a ").expect("padded single char is allowed");
-        assert!(
-            script.contains(r#"key: "a","#),
-            "must dispatch the trimmed key that was validated, got {script}"
-        );
-        assert!(
-            !script.contains(r#"" a ""#),
-            "raw padded key must not be dispatched"
-        );
-        assert!(remote_keypress_script("\u{1b}").is_err());
     }
 
     #[tokio::test]

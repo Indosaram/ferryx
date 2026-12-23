@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { RemoteTerminal } from "./RemoteTerminal";
 
@@ -613,6 +613,30 @@ describe("mobile terminal input lifecycle", () => {
       expect(onOpenFile).not.toHaveBeenCalled();
       expect(document.activeElement).toBe(sink());
     });
+
+    it("ignores non-primary, Ctrl+Click, and dragged mouse interactions on file paths, opening on a clean primary click", () => {
+      const onOpenFile = vi.fn();
+      render(<RemoteTerminal sessionId="a" token="token-a" onOpenFile={onOpenFile} />);
+      establishReady();
+      showLine("error at src/main.rs:42");
+
+      // Right-click, middle-click, and macOS Ctrl+Click must never open the file viewer.
+      fireEvent.pointerDown(grid(), { pointerId: 1, pointerType: "mouse", button: 2, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 1, pointerType: "mouse", button: 2, clientX: 125, clientY: 10 });
+      fireEvent.pointerDown(grid(), { pointerId: 2, pointerType: "mouse", button: 1, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 2, pointerType: "mouse", button: 1, clientX: 125, clientY: 10 });
+      fireEvent.pointerDown(grid(), { pointerId: 3, pointerType: "mouse", button: 0, ctrlKey: true, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 3, pointerType: "mouse", button: 0, ctrlKey: true, clientX: 125, clientY: 10 });
+      // Dragging across the path (> 8px) must not trigger a click open.
+      fireEvent.pointerDown(grid(), { pointerId: 4, pointerType: "mouse", button: 0, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 4, pointerType: "mouse", button: 0, clientX: 180, clientY: 10 });
+      expect(onOpenFile).not.toHaveBeenCalled();
+
+      // A clean primary click opens the file link.
+      fireEvent.pointerDown(grid(), { pointerId: 5, pointerType: "mouse", button: 0, clientX: 125, clientY: 10 });
+      fireEvent.pointerUp(grid(), { pointerId: 5, pointerType: "mouse", button: 0, clientX: 125, clientY: 10 });
+      expect(onOpenFile).toHaveBeenCalledWith("src/main.rs", 42);
+    });
   });
 
   describe("keep screen on", () => {
@@ -789,6 +813,42 @@ describe("mobile terminal input lifecycle", () => {
     expect(writeText).toHaveBeenCalledWith("error: boom\n$");
     expect(screen.getByTestId("remote-terminal-copy-screen")).toHaveTextContent("Copied");
     Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  it("portals terminal options into optionsContainer without a menu button or connected header row", () => {
+    const container = document.createElement("div");
+    container.dataset.testid = "hosted-options-container";
+    document.body.appendChild(container);
+    onTestFinished(() => {
+      container.remove();
+    });
+    const onOptionsClose = vi.fn();
+
+    render(
+      <RemoteTerminal
+        sessionId="a"
+        token="token-a"
+        showTitleBar={false}
+        optionsContainer={container}
+        onOptionsClose={onOptionsClose}
+      />,
+    );
+
+    expect(screen.queryByTestId("remote-terminal-menu-button")).toBeNull();
+    expect(screen.queryByTestId("remote-terminal-menu")).toBeNull();
+    expect(within(container).getByTestId("remote-terminal-copy-screen")).toBeInTheDocument();
+    expect(within(container).getByTestId("remote-terminal-reset-text-size")).toBeInTheDocument();
+    expect(within(container).getByTestId("remote-terminal-show-keyboard")).toBeInTheDocument();
+    expect(within(container).getByRole("switch", { name: /keep screen on/i })).toBeInTheDocument();
+
+    establishReady();
+    const status = screen.getByTestId("remote-terminal-connection-status");
+    expect(status.parentElement?.parentElement).toHaveClass("contents");
+    expect(status.parentElement?.parentElement).not.toHaveClass("border-b");
+
+    fireEvent.click(within(container).getByTestId("remote-terminal-show-keyboard"));
+    expect(onOptionsClose).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(sink());
   });
 
   it("never puts cols/rows in socket URL and never sends resize or remoteResize when followHostSize is true", () => {

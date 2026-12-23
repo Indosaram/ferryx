@@ -742,6 +742,74 @@ pub async fn native_input(
     }
 }
 
+/// One frame of the page for a remote viewer, in the format and within the bounds it asked for.
+async fn capture_frame(
+    browser_id: &str,
+    options: SnapshotOptions,
+) -> Result<BrowserSnapshot, IpcError> {
+    let SnapshotFormat::Jpeg { quality } = options.format else {
+        return Ok(capture(browser_id).await?);
+    };
+    if !on_screen(browser_id).await {
+        return Err(
+            BrowserError::AutomationUnsupported(super::limits::AutomationLimit::TabHidden).into(),
+        );
+    }
+    // PNG, because the page is transparent where it sets no background and JPEG turns that black.
+    let result = cef_engine::devtools(
+        browser_id,
+        "Page.captureScreenshot",
+        json!({ "format": "png", "fromSurface": true, "optimizeForSpeed": true }),
+        CAPTURE_TIMEOUT,
+    )
+    .await?;
+    let background = cef_engine::page_background();
+    crate::ipc::run_blocking(move || Ok(page_jpeg(&result, background, quality, options)?)).await
+}
+
+/// The captured page over `background`, within the viewer's bounds: a screen above 1x captures
+/// more pixels than those allow.
+fn page_jpeg(
+    result: &Value,
+    background: [u8; 3],
+    quality: u8,
+    options: SnapshotOptions,
+) -> Result<BrowserSnapshot, BrowserError> {
+    let failed =
+        |error: image::ImageError| BrowserError::AutomationFailed(format!("page frame: {error}"));
+    let (png, width, height) = cdp::screenshot_png(result)?;
+    let mut page =
+        image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(failed)?;
+    let max_width = options.max_width.unwrap_or(width);
+    let max_height = options.max_height.unwrap_or(height);
+    if width > max_width || height > max_height {
+        page = page.resize(max_width, max_height, image::imageops::FilterType::Triangle);
+    }
+    let page = page.into_rgba8();
+    let mut opaque = image::RgbImage::new(page.width(), page.height());
+    for (out, pixel) in opaque.pixels_mut().zip(page.pixels()) {
+        let alpha = u32::from(pixel[3]);
+        for channel in 0..3 {
+            let blended =
+                u32::from(pixel[channel]) * alpha + u32::from(background[channel]) * (255 - alpha);
+            out[channel] = (blended / 255) as u8;
+        }
+    }
+    let mut bytes = Vec::new();
+    opaque
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut bytes,
+            quality.max(1),
+        ))
+        .map_err(failed)?;
+    Ok(BrowserSnapshot::new(
+        bytes,
+        options.format,
+        opaque.width(),
+        opaque.height(),
+    ))
+}
+
 /// The shared snapshot trait for one engine tab, so screenshots to a file reuse the same
 /// writer as webview tabs. The label argument is ignored: the tab is fixed.
 pub struct EngineSnapshotSource<'a> {
@@ -749,16 +817,12 @@ pub struct EngineSnapshotSource<'a> {
 }
 
 impl BrowserSnapshotSource for EngineSnapshotSource<'_> {
-    fn supported_formats(&self) -> Vec<String> {
-        vec!["png".into()]
-    }
-
     fn capture_snapshot<'a>(
         &'a self,
         _webview_label: &'a str,
-        _options: SnapshotOptions,
+        options: SnapshotOptions,
     ) -> Pin<Box<dyn Future<Output = Result<BrowserSnapshot, IpcError>> + Send + 'a>> {
-        Box::pin(async move { Ok(capture(self.browser_id).await?) })
+        Box::pin(capture_frame(self.browser_id, options))
     }
 }
 
@@ -1493,6 +1557,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_viewer_frame_is_a_jpeg_within_its_bounds() {
+        use base64::Engine as _;
+        let mut page = Vec::new();
+        image::RgbaImage::new(800, 600)
+            .write_with_encoder(image::codecs::png::PngEncoder::new(&mut page))
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(&page);
+        let cdp = FakeCdp::start("capture-frame", move |_, params| {
+            assert_eq!(params["format"], "png");
+            Reply::Ok(json!({ "data": data }))
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, true));
+        let source = EngineSnapshotSource {
+            browser_id: &cdp.tab,
+        };
+        for (bounds, size) in [((800, 600), (800, 600)), ((400, 400), (400, 300))] {
+            let options = SnapshotOptions::jpeg(80).with_bounds(bounds.0, bounds.1);
+            let frame = source.capture_snapshot("", options).await.unwrap();
+            assert_eq!((frame.width, frame.height), size);
+            let decoded =
+                image::load_from_memory_with_format(&frame.bytes, image::ImageFormat::Jpeg)
+                    .unwrap();
+            assert_eq!((decoded.width(), decoded.height()), size);
+        }
+    }
+
+    #[test]
+    fn a_page_without_a_background_shows_the_tab_colour_not_black() {
+        use base64::Engine as _;
+        let mut page = image::RgbaImage::new(32, 16);
+        for (x, _, pixel) in page.enumerate_pixels_mut() {
+            if x >= 16 {
+                *pixel = image::Rgba([255, 255, 255, 255]);
+            }
+        }
+        let mut png = Vec::new();
+        page.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))
+            .unwrap();
+        let result = json!({ "data": base64::engine::general_purpose::STANDARD.encode(&png) });
+        let frame = page_jpeg(&result, [120, 120, 120], 100, SnapshotOptions::jpeg(100)).unwrap();
+        let decoded = image::load_from_memory(&frame.bytes).unwrap().into_rgb8();
+        assert!(decoded.get_pixel(2, 8)[0].abs_diff(120) < 4);
+        assert!(decoded.get_pixel(29, 8)[0] > 250);
+    }
+
+    #[tokio::test]
     async fn capture_reads_a_png_screenshot_through_the_snapshot_trait() {
         use base64::Engine as _;
         let data = base64::engine::general_purpose::STANDARD.encode(png(800, 600));
@@ -1509,7 +1619,6 @@ mod tests {
         let source = EngineSnapshotSource {
             browser_id: &cdp.tab,
         };
-        assert_eq!(source.supported_formats(), ["png"]);
         let snapshot = source
             .capture_snapshot("ignored-label", SnapshotOptions::png())
             .await

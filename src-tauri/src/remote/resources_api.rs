@@ -88,7 +88,8 @@ fn probes(state: &RemoteGatewayState) -> Vec<SessionProbe> {
         .collect()
 }
 
-/// Remote endpoints never expose absolute paths: only the worktree directory name leaves.
+/// Remote endpoints never expose absolute paths: only the worktree directory name and
+/// sanitized process basenames leave.
 pub(crate) fn redact_paths(mut snapshot: HostResourceSnapshot) -> HostResourceSnapshot {
     for session in &mut snapshot.sessions {
         session.worktree_path = session.worktree_path.take().and_then(|path| {
@@ -96,7 +97,20 @@ pub(crate) fn redact_paths(mut snapshot: HostResourceSnapshot) -> HostResourceSn
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         });
+        session.process_name = session
+            .process_name
+            .take()
+            .map(|name| crate::daemon::resource_usage::sanitize_process_name(&name))
+            .filter(|name| !name.is_empty());
+        for proc in &mut session.processes {
+            proc.name = crate::daemon::resource_usage::sanitize_process_name(&proc.name);
+        }
+        session.processes.retain(|proc| !proc.name.is_empty());
     }
+    for proc in &mut snapshot.top_processes {
+        proc.name = crate::daemon::resource_usage::sanitize_process_name(&proc.name);
+    }
+    snapshot.top_processes.retain(|proc| !proc.name.is_empty());
     snapshot
 }
 
@@ -132,19 +146,38 @@ mod tests {
                     cpu_percent: None,
                     resident_bytes: None,
                     process_count: None,
+                    process_name: None,
+                    processes: Vec::new(),
                 })
                 .collect(),
+            top_processes: Vec::new(),
+            host_addresses: Vec::new(),
+            host_name: None,
             unavailable: vec![],
         }
     }
 
     #[test]
     fn redact_paths_keeps_only_the_worktree_directory_name() {
-        let redacted = redact_paths(snapshot(&[
+        let mut raw = snapshot(&[
             Some("/home/me/code/app/.ferryx-worktrees/ws/fix-login"),
             Some("/home/me/code/app"),
             None,
-        ]));
+        ]);
+        raw.sessions[0].process_name = Some("/usr/local/bin/rustc".into());
+        raw.sessions[0].processes = vec![crate::daemon::resource_usage::ProcessResourceUsage {
+            pid: 10,
+            name: "/opt/bin/cargo".into(),
+            cpu_percent: Some(5.0),
+            resident_bytes: Some(1024),
+        }];
+        raw.top_processes = vec![crate::daemon::resource_usage::ProcessResourceUsage {
+            pid: 20,
+            name: "C:\\Program Files\\Tool\\worker.exe".into(),
+            cpu_percent: None,
+            resident_bytes: Some(2048),
+        }];
+        let redacted = redact_paths(raw);
         let paths: Vec<_> = redacted
             .sessions
             .iter()
@@ -156,6 +189,9 @@ mod tests {
             .iter()
             .filter_map(|session| session.worktree_path.as_deref())
             .all(|path| !path.contains('/')));
+        assert_eq!(redacted.sessions[0].process_name.as_deref(), Some("rustc"));
+        assert_eq!(redacted.sessions[0].processes[0].name, "cargo");
+        assert_eq!(redacted.top_processes[0].name, "worker.exe");
     }
 
     #[test]

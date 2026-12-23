@@ -345,39 +345,11 @@ chmod +x "$HOME/bin/fx-run"
 #    every 2 hours (see scripts/ferryx-disk-janitor.sh for the exact rules). It is copied, not
 #    linked, so whatever branch the canonical clone is on later does not change it.
 JANITOR_SRC="$CANONICAL/scripts/ferryx-disk-janitor.sh"
-if [ -f "$JANITOR_SRC" ]; then
+JANITOR_INSTALLER="$CANONICAL/scripts/lib/install-disk-janitor.sh"
+if [ -f "$JANITOR_SRC" ] && [ -f "$JANITOR_INSTALLER" ]; then
   log "installing the disk janitor timer"
-  install -m 755 "$JANITOR_SRC" "$HOME/bin/ferryx-disk-janitor.sh"
-  unit_dir="$HOME/.config/systemd/user"
-  mkdir -p "$unit_dir"
-  cat > "$unit_dir/ferryx-disk-janitor.service" <<UNIT
-[Unit]
-Description=Ferryx build host disk janitor
-
-[Service]
-Type=oneshot
-Nice=19
-IOSchedulingClass=idle
-Environment=FERRYX_CANONICAL_ROOT=$CANONICAL
-Environment=FERRYX_WORKTREE_ROOT=$WORKTREE_ROOT
-Environment=FERRYX_TARGET_DIR=$TARGET_DIR
-ExecStart=%h/bin/ferryx-disk-janitor.sh
-UNIT
-  cat > "$unit_dir/ferryx-disk-janitor.timer" <<'UNIT'
-[Unit]
-Description=Run the Ferryx disk janitor every 2 hours
-
-[Timer]
-OnBootSec=15min
-OnUnitActiveSec=2h
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-UNIT
-  systemctl --user daemon-reload &&
-    systemctl --user enable --now ferryx-disk-janitor.timer >/dev/null ||
-    log "could not enable ferryx-disk-janitor.timer; the disk will fill without it"
+  sh "$JANITOR_INSTALLER" "$JANITOR_SRC" "$CANONICAL" "$WORKTREE_ROOT" "$TARGET_DIR" ||
+    log "could not install ferryx-disk-janitor.timer; the disk will fill without it"
 else
   log "no $JANITOR_SRC in the canonical clone yet: disk janitor not installed"
 fi

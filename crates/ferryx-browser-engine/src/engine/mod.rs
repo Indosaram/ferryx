@@ -90,7 +90,38 @@ pub fn run(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut u8) 
     // Off screen (`--ferryx-osr`): a native Wayland Ferryx window, or a headless engine with no
     // Ferryx window at all (any OS), paints its tabs into shared memory.
     let windowless = osr::configure(cmd_line);
+    #[cfg(target_os = "macos")]
+    let (main_bundle_path, framework_dir_path) = {
+        let has_main = cmd_line.has_switch(Some(&CefString::from("main-bundle-path"))) == 1;
+        let has_framework = cmd_line.has_switch(Some(&CefString::from("framework-dir-path"))) == 1;
+        let resolved = std::env::current_exe()
+            .ok()
+            .and_then(|exe| macos_bundle_paths(&exe));
+        let main = if !has_main {
+            resolved
+                .as_ref()
+                .and_then(|(bundle, _)| bundle.to_str())
+                .map(CefString::from)
+                .unwrap_or_default()
+        } else {
+            CefString::default()
+        };
+        let framework = if !has_framework {
+            resolved
+                .as_ref()
+                .and_then(|(_, fw)| fw.to_str())
+                .map(CefString::from)
+                .unwrap_or_default()
+        } else {
+            CefString::default()
+        };
+        (main, framework)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (main_bundle_path, framework_dir_path) = (CefString::default(), CefString::default());
     let settings = Settings {
+        framework_dir_path,
+        main_bundle_path,
         windowless_rendering_enabled: windowless as _,
         no_sandbox: (!sandboxed) as _,
         persist_session_cookies: 1,
@@ -533,6 +564,7 @@ fn close(tab: &str) {
     // Ferryx closed the tab: requests it held are denied (dropped) and their prompts go.
     permissions::forget_tab(tab);
     challenges::forget_tab(tab);
+    osr::forget_tab(tab);
     PENDING_FOCUS.with_borrow_mut(|pending| pending.remove(tab));
     FOCUS_ON_SHOW.with_borrow_mut(|pending| pending.remove(tab));
     if let Some(pane) = TABS.with_borrow_mut(|tabs| tabs.remove(tab))
@@ -873,6 +905,11 @@ fn execute(command: Command) {
         Command::Accelerators { chords } => {
             ACCELERATORS.set(chords.into_iter().collect());
         }
+        Command::OsrContextMenuSelect {
+            tab,
+            request_id,
+            command_id,
+        } => osr::select_context_menu(&tab, request_id, command_id),
     }
 }
 
@@ -980,13 +1017,38 @@ fn omnibox_offset(width: i32) -> Option<i32> {
     (x >= BUTTONS_END + MIN_INTO_FIELD).then_some(x)
 }
 
+/// Resolves `(main_bundle_path, framework_dir_path)` for a macOS `.app` bundle from its main
+/// executable (`<bundle>.app/Contents/MacOS/<exe>`). Walking outward from the executable avoids
+/// Chromium's `base::apple::GetAppBundlePath`, which scans from the root and stops at an ancestor
+/// directory ending in `.app` (such as `.../com.ferryx.app/browser-engine/...`).
+#[cfg(any(target_os = "macos", test))]
+fn macos_bundle_paths(exe: &std::path::Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|name| name.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|name| name.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return None;
+    }
+    let framework_dir = contents_dir
+        .join("Frameworks")
+        .join("Chromium Embedded Framework.framework");
+    Some((bundle_dir.to_path_buf(), framework_dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        FocusStep, PopupDecision, browser_switches, focus_step, omnibox_offset, parse_css_color,
-        popup_decision,
+        FocusStep, PopupDecision, browser_switches, focus_step, macos_bundle_paths, omnibox_offset,
+        parse_css_color, popup_decision,
     };
     use cef::WindowOpenDisposition;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn popup_decision_cancels_only_popups_without_a_gesture() {
@@ -1098,11 +1160,50 @@ mod tests {
             assert!(switches.contains(&"hide-crash-restore-bubble"));
         }
     }
+
+    #[test]
+    fn macos_bundle_paths_ignore_ancestor_dot_app_directories() {
+        let exe = Path::new(
+            "/Users/indo/Library/Application Support/com.ferryx.app/browser-engine/156.2.0-ferryx.3_fc677214fdee/ferryx_engine.app/Contents/MacOS/ferryx_engine",
+        );
+        let expected_bundle = PathBuf::from(
+            "/Users/indo/Library/Application Support/com.ferryx.app/browser-engine/156.2.0-ferryx.3_fc677214fdee/ferryx_engine.app",
+        );
+        let expected_framework = expected_bundle
+            .join("Contents")
+            .join("Frameworks")
+            .join("Chromium Embedded Framework.framework");
+        assert_eq!(
+            macos_bundle_paths(exe),
+            Some((expected_bundle, expected_framework))
+        );
+        assert_eq!(
+            macos_bundle_paths(Path::new("/usr/local/bin/ferryx_engine")),
+            None
+        );
+        let direct_bundle = PathBuf::from("/Users/indo/Library/Application Support/com.ferryx.app");
+        assert_eq!(
+            macos_bundle_paths(
+                &direct_bundle
+                    .join("Contents")
+                    .join("MacOS")
+                    .join("ferryx_engine")
+            ),
+            Some((
+                direct_bundle.clone(),
+                direct_bundle
+                    .join("Contents")
+                    .join("Frameworks")
+                    .join("Chromium Embedded Framework.framework")
+            ))
+        );
+    }
 }
 
 /// Ferryx closed stdin (it quit or dropped this engine): close every browser, then quit.
 fn quit() {
     QUITTING.set(true);
+    osr::cancel_all_context_menus();
     let browsers: Vec<Browser> = TABS
         .with_borrow_mut(|tabs| {
             tabs.drain()
@@ -1436,6 +1537,10 @@ wrap_client! {
             Some(EngineDisplayHandler::new())
         }
 
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            Some(EngineFocusHandler::new())
+        }
+
         fn keyboard_handler(&self) -> Option<KeyboardHandler> {
             Some(EngineKeyboardHandler::new())
         }
@@ -1471,6 +1576,13 @@ wrap_client! {
         fn render_handler(&self) -> Option<RenderHandler> {
             if osr::enabled() {
                 return Some(osr::OsrRenderHandler::new());
+            }
+            None
+        }
+
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            if osr::enabled() {
+                return Some(osr::OsrContextMenuHandler::new());
             }
             None
         }
@@ -1515,6 +1627,19 @@ fn take_accelerator(browser: Option<&mut Browser>, event: Option<&KeyEvent>) -> 
     }
     emit(Event::Accelerator { tab, chord });
     true
+}
+
+wrap_focus_handler! {
+    struct EngineFocusHandler;
+
+    impl FocusHandler {
+        fn on_got_focus(&self, browser: Option<&mut Browser>) {
+            let Some(browser) = browser else { return };
+            if let Some(Key::Tab(tab)) = key_of(browser) {
+                emit(Event::Focused { tab });
+            }
+        }
+    }
 }
 
 wrap_keyboard_handler! {

@@ -47,6 +47,13 @@ function hasReplaceableBackend(session: TerminalSession): boolean {
 
 export type ShellReplacementOptions = {
   clearAgent?: boolean;
+  /**
+   * Allow replacing an SSH pane from an explicit user escape action (e.g. clicking "Open new
+   * shell" / "Replace session" on an SSH outage overlay, or retrying an SSH pane whose initial
+   * spawn failed with `backendSessionId === null`). Without this opt-in, SSH panes stay strictly
+   * reattach-only unless their backend is confirmed gone (`standby:...`).
+   */
+  allowSshEscape?: boolean;
 };
 
 /**
@@ -67,6 +74,23 @@ function hasConfirmedGoneBackend(session: TerminalSession): boolean {
   return isStandbyBackendSessionId(session.backendSessionId);
 }
 
+function isEscapableSshSession(session: TerminalSession): boolean {
+  if (hasConfirmedGoneBackend(session)) return true;
+  if (session.recoveryState?.phase === "blocked") return false;
+  if (session.backendSessionId === null) return true;
+  if (session.remoteConnectionState === "connected") return false;
+  return (
+    session.lifecycle === "exited" ||
+    session.lifecycle === "failed" ||
+    session.remoteAutoRetryPaused === true ||
+    session.remoteConnectionState === "reconnecting" ||
+    session.remoteConnectionState === "disconnected" ||
+    session.remoteConnectionState === "missing" ||
+    session.remoteConnectionState === "expired" ||
+    session.remoteConnectionState === "legacyLost"
+  );
+}
+
 /**
  * Whether this pane owns nothing that a new shell would have to take over: no live backend, no
  * unconfirmed SSH target, and a paired pane still knows the host and project it spawns against.
@@ -74,12 +98,25 @@ function hasConfirmedGoneBackend(session: TerminalSession): boolean {
  * The single source of the backend-state half of the {@link replaceExitedShellSession} guard, so the
  * render-time gate and the execution guard can never drift apart.
  */
-function isReplaceableShellSession(session: TerminalSession | null | undefined): session is TerminalSession {
-  if (!session || !hasReplaceableBackend(session)) return false;
-  // An SSH pane is replaceable only once its backend is confirmed gone (standby/null): a live or
-  // merely disconnected SSH target is reattached, never replaced. The daemon resolves the SSH
-  // workspace to its remote host, so the new shell starts there, never locally.
-  if (isRemoteWorkspaceId(session.workspaceId) && !hasConfirmedGoneBackend(session)) return false;
+function isReplaceableShellSession(
+  session: TerminalSession | null | undefined,
+  options?: ShellReplacementOptions,
+): session is TerminalSession {
+  if (!session) return false;
+  // An SSH pane is replaceable by default once its backend is confirmed gone (standby) or its
+  // initial start failed (`startFailed`, which never had a target). A live or merely disconnected
+  // SSH target is reattached, never replaced automatically. When the user explicitly takes the SSH
+  // overlay escape (`allowSshEscape`), any non-live / non-blocked SSH outage or failed spawn
+  // (`backendSessionId === null`) may spawn a fresh shell on that host, while a pane that
+  // reconnected in the meantime is still protected from being clobbered.
+  if (isRemoteWorkspaceId(session.workspaceId)) {
+    if (options?.allowSshEscape === true) return isEscapableSshSession(session);
+    return (
+      hasReplaceableBackend(session) &&
+      (hasConfirmedGoneBackend(session) || session.recoveryState?.phase === "startFailed")
+    );
+  }
+  if (!hasReplaceableBackend(session)) return false;
   // A paired pane spawns on the paired daemon, which needs the project registration that maps the
   // workspace to that host. Without it there is nowhere to start the shell, so the pane keeps its
   // recovery actions and the pane restart affordance instead.
@@ -111,7 +148,7 @@ export function replaceExitedShellSession(
     try {
       const shouldBlockAgent = Boolean(initial?.agentType && !options?.clearAgent);
       const pairedStartup = isPairedWorkspaceId(initial?.workspaceId) && initial ? resolvePairedStartup(initial.workspaceId) : null;
-      if (shouldBlockAgent || !isReplaceableShellSession(initial)) {
+      if (shouldBlockAgent || !isReplaceableShellSession(initial, options)) {
         throw invalidReplacement("Terminal session cannot be replaced with a new shell");
       }
       spawned = await (dependencies.spawn ?? spawnTerminalDetailed)({
@@ -124,7 +161,7 @@ export function replaceExitedShellSession(
       const requireCurrent = (): TerminalSession => {
         const current = dependencies.getSessions()[localSessionId];
         const shouldBlockCurrentAgent = Boolean(current?.agentType && !options?.clearAgent);
-        if (shouldBlockCurrentAgent || current?.workspaceId !== initial.workspaceId || !isReplaceableShellSession(current)) {
+        if (shouldBlockCurrentAgent || current?.workspaceId !== initial.workspaceId || !isReplaceableShellSession(current, options)) {
           throw invalidReplacement("Terminal session changed while opening a new shell");
         }
         return current;

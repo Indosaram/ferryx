@@ -71,7 +71,7 @@ describe("MobileChatWorkspace", () => {
     expect(screen.getByTestId("chat-empty-state")).toBeInTheDocument();
     // Sized by the stream, not the layout viewport: vh ignores the soft keyboard (QA round 2).
     expect(screen.getByTestId("chat-empty-state").className).not.toMatch(/vh\]/);
-    expect(screen.getByTestId("chat-empty-context")).toHaveTextContent("ferryx-ui · main");
+    expect(screen.getByTestId("chat-empty-context")).toHaveTextContent(/^main$/);
     expect(screen.getByText("Messages go to the agent in this session's terminal.")).toBeInTheDocument();
     expect(screen.queryByText("How can I help you today?")).not.toBeInTheDocument();
     expect(screen.queryByTestId(/starter-prompt-/)).not.toBeInTheDocument();
@@ -81,7 +81,8 @@ describe("MobileChatWorkspace", () => {
     // RemoteApp passes no workspace label for an `ssh:<hash>` id; the worktree still names it.
     render(<MobileChatWorkspace messages={[]} onSendMessage={vi.fn()} worktreeLabel="ferryx" />);
 
-    expect(screen.getByTestId("chat-empty-context")).toHaveTextContent(/^ferryx$/);
+    expect(screen.getByTestId("chat-draft-hero")).toHaveTextContent("What should we build in ferryx?");
+    expect(screen.queryByTestId("chat-empty-context")).toBeNull();
   });
 
   it("2. header shows monospace workspace · worktree subtitle when provided", () => {
@@ -683,9 +684,8 @@ describe("MobileChatWorkspace", () => {
       <MobileChatWorkspace messages={[]} onSendMessage={vi.fn()} workspaceLabel="maho-workspace" worktreeLabel="feature/mobile-chat" />,
     );
     const hero = screen.getByTestId("chat-draft-hero");
-    expect(hero).toHaveTextContent("What should we build in feature/mobile-chat?");
-    // the context line survives inside the hero
-    expect(screen.getByTestId("chat-empty-context")).toBeInTheDocument();
+    expect(hero).toHaveTextContent("What should we build in maho-workspace?");
+    expect(screen.getByTestId("chat-empty-context")).toHaveTextContent(/^feature\/mobile-chat$/);
   });
 
   it("draft hero falls back to the workspace label and then to the bare question", () => {

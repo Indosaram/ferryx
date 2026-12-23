@@ -192,4 +192,237 @@ describe("RemoteFileViewerSheet", () => {
     });
     expect(screen.queryByText("late")).toBeNull();
   });
+
+  it("aborts an in-flight read when closed and passes the target machineId", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let capturedMachineId: string | null | undefined;
+    const send = vi.fn<FileReadSend>((_body, options) => {
+      capturedSignal = options?.signal;
+      capturedMachineId = options?.machineId;
+      return new Promise(() => {});
+    });
+    render(<Harness initial={{ sessionId: SESSION, path: "slow.ts", machineId: "mach-42" }} send={send} />);
+    expect(capturedMachineId).toBe("mach-42");
+    expect(capturedSignal?.aborted).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Close file" }));
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it("supports worktreeId targets and drops overflow line numbers before sending", async () => {
+    const send = vi.fn<FileReadSend>(async () => ok({ relPath: "README.md", text: "hi\n", language: "md", line: null }));
+    render(<Harness initial={{ worktreeId: "ws1/feat", path: "README.md", line: 99_999_999_999 }} send={send} />);
+    expect(await screen.findByText("hi")).toBeInTheDocument();
+    expect(JSON.parse(send.mock.calls[0]![0])).toEqual({ worktreeId: "ws1/feat", path: "README.md" });
+  });
+
+  it("never flashes a previous file when switched directly to a new target", async () => {
+    let resolveSecond: (response: FileReadResponse) => void = () => {};
+    const send = vi.fn<FileReadSend>()
+      .mockResolvedValueOnce(ok({ relPath: "first.ts", text: "FIRST_BODY\n", language: "ts", line: null }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    const { rerender } = render(
+      <RemoteFileViewerSheet target={{ sessionId: SESSION, path: "first.ts" }} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    expect(await screen.findByText("FIRST_BODY")).toBeInTheDocument();
+
+    rerender(
+      <RemoteFileViewerSheet target={{ sessionId: SESSION, path: "second.ts" }} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    // Synchronously on the very first render for second.ts, loading is shown and first.ts is gone.
+    expect(screen.getByRole("status")).toHaveTextContent("Opening file");
+    expect(screen.queryByText("FIRST_BODY")).toBeNull();
+    expect(screen.getByTestId("file-viewer-path")).toHaveTextContent("second.ts");
+
+    await act(async () => {
+      resolveSecond(ok({ relPath: "second.ts", text: "SECOND_BODY\n", language: "ts", line: null }));
+    });
+    expect(await screen.findByText("SECOND_BODY")).toBeInTheDocument();
+  });
+
+  it("offers Retry on transient failures and recovers when retried, but omits Retry on permanent refusals", async () => {
+    const send = vi.fn<FileReadSend>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(ok({ relPath: "a.ts", text: "RECOVERED\n", language: "ts", line: null }));
+    render(<Harness initial={{ sessionId: SESSION, path: "a.ts" }} send={send} />);
+    const retry = await screen.findByTestId("file-viewer-retry");
+    fireEvent.click(retry);
+    expect(await screen.findByText("RECOVERED")).toBeInTheDocument();
+    expect(send).toHaveBeenCalledTimes(2);
+
+    cleanup();
+    const permanent = vi.fn<FileReadSend>(async () => refusal(404, "FILE_NOT_FOUND"));
+    render(<Harness initial={{ sessionId: SESSION, path: "missing.ts" }} send={permanent} />);
+    await screen.findByTestId("file-viewer-error");
+    expect(screen.queryByTestId("file-viewer-retry")).toBeNull();
+  });
+
+  it("explains plaintext relay 403 refusals instead of blaming the account", async () => {
+    render(<Harness initial={{ sessionId: SESSION, path: "a.ts" }} send={async () => ({ status: 403, body: "" })} />);
+    const alert = await screen.findByTestId("file-viewer-error");
+    expect(alert).toHaveTextContent(/encrypted connection/i);
+    expect(screen.queryByTestId("file-viewer-retry")).toBeNull();
+  });
+
+  it("renders a dedicated empty state for 0-byte files", async () => {
+    const send = vi.fn<FileReadSend>(async () => ok({ relPath: "empty.txt", text: "", language: "txt", line: null }));
+    render(<Harness initial={{ sessionId: SESSION, path: "empty.txt" }} send={send} />);
+    expect(await screen.findByTestId("file-viewer-empty")).toHaveTextContent("This file is empty.");
+    expect(screen.queryByTestId("file-viewer-code")).toBeNull();
+  });
+
+  it("allows horizontal panning on the sheet body and does not close on left-edge swipe when code is scrolled right", async () => {
+    const send = vi.fn<FileReadSend>(async () => ok({ relPath: "a.ts", text: "const veryLongLine = 1;\n", language: "ts", line: 1 }));
+    render(<Harness initial={{ sessionId: SESSION, path: "a.ts", line: 1 }} send={send} edgeSwipe />);
+    const code = await screen.findByTestId("file-viewer-code");
+    const body = screen.getByTestId("file-viewer-sheet-body");
+    expect(body.style.touchAction).toBe("pan-x pan-y");
+    // Sticky gutter keeps an opaque surface background behind the highlighted tint.
+    const current = screen.getByTestId("file-viewer-current-line");
+    const gutter = current.querySelector("span.sticky");
+    expect(gutter).toHaveClass("bg-chat-surface");
+    expect(code.firstElementChild).toHaveClass("min-w-full", "w-max");
+
+    // When scrolled right, a rightward swipe from the left edge scrolls back instead of closing.
+    await act(async () => {});
+    code.scrollLeft = 60;
+    act(() => {
+      current.dispatchEvent(pointer("pointerdown", 10));
+      for (let x = 30; x <= 150; x += 20) current.dispatchEvent(pointer("pointermove", x));
+      current.dispatchEvent(pointer("pointerup", 150));
+    });
+    expect(screen.getByTestId("harness-open")).toHaveTextContent("open");
+  });
+
+  it("highlights dotfiles and Dockerfile variants via path fallback when the host sends language null or an unrecognized raw extension", async () => {
+    const send = vi.fn<FileReadSend>()
+      .mockResolvedValueOnce(ok({ relPath: "Dockerfile.dev", text: "FROM alpine:3.20\n", language: null, line: null }))
+      .mockResolvedValueOnce(ok({ relPath: "Dockerfile.prod", text: "FROM alpine:3.20\n", language: "prod", line: null }));
+    const { rerender } = render(
+      <RemoteFileViewerSheet target={{ sessionId: SESSION, path: "Dockerfile.dev" }} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    await waitFor(() => expect(screen.getByTestId("file-viewer-code")).toHaveAttribute("data-highlighted", "true"));
+
+    rerender(
+      <RemoteFileViewerSheet target={{ sessionId: SESSION, path: "Dockerfile.prod" }} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    await waitFor(() => expect(screen.getByTestId("file-viewer-code")).toHaveAttribute("data-highlighted", "true"));
+  });
+
+  it("offers Retry when a 200 response carries an unreadable payload and recovers on retry", async () => {
+    const send = vi.fn<FileReadSend>()
+      .mockResolvedValueOnce({ status: 200, body: "not-json" })
+      .mockResolvedValueOnce(ok({ relPath: "a.ts", text: "VALID\n", language: "ts", line: null }));
+    render(<Harness initial={{ sessionId: SESSION, path: "a.ts" }} send={send} />);
+    const retry = await screen.findByTestId("file-viewer-retry");
+    fireEvent.click(retry);
+    expect(await screen.findByText("VALID")).toBeInTheDocument();
+  });
+
+  it("resets sheet scrollTop when switching from a scrolled file to an empty file", async () => {
+    const send = vi.fn<FileReadSend>()
+      .mockResolvedValueOnce(ok({ relPath: "a.ts", text: "line 1\nline 2\n", language: "ts", line: null }))
+      .mockResolvedValueOnce(ok({ relPath: "empty.txt", text: "", language: "txt", line: null }));
+    const { rerender } = render(
+      <RemoteFileViewerSheet target={{ sessionId: SESSION, path: "a.ts" }} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    await screen.findByTestId("file-viewer-code");
+    const body = screen.getByTestId("file-viewer-sheet-body");
+    body.scrollTop = 240;
+
+    rerender(
+      <RemoteFileViewerSheet target={{ sessionId: SESSION, path: "empty.txt" }} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    await screen.findByTestId("file-viewer-empty");
+    expect(body.scrollTop).toBe(0);
+  });
+
+  it("never flashes a previously viewed file when closed while a new target is still loading, and preserves :line during exit", async () => {
+    // Keep MobileSheet mounted during its close animation so the exit frame is actually rendered.
+    const realGetComputedStyle = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
+      const style = realGetComputedStyle(el, pseudo);
+      if (el instanceof HTMLElement && el.getAttribute("role") === "dialog") {
+        return new Proxy(style, {
+          get(target, prop, receiver) {
+            if (prop === "animationName") return "sheet-out";
+            if (prop === "animationDuration") return "150ms";
+            if (prop === "animationDelay") return "0ms";
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }
+      return style;
+    });
+    const send = vi.fn<FileReadSend>()
+      .mockResolvedValueOnce(ok({ relPath: "secret.ts", text: "TOP_SECRET_LINE\n", language: "ts", line: null }))
+      .mockImplementationOnce(() => new Promise(() => {}));
+    const { rerender } = render(
+      <RemoteFileViewerSheet target={{ sessionId: SESSION, path: "secret.ts" }} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    expect(await screen.findByText("TOP_SECRET_LINE")).toBeInTheDocument();
+
+    // Switch to a slow target, then close while still loading.
+    rerender(
+      <RemoteFileViewerSheet target={{ sessionId: SESSION, path: "public.ts", line: 42 }} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Opening file");
+    expect(screen.getByTestId("file-viewer-path")).toHaveTextContent("public.ts:42");
+
+    // Closing mid-load keeps the loading state and public.ts:42 during the exit animation;
+    // the previously settled secret.ts must never flash back into the DOM.
+    rerender(
+      <RemoteFileViewerSheet target={null} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    expect(screen.getByRole("status", { hidden: true })).toHaveTextContent("Opening file");
+    expect(screen.getByTestId("file-viewer-path")).toHaveTextContent("public.ts:42");
+    expect(screen.queryByText("TOP_SECRET_LINE")).toBeNull();
+    expect(screen.queryByText("secret.ts")).toBeNull();
+  });
+
+  it("shows loading on frame 1 when re-opened with the exact same target object reference", async () => {
+    let resolveSecond: (response: FileReadResponse) => void = () => {};
+    const target = { sessionId: SESSION, path: "same.ts" } as const;
+    const send = vi.fn<FileReadSend>()
+      .mockResolvedValueOnce(ok({ relPath: "same.ts", text: "OLD_CONTENT\n", language: "ts", line: null }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    const { rerender } = render(
+      <RemoteFileViewerSheet target={target} send={send} onClose={vi.fn()} edgeSwipe={false} />,
+    );
+    expect(await screen.findByText("OLD_CONTENT")).toBeInTheDocument();
+
+    rerender(<RemoteFileViewerSheet target={null} send={send} onClose={vi.fn()} edgeSwipe={false} />);
+    rerender(<RemoteFileViewerSheet target={target} send={send} onClose={vi.fn()} edgeSwipe={false} />);
+    expect(screen.getByRole("status")).toHaveTextContent("Opening file");
+    expect(screen.queryByText("OLD_CONTENT")).toBeNull();
+
+    await act(async () => {
+      resolveSecond(ok({ relPath: "same.ts", text: "FRESH_CONTENT\n", language: "ts", line: null }));
+    });
+    expect(await screen.findByText("FRESH_CONTENT")).toBeInTheDocument();
+  });
+
+  it("offers Retry on TunnelError HTTP_TIMEOUT and MACHINE_OFFLINE, and ignores HTTP_ABORTED", async () => {
+    const httpTimeout = Object.assign(new Error("timed out"), { name: "TunnelError", code: "HTTP_TIMEOUT" });
+    const machineOffline = Object.assign(new Error("offline"), { name: "TunnelError", code: "MACHINE_OFFLINE" });
+    const httpAborted = Object.assign(new Error("aborted"), { name: "TunnelError", code: "HTTP_ABORTED" });
+    const send = vi.fn<FileReadSend>()
+      .mockRejectedValueOnce(httpTimeout)
+      .mockRejectedValueOnce(machineOffline)
+      .mockResolvedValueOnce(ok({ relPath: "a.ts", text: "RECOVERED\n", language: "ts", line: null }));
+    render(<Harness initial={{ sessionId: SESSION, path: "a.ts" }} send={send} />);
+
+    fireEvent.click(await screen.findByTestId("file-viewer-retry"));
+    fireEvent.click(await screen.findByTestId("file-viewer-retry"));
+    expect(await screen.findByText("RECOVERED")).toBeInTheDocument();
+
+    cleanup();
+    let rejectAborted: (reason: unknown) => void = () => {};
+    const abortSend = vi.fn<FileReadSend>(() => new Promise((_resolve, reject) => { rejectAborted = reject; }));
+    render(<Harness initial={{ sessionId: SESSION, path: "b.ts" }} send={abortSend} />);
+    await act(async () => {
+      rejectAborted(httpAborted);
+    });
+    expect(screen.queryByTestId("file-viewer-error")).toBeNull();
+  });
 });

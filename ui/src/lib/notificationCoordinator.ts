@@ -110,8 +110,6 @@ export class NotificationCoordinator {
    * a permission prompt can tell it was overtaken while it waited.
    */
   private localSeqByTarget = new Map<string, { sent: number; cancelledUpTo: number }>();
-  /** One chain per pane: a withdrawal must never reach the OS before the dispatch it recalls. */
-  private chainByTarget = new Map<string, Promise<void>>();
   private permissionRequest: Promise<boolean> | null = null;
   private permissionStatusQuery: Promise<boolean> | null = null;
   private permissionDenied = false;
@@ -222,12 +220,8 @@ export class NotificationCoordinator {
     // predecessor on the chain. The promise wrapper tolerates a partially mocked binding that
     // hands back a plain value instead of a promise.
     const initial = Promise.resolve(dispatchNotification(dispatchArgs));
-    // The step below may wait on an older dispatch, so a rejection nobody is awaiting yet must not
-    // surface as an unhandled rejection while it waits.
-    void initial.catch(() => undefined);
-    this.enqueueForTarget(tKey, async () => {
-      if (mySeq <= entry.cancelledUpTo) return;
-      await this.runDispatch(dispatchArgs, () => mySeq > entry.cancelledUpTo, initial);
+    void this.runDispatch(dispatchArgs, () => mySeq > entry.cancelledUpTo, initial).catch((err) => {
+      this.options.onError?.(err, 'dispatch');
     });
   }
 
@@ -277,22 +271,6 @@ export class NotificationCoordinator {
     return `${target.workspaceId}\0${target.sessionId}`;
   }
 
-  /**
-   * Serializes the notification work for one pane. An idle chain runs the step in the caller's
-   * turn, so a banner still dispatches with the event that asked for it; only a step already in
-   * flight defers the next one, which is what keeps a recall behind its own dispatch.
-   */
-  enqueueForTarget(tKey: string, step: () => Promise<void>): void {
-    const pending = this.chainByTarget.get(tKey);
-    const tail = (pending ? pending.then(step) : step()).catch((err) => {
-      this.options.onError?.(err, 'dispatch');
-    });
-    this.chainByTarget.set(tKey, tail);
-    void tail.finally(() => {
-      if (this.chainByTarget.get(tKey) === tail) this.chainByTarget.delete(tKey);
-    });
-  }
-
   private localSeqEntry(tKey: string): { sent: number; cancelledUpTo: number } {
     const existing = this.localSeqByTarget.get(tKey);
     if (existing) return existing;
@@ -327,14 +305,13 @@ export class NotificationCoordinator {
     // Cancels this coordinator's own pending permission retry before the recall leaves.
     const withdrawAtSent = entry.sent;
     entry.cancelledUpTo = withdrawAtSent;
-    this.enqueueForTarget(tKey, async () => {
-      // A newer dispatch for this pane arrived while this recall waited behind the dispatch it
-      // recalls. That newer banner superseded the one being recalled, so recalling now would
-      // delete the banner the user is actually looking at: the dispatch IS the recall.
-      if (entry.sent > withdrawAtSent) return;
-      const withdraw = this.resolveWithdraw();
-      if (!withdraw) return;
-      await Promise.resolve(withdraw(target));
+    // Invoked now, never behind this window's own in-flight dispatch: the backend stamps a recall
+    // when it arrives, and one stamped late would also close a banner another window raised for a
+    // later completion. Invocation order keeps it after every dispatch requested before it.
+    const withdraw = this.resolveWithdraw();
+    if (!withdraw) return;
+    void Promise.resolve(withdraw(target)).catch((err) => {
+      this.options.onError?.(err, 'dispatch');
     });
   }
 
@@ -453,7 +430,15 @@ export class NotificationCoordinator {
   handleAgentStateChange(params: AgentStateChangeEventParams): NotificationDecision {
     const key = this.sessionKey(params);
     const next = params.nextState || params.newState || '';
-    if (next !== 'done' || (params.group !== undefined && params.group !== 'unread')) {
+    // A grouped frame cancels a pending completion when the daemon moved the session out of
+    // `unread`, or when this window's own edge says the agent is working again: the daemon's
+    // `working` group can trail that edge by more than the settle window, and a "done" banner for
+    // an agent that already resumed is stale. Other local words (`idle`) are re-reports of the
+    // same turn, and cancelling on them would lose a completion the daemon never repeats.
+    const shouldCancelCompletion = params.group !== undefined
+      ? params.group !== 'unread' || next === 'working'
+      : next !== 'done';
+    if (shouldCancelCompletion) {
       this.cancelCompletion(key);
     }
     const settings = this.resolveSettings(params.settings);
@@ -540,9 +525,11 @@ export class NotificationCoordinator {
         }
       }
 
-      if (!bellSuppressed && settings.enabled && settings.agentTaskComplete && this.isLeader(params)) {
+      if (!bellSuppressed && settings.enabled && settings.agentTaskComplete) {
+        // Every window arms; leadership is asked only when the notification is due, so it follows
+        // a window that takes over while the completion settles.
         const notify = () => {
-          if (this.isFocused()) return;
+          if (this.isFocused() || !this.isLeader(params)) return;
           Promise.resolve(
             playNotificationSound({
               soundId: settings.customSoundId ?? 'system',
@@ -565,7 +552,7 @@ export class NotificationCoordinator {
           const dispatchArgs: DispatchNotificationArgs = {
             source: 'agent-task-complete',
             workspaceLabel: params.workspaceLabel,
-            attentionReason: next === 'waiting' ? 'waiting' : 'done',
+            attentionReason: (params.group !== undefined ? params.group === 'needsYou' : next === 'waiting') ? 'waiting' : 'done',
             sound: settings.customSoundId === 'system' ? 'system' : 'silent',
             worktreeLabel: params.worktreeLabel || params.worktreeId,
             terminalTitle: params.terminalTitle,
@@ -575,7 +562,8 @@ export class NotificationCoordinator {
           this.deliverDesktopNotification(dispatchArgs);
         };
         const settleMs = this.options.completionSettleMs ?? DONE_SETTLE_MS;
-        if (next === 'done' && settleMs > 0) {
+        const isSettleGroup = params.group !== undefined ? params.group === 'unread' : next === 'done';
+        if (isSettleGroup && settleMs > 0) {
           this.pendingCompletions.set(key, setTimeout(() => {
             this.pendingCompletions.delete(key);
             notify();

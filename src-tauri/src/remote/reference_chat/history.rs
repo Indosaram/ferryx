@@ -2054,6 +2054,72 @@ pub fn reference_history_page_from_remote_bytes(
     reference_history_page_from_window(stream, identity, window_start, body, limit, cursor)
 }
 
+/// How much of a store's head [`reference_history_first_prompt`] reads for its opening turn.
+const FIRST_PROMPT_HEAD_BYTES: u64 = 256 * 1024;
+
+/// Longest thread title [`reference_history_first_prompt`] returns, in characters.
+const FIRST_PROMPT_TITLE_CHARS: usize = 80;
+
+/// The first prompt a person typed into this pane's conversation, as a one-line thread title.
+///
+/// Reads only the head of the pane's own native store (the same resolution the history route
+/// uses, so never another session's file) and parses only up to the second turn boundary.
+/// `None` when the pane has no native file store, nothing was typed yet, or the head is
+/// unreadable: a title is a label, so every failure falls back to the caller's next choice.
+pub fn reference_history_first_prompt(
+    home: &Path,
+    identity: &ReferenceHistoryIdentity,
+) -> Option<String> {
+    let stream = resolve_reference_history_stream(home, identity, &[]).ok()?;
+    if !stream.is_native() {
+        return None;
+    }
+    let mut head = Vec::new();
+    File::open(stream.file_path()?)
+        .ok()?
+        .take(FIRST_PROMPT_HEAD_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    // A torn last record is not a record: keep whole lines only.
+    let whole = head
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |end| end + 1);
+    head.truncate(whole);
+    let starts = reference_history_turn_starts(stream.kind, &head);
+    if let Some(second) = starts.get(1) {
+        head.truncate(*second);
+    }
+    let page = reference_history_page_from_bytes(&stream, identity, &head, 8, None).ok()?;
+    page.turns
+        .iter()
+        .filter(|turn| {
+            turn.role == ReferenceTurnRole::User
+                && turn.source != Some(super::types::ReferenceTurnSource::Runtime)
+        })
+        .find_map(|turn| {
+            turn.parts.iter().find_map(|part| match part {
+                ReferencePart::Text { text, .. } => thread_title_line(text),
+                _ => None,
+            })
+        })
+}
+
+/// The first non-blank line of `text`, whitespace collapsed, cut to a title's length.
+fn thread_title_line(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|line| !line.is_empty())?;
+    if line.chars().count() <= FIRST_PROMPT_TITLE_CHARS {
+        return Some(line);
+    }
+    let mut cut: String = line.chars().take(FIRST_PROMPT_TITLE_CHARS - 1).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('\u{2026}');
+    Some(cut)
+}
+
 const REFERENCE_HISTORY_PAGE_CACHE_CAPACITY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2554,6 +2620,48 @@ mod tests {
         assert_eq!(refusal.code, ScopeErrorCode::Forbidden);
     }
 
+    #[test]
+    fn the_first_prompt_titles_the_thread_and_a_pane_without_a_store_has_none() {
+        let home = TempHome::new();
+        let own = home.write_session("--w--", "2026-10-06_aaa.jsonl", THREE_TURNS);
+        let bound = bound_identity("omo", "sess-1", "aaa").with_provider_transcript_path(&own);
+        assert_eq!(
+            reference_history_first_prompt(home.path(), &bound).as_deref(),
+            Some("first")
+        );
+        // A torn opening record is not a prompt yet.
+        let torn = home.write_session(
+            "--w--",
+            "2026-10-06_ccc.jsonl",
+            &THREE_TURNS[..THREE_TURNS.find("\"first\"").expect("fixture")],
+        );
+        let torn_identity =
+            bound_identity("omo", "sess-2", "ccc").with_provider_transcript_path(&torn);
+        assert_eq!(
+            reference_history_first_prompt(home.path(), &torn_identity),
+            None
+        );
+        // No reader means no native store, so no thread title.
+        assert_eq!(
+            reference_history_first_prompt(home.path(), &identity("aider", "sess-3")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_thread_title_is_the_first_line_collapsed_and_cut() {
+        assert_eq!(
+            thread_title_line("\n  fix   the\tlogin bug \nmore detail").as_deref(),
+            Some("fix the login bug")
+        );
+        assert_eq!(thread_title_line(" \n\t"), None);
+        let long = "word ".repeat(40);
+        let cut = thread_title_line(&long).expect("a title");
+        assert!(cut.chars().count() <= FIRST_PROMPT_TITLE_CHARS);
+        assert!(cut.ends_with('\u{2026}'));
+        assert!(!cut.contains(" \u{2026}"));
+    }
+
     /// Write a file under the temp home, creating its folders.
     fn write_store(home: &TempHome, relative: &str, body: &str) -> PathBuf {
         let path = home.path().join(relative);
@@ -2922,7 +3030,7 @@ mod tests {
         let path = write_store(
             &home,
             &format!(".cline/data/sessions/{id}/{id}.messages.json"),
-            include_str!("fixtures/cline/history/1792653340197_ys4yu.messages.json"),
+            include_str!("../../../../crates/ferryx-remote-chat/src/fixtures/cline/history/1792653340197_ys4yu.messages.json"),
         );
         let identity = bound_identity("cline", "sess-1", id);
         let stream =

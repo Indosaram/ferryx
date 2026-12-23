@@ -1,10 +1,8 @@
 import { Plus, SquarePen, Terminal, type LucideIcon } from "lucide-react";
 import type { RemoteTerminalTabInfo } from "../RemoteSessionList";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../../lib/agentIcon";
-import { agentDisplayNameForType } from "../../lib/agentTitle";
 import { cn } from "../../lib/cn";
-import { disambiguateTabTexts } from "../../lib/tabTitle";
-import { useOverlayHistory } from "../home/usePhoneNavigation";
+import { sessionLabels } from "../sessionLabel";
 import { MobileSheet, MobileSheetItem } from "./MobileSheet";
 
 /** Status vocabulary from t3code STATUS_LABEL_BY_STATUS (t3code, MIT): working -> "Working",
@@ -16,20 +14,14 @@ function touchStatusLabel(activity: "working" | "waiting" | "done" | null): { te
 }
 
 /**
- * Row names a person can tell apart. A computer often names every pane "Terminal" or after its
- * worktree, which the sheet already shows; such a pane is named by the agent running in it, and a
- * name that still repeats gets the desktop tab bar's own " (2)" ordinal.
+ * Row names a person can tell apart, by the same rules as every other session list
+ * (`sessionLabel`): a pane titled only "Terminal", its worktree or its agent is named by the agent.
  */
 export function sessionRowLabels(
   tabs: readonly Pick<RemoteTerminalTabInfo, "label" | "agentType" | "worktreeLabel">[],
   worktreeLabel?: string | null,
 ): string[] {
-  return disambiguateTabTexts(tabs.map((tab) => {
-    const label = tab.label.trim();
-    const generic = !label || label === "Terminal" || label === tab.worktreeLabel || label === worktreeLabel;
-    const agent = generic ? agentDisplayNameForType(tab.agentType) : undefined;
-    return agent ?? (label || "Terminal");
-  }));
+  return sessionLabels(tabs.map((tab) => ({ title: tab.label, agentType: tab.agentType ?? null, worktreeLabel: tab.worktreeLabel ?? null })), worktreeLabel);
 }
 
 /**
@@ -63,7 +55,6 @@ export function MobileSessionSwitcherSheet({
   onNewTerminal,
   onNewChat,
 }: MobileSessionSwitcherSheetProps) {
-  useOverlayHistory(open, () => onOpenChange(false));
   const isPending = Boolean(pending);
   const rowLabels = sessionRowLabels(tabs, worktreeLabel);
 

@@ -19,9 +19,9 @@ use crate::remote::auth::{
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
     ControlChallenge, PairingPinClaimed, PairingState, RegisterPairingPin, RegisterPairingPinAck,
-    SupervisorLeaseAck, SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady,
-    DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_CAPABILITY,
-    WS_BRIDGE_VERSION,
+    SupervisorBotAck, SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest,
+    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES,
+    SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
@@ -117,6 +117,13 @@ pub struct SupervisorLeaseCall {
     pub ack: oneshot::Sender<Result<SupervisorLeaseAck, LeaseCallError>>,
 }
 
+/// One supervisor bot registry request (`supervisorLeaseV2`) queued for the control session,
+/// answered exactly once.
+pub struct SupervisorBotCall {
+    pub request: SupervisorBotRequest,
+    pub ack: oneshot::Sender<Result<SupervisorBotAck, LeaseCallError>>,
+}
+
 /// Queue and capability state shared by every clone of one [`RelayClient`].
 #[derive(Clone)]
 struct LeaseCalls {
@@ -125,16 +132,26 @@ struct LeaseCalls {
     /// `None` while no control session is authenticated, otherwise whether the relay of the
     /// live session advertised [`SUPERVISOR_LEASE_CAPABILITY`].
     capability: Arc<watch::Sender<Option<bool>>>,
+    /// Whether the relay of the live session advertised [`SUPERVISOR_LEASE_V2_CAPABILITY`].
+    /// Written before [`Self::capability`] is published for the session, so a reader that saw
+    /// the session open reads this session's value.
+    bots: Arc<std::sync::atomic::AtomicBool>,
+    bot_tx: mpsc::Sender<SupervisorBotCall>,
+    bot_rx: Arc<Mutex<mpsc::Receiver<SupervisorBotCall>>>,
 }
 
 impl LeaseCalls {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel(1);
+        let (bot_tx, bot_rx) = mpsc::channel(1);
         let (capability, _) = watch::channel(None);
         Self {
             tx,
             rx: Arc::new(Mutex::new(rx)),
             capability: Arc::new(capability),
+            bots: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            bot_tx,
+            bot_rx: Arc::new(Mutex::new(bot_rx)),
         }
     }
 }
@@ -164,6 +181,15 @@ impl Drop for LeaseCapabilityPublication {
 fn parse_supervisor_lease_ack(text: &str) -> Option<SupervisorLeaseAck> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     if value.get("type").and_then(serde_json::Value::as_str) != Some("SupervisorLeaseAck") {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
+/// [`parse_supervisor_lease_ack`] for the bot registry's `SupervisorBotAck`.
+fn parse_supervisor_bot_ack(text: &str) -> Option<SupervisorBotAck> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("SupervisorBotAck") {
         return None;
     }
     serde_json::from_value(value).ok()
@@ -877,6 +903,40 @@ impl RelayClient {
         *self.lease.capability.borrow()
     }
 
+    /// Whether the live control session's relay leases each supervisor bot separately
+    /// ([`SUPERVISOR_LEASE_V2_CAPABILITY`]); false while disconnected.
+    pub fn lease_bots_capability(&self) -> bool {
+        self.lease_capability() == Some(true)
+            && self.lease.bots.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sends one supervisor bot registry request (`supervisorLeaseV2`) over the control
+    /// channel and waits at most `timeout` for the relay's ack. A relay without
+    /// [`SUPERVISOR_LEASE_V2_CAPABILITY`] is [`LeaseCallError::Unsupported`]: nothing is sent.
+    pub async fn supervisor_bot_request(
+        &self,
+        request: SupervisorBotRequest,
+        timeout: Duration,
+    ) -> Result<SupervisorBotAck, LeaseCallError> {
+        match self.lease_capability() {
+            None => return Err(LeaseCallError::NotConnected),
+            Some(_) if !self.lease_bots_capability() => return Err(LeaseCallError::Unsupported),
+            Some(_) => {}
+        }
+        let (ack, wait) = oneshot::channel();
+        let call = SupervisorBotCall { request, ack };
+        let exchange = async {
+            match self.lease.bot_tx.send(call).await {
+                Ok(()) => wait.await.unwrap_or(Err(LeaseCallError::Dropped)),
+                Err(_) => Err(LeaseCallError::NotConnected),
+            }
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(result) => result,
+            Err(_) => Err(LeaseCallError::Timeout),
+        }
+    }
+
     /// Sends one supervisor lease request over the control channel and waits at most
     /// `timeout` for the relay's ack. Requests are answered one at a time in queue order.
     pub async fn supervisor_lease_request(
@@ -1210,6 +1270,13 @@ impl RelayClient {
             // Paired hosts on the new network may answer differently; refresh their reachability.
             crate::paired_host::client::request_probe();
         }
+        // The bots flag first: whoever sees this session's capability reads its flag.
+        self.lease.bots.store(
+            capabilities
+                .iter()
+                .any(|capability| capability == SUPERVISOR_LEASE_V2_CAPABILITY),
+            std::sync::atomic::Ordering::Release,
+        );
         let _lease_capability = LeaseCapabilityPublication::publish(
             &self.lease.capability,
             capabilities
@@ -1220,6 +1287,9 @@ impl RelayClient {
         let mut registrations = self.register_rx.lock().await;
         let mut attachments = self.attach_rx.lock().await;
         let mut lease_calls = self.lease.rx.lock().await;
+        let mut bot_calls = self.lease.bot_rx.lock().await;
+        // At most one bot registry request is in flight; dropping it on exit answers `Dropped`.
+        let mut pending_bot: Option<SupervisorBotCall> = None;
         let mut pending: Option<RegisterPairingPinRequest> = None;
         let mut pending_attach: Option<AttachSessionRequest> = None;
         // At most one lease request is in flight; dropping it on exit answers `Dropped`.
@@ -1271,6 +1341,21 @@ impl RelayClient {
                     pending_lease = None;
                     continue;
                 }
+                call = bot_calls.recv(), if pending_bot.is_none() => {
+                    if let Some(call) = call {
+                        if call.ack.is_closed() { continue; }
+                        let request = serde_json::to_string(&call.request)?;
+                        if let Err(err) = send_control(&mut write, Message::Text(request.into())).await {
+                            return Err(err.context("relay supervisor bot request failed"));
+                        }
+                        pending_bot = Some(call);
+                    }
+                    continue;
+                }
+                _ = async { pending_bot.as_mut().unwrap().ack.closed().await }, if pending_bot.is_some() => {
+                    pending_bot = None;
+                    continue;
+                }
                 registration = registrations.recv(), if pending.is_none() => {
                     if let Some(registration) = registration {
                         if registration.ack.is_closed() { continue; }
@@ -1309,6 +1394,16 @@ impl RelayClient {
                             && pending_lease.take().unwrap().ack.send(Ok(ack)).is_err()
                         {
                             tracing::debug!("Supervisor lease ACK arrived after caller gave up");
+                        }
+                        continue;
+                    }
+                    if let Some(ack) = parse_supervisor_bot_ack(&text) {
+                        if pending_bot
+                            .as_ref()
+                            .is_some_and(|call| call.request.request_id() == ack.request_id)
+                            && pending_bot.take().unwrap().ack.send(Ok(ack)).is_err()
+                        {
+                            tracing::debug!("Supervisor bot ACK arrived after caller gave up");
                         }
                         continue;
                     }
@@ -2178,6 +2273,130 @@ mod tests {
         server.abort();
     }
 
+    /// A `supervisorLeaseV2` relay answers a `SupervisorHolderLookup` with a `SupervisorBotAck`
+    /// matched by request id; a v1-only relay is `Unsupported` and nothing is sent.
+    #[tokio::test]
+    async fn supervisor_bot_requests_round_trip_only_on_a_v2_relay() {
+        use crate::remote::protocol::{
+            SupervisorBotEntry, SupervisorBotHolder, SupervisorBotOutcome, SupervisorHolderLookup,
+        };
+        for v2 in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = RelayClient::with_identity(
+                format!("http://{}", listener.local_addr().unwrap()),
+                test_identity(),
+                LOCAL_GATEWAY_ADDR,
+            );
+            let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let mut capabilities = vec![SUPERVISOR_LEASE_CAPABILITY.to_string()];
+                if v2 {
+                    capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string());
+                }
+                let challenge = ControlChallenge {
+                    nonce: "bot-challenge".into(),
+                    timestamp: 1234,
+                    audience: None,
+                    capabilities,
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&challenge).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+                let _auth = socket.next().await.unwrap().unwrap();
+                let accepted = ControlAuthResponse {
+                    success: true,
+                    error: None,
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&accepted).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let Ok(request) = serde_json::from_str::<SupervisorBotRequest>(&text) else {
+                        continue;
+                    };
+                    let _ = seen_tx.send(text.to_string());
+                    let ack = |request_id: &str| SupervisorBotAck {
+                        request_id: request_id.into(),
+                        outcome: SupervisorBotOutcome::Ok,
+                        bots: None,
+                        bot: Some(SupervisorBotEntry {
+                            supervisor_id: "work".into(),
+                            name: "Work".into(),
+                            created_at: Some(1),
+                            holder: Some(SupervisorBotHolder {
+                                machine_id: "mach-b".into(),
+                                label: Some("Laptop B".into()),
+                                fence: 4,
+                                expires_in_secs: 60,
+                            }),
+                            hosted_by: Vec::new(),
+                        }),
+                        reason_code: None,
+                        conflict: None,
+                        claim_revision: None,
+                    };
+                    for request_id in ["stale-id", request.request_id()] {
+                        socket
+                            .send(Message::Text(
+                                serde_json::to_string(&ack(request_id)).unwrap().into(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+            let mut capability = client.subscribe_lease_capability();
+            let control = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client
+                        .run_control_session(&mut tokio::task::JoinSet::new())
+                        .await
+                }
+            });
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                capability.wait_for(|c| *c == Some(true)),
+            )
+            .await
+            .expect("capability published")
+            .expect("capability channel open");
+            assert_eq!(client.lease_bots_capability(), v2);
+            let lookup = SupervisorBotRequest::SupervisorHolderLookup(SupervisorHolderLookup {
+                request_id: "h1".into(),
+                supervisor_id: "work".into(),
+            });
+            let result = client
+                .supervisor_bot_request(lookup, Duration::from_secs(5))
+                .await;
+            if v2 {
+                let ack = result.expect("bot ack");
+                assert_eq!(ack.request_id, "h1");
+                let holder = ack.bot.and_then(|bot| bot.holder).expect("holder");
+                assert_eq!(holder.machine_id, "mach-b");
+                let sent = seen_rx.recv().await.expect("lookup sent");
+                assert!(sent.contains("SupervisorHolderLookup"), "{sent}");
+            } else {
+                assert_eq!(result, Err(LeaseCallError::Unsupported));
+                assert!(seen_rx.try_recv().is_err(), "nothing sent to a v1 relay");
+            }
+            control.abort();
+            let _ = control.await;
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn supervisor_lease_requests_round_trip_on_a_capable_relay() {
         use crate::remote::protocol::{SupervisorLeaseOutcome, SupervisorLeaseQuery};
@@ -2254,6 +2473,7 @@ mod tests {
                 .supervisor_lease_request(
                     SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                         request_id: "early".into(),
+                        supervisor_id: None,
                         no_holder_reported: false,
                     }),
                     Duration::from_secs(5),
@@ -2282,6 +2502,7 @@ mod tests {
             .supervisor_lease_request(
                 SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                     request_id: "q1".into(),
+                    supervisor_id: None,
                     no_holder_reported: false,
                 }),
                 Duration::from_secs(5),
@@ -2334,6 +2555,7 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseQuery(
                     crate::remote::protocol::SupervisorLeaseQuery {
                         request_id: "q".into(),
+                        supervisor_id: None,
                         no_holder_reported: false,
                     },
                 ),

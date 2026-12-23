@@ -14,13 +14,21 @@ type HighlightModule = typeof import("../../../lib/previewHighlight");
 let highlightModule: HighlightModule | undefined;
 let highlightLoad: Promise<HighlightModule | undefined> | undefined;
 
+export function isHighlightLoaded(): boolean {
+  return highlightModule !== undefined;
+}
+
 export function loadHighlight(): Promise<HighlightModule | undefined> {
+  if (highlightModule) return Promise.resolve(highlightModule);
   highlightLoad ??= import("../../../lib/previewHighlight").then(
     (loaded) => {
       highlightModule = loaded;
       return loaded;
     },
-    () => undefined,
+    () => {
+      highlightLoad = undefined;
+      return undefined;
+    },
   );
   return highlightLoad;
 }
@@ -29,6 +37,8 @@ export function loadHighlight(): Promise<HighlightModule | undefined> {
 const LANGUAGE_ALIASES: ReadonlyMap<string, string> = new Map([
   ["ts", "typescript"],
   ["tsx", "typescript"],
+  ["mts", "typescript"],
+  ["cts", "typescript"],
   ["typescript", "typescript"],
   ["js", "javascript"],
   ["jsx", "javascript"],
@@ -40,6 +50,7 @@ const LANGUAGE_ALIASES: ReadonlyMap<string, string> = new Map([
   ["rs", "rust"],
   ["rust", "rust"],
   ["py", "python"],
+  ["pyi", "python"],
   ["python", "python"],
   ["go", "go"],
   ["sh", "bash"],
@@ -52,8 +63,10 @@ const LANGUAGE_ALIASES: ReadonlyMap<string, string> = new Map([
   ["css", "css"],
   ["scss", "css"],
   ["html", "xml"],
+  ["htm", "xml"],
   ["xml", "xml"],
   ["svg", "xml"],
+  ["plist", "xml"],
   ["sql", "sql"],
   ["java", "java"],
   ["c", "c"],
@@ -63,6 +76,7 @@ const LANGUAGE_ALIASES: ReadonlyMap<string, string> = new Map([
   ["cc", "cpp"],
   ["cxx", "cpp"],
   ["hpp", "cpp"],
+  ["hh", "cpp"],
   ["csharp", "csharp"],
   ["c#", "csharp"],
   ["cs", "csharp"],
@@ -72,8 +86,10 @@ const LANGUAGE_ALIASES: ReadonlyMap<string, string> = new Map([
   ["swift", "swift"],
   ["kotlin", "kotlin"],
   ["kt", "kotlin"],
+  ["kts", "kotlin"],
   ["ini", "ini"],
   ["toml", "ini"],
+  ["cfg", "ini"],
   ["diff", "diff"],
   ["patch", "diff"],
   ["dockerfile", "dockerfile"],
@@ -82,6 +98,11 @@ const LANGUAGE_ALIASES: ReadonlyMap<string, string> = new Map([
 export function highlighterLanguageOf(fenceLanguage: string): string | null {
   const lower = fenceLanguage.toLowerCase();
   return LANGUAGE_ALIASES.get(lower) ?? null;
+}
+
+/** Pure path-to-grammar lookup against the already-loaded preview highlight module. */
+export function languageForPathSync(path: string): string | null {
+  return highlightModule?.languageForPath(path) ?? null;
 }
 
 export interface HighlightedCodeResult {
@@ -166,11 +187,17 @@ export const HighlightedCodeLines: React.FC<{
 
 /** True when a code block is too large to highlight; the plain code renders instead. */
 export function isCodeBlockTooLarge(code: string): boolean {
-  // Matches previewHighlight's own caps, used to skip the lazy load entirely.
+  // Matches previewHighlight's own caps (LF, CRLF and lone CR), used to skip the lazy load entirely.
   if (code.length > 512 * 1024) return true;
-  let newlines = 0;
+  let breaks = 0;
   for (let i = 0; i < code.length; i++) {
-    if (code.charCodeAt(i) === 10 && ++newlines >= 20000) return true;
+    const ch = code.charCodeAt(i);
+    if (ch === 10) {
+      if (++breaks >= 20000) return true;
+    } else if (ch === 13) {
+      if (i + 1 < code.length && code.charCodeAt(i + 1) === 10) i++;
+      if (++breaks >= 20000) return true;
+    }
   }
   return false;
 }

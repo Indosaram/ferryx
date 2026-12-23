@@ -591,11 +591,14 @@ pub fn remediation_due(consecutive_failures: u32, open_incident: bool) -> bool {
 }
 
 pub fn socket_paths(home: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    let dir = home.join(".ferryx").join("hub");
+    let dir = crate::supervisor_home::supervisor_home_in(
+        home,
+        &crate::supervisor_home::SupervisorId::default(),
+    );
     (dir.join("cron.sock"), dir.join("cron-run-now.sock"))
 }
 
-/// The sockets the hub serves: `cron.sock` and `cron-run-now.sock` under `~/.ferryx/hub`.
+/// The sockets the hub serves: `cron.sock` and `cron-run-now.sock` in the default bot's home.
 pub fn native_socket_paths(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     let (cron, run_now) = socket_paths(home);
     vec![cron, run_now]

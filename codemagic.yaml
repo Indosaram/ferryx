@@ -96,6 +96,14 @@ workflows:
             --skip native_terminal::renderer:: \
             --skip terminal::tests::test_spawn_startup_command_omo \
             2>&1 | tee "$CM_BUILD_DIR/test_lib.log"
+          cd ..
+          source scripts/lib/split-crates.sh
+          split_list=$(fx_split_crates_list .)
+          while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            cargo test --locked --manifest-path "$m" --no-fail-fast -- --test-threads=1 \
+              2>&1 | tee -a "$CM_BUILD_DIR/test_lib.log"
+          done <<< "$split_list"
 
     artifacts:
       - clippy.log

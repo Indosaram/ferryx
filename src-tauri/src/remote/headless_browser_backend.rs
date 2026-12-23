@@ -73,8 +73,18 @@ pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
 const MIN_VIEWPORT_SIDE: u32 = 200;
 
 /// The commands a headless tab serves.
-const HEADLESS_COMMANDS: [&str; 9] = [
-    "navigate", "back", "forward", "reload", "click", "fill", "keypress", "getState", "snapshot",
+const HEADLESS_COMMANDS: [&str; 11] = [
+    "navigate",
+    "back",
+    "forward",
+    "reload",
+    "click",
+    "fill",
+    "keypress",
+    "scroll",
+    "insertText",
+    "getState",
+    "snapshot",
 ];
 
 pub fn is_headless_browser_id(browser_id: &str) -> bool {
@@ -757,13 +767,10 @@ impl Shared {
                 decode_action_result(&result).map_err(page::fill_decode_error_to_remote)?;
                 done(Some(serde_json::json!({ "filled": true })))
             }
-            "keypress" => {
-                let key = params()?
-                    .get("key")
-                    .and_then(|key| key.as_str())
-                    .unwrap_or("");
-                let script = page::remote_keypress_script(key)
-                    .map_err(|error| RemoteBrowserError::InvalidRequest(error.to_string()))?;
+            "keypress" | "scroll" | "insertText" => {
+                let script =
+                    crate::browser::remote_input::build_input_script(&ctx.command, params()?)
+                        .map_err(|error| RemoteBrowserError::InvalidRequest(error.to_string()))?;
                 self.engine.evaluate(tab, &script).await?;
                 done(Some(serde_json::json!({ "dispatched": true })))
             }
@@ -953,7 +960,8 @@ mod cef {
 pub struct DaemonBrowserBackend {
     gui: Arc<dyn RemoteBrowserBackend>,
     headless: Arc<HeadlessBrowserBackend>,
-    /// Subscriptions of headless tabs, so a lease call naming only its subscription is routed.
+    /// Subscriptions of headless tabs, so a lease call naming only its subscription is routed. A
+    /// claim may name the socket's own subscription id rather than the one `subscribe_viewer` gave.
     headless_subscriptions: Mutex<std::collections::HashSet<String>>,
 }
 
@@ -1122,6 +1130,11 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         lease_epoch: u64,
     ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
         Box::pin(async move {
+            if is_headless_browser_id(browser_id) {
+                self.headless_subscriptions
+                    .lock()
+                    .insert(subscription_id.to_string());
+            }
             self.route(browser_id)
                 .claim_driver(
                     browser_id,
@@ -1140,9 +1153,9 @@ impl RemoteBrowserBackend for DaemonBrowserBackend {
         lease_epoch: u64,
     ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
         Box::pin(async move {
-            self.route_subscription(subscription_id)
-                .release_driver(subscription_id, lease_epoch)
-                .await
+            let backend = self.route_subscription(subscription_id);
+            self.headless_subscriptions.lock().remove(subscription_id);
+            backend.release_driver(subscription_id, lease_epoch).await
         })
     }
 

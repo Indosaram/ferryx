@@ -381,14 +381,19 @@ describe("RemoteApp account shell states", () => {
       return shellTunnel();
     });
     const picker = await openWorkspacePicker({ timeout: 5000 });
+    // The phone list folds the failed machine into its Offline row; expanding it shows the machine's Retry.
+    const offlineGroup = await within(picker).findByTestId("remote-sidebar-offline-group", undefined, { timeout: 5000 });
+    await act(async () => { fireEvent.click(offlineGroup); });
     const retry = await waitFor(() => within(machineSection(picker)).getByRole("button", { name: "Retry" }), { timeout: 5000 });
+    expect(picker.querySelector('[data-testid="remote-sidebar-row"]')).toBeNull();
 
-    // When the relay recovers and the section's Retry is pressed
+    // When the relay recovers and the machine's Retry is pressed
     refusing = false;
     await act(async () => { fireEvent.click(retry); });
 
-    // Then the machine is probed again and its worktrees are listed
+    // Then the machine is probed again, leaves the Offline row and its worktrees are listed
     await waitFor(() => requireSidebarRow(ACCOUNT_WS, "main", machineSection(picker)), { timeout: 5000 });
+    expect(within(picker).queryByTestId("remote-sidebar-offline-group")).toBeNull();
   }, 20000);
 
   it("a resume refused as UNAUTHORIZED names that reason and offers sign-in", async () => {

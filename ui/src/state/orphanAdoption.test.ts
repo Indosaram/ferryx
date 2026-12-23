@@ -55,6 +55,14 @@ describe("planOrphanAdoption", () => {
     ]);
   });
 
+  it("adopts a paired proxy with its machine's epoch", () => {
+    const summary = { sessionId: "daemon-session:b1", worktreePath: "/repo/feature", daemonEpoch: "serving",
+      targetEpoch: "target", incarnation: "i1", running: true };
+    const orphan = planOrphanAdoption([summary.sessionId], state({}), [summary]);
+    expect(orphan.adopt.map((entry) => entry.backend.daemonEpoch)).toEqual(["target"]);
+    expect(planWorktreeSessionAdoption("/repo/feature", state({}), [summary])?.backend.daemonEpoch).toBe("target");
+  });
+
   it("passes the source window's attach generation through as a floor", () => {
     const plan = planOrphanAdoption(["b1", "b2"], state({}), [
       { sessionId: "b1", worktreePath: "/repo", daemonEpoch: "e1", incarnation: "i1" },

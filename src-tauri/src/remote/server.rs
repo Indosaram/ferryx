@@ -43,7 +43,7 @@ use axum::{
     },
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -398,7 +398,7 @@ fn unix_now_secs() -> u64 {
 }
 
 /// A ticket may only name a socket route on this gateway.
-fn valid_socket_target(target: &str) -> bool {
+pub(crate) fn valid_socket_target(target: &str) -> bool {
     target == "/api/v1/events"
         || target.strip_prefix("/api/v1/terminal/").is_some_and(|id| {
             !id.is_empty()
@@ -686,10 +686,10 @@ pub(crate) struct WorkspaceSnapshotCache {
 }
 
 fn activity_rank(state: &str) -> u8 {
-    match state {
-        "waiting" | "blocked" => 3,
-        "done" => 2,
-        "working" => 1,
+    match ferryx_core::protocol_kernels::sanitize_activity_state(state) {
+        Some("waiting") => 3,
+        Some("done") => 2,
+        Some("working") => 1,
         _ => 0,
     }
 }
@@ -777,6 +777,11 @@ mod attention_inventory_tests {
             compute_attention_rollup(["working", "done"]).as_deref(),
             Some("done")
         );
+        assert_eq!(
+            compute_attention_rollup(["working", " Blocked ", "done"]).as_deref(),
+            Some("waiting")
+        );
+        assert_eq!(compute_attention_rollup(["idle", "unknown"]), None);
     }
 }
 
@@ -2982,6 +2987,11 @@ async fn machine_terminal_upgrade(
             .attach_machine_output(&target.session_id, query.after_sequence.map(|s| s.0))
             .ok_or("SESSION_NOT_FOUND")?
             .map_err(|_| "CAPACITY_EXCEEDED")?;
+        let attachment = if render_grid {
+            attachment.without_history()
+        } else {
+            attachment
+        };
         services.sessions.validate_machine_target(&target).await?;
         let (mut controllers, _geometry) = loop {
             let controllers = services.sessions.machine_controllers.lock().await;
@@ -3462,10 +3472,8 @@ async fn handle_machine_terminal_socket(
         snapshot: charged_snapshot,
         receiver: mut output,
         history_ranges,
-        deferred,
+        mut deferred,
     } = attachment;
-    // A grid viewer is sent screens, never history; only a byte-stream viewer can use it.
-    let mut deferred = deferred.filter(|_| !render_grid);
     let deferred_offered = deferred.is_some();
     let mut termination = output.termination();
     let snapshot = &charged_snapshot.value;
@@ -3833,6 +3841,14 @@ async fn handle_machine_terminal_socket(
                         drop(_permit);
                     } else {
                         for charged in batch.drain(..) {
+                            while let Ok(control) = control_rx.try_recv() {
+                                if machine_send(&mut sender, control, &mut termination)
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
                             let chunk = &charged.value;
                             if chunk.replay_gap.is_none()
                                 && last.is_some_and(|last| chunk.sequence <= last)
@@ -6525,6 +6541,7 @@ fn gateway_capability_names(
             capabilities.push("terminalStreamV1");
             capabilities.push(super::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY);
             capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
+            capabilities.push(super::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY);
             capabilities.push(super::machine_protocol::SHELL_PREFERENCE_CAPABILITY);
             capabilities.extend(reference_chat_control_capabilities());
         }
@@ -6546,6 +6563,7 @@ fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+        capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
         // The machine event socket carries a `panel.session` frame for every agent transition.
         capabilities.push(super::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
@@ -6553,9 +6571,6 @@ fn gateway_capability_names(
         capabilities.push(super::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
         // One browser command per request, on the same backend the remote UI already drives.
         capabilities.push(BROWSER_REMOTE_CAPABILITY);
-        // A paired desktop opens Structured Chat beside one of this host's panes and drives it
-        // here; the routes already require this branch's machine Control scope for every write.
-        capabilities.push(super::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY);
         if supervisor {
             capabilities.push(supervisor_api::SUPERVISOR_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
@@ -6563,6 +6578,7 @@ fn gateway_capability_names(
             capabilities.push(supervisor_api::SUPERVISOR_PEER_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY);
         }
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());
@@ -6691,6 +6707,7 @@ mod gateway_capability_name_tests {
         let names = gateway_capability_names(true, true, true, true, false, false);
         assert!(names.contains(&"directoryBrowseV1"));
         assert!(names.contains(&"terminalContinueV1"));
+        assert!(names.contains(&"sessionAgentLaunchV1"));
         assert!(names.contains(&REFERENCE_HISTORY_DELTA_V1));
         assert_eq!(
             names
@@ -6724,25 +6741,19 @@ mod gateway_capability_name_tests {
     }
 
     #[test]
-    fn only_machine_control_is_offered_structured_chat_for_a_paired_pane() {
-        let capability = crate::remote::structured_chat_forward::STRUCTURED_CHAT_CAPABILITY;
-        assert_eq!(capability, "structuredChatV1");
-        assert!(
-            gateway_capability_names(true, true, true, false, false, false).contains(&capability)
-        );
-        assert!(
-            !gateway_capability_names(true, true, false, true, true, true).contains(&capability)
-        );
-        assert!(
-            !gateway_capability_names(true, false, true, true, true, true).contains(&capability)
-        );
-        assert!(
-            !gateway_capability_names(false, true, true, true, true, true).contains(&capability)
-        );
-    }
-
-    #[test]
     fn a_view_device_is_never_offered_exec_or_tcp_forward() {
+        assert!(
+            !gateway_capability_names(true, true, false, true, true, true)
+                .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+        );
+        assert!(
+            gateway_capability_names(true, true, true, false, false, false)
+                .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+        );
+        assert!(
+            !gateway_capability_names(true, false, true, true, true, true)
+                .contains(&crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+        );
         let names = gateway_capability_names(true, true, false, true, false, false);
         assert!(!names.contains(&crate::remote::exec_api::EXEC_CAPABILITY));
         assert!(!names.contains(&crate::remote::tcp_forward::TCP_FORWARD_CAPABILITY));
@@ -7582,68 +7593,92 @@ async fn worktree_file_read_boundary(
     .map_err(|_| machine_error(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"))?;
     let req: wfr::WorktreeFileReadRequest =
         serde_json::from_slice(&body).map_err(|_| E::InvalidRequest)?;
-    let root = match req.root()? {
-        ReadRoot::Session(id) => {
-            // A machine-only session is answered exactly like an unknown one for a Mirror
-            // device, before anything else is looked up, so the route is no existence oracle.
-            reference_chat_ensure_visible(&state, &device, &id)
-                .await
-                .map_err(|_| E::SessionNotFound)?;
-            if crate::terminal::paired_runtime::Runtime::owns(&id) {
-                return Err(E::UnsupportedRemote.into());
-            }
-            let details = state
-                .session_backend
-                .describe_session(&id)
-                .await
-                .map_err(|_| E::SessionNotFound)?;
-            if details
-                .workspace_id
-                .as_deref()
-                .is_some_and(workspace_runs_off_host)
-            {
-                return Err(E::UnsupportedRemote.into());
-            }
-            let cwd = details.worktree_path.ok_or(E::WorktreeNotFound)?;
-            let roots = SessionRoots::of(&state);
-            let workspace_id = details.workspace_id;
-            crate::ipc::run_blocking(move || {
-                Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
-            })
-            .await
-            .map_err(|_| E::Unavailable)?
-            .ok_or(E::WorktreeNotFound)?
-        }
-        ReadRoot::Worktree { workspace_id, slug } => {
-            if workspace_runs_off_host(&workspace_id) {
-                return Err(E::UnsupportedRemote.into());
-            }
-            let registry = state.workspace_registry.clone();
-            let resolved = crate::ipc::run_blocking(move || {
-                Ok(crate::ipc::worktree::remote_worktree_path(
-                    &registry,
-                    &workspace_id,
-                    &slug,
-                ))
-            })
-            .await
-            .map_err(|_| E::Unavailable)?;
-            if device.access_scope == DeviceAccessScope::Mirror
-                && device.permission != DevicePermission::Control
-            {
-                // A missing worktree and one this device cannot see get the same answer, so the
-                // route is no existence oracle for worktrees either.
-                let root = resolved.map_err(|_| E::SessionNotFound)?;
-                if !worktree_has_visible_session(&state, &device, &root).await {
-                    return Err(E::SessionNotFound.into());
+    let root_req = req.root()?;
+    let root_lookup = async {
+        match root_req {
+            ReadRoot::Session(id) => {
+                // A machine-only session is answered exactly like an unknown one for a Mirror
+                // device, before anything else is looked up, so the route is no existence oracle.
+                reference_chat_ensure_visible(&state, &device, &id)
+                    .await
+                    .map_err(|_| Refusal::from(E::SessionNotFound))?;
+                if crate::terminal::paired_runtime::Runtime::owns(&id) {
+                    return Err(E::UnsupportedRemote.into());
                 }
-                root
-            } else {
-                resolved.map_err(|_| E::WorktreeNotFound)?
+                let details = state
+                    .session_backend
+                    .describe_session(&id)
+                    .await
+                    .map_err(|_| Refusal::from(E::SessionNotFound))?;
+                if details
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(workspace_runs_off_host)
+                {
+                    return Err(E::UnsupportedRemote.into());
+                }
+                let cwd = details
+                    .worktree_path
+                    .ok_or_else(|| Refusal::from(E::WorktreeNotFound))?;
+                let raw_cwd = cwd.clone();
+                let roots = SessionRoots::of(&state);
+                let workspace_id = details.workspace_id;
+                let root = crate::ipc::run_blocking(move || {
+                    Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
+                })
+                .await
+                .map_err(|_| Refusal::from(E::Unavailable))?
+                .ok_or_else(|| Refusal::from(E::WorktreeNotFound))?;
+                Ok::<_, Refusal>((root, vec![raw_cwd], Some(id)))
+            }
+            ReadRoot::Worktree { workspace_id, slug } => {
+                if workspace_runs_off_host(&workspace_id) {
+                    return Err(E::UnsupportedRemote.into());
+                }
+                let roots = SessionRoots::of(&state);
+                let mirror_only = device.access_scope == DeviceAccessScope::Mirror;
+                let resolved = crate::ipc::run_blocking(move || {
+                    Ok(roots.registered_worktree_root(&workspace_id, &slug, mirror_only))
+                })
+                .await
+                .map_err(|_| Refusal::from(E::Unavailable))?;
+                let root = if device.access_scope == DeviceAccessScope::Mirror
+                    && device.permission != DevicePermission::Control
+                {
+                    // A missing worktree and one this device cannot see get the same answer, so the
+                    // route is no existence oracle for worktrees either.
+                    let root = resolved.ok_or_else(|| Refusal::from(E::SessionNotFound))?;
+                    if !worktree_has_visible_session(&state, &device, &root).await {
+                        return Err(E::SessionNotFound.into());
+                    }
+                    root
+                } else {
+                    resolved.ok_or_else(|| Refusal::from(E::WorktreeNotFound))?
+                };
+                Ok::<_, Refusal>((root, Vec::new(), None))
             }
         }
     };
-    let read = crate::ipc::run_blocking(move || Ok(wfr::read_in_root(&root, &req.path, req.line)));
+    let (root, aliases, session_id) = tokio::select! {
+        biased;
+        _ = revoked.wait_for(|revoked| *revoked) => {
+            return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+        }
+        resolved = tokio::time::timeout_at(deadline, root_lookup) => {
+            resolved.map_err(|_| gateway_timeout())??
+        }
+    };
+    let read_root = root.clone();
+    let read_aliases = aliases.clone();
+    let read_path = req.path.clone();
+    let read_line = req.line;
+    let read = crate::ipc::run_blocking(move || {
+        Ok(if read_aliases.is_empty() {
+            wfr::read_in_root(&read_root, &read_path, read_line)
+        } else {
+            wfr::read_in_root_with_options(&read_root, &read_aliases, None, &read_path, read_line)
+        })
+    });
     let outcome = tokio::select! {
         biased;
         _ = revoked.wait_for(|revoked| *revoked) => {
@@ -7651,9 +7686,71 @@ async fn worktree_file_read_boundary(
         }
         outcome = tokio::time::timeout_at(deadline, read) => outcome,
     };
-    let file = outcome
+    let initial = outcome
         .map_err(|_| gateway_timeout())?
-        .map_err(|_| E::Unavailable)??;
+        .map_err(|_| E::Unavailable)?;
+    let file = match initial {
+        Ok(file) => file,
+        Err(initial_err) if wfr::can_retry_from_live_cwd(&req.path, initial_err) => {
+            let live_cwd = match session_id.as_deref() {
+                Some(id) => {
+                    let cwd_fut = state.session_backend.live_cwd(id);
+                    tokio::select! {
+                        biased;
+                        _ = revoked.wait_for(|revoked| *revoked) => {
+                            return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+                        }
+                        cwd = tokio::time::timeout_at(deadline, cwd_fut) => {
+                            cwd.map_err(|_| gateway_timeout())?
+                        }
+                    }
+                }
+                None => None,
+            };
+            if let Some(live_cwd) = live_cwd {
+                let retry_root = root.clone();
+                let retry_aliases = aliases.clone();
+                let retry_path = req.path.clone();
+                let retry_line = req.line;
+                let retry = crate::ipc::run_blocking(move || {
+                    let Ok(canonical_root) = std::fs::canonicalize(&retry_root) else {
+                        return Ok(Err(initial_err));
+                    };
+                    let Ok(canonical_live) = std::fs::canonicalize(live_cwd) else {
+                        return Ok(Err(initial_err));
+                    };
+                    if canonical_live == canonical_root
+                        || !wfr::path_starts_with(&canonical_live, &canonical_root)
+                    {
+                        return Ok(Err(initial_err));
+                    }
+                    Ok(wfr::read_in_root_with_options(
+                        &retry_root,
+                        &retry_aliases,
+                        Some(&canonical_live),
+                        &retry_path,
+                        retry_line,
+                    ))
+                });
+                let retry_outcome = tokio::select! {
+                    biased;
+                    _ = revoked.wait_for(|revoked| *revoked) => {
+                        return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+                    }
+                    outcome = tokio::time::timeout_at(deadline, retry) => outcome,
+                };
+                retry_outcome
+                    .map_err(|_| gateway_timeout())?
+                    .map_err(|_| E::Unavailable)??
+            } else {
+                return Err(initial_err.into());
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if *revoked.borrow() {
+        return Err(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED").into());
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
 }
 
@@ -7700,6 +7797,31 @@ impl SessionRoots {
         manager.resolve_registered_worktree_ancestor(cwd)?;
         std::fs::canonicalize(cwd).ok()
     }
+
+    fn registered_worktree_root(
+        &self,
+        workspace_id: &str,
+        slug: &str,
+        mirror_only: bool,
+    ) -> Option<PathBuf> {
+        if let Ok(path) =
+            crate::ipc::worktree::remote_worktree_path(&self.registry, workspace_id, slug)
+        {
+            return Some(path);
+        }
+        let manager = self
+            .machine
+            .as_ref()?
+            .worktree_manager(workspace_id, mirror_only)
+            .ok()?;
+        let worktree = manager.find_worktree_by_slug(workspace_id, slug).ok()??;
+        let canonical = manager.canonical_allowed_path(&worktree.path).ok()?;
+        crate::worktree::WorktreeManager::format_branch_name(workspace_id, slug).ok()?;
+        if !manager.is_identity_branch(worktree.branch_short_name(), workspace_id, slug) {
+            return None;
+        }
+        Some(canonical)
+    }
 }
 
 /// Whether some session `device` can see runs in the worktree at `root` on this host, the
@@ -7743,7 +7865,9 @@ async fn worktree_has_visible_session(
             .filter(|(_, workspace_id, cwd)| {
                 roots
                     .registered_session_root(workspace_id.as_deref(), cwd)
-                    .is_some_and(|session_root| session_root.starts_with(&root))
+                    .is_some_and(|session_root| {
+                        super::worktree_file_read::path_starts_with(&session_root, &root)
+                    })
             })
             .map(|(id, _, _)| id)
             .collect::<Vec<_>>())
@@ -8299,131 +8423,6 @@ mod file_read_session_base_tests {
                 .ok()
                 .flatten(),
             None
-        );
-    }
-
-    async fn terminal_cwd_code(
-        backend: &dyn RemoteSessionBackend,
-        terminal: &str,
-    ) -> (StatusCode, String) {
-        let response = match structured_chat_terminal_cwd(backend, terminal).await {
-            Err(refusal) => refusal.into_response(),
-            Ok(cwd) => panic!("{terminal} must be refused, resolved to {cwd}"),
-        };
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        (
-            status,
-            body["error"]["code"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        )
-    }
-
-    #[tokio::test]
-    async fn a_structured_chat_beside_a_terminal_runs_in_that_shells_directory() {
-        let worktree = std::env::temp_dir().join("wt");
-        let live = worktree.join("sub");
-        let backend = LiveCwdBackend {
-            worktree: worktree.clone(),
-            live: Some(live.clone()),
-        };
-        assert_eq!(
-            structured_chat_terminal_cwd(&backend, "s1").await.ok(),
-            Some(live.to_string_lossy().into_owned()),
-            "the shell's live cwd wins"
-        );
-        let backend = LiveCwdBackend {
-            worktree: worktree.clone(),
-            live: None,
-        };
-        assert_eq!(
-            structured_chat_terminal_cwd(&backend, "s1").await.ok(),
-            Some(worktree.to_string_lossy().into_owned()),
-            "with no live cwd the session's worktree is the directory"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_terminal_on_another_machine_falls_back_to_the_sent_worktree_cwd() {
-        let worktree = std::env::temp_dir().join("wt");
-        let sent = worktree.to_string_lossy().into_owned();
-        let body = |terminal: &str, cwd: &str| -> CreateSessionBody {
-            serde_json::from_value(serde_json::json!({
-                "provider": "codex", "cwd": cwd, "terminalSessionId": terminal,
-            }))
-            .unwrap()
-        };
-        let ssh = SshWorkspace(LiveCwdBackend {
-            worktree: worktree.clone(),
-            live: None,
-        });
-        let local = LiveCwdBackend {
-            worktree: worktree.clone(),
-            live: None,
-        };
-        for (backend, terminal) in [
-            (&ssh as &dyn RemoteSessionBackend, "s1"),
-            (&local as &dyn RemoteSessionBackend, "gone"),
-        ] {
-            let mut fallback = body(terminal, "/repo/external-wt");
-            assert!(structured_chat_bind_terminal(backend, &mut fallback)
-                .await
-                .is_ok());
-            assert_eq!(fallback.cwd, "/repo/external-wt");
-            assert_eq!(
-                fallback.terminal_session_id, None,
-                "an unresolvable terminal is not bound"
-            );
-        }
-        // With no cwd to fall back on the refusal stands; a local terminal binds and wins.
-        assert!(structured_chat_bind_terminal(&ssh, &mut body("s1", ""))
-            .await
-            .is_err());
-        let mut bound = body("s1", "/elsewhere");
-        assert!(structured_chat_bind_terminal(&local, &mut bound)
-            .await
-            .is_ok());
-        assert_eq!(
-            (bound.cwd.as_str(), bound.terminal_session_id.as_deref()),
-            (sent.as_str(), Some("s1"))
-        );
-    }
-
-    #[tokio::test]
-    async fn a_structured_chat_never_runs_beside_a_terminal_on_another_machine() {
-        let worktree = std::env::temp_dir().join("wt");
-        let backend = LiveCwdBackend {
-            worktree: worktree.clone(),
-            live: Some(worktree.clone()),
-        };
-        assert_eq!(
-            terminal_cwd_code(&backend, "gone").await,
-            (StatusCode::NOT_FOUND, "NOT_FOUND".to_owned())
-        );
-        assert_eq!(
-            terminal_cwd_code(&backend, "daemon-session:abc").await,
-            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
-        );
-        let ssh = SshWorkspace(LiveCwdBackend {
-            worktree: worktree.clone(),
-            live: None,
-        });
-        assert_eq!(
-            terminal_cwd_code(&ssh, "s1").await,
-            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
-        );
-        let relative = LiveCwdBackend {
-            worktree: PathBuf::from("relative/wt"),
-            live: None,
-        };
-        assert_eq!(
-            terminal_cwd_code(&relative, "s1").await,
-            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
         );
     }
 }
@@ -10653,12 +10652,8 @@ fn reference_chat_agent_status(
     if !report.self_reported {
         return None;
     }
-    match report.state.trim().to_ascii_lowercase().as_str() {
-        "blocked" | "waiting" => Some("blocked".to_string()),
-        "working" => Some("working".to_string()),
-        "idle" | "done" => Some("idle".to_string()),
-        _ => None,
-    }
+    ferryx_core::protocol_kernels::AgentStateWord::parse(&report.state)
+        .map(|word| word.as_str().to_string())
 }
 
 /// [reference_chat_prompt_session] for a detector about to read `screen` for `agent`.
@@ -11219,22 +11214,57 @@ where
     .await
     {
         Ok(mut page) => {
-            reference_chat_attach_composer(&state, &read.identity, &mut page).await;
-            match crate::remote::reference_chat::history_delta::reference_history_negotiate(
-                &page,
-                &stream.stream_id,
-                cursor.as_ref(),
-                after.as_ref(),
-            ) {
-                Ok(crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(_)) => {
-                    ([(header::CACHE_CONTROL, "no-store")], Json(&page)).into_response()
+            if after.is_none() {
+                if cursor.is_none() {
+                    reference_chat_attach_composer(&state, &read.identity, &mut page).await;
                 }
-                Ok(
-                    crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
-                        body,
-                    ),
-                ) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
-                Err(error) => reference_chat_refusal(&error),
+                match crate::remote::reference_chat::history_delta::reference_history_negotiate(
+                    &page,
+                    &stream.stream_id,
+                    cursor.as_ref(),
+                    None,
+                ) {
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(
+                            negotiated,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(negotiated)).into_response(),
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
+                            body,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
+                    Err(error) => reference_chat_refusal(&error),
+                }
+            } else {
+                match crate::remote::reference_chat::history_delta::reference_history_negotiate(
+                    &page,
+                    &stream.stream_id,
+                    cursor.as_ref(),
+                    after.as_ref(),
+                ) {
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Page(
+                            negotiated,
+                        ),
+                    ) => ([(header::CACHE_CONTROL, "no-store")], Json(negotiated)).into_response(),
+                    Ok(
+                        crate::remote::reference_chat::history_delta::ReferenceHistoryRead::Negotiated(
+                            mut body,
+                        ),
+                    ) => {
+                        if let crate::remote::reference_chat::types::ReferenceHistoryDeltaResponse::Reset {
+                            page: ref mut reset_page,
+                            ..
+                        } = *body
+                        {
+                            reference_chat_attach_composer(&state, &read.identity, reset_page)
+                                .await;
+                        }
+                        ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+                    }
+                    Err(error) => reference_chat_refusal(&error),
+                }
             }
         }
         Err(error) => reference_chat_refusal(&error),
@@ -12890,926 +12920,6 @@ async fn reference_chat_control(
     }
 }
 
-// =============================================================================================
-// Structured agent chat (lane G1, chat-t3-parity plan) — the routes
-// =============================================================================================
-//
-// Every route runs on the same listener as the rest of `create_remote_router`, behind the same
-// bearer token as `authenticate_machine_request`, and with Control permission required for every
-// mutation. Sessions are independent of terminal panes: POST /sessions spawns the provider
-// (`codex app-server`) as a child of THIS gateway process, so a GUI restart never kills it and
-// DELETE /sessions (or gateway exit) does.
-//
-//   POST   /api/v1/structured-chat/sessions                          {provider, cwd, model?, effort?, permissionMode}
-//   GET    /api/v1/structured-chat/sessions
-//   POST   /api/v1/structured-chat/sessions/{sessionId}/turns        {text, attachments?: [{path}]}
-//   GET    /api/v1/structured-chat/sessions/{sessionId}/history?after=<seq>
-//   GET    /api/v1/structured-chat/sessions/{sessionId}/events?after=<seq>   (long-poll)
-//   POST   /api/v1/structured-chat/sessions/{sessionId}/steer        {text}
-//   POST   /api/v1/structured-chat/sessions/{sessionId}/interrupt
-//   POST   /api/v1/structured-chat/sessions/{sessionId}/rollback     {turns: n}
-//   POST   /api/v1/structured-chat/sessions/{sessionId}/approvals/{requestId} {decision}
-//   PUT    /api/v1/structured-chat/sessions/{sessionId}/settings     {model?, effort?, permissionMode?}
-//   GET    /api/v1/structured-chat/sessions/{sessionId}/capabilities
-//   POST   /api/v1/structured-chat/sessions/{sessionId}/clear
-//   POST   /api/v1/structured-chat/sessions/{sessionId}/compact
-//   DELETE /api/v1/structured-chat/sessions/{sessionId}
-
-use crate::structured_chat::{
-    store::StructuredChatStore, ApprovalBody, CreateSessionBody, RollbackBody, SessionSettings,
-    SteerBody, TurnBody,
-};
-
-/// The largest structured-chat body a route reads off the wire. Text and attachment paths only;
-/// file bytes are never uploaded here.
-pub(crate) const STRUCTURED_CHAT_BODY_MAX: usize = 256 * 1024;
-
-/// The store every structured-chat route shares, opened lazily on the async path.
-async fn structured_chat_store() -> Result<&'static Arc<StructuredChatStore>, Refusal> {
-    static STORE: tokio::sync::OnceCell<Arc<StructuredChatStore>> =
-        tokio::sync::OnceCell::const_new();
-    STORE
-        .get_or_try_init(StructuredChatStore::open)
-        .await
-        // `Refusal` is pointer-sized, so the route handlers keep a small error type.
-        .map_err(|error| Refusal::from(structured_chat_error(error)))
-}
-
-/// The store the routes share, for a test that stands a session in it without a provider.
-#[cfg(test)]
-pub(crate) async fn structured_chat_test_store() -> &'static Arc<StructuredChatStore> {
-    match structured_chat_store().await {
-        Ok(store) => store,
-        Err(_) => panic!("the structured-chat store must open"),
-    }
-}
-
-/// The HTTP status a structured-chat failure maps to.
-fn structured_chat_status(error: &crate::structured_chat::StructuredChatError) -> StatusCode {
-    use crate::structured_chat::StructuredChatError;
-    match error {
-        StructuredChatError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
-        StructuredChatError::NotFound => StatusCode::NOT_FOUND,
-        StructuredChatError::Conflict(_) | StructuredChatError::Unsupported(_) => {
-            StatusCode::CONFLICT
-        }
-        StructuredChatError::Provider(_) => StatusCode::BAD_GATEWAY,
-    }
-}
-
-fn structured_chat_error(error: crate::structured_chat::StructuredChatError) -> Response {
-    machine_error_with_details(
-        structured_chat_status(&error),
-        error.code(),
-        error.message(),
-        serde_json::Map::new(),
-    )
-}
-
-fn structured_chat_ok(data: serde_json::Value) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(data),
-    )
-        .into_response()
-}
-
-/// The device a structured-chat request runs as, with Control required for mutations.
-async fn structured_chat_admit_mutation(
-    state: &Arc<RemoteGatewayState>,
-    headers: &HeaderMap,
-) -> Result<DeviceInfo, Refusal> {
-    let device = authenticate_machine_request_async(state, headers)
-        .await
-        .map_err(|response| *response)?;
-    if device.permission != DevicePermission::Control {
-        return Err(machine_error(StatusCode::FORBIDDEN, "FORBIDDEN").into());
-    }
-    Ok(device)
-}
-
-async fn structured_chat_body<B: serde::de::DeserializeOwned>(
-    request: axum::extract::Request,
-) -> Result<B, Refusal> {
-    use axum::extract::FromRequest;
-    let bytes = axum::body::Bytes::from_request(request, &())
-        .await
-        .map_err(|error| {
-            let too_large = error.status() == StatusCode::PAYLOAD_TOO_LARGE;
-            Refusal::from(machine_error(
-                if too_large {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                } else {
-                    StatusCode::BAD_REQUEST
-                },
-                if too_large {
-                    "PAYLOAD_TOO_LARGE"
-                } else {
-                    "INVALID_REQUEST"
-                },
-            ))
-        })?;
-    serde_json::from_slice::<B>(&bytes)
-        .map_err(|_| Refusal::from(machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST")))
-}
-
-/// POST /api/v1/structured-chat/sessions
-async fn structured_chat_create(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let mut body: CreateSessionBody = structured_chat_body(request).await?;
-    structured_chat_bind_terminal(state.session_backend.as_ref(), &mut body).await?;
-    let store = structured_chat_store().await?;
-    let extra_roots = structured_chat_workspace_roots(&state).await;
-    let summary = store
-        .create_session_with_roots(&body, &extra_roots)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(summary).expect("summary serializes"),
-    ))
-}
-
-/// The registered workspace roots a structured chat may also run in, beside the user's home.
-async fn structured_chat_workspace_roots(state: &RemoteGatewayState) -> Vec<std::path::PathBuf> {
-    let workspaces = state
-        .machine_services
-        .as_ref()
-        .map(|services| Arc::clone(&services.workspaces));
-    match workspaces {
-        Some(workspaces) => crate::ipc::run_blocking(move || {
-            Ok(workspaces
-                .catalog()
-                .ok()
-                .map(|catalog| {
-                    catalog
-                        .workspaces
-                        .values()
-                        .filter(|row| {
-                            matches!(
-                                row.availability,
-                                super::machine_protocol::Availability::Ready
-                            )
-                        })
-                        .map(|row| row.repo_root.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default())
-        })
-        .await
-        .unwrap_or_default(),
-        None => Vec::new(),
-    }
-}
-
-/// POST /api/v1/structured-chat/sessions/open-for-pane
-///
-/// Opens the structured chat that sits beside one of THIS host's terminal panes, for a paired
-/// desktop that proxies the pane. The caller names the pane and the daemon incarnation it
-/// attached to, never a path: the directory is the pane's own live cwd on this host, and only its
-/// relative label goes back. A running session for the same provider in that directory is
-/// reused, so reopening never starts a second provider. A pane of another incarnation is
-/// `TARGET_EXPIRED`; an unknown or ended pane is `NOT_FOUND`.
-async fn structured_chat_open_for_pane(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    use super::structured_chat_forward::{OpenForPaneBody, OpenedForPane};
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: OpenForPaneBody = structured_chat_body(request).await?;
-    let current = state
-        .daemon_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
-    if body.daemon_epoch.0 != current {
-        return Err(structured_chat_pane_expired(format!(
-            "the pane names daemon incarnation {}; this host is at {current}",
-            body.daemon_epoch.0
-        )));
-    }
-    structured_chat_pane_validate(&state, &body).await?;
-    let cwd =
-        structured_chat_terminal_cwd(state.session_backend.as_ref(), &body.pane_session_id).await?;
-    let extra_roots = structured_chat_workspace_roots(&state).await;
-    let (canonical, cwd_label) = {
-        let cwd = cwd.clone();
-        let roots = extra_roots.clone();
-        crate::ipc::run_blocking(move || {
-            let canonical =
-                std::fs::canonicalize(&cwd).unwrap_or_else(|_| std::path::PathBuf::from(&cwd));
-            let label = structured_chat_relative_label(&canonical, &roots);
-            Ok((canonical, label))
-        })
-        .await
-        .map_err(|error| {
-            Refusal::from(structured_chat_error(
-                crate::structured_chat::StructuredChatError::Provider(error.to_string()),
-            ))
-        })?
-    };
-    // Opens for the same provider in the same directory run one at a time, so two racing for one
-    // pane cannot both find no session and start two providers. Opens for any other pane or
-    // provider never wait on this one, however long its provider takes to start.
-    let gate = open_for_pane_gate(&body.provider, &canonical);
-    let _opening = gate.lock().await;
-    let store = structured_chat_store().await?;
-    let summary = match store.running_session_for(&body.provider, &canonical).await {
-        Some(running) => running,
-        None => {
-            let create = CreateSessionBody {
-                provider: body.provider.clone(),
-                cwd,
-                terminal_session_id: Some(body.pane_session_id.clone()),
-                model: None,
-                effort: None,
-                permission_mode: None,
-                execution_mode: None,
-                agent_name: None,
-                fast_mode: None,
-                additional_dirs: Vec::new(),
-            };
-            store
-                .create_session_with_roots(&create, &extra_roots)
-                .await
-                .map_err(|error| Refusal::from(structured_chat_error(error)))?
-        }
-    };
-    Ok(structured_chat_ok(
-        serde_json::to_value(OpenedForPane {
-            session_id: summary.session_id,
-            cwd_label,
-        })
-        .expect("an opened session serializes"),
-    ))
-}
-
-/// The lock one open-for-pane holds for `provider` in the canonical directory `cwd`.
-///
-/// Every caller for the same pair gets the same lock while any of them still holds it; a pair
-/// nobody holds is dropped from the table, so the table only grows with opens in flight.
-pub(crate) fn open_for_pane_gate(provider: &str, cwd: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    use std::sync::{LazyLock, PoisonError, Weak};
-    type Gates = std::collections::HashMap<(String, PathBuf), Weak<tokio::sync::Mutex<()>>>;
-    static GATES: LazyLock<std::sync::Mutex<Gates>> = LazyLock::new(Default::default);
-    let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
-    gates.retain(|_, gate| gate.strong_count() > 0);
-    let key = (provider.to_owned(), cwd.to_path_buf());
-    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
-        return gate;
-    }
-    let gate = Arc::new(tokio::sync::Mutex::new(()));
-    gates.insert(key, Arc::downgrade(&gate));
-    gate
-}
-
-/// The label a pane's directory is shown by off this host: its path under the deepest registered
-/// workspace root (`.` for the root itself), else only its final name. Never a host path.
-fn structured_chat_relative_label(
-    canonical: &std::path::Path,
-    roots: &[std::path::PathBuf],
-) -> String {
-    roots
-        .iter()
-        .filter_map(|root| {
-            let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            canonical
-                .strip_prefix(&root)
-                .ok()
-                .map(|rest| (root.components().count(), rest.to_path_buf()))
-        })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, rest)| {
-            let rest = rest.to_string_lossy().replace('\\', "/");
-            if rest.is_empty() {
-                ".".to_owned()
-            } else {
-                rest
-            }
-        })
-        .unwrap_or_else(|| {
-            canonical
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| ".".to_owned())
-        })
-}
-
-/// The refusal a pane of another daemon incarnation earns: the caller re-attaches, never retries.
-fn structured_chat_pane_expired(message: String) -> Refusal {
-    let mut details = serde_json::Map::new();
-    details.insert("cause".into(), serde_json::Value::from("expired"));
-    Refusal::from(machine_error_with_details(
-        StatusCode::GONE,
-        "TARGET_EXPIRED",
-        &message,
-        details,
-    ))
-}
-
-/// This host's own fence: the pane must be live here in the named incarnation and owner.
-async fn structured_chat_pane_validate(
-    state: &Arc<RemoteGatewayState>,
-    body: &super::structured_chat_forward::OpenForPaneBody,
-) -> Result<(), Refusal> {
-    let services = state.machine_services.as_ref().ok_or_else(|| {
-        Refusal::from(machine_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "MACHINE_SERVICE_UNAVAILABLE",
-        ))
-    })?;
-    let identity = load_gateway_identity(Arc::clone(state)).await?;
-    let target = crate::remote::machine_protocol::RemoteTerminalTarget {
-        machine_id: identity.machine_id,
-        daemon_epoch: body.daemon_epoch,
-        session_id: body.pane_session_id.clone(),
-    };
-    match services.sessions.validate_machine_target(&target).await {
-        Ok(_) => Ok(()),
-        Err(code) => Err(match code.as_str() {
-            "STALE_EPOCH" | "SESSION_OWNERSHIP_CHANGED" => structured_chat_pane_expired(format!(
-                "this host no longer serves that pane: {code}"
-            )),
-            "MACHINE_SERVICE_UNAVAILABLE" => Refusal::from(machine_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "MACHINE_SERVICE_UNAVAILABLE",
-            )),
-            _ => Refusal::from(structured_chat_error(
-                crate::structured_chat::StructuredChatError::NotFound,
-            )),
-        }),
-    }
-}
-
-/// The directory a chat opened beside a host terminal runs in: the shell's live cwd, else the
-/// session's worktree. A remote client names the terminal, never a host path, so this is where
-/// the path comes from. A terminal whose shell runs on another machine is refused, because its
-/// cwd names a directory on that machine.
-async fn structured_chat_terminal_cwd(
-    backend: &dyn RemoteSessionBackend,
-    terminal: &str,
-) -> Result<String, Refusal> {
-    use crate::structured_chat::StructuredChatError;
-    let refuse = |error: StructuredChatError| Refusal::from(structured_chat_error(error));
-    let details = session_is_host_local(backend, terminal)
-        .await
-        .map_err(|(status, _)| {
-            refuse(if status == StatusCode::NOT_FOUND {
-                StructuredChatError::NotFound
-            } else {
-                StructuredChatError::InvalidRequest(
-                    "this terminal runs on another machine; structured chat runs beside a terminal on this host".into(),
-                )
-            })
-        })?;
-    let cwd = match backend
-        .live_cwd(terminal)
-        .await
-        .filter(|path| path.is_absolute())
-    {
-        Some(live) => live,
-        None => details
-            .worktree_path
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| {
-                refuse(StructuredChatError::InvalidRequest(
-                    "this terminal's working directory is unknown".into(),
-                ))
-            })?,
-    };
-    Ok(cwd.to_string_lossy().into_owned())
-}
-
-/// Binds a chat to the terminal it names only when that shell's cwd is local and resolvable. A
-/// terminal on another machine (SSH, relayed) or one this host cannot describe keeps the cwd the
-/// client sent (its worktree), unbound, so it opens exactly as it did before terminal binding.
-async fn structured_chat_bind_terminal(
-    backend: &dyn RemoteSessionBackend,
-    body: &mut CreateSessionBody,
-) -> Result<(), Refusal> {
-    let Some(terminal) = body.terminal_session_id.clone() else {
-        return Ok(());
-    };
-    match structured_chat_terminal_cwd(backend, &terminal).await {
-        Ok(cwd) => body.cwd = cwd,
-        Err(refusal) if body.cwd.is_empty() => return Err(refusal),
-        Err(_) => body.terminal_session_id = None,
-    }
-    Ok(())
-}
-
-/// GET /api/v1/structured-chat/sessions
-async fn structured_chat_list_sessions(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(|response| *response)?;
-    let store = structured_chat_store().await?;
-    Ok(structured_chat_ok(
-        serde_json::json!({"sessions": store.list_sessions().await}),
-    ))
-}
-
-/// POST /api/v1/structured-chat/sessions/{sessionId}/turns
-async fn structured_chat_turn(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let remote_turn = request_is_remote_device(&headers);
-    let body: TurnBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    let seq = store
-        .start_turn(&session_id, &body)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    if remote_turn {
-        let store = Arc::clone(store);
-        state.activity_lease.hold_during_turn(move || {
-            let store = Arc::clone(&store);
-            let session_id = session_id.clone();
-            async move { store.turn_in_flight(&session_id).await }
-        });
-    }
-    Ok(structured_chat_ok(serde_json::json!({"seq": seq})))
-}
-
-/// GET /api/v1/structured-chat/sessions/{sessionId}/history?after=<seq>&before=<seq>&limit=<n>
-///
-/// A bounded page, plus `hasOlder`/`nextBefore` so the transcript can page backwards. The query
-/// extractor's outcome is bound rather than destructured so a malformed cursor (`?after=abc`)
-/// answers with this surface's typed JSON envelope instead of axum's plain-text rejection.
-async fn structured_chat_history(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    query: Result<
-        axum::extract::Query<crate::structured_chat::store::HistoryQuery>,
-        axum::extract::rejection::QueryRejection,
-    >,
-) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(|response| *response)?;
-    let query = structured_chat_query(query)?;
-    let store = structured_chat_store().await?;
-    let page = store
-        .history(&session_id, &query)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(page).expect("history page serializes"),
-    ))
-}
-
-/// The shared `?after=<seq>` query of the history and events reads.
-#[derive(Debug, Deserialize)]
-pub(crate) struct StructuredChatEventsQuery {
-    #[serde(default)]
-    after: Option<u64>,
-}
-
-/// A structured-chat query, or the typed refusal a malformed one earns.
-///
-/// Axum's own `QueryRejection` is a plain-text 400. This surface answers every other refusal with
-/// the frozen machine envelope, so a bad cursor must not be the one exception a client cannot
-/// parse.
-fn structured_chat_query<T>(
-    query: Result<axum::extract::Query<T>, axum::extract::rejection::QueryRejection>,
-) -> Result<T, Refusal> {
-    query
-        .map(|axum::extract::Query(query)| query)
-        .map_err(|rejection| {
-            Refusal::from(structured_chat_error(
-                crate::structured_chat::StructuredChatError::InvalidRequest(format!(
-                    "the query is not readable: {rejection}"
-                )),
-            ))
-        })
-}
-
-/// GET /api/v1/structured-chat/sessions/{sessionId}/events?after=<seq>
-///
-/// A bounded long-poll, the same pattern the reference-chat watch serves: resolves immediately
-/// when a part past `after` exists, otherwise waits up to
-/// [`StructuredChatStore::EVENTS_LONG_POLL_TIMEOUT`] for the next one.
-async fn structured_chat_events(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    query: Result<
-        axum::extract::Query<StructuredChatEventsQuery>,
-        axum::extract::rejection::QueryRejection,
-    >,
-) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(|response| *response)?;
-    let query = structured_chat_query(query)?;
-    let store = structured_chat_store().await?;
-    let parts = store
-        .wait_for_events(&session_id, query.after.unwrap_or(0))
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"parts": parts})))
-}
-
-/// POST /api/v1/structured-chat/sessions/{sessionId}/steer
-async fn structured_chat_steer(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: SteerBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    let seq = store
-        .steer(&session_id, &body)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"seq": seq})))
-}
-
-/// POST /api/v1/structured-chat/sessions/{sessionId}/interrupt
-async fn structured_chat_interrupt(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let store = structured_chat_store().await?;
-    store
-        .interrupt(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-/// POST /api/v1/structured-chat/sessions/{sessionId}/rollback
-async fn structured_chat_rollback(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: RollbackBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    store
-        .rollback_turns(&session_id, body.turns, body.revert_files)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-/// POST /api/v1/structured-chat/sessions/{sessionId}/approvals/{requestId}
-async fn structured_chat_answer_approval(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path((session_id, request_id)): axum::extract::Path<(String, String)>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: ApprovalBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    store
-        .answer_approval(&session_id, &request_id, body.decision)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-/// PUT /api/v1/structured-chat/sessions/{sessionId}/settings
-async fn structured_chat_update_settings(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: SessionSettings = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    let settings = store
-        .update_settings(&session_id, &body)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(settings).expect("settings serializes"),
-    ))
-}
-
-/// GET /api/v1/structured-chat/sessions/{sessionId}/capabilities
-async fn structured_chat_capabilities(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(|response| *response)?;
-    let store = structured_chat_store().await?;
-    let capabilities = store
-        .capabilities(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(capabilities).expect("capabilities serializes"),
-    ))
-}
-
-/// POST /api/v1/structured-chat/sessions/{sessionId}/clear
-async fn structured_chat_clear(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let store = structured_chat_store().await?;
-    let seq = store
-        .clear(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"seq": seq})))
-}
-
-async fn structured_chat_compact(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: crate::structured_chat::CompactBody =
-        structured_chat_body(request).await.unwrap_or_default();
-    let store = structured_chat_store().await?;
-    store
-        .compact_with_instructions(&session_id, body.custom_instructions.as_deref())
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-async fn structured_chat_commands(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(|response| *response)?;
-    let store = structured_chat_store().await?;
-    let commands = store
-        .commands(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::json!({"commands": commands}),
-    ))
-}
-
-async fn structured_chat_answer_extension_ui(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path((session_id, request_id)): axum::extract::Path<(String, String)>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: crate::structured_chat::ExtensionUiResponseBody =
-        structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    store
-        .answer_extension_ui(&session_id, &request_id, body)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-async fn structured_chat_tree(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(|response| *response)?;
-    let store = structured_chat_store().await?;
-    let tree = store
-        .tree(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(tree).expect("tree serializes"),
-    ))
-}
-
-async fn structured_chat_navigate_tree(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: crate::structured_chat::NavigateTreeBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    store
-        .navigate_tree(&session_id, &body)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-async fn structured_chat_fork(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: crate::structured_chat::ForkBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    let result = store
-        .fork(&session_id, &body.entry_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(result).expect("fork result serializes"),
-    ))
-}
-
-async fn structured_chat_clone(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let store = structured_chat_store().await?;
-    let result = store
-        .clone_session(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(result).expect("clone result serializes"),
-    ))
-}
-
-async fn structured_chat_edit_message(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: crate::structured_chat::EditMessageBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    store
-        .edit_message(&session_id, &body)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-async fn structured_chat_rename(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: crate::structured_chat::RenameSessionBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    store
-        .rename_session(&session_id, &body.name)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-async fn structured_chat_stats(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(|response| *response)?;
-    let store = structured_chat_store().await?;
-    let stats = store
-        .stats(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(stats).expect("stats serializes"),
-    ))
-}
-
-async fn structured_chat_reload(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let store = structured_chat_store().await?;
-    store
-        .reload(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-async fn structured_chat_media(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path((session_id, tool_call_id, content_index)): axum::extract::Path<(
-        String,
-        String,
-        u32,
-    )>,
-) -> Result<Response, Refusal> {
-    authenticate_machine_request_async(&state, &headers)
-        .await
-        .map_err(|response| *response)?;
-    let store = structured_chat_store().await?;
-    let media = store
-        .get_media(&session_id, &tool_call_id, content_index)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(
-        serde_json::to_value(media).expect("media serializes"),
-    ))
-}
-
-async fn structured_chat_clear_queue(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let store = structured_chat_store().await?;
-    store
-        .clear_queue(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-async fn structured_chat_model_preferences(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-    request: axum::extract::Request,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let body: crate::structured_chat::ModelPreferencesBody = structured_chat_body(request).await?;
-    let store = structured_chat_store().await?;
-    store
-        .set_model_preferences(&session_id, &body)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-/// POST /api/v1/structured-chat/sessions/{sessionId}/resume
-///
-/// The composer's "Resume" after a stop (t3code composer.md): continue the stopped run through
-/// the provider's native continuation, without sending a new prompt. 409
-/// `RESUME_UNSUPPORTED` when the provider advertises `resume: false`.
-async fn structured_chat_resume(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let store = structured_chat_store().await?;
-    store
-        .resume(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
-/// DELETE /api/v1/structured-chat/sessions/{sessionId}
-async fn structured_chat_close_session(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    axum::extract::Path(session_id): axum::extract::Path<String>,
-) -> Result<Response, Refusal> {
-    structured_chat_admit_mutation(&state, &headers).await?;
-    let store = structured_chat_store().await?;
-    store
-        .close_session(&session_id)
-        .await
-        .map_err(|error| Refusal::from(structured_chat_error(error)))?;
-    Ok(structured_chat_ok(serde_json::json!({"ok": true})))
-}
-
 fn vault_remote_lease_machine_error(status: axum::http::StatusCode, code: &str) -> Refusal {
     Refusal::from(machine_error(status, code))
 }
@@ -14965,150 +14075,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             "/api/v1/reference-chat/{sessionId}/files/{fileId}",
             get(reference_chat_preview_file).delete(reference_chat_delete_file),
         )
-        // Structured agent chat (lane G1). Same gateway, listener, and bearer policy as every
-        // route above; sessions own their provider processes, not a terminal pane.
-        .route(
-            "/api/v1/structured-chat/sessions",
-            get(structured_chat_list_sessions)
-                .post(structured_chat_create)
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    STRUCTURED_CHAT_BODY_MAX,
-                )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/open-for-pane",
-            post(structured_chat_open_for_pane).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/turns",
-            post(structured_chat_turn).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/history",
-            get(structured_chat_history),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/events",
-            get(structured_chat_events),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/steer",
-            post(structured_chat_steer).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/interrupt",
-            post(structured_chat_interrupt),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/rollback",
-            post(structured_chat_rollback).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/approvals/{requestId}",
-            post(structured_chat_answer_approval).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/settings",
-            put(structured_chat_update_settings).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/capabilities",
-            get(structured_chat_capabilities),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/clear",
-            post(structured_chat_clear),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/compact",
-            post(structured_chat_compact).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/resume",
-            post(structured_chat_resume),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/commands",
-            get(structured_chat_commands),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/extension-ui/{requestId}",
-            post(structured_chat_answer_extension_ui).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/tree",
-            get(structured_chat_tree),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/navigate-tree",
-            post(structured_chat_navigate_tree).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/fork",
-            post(structured_chat_fork).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/clone",
-            post(structured_chat_clone),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/edit-message",
-            post(structured_chat_edit_message).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/name",
-            put(structured_chat_rename).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/stats",
-            get(structured_chat_stats),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/reload",
-            post(structured_chat_reload),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/media/{toolCallId}/{contentIndex}",
-            get(structured_chat_media),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/queue/clear",
-            post(structured_chat_clear_queue),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}/models/preferences",
-            put(structured_chat_model_preferences).layer(axum::extract::DefaultBodyLimit::max(
-                STRUCTURED_CHAT_BODY_MAX,
-            )),
-        )
-        .route(
-            "/api/v1/structured-chat/sessions/{sessionId}",
-            delete(structured_chat_close_session),
-        )
         .route(
             "/api/v1/agent-control/sessions",
             get(agent_control_service::http_sessions),
@@ -15186,6 +14152,24 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(supervisor_api::http_fleet_sessions),
         )
         .route("/api/v1/supervisor/start", post(supervisor_api::http_start))
+        .route(
+            "/api/v1/supervisor/bots",
+            get(supervisor_api::bots::http_list)
+                .post(supervisor_api::bots::http_create)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                )),
+        )
+        .route(
+            "/api/v1/supervisor/bots/unhost",
+            post(supervisor_api::bots::http_unhost),
+        )
+        .route(
+            "/api/v1/supervisor/bots/{id}/{verb}",
+            post(supervisor_api::bots::http_change).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
         .route(
             "/api/v1/supervisor/release-to",
             post(supervisor_api::http_release_to).layer(axum::extract::DefaultBodyLimit::max(
@@ -15333,6 +14317,22 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             ),
         )
         .route(
+            "/api/v1/supervisor/peer/chat-attachment",
+            post(supervisor_chat_peer_api::http_peer_chat_attachment).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
+                ),
+            ),
+        )
+        .route(
+            "/api/v1/supervisor/chat/attachments",
+            post(supervisor_chat_api::http_stage_attachment).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::hub_runtime::chat_attachments::STAGE_ATTACHMENT_BODY_MAX,
+                ),
+            ),
+        )
+        .route(
             "/api/v1/supervisor/chat/threads",
             get(supervisor_chat_api::http_list_threads)
                 .post(supervisor_chat_api::http_create_thread),
@@ -15354,6 +14354,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
                 ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
             )),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/turns/{requestId}/cancel",
+            post(supervisor_chat_api::http_cancel_turn),
         )
         .route(
             "/api/v1/supervisor/chat/outbox",
@@ -15664,6 +14668,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/push/preferences", post(push_preferences))
         .fallback(remote_fallback)
         .method_not_allowed_fallback(remote_method_not_allowed)
+        .layer(axum::middleware::from_fn(bot_admission_middleware))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             token_lifetime_middleware,
@@ -15825,6 +14830,21 @@ tokio::task_local! {
     /// Set only by [`token_lifetime_middleware`] around the handler of a cookie-authenticated
     /// request, so [`authenticate_machine_request`] resolves it to the cookie's device.
     static COOKIE_AUTHENTICATED_DEVICE: CookieAuthenticatedDevice;
+}
+
+/// Binds the bot a supervisor route admits to its request (see `hub_runtime::with_admission`).
+async fn bot_admission_middleware(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    crate::hub_runtime::with_admission(async move {
+        let response = next.run(request).await;
+        match crate::hub_runtime::admission_override() {
+            Some(failure) => supervisor_api::service_refusal(&failure),
+            None => response,
+        }
+    })
+    .await
 }
 
 /// Enforces the bearer token's absolute lifetime on every route and rotates it on reconnect.
@@ -17484,11 +16504,9 @@ mod tests {
 
         // A known token whose write is refused does not count either.
         let refused = client
-            .post(format!(
-                "{base}/api/v1/structured-chat/sessions/sess-1/turns"
-            ))
+            .post(format!("{base}/api/v1/workspace/select"))
             .header("Authorization", format!("Bearer {viewer}"))
-            .json(&serde_json::json!({ "text": "hi" }))
+            .json(&serde_json::json!({ "workspaceId": "ws1", "worktreeSlug": "main" }))
             .send()
             .await
             .unwrap();

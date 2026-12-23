@@ -3,7 +3,7 @@
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, SquarePen, Terminal } from "lucide-react";
-import { useEffect, useId, useState, type ComponentProps, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
 import { SIDEBAR_EMPTY_TEXT } from "../components/sidebar/sidebarLabels";
@@ -13,14 +13,14 @@ import { SidebarFilter } from "../components/sidebar/SidebarFilter";
 import { SidebarView } from "../components/sidebar/SidebarView";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/SidebarWorktreeRow";
-import { MachinePlatformMark } from "../components/sidebar/MachinePlatformMark";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
+import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
-import { agentDisplayNameForType } from "../lib/agentTitle";
-import { disambiguateTabTexts } from "../lib/tabTitle";
-import { normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
-import { userFacingError } from "./userFacingError";
+import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
+import { sessionLabels } from "./sessionLabel";
+import { HOST_UNKNOWN, userFacingError } from "./userFacingError";
 import { useBoundedRead } from "./useBoundedRead";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 
@@ -121,12 +121,9 @@ function isPendingRow(pending: RemoteSidebarPending | null, machineId: string, n
   return true;
 }
 
-/** `machineLabel` names the computer when nothing else on screen does (the grouped phone list
- * carries the machine only in its project headings, which a failed machine never draws). */
-function SectionState({ section, sidebar, machineLabel }: {
+function SectionState({ section, sidebar }: {
   readonly section: RemoteSidebarSection;
   readonly sidebar: RemoteSidebarProps;
-  readonly machineLabel?: string;
 }) {
   const touch = sidebar.density === "touch";
   const classes = cn("px-3 py-2 text-muted-foreground", touch ? "text-sm" : "text-[11px]");
@@ -163,11 +160,6 @@ function SectionState({ section, sidebar, machineLabel }: {
     return (
       <div className="mx-4 my-2 flex items-center justify-between gap-3 rounded-xl border border-chat-border/60 bg-chat-surface-raised px-3.5 py-2.5">
         <div className="min-w-0 flex-1">
-          {machineLabel ? (
-            <p data-testid="remote-sidebar-section-machine" className="truncate text-xs font-semibold text-chat-foreground">
-              {machineLabel}
-            </p>
-          ) : null}
           <p role="status" className="text-xs leading-snug text-chat-foreground-secondary">
             {section.model ? `${text} Showing the last list.` : text}
           </p>
@@ -186,7 +178,6 @@ function SectionState({ section, sidebar, machineLabel }: {
   }
   return (
     <div className={classes}>
-      {machineLabel ? <p data-testid="remote-sidebar-section-machine" className="font-medium text-chat-foreground">{machineLabel}</p> : null}
       <p role="status">{section.model ? `${text} Showing the last list.` : text}</p>
       {sidebar.onRetrySection && (section.state === "error" || section.state === "offline") ? (
         <button type="button" onClick={() => sidebar.onRetrySection?.(section.machineId)} className={actionClasses}>
@@ -229,100 +220,222 @@ type SectionProps = {
 
 const IDLE_TOUCH_ROW: SidebarRowLive = { active: false, slot: null, supervisorTyping: false };
 
-const PROJECT_BADGE_TONES = [
-  "bg-sky-500/15 text-sky-300 border-sky-400/20",
-  "bg-emerald-500/15 text-emerald-300 border-emerald-400/20",
-  "bg-violet-500/15 text-violet-300 border-violet-400/20",
-  "bg-amber-500/15 text-amber-300 border-amber-400/20",
-  "bg-rose-500/15 text-rose-300 border-rose-400/20",
-  "bg-cyan-500/15 text-cyan-300 border-cyan-400/20",
-] as const;
-
-function projectBadgeTone(label: string): string {
-  let hash = 0;
-  for (let i = 0; i < label.length; i += 1) {
-    hash = (hash * 31 + label.charCodeAt(i)) | 0;
-  }
-  return PROJECT_BADGE_TONES[Math.abs(hash) % PROJECT_BADGE_TONES.length]!;
-}
-
-function projectMonogram(label: string): string {
-  const trimmed = label.trim();
-  return trimmed ? trimmed[0]!.toUpperCase() : "P";
-}
-
-function worktreeSessionsForNode(
+/**
+ * Gives every running session of a machine to exactly one worktree row: the row of its own
+ * worktree when the session names one, else the deepest row whose folder holds the session's cwd
+ * (a project rooted at the home folder must not claim every session under it), else the row of its
+ * workspace. A host reports a pane's cwd relative to its worktree, which only the workspace places.
+ * Within a row, sessions that need the person come first, then agents.
+ */
+export function assignSessionsToWorktrees(
   sessions: readonly RemoteSessionInventoryEntry[] | undefined,
-  node: SidebarWorktreeNode,
-): RemoteSessionInventoryEntry[] {
-  if (!sessions || sessions.length === 0) return [];
-  const nodePath = normalizeRemotePath(node.path);
-  const matched = sessions.filter((entry) => {
-    if (!entry.running) return false;
-    const entryPath = normalizeRemotePath(entry.cwd ?? null);
-    if (nodePath && entryPath) {
-      return entryPath === nodePath || entryPath.startsWith(`${nodePath}/`);
+  nodes: readonly SidebarWorktreeNode[],
+): Map<string, RemoteSessionInventoryEntry[]> {
+  const owned = new Map<string, RemoteSessionInventoryEntry[]>();
+  const rows = nodes.map((node) => ({ node, path: normalizeRemotePath(node.path) }));
+  const ownRow = (entry: RemoteSessionInventoryEntry) =>
+    rows.find(({ node }) => node.workspaceId === entry.workspaceId && node.worktreeSlug === (entry.worktreeSlug ?? null));
+  for (const entry of sessions ?? []) {
+    if (!entry.running) continue;
+    let owner = entry.worktreeSlug !== null ? ownRow(entry) : undefined;
+    if (!owner && isAbsoluteRemotePath(entry.cwd)) {
+      for (const row of rows) {
+        if (row.path && isPathWithinWorktree(entry.cwd, row.path) && (!owner?.path || row.path.length > owner.path.length)) {
+          owner = row;
+        }
+      }
     }
-    return entry.workspaceId === node.workspaceId && entry.worktreeSlug === node.worktreeSlug;
-  });
+    owner ??= ownRow(entry);
+    if (!owner) continue;
+    const list = owned.get(owner.node.key) ?? [];
+    list.push(entry);
+    owned.set(owner.node.key, list);
+  }
   const rank = (entry: RemoteSessionInventoryEntry) => {
     if (entry.activityState === "waiting") return 0;
     if (entry.activityState === "working") return 1;
-    if (entry.agentType && entry.agentType.trim()) return 2;
+    if (isAgentSession(entry)) return 2;
     return 3;
   };
-  return matched.sort((a, b) => rank(a) - rank(b));
+  for (const list of owned.values()) list.sort((a, b) => rank(a) - rank(b));
+  return owned;
 }
 
-function worktreeSessionLabels(
-  sessions: readonly RemoteSessionInventoryEntry[],
-  worktreeLabel: string,
-): string[] {
-  return disambiguateTabTexts(
-    sessions.map((entry) => {
-      const raw = (entry.title ?? "").trim();
-      const looksLikeOscPath = raw.includes("@") && raw.includes(":");
-      const generic =
-        !raw ||
-        raw === "Terminal" ||
-        raw === worktreeLabel ||
-        raw === entry.worktreeLabel ||
-        looksLikeOscPath;
-      const agent = agentDisplayNameForType(entry.agentType ?? undefined);
-      if (generic) return agent ?? (raw && !looksLikeOscPath ? raw : "Terminal");
-      return raw;
-    }),
+/**
+ * The open worktree as the home lists it: its row and the sessions that row counts, plus the ids
+ * the home places under another worktree. Null while no list names the worktree.
+ */
+export function listedWorktreeSessions(
+  section: RemoteSidebarSection | undefined,
+  open: { readonly workspaceId: string | null; readonly worktreeSlug: string | null; readonly worktreePath?: string | null },
+): { readonly target: RemoteSidebarTarget; readonly sessions: readonly RemoteSessionInventoryEntry[]; readonly elsewhere: ReadonlySet<string> } | null {
+  if (!section?.model || !section.sessions) return null;
+  const targets = section.model.projects.flatMap((project) => project.worktrees.map((node) => ({ machineId: section.machineId, project, node })));
+  const rows = targets.filter(({ node }) => node.workspaceId === open.workspaceId && node.worktreeSlug === (open.worktreeSlug ?? null));
+  const path = normalizeRemotePath(open.worktreePath ?? null);
+  const target = rows.find(({ node }) => path !== null && normalizeRemotePath(node.path) === path) ?? rows[0];
+  if (!target) return null;
+  const owned = assignSessionsToWorktrees(section.sessions, targets.map(({ node }) => node));
+  const elsewhere = new Set<string>();
+  for (const [key, sessions] of owned) {
+    if (key !== target.node.key) for (const session of sessions) elsewhere.add(session.sessionId);
+  }
+  return { target, sessions: owned.get(target.node.key) ?? [], elsewhere };
+}
+
+type PhoneStatus = { readonly dot: string; readonly text: string; readonly tone: string };
+
+const PHONE_STATUS = {
+  working: { dot: "bg-status-working animate-pulse motion-reduce:animate-none", text: "Working", tone: "text-status-working" },
+  waiting: { dot: "bg-status-warning", text: "Needs you", tone: "text-status-warning" },
+  done: { dot: "bg-status-success", text: "Done", tone: "text-status-success" },
+  failed: { dot: "bg-destructive", text: "Failed", tone: "text-destructive" },
+} as const satisfies Record<string, PhoneStatus>;
+
+function slotStatus(slot: SidebarRowLive["slot"]): PhoneStatus | null {
+  switch (slot) {
+    case "working":
+    case "waiting":
+    case "done":
+    case "failed":
+      return PHONE_STATUS[slot];
+    default:
+      return null;
+  }
+}
+
+function sessionStatus(session: RemoteSessionInventoryEntry): PhoneStatus | null {
+  switch (session.activityState) {
+    case "working":
+      return PHONE_STATUS.working;
+    case "waiting":
+      return PHONE_STATUS.waiting;
+    case "done":
+      return session.activityOutcome === "error" ? PHONE_STATUS.failed : PHONE_STATUS.done;
+    default:
+      return null;
+  }
+}
+
+/** A thread row's age: "now", "5m", "3h", "2d". */
+function compactAge(atMs: number, now: number): string {
+  const minutes = Math.floor(Math.max(0, now - atMs) / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
+
+function isAgentSession(entry: RemoteSessionInventoryEntry): boolean {
+  return Boolean(entry.agentType && entry.agentType.trim());
+}
+
+function pathBasename(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? "";
+}
+
+/**
+ * The project heading a phone shows: a generated `project-<hash>` name becomes its checkout's
+ * folder name, and a desktop's trailing " (<host>)" splits off as a quiet suffix. A long or URL
+ * suffix (a relay address) is dropped; filtering still matches the full label.
+ */
+const GENERATED_PROJECT_LABEL = /^project-[0-9a-f]{12,}/i;
+
+function phoneProjectLabel(project: SidebarProjectNode): { readonly name: string; readonly host: string | null } {
+  if (GENERATED_PROJECT_LABEL.test(project.label)) {
+    const node = project.worktrees.find((row) => row.worktreeSlug === null) ?? project.worktrees[0];
+    const folder = node ? pathBasename(node.path) : "";
+    if (folder) return { name: folder, host: null };
+  }
+  const suffixed = /^(.*?\S)\s+\(([^()]+)\)$/.exec(project.label);
+  if (!suffixed) return { name: project.label, host: null };
+  const host = suffixed[2]!.trim();
+  return { name: suffixed[1]!, host: host.includes("://") || host.length > 24 ? null : host };
+}
+
+/** A root worktree named after its generated project id reads as its checkout folder instead. */
+function phoneWorktreeLabel(node: SidebarWorktreeNode): string {
+  return GENERATED_PROJECT_LABEL.test(node.label) ? pathBasename(node.path) || node.label : node.label;
+}
+
+function hasProjects(section: RemoteSidebarSection): boolean {
+  return section.model !== null && section.model.emptyState !== "noProjects" && section.model.projects.length > 0;
+}
+
+/** Offline, or failed with no projects to show: listed only in the bottom Offline group. */
+function isOfflineSection(section: RemoteSidebarSection): boolean {
+  return section.state === "offline" || (section.state === "error" && !hasProjects(section));
+}
+
+function offlineReason(section: RemoteSidebarSection): string {
+  if (section.state === "error") return userFacingError(section.error, { action: "load the worktrees" });
+  return section.error?.code === HOST_UNKNOWN ? "No longer on this account" : "Offline";
+}
+
+const THREAD_ROW_CLASS =
+  "flex min-h-12 w-full min-w-0 flex-1 items-center gap-3 px-5 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring aria-disabled:cursor-not-allowed";
+
+function Hairline() {
+  return <div aria-hidden="true" className="ml-5 h-px bg-chat-border/60" />;
+}
+
+function ThreadRowBody({ leading, title, subtitle, trailing, active }: {
+  readonly leading: ReactNode;
+  readonly title: string;
+  /** Empty draws a single-line row. */
+  readonly subtitle: string;
+  readonly trailing: ReactNode;
+  readonly active: boolean;
+}) {
+  return (
+    <>
+      <span className="grid size-4 shrink-0 place-items-center">{leading}</span>
+      <span className="min-w-0 flex-1">
+        <span className={cn("block truncate text-[15px] leading-5 text-chat-foreground", active ? "font-semibold" : "font-medium")}>
+          {title}
+        </span>
+        {subtitle ? <span className="mt-0.5 block truncate text-[13px] leading-[18px] text-chat-foreground-tertiary">{subtitle}</span> : null}
+      </span>
+      {trailing}
+    </>
   );
 }
 
-function touchSlotDotClass(slot: SidebarRowLive["slot"]): string | null {
-  switch (slot) {
-    case "working":
-      return "bg-status-working animate-pulse motion-reduce:animate-none";
-    case "waiting":
-      return "bg-status-warning";
-    case "done":
-      return "bg-status-success";
-    case "failed":
-      return "bg-destructive";
-    default:
-      return null;
-  }
+function StatusText({ status, ...props }: ComponentProps<"span"> & { readonly status: PhoneStatus }) {
+  return <span {...props} className={cn("shrink-0 text-xs font-medium", status.tone)}>{status.text}</span>;
 }
 
-function touchSlotLabel(slot: SidebarRowLive["slot"]): { text: string; tone: string } | null {
-  switch (slot) {
-    case "waiting":
-      return { text: "Waiting", tone: "text-status-warning" };
-    case "working":
-      return { text: "Running", tone: "text-status-working" };
-    case "done":
-      return { text: "Done", tone: "text-status-success" };
-    case "failed":
-      return { text: "Failed", tone: "text-destructive" };
-    default:
-      return null;
-  }
+function PullRequestLink({ url, prNumber }: { readonly url: string; readonly prNumber: number }) {
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(event) => {
+        event.stopPropagation();
+        if (isTauri()) {
+          event.preventDefault();
+          void openExternalUrl(url);
+        }
+      }}
+      className="mr-3 inline-flex min-h-9 shrink-0 items-center rounded-md px-1.5 py-1 font-mono text-xs font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      #{prNumber}
+    </a>
+  );
+}
+
+function RetryButton({ machineId, sidebar }: { readonly machineId: string; readonly sidebar: RemoteSidebarProps }) {
+  if (!sidebar.onRetrySection) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => sidebar.onRetrySection?.(machineId)}
+      className="inline-flex min-h-9 shrink-0 items-center rounded-md px-2 text-[13px] font-medium text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      Retry
+    </button>
+  );
 }
 
 function GroupedTouchWorktreeButton({ node, live, unavailable, children, ...props }: ComponentProps<"button"> & {
@@ -340,397 +453,401 @@ function GroupedTouchWorktreeButton({ node, live, unavailable, children, ...prop
   return <button {...props} {...hoverProps}>{children}</button>;
 }
 
-function TouchWorktreeSection({
-  section,
-  sidebar,
-  first,
-  showMachineName,
-  query,
-}: {
+/**
+ * One worktree on the phone: a row per agent session in it, or one worktree row when no agent
+ * runs there. The `remote-sidebar-row` element wraps either, and owns the long-press Delete.
+ */
+function PhoneWorktreeRows({ section, sidebar, project, projectLabel, node, running, live, locked, now, projectChatKey }: {
   readonly section: RemoteSidebarSection;
   readonly sidebar: RemoteSidebarProps;
-  readonly first: boolean;
-  readonly showMachineName: boolean;
-  readonly query: string;
+  readonly project: SidebarProjectNode;
+  readonly projectLabel: string;
+  readonly node: SidebarWorktreeNode;
+  /** The running sessions this row owns (`assignSessionsToWorktrees`). */
+  readonly running: readonly RemoteSessionInventoryEntry[];
+  readonly live: SidebarRowLive;
+  readonly locked: boolean;
+  readonly now: number;
+  /** The worktree the project heading's pencil already starts chats in; its row needs no second pencil. */
+  readonly projectChatKey: string | undefined;
 }) {
-  const model = section.model;
-  const locked = sidebar.pending !== null;
-  const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
-  const [expandedSessions, setExpandedSessions] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleExpandedSessions = (nodeKey: string) => {
-    setExpandedSessions((current) => {
-      const next = new Set(current);
-      if (!next.delete(nodeKey)) next.add(nodeKey);
-      return next;
-    });
+  const target: RemoteSidebarTarget = { machineId: section.machineId, project, node };
+  const busy = isPendingRow(sidebar.pending, section.machineId, node);
+  const disabled = locked || node.stale;
+  const canDelete = Boolean(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale && !locked);
+  const agents = sidebar.onSelectSession ? running.filter(isAgentSession) : [];
+  const shells = sidebar.onSelectSession ? running.filter((session) => !isAgentSession(session)) : [];
+  const nodeLabel = phoneWorktreeLabel(node);
+  const labels = sessionLabels(agents, nodeLabel);
+  const pullRequest = node.pullRequest;
+  const prText = pullRequest && !pullRequest.url ? `#${pullRequest.prNumber} ${pullRequest.state}` : null;
+  const prLink = pullRequest?.url ? <PullRequestLink url={pullRequest.url} prNumber={pullRequest.prNumber} /> : null;
+  const reason = busy || node.stale ? (
+    <span data-testid="worktree-row-reason" className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground-secondary">
+      {busy ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
+      <span>{busy ? "Opening…" : "Out of date"}</span>
+    </span>
+  ) : null;
+  const terminals = running.length - agents.length;
+  const terminalsText = terminals > 0 ? `${terminals} ${terminals === 1 ? "terminal" : "terminals"}` : null;
+  const slot = slotStatus(live.slot);
+  const select = () => { if (!disabled) sidebar.onSelect(target); };
+  const selectFooter = () => {
+    if (disabled) return;
+    if (shells.length > 0 && sidebar.onSelectSession) {
+      sidebar.onSelectSession({ ...target, session: shells[0]! });
+    } else {
+      sidebar.onSelect(target);
+    }
   };
-  const effectiveModel: SidebarModel | null = model
-    ? { ...model, collapsedGroupIds: collapsed ?? model.collapsedGroupIds }
-    : null;
-  const collapsedSet = new Set(effectiveModel?.collapsedGroupIds ?? []);
+  const newChat = sidebar.onNewChat && !disabled && node.key !== projectChatKey ? (
+    <button
+      type="button"
+      data-testid="remote-sidebar-worktree-new-chat"
+      aria-label={`New chat in ${nodeLabel}`}
+      title={`New chat in ${nodeLabel}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        sidebar.onNewChat?.(target);
+      }}
+      className="mr-2.5 flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      <SquarePen aria-hidden="true" className="size-4" />
+    </button>
+  ) : null;
+  // A worktree listed by its agent threads still opens itself (and its shells) from a footer row.
+  const footer = agents.length > 0 && (terminals > 0 || node.worktreeSlug !== null);
+
+  return (
+    <div
+      role="listitem"
+      data-testid="remote-sidebar-row"
+      data-workspace-id={node.workspaceId}
+      data-worktree-slug={node.worktreeSlug ?? ""}
+      data-stale={node.stale ? "true" : undefined}
+      data-disabled={disabled ? "true" : undefined}
+      aria-busy={busy || undefined}
+      aria-current={live.active && agents.length > 0 ? "true" : undefined}
+      onContextMenu={
+        canDelete
+          ? (event) => {
+              event.preventDefault();
+              sidebar.onDeleteWorktree?.(target);
+            }
+          : undefined
+      }
+      className={cn("flex flex-col", live.active && "bg-chat-surface-raised", disabled && !reason && "opacity-60")}
+    >
+      {agents.length === 0 ? (
+        <div className="flex items-center">
+          <GroupedTouchWorktreeButton
+            node={node}
+            live={live}
+            unavailable={disabled}
+            type="button"
+            onClick={select}
+            data-shortcut-worktree-path={node.path}
+            aria-current={live.active ? "true" : undefined}
+            aria-disabled={disabled ? "true" : undefined}
+            className={THREAD_ROW_CLASS}
+          >
+            <ThreadRowBody
+              leading={<GitBranch aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />}
+              title={nodeLabel}
+              // An idle worktree is just its branch name; "No agent running" on every row was noise.
+              subtitle={[terminalsText, prText].filter(Boolean).join(" · ")}
+              active={live.active}
+              trailing={reason ?? (live.supervisorTyping ? (
+                <span data-testid="worktree-supervisor-slot" className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground">
+                  <Eye aria-hidden="true" className="size-3.5" />
+                  <span>Supervisor typing</span>
+                </span>
+              ) : slot ? (
+                <StatusText status={slot} data-testid="worktree-status-dot" data-slot-state={live.slot ?? undefined} />
+              ) : null)}
+            />
+          </GroupedTouchWorktreeButton>
+          {prLink}
+          {newChat}
+        </div>
+      ) : (
+        <>
+          {agents.map((session, index) => {
+            const status = sessionStatus(session);
+            const logo = resolveAgentLogo(session.agentType);
+            const rowTitle = labels[index]!;
+            const showNodeLabel = Boolean(nodeLabel) && nodeLabel !== projectLabel && nodeLabel !== rowTitle;
+            return (
+              <Fragment key={session.sessionId}>
+                {index > 0 ? <Hairline /> : null}
+                <div className="flex items-center">
+                  <button
+                    type="button"
+                    data-testid="remote-sidebar-session-row"
+                    data-session-id={session.sessionId}
+                    aria-disabled={disabled ? "true" : undefined}
+                    onClick={() => { if (!disabled) sidebar.onSelectSession?.({ ...target, session }); }}
+                    className={THREAD_ROW_CLASS}
+                  >
+                    <ThreadRowBody
+                      leading={status ? (
+                        <span aria-hidden="true" className={cn("size-2 rounded-full", status.dot)} />
+                      ) : logo ? (
+                        <img
+                          src={logo}
+                          alt=""
+                          data-agent-type={session.agentType ?? undefined}
+                          className={cn("size-4", isMonochromeAgentLogo(session.agentType) && "agent-tab-logo--monochrome opacity-80")}
+                        />
+                      ) : (
+                        <Terminal aria-hidden="true" className="size-4 text-chat-foreground-tertiary" />
+                      )}
+                      title={rowTitle}
+                      subtitle={[showNodeLabel ? nodeLabel : null, index === 0 ? prText : null].filter(Boolean).join(" · ")}
+                      active={live.active}
+                      trailing={(index === 0 ? reason : null) ?? (status ? (
+                        <StatusText status={status} />
+                      ) : session.activityObservedAt !== undefined ? (
+                        <span className="shrink-0 text-xs tabular-nums text-chat-foreground-tertiary">{compactAge(session.activityObservedAt, now)}</span>
+                      ) : null)}
+                    />
+                  </button>
+                  {index === 0 ? prLink : null}
+                </div>
+              </Fragment>
+            );
+          })}
+          {footer ? (
+            <div className="flex items-center">
+              <GroupedTouchWorktreeButton
+                node={node}
+                live={live}
+                unavailable={disabled}
+                type="button"
+                data-testid="remote-sidebar-worktree-footer"
+                onClick={selectFooter}
+                data-shortcut-worktree-path={node.path}
+                aria-disabled={disabled ? "true" : undefined}
+                className={cn(THREAD_ROW_CLASS, "text-[13px] text-chat-foreground-tertiary")}
+              >
+                {terminalsText ? (
+                  <Terminal aria-hidden="true" className="size-4 shrink-0" />
+                ) : (
+                  <GitBranch aria-hidden="true" className="size-4 shrink-0" />
+                )}
+                <span className="min-w-0 flex-1 truncate">{[terminalsText && nodeLabel === projectLabel ? null : nodeLabel, terminalsText].filter(Boolean).join(" · ")}</span>
+              </GroupedTouchWorktreeButton>
+              {newChat}
+            </div>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** One machine's projects as folder headings over flat thread rows; folds are this browser's. */
+function PhoneMachineProjects({ section, model, sidebar, query, dimmed }: {
+  readonly section: RemoteSidebarSection;
+  readonly model: SidebarModel;
+  readonly sidebar: RemoteSidebarProps;
+  readonly query: string;
+  /** An offline machine's last list: shown for reference, nothing opens. */
+  readonly dimmed: boolean;
+}) {
+  const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
+  const effectiveModel: SidebarModel = { ...model, collapsedGroupIds: collapsed ?? model.collapsedGroupIds };
+  const collapsedSet = new Set(effectiveModel.collapsedGroupIds);
   const toggleGroup = (groupId: string) => {
-    const current = effectiveModel?.collapsedGroupIds ?? [];
+    const current = effectiveModel.collapsedGroupIds;
     const next = current.includes(groupId) ? current.filter((id) => id !== groupId) : [...current, groupId];
     setCollapsed(next);
     writeCollapsed(section.machineId, next);
   };
-  const live = effectiveModel && section.signals ? sidebarLiveState(effectiveModel, section.signals, query) : null;
-  const entries = effectiveModel ? filterSidebarModel(effectiveModel, query) : [];
-
-  const rowIdBase = useId();
-  const select = (project: SidebarProjectNode, node: SidebarWorktreeNode) => {
-    if (!locked) sidebar.onSelect({ machineId: section.machineId, project, node });
-  };
+  const live = section.signals ? sidebarLiveState(effectiveModel, section.signals, query) : null;
+  if (!live) return null;
+  const locked = sidebar.pending !== null || dimmed;
+  const now = Date.now();
+  const owned = assignSessionsToWorktrees(section.sessions, effectiveModel.projects.flatMap((project) => project.worktrees));
 
   return (
-    <section
-      data-sidebar-boundary="true"
-      data-testid="remote-sidebar-section"
-      data-machine-id={section.machineId}
-      aria-label={section.label}
-      className="flex flex-none flex-col"
-    >
-      {first ? sidebar.status : null}
-      <SectionState section={section} sidebar={sidebar} {...(showMachineName ? { machineLabel: section.label } : {})} />
-      {model && live ? (
-        model.emptyState === "noProjects" ? (
-          <div className="px-4 py-2">
-            <p className="rounded-xl bg-chat-surface-raised px-4 py-3 text-sm leading-relaxed text-chat-foreground-secondary">
-              {SIDEBAR_EMPTY_TEXT.noProjects}
-            </p>
+    <>
+      {filterSidebarModel(effectiveModel, query).map(({ group: project, rows }) => {
+        const isCollapsed = query.trim().length === 0 && collapsedSet.has(project.groupId);
+        const { name: label, host } = phoneProjectLabel(project);
+        const openable = project.worktrees.filter((row) => !row.stale);
+        const chatNode = openable.find((row) => row.worktreeSlug === null) ?? openable[0];
+        return (
+          <div key={project.groupId} className={cn("flex flex-col pb-2", dimmed && "opacity-60")}>
+            <div className="flex items-center pr-2.5">
+              <button
+                type="button"
+                aria-expanded={!isCollapsed}
+                data-testid="remote-sidebar-group-toggle"
+                onClick={() => toggleGroup(project.groupId)}
+                className="flex min-h-11 min-w-0 flex-1 items-center gap-1.5 pl-5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                <span className="flex min-w-0 items-baseline gap-1.5 leading-5">
+                  <span className="truncate text-[13px] font-semibold text-chat-foreground-secondary">{label}</span>
+                  {host ? <span className="shrink-0 text-xs text-chat-foreground-tertiary">{host}</span> : null}
+                </span>
+                {isCollapsed ? (
+                  <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
+                ) : null}
+              </button>
+              {sidebar.onNewChat && chatNode && !locked ? (
+                <button
+                  type="button"
+                  aria-label={`New chat in ${label}`}
+                  title={`New chat in ${label}`}
+                  onClick={() => sidebar.onNewChat?.({ machineId: section.machineId, project, node: chatNode })}
+                  className="flex size-11 shrink-0 items-center justify-center rounded-full text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <SquarePen aria-hidden="true" className="size-4" />
+                </button>
+              ) : null}
+            </div>
+            {isCollapsed ? null : rows.length === 0 ? (
+              <p role="status" className="px-5 py-2.5 text-[13px] text-chat-foreground-tertiary">
+                {project.worktreesEmptyHint ?? SIDEBAR_EMPTY_TEXT.noWorktrees}
+              </p>
+            ) : (
+              <div role="list" aria-label={`${project.groupId} worktrees`} className="flex flex-col">
+                {rows.map((node, index) => (
+                  <Fragment key={node.key}>
+                    {index > 0 ? <Hairline /> : null}
+                    <PhoneWorktreeRows
+                      section={section}
+                      sidebar={sidebar}
+                      project={project}
+                      projectLabel={label}
+                      node={node}
+                      running={owned.get(node.key) ?? []}
+                      live={live.rows[node.key] ?? IDLE_TOUCH_ROW}
+                      locked={locked}
+                      projectChatKey={sidebar.onNewChat && !locked ? chatNode?.key : undefined}
+                      now={now}
+                    />
+                  </Fragment>
+                ))}
+              </div>
+            )}
           </div>
-        ) : (
-          <div className="flex flex-col pb-6 pt-1">
-            {showMachineName ? (
-              <div className="mb-1 flex items-center gap-1.5 px-4 pt-1 text-[11px] font-medium uppercase tracking-wider text-chat-foreground-tertiary">
-                <MachinePlatformMark platform={section.platform} className="size-3 shrink-0" />
-                <span className="truncate">{section.label}</span>
+        );
+      })}
+    </>
+  );
+}
+
+/**
+ * The phone Worktrees home: one flat scroller of thread rows under project headings. Machines
+ * that cannot be reached collapse into one Offline row at the bottom instead of inline cards.
+ */
+function PhoneThreadList({ sections, sidebar, query }: {
+  readonly sections: readonly RemoteSidebarSection[];
+  readonly sidebar: RemoteSidebarProps;
+  readonly query: string;
+}) {
+  const [offlineOpen, setOfflineOpen] = useState(false);
+  const offline = sections.filter(isOfflineSection);
+  const reachable = sections.filter((section) => section.state !== "loading" && !isOfflineSection(section));
+  const listed = reachable.filter(hasProjects);
+  const empty = reachable.length > 0 && listed.length === 0 && !sections.some((section) => section.state === "loading");
+
+  return (
+    <>
+      {sidebar.status}
+      {sections.map((section) => {
+        if (section.state === "loading") {
+          return (
+            <section key={section.machineId} data-sidebar-boundary="true" data-testid="remote-sidebar-section" data-machine-id={section.machineId} aria-label={section.label}>
+              <SectionState section={section} sidebar={sidebar} />
+            </section>
+          );
+        }
+        if (!listed.includes(section) || !section.model) return null;
+        return (
+          <section key={section.machineId} data-sidebar-boundary="true" data-testid="remote-sidebar-section" data-machine-id={section.machineId} aria-label={section.label} className="flex flex-col">
+            {/* One computer needs no heading; the filter names it. */}
+            {listed.length > 1 ? (
+              <h2 className="truncate px-5 pt-5 text-[11px] font-medium uppercase tracking-wider text-chat-foreground-tertiary">{section.label}</h2>
+            ) : null}
+            {section.state === "error" ? (
+              <div className="flex items-center gap-2 pl-5 pr-3 pt-2">
+                <p role="status" className="min-w-0 flex-1 text-xs text-chat-foreground-tertiary">
+                  {userFacingError(section.error, { action: "load the worktrees" })} Showing the last list.
+                </p>
+                <RetryButton machineId={section.machineId} sidebar={sidebar} />
               </div>
             ) : null}
-            {entries.map(({ group: project, rows }, groupIdx) => {
-              const isCollapsed = query.trim().length === 0 && collapsedSet.has(project.groupId);
-              return (
-                <div key={project.groupId} className="flex flex-col">
-                  <div className={cn("mb-0.5 flex items-center justify-between gap-2 px-3", groupIdx === 0 ? "mt-1" : "mt-4")}>
-                    <button
-                      type="button"
-                      aria-expanded={!isCollapsed}
-                      data-testid="remote-sidebar-group-toggle"
-                      onClick={() => toggleGroup(project.groupId)}
-                      className="flex min-h-9 min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    >
-                      {isCollapsed ? (
-                        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
-                      ) : (
-                        <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
-                      )}
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "grid size-5 shrink-0 place-items-center rounded border text-[10px] font-semibold",
-                          projectBadgeTone(project.label),
-                        )}
-                      >
-                        {projectMonogram(project.label)}
-                      </span>
-                      <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-chat-foreground">
-                        {project.label}
-                      </span>
-                      <span className="shrink-0 font-mono text-[11px] text-chat-foreground-tertiary">
-                        {rows.length}
-                      </span>
-                    </button>
-                  </div>
-                  {isCollapsed ? null : (
-                  <div
-                    role="list"
-                    aria-label={`${project.groupId} worktrees`}
-                    className="ml-4 flex flex-col gap-0.5 border-l border-chat-border/40 pl-2 pr-2.5"
-                  >
-                    {rows.length === 0 ? (
-                      <div role="status" className="px-3 py-2 text-sm text-chat-foreground-secondary">
-                        {project.worktreesEmptyHint ?? SIDEBAR_EMPTY_TEXT.noWorktrees}
-                      </div>
-                    ) : (
-                      rows.map((node, rowIdx) => {
-                        const rowLive = live.rows[node.key] ?? IDLE_TOUCH_ROW;
-                        const busy = isPendingRow(sidebar.pending, section.machineId, node);
-                        const statusText = node.stale ? "Out of date" : undefined;
-                        const disabled = locked || node.stale;
-                        const slot = touchSlotLabel(rowLive.slot);
-                        const slotDot = touchSlotDotClass(rowLive.slot);
-                        const outcomeInSlot = rowLive.outcome !== undefined && (rowLive.slot === "done" || rowLive.slot === "failed");
-                        const canDelete = Boolean(
-                          sidebar.onDeleteWorktree &&
-                          node.worktreeSlug &&
-                          node.worktreeSlug !== "main" &&
-                          !node.stale &&
-                          !locked,
-                        );
-                        const childSessions = worktreeSessionsForNode(section.sessions, node);
-                        const childLabels = worktreeSessionLabels(childSessions, node.label);
-
-                        return (
-                          <div
-                            key={node.key}
-                            role="listitem"
-                            data-testid="remote-sidebar-row"
-                            data-workspace-id={node.workspaceId}
-                            data-worktree-slug={node.worktreeSlug ?? ""}
-                            data-stale={node.stale ? "true" : undefined}
-                            data-disabled={disabled ? "true" : undefined}
-                            aria-busy={busy || undefined}
-                            onContextMenu={
-                              canDelete
-                                ? (event) => {
-                                    event.preventDefault();
-                                    sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node });
-                                  }
-                                : undefined
-                            }
-                            className={cn(
-                              "flex flex-col",
-                              disabled && !(busy || statusText) && "opacity-60",
-                            )}
-                          >
-                            <div
-                              className={cn(
-                                "relative flex items-center rounded-lg transition-colors",
-                                rowLive.active && "bg-chat-surface-raised/90",
-                              )}
-                            >
-                              <GroupedTouchWorktreeButton
-                                node={node}
-                                live={rowLive}
-                                unavailable={disabled}
-                                type="button"
-                                onClick={() => { if (disabled) return; select(project, node); }}
-                                data-shortcut-worktree-path={node.path}
-                                aria-current={rowLive.active ? "true" : undefined}
-                                aria-disabled={disabled ? "true" : undefined}
-                                className="flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring aria-disabled:cursor-not-allowed"
-                              >
-                                <span className="grid size-4 shrink-0 place-items-center">
-                                  {slotDot ? (
-                                    <span aria-hidden="true" className={cn("size-2 rounded-full", slotDot)} />
-                                  ) : rowLive.active ? (
-                                    <span aria-hidden="true" className="size-1.5 rounded-full bg-chat-foreground" />
-                                  ) : (
-                                    <GitBranch aria-hidden="true" className="size-3.5 text-chat-foreground-tertiary" />
-                                  )}
-                                </span>
-                                <span className="min-w-0 flex-1">
-                                  <span
-                                    id={`${rowIdBase}-${groupIdx}-${rowIdx}`}
-                                    className={cn(
-                                      "block truncate text-[14.5px] leading-snug text-chat-foreground",
-                                      rowLive.active ? "font-semibold" : "font-medium",
-                                    )}
-                                  >
-                                    {node.label}
-                                  </span>
-                                  {node.hostLabel || (node.pullRequest && !node.pullRequest.url) ? (
-                                    <span className="mt-0.5 flex min-w-0 items-center gap-1.5 truncate font-mono text-[11px] leading-tight text-chat-foreground-tertiary">
-                                      {node.hostLabel ? (
-                                        <>
-                                          <MachinePlatformMark platform={node.hostPlatform ?? "unknown"} className="size-3 shrink-0" />
-                                          <span className="truncate">{node.hostLabel}</span>
-                                        </>
-                                      ) : null}
-                                      {node.pullRequest && !node.pullRequest.url ? (
-                                        <>
-                                          {node.hostLabel ? <span aria-hidden="true">·</span> : null}
-                                          <span className="truncate">#{node.pullRequest.prNumber} {node.pullRequest.state}</span>
-                                        </>
-                                      ) : null}
-                                    </span>
-                                  ) : null}
-                                </span>
-                                {rowLive.outcome && !outcomeInSlot && !rowLive.supervisorTyping && !(busy || statusText) ? (
-                                  <span
-                                    data-testid="worktree-outcome-mark"
-                                    data-outcome={rowLive.outcome}
-                                    className={cn(
-                                      "shrink-0 rounded-full bg-chat-surface-raised px-2 py-0.5 text-[11px] font-medium",
-                                      rowLive.outcome === "error" ? "text-destructive" : "text-status-success",
-                                    )}
-                                  >
-                                    {rowLive.outcome}
-                                  </span>
-                                ) : null}
-                                {busy || statusText ? (
-                                  <span
-                                    data-testid="worktree-row-reason"
-                                    className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground-secondary"
-                                  >
-                                    {busy ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
-                                    <span>{busy ? "Opening…" : statusText}</span>
-                                  </span>
-                                ) : rowLive.supervisorTyping ? (
-                                  <span
-                                    data-testid="worktree-supervisor-slot"
-                                    className="inline-flex shrink-0 items-center gap-1 text-xs text-chat-foreground"
-                                  >
-                                    <Eye aria-hidden="true" className="size-3.5" />
-                                    <span>Supervisor typing</span>
-                                  </span>
-                                ) : slot ? (
-                                  <span
-                                    data-testid="worktree-status-dot"
-                                    data-slot-state={rowLive.slot ?? undefined}
-                                    {...(outcomeInSlot ? { "data-outcome": rowLive.outcome } : {})}
-                                    className={cn("shrink-0 rounded-full bg-chat-surface-raised px-2 py-0.5 text-[11px] font-medium", slot.tone)}
-                                  >
-                                    {slot.text}
-                                  </span>
-                                ) : null}
-                              </GroupedTouchWorktreeButton>
-                              {node.pullRequest?.url ? (
-                                <a
-                                  href={node.pullRequest.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    if (isTauri()) {
-                                      event.preventDefault();
-                                      void openExternalUrl(node.pullRequest!.url);
-                                    }
-                                  }}
-                                  className="mr-1 inline-flex min-h-9 shrink-0 items-center rounded-md px-1.5 py-1 font-mono text-xs font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                                >
-                                  #{node.pullRequest.prNumber}
-                                </a>
-                              ) : null}
-                              {sidebar.onNewChat && !disabled ? (
-                                <button
-                                  type="button"
-                                  data-testid="remote-sidebar-worktree-new-chat"
-                                  aria-label={`New chat in ${node.label}`}
-                                  title={`New chat in ${node.label}`}
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    sidebar.onNewChat?.({ machineId: section.machineId, project, node });
-                                  }}
-                                  className="mr-1 flex size-9 shrink-0 items-center justify-center rounded-lg text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                                >
-                                  <SquarePen aria-hidden="true" className="size-3.5" />
-                                </button>
-                              ) : null}
-                            </div>
-
-                            {childSessions.length > 0 && sidebar.onSelectSession ? (() => {
-                              const isExpanded = expandedSessions.has(node.key);
-                              const agentIndices: number[] = [];
-                              const shellIndices: number[] = [];
-                              childSessions.forEach((entry, idx) => {
-                                if (entry.agentType && entry.agentType.trim()) agentIndices.push(idx);
-                                else shellIndices.push(idx);
-                              });
-                              const visibleIndices = isExpanded
-                                ? childSessions.map((_, idx) => idx)
-                                : agentIndices.slice(0, 3);
-                              const hiddenCount = childSessions.length - visibleIndices.length;
-                              const hiddenOnlyShells = !isExpanded && agentIndices.length <= 3 && shellIndices.length > 0;
-                              return (
-                                <div className="ml-4 mt-0.5 mb-1 flex flex-col gap-0.5 border-l border-chat-border/40 pl-2">
-                                  {visibleIndices.map((sIdx) => {
-                                    const session = childSessions[sIdx]!;
-                                    const logo = resolveAgentLogo(session.agentType);
-                                    const monochrome = isMonochromeAgentLogo(session.agentType);
-                                    const sessionStatus =
-                                      session.activityState === "working"
-                                        ? { text: "Working", tone: "text-status-working" }
-                                        : session.activityState === "waiting"
-                                          ? { text: "Waiting", tone: "text-status-warning" }
-                                          : null;
-                                    return (
-                                      <button
-                                        key={session.sessionId}
-                                        type="button"
-                                        data-testid="remote-sidebar-session-row"
-                                        data-session-id={session.sessionId}
-                                        disabled={disabled}
-                                        onClick={() => {
-                                          if (disabled) return;
-                                          sidebar.onSelectSession?.({
-                                            machineId: section.machineId,
-                                            project,
-                                            node,
-                                            session,
-                                          });
-                                        }}
-                                        className="flex min-h-9 w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px] text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground active:bg-chat-row-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                                      >
-                                        {logo ? (
-                                          <img
-                                            src={logo}
-                                            alt=""
-                                            data-agent-type={session.agentType ?? undefined}
-                                            className={cn(
-                                              "size-3.5 shrink-0",
-                                              monochrome && "agent-tab-logo--monochrome opacity-80",
-                                            )}
-                                          />
-                                        ) : (
-                                          <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
-                                        )}
-                                        <span className="min-w-0 flex-1 truncate">{childLabels[sIdx]}</span>
-                                        {sessionStatus ? (
-                                          <span className={cn("shrink-0 text-[11px] font-medium", sessionStatus.tone)}>
-                                            {sessionStatus.text}
-                                          </span>
-                                        ) : null}
-                                      </button>
-                                    );
-                                  })}
-                                  {hiddenCount > 0 || (isExpanded && (agentIndices.length > 3 || shellIndices.length > 0)) ? (
-                                    <button
-                                      type="button"
-                                      data-testid="remote-sidebar-sessions-expand"
-                                      aria-expanded={isExpanded}
-                                      onClick={() => toggleExpandedSessions(node.key)}
-                                      className="flex min-h-8 w-full items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs text-chat-foreground-tertiary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                                    >
-                                      {isExpanded ? (
-                                        <>
-                                          <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
-                                          <span>Show less</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
-                                          <span>
-                                            {hiddenOnlyShells
-                                              ? `${hiddenCount} ${hiddenCount === 1 ? "terminal" : "terminals"}`
-                                              : `Show ${hiddenCount} more ${hiddenCount === 1 ? "session" : "sessions"}`}
-                                          </span>
-                                        </>
-                                      )}
-                                    </button>
-                                  ) : null}
-                                </div>
-                              );
-                            })() : null}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )
+            <PhoneMachineProjects
+              section={section}
+              model={section.model}
+              sidebar={sidebar}
+              query={query}
+              dimmed={false}
+            />
+          </section>
+        );
+      })}
+      {empty ? (
+        <div data-testid="remote-sidebar-empty" className="flex flex-1 flex-col items-center justify-center gap-1 px-8 py-16 text-center">
+          <p className="text-[15px] font-medium text-chat-foreground">No projects yet</p>
+          <p className="text-[13px] text-chat-foreground-secondary">Add a project on your computer to see it here.</p>
+        </div>
       ) : null}
-    </section>
+      {offline.length > 0 ? (
+        <div className="mt-4 flex flex-col">
+          <button
+            type="button"
+            data-testid="remote-sidebar-offline-group"
+            aria-expanded={offlineOpen}
+            onClick={() => setOfflineOpen((open) => !open)}
+            className={THREAD_ROW_CLASS}
+          >
+            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-chat-foreground-secondary">
+              Offline · {offline.length} {offline.length === 1 ? "computer" : "computers"}
+            </span>
+            {offlineOpen ? (
+              <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
+            ) : (
+              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-chat-foreground-tertiary" />
+            )}
+          </button>
+          {offlineOpen
+            ? offline.map((section) => (
+                <section key={section.machineId} data-sidebar-boundary="true" data-testid="remote-sidebar-section" data-machine-id={section.machineId} aria-label={section.label} className="flex flex-col">
+                  <Hairline />
+                  <div className="flex min-h-12 items-center gap-3 py-2 pl-5 pr-3">
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[15px] font-medium leading-5 text-chat-foreground">{section.label}</span>
+                      <span role="status" className="mt-0.5 block text-[13px] leading-[18px] text-chat-foreground-tertiary">{offlineReason(section)}</span>
+                    </span>
+                    <RetryButton machineId={section.machineId} sidebar={sidebar} />
+                  </div>
+                  {section.model && hasProjects(section) ? (
+                    <PhoneMachineProjects
+                      section={section}
+                      model={section.model}
+                      sidebar={sidebar}
+                      query={query}
+                      dimmed
+                    />
+                  ) : null}
+                </section>
+              ))
+            : null}
+        </div>
+      ) : null}
+    </>
   );
 }
 
 function MachineSection({ section, sidebar, first, heading, sharedQuery }: SectionProps) {
   const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
   const [ownQuery, setQuery] = useState("");
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const query = sharedQuery ?? ownQuery;
   const touch = sidebar.density === "touch";
   const model: SidebarModel | null = section.model
@@ -819,6 +936,35 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
                   : {})}
                 hoverDetail={node.stale ? "Out of date: reconnect to open this worktree." : node.path}
                 onSelect={() => { if (locked || node.stale) return; select(project, node); }}
+                onContextMenu={
+                  touch
+                    ? undefined
+                    : (event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        menuAbortRef.current?.abort();
+                        const controller = new AbortController();
+                        menuAbortRef.current = controller;
+                        const items: NativeMenuEntry[] = [
+                          { kind: "item", id: "open", label: "Open Worktree", enabled: !locked && !node.stale },
+                          { kind: "item", id: "copy-path", label: "Copy Path" },
+                          ...(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale
+                            ? [{ kind: "separator" as const }, { kind: "item" as const, id: "delete", label: "Delete Worktree", enabled: !locked, destructive: true }]
+                            : []),
+                        ];
+                        void openContextMenu(
+                          "cmd_native_sidebar_context_menu",
+                          items,
+                          { x: event.clientX, y: event.clientY },
+                          (id) => {
+                            if (id === "open" && !locked && !node.stale) select(project, node);
+                            else if (id === "copy-path") void copyTextToClipboard(node.path);
+                            else if (id === "delete" && !locked) sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node });
+                          },
+                          { signal: controller.signal, ariaLabel: `Worktree actions for ${node.label}` },
+                        ).catch(() => undefined);
+                      }
+                }
               />
             </div>
           )}
@@ -860,27 +1006,25 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
       ? allSections
       : allSections.filter((s) => s.machineId === activeMachineFilter);
   const heading = visibleSections.length > 1 || (showHostChips && activeMachineFilter !== "all");
-  const list = visibleSections.map((section, index) =>
-    groupedTouch ? (
-      <TouchWorktreeSection
-        key={section.machineId}
-        section={section}
-        sidebar={sidebar}
-        first={index === 0}
-        showMachineName={heading}
-        query={query}
-      />
-    ) : (
-      <MachineSection
-        key={section.machineId}
-        section={section}
-        sidebar={sidebar}
-        first={index === 0}
-        heading={heading}
-        {...(touch ? { sharedQuery: query } : {})}
-      />
-    ),
-  );
+  if (groupedTouch) {
+    return (
+      <SidebarHoverCardProvider>
+        <div data-testid="remote-sidebar-scroller" className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden pb-4 scrollbar-none">
+          <PhoneThreadList sections={visibleSections} sidebar={sidebar} query={query} />
+        </div>
+      </SidebarHoverCardProvider>
+    );
+  }
+  const list = visibleSections.map((section, index) => (
+    <MachineSection
+      key={section.machineId}
+      section={section}
+      sidebar={sidebar}
+      first={index === 0}
+      heading={heading}
+      {...(touch ? { sharedQuery: query } : {})}
+    />
+  ));
   if (!touch) return <SidebarHoverCardProvider>{list}</SidebarHoverCardProvider>;
   return (
     <SidebarHoverCardProvider>

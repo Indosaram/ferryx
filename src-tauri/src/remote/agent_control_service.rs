@@ -315,6 +315,12 @@ async fn observe_entry(
     session_id: &str,
     with_last_line: bool,
 ) -> Result<Observed, ScopeError> {
+    // One state reading of a session at a time: a stalled older read must not take a newer stamp.
+    let observing = state
+        .agent_events
+        .observation_lock(session_id)
+        .lock_owned()
+        .await;
     let details = state
         .session_backend
         .describe_session(session_id)
@@ -420,29 +426,15 @@ async fn observe_entry(
             .filter(|seen| seen.state == status.state)
             .and_then(|seen| seen.state_since_ms);
     }
-    let last_assistant_line = match &agent {
-        Some(agent) if with_last_line => {
-            let identity = reference_chat_identity(state, &target, Some(agent)).await;
-            last_assistant_line(state, session_id, identity).await
-        }
-        _ => None,
-    };
-    // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
-    let local_pty = state
-        .machine_services
-        .as_ref()
-        .is_some_and(|services| services.sessions.machine_pty(session_id).is_some());
-    let branch = match (&details.worktree_path, with_last_line && local_pty) {
-        (Some(path), true) => WORKTREE_BRANCHES.branch(path, worktree_branch).await,
-        _ => None,
-    };
     let failed = state
         .machine_services
         .as_ref()
         .is_some_and(|services| services.sessions.agent_control_failed(session_id));
-    let completed_at_ms = state
-        .agent_events
-        .completed_at_ms(session_id)
+    // Episode, completion, read state and the frame's stamp come from one reading of the bus,
+    // so a frame never claims a later observedAt than a frame whose contents are newer.
+    let record = state.agent_events.attention_record(session_id);
+    let completed_at_ms = record
+        .completed_at_ms
         .or_else(|| failed.then_some(state_since).flatten());
     // Only the observer renews leases after verifying activity. A passive read must retain
     // the stored deadline, even after it expired, rather than manufacture fresh liveness.
@@ -458,15 +450,55 @@ async fn observe_entry(
         Some(crate::daemon::protocol::AgentOutcome::Done) => Some("done"),
         _ => None,
     };
+    // Everything else that describes this reading is taken with its stamp, under the lock.
+    let lineage = state
+        .machine_services
+        .as_ref()
+        .and_then(|services| services.sessions.lineage_for(session_id));
+    // A provider's own reading on this run's bus is an agent signal even when the screen has
+    // moved on since (hook readings carry no screen revision, so `status` cannot adopt them).
+    // Persisted seeds never reach `latest`, so an empty shell from a previous run still has none.
+    let provider_reported = state
+        .agent_events
+        .latest(session_id)
+        .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
+    let completion_reported = state.agent_events.completion(session_id).is_some();
+    let inbox =
+        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied());
+    // The transcript and branch reads have no timeout and decide nothing about the state, so no
+    // other observer of this session waits for them.
+    drop(observing);
+    if let Some(agent) = agent.as_ref().filter(|_| with_last_line) {
+        let ticket = state.agent_events.begin_line_read();
+        let identity = reference_chat_identity(state, &target, Some(agent)).await;
+        let line = last_assistant_line(state, session_id, identity).await;
+        state
+            .agent_events
+            .finish_line_read(session_id, ticket, line);
+    }
+    // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
+    let local_pty = state
+        .machine_services
+        .as_ref()
+        .is_some_and(|services| services.sessions.machine_pty(session_id).is_some());
+    let branch = match (&details.worktree_path, with_last_line && local_pty) {
+        (Some(path), true) => WORKTREE_BRANCHES.branch(path, worktree_branch).await,
+        _ => None,
+    };
+    // Taken after the last await: a slow read never carries an older line past a newer one.
+    let last_assistant_line = agent
+        .as_ref()
+        .filter(|_| with_last_line)
+        .and_then(|_| state.agent_events.last_line(session_id));
     let mut entry = serde_json::json!({
         "sessionId": session_id,
         "running": details.running,
         "cols": details.cols,
         "rows": details.rows,
         "workspaceId": details.workspace_id,
-        "episodeId": state.agent_events.episode_id(session_id),
+        "episodeId": record.episode_id,
         "completedAtMs": completed_at_ms,
-        "lastSeenAtMs": state.agent_events.last_seen_at_ms(session_id),
+        "lastSeenAtMs": record.last_seen_at_ms,
         "leaseExpiresAtMs": lease_expires_at_ms,
         "outcome": outcome,
         "cwd": details.worktree_path.map(|path| path.to_string_lossy().into_owned()),
@@ -481,17 +513,13 @@ async fn observe_entry(
         "screenChangedAt": screen_changed_at,
         "screenReadable": readable,
         // When this entry was read, so a hub that caches a list can show how old it is.
-        "observedAt": now_ms,
+        "observedAt": record.observed_at_ms,
     });
     if let Some(branch) = branch {
         entry["branch"] = serde_json::json!(branch);
     }
     // A pane agent control spawned as another pane's child names its parent and depth, and is
     // delegated; every other pane is the person's own (depth 0).
-    let lineage = state
-        .machine_services
-        .as_ref()
-        .and_then(|services| services.sessions.lineage_for(session_id));
     entry["parent"] = serde_json::json!(lineage.as_ref().map(|lineage| lineage.parent.clone()));
     entry["depth"] = serde_json::json!(lineage.as_ref().map_or(0, |lineage| lineage.depth));
     entry["ownership"] = serde_json::json!(if lineage.is_some() {
@@ -502,14 +530,6 @@ async fn observe_entry(
     if failed {
         entry["health"] = serde_json::json!({ "type": "failed", "reason": "the agent exited in the middle of a turn" });
     }
-    // A provider's own reading on this run's bus is an agent signal even when the screen has
-    // moved on since (hook readings carry no screen revision, so `status` cannot adopt them).
-    // Persisted seeds never reach `latest`, so an empty shell from a previous run still has none.
-    let provider_reported = state
-        .agent_events
-        .latest(session_id)
-        .is_some_and(|seen| seen.state_source == AgentStateSource::Provider);
-    let completion_reported = state.agent_events.completion(session_id).is_some();
     let has_agent_signal = agent.is_some()
         || provider_outcome.is_some()
         || completion_reported
@@ -546,9 +566,13 @@ async fn observe_entry(
         pending.as_ref().map(|prompt| prompt.kind),
         failed,
         completed,
-        read_for(state, session_id),
+        if record.read {
+            ferryx_hub::supervisor::panel_contract::AttentionRead::Read
+        } else {
+            ferryx_hub::supervisor::panel_contract::AttentionRead::Unread
+        },
         ownership_for(lineage.is_some()),
-        team_machine_open(state).and_then(|team| team.open_asks.lock().get(session_id).copied()),
+        inbox,
     );
     entry["attention"] =
         serde_json::json!(ferryx_hub::supervisor::panel_contract::Attention::of(axes));
@@ -795,20 +819,6 @@ fn stop_cause(state: AgentControlState, failed: bool, completed: bool) -> Option
             Some("Finished its turn")
         }
         _ => None,
-    }
-}
-
-/// Whether the owner acknowledged the session's current episode, from the daemon's read store.
-/// A new prompt id or a new completion opens an unread episode there.
-fn read_for(
-    state: &RemoteGatewayState,
-    session_id: &str,
-) -> ferryx_hub::supervisor::panel_contract::AttentionRead {
-    use ferryx_hub::supervisor::panel_contract::AttentionRead;
-    if state.agent_events.read_state(session_id) {
-        AttentionRead::Read
-    } else {
-        AttentionRead::Unread
     }
 }
 
@@ -1107,7 +1117,14 @@ pub(crate) async fn handle_as(
     actor: &str,
     authorize: Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>>,
 ) -> Result<serde_json::Value, ScopeError> {
-    handle_as_async(state, op, actor, wrap_sync_authorize(authorize)).await
+    // Boxed (as is `dispatch` below): the daemon reaches this from its request-dispatch stack.
+    Box::pin(handle_as_async(
+        state,
+        op,
+        actor,
+        wrap_sync_authorize(authorize),
+    ))
+    .await
 }
 
 async fn handle_as_async(
@@ -1122,7 +1139,10 @@ async fn handle_as_async(
         return handled;
     }
     let owner_answer = crate::hub_runtime::panel_autonomy::owner_answer_of(&op);
-    let result = dispatch(state, op.clone(), actor, authorize).await;
+    let result = Box::pin(dispatch(state, op.clone(), actor, authorize)).await;
+    if result.is_ok() && op.mutates() {
+        crate::hub_runtime::mark_committed();
+    }
     if result.is_ok() && op.is_input_mutation() {
         crate::hub_runtime::note_agent_control_input(&op);
     }
@@ -1143,6 +1163,13 @@ async fn handle_as_async(
     result
 }
 
+/// Whether `op` answers a recovery card, which lives in this machine's hub rather than a pane,
+/// so it needs the hosted-bot check.
+pub(crate) fn is_recovery_card_answer(op: &AgentControlOp) -> bool {
+    matches!(op, AgentControlOp::Answer { prompt_id, .. }
+        if prompt_id.starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX))
+}
+
 /// An owner's tap on a recovery card, answered by the recovery scheduler instead of the pane.
 /// `None` for every other op (including answers to real pane prompts).
 pub(crate) async fn recovery_card_answer(
@@ -1157,6 +1184,9 @@ pub(crate) async fn recovery_card_answer(
     let result =
         crate::hub_runtime::panel_autonomy::answer_recovery_card(prompt_id, answer.option_index)
             .await?;
+    if result.is_ok() {
+        crate::hub_runtime::mark_committed();
+    }
     Some(
         result
             .map(|()| serde_json::json!({ "recovery": "answered" }))
@@ -1220,7 +1250,45 @@ async fn dispatch(
         let submitted_by = (actor != "owner").then(|| actor.to_string());
         return team_scheduled_send(state, payload, submitted_by).await;
     }
+    // The supervisor panel reads the list at the bottom of its own chain of futures.
+    // [`dispatch_with_runtime`] keeps every operation's locals in one poll frame, so the list does
+    // not run under it.
+    if matches!(op, AgentControlOp::List) {
+        return Ok(list_sessions(state).await);
+    }
     dispatch_with_runtime(state, op, authorize, reference_chat_runtime()).await
+}
+
+async fn list_sessions(state: &Arc<RemoteGatewayState>) -> serde_json::Value {
+    // Paired-host proxy sessions (`daemon-session:*`) mirror panes owned by another
+    // machine that already reports them in the fleet under its own host id; listing
+    // proxies here would surface every paired pane twice in the panel and Inbox.
+    let ids: Vec<String> = state
+        .session_backend
+        .list_sessions()
+        .await
+        .into_iter()
+        .filter(|id| !crate::terminal::paired_runtime::Runtime::owns(id))
+        .collect();
+    let entries: Vec<serde_json::Value> = stream::iter(ids)
+        .map(|id| async move {
+            match observe_with_line(state, &id).await {
+                Ok(observed) => observed.entry,
+                // A session that vanished between the list and its read is reported, not dropped.
+                Err(error) => serde_json::json!({
+                    "sessionId": id,
+                    "running": false,
+                    "tier": AgentTier::Screen,
+                    "state": AgentControlState::Unknown,
+                    "stateSource": AgentStateSource::None,
+                    "error": error.message,
+                }),
+            }
+        })
+        .buffered(LIST_CONCURRENCY)
+        .collect()
+        .await;
+    serde_json::json!({ "sessions": entries })
 }
 
 async fn dispatch_with_runtime(
@@ -1230,28 +1298,7 @@ async fn dispatch_with_runtime(
     runtime: &'static ReferenceChatRuntime,
 ) -> Result<serde_json::Value, ScopeError> {
     match op {
-        AgentControlOp::List => {
-            let ids = state.session_backend.list_sessions().await;
-            let entries: Vec<serde_json::Value> = stream::iter(ids)
-                .map(|id| async move {
-                    match observe_with_line(state, &id).await {
-                        Ok(observed) => observed.entry,
-                        // A session that vanished between the list and its read is reported, not dropped.
-                        Err(error) => serde_json::json!({
-                            "sessionId": id,
-                            "running": false,
-                            "tier": AgentTier::Screen,
-                            "state": AgentControlState::Unknown,
-                            "stateSource": AgentStateSource::None,
-                            "error": error.message,
-                        }),
-                    }
-                })
-                .buffered(LIST_CONCURRENCY)
-                .collect()
-                .await;
-            Ok(serde_json::json!({ "sessions": entries }))
-        }
+        AgentControlOp::List => Ok(list_sessions(state).await),
         AgentControlOp::Read { session_id } => {
             live(state, &session_id).await?;
             let observed = observe_with_line(state, &session_id).await?;
@@ -3901,6 +3948,7 @@ async fn forward_once(
     };
     // A label or machine id reaches the same host; the receipt names it by its host id.
     let host_id = host.host_id.clone();
+    let mutates = op.mutates();
     let request = crate::paired_host::client::OperationRequest {
         host_id: host.host_id,
         generation: host.generation,
@@ -3917,6 +3965,9 @@ async fn forward_once(
                 // The remote daemon stamps its own reference host, which defaults to "local".
                 // The receipt the caller sees names the paired host this forward was sent to.
                 stamp_remote_receipt_host(&mut value, &host_id);
+                if mutates {
+                    crate::hub_runtime::mark_committed();
+                }
                 Ok(value)
             }
             _ => Err(ForwardFailure {
@@ -4018,8 +4069,13 @@ async fn control_fenced(
     authorize: AsyncAuthorizer,
     fence: Option<u64>,
     account: Option<String>,
+    supervisor_id: Option<String>,
 ) -> Response {
-    let fence = match crate::agent_control::fence::SupervisorFence::from_wire(fence, account) {
+    let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
+        fence,
+        account,
+        supervisor_id,
+    ) {
         Ok(fence) => fence,
         Err(refusal) => return fence_refusal(&refusal),
     };
@@ -4034,6 +4090,12 @@ async fn control_fenced(
 pub(crate) struct FenceBody {
     account: String,
     fence: u64,
+    /// The bot whose lease raised the fence; absent = `default` (an older holder).
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/supervisor/fence`: a new lease holder raises this machine's fence for its
@@ -4057,9 +4119,10 @@ pub(crate) async fn http_supervisor_fence(
             )
         }
     };
-    let fence = match crate::agent_control::fence::SupervisorFence::from_wire(
+    let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
         Some(body.fence),
         Some(body.account),
+        body.supervisor_id,
     ) {
         Ok(Some(fence)) => fence,
         Ok(None) => {
@@ -4069,11 +4132,16 @@ pub(crate) async fn http_supervisor_fence(
     };
     match state.supervisor_fence.admit_push(&fence).await {
         Ok(()) => {
-            tracing::info!(device = %device.id, fence = fence.fence, "a supervisor lease holder raised this machine's fence");
-            control_json(serde_json::json!({
-                "account": fence.account,
-                "fence": state.supervisor_fence.max_for(&fence.account).await,
-            }))
+            tracing::info!(device = %device.id, fence = fence.fence, supervisor = %fence.supervisor_id, "a supervisor lease holder raised this machine's fence");
+            let max = state
+                .supervisor_fence
+                .max_for_bot(&fence.account, &fence.supervisor_id)
+                .await;
+            let mut answer = serde_json::json!({ "account": fence.account, "fence": max });
+            if let Some(supervisor_id) = fence.peer_supervisor_id() {
+                answer["supervisorId"] = serde_json::json!(supervisor_id);
+            }
+            control_json(answer)
         }
         Err(refusal) => fence_refusal(&refusal),
     }
@@ -4281,6 +4349,12 @@ pub(crate) struct SendBody {
     supervisor_fence: Option<u64>,
     #[serde(default)]
     supervisor_account: Option<String>,
+    /// The bot whose lease issued the fence; absent = `default`.
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -4295,6 +4369,12 @@ pub(crate) struct AnswerBody {
     supervisor_fence: Option<u64>,
     #[serde(default)]
     supervisor_account: Option<String>,
+    /// The bot whose lease issued the fence; absent = `default`.
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -4306,6 +4386,12 @@ pub(crate) struct StopBody {
     supervisor_fence: Option<u64>,
     #[serde(default)]
     supervisor_account: Option<String>,
+    /// The bot whose lease issued the fence; absent = `default`.
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 fn query_error(rejection: QueryRejection) -> Response {
@@ -4476,6 +4562,7 @@ pub(crate) async fn http_send(
         authorize,
         body.supervisor_fence,
         body.supervisor_account,
+        body.supervisor_id,
     )
     .await
 }
@@ -4509,6 +4596,20 @@ pub(crate) async fn http_team(
     let account = fields
         .remove("supervisorAccount")
         .and_then(|value| value.as_str().map(str::to_string));
+    let supervisor_id = match fields.remove("supervisorId") {
+        None => None,
+        Some(value) => {
+            match crate::agent_control::fence::deserialize_optional_supervisor_id(value) {
+                Ok(id) => id,
+                Err(error) => {
+                    return reference_chat_error(
+                        ScopeErrorCode::InvalidRequest,
+                        format!("invalid supervisorId: {error}"),
+                    )
+                }
+            }
+        }
+    };
     fields.insert("op".into(), serde_json::json!(op_name));
     let op = match serde_json::from_value::<AgentControlOp>(body) {
         Ok(op)
@@ -4557,7 +4658,16 @@ pub(crate) async fn http_team(
                 policy::authorize_agent_control_op(&device, &checked, switch.permits(&device.id))
             }
         }));
-    control_fenced(&state, op, &device.id, authorize, fence, account).await
+    control_fenced(
+        &state,
+        op,
+        &device.id,
+        authorize,
+        fence,
+        account,
+        supervisor_id,
+    )
+    .await
 }
 
 #[derive(serde::Deserialize)]
@@ -4582,6 +4692,12 @@ pub(crate) struct SpawnBody {
     supervisor_fence: Option<u64>,
     #[serde(default)]
     supervisor_account: Option<String>,
+    /// The bot whose lease issued the fence; absent = `default`.
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/agent-control/spawn`: open an agent pane on this machine, optionally as the
@@ -4622,6 +4738,7 @@ pub(crate) async fn http_spawn(
         authorize,
         body.supervisor_fence,
         body.supervisor_account,
+        body.supervisor_id,
     )
     .await
 }
@@ -4659,6 +4776,7 @@ pub(crate) async fn http_answer(
         authorize,
         body.supervisor_fence,
         body.supervisor_account,
+        body.supervisor_id,
     )
     .await
 }
@@ -4667,7 +4785,7 @@ pub(crate) async fn http_stop(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
-    body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
@@ -4684,11 +4802,20 @@ async fn stop_session(
     device: &DeviceInfo,
     host_id: Option<String>,
     session_id: String,
-    body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
+    body: axum::body::Bytes,
 ) -> Response {
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(_) => StopBody::default(),
+    let body = if body.is_empty() {
+        StopBody::default()
+    } else {
+        match serde_json::from_slice::<StopBody>(&body) {
+            Ok(body) => body,
+            Err(_) => {
+                return reference_chat_error(
+                    ScopeErrorCode::InvalidRequest,
+                    "the stop body is not readable",
+                )
+            }
+        }
     };
     let op = AgentControlOp::Stop {
         session_id,
@@ -4702,6 +4829,7 @@ async fn stop_session(
         op,
         body.supervisor_fence,
         body.supervisor_account,
+        body.supervisor_id,
     )
     .await
 }
@@ -4719,16 +4847,31 @@ async fn control_ref_op(
     op: AgentControlOp,
     fence: Option<u64>,
     account: Option<String>,
+    supervisor_id: Option<String>,
 ) -> Response {
     let authorize = http_reauthorize(state, headers);
     match host_id {
-        None => control_fenced(state, op, &device.id, authorize, fence, account).await,
+        None => {
+            control_fenced(
+                state,
+                op,
+                &device.id,
+                authorize,
+                fence,
+                account,
+                supervisor_id,
+            )
+            .await
+        }
         Some(host_id) => {
-            let fence =
-                match crate::agent_control::fence::SupervisorFence::from_wire(fence, account) {
-                    Ok(fence) => fence,
-                    Err(refusal) => return fence_refusal(&refusal),
-                };
+            let fence = match crate::agent_control::fence::SupervisorFence::from_wire_for(
+                fence,
+                account,
+                supervisor_id,
+            ) {
+                Ok(fence) => fence,
+                Err(refusal) => return fence_refusal(&refusal),
+            };
             control_finish(forward_as(state, host_id, op, &device.id, authorize, fence).await)
         }
     }
@@ -4869,7 +5012,7 @@ pub(crate) async fn http_session_ref_stop(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_ref): AxumPath<String>,
-    body: Result<Json<StopBody>, axum::extract::rejection::JsonRejection>,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match http_device_async(&state, &headers, true).await {
         Ok(device) => device,
@@ -4893,6 +5036,11 @@ pub(crate) struct DecisionAnswerBody {
     option_index: u32,
     #[serde(default)]
     request_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 /// The agent-control answer an owner's decision tap becomes: exactly one option, no gate.
@@ -4913,6 +5061,7 @@ pub(crate) async fn http_decision_answer(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(session_ref): AxumPath<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     body: Result<Json<DecisionAnswerBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match http_device_async(&state, &headers, true).await {
@@ -4928,12 +5077,31 @@ pub(crate) async fn http_decision_answer(
             )
         }
     };
+    let card = body
+        .prompt_id
+        .starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX);
+    let supervisor_id = match crate::remote::supervisor_api::merge_bot_ids(
+        query.get("supervisorId").cloned(),
+        body.supervisor_id.clone(),
+    ) {
+        Ok(supervisor_id) => supervisor_id,
+        Err(response) => return response,
+    };
+    let supervisor_id = supervisor_id.as_deref();
+    if card || supervisor_id.is_some() {
+        if let Err(response) = crate::remote::supervisor_api::require_hosted_bot_http(
+            &state,
+            supervisor_id,
+            crate::hub_runtime::AbsentBot::Hosted,
+        )
+        .await
+        {
+            return response;
+        }
+    }
     // A recovery card belongs to the scheduler, whichever computer its session is on, so it
     // is answered before the session ref is required to be local.
-    if body
-        .prompt_id
-        .starts_with(ferryx_hub::supervisor::recovery::CARD_PREFIX)
-    {
+    if card {
         let op = decision_answer_op(session_ref.clone(), body);
         let result = recovery_card_answer(&op).await.unwrap_or_else(|| {
             Err(reference_chat_scope(
@@ -4967,6 +5135,7 @@ pub(crate) async fn http_decision_answer(
         decision_answer_op(session_id, body),
         None,
         None,
+        None,
     )
     .await
 }
@@ -4975,6 +5144,7 @@ pub(crate) async fn http_decision_answer(
 mod tests {
     use super::*;
     include!("agent_control_service_durable_tests.rs");
+    include!("agent_control_service_order_tests.rs");
     use crate::remote::backend::RemoteSessionBackend as _;
     use crate::remote::reference_chat::types::ReferencePromptAnswer;
 
@@ -4982,7 +5152,7 @@ mod tests {
     fn a_multi_select_card_has_no_desktop_view_and_a_single_choice_card_does() {
         let multi = reference_prompts::detect_reference_prompt(
             "claude",
-            include_str!("reference_chat/fixtures/claude/prompt/question-tabs-multiselect.screen"),
+            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question-tabs-multiselect.screen"),
         )
         .expect("the multi-select fixture is a card");
         assert!(multi.multi_select);
@@ -4990,7 +5160,9 @@ mod tests {
 
         let single = reference_prompts::detect_reference_prompt(
             "claude",
-            include_str!("reference_chat/fixtures/claude/prompt/question.screen"),
+            include_str!(
+                "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+            ),
         )
         .expect("the question fixture is a card");
         assert!(!single.multi_select);
@@ -5561,6 +5733,7 @@ mod tests {
                 screen_revision: revision.to_string(),
                 option_index: 0,
                 request_id: None,
+                supervisor_id: None,
             };
             decision_answer_op(session_id.to_string(), body)
         };
@@ -5689,6 +5862,29 @@ mod tests {
         .await
         .expect("read");
         assert!(read["session"].get("lastAssistantLine").is_some(), "{read}");
+    }
+
+    #[tokio::test]
+    async fn list_excludes_paired_proxy_sessions() {
+        let proxy_id = "daemon-session:paired-proxy-1";
+        let (_proxy_backend, proxy_state) = pane(proxy_id, CLAUDE_APPROVAL);
+        let listed_proxy = handle(&proxy_state, AgentControlOp::List)
+            .await
+            .expect("list");
+        let proxy_sessions = listed_proxy["sessions"].as_array().expect("sessions array");
+        assert!(
+            proxy_sessions.is_empty(),
+            "paired proxy sessions must not appear in local AgentControlOp::List: {listed_proxy}"
+        );
+
+        let local_id = "local-pane-1";
+        let (_local_backend, local_state) = pane(local_id, CLAUDE_APPROVAL);
+        let listed_local = handle(&local_state, AgentControlOp::List)
+            .await
+            .expect("list");
+        let local_sessions = listed_local["sessions"].as_array().expect("sessions array");
+        assert_eq!(local_sessions.len(), 1, "{listed_local}");
+        assert_eq!(local_sessions[0]["sessionId"], local_id);
     }
 
     fn reading(
@@ -6985,8 +7181,9 @@ mod tests {
         }
     }
 
-    const CLAUDE_APPROVAL: &str =
-        include_str!("reference_chat/fixtures/claude/prompt/approval-command.screen");
+    const CLAUDE_APPROVAL: &str = include_str!(
+        "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+    );
     /// A finished Claude turn that fits the 100x30 test pane whole: user echo, reply, timing line,
     /// input box and footer.
     const CLAUDE_TURN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
@@ -8077,6 +8274,7 @@ mod tests {
                 observe_ms: None,
                 supervisor_fence: None,
                 supervisor_account: None,
+                supervisor_id: None,
             }))
         };
 
@@ -8128,10 +8326,9 @@ mod tests {
         account: &str,
         fence: u64,
     ) -> Option<crate::agent_control::fence::SupervisorFence> {
-        Some(crate::agent_control::fence::SupervisorFence {
-            account: account.into(),
-            fence,
-        })
+        Some(crate::agent_control::fence::SupervisorFence::new(
+            account, fence,
+        ))
     }
 
     fn send_op(session_id: &str, request_id: &str) -> AgentControlOp {
@@ -8270,6 +8467,7 @@ mod tests {
             Ok(Json(FenceBody {
                 account: "user-1".into(),
                 fence: 5,
+                supervisor_id: None,
             })),
         )
         .await;
@@ -8285,6 +8483,7 @@ mod tests {
                 observe_ms: None,
                 supervisor_fence: Some(4),
                 supervisor_account: Some("user-1".into()),
+                supervisor_id: None,
             })),
         )
         .await;
@@ -8310,10 +8509,65 @@ mod tests {
             Ok(Json(FenceBody {
                 account: "user-1".into(),
                 fence: 3,
+                supervisor_id: None,
             })),
         )
         .await;
         assert_eq!(lowered.status(), StatusCode::CONFLICT);
+
+        // Another bot's lease has its own fence sequence: its first fence is not stale
+        // against the default bot's maximum, and the answer names the bot.
+        let work = http_supervisor_fence(
+            State(Arc::clone(&state)),
+            headers.clone(),
+            Ok(Json(FenceBody {
+                account: "user-1".into(),
+                fence: 1,
+                supervisor_id: Some("work".into()),
+            })),
+        )
+        .await;
+        assert_eq!(work.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(work.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(
+            body,
+            serde_json::json!({ "account": "user-1", "fence": 1, "supervisorId": "work" })
+        );
+        assert_eq!(state.supervisor_fence.max_for("user-1").await, 5);
+        // A malformed bot id is refused before anything is typed.
+        let malformed = http_send(
+            State(Arc::clone(&state)),
+            headers.clone(),
+            AxumPath(session_id.to_string()),
+            Ok(Json(SendBody {
+                text: "echo hi".into(),
+                request_id: Some("paired-malformed".into()),
+                observe_ms: None,
+                supervisor_fence: Some(9),
+                supervisor_account: Some("user-1".into()),
+                supervisor_id: Some("../work".into()),
+            })),
+        )
+        .await;
+        assert_ne!(malformed.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(malformed.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(body["error"]["code"], "INVALID_REQUEST", "{body}");
+        assert_eq!(
+            backend
+                .write_attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
 
         let manual = http_send(
             State(Arc::clone(&state)),
@@ -8325,6 +8579,7 @@ mod tests {
                 observe_ms: None,
                 supervisor_fence: None,
                 supervisor_account: None,
+                supervisor_id: None,
             })),
         )
         .await;
@@ -8333,6 +8588,65 @@ mod tests {
             StatusCode::OK,
             "a send without a fence is never fenced"
         );
+    }
+
+    #[tokio::test]
+    async fn http_team_refuses_non_string_supervisor_id() {
+        let session_id = "agent-control-team-bad-bot";
+        let (_backend, state) = pane(session_id, "$ ");
+        state
+            .set_agent_control(true, Vec::new())
+            .expect("enable in memory");
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(
+                crate::remote::auth::DevicePermission::Control,
+                crate::remote::auth::DeviceAccessScope::Machine,
+            )
+            .expect("machine control pin");
+        let (token, _device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "hub")
+            .expect("exchange");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("header"),
+        );
+        let overlong = "a".repeat(33);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
+        ] {
+            let response = http_team(
+                State(Arc::clone(&state)),
+                headers.clone(),
+                AxumPath("triage".to_string()),
+                Ok(Json(serde_json::json!({
+                    "requestId": "r-bad-bot",
+                    "sessionId": session_id,
+                    "state": "done",
+                    "supervisorId": bad,
+                }))),
+            )
+            .await;
+            assert_ne!(response.status(), StatusCode::OK, "accepted {bad}");
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .expect("body"),
+            )
+            .expect("json");
+            assert_eq!(body["error"]["code"], "INVALID_REQUEST", "{bad}: {body}");
+        }
     }
 
     #[tokio::test]
@@ -8400,7 +8714,8 @@ mod tests {
         assert!(!tail["events"].as_array().unwrap().is_empty());
     }
 
-    const CODEX_APPROVAL: &str = include_str!("reference_chat/fixtures/codex/approval-command.txt");
+    const CODEX_APPROVAL: &str =
+        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/approval-command.txt");
 
     /// A Slack approval click answers the card that is on the pane. The click carries the
     /// prompt id and the screen revision the owner saw, and the answer goes through the
@@ -8450,7 +8765,8 @@ mod tests {
         }
     }
 
-    const CODEX_MENU: &str = include_str!("reference_chat/fixtures/codex/menu.txt");
+    const CODEX_MENU: &str =
+        include_str!("../../../crates/ferryx-remote-chat/src/fixtures/codex/menu.txt");
 
     async fn desktop_prompt(
         state: &Arc<RemoteGatewayState>,
@@ -9110,8 +9426,9 @@ mod tests {
         );
     }
 
-    const CLAUDE_QUESTION: &str =
-        include_str!("reference_chat/fixtures/claude/prompt/question.screen");
+    const CLAUDE_QUESTION: &str = include_str!(
+        "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/question.screen"
+    );
 
     /// Answer the claude question card, which takes typed text on its "Type something." row,
     /// with `text`. Each call is its own pane, so the single-use ledger never decides it.
@@ -9839,5 +10156,216 @@ mod tests {
         .await;
         finish(&server, outcome).await;
         drop(root_dir);
+    }
+
+    #[test]
+    fn every_agent_control_http_body_enforces_one_supervisor_id_wire_rule() {
+        let overlong = "a".repeat(33);
+        let bad_ids = [
+            serde_json::json!(null),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
+        ];
+
+        assert_eq!(
+            serde_json::from_value::<FenceBody>(serde_json::json!({"account": "a", "fence": 1}))
+                .unwrap()
+                .supervisor_id,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<SendBody>(serde_json::json!({"text": "hi"}))
+                .unwrap()
+                .supervisor_id,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<AnswerBody>(serde_json::json!({
+                "promptId": "p1",
+                "screenRevision": "r1",
+                "answer": { "optionIndex": 0 }
+            }))
+            .unwrap()
+            .supervisor_id,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<StopBody>(serde_json::json!({}))
+                .unwrap()
+                .supervisor_id,
+            None
+        );
+        assert_eq!(
+            serde_json::from_value::<SpawnBody>(serde_json::json!({
+                "agent": "codex",
+                "cwd": "/tmp",
+                "requestId": "req-1"
+            }))
+            .unwrap()
+            .supervisor_id,
+            None
+        );
+
+        assert_eq!(
+            serde_json::from_value::<StopBody>(serde_json::json!({"supervisorId": "work"}))
+                .unwrap()
+                .supervisor_id
+                .as_deref(),
+            Some("work")
+        );
+
+        for bad in &bad_ids {
+            assert!(
+                serde_json::from_value::<FenceBody>(serde_json::json!({
+                    "account": "a",
+                    "fence": 1,
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "FenceBody must refuse {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SendBody>(serde_json::json!({
+                    "text": "hi",
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "SendBody must refuse {bad}"
+            );
+            assert!(
+                serde_json::from_value::<AnswerBody>(serde_json::json!({
+                    "promptId": "p1",
+                    "screenRevision": "r1",
+                    "answer": { "optionIndex": 0 },
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "AnswerBody must refuse {bad}"
+            );
+            assert!(
+                serde_json::from_value::<StopBody>(serde_json::json!({
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "StopBody must refuse {bad}"
+            );
+            assert!(
+                serde_json::from_value::<SpawnBody>(serde_json::json!({
+                    "agent": "codex",
+                    "cwd": "/tmp",
+                    "requestId": "req-1",
+                    "supervisorId": bad
+                }))
+                .is_err(),
+                "SpawnBody must refuse {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_stop_with_invalid_body_stops_nothing_and_empty_body_still_works() {
+        let session_id = "agent-control-stop-invalid-body";
+        let (backend, state) = pane(session_id, CLAUDE_APPROVAL);
+        state
+            .set_agent_control(true, Vec::new())
+            .expect("enable in memory");
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(
+                crate::remote::auth::DevicePermission::Control,
+                crate::remote::auth::DeviceAccessScope::Machine,
+            )
+            .expect("machine control pin");
+        let (token, device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "hub")
+            .expect("exchange");
+        state.agent_control_policy.restrict_to([device.id]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = crate::remote::server::create_remote_router(Arc::clone(&state));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let invalid_bodies = [
+            "not json".to_owned(),
+            r#"{"supervisorId":null}"#.to_owned(),
+            r#"{"supervisorId":123}"#.to_owned(),
+            r#"{"supervisorId":true}"#.to_owned(),
+            r#"{"supervisorId":[]}"#.to_owned(),
+            format!(r#"{{"supervisorId":"{}"}}"#, "a".repeat(33)),
+            r#"{"supervisorFence":"bad"}"#.to_owned(),
+        ];
+
+        for route in [
+            format!("http://{addr}/api/v1/agent-control/sessions/{session_id}/stop"),
+            format!("http://{addr}/api/v1/sessions/local:{session_id}/stop"),
+        ] {
+            for raw in &invalid_bodies {
+                let response = client
+                    .post(&route)
+                    .bearer_auth(&token)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(raw.clone())
+                    .send()
+                    .await
+                    .expect("stop response");
+                assert_eq!(response.status().as_u16(), 400, "{route} body={raw}");
+                let body: serde_json::Value = response.json().await.expect("json");
+                assert_eq!(
+                    body["error"]["code"], "INVALID_REQUEST",
+                    "{route} body={raw} -> {body}"
+                );
+                assert_eq!(
+                    backend
+                        .write_attempts
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "invalid stop body must stop nothing"
+                );
+            }
+        }
+
+        // Empty body still works on both routes.
+        for (expected_writes, route) in [
+            (
+                1,
+                format!("http://{addr}/api/v1/agent-control/sessions/{session_id}/stop"),
+            ),
+            (
+                2,
+                format!("http://{addr}/api/v1/sessions/local:{session_id}/stop"),
+            ),
+        ] {
+            let response = client
+                .post(&route)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("empty stop response");
+            assert_eq!(response.status().as_u16(), 200, "{route}");
+            assert_eq!(
+                backend
+                    .write_attempts
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                expected_writes,
+                "{route} empty body must still stop"
+            );
+        }
+
+        server.abort();
     }
 }

@@ -42,11 +42,12 @@ jobs:
     # Public repositories use this standard ARM64 runner without runner-minute charges.
     # Pin the OS; do not select a paid -xlarge runner or change the aarch64 target.
     runs-on: macos-15
-    # Allow a full hour for single-job test compilation, in addition to setup and test execution.
-    timeout-minutes: 110
-    # Keep test compilation within the ephemeral runner's disk budget. Assertions remain on.
+    # Allow sufficient headroom for test compilation, setup, and test execution.
+    timeout-minutes: 130
+    # Keep test compilation within the ephemeral runner's disk/memory budget (no debuginfo)
+    # while using 2 jobs on the 3-vCPU macos-15 runner so cold-cache compilation does not time out.
     env:
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -182,11 +183,11 @@ jobs:
       # completed compiler log. Both stages use precisely the same suite list.
       - name: Compile Rust test targets
         shell: bash
-        timeout-minutes: 62
+        timeout-minutes: 82
         env:
           TEST_SUITE: ${{ inputs.suite || 'full' }}
           CARGO_BUILD_TARGET: aarch64-apple-darwin
-        run: python3 scripts/ci-run-bounded.py --timeout-seconds 3600 --log "$RUNNER_TEMP/ferryx-ci-logs/rust-compile.log" -- bash scripts/ci-native-tests.sh compile
+        run: python3 scripts/ci-run-bounded.py --timeout-seconds 4800 --log "$RUNNER_TEMP/ferryx-ci-logs/rust-compile.log" -- bash scripts/ci-native-tests.sh compile
 
       - name: Preserve successful native compilation if later tests fail
         # Keep the existing dependency cache scope; runtime fixture state is not cached.
@@ -465,6 +466,7 @@ jobs:
             patchelf \
             libasound2-dev \
             clang \
+            lld \
             libclang-dev \
             libpipewire-0.3-dev \
             libspa-0.2-dev \
@@ -488,6 +490,15 @@ jobs:
             libudev-dev \
             meson \
             ninja-build
+
+      # GNU ld spikes memory when linking the Linux ferryx test binaries on hosted ubuntu-latest
+      # runners (killing the runner with exit 143). Use clang + lld for x86_64-unknown-linux-gnu.
+      - name: Configure lld linker (Linux)
+        if: matrix.os_name == 'linux'
+        shell: bash
+        run: |
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -599,6 +610,20 @@ jobs:
       - name: Cargo Check
         run: cargo check --manifest-path src-tauri/Cargo.toml --features server --target ${{ matrix.target }}
 
+      - name: Cargo Check (split crates)
+        shell: bash
+        run: |
+          if [ "${{ matrix.os_name }}" = "windows" ] && [ -d "/c/Strawberry/perl/bin" ]; then
+            export PATH="/c/Strawberry/perl/bin:$PATH"
+          fi
+          source scripts/lib/split-crates.sh
+          split_list=$(fx_split_crates_list .)
+          while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            echo "Checking split crate: $m"
+            cargo check --manifest-path "$m" --target ${{ matrix.target }}
+          done <<< "$split_list"
+
       # cargo check does not invoke link.exe, so it cannot catch mismatched Ghostty static and
       # import library directives. Link the Windows binary before allowing a release-tag PR through.
       - name: Cargo Link (Windows)
@@ -663,6 +688,13 @@ jobs:
             --lib \
             -- daemon::server::agent_state_transport_tests \
             --test-threads=1
+          source scripts/lib/split-crates.sh
+          split_list=$(fx_split_crates_list .)
+          while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            echo "Testing split crate: $m"
+            cargo test --manifest-path "$m" --target ${{ matrix.target }} -- --test-threads=1
+          done <<< "$split_list"
 
       # Suites that cannot run on a hosted runner, each skipped with the reason it was measured
       # to fail. They stay verified on real hosts: the gateway suites on a tailnet, the PTY
@@ -694,6 +726,10 @@ jobs:
       #                                    on a clean hosted image.
       - name: Cargo Test (host-dependent suites excluded)
         if: matrix.os_name == 'linux'
+        # The trace_export_* tests in this run write NDJSON traces of the real daemon
+        # decisions; the verify-tla-specs job checks them against the TLA+ trace specs.
+        env:
+          FERRYX_TRACE_OUT_DIR: ${{ runner.temp }}/ferryx-traces
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml \
             --target ${{ matrix.target }} \
@@ -728,6 +764,13 @@ jobs:
             --skip ssh::transport_unix::own_executable_tests::supervisor_program_survives_replacement_of_the_running_executable \
             --skip daemon::server::identity_admission_tests:: \
             --skip daemon::session_service::machine_tests::
+          source scripts/lib/split-crates.sh
+          split_list=$(fx_split_crates_list .)
+          while IFS= read -r m; do
+            [ -n "$m" ] || continue
+            echo "Testing split crate: $m"
+            cargo test --manifest-path "$m" --target ${{ matrix.target }} -- --test-threads=1
+          done <<< "$split_list"
 
       # The remote grid mirror spans Rust and TypeScript: this asserts real serialized
       # backend frames parse in the actual frontend parser. It lives here, not in the ui
@@ -736,12 +779,24 @@ jobs:
         if: matrix.os_name == 'linux'
         run: bun run --cwd ui src/remote/gridFrameSeam.check.ts
 
+      - name: Upload src-tauri NDJSON traces
+        if: matrix.os_name == 'linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: src-tauri-traces
+          path: ${{ runner.temp }}/ferryx-traces/*.ndjson
+          if-no-files-found: error
+          retention-days: 7
+
   # =========================================================================
   # 3. TLA+ MODEL CHECKING & TRACE VALIDATION
   # =========================================================================
   verify-tla-specs:
     name: Verify TLA+ Specs & Traces
     runs-on: ubuntu-latest
+    # src-tauri traces need the Ghostty submodule, Zig and the FFmpeg SDK, which only the
+    # Linux rust-check leg sets up; it exports them and this job validates them.
+    needs: rust-check
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -763,7 +818,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: './crates/ferryx-core -> target'
+          workspaces: |
+            ./crates/ferryx-core -> target
+            ./crates/ferryx-hub -> target
 
       - name: Run TLC runner self-tests
         run: bun test specs/tests/run-tlc.test.mjs
@@ -771,36 +828,121 @@ jobs:
       - name: Check all TLA+ model specs
         run: bun scripts/run-tlc.mjs --all
 
+      - name: Download src-tauri NDJSON traces
+        uses: actions/download-artifact@v4
+        with:
+          name: src-tauri-traces
+          path: /tmp/ferryx-traces
+
       - name: Export Rust NDJSON traces
         env:
           FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
-        run: cargo test --manifest-path crates/ferryx-core/Cargo.toml -- trace_export
+        run: |
+          cargo test --manifest-path crates/ferryx-core/Cargo.toml -- trace_export
+          cargo test --manifest-path crates/ferryx-hub/Cargo.toml --lib -- trace_export_attention_group
+
+      - name: Export UI NDJSON traces
+        env:
+          FERRYX_TRACE_OUT_DIR: /tmp/ferryx-traces
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run test src/lib/attentionGroup.trace src/lib/attentionProjection.trace src/lib/notificationCoordinator.trace
+
+      - name: Check spec mutants are caught by their named property
+        run: |
+          bun specs/tests/agent-state-mutants.mjs
+          bun specs/tests/attention-group-mutants.mjs
+          bun specs/tests/badge-consistency-mutants.mjs
+          bun specs/tests/notification-delivery-mutants.mjs
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
         run: |
-          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace /tmp/ferryx-traces/handover_happy_commit.ndjson
-          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace /tmp/ferryx-traces/handover_rollback.ndjson
-          bun scripts/run-tlc.mjs --trace SessionReplayGapTrace /tmp/ferryx-traces/session_replay_gap.valid.ndjson
-          bun scripts/run-tlc.mjs --trace AgentStateTrace /tmp/ferryx-traces/agent_state.valid.ndjson
-          bun scripts/run-tlc.mjs --trace RemoteDesktopLockTrace /tmp/ferryx-traces/remote_desktop_lock.valid.ndjson
+          set -eu
+          T=/tmp/ferryx-traces
+          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace $T/handover_happy_commit.ndjson
+          bun scripts/run-tlc.mjs --trace DaemonHandoverTrace $T/handover_rollback.ndjson
+          bun scripts/run-tlc.mjs --trace SessionReplayGapTrace $T/session_replay_gap.valid.ndjson
+          bun scripts/run-tlc.mjs --trace RemoteDesktopLockTrace $T/remote_desktop_lock.valid.ndjson
+          for t in agent_state.valid agent_state.hub agent_state.ingress; do
+            bun scripts/run-tlc.mjs --trace AgentStateTrace "$T/$t.ndjson"
+          done
+          bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.rust.valid.ndjson
+          bun scripts/run-tlc.mjs --trace AttentionGroupTrace $T/attention_group.ui.valid.ndjson
+          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_count.valid.ndjson
+          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_order.valid.ndjson
+          bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_coordinator.valid.ndjson
+          bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_fence.valid.ndjson
 
+      # Each mutated trace must be rejected as an invariant violation (TLC exit 12), and on
+      # the invariant it was written to break; "-" accepts any violated invariant. "~Name" is a
+      # temporal property instead (TLC exit 13): the spec cannot follow the trace to its end.
       - name: Verify negative NDJSON traces are rejected
         run: |
           set -u
-          for pair in \
-            "DaemonHandoverTrace:/tmp/ferryx-traces/invalid_active_to_retired.ndjson" \
-            "SessionReplayGapTrace:/tmp/ferryx-traces/session_replay_gap.negative.ndjson" \
-            "AgentStateTrace:/tmp/ferryx-traces/agent_state.negative.ndjson" \
-            "RemoteDesktopLockTrace:/tmp/ferryx-traces/remote_desktop_lock.negative.ndjson"; do
-            spec="${pair%%:*}"
-            trace="${pair#*:}"
-            echo "Expecting rejection: ${spec} <- ${trace}"
-            if bun scripts/run-tlc.mjs --trace "$spec" "$trace"; then
-              echo "ERROR: negative trace unexpectedly passed: ${spec} <- ${trace}" >&2
-              exit 1
+          T=/tmp/ferryx-traces
+          fail=0
+          while read -r spec trace invariant; do
+            [ -z "$spec" ] && continue
+            echo "Expecting rejection: $spec <- $trace ($invariant)"
+            case "$invariant" in
+              -) want=12 text="is violated" ;;
+              "~"*) want=13 text="Temporal property ${invariant#?} was violated" ;;
+              *) want=12 text="Invariant $invariant is violated" ;;
+            esac
+            out="$(bun scripts/run-tlc.mjs --trace "$spec" "$T/$trace" 2>&1)"
+            code=$?
+            if [ "$code" -ne "$want" ]; then
+              echo "$out" | tail -20
+              echo "ERROR: expected TLC exit $want (violation), got $code: $spec <- $trace" >&2
+              fail=1
+            elif ! printf '%s\n' "$out" | grep -qF "$text"; then
+              echo "$out" | grep -i violated
+              echo "ERROR: $trace was not rejected by $invariant" >&2
+              fail=1
             fi
-          done
-          echo "All 4 negative traces rejected as expected."
+          done <<'PAIRS'
+          DaemonHandoverTrace invalid_active_to_retired.ndjson ~EventuallyFinished
+          SessionReplayGapTrace session_replay_gap.negative.ndjson -
+          RemoteDesktopLockTrace remote_desktop_lock.negative.ndjson -
+          AgentStateTrace agent_state.negative.ndjson ProtocolNeverOverridesAgent
+          AgentStateTrace agent_state.negative_discovery.ndjson NoClobberAuthoritative
+          AgentStateTrace agent_state.negative_sanitize.ndjson PresentedWhitelist
+          AgentStateTrace agent_state.negative_release_error.ndjson MidTurnReleaseIsError
+          AgentStateTrace agent_state.negative_discovery_live.ndjson DiscoveryKeepsLiveIdentity
+          AgentStateTrace agent_state.negative_other_sighting.ndjson OtherSightingKeepsLiveReport
+          AgentStateTrace agent_state.negative_report_after_reset.ndjson ReportAlwaysApplies
+          AgentStateTrace agent_state.hub.negative.ndjson ProtocolNeverOverridesAgent
+          AgentStateTrace agent_state.hub.negative_manual_reset.ndjson ManualResetReleases
+          AttentionGroupTrace attention_group.rust.negative.DemandWakes.ndjson DemandWakes
+          AttentionGroupTrace attention_group.rust.negative.JudgmentsMatchModel.ndjson JudgmentsMatchModel
+          AttentionGroupTrace attention_group.rust.negative.NeedsYouLeavesOnlyByResolution.ndjson NeedsYouLeavesOnlyByResolution
+          AttentionGroupTrace attention_group.rust.negative.RunningTurnIsWorking.ndjson RunningTurnIsWorking
+          AttentionGroupTrace attention_group.rust.negative.SupervisorOwnedNeverNeedsYou.ndjson SupervisorOwnedNeverNeedsYou
+          AttentionGroupTrace attention_group.rust.negative.TriageHidesOnlyUnread.ndjson TriageHidesOnlyUnread
+          AttentionGroupTrace attention_group.ui.negative.ExpiredLeaseNotWorking.ndjson ExpiredLeaseNotWorking
+          AttentionGroupTrace attention_group.ui.negative.JudgmentsMatchModel.ndjson JudgmentsMatchModel
+          AttentionGroupTrace attention_group.ui.negative.LocalWorkBeatsOldSeen.ndjson LocalWorkBeatsOldSeen
+          AttentionGroupTrace attention_group.ui.negative.NoResurrectedSeen.ndjson NoResurrectedSeen
+          AttentionGroupTrace attention_group.ui.negative.NoStaleFrameAccepted.ndjson NoStaleFrameAccepted
+          AttentionGroupTrace attention_group.ui.negative.StaleNeverLive.ndjson StaleNeverLive
+          AttentionGroupTrace attention_group.ui.negative.StaleFollowsHost.ndjson StaleFollowsHost
+          AttentionGroupTrace attention_group.ui.negative.SupervisorSnapshotNeverPings.ndjson SupervisorSnapshotNeverPings
+          AttentionGroupTrace attention_group.ui.negative.SummaryMatchesModel.ndjson SummaryMatchesModel
+          BadgeConsistencyTrace badge_count.stale_counted.negative.ndjson ProjectionMatchesDefinition
+          BadgeConsistencyTrace badge_count.stale_decision.negative.ndjson DecisionCountMatchesDefinition
+          BadgeConsistencyTrace badge_order.stale_shown.negative.ndjson NonNewerWriteDropped
+          BadgeConsistencyTrace badge_order.recorded_as_shown.negative.ndjson WriteDecisionsMatch
+          BadgeConsistencyTrace badge_order.follower_on_dock.negative.ndjson DockShowsLeaderCount
+          BadgeConsistencyTrace badge_order.old_page_shown.negative.ndjson OldPageWriteDropped
+          BadgeConsistencyTrace badge_order.close_keeps_count.negative.ndjson ClosedLeaderFallsBack
+          NotificationDeliveryTrace notification_coordinator.negative_double_dispatch.ndjson NoDuplicatePerEdge
+          NotificationDeliveryTrace notification_coordinator.negative_dropped_withdraw.ndjson RecallReachesOs
+          NotificationDeliveryTrace notification_fence.negative_resurrected_dispatch.ndjson NoStaleResurrection
+          NotificationDeliveryTrace notification_fence.negative_dropped_withdraw.ndjson NoBannerAfterWithdraw
+          PAIRS
+          [ "$fail" -eq 0 ] || exit 1
+          echo "All negative traces rejected as expected."
 
   # =========================================================================
   # 4. KANI BOUNDED MODEL CHECKING (ferryx-core)

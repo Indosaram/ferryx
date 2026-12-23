@@ -13,8 +13,8 @@ import {
   useBrowserSettings,
 } from "../lib/browserSettings";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { openContextMenu, type NativeMenuCommand, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { disambiguateFileTabLabels } from "../lib/fileTabLabels";
-import { openNativePopupMenu, type NativeMenuEntry } from "../lib/nativeMenu";
 import { chatSupportedAgents, loadLastChatAgentId, orderChatAgents } from "../lib/paneChatPreferences";
 import {
   requestSessionLifecycleAction,
@@ -73,6 +73,8 @@ type TabBarProps = {
   onMoveTabToSplit?: (tabId: string, edge: TabDropEdge) => void;
   onAdd: (shell?: string) => void;
   onAddBrowser?: (url?: string, profileId?: string) => void;
+  /** Opens the picker of browser tabs on paired machines. */
+  onAddRemoteBrowser?: () => void;
   onDuplicateBrowser?: (tabId: string, profileId?: string) => void;
   onAddMarkdown?: () => void;
   onAddMobileEmulator?: () => void;
@@ -178,6 +180,7 @@ export function TabBar({
   onMoveTabToSplit,
   onAdd,
   onAddBrowser,
+  onAddRemoteBrowser,
   onDuplicateBrowser,
   onAddMarkdown,
   onAddMobileEmulator,
@@ -240,8 +243,14 @@ export function TabBar({
     else if (tab.right > strip.right) tablist.scrollLeft += tab.right - strip.right;
   }, [activeTabId, tabs.length]);
 
+  const contextMenuSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      contextMenuSeqRef.current += 1;
       menuUnlistenRef.current?.();
       menuUnlistenRef.current = null;
     };
@@ -276,32 +285,30 @@ export function TabBar({
     [agents, defaultAgentId],
   );
 
-  const openMenu = (
-    command: Parameters<typeof openNativePopupMenu>[0],
+  const openMenu = useCallback((
+    command: NativeMenuCommand,
     items: NativeMenuEntry[],
-    position: { x: number; y: number },
+    position: NativeMenuPoint,
     actions: Record<string, () => void>,
     onError?: () => void,
+    ariaLabel = "Tab actions",
   ) => {
     menuUnlistenRef.current?.();
     const controller = new AbortController();
     menuUnlistenRef.current = () => controller.abort();
-    void openNativePopupMenu(command, items, position, (id) => {
+    void openContextMenu(command, items, position, (id) => {
       menuUnlistenRef.current?.();
       menuUnlistenRef.current = null;
       actions[id]?.();
-    }, controller.signal)
+    }, { signal: controller.signal, ariaLabel })
       .catch((error: unknown) => {
         console.warn("Could not open native tab menu", error);
         onError?.();
       });
-  };
+  }, []);
 
-  const handleNewTabClick = () => {
-    const rect = addButtonRef.current?.getBoundingClientRect();
-    const position = rect
-      ? { x: rect.left, y: rect.bottom + 4 }
-      : { x: 0, y: 0 };
+  const openNewTabMenuAt = useCallback((position: NativeMenuPoint, onError?: () => void) => {
+    contextMenuSeqRef.current += 1;
     const items: NativeMenuEntry[] = [
       {
         kind: "item",
@@ -342,6 +349,9 @@ export function TabBar({
         label: "New Browser Tab",
         shortcut: shortcutLabel("tab.newBrowser", isMac, shortcutOverrides),
       });
+      if (onAddRemoteBrowser) {
+        items.push({ kind: "item", id: "remote-browser", label: "Browser Tab on Another Machine…" });
+      }
     }
     if (onAddMarkdown) {
       items.push({
@@ -386,16 +396,17 @@ export function TabBar({
       for (const agent of launchable) {
         if (!accountProviderOf(agent.name)) continue;
         const base = agent.name.charAt(0).toUpperCase() + agent.name.slice(1);
-        items.push({ kind: "item", id: `agent-account:${agent.name}`, label: `${base} with account…` });
+        items.push({ kind: "item", id: `agent-account:${agent.name}`, label: `${base} With Account…` });
       }
     }
     if (onOpenSettings) {
       items.push({ kind: "separator" });
-      items.push({ kind: "item", id: "agent-settings", label: "Agent settings" });
+      items.push({ kind: "item", id: "agent-settings", label: "Agent Settings" });
     }
     const actions: Record<string, () => void> = {
       "new-terminal": () => onAdd(),
       "new-browser": () => onAddBrowser?.(newBrowserTabUrl(browserSettings)),
+      "remote-browser": () => onAddRemoteBrowser?.(),
       "agent-settings": () => onOpenSettings?.(),
     };
     if (isWindows) {
@@ -414,8 +425,16 @@ export function TabBar({
         if (accountProviderOf(agent.name)) actions[`agent-account:${agent.name}`] = () => setAccountLaunch(agent);
       }
     }
+    openMenu("cmd_native_new_tab_menu", items, position, actions, onError, "New tab actions");
+  }, [advancedFeatures, agents, browserSettings, chatAgents, defaultAgentId, isMac, isWindows, onAdd, onAddBrowser, onAddMarkdown, onAddMobileEmulator, onAddRemoteBrowser, onLaunchAgent, onNewChat, onOpenSettings, openMenu, shortcutOverrides]);
+
+  const handleNewTabClick = () => {
+    const rect = addButtonRef.current?.getBoundingClientRect();
+    const position = rect
+      ? { x: rect.left, y: rect.bottom + 4 }
+      : { x: 0, y: 0 };
     // Fall back to opening a terminal directly if the native popup menu cannot open, so `+` never fails silently.
-    openMenu("cmd_native_new_tab_menu", items, position, actions, () => onAdd());
+    openNewTabMenuAt(position, () => onAdd());
   };
 
   const handleStartRename = useCallback((tab: WorkspaceTab) => {
@@ -427,10 +446,9 @@ export function TabBar({
     );
   }, [onRenameTab, tabDisplayById, fileTabLabelById]);
 
-  const handleContextMenu = useCallback((event: React.MouseEvent, tab: WorkspaceTab) => {
-    event.preventDefault();
-    event.stopPropagation();
-    const position = { x: event.clientX, y: event.clientY };
+  const openTabContextMenuAt = useCallback((position: NativeMenuPoint, tab: WorkspaceTab) => {
+    const seq = ++contextMenuSeqRef.current;
+    menuUnlistenRef.current?.();
     const index = tabs.findIndex((candidate) => candidate.id === tab.id);
     const hasTabsToRight = index >= 0 && index < tabs.length - 1;
     const hasTabsToLeft = index > 0;
@@ -443,11 +461,11 @@ export function TabBar({
       const currentProfileId = resolveSupportedBrowserProfileId(tab.profileId, browserSettings);
       items.push({
         kind: "submenu",
-        label: "Duplicate browser tab",
+        label: "Duplicate Browser Tab",
         items: profiles.map((profile) => ({
           kind: "item" as const,
           id: `duplicate:${profile.id}`,
-          label: profile.id === currentProfileId ? `${profile.name} (current)` : profile.name,
+          label: profile.id === currentProfileId ? `${profile.name} (Current)` : profile.name,
         })),
       });
       for (const profile of profiles) {
@@ -458,7 +476,7 @@ export function TabBar({
       items.push({
         kind: "item",
         id: "split-right",
-        label: "Split terminal right",
+        label: "Split Terminal Right",
         enabled: canSplitTerminal,
       });
       actions["split-right"] = () => onSplitRight(tab.id);
@@ -467,17 +485,17 @@ export function TabBar({
       items.push({
         kind: "item",
         id: "split-down",
-        label: "Split terminal down",
+        label: "Split Terminal Down",
         enabled: canSplitTerminal,
       });
       actions["split-down"] = () => onSplitDown(tab.id);
     }
     // Browser and remote desktop panes attach to a terminal tab only: they need a shell pane to
     // sit beside, and their own tabs already offer "move into split".
-    if (onSplitWithBrowser && canSplitTerminal) {
+    if (advancedFeatures && onSplitWithBrowser && canSplitTerminal) {
       items.push({
         kind: "submenu",
-        label: "Split with browser",
+        label: "Split With Browser",
         items: [
           { kind: "item", id: "split-browser-right", label: "Right" },
           { kind: "item", id: "split-browser-down", label: "Down" },
@@ -489,7 +507,7 @@ export function TabBar({
     if (onSplitWithRemoteDesktop && canSplitTerminal) {
       items.push({
         kind: "submenu",
-        label: "Split with remote desktop",
+        label: "Split With Remote Desktop",
         items: [
           { kind: "item", id: "split-rd-right", label: "Right" },
           { kind: "item", id: "split-rd-down", label: "Down" },
@@ -501,7 +519,7 @@ export function TabBar({
     if (onSplitWithMail && canSplitTerminal) {
       items.push({
         kind: "submenu",
-        label: "Split with mail",
+        label: "Split With Mail",
         items: [
           { kind: "item", id: "split-mail-right", label: "Right" },
           { kind: "item", id: "split-mail-down", label: "Down" },
@@ -513,8 +531,8 @@ export function TabBar({
     const splitChatAgents = onSplitChat && canSplitTerminal ? chatAgents() : [];
     if (onSplitChat && splitChatAgents.length > 0) {
       const splits: Array<["horizontal" | "vertical", string, string]> = [
-        ["horizontal", "right", "Split chat right"],
-        ["vertical", "down", "Split chat down"],
+        ["horizontal", "right", "Split Chat Right"],
+        ["vertical", "down", "Split Chat Down"],
       ];
       for (const [direction, edge, label] of splits) {
         items.push({
@@ -596,11 +614,11 @@ export function TabBar({
     }
     items.push({ kind: "separator" });
     if (onTogglePin) {
-      items.push({ kind: "item", id: "pin", label: tab.pinned ? "Unpin tab" : "Pin tab" });
+      items.push({ kind: "item", id: "pin", label: tab.pinned ? "Unpin Tab" : "Pin Tab" });
       actions["pin"] = () => onTogglePin(tab.id, !tab.pinned);
     }
     if (onRenameTab) {
-      items.push({ kind: "item", id: "rename", label: "Rename tab" });
+      items.push({ kind: "item", id: "rename", label: "Rename Tab" });
       actions["rename"] = () => handleStartRename(tab);
     }
     if (canSplitTerminal && onResetAgentState) {
@@ -610,7 +628,7 @@ export function TabBar({
     if (isTerminalTab(tab)) {
       const lifecycleSessionId = sessionIdForLifecycle?.(tab) ?? tab.sessionId;
       items.push({ kind: "separator" });
-      items.push({ kind: "item", id: "restart-session", label: onRestartPane ? "Restart pane" : "Restart Session" });
+      items.push({ kind: "item", id: "restart-session", label: onRestartPane ? "Restart Pane" : "Restart Session" });
       actions["restart-session"] = () => {
         onActivate(tab.id);
         // Restarting in place keeps the tab, pane and session; the lifecycle path destroys them.
@@ -619,20 +637,20 @@ export function TabBar({
       };
     }
     items.push({ kind: "separator" });
-    items.push({ kind: "item", id: "close", label: "Close tab", enabled: !tab.pinned });
+    items.push({ kind: "item", id: "close", label: "Close Tab", enabled: !tab.pinned, destructive: true });
     actions["close"] = () => {
       if (!tab.pinned) onClose(tab.id);
     };
     if (onCloseOthers) {
-      items.push({ kind: "item", id: "close-others", label: "Close other tabs", enabled: hasOtherTabs });
+      items.push({ kind: "item", id: "close-others", label: "Close Other Tabs", enabled: hasOtherTabs });
       actions["close-others"] = () => onCloseOthers(tab.id);
     }
     if (onCloseToRight) {
-      items.push({ kind: "item", id: "close-right", label: "Close tabs to right", enabled: hasTabsToRight });
+      items.push({ kind: "item", id: "close-right", label: "Close Tabs to Right", enabled: hasTabsToRight });
       actions["close-right"] = () => onCloseToRight(tab.id);
     }
     if (onCloseToLeft) {
-      items.push({ kind: "item", id: "close-left", label: "Close tabs to left", enabled: hasTabsToLeft });
+      items.push({ kind: "item", id: "close-left", label: "Close Tabs to Left", enabled: hasTabsToLeft });
       actions["close-left"] = () => onCloseToLeft(tab.id);
     }
     if (!(onMoveTabToWindow && isTerminalTab(tab))) {
@@ -644,6 +662,7 @@ export function TabBar({
     const closeIndex = items.findIndex((entry) => entry.kind === "item" && entry.id === "close");
     const insertAt = closeIndex < 0 ? items.length : closeIndex;
     const openWithWindows = (otherWindows: string[]) => {
+      if (unmountedRef.current || contextMenuSeqRef.current !== seq) return;
       const moveItems: NativeMenuEntry[] = [{ kind: "item", id: "move-window:new", label: "Move to New Window" }];
       actions["move-window:new"] = () => onMoveTabToWindow(tab.id, null);
       if (otherWindows.length > 0) {
@@ -667,7 +686,30 @@ export function TabBar({
       return;
     }
     void listOtherWindows().catch(() => [] as string[]).then(openWithWindows);
-  }, [browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
+  }, [advancedFeatures, browserSettings, tabs, handleStartRename, onActivate, onClose, onCloseOthers, onCloseToLeft, onCloseToRight, onDuplicateBrowser, onMoveTabToSplit, onMoveTabToWindow, listOtherWindows, onResetAgentState, onRestartPane, onSplitDown, onSplitRight, onSplitWithBrowser, onSplitWithRemoteDesktop, onSplitWithMail, onSplitChat, chatAgents, onTogglePin, openMenu, sessionIdForLifecycle, filePathsForTab, onReloadFileTab, onOpenFileExternally, onRevealFileTab]);
+
+  const handleContextMenu = useCallback((event: React.MouseEvent, tab: WorkspaceTab) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openTabContextMenuAt({ x: event.clientX, y: event.clientY }, tab);
+  }, [openTabContextMenuAt]);
+
+  const handleTabStripContextMenu = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    if (!showAdd || event.defaultPrevented) return;
+    if (
+      event.target instanceof Element &&
+      (event.target.closest('[role="tab"]') ||
+        event.target.closest('[role="button"]') ||
+        event.target.closest("button") ||
+        event.target.closest("a") ||
+        event.target.closest(".no-drag") ||
+        event.target.closest("input"))
+    ) {
+      return;
+    }
+    event.preventDefault();
+    openNewTabMenuAt({ x: event.clientX, y: event.clientY });
+  }, [openNewTabMenuAt, showAdd]);
 
   const handleCommitRename = useCallback((tabId: string) => {
     const cancelled = renameCancelledRef.current;
@@ -711,6 +753,7 @@ export function TabBar({
       data-tab-group-id={groupId}
       data-dnd-type="tab-strip"
       onPointerDown={startWindowDrag}
+      onContextMenu={handleTabStripContextMenu}
       className="relative flex h-tabbar shrink-0 items-stretch border-b border-border bg-card pr-1 select-none"
     >
       {leadingSpacer > 0 ? (
@@ -750,6 +793,7 @@ export function TabBar({
                 onActivate={onActivate}
                 onClose={onClose}
                 onContextMenu={handleContextMenu}
+                onOpenContextMenuAt={openTabContextMenuAt}
               />
             );
           })}

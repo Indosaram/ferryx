@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 10;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -27,6 +27,11 @@ const SIDEBAR_DOC_SCHEMA_VERSION: u32 = 6;
 const DEVICE_KEY_SCHEMA_VERSION: u32 = 7;
 /// Who told the owner that no machine holds an account's supervisor lease, per free span.
 const NO_HOLDER_REPORT_SCHEMA_VERSION: u32 = 8;
+/// Supervisor lease rows keyed by (account, supervisor bot), the bot registry and the chat
+/// token fingerprints.
+const SUPERVISOR_BOTS_SCHEMA_VERSION: u32 = 9;
+/// Schema version written by the token claim revision migration.
+const TOKEN_CLAIM_REVISION_SCHEMA_VERSION: u32 = 10;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -107,10 +112,24 @@ pub fn configure_connection(conn: &Connection) -> Result<(), String> {
 /// Creates or upgrades the schema. `read_only` is true on a warm standby (`standby.readonly`):
 /// a replica restored from the primary must not be rewritten by this process, so v3 and v4 are
 /// skipped there. Lease readers report `LEASE_UNSUPPORTED`; continuity readers return no pointer.
+/// Migrations are forward-only: a binary that does not know a newer schema must never read or
+/// write it (an old relay rolled back onto a migrated store).
+pub fn refuse_newer_schema(user_version: u32) -> Result<(), String> {
+    if user_version > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "{}: the account store has schema version {user_version}, newer than the \
+             {CURRENT_SCHEMA_VERSION} this binary knows; run a newer relay",
+            super::SCHEMA_TOO_NEW_ERROR_CODE
+        ));
+    }
+    Ok(())
+}
+
 pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String> {
     let user_version: u32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|error| format!("Failed to query PRAGMA user_version: {error}"))?;
+    refuse_newer_schema(user_version)?;
 
     if user_version == 0 {
         let tx = conn
@@ -293,6 +312,12 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     }
     if user_version < NO_HOLDER_REPORT_SCHEMA_VERSION && !read_only {
         migrate_to_v8(conn)?;
+    }
+    if user_version < SUPERVISOR_BOTS_SCHEMA_VERSION && !read_only {
+        migrate_to_v9(conn)?;
+    }
+    if user_version < TOKEN_CLAIM_REVISION_SCHEMA_VERSION && !read_only {
+        migrate_to_v10(conn)?;
     }
 
     Ok(())
@@ -546,6 +571,134 @@ fn migrate_to_v8(conn: &mut Connection) -> Result<(), String> {
         })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v8 no-holder report migration: {error}"))
+}
+
+/// Supervisor bot migration. The three lease tables are rebuilt (create, copy, drop, rename)
+/// with primary key `(user_id, supervisor_id)`; every existing row becomes bot `default`, the
+/// only supervisor an account had. No other row is rewritten. It also adds the bot registry
+/// (`default` is implicit and never stored until renamed), the per-account HMAC key for chat
+/// token fingerprints and the fingerprints themselves. `account::supervisor_lease` and
+/// `account::supervisor_bots` own every read and write.
+fn migrate_to_v9(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v9 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE supervisor_leases_v9 (
+            user_id TEXT NOT NULL,
+            supervisor_id TEXT NOT NULL DEFAULT 'default',
+            holder_machine_id TEXT NOT NULL,
+            fence INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            checkpoint_id TEXT,
+            checkpoint_at INTEGER,
+            released INTEGER NOT NULL DEFAULT 0,
+            reserved_for TEXT,
+            reserved_fence INTEGER,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, supervisor_id)
+        );
+        INSERT INTO supervisor_leases_v9 (user_id, supervisor_id, holder_machine_id, fence,
+            expires_at, checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence,
+            updated_at)
+            SELECT user_id, 'default', holder_machine_id, fence, expires_at, checkpoint_id,
+            checkpoint_at, released, reserved_for, reserved_fence, updated_at
+            FROM supervisor_leases;
+        DROP TABLE supervisor_leases;
+        ALTER TABLE supervisor_leases_v9 RENAME TO supervisor_leases;
+
+        CREATE TABLE supervisor_lease_fences_v9 (
+            user_id TEXT NOT NULL,
+            supervisor_id TEXT NOT NULL DEFAULT 'default',
+            last_fence INTEGER NOT NULL,
+            PRIMARY KEY (user_id, supervisor_id)
+        );
+        INSERT INTO supervisor_lease_fences_v9 (user_id, supervisor_id, last_fence)
+            SELECT user_id, 'default', last_fence FROM supervisor_lease_fences;
+        DROP TABLE supervisor_lease_fences;
+        ALTER TABLE supervisor_lease_fences_v9 RENAME TO supervisor_lease_fences;
+
+        CREATE TABLE supervisor_lease_no_holder_reports_v9 (
+            user_id TEXT NOT NULL,
+            supervisor_id TEXT NOT NULL DEFAULT 'default',
+            machine_id TEXT NOT NULL,
+            reported_at INTEGER NOT NULL,
+            fence INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, supervisor_id)
+        );
+        INSERT INTO supervisor_lease_no_holder_reports_v9 (user_id, supervisor_id, machine_id,
+            reported_at, fence, expires_at)
+            SELECT user_id, 'default', machine_id, reported_at, fence, expires_at
+            FROM supervisor_lease_no_holder_reports;
+        DROP TABLE supervisor_lease_no_holder_reports;
+        ALTER TABLE supervisor_lease_no_holder_reports_v9
+            RENAME TO supervisor_lease_no_holder_reports;
+
+        CREATE TABLE IF NOT EXISTS supervisor_registry (
+            user_id TEXT NOT NULL,
+            supervisor_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            deleted_at INTEGER,
+            PRIMARY KEY (user_id, supervisor_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS supervisor_token_keys (
+            user_id TEXT PRIMARY KEY,
+            hmac_key BLOB NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS supervisor_token_fingerprints (
+            user_id TEXT NOT NULL,
+            supervisor_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            PRIMARY KEY (user_id, fingerprint)
+        );
+
+        CREATE TABLE IF NOT EXISTS supervisor_hosting (
+            user_id TEXT NOT NULL,
+            machine_id TEXT NOT NULL,
+            supervisor_id TEXT NOT NULL,
+            PRIMARY KEY (user_id, machine_id)
+        );
+        "#,
+    )
+    .map_err(|error| format!("Failed to apply v9 supervisor bot migration: {error}"))?;
+    tx.pragma_update(None, "user_version", SUPERVISOR_BOTS_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {SUPERVISOR_BOTS_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v9 supervisor bot migration: {error}"))
+}
+
+/// Adds per-account claim revision tracking so a delayed holder release cannot delete claims
+/// recorded after the round's snapshot. As in v7, an existing column is not added twice.
+fn migrate_to_v10(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v10 migration transaction: {error}"))?;
+    for (table, column) in [
+        ("supervisor_token_keys", "last_revision"),
+        ("supervisor_token_fingerprints", "claim_revision"),
+    ] {
+        if !super::codec::column_exists(&tx, table, column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+            ))
+            .map_err(|error| format!("Failed to add {table}.{column}: {error}"))?;
+        }
+    }
+    tx.pragma_update(None, "user_version", TOKEN_CLAIM_REVISION_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {TOKEN_CLAIM_REVISION_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v10 token claim revision migration: {error}"))
 }
 
 #[cfg(test)]
@@ -1024,5 +1177,199 @@ mod tests {
         // mutex for a moment cannot be misread as a failure.
         let guard_again = lock_initialization(&path).expect("the init lock is reusable");
         drop(guard_again);
+    }
+
+    /// The v8 lease tables, keyed by account only, as `migrate_to_v3`/`migrate_to_v8` made them.
+    const V8_LEASE_TABLES: &str = r#"
+        CREATE TABLE supervisor_leases (
+            user_id TEXT PRIMARY KEY,
+            holder_machine_id TEXT NOT NULL,
+            fence INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            checkpoint_id TEXT,
+            checkpoint_at INTEGER,
+            released INTEGER NOT NULL DEFAULT 0,
+            reserved_for TEXT,
+            reserved_fence INTEGER,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE supervisor_lease_fences (
+            user_id TEXT PRIMARY KEY,
+            last_fence INTEGER NOT NULL
+        );
+        CREATE TABLE supervisor_lease_no_holder_reports (
+            user_id TEXT PRIMARY KEY,
+            machine_id TEXT NOT NULL,
+            reported_at INTEGER NOT NULL,
+            fence INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        INSERT INTO supervisor_leases (user_id, holder_machine_id, fence, expires_at,
+            checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, updated_at)
+            VALUES ('u1', 'mach-a', 7, 1000, 'ckpt', 900, 0, 'mach-b', 8, 950),
+                   ('u2', 'mach-c', 3, 500, NULL, NULL, 1, NULL, NULL, 400);
+        INSERT INTO supervisor_lease_fences (user_id, last_fence) VALUES ('u1', 8), ('u2', 3);
+        INSERT INTO supervisor_lease_no_holder_reports (user_id, machine_id, reported_at, fence,
+            expires_at) VALUES ('u2', 'mach-d', 600, 3, 700);
+        PRAGMA user_version = 8;
+    "#;
+
+    /// A v8 store keyed by account only migrates every lease, fence and no-holder row to
+    /// supervisor `default` without changing a value, and the rebuilt tables take a second
+    /// supervisor of the same account.
+    #[test]
+    fn v8_lease_rows_migrate_to_supervisor_default() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V8_LEASE_TABLES).unwrap();
+        init_schema(&mut conn, false).expect("migrate v8 to v9");
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+        let leases: Vec<(
+            String,
+            String,
+            String,
+            i64,
+            i64,
+            Option<String>,
+            i64,
+            Option<i64>,
+        )> = conn
+            .prepare(
+                "SELECT user_id, supervisor_id, holder_machine_id, fence, expires_at, \
+                 checkpoint_id, released, reserved_fence FROM supervisor_leases ORDER BY user_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            leases,
+            vec![
+                (
+                    "u1".into(),
+                    "default".into(),
+                    "mach-a".into(),
+                    7,
+                    1000,
+                    Some("ckpt".into()),
+                    0,
+                    Some(8)
+                ),
+                (
+                    "u2".into(),
+                    "default".into(),
+                    "mach-c".into(),
+                    3,
+                    500,
+                    None,
+                    1,
+                    None
+                ),
+            ]
+        );
+        let fences: Vec<(String, String, i64)> = conn
+            .prepare(
+                "SELECT user_id, supervisor_id, last_fence FROM supervisor_lease_fences \
+                 ORDER BY user_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            fences,
+            vec![
+                ("u1".into(), "default".into(), 8),
+                ("u2".into(), "default".into(), 3)
+            ]
+        );
+        let report: (String, String, i64) = conn
+            .query_row(
+                "SELECT supervisor_id, machine_id, reported_at \
+                 FROM supervisor_lease_no_holder_reports WHERE user_id = 'u2'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(report, ("default".into(), "mach-d".into(), 600));
+
+        conn.execute(
+            "INSERT INTO supervisor_leases (user_id, supervisor_id, holder_machine_id, fence, \
+             expires_at, updated_at) VALUES ('u1', 'work', 'mach-b', 1, 1000, 950)",
+            [],
+        )
+        .expect("a second supervisor of the same account fits the new key");
+        for table in [
+            "supervisor_registry",
+            "supervisor_token_keys",
+            "supervisor_token_fingerprints",
+            "supervisor_hosting",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table} starts empty");
+        }
+    }
+
+    /// A store written by a newer relay is refused with the typed error, both by
+    /// `init_schema` and by the read-only startup check, and is left unmodified.
+    #[test]
+    fn relay_refuses_a_newer_schema() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+        let error = init_schema(&mut conn, false).expect_err("newer schema refused");
+        assert!(
+            error.starts_with(super::super::SCHEMA_TOO_NEW_ERROR_CODE),
+            "{error}"
+        );
+        let tables: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tables, 0, "nothing was created on the refused store");
+
+        let dir = tempfile::tempdir().expect("temp");
+        super::super::check_schema_version(dir.path()).expect("a missing store is fine");
+        assert!(
+            !super::super::sqlite_store_path(dir.path()).exists(),
+            "the startup check never creates the store"
+        );
+        drop(crate::account::store::store_sqlite::open_sqlite_connection(dir.path()).unwrap());
+        super::super::check_schema_version(dir.path()).expect("current schema accepted");
+        {
+            let conn = Connection::open(super::super::sqlite_store_path(dir.path())).unwrap();
+            conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let error = super::super::check_schema_version(dir.path()).expect_err("refused");
+        assert!(
+            error.starts_with(super::super::SCHEMA_TOO_NEW_ERROR_CODE),
+            "{error}"
+        );
+        let error = crate::account::store::store_sqlite::open_sqlite_connection(dir.path())
+            .expect_err("open refuses too");
+        assert!(
+            error.starts_with(super::super::SCHEMA_TOO_NEW_ERROR_CODE),
+            "{error}"
+        );
     }
 }

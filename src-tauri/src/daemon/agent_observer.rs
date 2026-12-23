@@ -412,9 +412,7 @@ async fn observe_session(
                             PublishFlags {
                                 quiet_elapsed: false,
                                 heartbeat: false,
-                                interrupted: matches!(update.state.origin,
-                                    crate::daemon::protocol::AgentStateOrigin::ManualReset
-                                    | crate::daemon::protocol::AgentStateOrigin::ProcessReleased),
+                                interrupted: update.state.origin.interrupts_turn(),
                             },
                         ));
                         quiet_done = false;
@@ -450,9 +448,7 @@ async fn observe_session(
                 let Some(screen) = read_screen(&terminals, &session_id) else { break };
                 let provider = sources.as_ref().and_then(|states| provider_report(states, &session_id));
                 let interrupted = sources.as_ref().and_then(|states| states.current(&session_id))
-                    .is_some_and(|state| matches!(state.origin,
-                        crate::daemon::protocol::AgentStateOrigin::ManualReset
-                        | crate::daemon::protocol::AgentStateOrigin::ProcessReleased));
+                    .is_some_and(|state| state.origin.interrupts_turn());
                 liveness.settle(publish_if_changed(&bus, &session_id, workspace_of.as_ref(), provider.as_ref(), &screen, PublishFlags { interrupted, ..flags }));
             }
         }
@@ -1194,7 +1190,7 @@ mod tests {
         agent_screen!("omp", "idle-after-interrupt"),
         (
             "reference-chat/claude-approval-command",
-            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen"),
+            include_str!("../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"),
         ),
     ];
 
@@ -1288,8 +1284,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_scripted_agent_on_a_real_pty_goes_working_then_blocked() {
-        const APPROVAL_SCREEN: &str =
-            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        const APPROVAL_SCREEN: &str = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+        );
         let (directory, script) = crate::ipc::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("fake-agent");

@@ -1441,8 +1441,7 @@ pub fn is_draft_path(path: &str, cwd: Option<&str>) -> bool {
     let p = path.trim();
     if p.starts_with("/tmp")
         || p.starts_with("/private/tmp")
-        || p.contains("/.ferryx/hub/workspace")
-        || p.starts_with("~/.ferryx/hub/workspace")
+        || crate::supervisor_home::hub_workspace_span(p).is_some()
     {
         return true;
     }
@@ -1451,8 +1450,7 @@ pub fn is_draft_path(path: &str, cwd: Option<&str>) -> bool {
             let c = c.trim();
             if c.starts_with("/tmp")
                 || c.starts_with("/private/tmp")
-                || c.contains("/.ferryx/hub/workspace")
-                || c.starts_with("~/.ferryx/hub/workspace")
+                || crate::supervisor_home::hub_workspace_span(c).is_some()
             {
                 return true;
             }
@@ -1513,9 +1511,13 @@ fn normalize_target(raw: &str) -> String {
         .strip_prefix("/private/tmp")
         .map(|rest| format!("/tmp{rest}"))
         .unwrap_or_else(|| trimmed.to_string());
-    if let Some(idx) = trimmed.find("/.ferryx/hub/workspace/agents/") {
-        let rest = &trimmed[idx + 1..];
-        return format!("~/{rest}");
+    let mut from = 0;
+    while let Some((start, end)) = crate::supervisor_home::hub_workspace_span(&trimmed[from..]) {
+        let (start, end) = (from + start, from + end);
+        if trimmed[end..].starts_with("/agents/") {
+            return format!("~/{}", &trimmed[start + 1..]);
+        }
+        from = start + 1;
     }
     trimmed
 }
@@ -2436,6 +2438,30 @@ mod tests {
         assert_eq!(
             normalize_target("/Users/me/.ferryx/hub/workspace/agents/bot-1/notes.md"),
             "~/.ferryx/hub/workspace/agents/bot-1/notes.md"
+        );
+        assert!(is_draft_path(
+            "/Users/me/.ferryx/hubs/work/workspace/agents/bot-1/notes.md",
+            None
+        ));
+        assert_eq!(
+            normalize_target("/Users/me/.ferryx/hubs/work/workspace/agents/bot-1/notes.md"),
+            "~/.ferryx/hubs/work/workspace/agents/bot-1/notes.md"
+        );
+        assert!(!is_draft_path(
+            "/Users/me/.ferryx/hubs/../workspace/x.md",
+            None
+        ));
+    }
+
+    #[test]
+    fn normalize_target_uses_the_first_workspace_followed_by_agents() {
+        assert_eq!(
+            normalize_target("/a/.ferryx/hub/workspace/x/.ferryx/hubs/w/workspace/agents/b"),
+            "~/.ferryx/hubs/w/workspace/agents/b"
+        );
+        assert_eq!(
+            normalize_target("/a/.ferryx/hub/workspace/x/y"),
+            "/a/.ferryx/hub/workspace/x/y"
         );
     }
 }

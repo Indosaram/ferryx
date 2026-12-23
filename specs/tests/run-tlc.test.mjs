@@ -60,7 +60,7 @@ INVARIANT BoundOK
   const result = await runTlc({ tlaPath, configPath: cfgPath, cwd: dir });
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("Model checking completed. No error has been found.");
-});
+}, 30_000);
 
 test("planted invariant violation exits non-zero with counterexample trace", async () => {
   const { dir, tlaPath, cfgPath } = writeSpec(
@@ -117,7 +117,7 @@ INVARIANT JsonLoaded
   const result = await runTlc({ tlaPath, configPath: cfgPath, cwd: dir });
   expect(result.exitCode).toBe(0);
   expect(result.stdout).toContain("Model checking completed. No error has been found.");
-});
+}, 30_000);
 
 test("corrupted cached jar is rejected when refetch is disabled and re-fetched when enabled", async () => {
   const badCache = join(fixtureRoot, "corrupted-cache");

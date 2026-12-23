@@ -36,6 +36,7 @@ use crate::remote::protocol::{
     SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
 };
 use crate::remote::relay_client::{LeaseCallError, RelayClient};
+use ferryx_hub::supervisor_home::SupervisorId;
 
 /// File under the remote data dir holding [`PersistedLease`].
 pub const LEASE_FILE: &str = "supervisor-lease.json";
@@ -111,16 +112,42 @@ pub trait RecordedCheckpointSync: Send + Sync + 'static {
 pub trait LeaseTransport: Send + Sync + 'static {
     /// Lease capability of the live control session; `None` while disconnected.
     fn subscribe_capability(&self) -> watch::Receiver<Option<bool>>;
+    /// Whether the live control session's relay leases each supervisor bot separately
+    /// (`supervisorLeaseV2`). Set before the session's capability is published, so it is
+    /// current whenever [`Self::subscribe_capability`] shows a session.
+    fn bots_capable(&self) -> bool {
+        false
+    }
     async fn call(
         &self,
         request: SupervisorLeaseRequest,
     ) -> Result<SupervisorLeaseAck, LeaseCallError>;
+    /// One bot registry request (`supervisorLeaseV2`); a relay without it is
+    /// [`LeaseCallError::Unsupported`] and nothing is sent.
+    async fn bot_call(
+        &self,
+        _request: crate::remote::protocol::SupervisorBotRequest,
+    ) -> Result<crate::remote::protocol::SupervisorBotAck, LeaseCallError> {
+        Err(LeaseCallError::Unsupported)
+    }
 }
 
 #[async_trait::async_trait]
 impl LeaseTransport for RelayClient {
+    async fn bot_call(
+        &self,
+        request: crate::remote::protocol::SupervisorBotRequest,
+    ) -> Result<crate::remote::protocol::SupervisorBotAck, LeaseCallError> {
+        self.supervisor_bot_request(request, LEASE_CALL_TIMEOUT)
+            .await
+    }
+
     fn subscribe_capability(&self) -> watch::Receiver<Option<bool>> {
         self.subscribe_lease_capability()
+    }
+
+    fn bots_capable(&self) -> bool {
+        self.lease_bots_capability()
     }
 
     async fn call(
@@ -129,6 +156,198 @@ impl LeaseTransport for RelayClient {
     ) -> Result<SupervisorLeaseAck, LeaseCallError> {
         self.supervisor_lease_request(request, LEASE_CALL_TIMEOUT)
             .await
+    }
+}
+
+/// Why the holder of a bot could not be looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderLookupError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Wire code of a holder lookup the relay could not be asked (no control session, no answer
+/// in time); the caller may retry.
+pub const SUPERVISOR_HOLDER_UNREACHABLE: &str = "SUPERVISOR_HOLDER_UNREACHABLE";
+
+/// Finds the machine that holds a bot's lease (`SupervisorHolderLookup`, D2/D18) for a
+/// machine that does not host that bot. A holder is cached until its lease would run out; a
+/// caller that was refused `SUPERVISOR_NOT_HOSTED` or `SUPERVISOR_HOLDER_*` by the cached
+/// holder calls [`Self::note_refusal`] so the next lookup asks the relay again. The lookup is
+/// read-only on the relay: it never touches the lease.
+pub struct HolderLookup {
+    cache: parking_lot::Mutex<std::collections::HashMap<String, CachedHolder>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+struct CachedHolder {
+    holder: crate::remote::protocol::SupervisorBotHolder,
+    until: tokio::time::Instant,
+}
+
+impl Default for HolderLookup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HolderLookup {
+    pub fn new() -> Self {
+        Self {
+            cache: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    /// Test-only helper: seeds a live cached holder entry for `supervisor`.
+    #[cfg(test)]
+    pub(crate) fn cache_holder_for_test(
+        &self,
+        supervisor: &SupervisorId,
+        holder: Option<crate::remote::protocol::SupervisorBotHolder>,
+    ) {
+        let mut cache = self.cache.lock();
+        match holder {
+            Some(holder) => {
+                cache.insert(
+                    supervisor.as_str().to_owned(),
+                    CachedHolder {
+                        holder,
+                        until: tokio::time::Instant::now() + Duration::from_secs(60),
+                    },
+                );
+            }
+            None => {
+                cache.remove(supervisor.as_str());
+            }
+        }
+    }
+
+    /// The currently cached live holder of `supervisor`, without contacting the relay.
+    /// Used by `SUPERVISOR_NOT_HOSTED` refusals to preserve known holder details synchronously.
+    pub fn cached(
+        &self,
+        supervisor: &SupervisorId,
+    ) -> Option<crate::remote::protocol::SupervisorBotHolder> {
+        let now = tokio::time::Instant::now();
+        self.cache
+            .lock()
+            .get(supervisor.as_str())
+            .filter(|entry| now < entry.until)
+            .map(|entry| entry.holder.clone())
+    }
+
+    /// The machine holding bot `supervisor`'s lease now, `None` when no machine holds it. A
+    /// relay without `supervisorLeaseV2` is `SUPERVISOR_RELAY_TOO_OLD` for a bot other than
+    /// `default`; for `default` it is `None` (the caller keeps its v1 path). A refusal
+    /// (an unknown or deleted bot) carries the relay's reason code.
+    pub async fn holder(
+        &self,
+        transport: &dyn LeaseTransport,
+        supervisor: &SupervisorId,
+    ) -> Result<Option<crate::remote::protocol::SupervisorBotHolder>, HolderLookupError> {
+        use crate::remote::protocol::{
+            SupervisorBotOutcome, SupervisorBotRequest, SupervisorHolderLookup,
+        };
+        let now = tokio::time::Instant::now();
+        if let Some(cached) = self.cache.lock().get(supervisor.as_str()) {
+            if now < cached.until {
+                return Ok(Some(cached.holder.clone()));
+            }
+        }
+        let request_id = format!(
+            "holder-{}",
+            self.next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let request = SupervisorBotRequest::SupervisorHolderLookup(SupervisorHolderLookup {
+            request_id: request_id.clone(),
+            supervisor_id: supervisor.as_str().to_owned(),
+        });
+        let ack = match transport.bot_call(request).await {
+            Ok(ack) => ack,
+            Err(LeaseCallError::Unsupported) if supervisor.is_default() => return Ok(None),
+            Err(LeaseCallError::Unsupported) => {
+                return Err(HolderLookupError {
+                    code: crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD.to_owned(),
+                    message: crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD_HINT
+                        .to_owned(),
+                })
+            }
+            Err(error) => {
+                return Err(HolderLookupError {
+                    code: SUPERVISOR_HOLDER_UNREACHABLE.to_owned(),
+                    message: error.to_string(),
+                })
+            }
+        };
+        if ack.request_id != request_id {
+            return Err(HolderLookupError {
+                code: SUPERVISOR_HOLDER_UNREACHABLE.to_owned(),
+                message: "the relay answered another request".to_owned(),
+            });
+        }
+        match ack.outcome {
+            SupervisorBotOutcome::Ok => {}
+            SupervisorBotOutcome::Refused | SupervisorBotOutcome::Unavailable => {
+                self.cache.lock().remove(supervisor.as_str());
+                return Err(HolderLookupError {
+                    code: ack
+                        .reason_code
+                        .unwrap_or_else(|| SUPERVISOR_HOLDER_UNREACHABLE.to_owned()),
+                    message: format!("the relay did not name a holder of {supervisor}"),
+                });
+            }
+        }
+        let bot = match ack.bot {
+            Some(bot) if bot.supervisor_id == supervisor.as_str() => bot,
+            Some(_) => {
+                self.cache.lock().remove(supervisor.as_str());
+                return Err(HolderLookupError {
+                    code: SUPERVISOR_HOLDER_UNREACHABLE.to_owned(),
+                    message: "the relay answered for another supervisor bot".to_owned(),
+                });
+            }
+            None => {
+                self.cache.lock().remove(supervisor.as_str());
+                return Err(HolderLookupError {
+                    code: SUPERVISOR_HOLDER_UNREACHABLE.to_owned(),
+                    message: "the relay omitted the supervisor bot entry".to_owned(),
+                });
+            }
+        };
+        let holder = bot.holder;
+        let mut cache = self.cache.lock();
+        match &holder {
+            Some(holder) if holder.expires_in_secs > 0 => {
+                if let Some(until) = now.checked_add(Duration::from_secs(holder.expires_in_secs)) {
+                    cache.insert(
+                        supervisor.as_str().to_owned(),
+                        CachedHolder {
+                            holder: holder.clone(),
+                            until,
+                        },
+                    );
+                } else {
+                    cache.remove(supervisor.as_str());
+                }
+            }
+            _ => {
+                cache.remove(supervisor.as_str());
+            }
+        }
+        Ok(holder)
+    }
+
+    /// A call to the cached holder of `supervisor` was refused with `code`: a holder that
+    /// no longer hosts the bot or no longer holds its lease is forgotten, so the next lookup
+    /// re-resolves it. Returns whether it was forgotten.
+    pub fn note_refusal(&self, supervisor: &SupervisorId, code: &str) -> bool {
+        let stale = code == "SUPERVISOR_NOT_HOSTED" || code.starts_with("SUPERVISOR_HOLDER_");
+        if stale {
+            self.cache.lock().remove(supervisor.as_str());
+        }
+        stale
     }
 }
 
@@ -152,7 +371,23 @@ pub fn system_clock() -> LeaseClock {
 
 /// Path of `supervisor-lease.json`, `None` when the remote data dir cannot be resolved.
 pub fn lease_file_path() -> Option<PathBuf> {
-    crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(LEASE_FILE))
+    lease_file_path_for(&SupervisorId::default())
+}
+
+/// The lease file of bot `supervisor`: `supervisor-lease.json` for `default` (unchanged), else
+/// `supervisor-lease-<id>.json`, so a machine that switches the bot it hosts never reads another
+/// bot's latch, fence or holder.
+pub fn lease_file_path_for(supervisor: &SupervisorId) -> Option<PathBuf> {
+    crate::remote::auth::canonical_remote_dir().map(|dir| dir.join(lease_file_name(supervisor)))
+}
+
+/// [`LEASE_FILE`] for `default`, else `supervisor-lease-<id>.json`.
+pub fn lease_file_name(supervisor: &SupervisorId) -> String {
+    if supervisor.is_default() {
+        LEASE_FILE.to_owned()
+    } else {
+        format!("supervisor-lease-{supervisor}.json")
+    }
 }
 
 /// What boot assumes when `supervisor-lease.json` exists but cannot be read or parsed: the
@@ -226,6 +461,8 @@ pub fn reset_capability_latch(path: &Path) -> std::io::Result<()> {
 struct StateInner {
     account: Option<String>,
     machine_id: String,
+    /// The one bot this client leases (the machine's hosted bot).
+    supervisor: SupervisorId,
     /// Validity of one grant counted from its request's send time (TTL - margin).
     valid_for: Duration,
     machine: parking_lot::Mutex<RoleMachine>,
@@ -279,6 +516,9 @@ struct StateInner {
     /// Whether this daemon's view of the lease is settled enough for the hub's self-check to
     /// record an outcome ([`SupervisorLeaseState::view_settled`]).
     view_settled: watch::Sender<bool>,
+    /// Whether the relay answered a lease request yet ([`SupervisorLeaseState::first_answer`]).
+    acked: AtomicBool,
+    first_answer: watch::Sender<bool>,
     /// True once the account has been without a holder for longer than
     /// [`NO_HOLDER_ALERT_AFTER`]; watched so the owner alert is raised and cleared on the change.
     no_holder_alert: watch::Sender<bool>,
@@ -305,6 +545,7 @@ impl SupervisorLeaseState {
     fn new(
         account: Option<String>,
         machine_id: String,
+        supervisor: SupervisorId,
         valid_for: Duration,
         machine: RoleMachine,
         clock: LeaseClock,
@@ -318,6 +559,7 @@ impl SupervisorLeaseState {
             inner: Arc::new(StateInner {
                 account,
                 machine_id,
+                supervisor,
                 valid_for,
                 machine: parking_lot::Mutex::new(machine),
                 role_tx,
@@ -336,6 +578,8 @@ impl SupervisorLeaseState {
                 span_since: parking_lot::Mutex::new(None),
                 no_holder_delivered: parking_lot::Mutex::new(None),
                 view_settled: watch::channel(settled).0,
+                acked: AtomicBool::new(false),
+                first_answer: watch::channel(false).0,
                 no_holder_alert: watch::channel(false).0,
                 lease_peers: parking_lot::Mutex::new(None),
             }),
@@ -345,6 +589,11 @@ impl SupervisorLeaseState {
     /// Account this machine is enrolled in; `None` for account-less/selfhost.
     pub fn account(&self) -> Option<String> {
         self.inner.account.clone()
+    }
+
+    /// The bot this lease is for.
+    pub fn supervisor(&self) -> &SupervisorId {
+        &self.inner.supervisor
     }
 
     pub fn role(&self) -> Role {
@@ -378,6 +627,15 @@ impl SupervisorLeaseState {
     fn releasable_fence(&self) -> Option<u64> {
         let now = (self.inner.clock)();
         self.inner.machine.lock().releasable_fence(now)
+    }
+
+    /// The fence a final release of this machine's own hold is due at ([`RoleMachine::held_fence`]);
+    /// `None` once a handover gave the hold to the successor.
+    pub fn held_fence(&self) -> Option<u64> {
+        if self.handed_over() {
+            return None;
+        }
+        self.inner.machine.lock().held_fence()
     }
 
     /// Status hint, e.g. the `RELAY_LEASE_UNSUPPORTED` reset-capability hint.
@@ -426,6 +684,20 @@ impl SupervisorLeaseState {
     /// while the session is up, before the first one (the boot wait reports that), or while
     /// this daemon runs the hub.
     pub fn unavailable(&self) -> Option<(&'static str, &'static str)> {
+        if let Role::Unleased { reason } = self.role() {
+            if reason == crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD {
+                return Some((
+                    crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD,
+                    crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD_HINT,
+                ));
+            }
+            if reason == crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED {
+                return Some((
+                    crate::daemon::supervisor_lease_role::SUPERVISOR_ACCOUNT_REQUIRED,
+                    "a supervisor bot other than default needs an account enrollment",
+                ));
+            }
+        }
         (self.inner.relay_down.load(Ordering::SeqCst) && !self.role().runs_hub()).then_some((
             LEASE_RELAY_SESSION_DOWN,
             "relay session down; no machine is known to hold the lease",
@@ -466,6 +738,25 @@ impl SupervisorLeaseState {
     /// of a line already told, after a restart or a relay session flap.
     pub fn view_settled(&self) -> bool {
         *self.inner.view_settled.borrow()
+    }
+
+    /// True once this client is done with its first answer from the relay, a pull and a second
+    /// acquire it led to included, or once it knows the relay will not answer. Unlike
+    /// [`Self::view_settled`] it does not wait for a free lease to find a holder, so a person
+    /// who just hosted a bot hears at once why it has none.
+    pub fn subscribe_first_answer(&self) -> watch::Receiver<bool> {
+        self.inner.first_answer.subscribe()
+    }
+
+    fn note_burst_done(&self) {
+        if self.inner.acked.load(Ordering::SeqCst)
+            || self.inner.relay_down.load(Ordering::SeqCst)
+            || matches!(self.role(), Role::Unleased { .. })
+        {
+            self.inner
+                .first_answer
+                .send_if_modified(|done| !std::mem::replace(done, true));
+        }
     }
 
     /// Changes of [`Self::view_settled`].
@@ -658,6 +949,7 @@ impl SupervisorLeaseState {
     fn note_ack(&self, ack: &SupervisorLeaseAck) {
         self.note_lease_peers(ack);
         self.note_relay_view(ack);
+        self.inner.acked.store(true, Ordering::SeqCst);
     }
 
     /// Keeps the lease-capable machines of `ack`; an ack without them changes nothing.
@@ -708,6 +1000,7 @@ impl SupervisorLeaseState {
             machine_id: self.inner.machine_id.clone(),
             fence,
             deadline_unix_ms,
+            supervisor_id: self.inner.supervisor.to_string(),
         })
     }
 
@@ -804,6 +1097,10 @@ impl crate::agent_control::fence::SupervisorFenceSource for SupervisorLeaseState
         SupervisorLeaseState::account(self)
     }
 
+    fn supervisor_id(&self) -> String {
+        self.inner.supervisor.to_string()
+    }
+
     /// Both clocks read at the call, never a cached flag.
     fn is_holder_now(&self) -> bool {
         SupervisorLeaseState::is_holder_now(self)
@@ -824,6 +1121,8 @@ impl crate::agent_control::fence::SupervisorFenceSource for SupervisorLeaseState
     /// start cannot resurrect the generation on the stale fence.
     fn stand_down(&self) {
         crate::hub_runtime::stand_down_now();
+        // The hub ran past its last checkpoint: the release must not record that as final.
+        self.inner.checkpoints.forget_published();
         let commands = self
             .inner
             .commands
@@ -976,6 +1275,9 @@ pub struct LeaseClientConfig {
     pub machine_id: String,
     /// Account this machine is enrolled in; `None` for account-less/selfhost (Holder fence 0).
     pub account: Option<String>,
+    /// The bot this client leases: the machine's hosted bot. Every frame names it to a
+    /// `supervisorLeaseV2` relay; a bot other than `default` is never leased from an older one.
+    pub supervisor: SupervisorId,
     /// `supervisor-lease.json`; `None` disables persistence.
     pub lease_file: Option<PathBuf>,
     pub clock: LeaseClock,
@@ -999,13 +1301,24 @@ pub struct LiveGrant {
 }
 
 impl LeaseClientConfig {
-    /// Production settings: standard timings, the canonical lease file, the system clocks.
+    /// Production settings for `default`: standard timings, the canonical lease file, the
+    /// system clocks.
     pub fn system(machine_id: impl Into<String>, account: Option<String>) -> Self {
+        Self::system_for(machine_id, account, SupervisorId::default())
+    }
+
+    /// [`Self::system`] for the hosted bot `supervisor`, with that bot's lease file.
+    pub fn system_for(
+        machine_id: impl Into<String>,
+        account: Option<String>,
+        supervisor: SupervisorId,
+    ) -> Self {
         Self {
             role: RoleConfig::default(),
             machine_id: machine_id.into(),
             account,
-            lease_file: lease_file_path(),
+            lease_file: lease_file_path_for(&supervisor),
+            supervisor,
             clock: system_clock(),
             handed_over: None,
             checkpoints: crate::supervisor_checkpoint::shared(),
@@ -1017,15 +1330,18 @@ impl LeaseClientConfig {
 
 /// Seeds the persisted lease with a lease handed over at handover commit: Holder with the
 /// predecessor's fence, so the machine's first request is a renew of that fence. Ignored when
-/// it names another machine, carries no fence, or its deadline already passed (normal boot).
+/// it names another machine or another bot, carries no fence, or its deadline already passed
+/// (normal boot).
 fn adopt_handed_lease(
     persisted: Option<PersistedLease>,
     handed: Option<&SupervisorLeaseTransfer>,
     machine_id: &str,
+    supervisor: &SupervisorId,
     now: SystemTime,
 ) -> Option<PersistedLease> {
     let usable = handed.filter(|lease| {
         lease.machine_id == machine_id
+            && lease.supervisor_id == supervisor.as_str()
             && lease.fence > 0
             && UNIX_EPOCH
                 .checked_add(Duration::from_millis(lease.deadline_unix_ms))
@@ -1060,15 +1376,17 @@ where
         persisted,
         config.handed_over.as_ref(),
         &config.machine_id,
+        &config.supervisor,
         (config.clock)().wall,
     );
     let valid_for = config.role.ttl.saturating_sub(config.role.margin);
-    let (mut machine, mut initial) = RoleMachine::new(
+    let (mut machine, mut initial) = RoleMachine::new_for_bot(
         config.role,
         config.machine_id.clone(),
         config.account.is_some(),
         persisted,
         (config.clock)(),
+        !config.supervisor.is_default(),
     );
     // A rebind keeps the grant the replaced client held, so the holder's generation runs on.
     let resumed = config.resumed.and_then(|grant| {
@@ -1080,6 +1398,7 @@ where
     let state = SupervisorLeaseState::new(
         config.account,
         config.machine_id,
+        config.supervisor.clone(),
         valid_for,
         machine,
         config.clock.clone(),
@@ -1092,6 +1411,7 @@ where
     let driver = Driver {
         state: state.clone(),
         transport,
+        supervisor: config.supervisor,
         hub,
         lease_file: config.lease_file,
         clock: config.clock,
@@ -1107,6 +1427,8 @@ where
 struct Driver<T: ?Sized, H: ?Sized> {
     state: SupervisorLeaseState,
     transport: Arc<T>,
+    /// The bot every frame leases ([`Driver::call`]).
+    supervisor: SupervisorId,
     hub: Arc<H>,
     lease_file: Option<PathBuf>,
     clock: LeaseClock,
@@ -1212,9 +1534,10 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         LeaseCommand::Query { reply } => {
                             let query = SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                                 request_id: request_id(),
+                                supervisor_id: None,
                                 no_holder_reported: self.state.no_holder_delivered(),
                             });
-                            let ack = self.transport.call(query).await.ok();
+                            let ack = self.call(query).await.ok();
                             if let Some(ack) = &ack {
                                 self.state.note_ack(ack);
                             }
@@ -1261,16 +1584,35 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         })
     }
 
-    /// `Some(capable)` = a control session is up, `None` = it closed.
+    /// `Some(capable)` = a control session is up, `None` = it closed. A bot other than
+    /// `default` counts the session as capable only when its relay also leases bots
+    /// (`supervisorLeaseV2`); otherwise the machine is `SUPERVISOR_RELAY_TOO_OLD`.
     async fn on_capability(&self, advertised: Option<bool>, session_seen: &mut bool) {
         match advertised {
             Some(lease_capable) => {
                 *session_seen = true;
+                let lease_capable = lease_capable
+                    && (self.supervisor.is_default() || self.transport.bots_capable());
                 self.feed(Event::SessionOpened { lease_capable }).await;
             }
             None if *session_seen => self.feed(Event::SessionClosed).await,
             None => {}
         }
+    }
+
+    /// Sends one lease frame for this client's bot: to a `supervisorLeaseV2` relay it names the
+    /// bot (`default` included); to an older relay it goes without `supervisorId` (which that
+    /// relay leases as `default`), and a frame for any other bot is never sent there.
+    async fn call(
+        &self,
+        mut request: SupervisorLeaseRequest,
+    ) -> Result<SupervisorLeaseAck, LeaseCallError> {
+        let bots = self.transport.bots_capable();
+        if !bots && !self.supervisor.is_default() {
+            return Err(LeaseCallError::Unsupported);
+        }
+        set_supervisor_id(&mut request, bots.then(|| self.supervisor.to_string()));
+        self.transport.call(request).await
     }
 
     async fn feed(&self, event: Event) {
@@ -1285,7 +1627,8 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
 
     /// Executes actions in order; acks of sent requests go back into the machine with the
     /// request's send time and their actions run in the same burst (bounded). A standby whose
-    /// owner stopped the hub never takes part in auto-promotion: only `explicit` acquires go out.
+    /// owner stopped the hub, or is moving the bot here, never takes part in auto-promotion: only
+    /// `explicit` acquires go out.
     /// A standby that knows another holder asks the relay first and auto-acquires only when
     /// its checkpoint state allows it ([`Self::auto_acquire_allowed`]).
     /// A standby paused after a release asks the relay who holds the lease
@@ -1302,7 +1645,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             if matches!(action, Action::SendAcquire { .. })
                 && !explicit
                 && matches!(self.state.role(), Role::Standby { .. })
-                && self.checkpoints.hub_stopped()
+                && self.checkpoints.waits_for_a_person()
             {
                 queue.push_front(Action::SendQuery);
                 continue;
@@ -1332,6 +1675,17 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 if !allowed {
                     continue;
                 }
+            } else if matches!(action, Action::SendAcquire { force: false })
+                && !explicit
+                && matches!(self.state.role(), Role::Standby { .. })
+                && self.checkpoints.local().is_some_and(|local| local.pulled)
+            {
+                // The first acquire of a standby that knows no holder may be granted at once
+                // against a checkpoint pulled earlier, which the hub then imports. Only the
+                // lease's row says whether that is a released holder's final state or a lapsed
+                // one's last report, so it is read first; the acquire goes out either way.
+                let (_, follow) = self.auto_acquire_allowed().await;
+                queue.extend(follow);
             }
             // `renew` selects the ack event: RenewAck for a renew, AcquireAck for an acquire;
             // `reported` is the checkpoint id a renew carries.
@@ -1355,9 +1709,10 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                     let query =
                         SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
                             request_id: request_id(),
+                            supervisor_id: None,
                             no_holder_reported: self.state.no_holder_delivered(),
                         });
-                    match self.transport.call(query).await {
+                    match self.call(query).await {
                         Ok(ack) => {
                             self.state.note_ack(&ack);
                             self.checkpoints
@@ -1372,6 +1727,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 Action::SendAcquire { force } => (
                     SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
                         request_id: request_id(),
+                        supervisor_id: None,
                         // The relay grants a takeover only against the checkpoint it recorded.
                         checkpoint_id: self.checkpoints.local().map(|local| local.id),
                         force,
@@ -1384,6 +1740,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                     let renew =
                         SupervisorLeaseRequest::SupervisorLeaseRenew(SupervisorLeaseRenew {
                             request_id: request_id(),
+                            supervisor_id: None,
                             fence,
                             checkpoint_id: reported.clone(),
                         });
@@ -1397,18 +1754,27 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                     let release =
                         SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
                             request_id: request_id(),
+                            supervisor_id: None,
                             fence,
                             checkpoint_id: self.checkpoints.published(),
                             reserved_for: None,
                         });
-                    // A release ack has no role effect; failures leave the relay lease to expire.
-                    match self.transport.call(release).await {
-                        Ok(ack) if ack.outcome == SupervisorLeaseOutcome::Released => {}
-                        Ok(ack) => tracing::warn!(
-                            outcome = ?ack.outcome,
-                            reason = ?ack.reason_code,
-                            "supervisor lease release not acknowledged"
-                        ),
+                    let kept = self.kept_release().await;
+                    // A release ack has no role effect. A failure leaves the relay lease to
+                    // expire, and a kept final release to be sent again.
+                    match self.call(release).await {
+                        Ok(ack) => {
+                            if let Some(kept) = kept {
+                                kept.answered(&ack).await;
+                            }
+                            if ack.outcome != SupervisorLeaseOutcome::Released {
+                                tracing::warn!(
+                                    outcome = ?ack.outcome,
+                                    reason = ?ack.reason_code,
+                                    "supervisor lease release not acknowledged"
+                                );
+                            }
+                        }
                         Err(error) => {
                             tracing::warn!("supervisor lease release not acknowledged: {error}")
                         }
@@ -1428,8 +1794,19 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             }
             sends += 1;
             let sent_at = (self.clock)();
-            let was_holder = matches!(self.state.role(), Role::Holder { fence } if fence > 0);
-            match self.transport.call(request).await {
+            let role = self.state.role();
+            let was_holder = matches!(role, Role::Holder { fence } if fence > 0);
+            let ran = role.runs_hub();
+            let kept = self.kept_release().await;
+            let mut pulled = false;
+            // Written before the request: its answer may be lost with this process.
+            if !renew && !was_holder && self.checkpoints.note_asking() {
+                if let Err(error) = self.checkpoints.save_takeover().await {
+                    tracing::warn!(%error, "what a supervisor lease grant would owe was not recorded; the lease is not asked for yet");
+                    continue;
+                }
+            }
+            match self.call(request).await {
                 Ok(ack) => {
                     self.state.note_ack(&ack);
                     if !renew {
@@ -1441,10 +1818,19 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         {
                             self.checkpoints.mark_reported(&id);
                         }
+                        // The bot runs on here: a release kept by an earlier stop would end this
+                        // hold. One kept for the release about to be sent stays.
+                        if let Some(kept) = kept.filter(|_| {
+                            matches!(
+                                ack.outcome,
+                                SupervisorLeaseOutcome::Granted | SupervisorLeaseOutcome::Renewed
+                            ) && !self.checkpoints.releasing()
+                        }) {
+                            kept.granted().await;
+                        }
                     } else if let Some(refusal) = crate::supervisor_checkpoint::refusal_of(&ack) {
                         self.checkpoints.note_refusal(Some(refusal));
-                        // The next acquire at the cadence presents the pulled checkpoint.
-                        self.sync_recorded(&ack).await;
+                        pulled = self.sync_recorded(&ack).await;
                     } else if matches!(
                         ack.outcome,
                         SupervisorLeaseOutcome::Granted | SupervisorLeaseOutcome::Renewed
@@ -1454,6 +1840,14 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                             was_holder,
                             ack.fence,
                         );
+                        if let Err(error) = self.checkpoints.save_takeover().await {
+                            // Acting on the grant would let a restart publish an older copy.
+                            tracing::error!(%error, "what this supervisor lease grant owes was not recorded; it is asked for again");
+                            continue;
+                        }
+                        if let Some(kept) = kept {
+                            kept.granted().await;
+                        }
                     }
                     let ack = LeaseAck::from_wire(&ack);
                     let event = if renew {
@@ -1462,11 +1856,31 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                         Event::AcquireAck { sent_at, ack }
                     };
                     queue.extend(self.state.handle(event));
+                    if !renew && ran && self.checkpoints.pending_import().is_some() {
+                        // The hub ran without a lease until now (offline, or no relay): the role
+                        // machine starts nothing, but the hub must take the granted state over.
+                        self.hub.start_hub();
+                    }
+                    if pulled && !explicit && matches!(self.state.role(), Role::Standby { .. }) {
+                        // Asked again now, not at the next cadence: a person who just hosted
+                        // the bot is waiting for its hub.
+                        queue.push_back(Action::SendAcquire { force: false });
+                    }
                 }
                 // No ack: the machine retries at its cadence and the deadline rules apply.
                 Err(error) => tracing::debug!("supervisor lease request failed: {error}"),
             }
         }
+        self.state.note_burst_done();
+    }
+
+    /// The final release of this bot that waits for an answer, held against its other sender.
+    async fn kept_release(&self) -> Option<crate::supervisor_final_release::KeptBeside> {
+        crate::supervisor_final_release::KeptBeside::hold(
+            self.lease_file.as_deref(),
+            &self.supervisor,
+        )
+        .await
     }
 
     /// A move's release: sent only while this machine holds a releasable lease on an open
@@ -1487,11 +1901,12 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         };
         let release = SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
             request_id: request_id(),
+            supervisor_id: None,
             fence,
             checkpoint_id: self.checkpoints.published(),
             reserved_for: Some(target),
         });
-        match self.transport.call(release).await {
+        match self.call(release).await {
             Ok(ack) if ack.outcome == SupervisorLeaseOutcome::Released => {
                 self.feed_with(Event::ReleaseAcknowledged { moved: true }, true)
                     .await;
@@ -1580,7 +1995,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         limit: Duration,
     ) -> HandBackStep {
         let call = |request: SupervisorLeaseRequest| async move {
-            tokio::time::timeout(limit, self.transport.call(request))
+            tokio::time::timeout(limit, self.call(request))
                 .await
                 .unwrap_or(Err(LeaseCallError::Timeout))
         };
@@ -1590,6 +2005,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
                 let acquire =
                     SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
                         request_id: request_id(),
+                        supervisor_id: None,
                         checkpoint_id: checkpoint.map(str::to_owned),
                         force: false,
                     });
@@ -1620,6 +2036,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         for _ in 0..release_attempts {
             let release = SupervisorLeaseRequest::SupervisorLeaseRelease(SupervisorLeaseRelease {
                 request_id: request_id(),
+                supervisor_id: None,
                 fence,
                 checkpoint_id: checkpoint.map(str::to_owned),
                 reserved_for: Some(to.to_owned()),
@@ -1704,9 +2121,10 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         }
         let query = SupervisorLeaseRequest::SupervisorLeaseQuery(SupervisorLeaseQuery {
             request_id: request_id(),
+            supervisor_id: None,
             no_holder_reported: self.state.no_holder_delivered(),
         });
-        match self.transport.call(query).await {
+        match self.call(query).await {
             Ok(ack) => {
                 self.state.note_ack(&ack);
                 let me = &self.state.inner.machine_id;
@@ -1827,6 +2245,17 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
 
 fn request_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Names `supervisor_id` on any lease frame.
+fn set_supervisor_id(request: &mut SupervisorLeaseRequest, supervisor_id: Option<String>) {
+    let slot = match request {
+        SupervisorLeaseRequest::SupervisorLeaseAcquire(acquire) => &mut acquire.supervisor_id,
+        SupervisorLeaseRequest::SupervisorLeaseRenew(renew) => &mut renew.supervisor_id,
+        SupervisorLeaseRequest::SupervisorLeaseRelease(release) => &mut release.supervisor_id,
+        SupervisorLeaseRequest::SupervisorLeaseQuery(query) => &mut query.supervisor_id,
+    };
+    *slot = supervisor_id;
 }
 
 #[cfg(test)]
@@ -2029,6 +2458,7 @@ mod tests {
             checkpoints: Arc::default(),
             resumed: None,
             recorded_sync: None,
+            supervisor: SupervisorId::default(),
         }
     }
 
@@ -2039,6 +2469,7 @@ mod tests {
             machine_id: "mach-a".into(),
             fence,
             deadline_unix_ms: (1_700_000_000 + VALID_FOR.as_secs()) * 1000,
+            supervisor_id: "default".into(),
         }
     }
 
@@ -2271,7 +2702,9 @@ mod tests {
     #[test]
     fn a_handed_lease_is_adopted_only_for_this_machine_before_its_deadline() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let adopted = adopt_handed_lease(None, Some(&handed(7)), "mach-a", now).expect("adopted");
+        let default = SupervisorId::default();
+        let adopted =
+            adopt_handed_lease(None, Some(&handed(7)), "mach-a", &default, now).expect("adopted");
         assert_eq!(
             (adopted.last_role, adopted.last_fence),
             (LastRole::Holder, 7)
@@ -2283,7 +2716,13 @@ mod tests {
             account_machine_count: Some(2),
             ..Default::default()
         };
-        let foreign = adopt_handed_lease(Some(persisted.clone()), Some(&handed(7)), "mach-b", now);
+        let foreign = adopt_handed_lease(
+            Some(persisted.clone()),
+            Some(&handed(7)),
+            "mach-b",
+            &default,
+            now,
+        );
         assert_eq!(
             foreign,
             Some(persisted.clone()),
@@ -2291,13 +2730,41 @@ mod tests {
         );
         let late = now + VALID_FOR;
         assert_eq!(
-            adopt_handed_lease(Some(persisted.clone()), Some(&handed(7)), "mach-a", late),
-            Some(persisted)
+            adopt_handed_lease(
+                Some(persisted.clone()),
+                Some(&handed(7)),
+                "mach-a",
+                &default,
+                late
+            ),
+            Some(persisted.clone())
         );
         assert_eq!(
-            adopt_handed_lease(None, Some(&handed(0)), "mach-a", now),
+            adopt_handed_lease(None, Some(&handed(0)), "mach-a", &default, now),
             None
         );
+        // A transfer of another bot (the predecessor hosted `default`, this daemon hosts
+        // `work`) is never adopted: `work` boots from its own lease file.
+        let work = SupervisorId::parse("work").unwrap();
+        assert_eq!(
+            adopt_handed_lease(
+                Some(persisted.clone()),
+                Some(&handed(7)),
+                "mach-a",
+                &work,
+                now
+            ),
+            Some(persisted)
+        );
+        // A record written before bots existed names no bot and is `default`'s.
+        let legacy: SupervisorLeaseTransfer = serde_json::from_value(serde_json::json!({
+            "machineId": "mach-a",
+            "fence": 7,
+            "deadlineUnixMs": handed(7).deadline_unix_ms,
+        }))
+        .unwrap();
+        assert_eq!(legacy, handed(7));
+        assert!(adopt_handed_lease(None, Some(&legacy), "mach-a", &work, now).is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2910,6 +3377,7 @@ mod tests {
         let state = SupervisorLeaseState::new(
             account.map(str::to_owned),
             "mach-a".into(),
+            SupervisorId::default(),
             VALID_FOR,
             machine,
             clock,
@@ -2945,10 +3413,7 @@ mod tests {
         assert!(source.is_holder_now());
         assert_eq!(
             stamp(Some(source)),
-            Ok(Some(SupervisorFence {
-                account: "acct".into(),
-                fence: 5
-            }))
+            Ok(Some(SupervisorFence::new("acct", 5)))
         );
         // Past send + TTL - margin with no tick fed since: the source answers from the clocks.
         *secs.lock() = VALID_FOR.as_secs();
@@ -3139,10 +3604,7 @@ mod tests {
         assert_eq!(state.role(), Role::Holder { fence: 0 });
         let ratchet = FenceRatchet::load(None);
         ratchet
-            .admit(&SupervisorFence {
-                account: "acct".into(),
-                fence: 9,
-            })
+            .admit(&SupervisorFence::new("acct", 9))
             .await
             .unwrap();
         // Unfenced: the daemon's stored maximum of 9 cannot refuse it.
@@ -3882,16 +4344,35 @@ mod tests {
         }
 
         fn row(&self) -> crate::account::store::SupervisorLeaseRecord {
-            lease::current_in(self.dir.path(), STORE_USER)
-                .unwrap()
+            self.row_of(lease::DEFAULT_SUPERVISOR_ID)
                 .expect("a lease row")
+        }
+
+        /// Bot `bot`'s lease row, `None` before any machine leased it.
+        fn row_of(&self, bot: &str) -> Option<crate::account::store::SupervisorLeaseRecord> {
+            lease::current_in(self.dir.path(), STORE_USER, bot).unwrap()
+        }
+
+        /// Registers bot `name` in the account's registry; returns its id.
+        fn create_bot(&self, name: &str) -> String {
+            let now = self.now();
+            lease::lease_transaction(self.dir.path(), |tx| {
+                crate::account::supervisor_bots::create(tx, STORE_USER, name, now)
+            })
+            .unwrap()
+            .supervisor_id
         }
 
         /// `machine` acquires directly at the relay (a holder this test runs no client for).
         fn seed(&self, machine: &str, checkpoint: Option<&str>) -> u64 {
+            self.seed_bot(lease::DEFAULT_SUPERVISOR_ID, machine, checkpoint)
+        }
+
+        /// [`Self::seed`] for bot `bot`.
+        fn seed_bot(&self, bot: &str, machine: &str, checkpoint: Option<&str>) -> u64 {
             let now = self.now();
             lease::lease_transaction(self.dir.path(), |tx| {
-                lease::acquire(tx, STORE_USER, machine, now, checkpoint, false)
+                lease::acquire(tx, STORE_USER, bot, machine, now, checkpoint, false)
             })
             .unwrap()
             .fence
@@ -3914,9 +4395,14 @@ mod tests {
         /// `machine`'s clean `hub stop` at the relay: a plain release recording `checkpoint`,
         /// its final one.
         fn release(&self, machine: &str, fence: u64, checkpoint: &str) {
+            self.release_bot(lease::DEFAULT_SUPERVISOR_ID, machine, fence, checkpoint);
+        }
+
+        /// [`Self::release`] for bot `bot`.
+        fn release_bot(&self, bot: &str, machine: &str, fence: u64, checkpoint: &str) {
             let now = self.now();
             let released = lease::lease_transaction(self.dir.path(), |tx| {
-                lease::release(tx, STORE_USER, machine, fence, now, Some(checkpoint))
+                lease::release(tx, STORE_USER, bot, machine, fence, now, Some(checkpoint))
             })
             .unwrap();
             assert!(released);
@@ -3936,8 +4422,15 @@ mod tests {
         fn span(&self) -> crate::remote::protocol::SupervisorLeaseNoHolder {
             let now = self.now();
             lease::lease_read(self.dir.path(), |conn| {
-                let row = lease::current(conn, STORE_USER)?;
-                lease::no_holder_span(conn, STORE_USER, row.as_ref(), now, None)
+                let row = lease::current(conn, STORE_USER, lease::DEFAULT_SUPERVISOR_ID)?;
+                lease::no_holder_span(
+                    conn,
+                    STORE_USER,
+                    lease::DEFAULT_SUPERVISOR_ID,
+                    row.as_ref(),
+                    now,
+                    None,
+                )
             })
             .unwrap()
         }
@@ -3954,21 +4447,30 @@ mod tests {
         }
 
         fn link(self: &Arc<Self>, me: &'static str) -> Arc<StoreLink> {
+            self.link_with(me, false)
+        }
+
+        /// `me`'s session; `bots`: the relay advertises `supervisorLeaseV2` too.
+        fn link_with(self: &Arc<Self>, me: &'static str, bots: bool) -> Arc<StoreLink> {
             let (capability, _) = watch::channel(Some(true));
             Arc::new(StoreLink {
                 relay: Arc::clone(self),
                 me,
+                bots: AtomicBool::new(bots),
                 capability,
                 sent: Mutex::new(Vec::new()),
                 lose_releases: Mutex::new(false),
                 lose_acquires: Mutex::new(false),
+                hold_acquire: Mutex::new(None),
             })
         }
 
         fn answer(&self, me: &str, request: &SupervisorLeaseRequest) -> SupervisorLeaseAck {
+            // The bot the frame names; a frame without `supervisorId` leases `default`.
+            let bot = request.supervisor_id();
             let now = self.now();
             let dir = self.dir.path();
-            let row = lease::current_in(dir, STORE_USER).unwrap();
+            let row = lease::current_in(dir, STORE_USER, bot).unwrap();
             let epoch = lease::lease_read(dir, lease::relay_epoch).unwrap();
             let read_only = *self.read_only.lock();
             let quarantined = !read_only
@@ -4030,7 +4532,7 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseAcquire(acquire) => {
                     let checkpoint = acquire.checkpoint_id.as_deref();
                     match lease::lease_transaction(dir, |tx| {
-                        lease::acquire(tx, STORE_USER, me, now, checkpoint, acquire.force)
+                        lease::acquire(tx, STORE_USER, bot, me, now, checkpoint, acquire.force)
                     }) {
                         Ok(granted) => {
                             describe(SupervisorLeaseOutcome::Granted, None, Some(&granted))
@@ -4068,7 +4570,7 @@ mod tests {
                 SupervisorLeaseRequest::SupervisorLeaseRenew(renew) => {
                     let checkpoint = renew.checkpoint_id.as_deref();
                     match lease::lease_transaction(dir, |tx| {
-                        lease::renew(tx, STORE_USER, me, renew.fence, now, checkpoint)
+                        lease::renew(tx, STORE_USER, bot, me, renew.fence, now, checkpoint)
                     }) {
                         Ok(renewed) => {
                             describe(SupervisorLeaseOutcome::Renewed, None, Some(&renewed))
@@ -4087,15 +4589,22 @@ mod tests {
                             Some(target) => lease::release_to(
                                 tx,
                                 STORE_USER,
+                                bot,
                                 me,
                                 release.fence,
                                 now,
                                 checkpoint,
                                 target,
                             ),
-                            None => {
-                                lease::release(tx, STORE_USER, me, release.fence, now, checkpoint)
-                            }
+                            None => lease::release(
+                                tx,
+                                STORE_USER,
+                                bot,
+                                me,
+                                release.fence,
+                                now,
+                                checkpoint,
+                            ),
                         })
                         .unwrap();
                     if !released {
@@ -4105,7 +4614,7 @@ mod tests {
                             row.as_ref(),
                         );
                     }
-                    let row = lease::current_in(dir, STORE_USER).unwrap();
+                    let row = lease::current_in(dir, STORE_USER, bot).unwrap();
                     describe(SupervisorLeaseOutcome::Released, None, row.as_ref())
                 }
                 SupervisorLeaseRequest::SupervisorLeaseQuery(query) => {
@@ -4129,8 +4638,15 @@ mod tests {
                         let report = (query.no_holder_reported && !read_only).then_some(me);
                         ack.no_holder = Some(
                             lease::lease_transaction(dir, |tx| {
-                                let row = lease::current(tx, STORE_USER)?;
-                                lease::no_holder_span(tx, STORE_USER, row.as_ref(), now, report)
+                                let row = lease::current(tx, STORE_USER, bot)?;
+                                lease::no_holder_span(
+                                    tx,
+                                    STORE_USER,
+                                    bot,
+                                    row.as_ref(),
+                                    now,
+                                    report,
+                                )
                             })
                             .unwrap(),
                         );
@@ -4145,12 +4661,16 @@ mod tests {
     struct StoreLink {
         relay: Arc<StoreRelay>,
         me: &'static str,
+        /// The relay advertises `supervisorLeaseV2`.
+        bots: AtomicBool,
         capability: watch::Sender<Option<bool>>,
         sent: Mutex<Vec<SupervisorLeaseRequest>>,
         /// Releases never reach the relay and get no answer (a lost round trip).
         lose_releases: Mutex<bool>,
         /// Acquires never reach the relay and get no answer.
         lose_acquires: Mutex<bool>,
+        /// Blocks the next acquire until the test releases it, then reports `Dropped`.
+        hold_acquire: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     }
 
     impl StoreLink {
@@ -4182,10 +4702,26 @@ mod tests {
             self.capability.subscribe()
         }
 
+        fn bots_capable(&self) -> bool {
+            self.bots.load(Ordering::SeqCst)
+        }
+
         async fn call(
             &self,
             request: SupervisorLeaseRequest,
         ) -> Result<SupervisorLeaseAck, LeaseCallError> {
+            if self.capability.borrow().is_none() {
+                return Err(LeaseCallError::NotConnected);
+            }
+            if matches!(request, SupervisorLeaseRequest::SupervisorLeaseAcquire(_)) {
+                let hold = self.hold_acquire.lock().take();
+                if let Some((started, release)) = hold {
+                    self.sent.lock().push(request);
+                    let _ = started.send(());
+                    let _ = release.await;
+                    return Err(LeaseCallError::Dropped);
+                }
+            }
             let lost = match request {
                 SupervisorLeaseRequest::SupervisorLeaseRelease(_) => *self.lose_releases.lock(),
                 SupervisorLeaseRequest::SupervisorLeaseAcquire(_) => *self.lose_acquires.lock(),
@@ -4233,6 +4769,314 @@ mod tests {
             spawn_supervisor_lease_client(cfg, Arc::clone(&link), Arc::new(FakeHub::default()))
                 .await;
         (handle, task, link, checkpoints)
+    }
+
+    /// Machine `machine`'s client for bot `bot` on `relay`; `bots`: its relay advertises
+    /// `supervisorLeaseV2`.
+    async fn bot_client(
+        relay: &Arc<StoreRelay>,
+        machine: &'static str,
+        bot: &str,
+        bots: bool,
+        local: crate::supervisor_checkpoint::StoredCheckpoint,
+    ) -> (
+        SupervisorLeaseHandle,
+        tokio::task::JoinHandle<()>,
+        Arc<StoreLink>,
+    ) {
+        let (clock, _) = test_clock();
+        let mut cfg = config(clock, Some("acct"), None);
+        cfg.machine_id = machine.into();
+        cfg.supervisor = SupervisorId::parse(bot).unwrap();
+        cfg.checkpoints.set_local(Some(local));
+        let link = relay.link_with(machine, bots);
+        let (handle, task) =
+            spawn_supervisor_lease_client(cfg, Arc::clone(&link), Arc::new(FakeHub::default()))
+                .await;
+        (handle, task, link)
+    }
+
+    /// The bot every frame a link sent named (`None`: no `supervisorId`).
+    fn sent_bots(link: &StoreLink) -> Vec<Option<String>> {
+        link.sent
+            .lock()
+            .iter()
+            .map(|request| match request {
+                SupervisorLeaseRequest::SupervisorLeaseAcquire(r) => r.supervisor_id.clone(),
+                SupervisorLeaseRequest::SupervisorLeaseRenew(r) => r.supervisor_id.clone(),
+                SupervisorLeaseRequest::SupervisorLeaseRelease(r) => r.supervisor_id.clone(),
+                SupervisorLeaseRequest::SupervisorLeaseQuery(r) => r.supervisor_id.clone(),
+            })
+            .collect()
+    }
+
+    /// Per-bot leases: machine A hosts `work`, machine B hosts `default`. Both hold their own
+    /// bot's lease at the same time and neither is Standby; every frame names its bot.
+    #[tokio::test(start_paused = true)]
+    async fn two_machines_hosting_different_bots_both_hold_and_neither_stands_by() {
+        let relay = StoreRelay::new();
+        let work = relay.create_bot("work");
+        assert_eq!(work, "work");
+        let (a, a_task, a_link) =
+            bot_client(&relay, "mach-a", &work, true, checkpoint('a', false)).await;
+        let (b, b_task, b_link) = bot_client(
+            &relay,
+            "mach-b",
+            lease::DEFAULT_SUPERVISOR_ID,
+            true,
+            checkpoint('b', false),
+        )
+        .await;
+        let a_fence = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        let b_fence = held_fence(&wait_role(&b, |r| held_fence(r).is_some()).await).unwrap();
+        // Several renew rounds later both still hold: no bot's lease displaced the other.
+        tokio::time::sleep(Duration::from_secs(3 * lease::RENEW_SECS)).await;
+        assert_eq!(held_fence(&a.state().role()), Some(a_fence));
+        assert_eq!(held_fence(&b.state().role()), Some(b_fence));
+        assert!(!matches!(a.state().role(), Role::Standby { .. }));
+        assert!(!matches!(b.state().role(), Role::Standby { .. }));
+        assert_eq!(relay.row_of(&work).unwrap().holder_machine_id, "mach-a");
+        assert_eq!(relay.row().holder_machine_id, "mach-b");
+        let a_bots = sent_bots(&a_link);
+        assert!(!a_bots.is_empty());
+        assert!(
+            a_bots.iter().all(|bot| bot.as_deref() == Some("work")),
+            "{a_bots:?}"
+        );
+        let b_bots = sent_bots(&b_link);
+        assert!(!b_bots.is_empty());
+        assert!(
+            b_bots.iter().all(|bot| bot.as_deref() == Some("default")),
+            "default is named explicitly to a v2 relay: {b_bots:?}"
+        );
+        assert_eq!(a.state().supervisor().as_str(), "work");
+        a_task.abort();
+        b_task.abort();
+    }
+
+    /// A second machine hosting `work` stands by behind `work`'s holder, never behind
+    /// `default`'s, and takes `work` over once its holder released it.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_host_of_a_bot_stands_by_and_takes_over_after_the_release() {
+        let relay = StoreRelay::new();
+        let work = relay.create_bot("work");
+        let shared = checkpoint('w', true);
+        // `default` is held elsewhere the whole time.
+        relay.seed("mach-b", None);
+        let fence = relay.seed_bot(&work, "mach-a", Some(shared.id.as_str()));
+        let (c, c_task, c_link) = bot_client(&relay, "mach-c", &work, true, shared.clone()).await;
+        // Standby behind `work`'s holder, not `default`'s (mach-b).
+        let standby = wait_role(&c, |r| names_holder(r, "mach-a")).await;
+        assert!(matches!(standby, Role::Standby { .. }), "{standby:?}");
+        assert!(!c.state().is_holder_now());
+
+        relay.release_bot(&work, "mach-a", fence, &shared.id);
+        let taken = held_fence(&wait_role(&c, |r| held_fence(r).is_some()).await).unwrap();
+        assert!(taken > fence);
+        let row = relay.row_of(&work).unwrap();
+        assert_eq!(
+            (row.holder_machine_id.as_str(), row.released),
+            ("mach-c", false)
+        );
+        assert_eq!(
+            relay.row().holder_machine_id,
+            "mach-b",
+            "default never moved"
+        );
+        assert!(sent_bots(&c_link)
+            .iter()
+            .all(|bot| bot.as_deref() == Some("work")));
+        c_task.abort();
+    }
+
+    /// Against a relay without `supervisorLeaseV2` a machine hosting `work` is
+    /// `SUPERVISOR_RELAY_TOO_OLD`: its hub never starts and it sends nothing (a frame there
+    /// would lease `default`). A machine hosting `default` on the same relay keeps leasing it
+    /// with v1 frames.
+    #[tokio::test(start_paused = true)]
+    async fn hosting_a_bot_on_a_v1_relay_is_too_old_while_default_keeps_working() {
+        let relay = StoreRelay::new();
+        let work = relay.create_bot("work");
+        let (a, a_task, a_link) =
+            bot_client(&relay, "mach-a", &work, false, checkpoint('a', false)).await;
+        let (b, b_task, b_link) = bot_client(
+            &relay,
+            "mach-b",
+            lease::DEFAULT_SUPERVISOR_ID,
+            false,
+            checkpoint('b', false),
+        )
+        .await;
+        held_fence(&wait_role(&b, |r| held_fence(r).is_some()).await).unwrap();
+        let too_old = wait_role(&a, |r| matches!(r, Role::Unleased { .. })).await;
+        assert_eq!(
+            too_old,
+            Role::Unleased {
+                reason: crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD.into()
+            }
+        );
+        tokio::time::sleep(Duration::from_secs(3 * lease::RENEW_SECS)).await;
+        assert!(a_link.sent.lock().is_empty(), "nothing is sent for work");
+        assert!(!a.state().may_act_now());
+        assert_eq!(
+            a.state().unavailable().map(|(code, _)| code),
+            Some(crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD)
+        );
+        assert!(relay.row_of(&work).is_none(), "work was never leased");
+        assert!(held_fence(&b.state().role()).is_some());
+        assert_eq!(relay.row().holder_machine_id, "mach-b");
+        let b_bots = sent_bots(&b_link);
+        assert!(!b_bots.is_empty());
+        assert!(b_bots.iter().all(Option::is_none), "v1 frames: {b_bots:?}");
+        // An explicit query for `work` is refused locally too.
+        assert!(a.query().await.is_none());
+        assert!(a_link.sent.lock().is_empty());
+        a_task.abort();
+        b_task.abort();
+    }
+
+    /// A non-default bot whose relay session drops while its claim is in flight stays stopped
+    /// until the relay reconnects, then claims its own row with `supervisorId` and leaves
+    /// `default` untouched.
+    #[tokio::test(start_paused = true)]
+    async fn non_default_bot_reconnects_after_relay_drop_during_claim() {
+        let relay = StoreRelay::new();
+        let work = relay.create_bot("work");
+        relay.seed("mach-b", None);
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let link = relay.link_with("mach-a", true);
+        *link.hold_acquire.lock() = Some((started_tx, release_rx));
+        let hub = Arc::new(FakeHub::default());
+        let (clock, _) = test_clock();
+        let mut cfg = config(clock, Some("acct"), None);
+        cfg.machine_id = "mach-a".into();
+        cfg.supervisor = SupervisorId::parse(&work).unwrap();
+        cfg.checkpoints.set_local(Some(checkpoint('a', false)));
+        let (a, a_task) =
+            spawn_supervisor_lease_client(cfg, Arc::clone(&link), Arc::clone(&hub)).await;
+
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("claim entered flight")
+            .expect("sender alive");
+        assert!(!a.state().is_holder_now());
+        assert!(hub.events.lock().is_empty());
+        assert!(relay.row_of(&work).is_none());
+
+        link.capability.send_replace(None);
+        release_tx.send(()).unwrap();
+        // `select!` is biased toward `capability.changed()`, so this query completes only
+        // after `SessionClosed` was processed.
+        assert!(a.query().await.is_none());
+        assert!(!a.state().is_holder_now());
+        assert!(hub.events.lock().is_empty());
+        assert!(relay.row_of(&work).is_none());
+
+        link.capability.send_replace(Some(true));
+        let fence = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        assert!(a.query().await.is_some());
+        assert!(fence > 0);
+        assert!(a.state().is_holder_now());
+        assert!(hub.events.lock().contains(&None), "hub started after claim");
+        assert_eq!(relay.row_of(&work).unwrap().holder_machine_id, "mach-a");
+        assert_eq!(relay.row().holder_machine_id, "mach-b");
+        let sent = sent_bots(&link);
+        assert!(!sent.is_empty());
+        assert!(
+            sent.iter().all(|bot| bot.as_deref() == Some("work")),
+            "{sent:?}"
+        );
+        a_task.abort();
+    }
+
+    /// A non-default bot holding a lease on a v2 relay stands down as
+    /// `SUPERVISOR_RELAY_TOO_OLD` when the relay reconnects without `supervisorLeaseV2`,
+    /// stopping its hub and sending no frame that could touch `default`.
+    #[tokio::test(start_paused = true)]
+    async fn non_default_bot_stands_down_on_v2_to_v1_downgrade_while_holding() {
+        let relay = StoreRelay::new();
+        let work = relay.create_bot("work");
+        relay.seed("mach-b", None);
+
+        let link = relay.link_with("mach-a", true);
+        let hub = Arc::new(FakeHub::default());
+        let (clock, _) = test_clock();
+        let mut cfg = config(clock, Some("acct"), None);
+        cfg.machine_id = "mach-a".into();
+        cfg.supervisor = SupervisorId::parse(&work).unwrap();
+        cfg.checkpoints.set_local(Some(checkpoint('a', false)));
+        let (a, a_task) =
+            spawn_supervisor_lease_client(cfg, Arc::clone(&link), Arc::clone(&hub)).await;
+
+        let fence = held_fence(&wait_role(&a, |r| held_fence(r).is_some()).await).unwrap();
+        assert!(a.query().await.is_some());
+        assert!(fence > 0);
+        assert_eq!(relay.row_of(&work).unwrap().holder_machine_id, "mach-a");
+        assert!(hub.events.lock().contains(&None));
+        let sent_before = link.sent.lock().len();
+
+        // Drop and reconnect to a relay that does not advertise `supervisorLeaseV2`.
+        link.bots.store(false, Ordering::SeqCst);
+        link.capability.send_replace(None);
+        // `biased;` processes `SessionClosed` first, and `call()` refuses non-default locally.
+        assert!(a.query().await.is_none());
+        link.capability.send_replace(Some(true));
+
+        let downgraded = wait_role(&a, |r| matches!(r, Role::Unleased { .. })).await;
+        assert!(a.query().await.is_none());
+        assert_eq!(
+            downgraded,
+            Role::Unleased {
+                reason: crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD.into()
+            }
+        );
+        assert!(!a.state().is_holder_now());
+        assert!(!a.state().may_act_now());
+        assert_eq!(
+            a.state().unavailable().map(|(code, _)| code),
+            Some(crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD)
+        );
+        assert!(
+            hub.events
+                .lock()
+                .contains(&Some(StandDownReason::RelayLeaseUnsupported)),
+            "hub stopped on downgrade: {:?}",
+            *hub.events.lock()
+        );
+        assert_eq!(
+            link.sent.lock().len(),
+            sent_before,
+            "no frame sent after v2->v1 downgrade"
+        );
+        assert_eq!(relay.row().holder_machine_id, "mach-b");
+        a_task.abort();
+    }
+
+    /// A legacy `supervisor-lease.json` (a holder of `default` at fence 9) is never read for
+    /// another bot: `work` has its own file and boots standby, renewing nothing.
+    #[test]
+    fn another_bot_never_reads_the_default_lease_file() {
+        let work = SupervisorId::parse("work").unwrap();
+        assert_eq!(lease_file_name(&SupervisorId::default()), LEASE_FILE);
+        assert_eq!(lease_file_name(&work), "supervisor-lease-work.json");
+        let dir = tempfile::tempdir().unwrap();
+        write_persisted(
+            &dir.path().join(LEASE_FILE),
+            &PersistedLease {
+                last_role: LastRole::Holder,
+                last_fence: 9,
+                account_machine_count: Some(1),
+                holder_machine_id: Some("mach-a".into()),
+                lease_capable: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_persisted(&dir.path().join(lease_file_name(&work))),
+            None
+        );
     }
 
     /// Lagging-replica promotion: A holds with checkpoint `o` recorded and has since reported
@@ -4519,7 +5363,7 @@ mod tests {
             "pulled once, from the released holder"
         );
         assert_eq!(
-            a_checkpoints.take_pending_import(),
+            a_checkpoints.pending_import(),
             Some((
                 last.id.clone(),
                 crate::supervisor_checkpoint::ImportKind::Handoff
@@ -5151,6 +5995,7 @@ mod tests {
             lease::acquire(
                 tx,
                 STORE_USER,
+                lease::DEFAULT_SUPERVISOR_ID,
                 "mach-b",
                 now,
                 Some(b_state.id.as_str()),
@@ -5163,6 +6008,7 @@ mod tests {
             lease::release(
                 tx,
                 STORE_USER,
+                lease::DEFAULT_SUPERVISOR_ID,
                 "mach-b",
                 taken.fence,
                 now,
@@ -5322,5 +6168,218 @@ mod tests {
         );
         drop(events);
         task.abort();
+    }
+
+    /// A relay's bot registry answering scripted holder lookups.
+    struct ScriptedBots {
+        bots: bool,
+        holder: Mutex<Option<crate::remote::protocol::SupervisorBotHolder>>,
+        outcome: crate::remote::protocol::SupervisorBotOutcome,
+        reason_code: Option<String>,
+        /// Answer with another request id (a reply to a different call).
+        wrong_id: bool,
+        /// Omit the `bot` entry from an `Ok` ack.
+        missing_bot: bool,
+        /// Answer with another supervisor id in the `bot` entry.
+        bot_supervisor_id: Option<String>,
+        lookups: Mutex<Vec<String>>,
+        capability: watch::Sender<Option<bool>>,
+    }
+
+    impl ScriptedBots {
+        fn new(bots: bool) -> Self {
+            Self {
+                bots,
+                holder: Mutex::new(None),
+                outcome: crate::remote::protocol::SupervisorBotOutcome::Ok,
+                reason_code: None,
+                wrong_id: false,
+                missing_bot: false,
+                bot_supervisor_id: None,
+                lookups: Mutex::new(Vec::new()),
+                capability: watch::channel(Some(true)).0,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LeaseTransport for ScriptedBots {
+        fn subscribe_capability(&self) -> watch::Receiver<Option<bool>> {
+            self.capability.subscribe()
+        }
+
+        fn bots_capable(&self) -> bool {
+            self.bots
+        }
+
+        async fn call(
+            &self,
+            _request: SupervisorLeaseRequest,
+        ) -> Result<SupervisorLeaseAck, LeaseCallError> {
+            panic!("a holder lookup never sends a lease frame");
+        }
+
+        async fn bot_call(
+            &self,
+            request: crate::remote::protocol::SupervisorBotRequest,
+        ) -> Result<crate::remote::protocol::SupervisorBotAck, LeaseCallError> {
+            use crate::remote::protocol::{SupervisorBotEntry, SupervisorBotRequest};
+            if !self.bots {
+                return Err(LeaseCallError::Unsupported);
+            }
+            let SupervisorBotRequest::SupervisorHolderLookup(lookup) = request else {
+                panic!("only holder lookups are sent");
+            };
+            self.lookups.lock().push(lookup.supervisor_id.clone());
+            let bot = (!self.missing_bot).then(|| SupervisorBotEntry {
+                supervisor_id: self
+                    .bot_supervisor_id
+                    .clone()
+                    .unwrap_or(lookup.supervisor_id),
+                name: "Work".into(),
+                created_at: Some(1),
+                holder: self.holder.lock().clone(),
+                hosted_by: Vec::new(),
+            });
+            Ok(crate::remote::protocol::SupervisorBotAck {
+                request_id: if self.wrong_id {
+                    "someone-else".into()
+                } else {
+                    lookup.request_id
+                },
+                outcome: self.outcome,
+                bots: None,
+                bot,
+                reason_code: self.reason_code.clone(),
+                conflict: None,
+                claim_revision: None,
+            })
+        }
+    }
+
+    fn bot_holder(machine: &str) -> crate::remote::protocol::SupervisorBotHolder {
+        crate::remote::protocol::SupervisorBotHolder {
+            machine_id: machine.into(),
+            label: Some(format!("{machine} label")),
+            fence: 3,
+            expires_in_secs: 30,
+        }
+    }
+
+    /// A machine that does not host `work` finds its holder through the relay, keeps it until
+    /// the lease would run out, and asks again after the holder refused it as not hosted.
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_lookup_is_cached_until_a_not_hosted_refusal_or_its_lease_end() {
+        let work = SupervisorId::parse("work").unwrap();
+        let relay = ScriptedBots::new(true);
+        *relay.holder.lock() = Some(bot_holder("mach-b"));
+        let lookup = HolderLookup::new();
+        let first = lookup.holder(&relay, &work).await.unwrap().unwrap();
+        assert_eq!(first.machine_id, "mach-b");
+        assert_eq!(lookup.holder(&relay, &work).await.unwrap(), Some(first));
+        assert_eq!(relay.lookups.lock().len(), 1, "answered from the cache");
+
+        *relay.holder.lock() = Some(bot_holder("mach-c"));
+        assert!(!lookup.note_refusal(&work, "STALE_SUPERVISOR_FENCE"));
+        assert_eq!(relay.lookups.lock().len(), 1);
+        assert!(lookup.note_refusal(&work, "SUPERVISOR_NOT_HOSTED"));
+        let moved = lookup.holder(&relay, &work).await.unwrap().unwrap();
+        assert_eq!(moved.machine_id, "mach-c");
+        assert_eq!(relay.lookups.lock().len(), 2);
+
+        // Past the lease the relay named, the holder is asked for again.
+        tokio::time::advance(Duration::from_secs(31)).await;
+        *relay.holder.lock() = None;
+        assert_eq!(lookup.holder(&relay, &work).await.unwrap(), None);
+        assert_eq!(relay.lookups.lock().as_slice(), ["work", "work", "work"]);
+    }
+
+    /// A v1 relay cannot name the holder of another bot: `SUPERVISOR_RELAY_TOO_OLD`; for
+    /// `default` the lookup is simply empty (the v1 lease path still serves it).
+    #[tokio::test]
+    async fn a_holder_lookup_on_a_v1_relay_is_too_old_for_another_bot_only() {
+        let relay = ScriptedBots::new(false);
+        let lookup = HolderLookup::new();
+        let refused = lookup
+            .holder(&relay, &SupervisorId::parse("work").unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.code,
+            crate::daemon::supervisor_lease_role::SUPERVISOR_RELAY_TOO_OLD
+        );
+        assert_eq!(
+            lookup.holder(&relay, &SupervisorId::default()).await,
+            Ok(None)
+        );
+    }
+
+    /// malformed_input / misleading_success_output: a refusal carries the relay's code, and an
+    /// ack for another request id is never taken as this bot's holder.
+    #[tokio::test]
+    async fn a_refused_or_mismatched_holder_lookup_names_no_holder() {
+        let work = SupervisorId::parse("work").unwrap();
+        let mut relay = ScriptedBots::new(true);
+        relay.outcome = crate::remote::protocol::SupervisorBotOutcome::Refused;
+        relay.reason_code = Some("SUPERVISOR_UNKNOWN".into());
+        *relay.holder.lock() = Some(bot_holder("mach-b"));
+        let lookup = HolderLookup::new();
+        assert_eq!(
+            lookup.holder(&relay, &work).await.unwrap_err().code,
+            "SUPERVISOR_UNKNOWN"
+        );
+        relay.outcome = crate::remote::protocol::SupervisorBotOutcome::Ok;
+        relay.wrong_id = true;
+        assert_eq!(
+            lookup.holder(&relay, &work).await.unwrap_err().code,
+            SUPERVISOR_HOLDER_UNREACHABLE
+        );
+        relay.wrong_id = false;
+        assert_eq!(
+            lookup
+                .holder(&relay, &work)
+                .await
+                .unwrap()
+                .unwrap()
+                .machine_id,
+            "mach-b"
+        );
+        // An Ok ack without `bot` or naming another supervisor must fail unreachable,
+        // never read as "no holder", and drop any cached entry.
+        relay.missing_bot = true;
+        assert_eq!(
+            lookup.holder(&relay, &work).await,
+            Ok(Some(bot_holder("mach-b"))),
+            "still cached until expired or invalidated"
+        );
+        assert!(lookup.note_refusal(&work, "SUPERVISOR_NOT_HOSTED"));
+        assert_eq!(
+            lookup.holder(&relay, &work).await.unwrap_err().code,
+            SUPERVISOR_HOLDER_UNREACHABLE
+        );
+        relay.missing_bot = false;
+        relay.bot_supervisor_id = Some("other".into());
+        assert_eq!(
+            lookup.holder(&relay, &work).await.unwrap_err().code,
+            SUPERVISOR_HOLDER_UNREACHABLE
+        );
+        relay.bot_supervisor_id = None;
+        // `expires_in_secs == u64::MAX` must not panic on Instant arithmetic and skips caching.
+        let mut huge = bot_holder("mach-c");
+        huge.expires_in_secs = u64::MAX;
+        *relay.holder.lock() = Some(huge.clone());
+        assert_eq!(lookup.holder(&relay, &work).await, Ok(Some(huge)));
+        let calls_after_huge = relay.lookups.lock().len();
+        *relay.holder.lock() = Some(bot_holder("mach-d"));
+        assert_eq!(
+            lookup
+                .holder(&relay, &work)
+                .await
+                .unwrap()
+                .unwrap()
+                .machine_id,
+            "mach-d"
+        );
+        assert_eq!(relay.lookups.lock().len(), calls_after_huge + 1);
     }
 }

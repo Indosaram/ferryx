@@ -17,6 +17,7 @@ import {
   type BrowserSnapshotServerMessage,
   type ServerBrowserDriverRevoked,
 } from "./browserProtocol";
+import type { RemoteInput } from "./remoteInputQueue";
 
 export type RemoteDriverState =
   | "viewing"
@@ -87,6 +88,8 @@ export interface UseRemoteBrowserDriverResult {
     guards?: RemoteBrowserMutationGuards
   ) => Promise<unknown>;
   keypress: (key: string, guards?: RemoteBrowserMutationGuards) => Promise<unknown>;
+  /** Keyboard or wheel input for the page (hosts that list its command). */
+  input: (input: RemoteInput) => Promise<unknown>;
   wait: (params: { condition?: string; timeoutMs?: number }, guards?: RemoteBrowserMutationGuards) => Promise<unknown>;
   evalJs: (script: string, guards?: RemoteBrowserMutationGuards) => Promise<unknown>;
 }
@@ -626,6 +629,11 @@ export function useRemoteBrowserDriver({
     [dispatchCommand]
   );
 
+  const input = useCallback(
+    ({ command, ...params }: RemoteInput) => dispatchCommand(command, params),
+    [dispatchCommand]
+  );
+
   const wait = useCallback(
     (params: { condition?: string; timeoutMs?: number }, guards?: RemoteBrowserMutationGuards) =>
       dispatchCommand("wait", params as Record<string, unknown>, guards),
@@ -656,6 +664,7 @@ export function useRemoteBrowserDriver({
     click,
     fill,
     keypress,
+    input,
     wait,
     evalJs,
   };

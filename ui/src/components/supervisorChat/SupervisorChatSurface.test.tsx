@@ -3,8 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport, type FakeChatTransport } from "../../lib/supervisorChatFake";
-import type { ChatOp, HarnessView, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
+import type { ChatOp, HarnessView, MemorySync, MemorySyncHarness, MemorySyncIdentity, OutboxEntry, RuntimeStamp, SupervisorTurn, SyncedMemory } from "../../lib/supervisorChatTypes";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
+import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
+import { createApprovalShelfItem, createGoalContractShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
@@ -55,6 +57,29 @@ function memory(memoryId: string, content: string, editedByUser = false): Synced
     contentSha256: "",
     updatedAt: AT,
   };
+}
+
+function syncHarness(overrides: Partial<MemorySyncHarness> = {}): MemorySyncHarness {
+  return { harness: "mhc", enabled: true, error: null, identities: ["ferryx-1", "quiet-2"], identityErrors: {}, leftOut: {}, ...overrides };
+}
+
+function syncIdentity(overrides: Partial<MemorySyncIdentity> = {}): MemorySyncIdentity {
+  return { harness: "mhc", identityKey: "ferryx-1", memories: 4, conflicts: 0, pending: 0, refused: 0, withheld: 0, ...overrides };
+}
+
+function memorySync(status: Partial<MemorySync["status"]> = {}, agentMemory: readonly MemorySyncIdentity[] = []): MemorySync {
+  return {
+    status: { holderOutdated: null, storeError: null, holderOffline: false, holderUnsupported: [], harnesses: [syncHarness()], ...status },
+    agentMemory,
+  };
+}
+
+async function openMemoryWith(sync: MemorySync | undefined) {
+  const fake = createFakeChatTransport();
+  fake.state.memorySync = sync;
+  render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" />);
+  fireEvent.click(await screen.findByTestId("chat-memory-button"));
+  await screen.findByTestId(sync ? "memory-sync" : "memory-empty");
 }
 
 function outboxEntry(requestId: string, state: "queued" | "failed", lastError?: string): OutboxEntry {
@@ -383,6 +408,61 @@ describe("SupervisorChatSurface", () => {
     await waitFor(() => expect(screen.getAllByTestId("memory-row")).toHaveLength(2));
   });
 
+  it.each<[string, Partial<MemorySync["status"]>, MemorySyncIdentity[], string]>([
+    ["a too old harness", { harnesses: [syncHarness({ enabled: false, error: "MHC_TOO_OLD: mhc too old" })] }, [], "Update mhc to sync its memory."],
+    ["an empty identity list", { harnesses: [syncHarness({ enabled: false, error: "IDENTITIES_EMPTY: none" })] }, [], "mhc has memory here but lists none to sync."],
+    ["a missing harness", { harnesses: [syncHarness({ enabled: false, error: "NOT_INSTALLED: none" })] }, [], "mhc is not installed on this computer."],
+    ["any other failure", { harnesses: [syncHarness({ enabled: false, error: "MHC_FAILED: exited with 1" })] }, [], "mhc memory is not syncing."],
+    ["an offline holder", { holderOffline: true }, [], "Waiting: the supervisor's computer is offline."],
+    ["an outdated holder", { holderOutdated: "mach-holder" }, [], "Update Ferryx on the supervisor's computer to sync memory."],
+    ["a closed store", { storeError: { code: "STORAGE", message: "locked" } }, [], "Memory could not be opened on this computer, so it does not sync."],
+    ["a harness the holder lacks", { holderUnsupported: ["mhc"] }, [], "The supervisor's computer does not sync mhc memory yet."],
+    ["a harness this machine lacks", {}, [syncIdentity({ harness: "claude" })], "This computer does not sync claude memory."],
+  ])("names %s in the memory drawer", async (_name, status, identities, text) => {
+    await openMemoryWith(memorySync(status, identities));
+    expect(screen.getByTestId("memory-sync")).toHaveAttribute("open");
+    expect(screen.getAllByTestId("memory-sync-problem").map((problem) => problem.textContent)).toEqual([text]);
+  });
+
+  it("counts what each memory identity holds back", async () => {
+    await openMemoryWith(
+      memorySync({ harnesses: [syncHarness({ identityErrors: { broken: "UNREADABLE: why" }, leftOut: { "ferryx-1": 2 } })] }, [
+        syncIdentity({ conflicts: 1, refused: 3, withheld: 5, pending: 6 }),
+        syncIdentity({ identityKey: "quiet-2" }),
+      ]),
+    );
+    expect(screen.getByTestId("memory-sync")).toHaveAttribute("open");
+    const lines = screen.getAllByTestId("memory-sync-identity");
+    expect(lines.map((line) => line.dataset.identity)).toEqual(["mhc/ferryx-1", "mhc/quiet-2", "mhc/broken"]);
+    for (const part of ["1 conflict to resolve", "3 refused", "5 not shared here: memory stays with the supervisor it first synced with", "2 not shared", "6 arriving"]) {
+      expect(lines[0]).toHaveTextContent(part);
+    }
+    expect(lines[1]).toHaveTextContent("Synced");
+    expect(lines[2]).toHaveTextContent("Could not be synced");
+  });
+
+  it("says what waits for a project this computer does not have and what was not checked yet", async () => {
+    await openMemoryWith(memorySync({}, [syncIdentity({ identityKey: "elsewhere-3", pending: 6 })]));
+    expect(screen.getByTestId("memory-sync-identity")).toHaveTextContent("6 waiting: this computer has no memory of this project yet");
+    cleanup();
+    await openMemoryWith(memorySync({ harnesses: [syncHarness({ enabled: false })] }, [syncIdentity()]));
+    expect(screen.queryByTestId("memory-sync-problem")).toBeNull();
+    expect(screen.getByTestId("memory-sync-identity")).toHaveTextContent("Checking…");
+  });
+
+  it("does not call memory empty that could not be opened", async () => {
+    await openMemoryWith(memorySync({ storeError: { code: "STORAGE", message: "locked" } }));
+    expect(screen.queryByTestId("memory-empty")).toBeNull();
+  });
+
+  it("folds the memory sync state while nothing needs attention and hides it for an older daemon", async () => {
+    await openMemoryWith(memorySync({}, [syncIdentity()]));
+    expect(screen.getByTestId("memory-sync")).not.toHaveAttribute("open");
+    cleanup();
+    await openMemoryWith(undefined);
+    expect(screen.queryByTestId("memory-sync")).toBeNull();
+  });
+
   it("keeps the draft and shows the refusal when a memory looks like a secret", async () => {
     const fake = createFakeChatTransport();
     fake.failNext("putMemory", { code: "INVALID_REQUEST", message: "memory content looks like a secret/credential and was refused" });
@@ -457,5 +537,158 @@ describe("SupervisorChatSurface", () => {
     const list = await screen.findByTestId("chat-thread-list-panel");
     fireEvent.click(within(list).getByTestId("chat-memory-button"));
     expect(await screen.findByTestId("synced-memory-drawer")).toHaveAttribute("data-variant", "mobile");
+  });
+
+  it("reads everything again once the holder is back", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    let away = true;
+    const run: FakeChatTransport["run"] = async (op) =>
+      away
+        ? { ok: false, error: { code: "OFFLINE", message: "Could not reach the supervisor.", status: null, holderMachineId: null, holderLabel: null } }
+        : fake.run(op);
+    const client = createSupervisorChatClient({ ...fake, run });
+    const { rerender } = render(<SupervisorChatSurface client={client} variant="mobile" holderUnavailableReason="Studio is unreachable." />);
+    await screen.findByTestId("chat-threads-error");
+
+    away = false;
+    rerender(<SupervisorChatSurface client={client} variant="mobile" holderUnavailableReason={null} />);
+    expect(await screen.findByTestId("chat-back-to-threads")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-threads-error")).toBeNull();
+    expect(screen.queryByTestId("chat-harness-error")).toBeNull();
+  });
+
+  it("renders on the shared chat workspace with matching density and t3code theme hooks", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.turns.push(
+      turn({ turnId: "turn-u1", threadId: "thr-a", role: "user", content: "status?" }),
+      turn({ turnId: "turn-a1", threadId: "thr-a", role: "assistant", content: "All **green**." }),
+    );
+    const { container } = render(
+      <SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />,
+    );
+
+    await screen.findByText("status?");
+    expect(screen.getByTestId("mobile-chat-workspace")).toHaveAttribute("data-chat-density", "desktop");
+    expect(screen.getByTestId("mobile-chat-composer")).toBeInTheDocument();
+    expect(assertChatThemeHooks(container)).toEqual([]);
+  });
+
+  it("morphs the primary composer slot between live voice action and send", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        threadId="thr-a"
+        composerActions={<button type="button" data-testid="live-voice-btn">Live</button>}
+      />,
+    );
+    await screen.findByTestId("chat-turns-empty");
+
+    expect(screen.getByTestId("live-voice-btn")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-send")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "hello" } });
+    expect(screen.queryByTestId("live-voice-btn")).toBeNull();
+    expect(screen.getByTestId("chat-send")).toBeEnabled();
+  });
+
+  it("renders multi-bot roster with split badges and switches active bot", async () => {
+    const fake = createFakeChatTransport();
+    const onSelectBot = vi.fn();
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        bots={[
+          { supervisorId: "default", name: "Primary", hostLabel: "Studio", runningCount: 2, waitingCount: 1 },
+          { supervisorId: "work", name: "Work", hostLabel: "Laptop", runningCount: 0, waitingCount: 3 },
+        ]}
+        activeBotId="default"
+        onSelectBot={onSelectBot}
+      />,
+    );
+
+    const rail = await screen.findByTestId("bot-roster-rail");
+    const items = within(rail).getAllByTestId("bot-roster-item");
+    expect(items[0]).toHaveTextContent("2 running");
+    expect(items[0]).toHaveTextContent("1 waiting");
+    expect(items[1]).toHaveTextContent("3 waiting");
+
+    fireEvent.click(items[1]!);
+    expect(onSelectBot).toHaveBeenCalledWith("work");
+  });
+
+  it("pins Goal Contract and approval shelf above composer outside scrollable feed and guards composer digits", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    const onGoal = vi.fn();
+    const onApproval = vi.fn();
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        threadId="thr-a"
+        decisionItems={[
+          createGoalContractShelfItem("gc-1", "Approve contract", { summary: "Ship T5", onAction: onGoal }),
+          createApprovalShelfItem("ap-1", "Allow push?", { onAction: onApproval }),
+        ]}
+      />,
+    );
+
+    const dock = await screen.findByTestId("decision-shelf");
+    const feed = screen.getByTestId("chat-feed");
+    expect(feed.contains(dock)).toBe(false);
+    expect(screen.getByTestId("decision-goal-contract-card")).toBeInTheDocument();
+
+    // Typing digits in the composer must NOT trigger decision shortcuts.
+    const composer = screen.getByTestId("chat-composer-input");
+    fireEvent.keyDown(composer, { key: "1" });
+    expect(onGoal).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("decision-goal-approve"));
+    expect(onGoal).toHaveBeenCalledWith("approve");
+  });
+
+  it("shows CHAT_OUTBOX_FULL banner with count/200 and discards oldest/failed entry in one tap", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.outbox = [
+      { ...outboxEntry("req-old-q", "queued"), createdAt: "2026-12-16T00:00:00Z" },
+      { ...outboxEntry("req-old-f", "failed", "boom"), createdAt: "2026-12-16T00:05:00Z" },
+    ];
+    fake.failNext("sendTurn", { code: "CHAT_OUTBOX_FULL", message: "outbox full" });
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-queued-turn");
+
+    typeAndSend("overflow message");
+
+    const banner = await screen.findByTestId("chat-outbox-full-banner");
+    expect(banner).toHaveTextContent("2 / 200");
+    fireEvent.click(screen.getByTestId("chat-outbox-discard-oldest"));
+
+    await waitFor(() => expect(fake.calls).toContainEqual({ op: "outboxDiscard", requestId: "req-old-f" }));
+  });
+
+  it("explains 0 threads + holder unreachable while keeping synced memory accessible", async () => {
+    const fake = createFakeChatTransport();
+    fake.state.memories = [memory("mem-1", "Keep memory usable")];
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        holderUnavailableReason="Studio is unreachable."
+      />,
+    );
+
+    expect(await screen.findByTestId("chat-empty-holder-unreachable")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-new-thread")).toBeDisabled();
+    expect(screen.getByTestId("chat-no-thread-unreachable")).toHaveTextContent("holder unreachable");
+
+    fireEvent.click(screen.getByTestId("chat-empty-open-memory"));
+    expect(await screen.findByTestId("memory-row")).toHaveTextContent("Keep memory usable");
   });
 });

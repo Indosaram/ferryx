@@ -19,8 +19,8 @@
 // same `browserId` into a Space's Today list, so the page keeps its state and the coordinator
 // hands the native surface over without a reload.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
-import { Check, ChevronDown, ChevronUp, Globe, Link, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { ArrowUpRight, Check, ChevronDown, ChevronUp, Globe, Link, X } from "lucide-react";
 
 import {
   browserStore,
@@ -29,10 +29,20 @@ import {
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
-import { focusAppWebview, focusBrowser, navigateBrowser, onBrowserShortcutRequested, reloadBrowser } from "../../../lib/browserTauri";
+import {
+  focusAppWebview,
+  focusBrowser,
+  navigateBrowser,
+  onBrowserShortcutRequested,
+  reloadBrowser,
+  type BrowserReloadOptions,
+} from "../../../lib/browserTauri";
 import { normalizeBrowserAddress, type BrowserSettingsState, loadBrowserSettings } from "../../../lib/browserSettings";
+import { notifyNativeSurfaceOcclusionChanged } from "../../../lib/nativeTerminalVisibility";
 import {
   MINI_PANE_VIEWPORT_MARGIN,
+  MIN_MINI_PANE_HEIGHT,
+  MIN_MINI_PANE_WIDTH,
   clampMiniPaneGeometry,
   isDockedGeometry,
   loadMahoMiniPaneGeometry,
@@ -51,6 +61,52 @@ import "./maho.css";
 /** Gap the docked card keeps below the window's titlebar/toolbar row. */
 const DOCKED_TOP_INSET = 64;
 
+const TERMINAL_OR_FIND_SELECTOR =
+  '[data-testid="browser-find-bar"], [data-testid="native-terminal-pane"], .terminal-host, .xterm';
+const ESCAPE_PASSTHROUGH_SELECTOR = [
+  TERMINAL_OR_FIND_SELECTOR,
+  '[role="menu"]',
+  '[role="listbox"]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[data-maho-command-bar="true"]',
+  '[data-maho-tab-switcher="true"]',
+  '[data-radix-popper-content-wrapper]',
+].join(", ");
+const HIGHER_OVERLAY_SELECTOR = [
+  '[data-maho-command-bar="true"]',
+  '[data-maho-tab-switcher="true"]',
+  '[role="menu"]',
+  '[role="listbox"]',
+  '[data-radix-popper-content-wrapper]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+].join(", ");
+
+function isMiniEscapeIgnored(event: KeyboardEvent, composing: boolean): boolean {
+  if (event.defaultPrevented) return true;
+  if (composing || event.isComposing || event.keyCode === 229) return true;
+  const target = event.target instanceof Element ? event.target : null;
+  if (target && target.closest(ESCAPE_PASSTHROUGH_SELECTOR) !== null) return true;
+  const active = typeof document !== "undefined" && document.activeElement instanceof Element
+    ? document.activeElement
+    : null;
+  if (active && active.closest(TERMINAL_OR_FIND_SELECTOR) !== null) return true;
+  if (typeof document !== "undefined") {
+    for (const overlay of document.querySelectorAll(HIGHER_OVERLAY_SELECTOR)) {
+      if (overlay.closest('[aria-hidden="true"], [hidden]') !== null) continue;
+      if (
+        overlay.matches('[role="dialog"], [role="alertdialog"]') &&
+        overlay.closest('[data-native-terminal-yield="off"]') !== null
+      ) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 export type MahoMiniPaneProps = {
   store?: BrowserStore;
   /** The app's resolved light/dark scheme; the card's Space palette follows it. */
@@ -65,7 +121,7 @@ export type MahoMiniPaneProps = {
   onDestroyMiniSession: (browserId: string) => void;
   /** Overridable navigation, so tests and hosts can observe it without a backend. */
   onNavigate?: (browserId: string, url: string) => void;
-  onReload?: (browserId: string) => void;
+  onReload?: (browserId: string, options?: BrowserReloadOptions) => void;
   /** Overridable clipboard, for hosts that own one and for tests. */
   onCopyUrl?: (url: string) => void;
   /** Overridable focus forwarding, for hosts that own the native surface and for tests. */
@@ -77,6 +133,8 @@ export type MahoMiniPaneProps = {
   /** A page-focused Cmd/Ctrl+L on this mini focuses its Address field. Only the host outside
    * Browser mode sets it: Browser mode routes that chord to the Command Bar itself. */
   answersAddressShortcut?: boolean;
+  /** Horizontal pixels reserved on the right edge (e.g. an open page-agent panel). */
+  rightOffset?: number;
 };
 
 function miniTabFor(tab: BrowserStoreTab): BrowserTab {
@@ -110,6 +168,7 @@ export function MahoMiniPane({
   initialGeometry,
   onClose,
   answersAddressShortcut = false,
+  rightOffset = 0,
 }: MahoMiniPaneProps) {
   const state = useBrowserStore((snapshot) => snapshot, store);
   const miniBrowserId = state.miniBrowserId;
@@ -126,9 +185,11 @@ export function MahoMiniPane({
   const [geometry, setGeometry] = useState<MahoMiniPaneGeometry>(() => (
     initialGeometry ?? loadMahoMiniPaneGeometry(undefined, viewportSize())
   ));
+  const [viewport, setViewport] = useState<{ width: number; height: number } | null>(() => viewportSize());
   const geometryRef = useRef(geometry);
   geometryRef.current = geometry;
   const dragRef = useRef<null | { kind: "move" | "resize"; startX: number; startY: number; base: MahoMiniPaneGeometry }>(null);
+  const addressComposingRef = useRef(false);
   const settingsRef = useRef<BrowserSettingsState>(loadBrowserSettings());
   settingsRef.current = loadBrowserSettings();
 
@@ -149,20 +210,55 @@ export function MahoMiniPane({
   const shortcutLabel = isMacShortcutPlatform() ? "⌘O" : "Ctrl+O";
 
   useEffect(() => {
+    addressComposingRef.current = false;
     setDraftUrl(miniUrl && miniUrl !== "about:blank" ? shortHost(miniUrl, displayHost(miniUrl)) : "");
     setCopied(false);
     setCompact(false);
   }, [miniBrowserId, miniUrl]);
 
+  useLayoutEffect(() => {
+    notifyNativeSurfaceOcclusionChanged();
+  }, [visible, compact, geometry.x, geometry.y, geometry.width, geometry.height, miniBrowserId]);
+
+  const insetRight = Math.max(0, Math.round(rightOffset));
+  const rightMargin = MINI_PANE_VIEWPORT_MARGIN + insetRight;
+  const spaceLeftOfPanel = viewport ? viewport.width - insetRight - MINI_PANE_VIEWPORT_MARGIN * 2 : null;
+  const narrowOverlapFallback = insetRight > 0 && spaceLeftOfPanel !== null && spaceLeftOfPanel < MIN_MINI_PANE_WIDTH;
+  const usableViewport = viewport && insetRight > 0 && !narrowOverlapFallback
+    ? { width: viewport.width - insetRight, height: viewport.height }
+    : viewport;
+  const docked = isDockedGeometry(geometry);
+  const maxAvailableWidth = usableViewport
+    ? Math.max(MIN_MINI_PANE_WIDTH, usableViewport.width - MINI_PANE_VIEWPORT_MARGIN * 2)
+    : geometry.width;
+  const renderedWidth = narrowOverlapFallback && viewport
+    ? Math.min(geometry.width, Math.max(200, viewport.width - MINI_PANE_VIEWPORT_MARGIN * 2))
+    : Math.min(geometry.width, maxAvailableWidth);
+  const renderedHeight = viewport
+    ? Math.min(geometry.height, Math.max(MIN_MINI_PANE_HEIGHT, viewport.height - MINI_PANE_VIEWPORT_MARGIN * 2))
+    : geometry.height;
+  const clampedDragged = docked
+    ? null
+    : clampMiniPaneGeometry(
+      { ...geometry, width: renderedWidth, height: renderedHeight },
+      usableViewport,
+    );
+
   // Window resizes can strand a dragged card off-screen; re-clamp and re-persist.
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onResize = () => {
-      setGeometry((current) => clampMiniPaneGeometry(current, viewportSize()));
+      const nextViewport = viewportSize();
+      setViewport(nextViewport);
+      if (!nextViewport) return;
+      const clampTarget = insetRight > 0 && nextViewport.width - insetRight - MINI_PANE_VIEWPORT_MARGIN * 2 >= MIN_MINI_PANE_WIDTH
+        ? { width: nextViewport.width - insetRight, height: nextViewport.height }
+        : nextViewport;
+      setGeometry((current) => clampMiniPaneGeometry(current, clampTarget));
     };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
-  }, []);
+  }, [insetRight]);
 
   const beginDrag = useCallback((kind: "move" | "resize", event: ReactPointerEvent<HTMLElement>) => {
     // A drag that starts on a control is that control's, not the card's.
@@ -170,8 +266,16 @@ export function MahoMiniPane({
       return;
     }
     event.preventDefault();
-    dragRef.current = { kind, startX: event.clientX, startY: event.clientY, base: geometryRef.current };
-    let latest = geometryRef.current;
+    const current = geometryRef.current;
+    const vp = viewportSize();
+    const dragViewport = vp && insetRight > 0 && vp.width - insetRight - MINI_PANE_VIEWPORT_MARGIN * 2 >= MIN_MINI_PANE_WIDTH
+      ? { width: vp.width - insetRight, height: vp.height }
+      : vp;
+    const clampedBase = isDockedGeometry(current)
+      ? current
+      : clampMiniPaneGeometry(current, dragViewport);
+    dragRef.current = { kind, startX: event.clientX, startY: event.clientY, base: clampedBase };
+    let latest = clampedBase;
     const onMove = (moveEvent: PointerEvent) => {
       const drag = dragRef.current;
       if (!drag) return;
@@ -180,7 +284,11 @@ export function MahoMiniPane({
       const next = drag.kind === "move"
         ? { ...drag.base, x: drag.base.x + dx, y: drag.base.y + dy }
         : { ...drag.base, width: drag.base.width + dx, height: drag.base.height + dy };
-      latest = clampMiniPaneGeometry(next, viewportSize());
+      const moveViewport = viewportSize();
+      const moveClampTarget = moveViewport && insetRight > 0 && moveViewport.width - insetRight - MINI_PANE_VIEWPORT_MARGIN * 2 >= MIN_MINI_PANE_WIDTH
+        ? { width: moveViewport.width - insetRight, height: moveViewport.height }
+        : moveViewport;
+      latest = clampMiniPaneGeometry(next, moveClampTarget);
       setGeometry(latest);
     };
     const onUp = () => {
@@ -195,7 +303,7 @@ export function MahoMiniPane({
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
-  }, []);
+  }, [insetRight]);
 
   /** Hands keyboard focus to the native page so typing lands in the previewed site. */
   const focusPage = useCallback(() => {
@@ -251,8 +359,12 @@ export function MahoMiniPane({
 
   useEffect(() => {
     if (!visible || !miniBrowserId) return;
+    // Escape while the mini's native page holds OS focus goes straight to that page (closing
+    // in-page dialogs/fullscreen) and intentionally never reaches this app-webview listener.
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape") {
+        if (isMiniEscapeIgnored(event, addressComposingRef.current)) return;
         event.preventDefault();
         close();
         return;
@@ -310,12 +422,12 @@ export function MahoMiniPane({
   );
 
   const reload = useCallback(
-    (browserId: string) => {
+    (browserId: string, options?: BrowserReloadOptions) => {
       if (onReload) {
-        onReload(browserId);
+        onReload(browserId, options);
         return;
       }
-      void reloadBrowser(browserId).catch(reportMahoActionFailure("Reload"));
+      void reloadBrowser(browserId, options).catch(reportMahoActionFailure("Reload"));
     },
     [onReload],
   );
@@ -344,17 +456,20 @@ export function MahoMiniPane({
   // dock offsets are inline (not CSS) so the card's place is readable from the DOM, which is what
   // the card's own tests and the floating-overlay host both rely on. Physical `right`/`left` are
   // used because the app draws no RTL surface, and they are the properties every engine renders.
-  const docked = isDockedGeometry(geometry);
   const cardStyle: CSSProperties = {
     ...(paletteStyle as unknown as CSSProperties),
     position: "fixed",
-    width: `${geometry.width}px`,
-    height: `${geometry.height}px`,
-    maxWidth: `calc(100vw - ${MINI_PANE_VIEWPORT_MARGIN * 2}px)`,
+    width: `${renderedWidth}px`,
+    height: compact ? "auto" : `${renderedHeight}px`,
+    maxWidth: narrowOverlapFallback
+      ? `calc(100vw - ${MINI_PANE_VIEWPORT_MARGIN * 2}px)`
+      : `calc(100vw - ${MINI_PANE_VIEWPORT_MARGIN * 2 + insetRight}px)`,
     maxHeight: `calc(100vh - ${MINI_PANE_VIEWPORT_MARGIN * 2}px)`,
-    ...(docked
-      ? { right: `${MINI_PANE_VIEWPORT_MARGIN}px`, top: `${DOCKED_TOP_INSET}px` }
-      : { left: `${geometry.x}px`, top: `${geometry.y}px` }),
+    ...(narrowOverlapFallback
+      ? { left: `${MINI_PANE_VIEWPORT_MARGIN}px`, bottom: `${MINI_PANE_VIEWPORT_MARGIN}px` }
+      : docked
+        ? { right: `${rightMargin}px`, top: `${DOCKED_TOP_INSET}px` }
+        : { left: `${clampedDragged!.x}px`, top: `${clampedDragged!.y}px` }),
   };
 
   return (
@@ -366,12 +481,14 @@ export function MahoMiniPane({
       data-docked={docked ? "true" : "false"}
       data-visible={visible ? "true" : "false"}
       data-compact={compact ? "true" : "false"}
+      data-native-browser-occlusion="rect"
       aria-label="Maho Mini"
       aria-hidden={visible ? undefined : true}
       style={cardStyle}
     >
-      {/* One row, Maho Mini's own order: `[Space chip | centered host | copy] [Open in <Space>
-          ⌘O | Space selector] [x]`. The row is the card's drag handle. */}
+      {/* One row, Maho Mini's own order: `[Space chip | centered host | copy] [Open in <Space> |
+          Space selector] [x]`. The row is the card's drag handle. The host comes first: a narrow
+          card collapses the chip and the button (maho.css) before it truncates the address. */}
       <div
         className="maho-mini-bar"
         role="toolbar"
@@ -386,7 +503,7 @@ export function MahoMiniPane({
           title={`Space: ${chosenSpace?.name ?? ""}`}
         >
           <Globe className="size-3.5 shrink-0" style={{ color: chosenSpace?.color }} aria-hidden="true" />
-          <span className="truncate">{chosenSpace?.name ?? "Space"}</span>
+          <span className="maho-mini-space-name truncate">{chosenSpace?.name ?? "Space"}</span>
         </span>
         <input
           ref={addressRef}
@@ -397,7 +514,17 @@ export function MahoMiniPane({
           placeholder="Search or enter address"
           title={host}
           onChange={(event) => setDraftUrl(event.target.value)}
+          onCompositionStart={() => {
+            addressComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            addressComposingRef.current = false;
+          }}
+          onBlur={() => {
+            addressComposingRef.current = false;
+          }}
           onKeyDown={(event) => {
+            if (addressComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key !== "Enter") return;
             event.preventDefault();
             navigateTo(miniTab.browserId, draftUrl);
@@ -419,10 +546,11 @@ export function MahoMiniPane({
           className="maho-mini-promote"
           aria-label={`Open in ${chosenSpace?.name ?? "Space"}`}
           title={`Open in ${chosenSpace?.name ?? "Space"} (${shortcutLabel})`}
+          aria-keyshortcuts={isMacShortcutPlatform() ? "Meta+O" : "Control+O"}
           onClick={promote}
         >
-          <span className="max-w-28 truncate">Open in {chosenSpace?.name ?? "Space"}</span>
-          <kbd>{shortcutLabel}</kbd>
+          <span className="maho-mini-promote-label max-w-28 truncate">Open in {chosenSpace?.name ?? "Space"}</span>
+          <ArrowUpRight className="maho-mini-promote-icon size-3.5 shrink-0" aria-hidden="true" />
         </button>
         <label className="maho-mini-choose">
         <ChevronDown aria-hidden="true" />
@@ -467,7 +595,7 @@ export function MahoMiniPane({
             visible
             chromeMode="maho-minimal"
             onNavigate={(url) => navigateTo(miniTab.browserId, url)}
-            onReload={() => reload(miniTab.browserId)}
+            onReload={(options) => reload(miniTab.browserId, options)}
           />
         ) : null}
       </div>

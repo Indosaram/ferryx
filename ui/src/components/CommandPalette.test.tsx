@@ -1,8 +1,11 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import { GitBranch, TerminalSquare } from "lucide-react";
 import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
 import { clearThemeDraftPreview, getThemeDraftPreview, loadAppearanceSettings, saveAppearanceSettings, setThemeDraftPreview, useAppearanceSettings } from "../lib/appearanceSettings";
+import type { PaletteItem } from "../lib/commandPalette/types";
 import { executePaletteOpenInSplit, planPaletteOpenInSplit } from "../lib/paletteSplit";
 import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
 import type { PaneNode } from "../state/paneTree";
@@ -10,10 +13,14 @@ import type { ThemeDocumentV1 } from "../lib/themeDocument";
 import type { TerminalTab, Worktree } from "../lib/types";
 import { CommandPalette } from "./CommandPalette";
 
-const browserFocus = vi.hoisted(() => ({ focusAppWebview: vi.fn(async () => undefined) }));
+const browserFocus = vi.hoisted(() => ({
+  focusAppWebview: vi.fn(async () => undefined),
+  focusBrowser: vi.fn(async () => undefined),
+}));
 vi.mock("../lib/browserTauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/browserTauri")>()),
   focusAppWebview: browserFocus.focusAppWebview,
+  focusBrowser: browserFocus.focusBrowser,
 }));
 
 const worktrees: Worktree[] = [
@@ -438,5 +445,200 @@ describe("CommandPalette", () => {
     expect(footer).toHaveTextContent("↵Apply");
     expect(footer).toHaveTextContent("EscBack");
     expect(footer).not.toHaveTextContent("Split");
+  });
+
+  it("gates Split right with browser behind advanced features", () => {
+    setAdvancedFeaturesFallbackForTests(false);
+    const { rerender } = render(
+      <CommandPalette
+        open
+        worktrees={worktrees}
+        tabs={tabs}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSplitWithBrowser={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("Split right with browser")).toBeNull();
+
+    setAdvancedFeaturesFallbackForTests(true);
+    rerender(
+      <CommandPalette
+        open
+        worktrees={worktrees}
+        tabs={tabs}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSplitWithBrowser={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Split right with browser")).toBeInTheDocument();
+  });
+
+  it("drills into item sub-actions via ArrowRight or Mod+., filters them, and pops back on Backspace/Escape", () => {
+    const onDelete = vi.fn();
+    const onRename = vi.fn();
+    const onClose = vi.fn();
+    const richItems: PaletteItem[] = [
+      {
+        id: "wt:1",
+        kind: "worktree",
+        section: "Worktrees",
+        title: "alpha",
+        icon: GitBranch,
+        run: vi.fn(),
+        subActions: [
+          { id: "delete", title: "Delete worktree", destructive: true, run: onDelete },
+          {
+            id: "rename",
+            title: "Rename item…",
+            prompt: {
+              title: "Rename item",
+              placeholder: "New name",
+              initialValue: "alpha",
+              submitLabel: "Save",
+              onSubmit: onRename,
+            },
+          },
+        ],
+      },
+    ];
+
+    render(
+      <CommandPalette
+        open
+        worktrees={[]}
+        tabs={[]}
+        items={richItems}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    const input = screen.getByRole("combobox", { name: "Search commands" }) as HTMLInputElement;
+    fireEvent.keyDown(input, { key: "ArrowRight" });
+    expect(screen.getByRole("region", { name: "Actions for alpha" })).toBeInTheDocument();
+
+    const actionInput = screen.getByRole("combobox", { name: "Search actions for alpha" });
+    fireEvent.keyDown(actionInput, { key: "Backspace" });
+    expect(screen.getByRole("region", { name: "Worktrees" })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search commands" }), {
+      key: ".",
+      metaKey: isMacShortcutPlatform(),
+      ctrlKey: !isMacShortcutPlatform(),
+    });
+    const nextActionInput = screen.getByRole("combobox", { name: "Search actions for alpha" });
+    fireEvent.change(nextActionInput, { target: { value: "rename" } });
+    fireEvent.keyDown(nextActionInput, { key: "Enter" });
+
+    const promptInput = screen.getByRole("textbox", { name: "Rename item" });
+    expect(promptInput).toHaveValue("alpha");
+    fireEvent.change(promptInput, { target: { value: "beta" } });
+    fireEvent.keyDown(promptInput, { key: "Enter" });
+    expect(onRename).toHaveBeenCalledWith("beta");
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it("supports Alt+J/Alt+K, PageDown/PageUp, and guards Enter during IME composition (keyCode 229)", () => {
+    const onRunFirst = vi.fn();
+    const onRunLast = vi.fn();
+    const richItems: PaletteItem[] = Array.from({ length: 10 }, (_, idx) => ({
+      id: `item:${idx}`,
+      kind: "tab" as const,
+      section: "Sessions / Tabs",
+      title: `Session ${idx}`,
+      icon: TerminalSquare,
+      run: idx === 0 ? onRunFirst : idx === 9 ? onRunLast : vi.fn(),
+    }));
+
+    render(
+      <CommandPalette
+        open
+        worktrees={[]}
+        tabs={[]}
+        items={richItems}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole("combobox", { name: "Search commands" });
+    const activeText = () => document.getElementById(input.getAttribute("aria-activedescendant") ?? "")?.textContent;
+
+    expect(activeText()).toContain("Session 0");
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    expect(onRunFirst).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: "j", code: "KeyJ", altKey: true });
+    expect(activeText()).toContain("Session 1");
+    fireEvent.keyDown(input, { key: "k", code: "KeyK", altKey: true });
+    expect(activeText()).toContain("Session 0");
+
+    fireEvent.keyDown(input, { key: "PageDown" });
+    expect(activeText()).toContain("Session 8");
+    fireEvent.keyDown(input, { key: "PageDown" });
+    expect(activeText()).toContain("Session 9");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onRunLast).toHaveBeenCalledOnce();
+  });
+
+  it("restores focusBrowser only when dismissed without committing an action", () => {
+    browserFocus.focusAppWebview.mockClear();
+    browserFocus.focusBrowser.mockClear();
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    try {
+      const { rerender } = render(
+        <CommandPalette
+          open
+          worktrees={worktrees}
+          tabs={tabs}
+          activeBrowserId="browser-42"
+          onSelectWorktree={vi.fn()}
+          onSelectTab={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(browserFocus.focusAppWebview).toHaveBeenCalled();
+
+      rerender(
+        <CommandPalette
+          open={false}
+          worktrees={worktrees}
+          tabs={tabs}
+          activeBrowserId="browser-42"
+          onSelectWorktree={vi.fn()}
+          onSelectTab={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      expect(browserFocus.focusBrowser).toHaveBeenCalledWith("browser-42");
+
+      browserFocus.focusBrowser.mockClear();
+      const onSelectWorktree = vi.fn();
+      const view = render(
+        <CommandPalette
+          open
+          worktrees={worktrees}
+          tabs={tabs}
+          activeBrowserId="browser-42"
+          onSelectWorktree={onSelectWorktree}
+          onSelectTab={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "Search commands" }), { key: "Enter" });
+      expect(onSelectWorktree).toHaveBeenCalledOnce();
+      view.unmount();
+      expect(browserFocus.focusBrowser).not.toHaveBeenCalled();
+    } finally {
+      hasFocusSpy.mockRestore();
+    }
   });
 });

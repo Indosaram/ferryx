@@ -132,10 +132,11 @@ impl PairedLanes {
         host: &str,
         request: AgentControlOp,
     ) -> Result<Value, HostRefusal> {
-        let (supervisor_fence, supervisor_account) = crate::agent_control::fence::wire(
-            crate::agent_control::fence::stamp_for(&request)
-                .map_err(|fence| refusal(fence.code(), fence.message()))?,
-        );
+        let (supervisor_fence, supervisor_account, supervisor_id) =
+            crate::agent_control::fence::wire(
+                crate::agent_control::fence::stamp_for(&request)
+                    .map_err(|fence| refusal(fence.code(), fence.message()))?,
+            );
         let response = self
             .0
             .client
@@ -144,6 +145,7 @@ impl PairedLanes {
                 host_id: Some(host.to_owned()),
                 supervisor_fence,
                 supervisor_account,
+                supervisor_id,
             })
             .await
             .map_err(|error| refusal("AGENT_CONTROL_FAILED", error.to_string()))?;

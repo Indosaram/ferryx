@@ -7,11 +7,6 @@
 //! An owner-stopped hub (`hub_stopped=1`) runs no cron.
 use super::*;
 
-/// The scheduler and cron sockets of the open hub: restarted on the new pool when a promotion
-/// swaps an imported database in, aborted when the hub parks, retired at a handover commit.
-pub(super) static CRON_TASKS: ferryx_hub::lifecycle::TaskRegistry =
-    ferryx_hub::lifecycle::TaskRegistry::new();
-
 /// Concurrency of one scheduler: fast `no_agent` jobs and long-running or agent-backed ones.
 pub(super) struct CronLanes {
     fast: Arc<tokio::sync::Semaphore>,

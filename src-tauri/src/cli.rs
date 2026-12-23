@@ -19,12 +19,19 @@ pub mod direct;
 pub mod direct_trust;
 pub mod join_link;
 pub mod run_window;
+pub mod supervisor_bots;
 pub mod supervisor_dispatch;
 pub mod supervisor_engine;
 pub mod supervisor_goal;
 pub mod supervisor_request;
 pub mod theme;
 pub mod why;
+
+pub const MCP_SUBCOMMAND: &str = "mcp";
+
+pub fn run_mcp_cli(args: &[String]) -> i32 {
+    crate::mcp::stdio::run_mcp_stdio_cli(args)
+}
 
 pub use billing::AccountCliError;
 pub use direct_trust::{
@@ -6930,6 +6937,27 @@ where
     LaunchMode::Gui
 }
 
+/// CLI flag that launches Ferryx in isolated demo preview mode.
+pub const DEMO_FLAG: &str = "--demo";
+
+/// Whether `args` (the full command line) is an explicit isolated demo launch (`ferryx --demo`).
+///
+/// macOS may still append a `-psn_<id>` process serial number when Launch Services starts the
+/// bundle. Any other extra flag is rejected so `ferryx --demo --bogus` still exits with
+/// `UNKNOWN_COMMAND`.
+pub fn is_demo_launch<T: AsRef<str>>(args: &[T]) -> bool {
+    let mut saw_demo = false;
+    for arg in args.iter().skip(1) {
+        let value = arg.as_ref();
+        if value == DEMO_FLAG {
+            saw_demo = true;
+        } else if !value.starts_with("-psn_") {
+            return false;
+        }
+    }
+    saw_demo
+}
+
 /// Whether `args` (the full command line) is a plain app launch rather than a command.
 ///
 /// Only the bare executable opens the window. macOS may still append a `-psn_<id>` process serial
@@ -7214,6 +7242,9 @@ pub fn run_daemon_headless(
     // Before any thread exists: keeps NOTIFY_SOCKET away from every PTY child.
     #[cfg(unix)]
     crate::daemon::supervisor_linux::capture_notify_socket();
+    // The bot the shell that started this daemon worked with is not the choice of every pane and
+    // hub child: without it their commands use the hosted bot.
+    std::env::remove_var(supervisor_bots::BOT_ENV);
     #[cfg(target_os = "linux")]
     let supervisor_unavailable = crate::daemon::supervisor_linux::availability().clone();
     let rt = daemon_runtime()?;
@@ -9143,6 +9174,19 @@ mod tests {
         assert!(!is_bare_gui_launch(&["ferryx", "--version"]));
         assert!(!is_bare_gui_launch(&["ferryx", "--help"]));
         assert!(!is_bare_gui_launch(&["ferryx", "-psn_0_1", "agents"]));
+        assert!(!is_bare_gui_launch(&["ferryx", "--demo"]));
+    }
+
+    #[test]
+    fn demo_launch_flag_is_recognized_only_without_unknown_args() {
+        assert!(is_demo_launch(&["ferryx", "--demo"]));
+        assert!(is_demo_launch(&["ferryx", "-psn_0_12345", "--demo"]));
+        assert!(is_demo_launch(&["ferryx", "--demo", "-psn_0_9"]));
+        assert!(!is_demo_launch(&["ferryx"]));
+        assert!(!is_demo_launch(&["ferryx", "-psn_0_12345"]));
+        assert!(!is_demo_launch(&["ferryx", "--bogus"]));
+        assert!(!is_demo_launch(&["ferryx", "--demo", "--bogus"]));
+        assert!(!is_demo_launch(&["ferryx", "agents", "--demo"]));
     }
 
     #[test]

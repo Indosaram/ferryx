@@ -35,7 +35,7 @@ function spawned(overrides: Partial<AgentSpawnedEvent> = {}): AgentSpawnedEvent 
   };
 }
 
-const identity = { incarnation: "inc-1", frontendSessionId: "child", newLeafId: "leaf-child" };
+const identity = { incarnation: "inc-1", targetEpoch: null, frontendSessionId: "child", newLeafId: "leaf-child" };
 
 function parentLeafId(state: WorkspaceState): string {
   const layout = state.layout.layoutsByTabId?.["tab-parent"];
@@ -76,6 +76,17 @@ describe("spawned agent adoption", () => {
     });
     // Adoption never touches the parent's own session.
     expect(next.sessions.parent).toEqual(state.sessions.parent);
+  });
+
+  it("binds a paired proxy child to its machine's epoch, or to none when that is unknown", () => {
+    const event = spawned({ sessionId: "daemon-session:child" });
+    const epochOf = (targetEpoch: string | null) => {
+      const plan = planSpawnedAgentAdoption(fixture(), event, { ...identity, targetEpoch });
+      if (plan?.kind !== "split") throw new Error("expected a split");
+      return plan.action.session?.daemonEpoch;
+    };
+    expect(epochOf("3")).toBe("3");
+    expect(epochOf(null)).toBeUndefined();
   });
 
   it("leaves a pane this window already shows, an unknown parent, a root spawn and another project alone", () => {

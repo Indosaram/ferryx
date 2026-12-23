@@ -7,14 +7,16 @@
 
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Bot, CircleAlert, Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
+import { Bot, CircleAlert, EyeOff, Globe, GripVertical, Minus, PanelRight, X } from "lucide-react";
 import { useEffect, useId, useRef } from "react";
 import { toast } from "sonner";
-import { openNativePopupMenu } from "../../../lib/nativeMenu";
-import { requestBrowserAgentAction, useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
+import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
+import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../../lib/contextMenu";
+import { useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
 
 import { browserStore, type BrowserStore, type BrowserStoreTab } from "../../../state/browserStore";
-import { activateMahoTab, addTabToFavorites, displayUrl, mahoDragId, moveTabToPinned, moveTabToToday, suspendMahoTab, tabErrorText, worktreeTagLabel } from "./mahoBrowserTabActions";
+import { activateMahoTab, displayUrl, mahoDragId, suspendMahoTab, tabErrorText, worktreeTagLabel } from "./mahoBrowserTabActions";
+import { openMahoTabContextMenu } from "./mahoTabContextMenu";
 
 export type MahoBrowserTabRowProps = {
   tab: BrowserStoreTab;
@@ -44,10 +46,26 @@ export function MahoBrowserTabRow({
   useEffect(() => () => menuAbort.current?.abort(), []);
   const unload = tab.section === "pinned" && !tab.suspended;
   const label = tab.title.trim() || displayUrl(tab.url);
+  const isPrivate = Boolean(tab.private || isPrivateBrowserProfileId(tab.profileId));
   const worktree = tab.worktreeTag ? worktreeTagLabel(tab.worktreeTag) : null;
   const errorText = tabErrorText(tab);
   const errorTextId = useId();
   const attachment = useBrowserAgentAttachment(tab.browserId);
+
+  const openTabMenu = (position: NativeMenuPoint) => {
+    menuAbort.current?.abort();
+    const controller = new AbortController();
+    menuAbort.current = controller;
+    void openMahoTabContextMenu({
+      tab,
+      store,
+      position,
+      signal: controller.signal,
+      attachment,
+      onOpenBesideTerminal,
+      onClose,
+    }).catch(() => toast.error("Could not open tab menu"));
+  };
 
   return (
     <div
@@ -59,37 +77,12 @@ export function MahoBrowserTabRow({
       data-error={tab.hydrationError ?? undefined}
       data-beside={onOpenBesideTerminal ? "true" : undefined}
       onKeyDown={(event) => {
-        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-          event.preventDefault();
-          const rect = event.currentTarget.getBoundingClientRect();
-          event.currentTarget.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: rect.left, clientY: rect.bottom }));
-        }
+        handleContextMenuKeyDown(event, openTabMenu);
       }}
       onContextMenu={(event) => {
         event.preventDefault();
-        menuAbort.current?.abort();
-        const controller = new AbortController();
-        menuAbort.current = controller;
-        void openNativePopupMenu("cmd_native_sidebar_context_menu", [
-          { kind: "item", id: "pin", label: tab.section === "pinned" ? "Unpin to Today" : "Pin tab" },
-          { kind: "item", id: "favorite", label: "Add to Favorites" },
-          { kind: "separator" },
-          attachment
-            ? { kind: "item", id: "agent-detach", label: `Detach ${attachment.label}` }
-            : { kind: "item", id: "agent-attach", label: "Attach agent to this tab…" },
-          { kind: "item", id: "agent-ask-selection", label: "Ask agent about selection" },
-          { kind: "separator" },
-          { kind: "item", id: "close", label: "Close tab" },
-        ], { x: event.clientX, y: event.clientY }, (id) => {
-          if (id === "pin") {
-            if (tab.section === "pinned") moveTabToToday(store, tab.browserId);
-            else moveTabToPinned(store, tab.browserId);
-          } else if (id === "favorite") addTabToFavorites(store, tab.browserId);
-          else if (id === "agent-attach") requestBrowserAgentAction({ browserId: tab.browserId, action: "attach" });
-          else if (id === "agent-detach") requestBrowserAgentAction({ browserId: tab.browserId, action: "detach" });
-          else if (id === "agent-ask-selection") requestBrowserAgentAction({ browserId: tab.browserId, action: "ask-selection" });
-          else if (id === "close") onClose?.(tab.browserId);
-        }, controller.signal).catch(() => toast.error("Could not open tab menu"));
+        event.stopPropagation();
+        openTabMenu({ x: event.clientX, y: event.clientY });
       }}
       style={{ transform: CSS.Transform.toString(transform), transition }}
     >
@@ -121,6 +114,15 @@ export function MahoBrowserTabRow({
           )}
         </span>
         <span className="maho-tab-row__title">{label}</span>
+        {isPrivate ? (
+          <span
+            className="maho-private-indicator"
+            title="Private tab"
+            data-testid={`maho-private-${tab.browserId}`}
+          >
+            <EyeOff role="img" aria-label="Private tab" />
+          </span>
+        ) : null}
         {worktree ? (
           <span className="maho-worktree-tag" title={`Worktree ${tab.worktreeTag?.worktreePath ?? ""}`}>
             {worktree}

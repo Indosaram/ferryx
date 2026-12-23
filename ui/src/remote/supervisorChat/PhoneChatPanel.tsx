@@ -7,19 +7,22 @@
 import { Brain, Cpu, GitBranch } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
+import type { SupervisorBotSummary } from "../../components/supervisorChat/BotRosterRail";
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { SyncedMemoryDrawer } from "../../components/supervisorChat/SyncedMemoryDrawer";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { cn } from "../../lib/cn";
-import type { SupervisorChatClient } from "../../lib/supervisorChat";
+import { encodeTurnAttachment, type SupervisorChatClient } from "../../lib/supervisorChat";
 import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
+import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { MobileSheet } from "../chat/MobileSheet";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import { publishPhoneChatPresence } from "./phoneChatPresence";
+import { userFacingError } from "../userFacingError";
 import { usePhoneChatTransport, type PhoneChatRoute, type PhoneChatRouting } from "./usePhoneChatTransport";
 
 /** What the phone needs to reach supervisor chat on the account's machines. */
@@ -45,6 +48,16 @@ export type PhoneChatPanelProps = {
   readonly feed?: readonly ChatFeedEntry[];
   /** Extra composer controls beside Send (the voice button). */
   readonly composerActions?: ReactNode;
+  /** Multi-bot roster entries for switching between supervisor bots. */
+  readonly bots?: readonly SupervisorBotSummary[];
+  /** Currently active supervisor bot id. */
+  readonly activeBotId?: string | null;
+  /** Called when the user selects another supervisor bot in the roster rail. */
+  readonly onSelectBot?: (supervisorId: string) => void;
+  /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
+  readonly decisionItems?: readonly DecisionShelfItem[];
+  /** True when device access is revoked; wipes persisted drafts immediately. */
+  readonly revoked?: boolean;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
   readonly nowMs?: number;
@@ -91,7 +104,20 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
   return <PhoneChatView {...props} routing={routing} />;
 }
 
-function PhoneChatView({ threadId, variant, feed, composerActions, fill = false, nowMs, routing }: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
+function PhoneChatView({
+  threadId,
+  variant,
+  feed,
+  composerActions,
+  bots,
+  activeBotId,
+  onSelectBot,
+  decisionItems,
+  revoked = false,
+  fill = false,
+  nowMs,
+  routing,
+}: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);
   const [sheet, setSheet] = useState<Sheet | null>(null);
@@ -139,7 +165,12 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
     setHarnesses(null);
     void client.listHarnesses().then((result) => {
       if (cancelled) return;
-      setHarnesses(result.ok ? { list: result.value.harnesses, error: null } : { list: [], error: result.error.message });
+      if (!result.ok) console.warn("supervisor chat: the harness list could not be read", result.error);
+      setHarnesses(
+        result.ok
+          ? { list: result.value.harnesses, error: null }
+          : { list: [], error: userFacingError(result.error, { action: "load the harnesses" }) },
+      );
     });
     return () => {
       cancelled = true;
@@ -251,11 +282,29 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
         headerActions={fill ? (
           <>
             {harnessButton}
-            {memoryButton}
             {childrenButton}
           </>
         ) : undefined}
         composerActions={composerActions}
+        bots={bots}
+        activeBotId={activeBotId}
+        onSelectBot={onSelectBot}
+        decisionItems={decisionItems}
+        hostId={routing.holder?.machineId ?? "direct"}
+        offline={!routing.holderReachable}
+        revoked={revoked}
+        onStageAttachment={async (file, signal) => {
+          if (signal.aborted) throw new Error("Attachment upload cancelled");
+          const encoded = await encodeTurnAttachment(file);
+          if (signal.aborted) throw new Error("Attachment upload cancelled");
+          const res = await client.stageAttachment({
+            name: encoded.name,
+            mediaType: file.type || encoded.mime,
+            data: encoded.data,
+          });
+          if (!res.ok) throw new Error(res.error.message);
+          return res.value;
+        }}
         nowMs={nowMs}
         className={fill ? "min-h-0 flex-1" : undefined}
       />
@@ -291,9 +340,7 @@ function PhoneChatView({ threadId, variant, feed, composerActions, fill = false,
         </div>
       </MobileSheet>
 
-      <MobileSheet open={sheet === "memory"} onOpenChange={closeSheet} title="Memory" ariaLabel="Memory" testId="phone-chat-memory-sheet" fullHeight>
-        <SyncedMemoryDrawer client={client} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
-      </MobileSheet>
+      <SyncedMemoryDrawer client={client} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
 
       <MobileSheet open={sheet === "children"} onOpenChange={closeSheet} title="Sub-threads" ariaLabel="Sub-threads" testId="phone-chat-children-sheet">
         <FoldedChildrenSection

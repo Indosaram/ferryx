@@ -301,6 +301,8 @@ pub struct BrowserWsSession {
     /// The `paused` flag this socket last published (a fresh stream starts unpaused), so a
     /// page the desktop hides or shows reaches the viewer as a state change, not a stall.
     pub published_paused: bool,
+    /// The url and title this socket last published. They change without a new document too.
+    pub published_page: Option<(Option<String>, Option<String>)>,
     /// Tracked spawned tasks to cancel on teardown (R6-4).
     pub tracked_tasks: Arc<parking_lot::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Scope validator checking if session's desktop scope is still active (R6-4).
@@ -640,6 +642,7 @@ impl BrowserWsSession {
             sharing: None,
             negotiated_identity: None,
             published_paused: false,
+            published_page: None,
             tracked_tasks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             scope_validator: None,
             pending_release_epoch: None,
@@ -1257,10 +1260,39 @@ impl BrowserWsSession {
                     else {
                         return Ok(());
                     };
+                    // The desktop app restarted or closed the tab: this stream has no source left,
+                    // so the viewer has to attach again.
+                    let gone = match &st_res {
+                        Ok(state) => state
+                            .browser_instance_id
+                            .as_ref()
+                            .is_some_and(|id| *id != ident.browser_instance_id),
+                        Err(error) => matches!(
+                            error,
+                            crate::remote::browser_backend::RemoteBrowserError::NotFound(_)
+                        ),
+                    };
+                    if gone {
+                        let _ = out_tx
+                            .send(browser_error(
+                                request_id,
+                                "BROWSER_NOT_FOUND",
+                                "the streamed browser tab is gone",
+                                true,
+                                None,
+                            ))
+                            .await;
+                        return Ok(());
+                    }
                     if let Ok(state) = st_res {
                         let generation_changed =
                             ident.document_generation != state.document_generation;
-                        if generation_changed || self.published_paused != state.paused {
+                        let page = Some((state.url.clone(), state.title.clone()));
+                        if generation_changed
+                            || self.published_paused != state.paused
+                            || self.published_page != page
+                        {
+                            self.published_page = page;
                             ident.document_generation = state.document_generation.clone();
                             self.published_paused = state.paused;
                             changed_state = Some(state);
@@ -1395,6 +1427,34 @@ impl BrowserWsSession {
                                     self.cancel_token.cancel();
                                     return Ok(());
                                 }
+                                // Post-await admission lease revalidation: if admission's lease
+                                // expired or was reclaimed while backend.claim_driver().await was
+                                // in flight, release the backend lease so both brokers agree.
+                                if !admission.broker.is_active_driver(
+                                    &self.device_id,
+                                    &self.connection_id,
+                                    &subscription_id,
+                                    &browser_id,
+                                    lease.lease_epoch,
+                                    Instant::now(),
+                                ) {
+                                    let _ = backend
+                                        .release_driver(&subscription_id, lease.lease_epoch)
+                                        .await;
+                                    if was_renewal {
+                                        self.is_driver = false;
+                                        self.lease_epoch = None;
+                                    }
+                                    let err = browser_error(
+                                        Some(request_id),
+                                        "BROWSER_DRIVER_BUSY",
+                                        "Driver lease expired during claim",
+                                        true,
+                                        Some(1000),
+                                    );
+                                    let _ = out_tx.send(err).await;
+                                    return Ok(());
+                                }
                                 self.is_driver = true;
                                 self.lease_epoch = Some(lease.lease_epoch);
                                 self.pending_release_epoch = None;
@@ -1412,7 +1472,13 @@ impl BrowserWsSession {
                                 Ok(())
                             }
                             Err(e) => {
-                                if !was_renewal {
+                                let backend_rejected_ownership = matches!(
+                                    e,
+                                    RemoteBrowserError::DriverBusy(_)
+                                        | RemoteBrowserError::Forbidden(_)
+                                        | RemoteBrowserError::NotFound(_)
+                                );
+                                if !was_renewal || backend_rejected_ownership {
                                     let _ = admission.broker.release_driver(
                                         &self.device_id,
                                         &self.connection_id,
@@ -1420,6 +1486,10 @@ impl BrowserWsSession {
                                         &browser_id,
                                         lease.lease_epoch,
                                     );
+                                    if was_renewal {
+                                        self.is_driver = false;
+                                        self.lease_epoch = None;
+                                    }
                                 }
                                 let (code, retryable, retry_after_ms) = match e {
                                     RemoteBrowserError::Forbidden(_) => {
@@ -2358,6 +2428,31 @@ pub mod tests {
             .any(|(b, e, _)| b == browser_id && *e == epoch)
     }
 
+    /// The state a backend reports for the tab a test streams.
+    pub fn live_tab_state(browser_id: &str) -> crate::remote::browser_backend::BrowserRemoteState {
+        crate::remote::browser_backend::BrowserRemoteState {
+            browser_id: browser_id.into(),
+            browser_instance_id: Some("bi1".into()),
+            url: None,
+            title: None,
+            document_generation: "1".into(),
+            viewport_revision: "1".into(),
+            loading: false,
+            paused: false,
+            pause_reason: None,
+        }
+    }
+
+    async fn backend_with_live_tab(browser_id: &str) -> Arc<dyn RemoteBrowserBackend> {
+        let backend = InProcessTestBackend::new();
+        backend
+            .states
+            .lock()
+            .await
+            .insert(browser_id.into(), live_tab_state(browser_id));
+        Arc::new(backend)
+    }
+
     #[tokio::test]
     async fn ime_supersession_tracker_pruned_on_teardown() {
         let browser_id = "b-ime-prune-teardown";
@@ -2495,7 +2590,7 @@ pub mod tests {
             DevicePermission::Control,
             now,
         );
-        let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(InProcessTestBackend::new());
+        let backend: Arc<dyn RemoteBrowserBackend> = backend_with_live_tab("b1").await;
         let admission = AdmissionController::new();
 
         // Subscribe & claim driver
@@ -2533,6 +2628,7 @@ pub mod tests {
             .await
             .unwrap();
 
+        session.published_page = Some((None, None));
         let hb_msg = ClientMessage::BrowserHeartbeat {
             request_id: Some("hb1".into()),
             lease_epoch: session.lease_epoch.map(|e| e.to_string()),
@@ -3941,7 +4037,7 @@ pub mod tests {
             'a,
             Result<crate::remote::browser_backend::BrowserRemoteState, RemoteBrowserError>,
         > {
-            Box::pin(async move { Err(RemoteBrowserError::NotFound("b1".into())) })
+            Box::pin(async move { Ok(live_tab_state("b1")) })
         }
         fn execute_command(
             &self,
@@ -4050,6 +4146,7 @@ pub mod tests {
         started_rx.recv().await.unwrap();
 
         // 4. While command is still running in background, dispatch Heartbeat
+        session.published_page = Some((None, None));
         let hb = ClientMessage::BrowserHeartbeat {
             request_id: Some("hb-nb".into()),
             lease_epoch: session.lease_epoch.map(|e| e.to_string()),
@@ -4349,7 +4446,7 @@ pub mod tests {
             DevicePermission::Control,
             now,
         );
-        let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(InProcessTestBackend::new());
+        let backend: Arc<dyn RemoteBrowserBackend> = backend_with_live_tab("b1").await;
         let admission = AdmissionController::new();
 
         // Subscribe & claim
@@ -4410,6 +4507,7 @@ pub mod tests {
         );
 
         // 3. Heartbeat with correct 5-tuple -> BrowserPong
+        session.published_page = Some((None, None));
         let good_hb = ClientMessage::BrowserHeartbeat {
             request_id: Some("hb-good".into()),
             lease_epoch: Some(epoch.to_string()),
@@ -6414,6 +6512,75 @@ mod hardening_tests {
         );
     }
 
+    // Issue #71 (BrowserDriverLease): if admission's lease expires while
+    // backend.claim_driver().await is in flight, release the backend lease so
+    // both brokers agree (admOwner=None, svcOwner=None).
+    #[tokio::test]
+    async fn admission_lease_expired_during_backend_claim_releases_backend_lease() {
+        let scripted = Arc::new(ScriptedBackend::default());
+        let backend: Arc<dyn RemoteBrowserBackend> = scripted.clone();
+        let admission = AdmissionController::new();
+        let mut session = new_session("c-exp", "d-exp", "b-exp");
+        send(&mut session, &backend, &admission, subscribe_msg()).await;
+        let claim = ClientMessage::BrowserDriverClaim {
+            request_id: "r-claim-exp".into(),
+            subscription_id: session.subscription_id.clone().unwrap(),
+            browser_id: session.browser_id.clone(),
+        };
+        let expired_now = Instant::now()
+            - crate::remote::browser_admission::SUBSCRIPTION_TTL
+            - std::time::Duration::from_secs(1);
+        let resp = session
+            .handle_client_message(claim, &backend, &admission, expired_now)
+            .await
+            .unwrap();
+        assert_eq!(error_code(resp), ("BROWSER_DRIVER_BUSY".to_string(), true));
+        assert_eq!(
+            scripted.release_calls.load(Ordering::SeqCst),
+            1,
+            "backend lease must be released when admission lease expired during claim"
+        );
+        assert!(!session.is_driver);
+        assert!(session.lease_epoch.is_none());
+    }
+
+    // Issue #71 (BrowserDriverLease): if a backend re-claim fails with DriverBusy
+    // (ownership rejection), admission.broker must release its lease so both
+    // brokers stay in agreement.
+    #[tokio::test]
+    async fn renewal_rejected_as_driver_busy_releases_admission_lease() {
+        let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(ScriptedBackend {
+            reclaim_err: Some(RemoteBrowserError::DriverBusy(
+                "another device holds the driver lease".into(),
+            )),
+            ..Default::default()
+        });
+        let admission = AdmissionController::new();
+        let mut session = new_session("c-f10-busy", "d-f10-busy", "b-f10-busy");
+        subscribe_and_claim(&mut session, &backend, &admission).await;
+        let epoch = session.lease_epoch.unwrap();
+        let reclaim = ClientMessage::BrowserDriverClaim {
+            request_id: "r-reclaim-busy".into(),
+            subscription_id: session.subscription_id.clone().unwrap(),
+            browser_id: session.browser_id.clone(),
+        };
+        let resp = send(&mut session, &backend, &admission, reclaim).await;
+        assert_eq!(error_code(resp), ("BROWSER_DRIVER_BUSY".to_string(), true));
+        assert!(
+            !admission.broker.is_active_driver(
+                &session.device_id,
+                &session.connection_id,
+                session.subscription_id.as_deref().unwrap(),
+                &session.browser_id,
+                epoch,
+                Instant::now(),
+            ),
+            "admission lease must be released when backend rejects ownership"
+        );
+        assert!(!session.is_driver);
+        assert!(session.lease_epoch.is_none());
+    }
+
     // F11: a hung backend call made inline is bounded by BACKEND_CALL_TIMEOUT.
     #[tokio::test(start_paused = true)]
     async fn hung_snapshot_backend_call_times_out() {
@@ -6439,7 +6606,10 @@ mod hardening_tests {
     // F14: claim expiry and pong timestamps are wall-clock Unix milliseconds.
     #[tokio::test]
     async fn claim_and_pong_report_unix_millis() {
-        let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(ScriptedBackend::default());
+        let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(ScriptedBackend {
+            state: Some(super::tests::live_tab_state("b-f14")),
+            ..Default::default()
+        });
         let admission = AdmissionController::new();
         let mut session = new_session("c-f14", "d-f14", "b-f14");
         let before = unix_now_ms();
@@ -6449,6 +6619,7 @@ mod hardening_tests {
             }
             other => panic!("expected BrowserDriverClaimed, got {other:?}"),
         }
+        session.published_page = Some((None, None));
         let hb = ClientMessage::BrowserHeartbeat {
             request_id: Some("hb".into()),
             lease_epoch: None,
@@ -6750,6 +6921,59 @@ mod hardening_tests {
         }
     }
     #[tokio::test]
+    async fn heartbeat_publishes_the_page_once_until_it_changes() {
+        let state = |title: &str| BrowserRemoteState {
+            browser_id: "b-page".into(),
+            browser_instance_id: Some("bi1".into()),
+            url: Some("https://example.com/".into()),
+            title: Some(title.into()),
+            document_generation: "1".into(),
+            viewport_revision: "1".into(),
+            loading: false,
+            paused: false,
+            pause_reason: None,
+        };
+        let backend = |title: &str| -> Arc<dyn RemoteBrowserBackend> {
+            Arc::new(ScriptedBackend {
+                state: Some(state(title)),
+                ..Default::default()
+            })
+        };
+        let admission = AdmissionController::new();
+        let mut session = new_session("c-page", "d-page", "b-page");
+        subscribe_and_claim(&mut session, &backend("One"), &admission).await;
+        let mut published = Vec::new();
+        for title in ["One", "One", "Two"] {
+            let heartbeat = ClientMessage::BrowserHeartbeat {
+                request_id: None,
+                lease_epoch: session.lease_epoch.map(|epoch| epoch.to_string()),
+                subscription_id: session.subscription_id.clone(),
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            session
+                .dispatch_client_message(
+                    heartbeat,
+                    &backend(title),
+                    &admission,
+                    &tx,
+                    Instant::now(),
+                )
+                .await
+                .unwrap();
+            drop(tx);
+            while let Some(message) = rx.recv().await {
+                if let ServerMessage::BrowserState { title, .. } = message {
+                    published.push(title);
+                }
+            }
+        }
+        assert_eq!(
+            published,
+            [Some("One".to_string()), Some("Two".to_string())]
+        );
+    }
+
+    #[tokio::test]
     async fn heartbeat_publishes_changed_generation_before_pong() {
         let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(ScriptedBackend {
             state: Some(BrowserRemoteState {
@@ -6856,6 +7080,40 @@ mod hardening_tests {
             rx.recv().await,
             Some(ServerMessage::BrowserPong { .. })
         ));
+        session.teardown(&admission);
+    }
+    #[tokio::test]
+    async fn heartbeat_reports_a_tab_that_the_desktop_app_replaced() {
+        let backend: Arc<dyn RemoteBrowserBackend> = Arc::new(ScriptedBackend {
+            state: Some(BrowserRemoteState {
+                browser_id: "b-replaced".into(),
+                browser_instance_id: Some("after-restart".into()),
+                url: None,
+                title: None,
+                document_generation: "1".into(),
+                viewport_revision: "1".into(),
+                loading: false,
+                paused: false,
+                pause_reason: None,
+            }),
+            ..Default::default()
+        });
+        let admission = AdmissionController::new();
+        let mut session = new_session("c-replaced", "d-replaced", "b-replaced");
+        subscribe_and_claim(&mut session, &backend, &admission).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let heartbeat = ClientMessage::BrowserHeartbeat {
+            request_id: Some("hb-replaced".into()),
+            lease_epoch: None,
+            subscription_id: session.subscription_id.clone(),
+        };
+        session
+            .dispatch_client_message(heartbeat, &backend, &admission, &tx, Instant::now())
+            .await
+            .unwrap();
+        let answer = serde_json::to_value(rx.recv().await.expect("an answer")).unwrap();
+        assert_eq!(answer["requestId"], "hb-replaced");
+        assert_eq!(answer["code"], "BROWSER_NOT_FOUND");
         session.teardown(&admission);
     }
     #[tokio::test]

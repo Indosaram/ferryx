@@ -2720,30 +2720,28 @@ pub async fn cmd_native_terminal_select<R: Runtime>(
     let receipt = select_attached_native_terminal(state.inner(), &session_id, &mode)
         .map_err(|err| IpcError::internal(err.to_string()))?;
 
-    // Keyboard copy mode moves the selection without any PTY output, so nothing else
-    // would present the new highlight; render a frame the way mouse selection does.
-    if matches!(mode, NativeTerminalSelectMode::Range { .. }) {
-        let state_inner = state.inner().clone();
-        let surface_window = window.clone();
-        let (sender, receiver) = oneshot::channel();
-        let session_id_clone = session_id.clone();
-        if window
-            .run_on_main_thread(move || {
-                if let Some(bounds) = state_inner.session_logical_bounds(&session_id_clone) {
-                    let _ = state_inner.render(
-                        &surface_window,
-                        NativeTerminalBoundsRequest {
-                            session_id: session_id_clone,
-                            bounds,
-                        },
-                    );
-                }
-                let _ = sender.send(());
-            })
-            .is_ok()
-        {
-            let _ = receiver.await;
-        }
+    // Programmatic selection (copy mode, Select All, Clear Selection) updates the highlight
+    // without PTY output, so present a fresh frame immediately.
+    let state_inner = state.inner().clone();
+    let surface_window = window.clone();
+    let (sender, receiver) = oneshot::channel();
+    let session_id_clone = session_id.clone();
+    if window
+        .run_on_main_thread(move || {
+            if let Some(bounds) = state_inner.session_logical_bounds(&session_id_clone) {
+                let _ = state_inner.render(
+                    &surface_window,
+                    NativeTerminalBoundsRequest {
+                        session_id: session_id_clone,
+                        bounds,
+                    },
+                );
+            }
+            let _ = sender.send(());
+        })
+        .is_ok()
+    {
+        let _ = receiver.await;
     }
 
     Ok(receipt)

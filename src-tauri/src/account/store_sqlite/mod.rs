@@ -21,6 +21,32 @@ pub const STANDBY_MARKER_FILENAME: &str = "standby.readonly";
 /// Prefix of the error every refused write returns, so callers can branch on it.
 pub const READ_ONLY_ERROR_CODE: &str = "ACCOUNT_STORE_READ_ONLY";
 
+/// Prefix of the error returned for a store whose schema is newer than this binary knows.
+/// Migrations are forward-only, so an older relay must refuse such a store instead of
+/// reading or writing it.
+pub const SCHEMA_TOO_NEW_ERROR_CODE: &str = "ACCOUNT_STORE_SCHEMA_TOO_NEW";
+
+/// Startup check for the relay: refuses an existing store whose schema version is newer than
+/// [`schema::CURRENT_SCHEMA_VERSION`]. It opens the file read-only and never creates it, so a
+/// warm standby waiting for its first restore is left untouched.
+pub fn check_schema_version(dir: &Path) -> Result<(), String> {
+    let db_path = sqlite_store_path(dir);
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| {
+            format!(
+                "Failed to open sqlite database {}: {error}",
+                db_path.display()
+            )
+        })?;
+    let user_version: u32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| format!("Failed to query PRAGMA user_version: {error}"))?;
+    schema::refuse_newer_schema(user_version)
+}
+
 pub fn is_read_only(dir: &Path) -> bool {
     dir.join(STANDBY_MARKER_FILENAME).exists()
 }

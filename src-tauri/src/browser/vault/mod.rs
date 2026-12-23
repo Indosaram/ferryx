@@ -14,14 +14,14 @@
 
 pub mod agent_fill;
 pub mod autofill;
-pub mod crypto;
-pub mod generator;
+pub use ferryx_browser::browser::vault::crypto;
+pub use ferryx_browser::browser::vault::generator;
 pub mod grants;
 pub mod keystore;
 pub(crate) mod legacy;
 pub(crate) mod legacy_io;
 pub mod migrate;
-pub mod origin;
+pub use ferryx_browser::browser::vault::origin;
 pub mod owner_client;
 pub mod provider;
 pub mod reauth;

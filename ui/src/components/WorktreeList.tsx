@@ -1,10 +1,11 @@
 import { useSortable } from "@dnd-kit/sortable";
-import { LockKeyhole, Plus, Trash2 } from "lucide-react";
+import { LockKeyhole, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { toast } from "sonner";
 
 import type { ActivitySummary } from "../lib/activity";
-import { openNativePopupMenu, type NativeMenuEntry } from "../lib/nativeMenu";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { getPairedHostPlatforms, resolvePairedHostPlatform, subscribePairedHostPlatforms } from "../lib/pairedHostPlatform";
 import { getPairedHostReachability, subscribePairedHostReachability } from "../lib/pairedHostReachability";
 import type { LaneLifecycleState } from "../lib/sidebarPersistence";
@@ -238,9 +239,7 @@ export const WorktreeRow = memo(function WorktreeRow({
     : isRemote
       ? "Local reveal unavailable over SSH"
       : fileManagerActionLabel();
-  const handleContextMenu = (event: React.MouseEvent) => {
-    event.preventDefault();
-    event.stopPropagation();
+  const openWorktreeMenu = (position: NativeMenuPoint) => {
     const items: NativeMenuEntry[] = [
       { kind: "item", id: "reveal", label: revealLabel, enabled: !isRemote && !isDisabled, icon: "reveal" },
       { kind: "item", id: "copy-path", label: isRemote ? "Copy Remote Path" : "Copy Worktree Path" },
@@ -275,15 +274,15 @@ export const WorktreeRow = memo(function WorktreeRow({
     }
     if (!isPaired) {
       items.push({ kind: "separator" });
-      items.push({ kind: "item", id: "delete", label: deleteActionLabel, enabled: canDelete && !isDisabled, icon: "trash" });
+      items.push({ kind: "item", id: "delete", label: deleteActionLabel, enabled: canDelete && !isDisabled, icon: "trash", destructive: true });
     }
     menuUnlistenRef.current?.();
     const controller = new AbortController();
     menuUnlistenRef.current = () => controller.abort();
-    void openNativePopupMenu(
+    void openContextMenu(
       "cmd_native_sidebar_context_menu",
       items,
-      { x: event.clientX, y: event.clientY },
+      position,
       (id) => {
         menuUnlistenRef.current?.();
         menuUnlistenRef.current = null;
@@ -292,9 +291,10 @@ export const WorktreeRow = memo(function WorktreeRow({
         else if (id === "copy-branch") {
           const branchName = (worktree.branch ?? "").replace(/^refs\/heads\//, "");
           if (branchName) {
-            void navigator.clipboard.writeText(branchName).then(() => {
-              toast.success("Copied branch name to clipboard");
-            }).catch(() => {});
+            void copyTextToClipboard(branchName).then((ok) => {
+              if (ok) toast.success("Branch name copied to clipboard");
+              else toast.error("Failed to copy to clipboard");
+            });
           }
         } else if (id === "reset-agent-state") {
           onResetAgentState?.(worktree);
@@ -310,19 +310,21 @@ export const WorktreeRow = memo(function WorktreeRow({
           onLaneAction?.(worktree, "archive");
         } else if (id === "delete") onDelete(worktree);
       },
-      controller.signal,
+      { signal: controller.signal, ariaLabel: `Worktree actions for ${displayName}` },
     ).catch((error: unknown) => console.warn("Could not open native worktree menu", error));
   };
 
+  const handleContextMenu = (event: React.MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    openWorktreeMenu({ x: event.clientX, y: event.clientY });
+  };
+
   const copyPath = () => {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      navigator.clipboard
-        .writeText(worktree.path)
-        .then(() => toast.success("Path copied to clipboard"))
-        .catch(() => toast.error("Failed to copy to clipboard"));
-    } else {
-      toast.error("Clipboard API unavailable");
-    }
+    void copyTextToClipboard(worktree.path).then((ok) => {
+      if (ok) toast.success("Path copied to clipboard");
+      else toast.error("Failed to copy to clipboard");
+    });
   };
 
   const handleReveal = () => {
@@ -389,6 +391,19 @@ export const WorktreeRow = memo(function WorktreeRow({
               <Trash2 className="size-3" />
             </IconButton>
           ) : null}
+          <IconButton
+            label="Worktree actions"
+            size="sm"
+            className="size-5"
+            onClick={(event) => {
+              event.stopPropagation();
+              const rect = event.currentTarget.getBoundingClientRect();
+              openWorktreeMenu({ x: rect.left, y: rect.bottom + 4 });
+            }}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <MoreHorizontal className="size-3" />
+          </IconButton>
         </>
       }
     />

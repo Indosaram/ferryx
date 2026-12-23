@@ -6,11 +6,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { parseConverseReply, type PanelActionResult, type PanelActions } from "../../lib/supervisorPanel/actions";
-import type { PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
+import type { PanelEvent, PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
 import { parseTranscriptPage, type TranscriptPageLoader } from "../../lib/supervisorPanel/transcript";
 import { useTranscript, type TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import { isResyncBoundaryFrame, isSupervisorChangedFrame, type SupervisorFetch } from "../remoteSupervisor";
+import { isHostUnknownError, userFacingError } from "../userFacingError";
 import { applyPanelEvent, parsePanelFrame } from "./panelModel";
 
 export type { PanelActionResult };
@@ -59,7 +60,8 @@ export async function fetchPanel(fetchLike: SupervisorFetch): Promise<PanelState
   let res;
   try {
     res = await fetchLike("/api/v1/supervisor/panel");
-  } catch {
+  } catch (err) {
+    if (isHostUnknownError(err)) return { kind: "error", message: userFacingError({ code: "HOST_UNKNOWN" }) };
     return { kind: "error", message: "This computer is not reachable right now." };
   }
   if (res.status === 404) return { kind: "unsupported" };
@@ -134,6 +136,9 @@ export function usePhonePanel(input: {
   const fetchRef = useRef(fetchLike);
   fetchRef.current = fetchLike;
   const seqRef = useRef(0);
+  // Events that arrive while a read is in flight: that read may predate them, so they are
+  // replayed onto it. Null when no read is running.
+  const journalRef = useRef<PanelEvent[] | null>(null);
   const loadTranscript = useMemo(() => (fetchLike ? transcriptLoaderFor(fetchLike) : null), [fetchLike]);
   const transcript = useTranscript(loadTranscript, state);
   const refreshTranscript = transcript.refresh;
@@ -142,11 +147,16 @@ export function usePhonePanel(input: {
     const current = fetchRef.current;
     if (!current) return;
     const seq = (seqRef.current += 1);
+    journalRef.current = [];
     const next = await fetchPanel(current);
-    // A newer fetch or an event applied since: only the latest read wins; a failed refetch
-    // keeps the last good snapshot on screen.
+    // Only the latest read wins; a failed refetch keeps the last good snapshot on screen.
     if (seqRef.current !== seq) return;
-    setState((previous) => (next.kind === "error" && previous.kind === "ready" ? previous : next));
+    const missed = journalRef.current ?? [];
+    journalRef.current = null;
+    setState((previous) => {
+      if (next.kind === "ready") return { kind: "ready", snapshot: missed.reduce(applyPanelEvent, next.snapshot) };
+      return next.kind === "error" && previous.kind === "ready" ? previous : next;
+    });
     // The lane rides with the panel: a pull-to-refresh reads both.
     setPrLane(await fetchPrLane(current));
   }, []);
@@ -170,9 +180,8 @@ export function usePhonePanel(input: {
         return;
       }
       // Sidebar lifecycle rows are applied by useRemoteSidebarModel, not this fleet snapshot.
-      // In particular, they must not invalidate the phone's in-flight initial panel read.
       if (event.type === "panel.lanes") return;
-      seqRef.current += 1;
+      journalRef.current?.push(event);
       setState((previous) => (previous.kind === "ready" ? { kind: "ready", snapshot: applyPanelEvent(previous.snapshot, event) } : previous));
     });
     void refresh();

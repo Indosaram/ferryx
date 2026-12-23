@@ -116,6 +116,7 @@ fn local_details() -> DaemonResponse {
     DaemonResponse::RemoteSessionDetailsOk {
         details: None,
         legacy_direct_ssh: false,
+        paired: None,
     }
 }
 

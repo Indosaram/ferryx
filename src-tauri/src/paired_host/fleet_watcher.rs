@@ -635,9 +635,11 @@ fn boundary_sessions(frame: &Value) -> Option<HashSet<String>> {
 
 /// Applies a slim `panel.session` frame to its row: state, timestamps, read flag, and a prompt
 /// that went away. A new prompt id is left to the read the caller issues.
-fn apply_slim(row: &mut FleetSession, frame: &Value, now_ms: i64) {
+fn apply_slim(row: &mut FleetSession, frame: &Value) {
+    use ferryx_core::protocol_kernels::AgentStateWord;
+
     if let Some(state) = frame.get("state").and_then(Value::as_str) {
-        if matches!(state, "working" | "blocked" | "idle" | "unknown") {
+        if state == "unknown" || AgentStateWord::admit(state).is_some() {
             state.clone_into(&mut row.state);
         }
     }
@@ -669,10 +671,10 @@ fn apply_slim(row: &mut FleetSession, frame: &Value, now_ms: i64) {
     let read = frame.get("read").and_then(Value::as_bool);
     if let Some(attention) = row.attention.as_mut() {
         let axes = &mut attention.axes;
-        axes.activity = match row.state.as_str() {
-            "working" => AttentionActivity::Working,
-            "blocked" | "idle" => AttentionActivity::Stopped,
-            _ => AttentionActivity::Unknown,
+        axes.activity = match AgentStateWord::admit(&row.state) {
+            Some(AgentStateWord::Working) => AttentionActivity::Working,
+            Some(AgentStateWord::Blocked | AgentStateWord::Idle) => AttentionActivity::Stopped,
+            None => AttentionActivity::Unknown,
         };
         if let Some(read) = read {
             axes.read = if read {
@@ -698,7 +700,14 @@ fn apply_slim(row: &mut FleetSession, frame: &Value, now_ms: i64) {
         }
         attention.group = attention_group(axes);
     }
-    row.updated_at_ms = now_ms;
+    // Stay on the host's clock, like the full rows (`observedAt`): a slim frame's own stamp when it
+    // has one, else one past the row it replaces. The watcher's clock may run ahead of the host's,
+    // and a reconnect's full rows would then lose to every slim frame applied before.
+    row.updated_at_ms = frame
+        .get("observedAt")
+        .and_then(Value::as_i64)
+        .filter(|at| *at > row.updated_at_ms)
+        .unwrap_or_else(|| row.updated_at_ms.saturating_add(1));
     row.stale = false;
 }
 
@@ -1113,10 +1122,9 @@ impl HostTask {
             .get("promptId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let now = now_ms();
         match self
             .watcher
-            .update(&host.host_id, &id, |row| apply_slim(row, frame, now))
+            .update(&host.host_id, &id, |row| apply_slim(row, frame))
         {
             Some(before) => {
                 let before = before.pending_prompt.map(|pending| pending.prompt_id);

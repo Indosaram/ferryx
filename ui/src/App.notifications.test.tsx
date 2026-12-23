@@ -131,6 +131,7 @@ const native = {
 
 
 vi.mock("./lib/tauri", () => ({
+  isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
   discardWindowSession: vi.fn(async () => undefined),
   onWindowSessionsOrphaned: vi.fn(async () => () => undefined),

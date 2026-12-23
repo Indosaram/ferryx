@@ -1,6 +1,6 @@
 //! Pure state-transition kernels for:
 //! 1. `SessionLifecycleRegistry` (deterministic timestamp-based idle/hibernation decisions)
-//! 2. `AgentState` origin-precedence transitions
+//! 2. `AgentState` producer precedence (the daemon's `AgentStateHub` calls it)
 //! 3. `RemoteDesktopLock` epoch fencing
 
 use std::collections::BTreeMap;
@@ -119,10 +119,35 @@ impl SessionLifecycleRegistryKernel {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Agent State Origin-Precedence Kernel
+// 2. Agent State Kernel
 // ---------------------------------------------------------------------------
+//
+// Every decision about whose agent state a session keeps lives here. The daemon's `AgentStateHub`
+// (`src-tauri/src/daemon/agent_state.rs`) calls [`resolve_agent_state`] for every publication,
+// agent-report admission calls [`AgentStateWord::admit`], and the remote gateway presents states
+// through [`sanitize_activity_state`]. `specs/AgentState.tla` models these rules, and
+// `specs/AgentStateTrace.tla` checks traces recorded through them ([`agent_state_trace_record`]).
 
-/// Who produced an agent-state report or release.
+/// Who produced an agent-state frame.
+///
+/// The frame's `state` alone cannot answer "is this session still owned by an agent?": a running
+/// agent reporting `idle` between turns and a daemon releasing a session whose agent process has
+/// exited both look like `idle` on the wire. Consumers that choose between authoritative reports
+/// and screen inference need that distinction, so it travels with the frame.
+///
+/// ROLLING-UPGRADE LIMITATION: this field is new, and the daemon that predates it emitted plain
+/// `idle` frames for BOTH kinds of event — a self-report and a `release_foreground` /
+/// `release_manual` release. A frame arriving without `origin` is therefore genuinely ambiguous,
+/// not provably self-reported. It decodes to [`AgentStateOrigin::Agent`] because that is the
+/// conservative choice for the consumer (it keeps extension ownership rather than handing a live
+/// agent back to screen inference), NOT because the producer is known. While a predecessor daemon
+/// still serves a session, its releases consequently do not re-arm screen inference on this side;
+/// that session recovers when its next origin-carrying frame arrives.
+///
+/// WIRE RULE: older peers decode `origin` with no fallback variant, so an origin they do not know
+/// fails the whole frame. [`AgentStateOrigin::Protocol`] therefore never serializes as itself
+/// (`#[serde(skip)]`): it travels as the omitted wire default plus `stateSource: "protocol"`. An
+/// unknown origin from a newer peer decodes to the default instead of failing the frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
 #[cfg_attr(all(feature = "serde", not(kani)), serde(rename_all = "camelCase"))]
@@ -134,131 +159,576 @@ pub enum AgentStateOrigin {
     ProcessReleased,
     /// The daemon observed an agent process running in this PTY again. Carries no new activity.
     ProcessObserved,
+    /// The daemon read this pane's provider session id from the agent process itself (its open
+    /// session file or resume argv) because the agent reports nothing of its own. It names the
+    /// session only; the activity is still the screen's to infer, so it never suppresses inference.
+    ProcessDiscovered,
     /// The user reset this session's activity by hand.
     ManualReset,
+    /// The program in the pane reported its state through OSC 7501 (program status). It claims
+    /// the activity like a self-report, but never replaces a live extension report.
+    #[cfg_attr(all(feature = "serde", not(kani)), serde(skip))]
+    Protocol,
+}
+
+/// Wire marker for producers that `origin` cannot name compatibly. See [`AgentStateOrigin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
+#[cfg_attr(all(feature = "serde", not(kani)), serde(rename_all = "camelCase"))]
+pub enum AgentStateWireSource {
+    Protocol,
+}
+
+/// How a reported turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
+#[cfg_attr(all(feature = "serde", not(kani)), serde(rename_all = "camelCase"))]
+pub enum AgentOutcome {
+    Done,
+    Error,
+}
+
+/// What a blocked session needs from the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(all(feature = "serde", not(kani)), derive(Serialize, Deserialize))]
+#[cfg_attr(all(feature = "serde", not(kani)), serde(rename_all = "camelCase"))]
+pub enum AgentBlockedKind {
+    Permission,
+    Question,
+    Auth,
 }
 
 impl AgentStateOrigin {
     /// A frame from the agent itself is the wire default, so it is omitted when serializing and
-    /// absence decodes back to it.
+    /// absence decodes back to it. See the type docs for why absence is ambiguous in practice.
     pub fn is_self_reported(&self) -> bool {
         matches!(self, AgentStateOrigin::Agent)
     }
 
-    /// Returns whether observing a foreground agent process should re-arm screen inference
-    /// given the session's previous state origin.
-    pub fn should_rearm_on_foreground_observed(self) -> bool {
-        matches!(self, AgentStateOrigin::ProcessReleased)
+    /// Origins that serialize as the omitted `origin` field: the self-report, and a protocol
+    /// report, which is marked by `stateSource` instead.
+    pub fn is_wire_default(&self) -> bool {
+        matches!(self, AgentStateOrigin::Agent | AgentStateOrigin::Protocol)
     }
-}
 
-/// Pure decision returned by [`resolve_agent_state_origin_transition`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentStateTransitionDecision {
-    /// Accept the incoming origin as the new authoritative state origin.
-    Accept(AgentStateOrigin),
-    /// Ignore the incoming update and retain the previous state unchanged.
-    Ignore,
-}
+    /// The `stateSource` marker this origin travels with.
+    pub fn wire_source(&self) -> Option<AgentStateWireSource> {
+        match self {
+            AgentStateOrigin::Protocol => Some(AgentStateWireSource::Protocol),
+            _ => None,
+        }
+    }
 
-/// Resolves whether an incoming state update with `incoming_origin` should replace
-/// `previous_origin`.
-///
-/// Precedence rules matching `src-tauri/src/daemon/agent_state.rs`:
-/// - `Agent`, `ManualReset`, and `ProcessReleased` are always accepted canonically.
-/// - `ProcessObserved` only transitions out of `ProcessReleased` so authoritative
-///   self-reported or manually reset states are never clobbered by a process sighting.
-pub fn resolve_agent_state_origin_transition(
-    previous_origin: Option<AgentStateOrigin>,
-    incoming_origin: AgentStateOrigin,
-) -> AgentStateTransitionDecision {
-    match incoming_origin {
-        AgentStateOrigin::ProcessObserved => match previous_origin {
-            Some(prev) if prev.should_rearm_on_foreground_observed() => {
-                AgentStateTransitionDecision::Accept(AgentStateOrigin::ProcessObserved)
+    /// Recombines a decoded `origin` with its `stateSource` marker.
+    pub fn from_wire(origin: AgentStateOrigin, source: Option<AgentStateWireSource>) -> Self {
+        match (origin, source) {
+            (AgentStateOrigin::Agent, Some(AgentStateWireSource::Protocol)) => {
+                AgentStateOrigin::Protocol
             }
-            _ => AgentStateTransitionDecision::Ignore,
-        },
-        other => AgentStateTransitionDecision::Accept(other),
+            (origin, _) => origin,
+        }
+    }
+
+    /// Whether the state is the program's own report (extension or OSC 7501), which outranks the
+    /// screen in `derive_status`.
+    pub fn is_provider_report(&self) -> bool {
+        matches!(self, AgentStateOrigin::Agent | AgentStateOrigin::Protocol)
+    }
+
+    /// Whether the daemon itself ended the session's activity (a manual reset or a process
+    /// release), so a turn still in flight was interrupted rather than finished.
+    pub fn interrupts_turn(&self) -> bool {
+        matches!(
+            self,
+            AgentStateOrigin::ManualReset | AgentStateOrigin::ProcessReleased
+        )
+    }
+
+    /// Whether a frame of this origin settles which agent runs in the pane. The daemon's process
+    /// walk (a sighting, a release that keeps the agent that just exited, a provider session read
+    /// from the agent's own process) and the agent's own report are proof; an OSC 7501 `app` is
+    /// whatever string the program chose and a manual reset says nothing about the program. An
+    /// engine name (`engine_owned`) is the hosted agent's container, so only a fresh sighting of
+    /// the engine process itself settles it.
+    pub fn settles_identity(&self, engine_owned: bool) -> bool {
+        if engine_owned {
+            return *self == AgentStateOrigin::ProcessObserved;
+        }
+        match self {
+            AgentStateOrigin::ProcessObserved
+            | AgentStateOrigin::ProcessReleased
+            | AgentStateOrigin::ProcessDiscovered
+            | AgentStateOrigin::Agent => true,
+            AgentStateOrigin::Protocol | AgentStateOrigin::ManualReset => false,
+        }
+    }
+
+    /// Whether a frame of this origin claims the session's activity, which suppresses screen
+    /// inference on the consumer: the agent's own report (for as long as it lives) and a process
+    /// release (the exited agent's screen must not resurrect its activity), and a protocol report.
+    /// A process sighting, a discovered provider session and a manual reset carry no activity of
+    /// their own.
+    pub fn claims_activity(&self) -> bool {
+        match self {
+            AgentStateOrigin::Agent
+            | AgentStateOrigin::ProcessReleased
+            | AgentStateOrigin::Protocol => true,
+            AgentStateOrigin::ProcessObserved
+            | AgentStateOrigin::ProcessDiscovered
+            | AgentStateOrigin::ManualReset => false,
+        }
     }
 }
 
-/// Resolves a legacy (predecessor) baseline frame: accepted only when no state
-/// has been retained for the session yet.
-pub fn resolve_legacy_baseline_transition(
-    has_existing: bool,
-    incoming_origin: AgentStateOrigin,
-) -> AgentStateTransitionDecision {
-    if has_existing {
-        AgentStateTransitionDecision::Ignore
-    } else {
-        AgentStateTransitionDecision::Accept(incoming_origin)
+/// The state words the daemon publishes for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStateWord {
+    Working,
+    Blocked,
+    Idle,
+}
+
+impl AgentStateWord {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AgentStateWord::Working => "working",
+            AgentStateWord::Blocked => "blocked",
+            AgentStateWord::Idle => "idle",
+        }
+    }
+
+    /// The word an agent may report, in its exact spelling. Anything else is a state the UI cannot
+    /// render, and the report is rejected.
+    pub fn admit(word: &str) -> Option<Self> {
+        match word {
+            "working" => Some(AgentStateWord::Working),
+            "blocked" => Some(AgentStateWord::Blocked),
+            "idle" => Some(AgentStateWord::Idle),
+            _ => None,
+        }
+    }
+
+    /// Reads a retained or presented word, tolerating the case and whitespace a foreign producer
+    /// may have left and the presentation words (`waiting` is blocked, `done` is idle).
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim().to_ascii_lowercase().as_str() {
+            "waiting" => Some(AgentStateWord::Blocked),
+            "done" => Some(AgentStateWord::Idle),
+            word => Self::admit(word),
+        }
     }
 }
 
-/// Pure agent state machine pairing producer origin with derived `running` state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AgentStateMachine {
-    origin: Option<AgentStateOrigin>,
-    running: bool,
+/// The activity word a remote client is shown for a session, or `None` for anything outside the
+/// whitelist (`working`, `waiting`, `done`). A blocked session is presented as `waiting`.
+pub fn sanitize_activity_state(state: &str) -> Option<&'static str> {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "working" => Some("working"),
+        "waiting" | "blocked" => Some("waiting"),
+        "done" => Some("done"),
+        _ => None,
+    }
 }
 
-impl AgentStateMachine {
-    pub const fn new() -> Self {
+/// A program status reported through OSC 7501 that still has records (not cleared).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramReportState {
+    Working,
+    Blocked,
+    Done,
+    Error,
+    Idle,
+}
+
+/// One OSC 7501 report: its state, and what a blocked program needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramReport {
+    pub state: ProgramReportState,
+    pub kind: Option<AgentBlockedKind>,
+}
+
+/// The activity part of a session's agent state: what the precedence rules read and decide. The
+/// identity (agent name, provider session) and the blocked detail stay with the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentActivity {
+    /// The state word as published. A frame from another daemon may carry a word this build does
+    /// not know; the rules read it through [`AgentStateWord::parse`].
+    pub word: String,
+    pub origin: AgentStateOrigin,
+    pub outcome: Option<AgentOutcome>,
+    pub kind: Option<AgentBlockedKind>,
+}
+
+impl AgentActivity {
+    fn released(origin: AgentStateOrigin, outcome: Option<AgentOutcome>) -> Self {
         Self {
-            origin: None,
-            running: false,
+            word: AgentStateWord::Idle.as_str().to_string(),
+            origin,
+            outcome,
+            kind: None,
         }
     }
 
-    pub const fn origin(&self) -> Option<AgentStateOrigin> {
-        self.origin
-    }
-
-    pub const fn running(&self) -> bool {
-        self.running
-    }
-
-    pub fn apply_transition(
-        &mut self,
-        incoming_origin: AgentStateOrigin,
-    ) -> AgentStateTransitionDecision {
-        let decision = resolve_agent_state_origin_transition(self.origin, incoming_origin);
-        if let AgentStateTransitionDecision::Accept(accepted) = decision {
-            self.origin = Some(accepted);
-            self.running = matches!(
-                accepted,
-                AgentStateOrigin::Agent | AgentStateOrigin::ProcessObserved
-            );
+    fn protocol(report: ProgramReport) -> Self {
+        let (word, outcome) = match report.state {
+            ProgramReportState::Working => (AgentStateWord::Working, None),
+            ProgramReportState::Blocked => (AgentStateWord::Blocked, None),
+            ProgramReportState::Done => (AgentStateWord::Idle, Some(AgentOutcome::Done)),
+            ProgramReportState::Error => (AgentStateWord::Idle, Some(AgentOutcome::Error)),
+            ProgramReportState::Idle => (AgentStateWord::Idle, None),
+        };
+        Self {
+            word: word.as_str().to_string(),
+            origin: AgentStateOrigin::Protocol,
+            outcome,
+            kind: report
+                .kind
+                .filter(|_| report.state == ProgramReportState::Blocked),
         }
-        decision
     }
 
-    pub fn apply_legacy_baseline(
-        &mut self,
-        incoming_origin: AgentStateOrigin,
-    ) -> AgentStateTransitionDecision {
-        let decision = resolve_legacy_baseline_transition(self.origin.is_some(), incoming_origin);
-        if let AgentStateTransitionDecision::Accept(accepted) = decision {
-            self.origin = Some(accepted);
-            self.running = matches!(
-                accepted,
-                AgentStateOrigin::Agent | AgentStateOrigin::ProcessObserved
-            );
-        }
-        decision
+    fn word_is(&self, word: AgentStateWord) -> bool {
+        AgentStateWord::parse(&self.word) == Some(word)
     }
 }
 
-/// Pure transition function returning both the decision and the updated
-/// `(origin, running)` state machine snapshot.
-pub fn apply_agent_state_transition(
-    current: AgentStateMachine,
-    incoming_origin: AgentStateOrigin,
-) -> (AgentStateTransitionDecision, AgentStateMachine) {
-    let mut next = current;
-    let decision = next.apply_transition(incoming_origin);
-    (decision, next)
+/// One event that may change a session's agent state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStateInput {
+    /// A frame published as the session's state: the agent's own report through ingress, or a
+    /// frame a remote session's producer sent.
+    Report,
+    /// A frame read from a predecessor daemon's attach stream. `unchanged`: it equals the
+    /// retained state.
+    Legacy { is_snapshot: bool, unchanged: bool },
+    /// The pane program's OSC 7501 status; `None` once its records are cleared.
+    Protocol(Option<ProgramReport>),
+    /// The user reset the session's activity.
+    ManualReset,
+    /// A remote session's target exited or disconnected for good.
+    RemoteRelease,
+    /// The pane's agent process left the foreground.
+    ForegroundRelease,
+    /// An agent process owns the PTY (again). `sighted`: the process listing named the agent.
+    /// `other_agent`: it is a different program than the retained identity. `replaced`: it took
+    /// over from another agent with no prompt in between; the caller released that one first.
+    ForegroundObserved {
+        sighted: bool,
+        other_agent: bool,
+        replaced: bool,
+    },
+    /// A provider session id discovered from the agent process. `holds_live_provider`: the
+    /// retained state carries an identity discovery must leave alone.
+    Discovered { holds_live_provider: bool },
+}
+
+/// What a publication does to the retained agent state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentStateEffect {
+    /// Nothing changes and nothing is broadcast.
+    Ignore,
+    /// The incoming frame becomes the state as it is. `baseline`: the first frame of a
+    /// predecessor's session, a quiet baseline rather than a live edge.
+    PublishIncoming { baseline: bool },
+    /// The retained word, kind and detail stay; the origin becomes `origin`, and the outcome is
+    /// dropped when `clear_outcome`.
+    Relabel {
+        origin: AgentStateOrigin,
+        clear_outcome: bool,
+    },
+    /// The daemon replaces the activity with this one; the detail is dropped.
+    Replace(AgentActivity),
+}
+
+impl AgentStateEffect {
+    /// The activity retained after this effect, given the retained one and the incoming frame.
+    pub fn apply(
+        &self,
+        previous: Option<&AgentActivity>,
+        incoming: Option<&AgentActivity>,
+    ) -> Option<AgentActivity> {
+        match self {
+            AgentStateEffect::Ignore => previous.cloned(),
+            AgentStateEffect::PublishIncoming { .. } => incoming.cloned(),
+            AgentStateEffect::Relabel {
+                origin,
+                clear_outcome,
+            } => previous.map(|previous| AgentActivity {
+                word: previous.word.clone(),
+                origin: *origin,
+                outcome: if *clear_outcome {
+                    None
+                } else {
+                    previous.outcome
+                },
+                kind: previous.kind,
+            }),
+            AgentStateEffect::Replace(activity) => Some(activity.clone()),
+        }
+    }
+}
+
+/// Decides what `input` does to a session whose retained activity is `previous`.
+///
+/// - A report or a live predecessor frame always wins; a predecessor's replay never replaces a
+///   retained state, and its first frame is a quiet baseline.
+/// - An OSC 7501 report never replaces a live extension (`Agent`) report. Its clear releases only
+///   a state the protocol itself installed, back to screen inference (`ProcessObserved`, idle).
+/// - A manual reset or a release ends the activity: `idle`, no kind. A foreground release of a
+///   turn the program said was `working` carries `Error`: a finished turn reports `idle` first.
+/// - A process sighting carries no activity. It re-arms a released session, renames a pane a
+///   different program took over, and never touches a live report or a manual reset of the same
+///   agent.
+/// - Discovery names the session only: the word, outcome and kind stay, a self-report or a manual
+///   reset keeps its origin, and a discovered origin never claims the activity.
+pub fn resolve_agent_state(
+    previous: Option<&AgentActivity>,
+    input: AgentStateInput,
+) -> AgentStateEffect {
+    use AgentStateOrigin as Origin;
+    let idle = |origin| AgentStateEffect::Replace(AgentActivity::released(origin, None));
+    match input {
+        AgentStateInput::Report => AgentStateEffect::PublishIncoming { baseline: false },
+        AgentStateInput::Legacy {
+            is_snapshot,
+            unchanged,
+        } => match previous {
+            None => AgentStateEffect::PublishIncoming { baseline: true },
+            Some(_) if is_snapshot || unchanged => AgentStateEffect::Ignore,
+            Some(_) => AgentStateEffect::PublishIncoming { baseline: false },
+        },
+        AgentStateInput::Protocol(report) => {
+            match (previous.map(|previous| previous.origin), report) {
+                (Some(Origin::Agent), _) => AgentStateEffect::Ignore,
+                (_, Some(report)) => AgentStateEffect::Replace(AgentActivity::protocol(report)),
+                (Some(Origin::Protocol), None) => idle(Origin::ProcessObserved),
+                (_, None) => AgentStateEffect::Ignore,
+            }
+        }
+        AgentStateInput::ManualReset => idle(Origin::ManualReset),
+        // Only the release's own exact word counts as already released: a predecessor frame that
+        // spells it otherwise is re-released, so the session is left in the canonical form.
+        AgentStateInput::RemoteRelease => match previous {
+            None => AgentStateEffect::Ignore,
+            Some(previous)
+                if previous.origin == Origin::ProcessReleased
+                    && previous.word == AgentStateWord::Idle.as_str() =>
+            {
+                AgentStateEffect::Ignore
+            }
+            Some(_) => idle(Origin::ProcessReleased),
+        },
+        AgentStateInput::ForegroundRelease => {
+            let died_mid_turn = previous.is_some_and(|previous| {
+                previous.word_is(AgentStateWord::Working) && previous.origin.is_provider_report()
+            });
+            AgentStateEffect::Replace(AgentActivity::released(
+                Origin::ProcessReleased,
+                died_mid_turn.then_some(AgentOutcome::Error),
+            ))
+        }
+        AgentStateInput::ForegroundObserved {
+            sighted,
+            other_agent,
+            replaced,
+        } => match previous {
+            None if sighted => idle(Origin::ProcessObserved),
+            None => AgentStateEffect::Ignore,
+            Some(previous) => {
+                let released = previous.origin == Origin::ProcessReleased;
+                let reporting = previous.origin.is_provider_report();
+                if other_agent && (replaced || released || !reporting) {
+                    idle(Origin::ProcessObserved)
+                } else if released {
+                    AgentStateEffect::Relabel {
+                        origin: Origin::ProcessObserved,
+                        clear_outcome: true,
+                    }
+                } else {
+                    AgentStateEffect::Ignore
+                }
+            }
+        },
+        AgentStateInput::Discovered {
+            holds_live_provider,
+        } => match previous {
+            None => AgentStateEffect::PublishIncoming { baseline: false },
+            Some(_) if holds_live_provider => AgentStateEffect::Ignore,
+            Some(previous) => AgentStateEffect::Relabel {
+                origin: if previous.origin.is_provider_report()
+                    || previous.origin == Origin::ManualReset
+                {
+                    previous.origin
+                } else {
+                    Origin::ProcessDiscovered
+                },
+                clear_outcome: false,
+            },
+        },
+    }
+}
+
+/// The input fields of one trace record: event name, then the flags and report it carries.
+struct TraceInput {
+    event: &'static str,
+    snapshot: bool,
+    unchanged: bool,
+    report: Option<ProgramReport>,
+    sighted: bool,
+    other: bool,
+    replaced: bool,
+    live: bool,
+}
+
+impl TraceInput {
+    fn new(event: &'static str) -> Self {
+        Self {
+            event,
+            snapshot: false,
+            unchanged: false,
+            report: None,
+            sighted: false,
+            other: false,
+            replaced: false,
+            live: false,
+        }
+    }
+}
+
+/// One NDJSON record of `specs/AgentStateTrace.tla`: the input, the incoming frame (if any), the
+/// effect [`resolve_agent_state`] chose and the activity retained after it (`None` for a session
+/// with no state).
+pub fn agent_state_trace_record(
+    step: u64,
+    input: AgentStateInput,
+    incoming: Option<&AgentActivity>,
+    effect: &AgentStateEffect,
+    after: Option<&AgentActivity>,
+) -> String {
+    let fields = match input {
+        AgentStateInput::Report => TraceInput::new("report"),
+        AgentStateInput::Legacy {
+            is_snapshot,
+            unchanged,
+        } => TraceInput {
+            snapshot: is_snapshot,
+            unchanged,
+            ..TraceInput::new("legacy")
+        },
+        AgentStateInput::Protocol(report) => TraceInput {
+            report,
+            ..TraceInput::new("protocol")
+        },
+        AgentStateInput::ManualReset => TraceInput::new("manual_reset"),
+        AgentStateInput::RemoteRelease => TraceInput::new("remote_release"),
+        AgentStateInput::ForegroundRelease => TraceInput::new("foreground_release"),
+        AgentStateInput::ForegroundObserved {
+            sighted,
+            other_agent,
+            replaced,
+        } => TraceInput {
+            sighted,
+            other: other_agent,
+            replaced,
+            ..TraceInput::new("observed")
+        },
+        AgentStateInput::Discovered {
+            holds_live_provider,
+        } => TraceInput {
+            live: holds_live_provider,
+            ..TraceInput::new("discovered")
+        },
+    };
+    let report = match fields.report.map(|report| report.state) {
+        None => "clear",
+        Some(ProgramReportState::Working) => "working",
+        Some(ProgramReportState::Blocked) => "blocked",
+        Some(ProgramReportState::Done) => "done",
+        Some(ProgramReportState::Error) => "error",
+        Some(ProgramReportState::Idle) => "idle",
+    };
+    let effect = match effect {
+        AgentStateEffect::Ignore => "ignore",
+        AgentStateEffect::PublishIncoming { baseline: true } => "baseline",
+        AgentStateEffect::PublishIncoming { baseline: false } => "incoming",
+        AgentStateEffect::Relabel { .. } => "relabel",
+        AgentStateEffect::Replace(_) => "replace",
+    };
+    format!(
+        "{{\"step\":{step},\"event\":\"{}\",\"snapshot\":{},\"unchanged\":{},\"report\":\"{report}\",\"rkind\":\"{}\",\"sighted\":{},\"other\":{},\"replaced\":{},\"live\":{},{},\"effect\":\"{effect}\",\"present\":{},{}}}",
+        fields.event,
+        fields.snapshot,
+        fields.unchanged,
+        kind_trace_name(fields.report.and_then(|report| report.kind)),
+        fields.sighted,
+        fields.other,
+        fields.replaced,
+        fields.live,
+        activity_trace_fields("f_", incoming),
+        after.is_some(),
+        activity_trace_fields("", after),
+    )
+}
+
+/// One NDJSON `sanitize` record of `specs/AgentStateTrace.tla`: a raw activity word and the word
+/// [`sanitize_activity_state`] presents for it (`none` when it is dropped).
+pub fn agent_state_sanitize_record(step: u64, raw: &str) -> String {
+    format!(
+        "{{\"step\":{step},\"event\":\"sanitize\",\"raw\":{},\"presented\":\"{}\"}}",
+        json_string(raw),
+        sanitize_activity_state(raw).unwrap_or("none"),
+    )
+}
+
+fn activity_trace_fields(prefix: &str, activity: Option<&AgentActivity>) -> String {
+    let (origin, word, outcome, kind) = match activity {
+        Some(activity) => (
+            match activity.origin {
+                AgentStateOrigin::Agent => "Agent",
+                AgentStateOrigin::ProcessReleased => "ProcessReleased",
+                AgentStateOrigin::ProcessObserved => "ProcessObserved",
+                AgentStateOrigin::ProcessDiscovered => "ProcessDiscovered",
+                AgentStateOrigin::ManualReset => "ManualReset",
+                AgentStateOrigin::Protocol => "Protocol",
+            },
+            activity.word.as_str(),
+            match activity.outcome {
+                None => "none",
+                Some(AgentOutcome::Done) => "done",
+                Some(AgentOutcome::Error) => "error",
+            },
+            kind_trace_name(activity.kind),
+        ),
+        None => ("None", "idle", "none", "none"),
+    };
+    format!(
+        "\"{prefix}origin\":\"{origin}\",\"{prefix}word\":{},\"{prefix}outcome\":\"{outcome}\",\"{prefix}kind\":\"{kind}\"",
+        json_string(word),
+    )
+}
+
+fn kind_trace_name(kind: Option<AgentBlockedKind>) -> &'static str {
+    match kind {
+        None => "none",
+        Some(AgentBlockedKind::Permission) => "permission",
+        Some(AgentBlockedKind::Question) => "question",
+        Some(AgentBlockedKind::Auth) => "auth",
+    }
+}
+
+fn json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            ch if u32::from(ch) < 0x20 => out.push_str(&format!("\\u{:04x}", u32::from(ch))),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -396,79 +866,166 @@ mod tests {
         assert_eq!(reg.hibernation_candidates_at(200, 100), vec!["bg"]);
     }
 
+    fn activity(word: &str, origin: AgentStateOrigin) -> AgentActivity {
+        AgentActivity {
+            word: word.to_string(),
+            origin,
+            outcome: None,
+            kind: None,
+        }
+    }
+
     #[test]
-    fn agent_state_origin_precedence() {
+    fn agent_state_precedence() {
+        let agent = activity("working", AgentStateOrigin::Agent);
+        let same_agent = AgentStateInput::ForegroundObserved {
+            sighted: true,
+            other_agent: false,
+            replaced: false,
+        };
+        let working = Some(ProgramReport {
+            state: ProgramReportState::Working,
+            kind: None,
+        });
         assert_eq!(
-            resolve_agent_state_origin_transition(
-                Some(AgentStateOrigin::ProcessReleased),
-                AgentStateOrigin::ProcessObserved
+            resolve_agent_state(Some(&agent), AgentStateInput::Protocol(working)),
+            AgentStateEffect::Ignore
+        );
+        assert_eq!(
+            resolve_agent_state(Some(&agent), same_agent),
+            AgentStateEffect::Ignore
+        );
+        let released = resolve_agent_state(Some(&agent), AgentStateInput::ForegroundRelease)
+            .apply(Some(&agent), None)
+            .expect("a release leaves a state");
+        assert_eq!(released.origin, AgentStateOrigin::ProcessReleased);
+        assert_eq!(released.word, "idle");
+        assert_eq!(released.outcome, Some(AgentOutcome::Error));
+        let rearmed = resolve_agent_state(Some(&released), same_agent)
+            .apply(Some(&released), None)
+            .expect("a sighting re-arms a release");
+        assert_eq!(rearmed.origin, AgentStateOrigin::ProcessObserved);
+        assert_eq!(rearmed.outcome, None);
+        assert_eq!(
+            resolve_agent_state(Some(&released), AgentStateInput::RemoteRelease),
+            AgentStateEffect::Ignore
+        );
+        assert_eq!(
+            resolve_agent_state(
+                None,
+                AgentStateInput::Legacy {
+                    is_snapshot: true,
+                    unchanged: false
+                }
             ),
-            AgentStateTransitionDecision::Accept(AgentStateOrigin::ProcessObserved)
+            AgentStateEffect::PublishIncoming { baseline: true }
         );
         assert_eq!(
-            resolve_agent_state_origin_transition(
-                Some(AgentStateOrigin::Agent),
-                AgentStateOrigin::ProcessObserved
+            resolve_agent_state(
+                Some(&agent),
+                AgentStateInput::Legacy {
+                    is_snapshot: true,
+                    unchanged: false
+                }
             ),
-            AgentStateTransitionDecision::Ignore
+            AgentStateEffect::Ignore
         );
+    }
+
+    #[test]
+    fn only_the_exact_released_word_skips_a_remote_release() {
+        let exact = activity("idle", AgentStateOrigin::ProcessReleased);
         assert_eq!(
-            resolve_agent_state_origin_transition(None, AgentStateOrigin::ProcessObserved),
-            AgentStateTransitionDecision::Ignore
+            resolve_agent_state(Some(&exact), AgentStateInput::RemoteRelease),
+            AgentStateEffect::Ignore
         );
+        let foreign = activity("IDLE", AgentStateOrigin::ProcessReleased);
         assert_eq!(
-            resolve_agent_state_origin_transition(
-                Some(AgentStateOrigin::Agent),
+            resolve_agent_state(Some(&foreign), AgentStateInput::RemoteRelease)
+                .apply(Some(&foreign), None),
+            Some(exact)
+        );
+    }
+
+    #[test]
+    fn origins_that_interrupt_and_settle_identity() {
+        let interrupting: Vec<_> = ALL_ORIGINS
+            .into_iter()
+            .filter(AgentStateOrigin::interrupts_turn)
+            .collect();
+        assert_eq!(
+            interrupting,
+            [
+                AgentStateOrigin::ProcessReleased,
                 AgentStateOrigin::ManualReset
-            ),
-            AgentStateTransitionDecision::Accept(AgentStateOrigin::ManualReset)
+            ]
         );
-        assert_eq!(
-            resolve_legacy_baseline_transition(true, AgentStateOrigin::Agent),
-            AgentStateTransitionDecision::Ignore
-        );
-        assert_eq!(
-            resolve_legacy_baseline_transition(false, AgentStateOrigin::Agent),
-            AgentStateTransitionDecision::Accept(AgentStateOrigin::Agent)
-        );
+        for origin in ALL_ORIGINS {
+            assert_eq!(
+                origin.settles_identity(true),
+                origin == AgentStateOrigin::ProcessObserved
+            );
+            assert_eq!(
+                origin.settles_identity(false),
+                !matches!(
+                    origin,
+                    AgentStateOrigin::Protocol | AgentStateOrigin::ManualReset
+                )
+            );
+        }
+    }
 
-        let mut sm = AgentStateMachine::new();
-        assert_eq!(sm.origin(), None);
-        assert!(!sm.running());
-        assert_eq!(
-            sm.apply_legacy_baseline(AgentStateOrigin::Agent),
-            AgentStateTransitionDecision::Accept(AgentStateOrigin::Agent)
-        );
-        assert_eq!(sm.origin(), Some(AgentStateOrigin::Agent));
-        assert!(sm.running());
+    const ALL_ORIGINS: [AgentStateOrigin; 6] = [
+        AgentStateOrigin::Agent,
+        AgentStateOrigin::ProcessReleased,
+        AgentStateOrigin::ProcessObserved,
+        AgentStateOrigin::ProcessDiscovered,
+        AgentStateOrigin::ManualReset,
+        AgentStateOrigin::Protocol,
+    ];
 
-        let (dec, sm2) = apply_agent_state_transition(sm, AgentStateOrigin::ProcessObserved);
-        assert_eq!(dec, AgentStateTransitionDecision::Ignore);
-        assert_eq!(sm2, sm);
+    #[test]
+    fn discovery_names_the_session_and_keeps_a_manual_reset() {
+        let discovered = AgentStateInput::Discovered {
+            holds_live_provider: false,
+        };
+        for origin in [
+            AgentStateOrigin::Agent,
+            AgentStateOrigin::Protocol,
+            AgentStateOrigin::ManualReset,
+        ] {
+            let retained = activity("idle", origin);
+            assert_eq!(
+                resolve_agent_state(Some(&retained), discovered).apply(Some(&retained), None),
+                Some(retained)
+            );
+        }
+        let released = activity("idle", AgentStateOrigin::ProcessReleased);
+        let after = resolve_agent_state(Some(&released), discovered)
+            .apply(Some(&released), None)
+            .expect("discovery relabels a release");
+        assert_eq!(after.origin, AgentStateOrigin::ProcessDiscovered);
+        assert!(!after.origin.claims_activity());
+    }
 
-        let (dec, sm3) = apply_agent_state_transition(sm2, AgentStateOrigin::ProcessReleased);
+    #[test]
+    fn activity_words_are_whitelisted() {
         assert_eq!(
-            dec,
-            AgentStateTransitionDecision::Accept(AgentStateOrigin::ProcessReleased)
+            AgentStateWord::admit("working"),
+            Some(AgentStateWord::Working)
         );
-        assert_eq!(sm3.origin(), Some(AgentStateOrigin::ProcessReleased));
-        assert!(!sm3.running());
-
-        let (dec, sm4) = apply_agent_state_transition(sm3, AgentStateOrigin::ProcessObserved);
+        assert_eq!(AgentStateWord::admit("Working"), None);
         assert_eq!(
-            dec,
-            AgentStateTransitionDecision::Accept(AgentStateOrigin::ProcessObserved)
+            AgentStateWord::parse(" Working "),
+            Some(AgentStateWord::Working)
         );
-        assert_eq!(sm4.origin(), Some(AgentStateOrigin::ProcessObserved));
-        assert!(sm4.running());
-
-        let (dec, sm5) = apply_agent_state_transition(sm4, AgentStateOrigin::ManualReset);
         assert_eq!(
-            dec,
-            AgentStateTransitionDecision::Accept(AgentStateOrigin::ManualReset)
+            AgentStateWord::parse("waiting"),
+            Some(AgentStateWord::Blocked)
         );
-        assert_eq!(sm5.origin(), Some(AgentStateOrigin::ManualReset));
-        assert!(!sm5.running());
+        assert_eq!(AgentStateWord::parse(" Done"), Some(AgentStateWord::Idle));
+        assert_eq!(sanitize_activity_state(" Blocked "), Some("waiting"));
+        assert_eq!(sanitize_activity_state("idle"), None);
     }
 
     #[test]

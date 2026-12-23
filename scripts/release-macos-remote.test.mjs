@@ -201,6 +201,9 @@ test("createMacosRemoteBuildScript: waits for foreign cargo/rustc before compili
   const lock = script.indexOf("ferryx_lock_cargo_target '/Users/builder/ferryx-releases/cargo-target.lock' 3600\n");
   assert.ok(lock > 0 && lock < script.indexOf("ferryx_foreign_builds"));
   assert.match(script, /^trap ferryx_unlock_cargo_target EXIT$/m);
+  // The host's build lock comes first, in the order release-macos-prebuilt.sh takes them too.
+  const hostLock = script.indexOf('FERRYX_BUILD_LOCK_WAIT=3600 "$HOME/.local/bin/ferryx-build-lock" hold $$\n');
+  assert.ok(hostLock > 0 && hostLock < lock);
   assert.match(
     createMacosRemoteBuildScript({ ...args, env: { FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES: "90" } }),
     /^foreign_wait_cap=5400$/m,

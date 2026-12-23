@@ -429,6 +429,354 @@ async fn capability_absence_fails_closed() {
     cleanup(root, task).await;
 }
 
+/// D21: a host that does not advertise supervisorBotsV1 (every host before it) never receives a
+/// fence of a bot other than `default`: the send and the fence push are refused with
+/// SUPERVISOR_PEER_TOO_OLD before anything is sent.
+#[tokio::test]
+async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
+    let (root, service, host, task) = fixture(Router::new()).await;
+    let work = || crate::agent_control::fence::SupervisorFence::new("user-1", 2).for_bot("work");
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::AgentControl {
+                    op: crate::agent_control::AgentControlOp::Send {
+                        session_id: "s-1".into(),
+                        text: "hi".into(),
+                        request_id: Some("work-send".into()),
+                    },
+                    fence: Some(work()),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorFence {
+                    account: "user-1".into(),
+                    fence: 2,
+                    supervisor_id: Some("work".into()),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
+    cleanup(root, task).await;
+}
+
+/// D8/D20: a non-default bot memory exchange never goes to a peer without `supervisorBotsV1`.
+/// When the pairing itself lacks an attach key, the E2E-only guard refuses first with
+/// `REPAIR_REQUIRED`; once E2E-paired, a peer without `supervisorBotsV1` (even when it advertises
+/// `supervisorMemorySyncV1`) is refused `SUPERVISOR_PEER_TOO_OLD` before anything is sent.
+#[tokio::test]
+async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old() {
+    use base64::Engine as _;
+
+    let default_route = Operation::SupervisorPeerMemorySync {
+        exchange: json!({ "fromMachineId": "mach-a", "pushed": [], "pullSince": 0 }),
+    }
+    .route()
+    .unwrap();
+    assert_eq!(default_route.bots_capability, None);
+
+    let work_route = Operation::SupervisorPeerMemorySync {
+        exchange: json!({
+            "fromMachineId": "mach-a",
+            "pushed": [],
+            "pullSince": 0,
+            "supervisorId": "work"
+        }),
+    }
+    .route()
+    .unwrap();
+    assert_eq!(work_route.bots_capability, Some("supervisorBotsV1"));
+
+    // Unattached pairing refuses before probing capabilities (E2E-only invariant).
+    let (root, service, host, task) = fixture(Router::new()).await;
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorPeerMemorySync {
+                    exchange: json!({
+                        "fromMachineId": "mach-a",
+                        "pushed": [],
+                        "pullSince": 0,
+                        "supervisorId": "work"
+                    }),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "REPAIR_REQUIRED");
+    cleanup(root, task).await;
+
+    // E2E-attached pairing without `supervisorBotsV1` refuses with `SUPERVISOR_PEER_TOO_OLD`.
+    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = service
+        .test_pair_attached(
+            super::super::inventory::Pairing {
+                relay_origin: "https://relay.example".into(),
+                machine_id: "a".into(),
+                display_label: "fixture".into(),
+                grant_scope: GrantScope::Machine,
+                device_token: "fixture-secret".into(),
+            },
+            super::super::inventory::HostAttach {
+                machine_attach_public_key: base64::engine::general_purpose::STANDARD
+                    .encode([7u8; 32]),
+                enrollment_epoch: "1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store_cached_capabilities(
+        capabilities_cache_key(&host),
+        m::Capabilities {
+            api_version: 1,
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            platform: m::Platform::Linux,
+            access_scope: m::AccessScope::Machine,
+            permission: m::Permission::Control,
+            capabilities: vec![
+                crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY.into(),
+            ],
+            limits: m::Limits {
+                directory_entries: 1000,
+                terminal_sessions: 64,
+            },
+            schema_fingerprint: None,
+            schema_major: None,
+            published_origins: Vec::new(),
+            reference_host_id: None,
+        },
+    );
+    let error = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorPeerMemorySync {
+                    exchange: json!({
+                        "fromMachineId": "mach-a",
+                        "pushed": [],
+                        "pullSince": 0,
+                        "supervisorId": "work"
+                    }),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    evict_capabilities_for_host(&host.host_id, host.generation);
+    assert_eq!(
+        error.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
+    crate::ipc::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() {
+    use base64::Engine as _;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let overlong = "a".repeat(ferryx_hub::supervisor_home::MAX_SUPERVISOR_ID_LEN + 1);
+    for bad in [
+        json!(null),
+        json!(123),
+        json!(true),
+        json!(["work"]),
+        json!("../escape"),
+        json!(overlong),
+    ] {
+        let route = Operation::SupervisorPeerMemorySync {
+            exchange: json!({
+                "fromMachineId": "mach-a",
+                "pushed": [],
+                "pullSince": 0,
+                "supervisorId": bad,
+            }),
+        }
+        .route();
+        let Some(err) = route.err() else {
+            panic!("supervisorId={bad} was routed");
+        };
+        assert_eq!(
+            err.code, "INVALID_REQUEST",
+            "must reject supervisorId={bad}"
+        );
+    }
+
+    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let alloc_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_route = Arc::clone(&alloc_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route(
+        "/api/v1/attach/session",
+        post(move || {
+            let hits_for_route = Arc::clone(&hits_for_route);
+            async move {
+                hits_for_route.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "code": "TEST_E2E_REACHED", "message": "reached" } })),
+                )
+            }
+        }),
+    );
+    let server_task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = service
+        .test_pair_attached(
+            super::super::inventory::Pairing {
+                relay_origin: origin,
+                machine_id: "a".into(),
+                display_label: "fixture".into(),
+                grant_scope: GrantScope::Machine,
+                device_token: "fixture-secret".into(),
+            },
+            super::super::inventory::HostAttach {
+                machine_attach_public_key: base64::engine::general_purpose::STANDARD
+                    .encode([7u8; 32]),
+                enrollment_epoch: "1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    store_cached_capabilities(
+        capabilities_cache_key(&host),
+        m::Capabilities {
+            api_version: 1,
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            platform: m::Platform::Linux,
+            access_scope: m::AccessScope::Machine,
+            permission: m::Permission::Control,
+            capabilities: vec![
+                crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY.into(),
+            ],
+            limits: m::Limits {
+                directory_entries: 1000,
+                terminal_sessions: 64,
+            },
+            schema_fingerprint: None,
+            schema_major: None,
+            published_origins: Vec::new(),
+            reference_host_id: None,
+        },
+    );
+
+    // Non-default bot still fails closed before touching E2E transport.
+    let work_err = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorPeerMemorySync {
+                    exchange: json!({
+                        "fromMachineId": "mach-a",
+                        "pushed": [],
+                        "pullSince": 0,
+                        "supervisorId": "work"
+                    }),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        work_err.code,
+        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+    );
+    assert_eq!(alloc_hits.load(Ordering::SeqCst), 0);
+
+    // Invalid supervisorId also fails locally before touching E2E transport.
+    let null_err = MachineClient::new()
+        .execute(
+            &service,
+            request(
+                &host,
+                Operation::SupervisorPeerMemorySync {
+                    exchange: json!({
+                        "fromMachineId": "mach-a",
+                        "pushed": [],
+                        "pullSince": 0,
+                        "supervisorId": null
+                    }),
+                },
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(null_err.code, "INVALID_REQUEST");
+    assert_eq!(alloc_hits.load(Ordering::SeqCst), 0);
+
+    // Absent supervisorId and explicit "default" both pass MachineClient::execute capability
+    // routing and reach the peer without `supervisorBotsV1`.
+    // The POSTs are session allocations, not deliveries: the refused mux dial falls back to the
+    // legacy tunnel (`secure_http::shared_request`), which allocates again, and neither writes
+    // the exchange. So assert that each id reaches the transport, not how often it allocates.
+    for payload in [
+        json!({ "fromMachineId": "mach-a", "pushed": [], "pullSince": 0 }),
+        json!({
+            "fromMachineId": "mach-a",
+            "pushed": [],
+            "pullSince": 0,
+            "supervisorId": "default"
+        }),
+    ] {
+        let before = alloc_hits.load(Ordering::SeqCst);
+        let err = MachineClient::new()
+            .execute(
+                &service,
+                request(
+                    &host,
+                    Operation::SupervisorPeerMemorySync { exchange: payload },
+                ),
+            )
+            .await
+            .unwrap_err();
+        // The fixture's 400 to the allocation, so the request got past every local refusal.
+        assert_eq!(err.code, "E2E_UNSUPPORTED");
+        assert!(alloc_hits.load(Ordering::SeqCst) > before);
+    }
+
+    evict_capabilities_for_host(&host.host_id, host.generation);
+    cleanup(root, server_task).await;
+}
+
 /// A peer that does not advertise vaultRemoteLeaseV1 (an older build) is refused with the plan's
 /// stable code before any lease payload is sent: the fixture host lists no vault capability.
 #[tokio::test]
@@ -2086,28 +2434,59 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("fenced-id".into()),
         },
-        fence: Some(crate::agent_control::fence::SupervisorFence {
-            account: "user-1".into(),
-            fence: 7,
-        }),
+        fence: Some(crate::agent_control::fence::SupervisorFence::new(
+            "user-1", 7,
+        )),
     };
     let route = fenced.route().expect("fenced send route");
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["supervisorFence"], 7);
     assert_eq!(body["supervisorAccount"], "user-1");
     assert_eq!(body["requestId"], "fenced-id");
+    // The default bot's fence never names the bot, so an older host reads it unchanged.
+    assert!(body.get("supervisorId").is_none());
+    assert_eq!(route.bots_capability, None);
+
+    // Another bot's fence names it and needs a host that tells bots apart.
+    let work = Operation::AgentControl {
+        op: AgentControlOp::Send {
+            session_id: "s-1".into(),
+            text: "hi".into(),
+            request_id: Some("work-id".into()),
+        },
+        fence: Some(crate::agent_control::fence::SupervisorFence::new("user-1", 2).for_bot("work")),
+    };
+    let route = work.route().expect("work send route");
+    let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["supervisorId"], "work");
+    assert_eq!(body["supervisorFence"], 2);
+    assert_eq!(route.bots_capability, Some("supervisorBotsV1"));
 
     // A new holder's fence push rides POST supervisor/fence behind its own capability.
     let push = Operation::SupervisorFence {
         account: "user-1".into(),
         fence: 8,
+        supervisor_id: None,
     };
     let route = push.route().expect("fence push route");
     assert_eq!(route.capability, Some("supervisorFenceV1"));
+    assert_eq!(route.bots_capability, None);
     assert_eq!(route.segments, vec!["supervisor", "fence"]);
     assert_eq!(route.method, Method::POST);
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
     assert_eq!(body, serde_json::json!({ "account": "user-1", "fence": 8 }));
+    let push = Operation::SupervisorFence {
+        account: "user-1".into(),
+        fence: 3,
+        supervisor_id: Some("work".into()),
+    };
+    let route = push.route().expect("work fence push route");
+    assert_eq!(route.bots_capability, Some("supervisorBotsV1"));
+    let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "account": "user-1", "fence": 3, "supervisorId": "work" })
+    );
 
     let wait = Operation::AgentControl {
         op: AgentControlOp::Wait {
@@ -2740,12 +3119,15 @@ fn supervisor_peer_operations_ride_end_to_end_only_peer_routes() {
     let peer = crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY;
     let read = Operation::SupervisorRead {
         request: SupervisorReadAction::Snapshot,
+        supervisor_id: None,
     };
     let converse = Operation::SupervisorConverse {
         input: json!({"text": "hi", "mentions": [], "requestId": "r1"}),
+        supervisor_id: None,
     };
     let control = Operation::SupervisorControl {
         action: json!({"action": "setPaused", "laneKey": "l", "paused": true}),
+        supervisor_id: None,
     };
     for (operation, path, body) in [
         (&read, "read", json!({"view": "snapshot"})),
@@ -2798,6 +3180,7 @@ fn every_supervisor_read_view_accepts_a_real_holder_panel() {
     ] {
         let route = Operation::SupervisorRead {
             request: request.clone(),
+            supervisor_id: None,
         }
         .route()
         .unwrap();
@@ -2832,6 +3215,7 @@ fn peer_memory_sync_and_chat_carry_a_full_page_and_a_full_recall() {
 
     let chat = Operation::SupervisorPeerChat {
         op: json!({ "op": "sendTurn", "threadId": "t", "input": { "prompt": "hi" } }),
+        supervisor_id: None,
     }
     .route()
     .unwrap();
@@ -2864,6 +3248,7 @@ async fn a_peer_operation_without_an_attach_key_is_refused_before_anything_is_se
     .await;
     let operation = Operation::SupervisorRead {
         request: crate::daemon::protocol::SupervisorReadAction::Snapshot,
+        supervisor_id: None,
     };
     let error = MachineClient::new()
         .execute(&service, request(&host, operation))
@@ -2913,4 +3298,79 @@ async fn supervisor_events_without_an_attach_key_open_no_socket() {
         0,
         "the events socket must not reach the plaintext relay"
     );
+}
+
+// Peer reads are end-to-end only, so the wire body is checked on the route a send builds.
+#[test]
+fn supervisor_peer_operations_serialize_supervisor_id_by_peer_capability() {
+    use crate::daemon::protocol::SupervisorReadAction;
+    let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+    let sent = |supervisor_id: Option<&str>, peer_tells_bots_apart: bool| {
+        let mut route = Operation::SupervisorRead {
+            request: SupervisorReadAction::Snapshot,
+            supervisor_id: supervisor_id.map(str::to_owned),
+        }
+        .route()
+        .unwrap();
+        stamp_bot_id(&mut route, peer_tells_bots_apart).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&route.body.unwrap()).unwrap();
+        (route.bots_capability, body.get("supervisorId").cloned())
+    };
+
+    assert_eq!(sent(None, true), (None, Some(json!("default"))));
+    assert_eq!(sent(Some("default"), false), (None, None));
+    assert_eq!(sent(Some("work"), true), (Some(bots), Some(json!("work"))));
+    // A peer without the capability is refused `work` by `bots_capability` before any send.
+    assert_eq!(sent(Some("work"), false).0, Some(bots));
+}
+
+/// A peer without `supervisorAgentMemorySyncV1` gets the body of today, byte for byte.
+#[test]
+fn a_memory_exchange_carries_agent_memory_only_to_a_peer_that_syncs_it() {
+    let old = json!({ "fromMachineId": "mach-a", "pushed": [], "pullSince": 0 });
+    let mut new = old.clone();
+    new["agentMemory"] = json!({ "harnesses": [{ "harness": "mhc", "pullSince": 0, "rows": [] }] });
+    let sent = |exchange: &serde_json::Value, peer_syncs_agents: bool| {
+        let operation = Operation::SupervisorPeerMemorySync {
+            exchange: exchange.clone(),
+        };
+        let mut route = operation.route().unwrap();
+        strip_agent_memory(&mut route, &operation, peer_syncs_agents).unwrap();
+        route.body.unwrap()
+    };
+    assert_eq!(sent(&new, false), sent(&old, true));
+    let kept: serde_json::Value = serde_json::from_slice(&sent(&new, true)).unwrap();
+    assert_eq!(kept["agentMemory"], new["agentMemory"]);
+}
+
+/// The frontend hands `Operation` to the daemon: an explicit `null` must not fence `default`.
+#[test]
+fn a_fence_push_refuses_a_supervisor_id_that_is_not_a_bot_id() {
+    let push = |id: Option<serde_json::Value>| {
+        let mut body = json!({"kind": "supervisorFence", "account": "user-1", "fence": 3});
+        if let Some(id) = id {
+            body["supervisorId"] = id;
+        }
+        serde_json::from_value::<Operation>(body)
+    };
+    for bad in [
+        json!(null),
+        json!(7),
+        json!(""),
+        json!("No Such Bot"),
+        json!("a".repeat(33)),
+    ] {
+        assert!(push(Some(bad.clone())).is_err(), "supervisorId {bad}");
+    }
+    assert!(matches!(
+        push(None),
+        Ok(Operation::SupervisorFence {
+            supervisor_id: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        push(Some(json!("work"))),
+        Ok(Operation::SupervisorFence { supervisor_id: Some(id), .. }) if id == "work"
+    ));
 }

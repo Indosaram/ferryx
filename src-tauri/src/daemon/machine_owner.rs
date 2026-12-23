@@ -306,6 +306,7 @@ impl DaemonSessionService {
                     }
                 }
 
+                service.label_inventory_sessions(&mut sessions);
                 Ok::<_, String>(Sessions {
                     revision: revision?,
                     completeness,

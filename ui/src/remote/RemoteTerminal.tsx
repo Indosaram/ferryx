@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronLeft, ClipboardCopy, EllipsisVertical, Keyboard, SendHorizontal, Sun, Type } from "lucide-react";
 
 import {
@@ -18,7 +19,6 @@ import {
   REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY,
 } from "../lib/storageKeys";
 import { MobileSheet } from "./chat/MobileSheet";
-import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { parseInputControlMessage, type InputAckMessage, type InputResetMessage } from "../lib/terminalProtocol";
 import type { TransportPreference } from "../lib/directPathUpgrade";
@@ -32,6 +32,8 @@ import {
   stripTerminalControlSequences,
 } from "./remoteTerminalFrames";
 import { useTerminalSettings } from "../lib/terminalSettings";
+import { copyTextToClipboard } from "../lib/clipboard";
+import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { isTauriRuntime } from "../lib/tauri";
 import { composeJamoRuns, isUncomposedJamoRun } from "./hangulComposition";
 import { haptic } from "./haptics";
@@ -127,6 +129,13 @@ type RemoteTerminalProps = {
   /** Dials a local transport instead of a gateway socket (desktop compatibility renderer). */
   readonly createLocalSocket?: (sessionId: string) => WebSocketLike;
   readonly connectionNoticeShown?: boolean;
+  /**
+   * Where the page's own menu shows this terminal's options (null while that menu is closed).
+   * Omitted, the terminal keeps its own options button and sheet.
+   */
+  readonly optionsContainer?: HTMLElement | null;
+  /** Closes the page's menu after an option that hands focus back to the terminal. */
+  readonly onOptionsClose?: () => void;
   /** Paired host the attach belongs to; keys the failed-route memory (defaults to the transport URL). */
   readonly hostId?: string;
   /**
@@ -910,6 +919,8 @@ export function RemoteTerminal({
   showKeyDock = true,
   createLocalSocket,
   connectionNoticeShown = false,
+  optionsContainer,
+  onOptionsClose,
   hostId,
   attachRoutes,
 }: RemoteTerminalProps) {
@@ -936,6 +947,8 @@ export function RemoteTerminal({
   const machineTransport = isAccountSession === true && createWebSocket !== undefined;
   const wheelRemainderRowsRef = useRef(0);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const cellMeasureRef = useRef<HTMLSpanElement>(null);
   const inputSinkRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
@@ -966,7 +979,7 @@ export function RemoteTerminal({
     storePreference(REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY, next);
   }, []);
   const [terminalMenuOpen, setTerminalMenuOpen] = useState(false);
-  useOverlayHistory(showKeyDock && terminalMenuOpen, () => setTerminalMenuOpen(false));
+  const hostedOptions = optionsContainer !== undefined;
   const [keepScreenOn, setKeepScreenOnState] = useState(readStoredKeepScreenOn);
   const wakeLockSupported = isScreenWakeLockSupported();
   const setKeepScreenOn = useCallback((next: boolean) => {
@@ -1222,6 +1235,7 @@ export function RemoteTerminal({
   const [selection, setSelection] = useState<GridSelectionRange | null>(null);
 
   const touchStartRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
+  const mousePointerDownRef = useRef<{ readonly pointerId: number; readonly x: number; readonly y: number } | null>(null);
   const touchLastRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
   const touchGestureRef = useRef<"scroll" | "swipe" | "select" | null>(null);
   const accumulatedScrollDeltaYRef = useRef<number>(0);
@@ -1279,10 +1293,14 @@ export function RemoteTerminal({
     (lineInputRef.current ?? inputSinkRef.current)?.focus({ preventScroll: true });
   }, []);
 
+  const elementOf = (target: EventTarget | null | undefined): Element | null =>
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+
   /** Opens the file path printed under a viewport point; false when there is none to open. */
-  const openFileLinkAt = (clientX: number, clientY: number): boolean => {
+  const openFileLinkAt = (clientX: number, clientY: number, target?: EventTarget | null): boolean => {
     const surface = surfaceRef.current;
     if (!onOpenFile || !surface || !grid || cellMetrics.width <= 0 || cellMetrics.height <= 0) return false;
+    if (elementOf(target)?.closest('button, a, [role="status"]')) return false;
     const rect = surface.getBoundingClientRect();
     const hitEl =
       typeof document.elementFromPoint === "function"
@@ -1293,7 +1311,11 @@ export function RemoteTerminal({
     const fallbackRow = Math.floor((clientY - rect.top + surface.scrollTop) / cellMetrics.height);
     const line = Number.isInteger(domRow)
       ? (grid.lines.find((candidate) => candidate.index === domRow) ?? grid.lines[domRow])
-      : grid.lines[fallbackRow];
+      : fallbackRow >= 0
+        ? (grid.lines[fallbackRow]?.index === fallbackRow
+            ? grid.lines[fallbackRow]
+            : grid.lines.find((candidate) => candidate.index === fallbackRow))
+        : undefined;
     if (!line) return false;
     const originLeft = lineEl ? lineEl.getBoundingClientRect().left : rect.left - surface.scrollLeft;
     const col = Math.floor((clientX - originLeft) / cellMetrics.width);
@@ -1536,6 +1558,10 @@ export function RemoteTerminal({
     let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
     let backoffAttempt = 0;
     let reconnectAttempts = 0;
+    // Where the host said its output ended. A redial asks only for what follows it: the screen is
+    // sent whole either way, and replaying a long history leaves hosts without
+    // `without_history` no room for the first screen, which closed every attempt.
+    let attachedEndSequence: string | null = null;
     let disposed = false;
     let dialSequence = 0;
     let wakeMicrotask = false;
@@ -2203,6 +2229,9 @@ export function RemoteTerminal({
 
                 if (addressed) {
                   identityConfirmed = true;
+                  if (typeof parsed.endSequence === "string" && /^[1-9]\d*$/.test(parsed.endSequence)) {
+                    attachedEndSequence = parsed.endSequence;
+                  }
                   currentIncarnation = String(parsed.generation);
                   clearHandshakeTimer();
                   isTerminalReadyRef.current = true;
@@ -2285,7 +2314,7 @@ export function RemoteTerminal({
         const displace = takeoverBudgetRef.current;
         takeoverBudgetRef.current = false;
         if (displace) onTakeoverConsumed?.();
-        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}`;
+        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
         try {
           const socketOrPromise = createWebSocket(pathAndQuery);
           if (socketOrPromise instanceof Promise) {
@@ -2747,9 +2776,9 @@ export function RemoteTerminal({
           }
         } else if (touchGestureRef.current === null && Math.abs(deltaX) <= 8 && Math.abs(deltaY) <= 8) {
           setSelection(null);
-          if (openFileLinkAt(endX, endY)) {
+          if (!outcomeVisible && openFileLinkAt(endX, endY, event.target)) {
             event.preventDefault();
-          } else {
+          } else if (!outcomeVisible) {
             focusInput();
           }
         }
@@ -3176,9 +3205,87 @@ export function RemoteTerminal({
     terminalOutcome?.state === "blocked" &&
     terminalOutcome.blockedReason === "CONTROL_CONFLICT";
 
+  const terminalOptions = (
+    <>
+        <button
+          type="button"
+          data-testid="remote-terminal-copy-screen"
+          disabled={!grid}
+          onClick={copyScreen}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+        >
+          <ClipboardCopy className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Copy screen</span>
+            <span role="status" className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
+              {copyState === "copied" ? "Copied" : copyState === "failed" ? "This browser blocked copying" : "Copy the visible terminal text"}
+            </span>
+          </span>
+        </button>
+        <button
+          type="button"
+          data-testid="remote-terminal-reset-text-size"
+          disabled={userFontSize === null}
+          onClick={() => setUserFontSize(null)}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+        >
+          <Type className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Reset text size</span>
+            <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">Pinch the terminal to change it; now {activeFontSize}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          data-testid="remote-terminal-show-keyboard"
+          onClick={() => {
+            setTerminalMenuOpen(false);
+            onOptionsClose?.();
+            focusInput();
+          }}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <Keyboard className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Show keyboard</span>
+            <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">Or tap the terminal to type</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={keepScreenOn && wakeLockSupported}
+          disabled={!wakeLockSupported}
+          data-testid="remote-terminal-keep-screen-on"
+          onClick={() => setKeepScreenOn(!keepScreenOn)}
+          className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+        >
+          <Sun className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-base leading-5">Keep screen on</span>
+            <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
+              {wakeLockSupported ? "Only while this terminal is open" : "This browser can't keep the screen on"}
+            </span>
+          </span>
+          <span
+            aria-hidden="true"
+            className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors ${keepScreenOn && wakeLockSupported ? "bg-chat-primary" : "bg-chat-foreground-secondary/40"}`}
+          >
+            <span className={`inline-block size-5 rounded-full bg-chat-primary-foreground transition-transform motion-reduce:transition-none ${keepScreenOn && wakeLockSupported ? "translate-x-[18px]" : "translate-x-0.5"}`} />
+          </span>
+        </button>
+    </>
+  );
+  const statusHidden = connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null);
+  const canRetryNow = !connected && !outcomeVisible && retryInSeconds !== null;
+  // With its options hosted elsewhere and nothing to report, the header takes no row at all.
+  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || canRetryNow;
+
   return (
     <div className={`flex min-h-0 flex-col overflow-hidden bg-terminal text-chat-foreground ${embedded ? "h-full flex-1" : "h-[100dvh]"}`}>
-      <div className={`flex shrink-0 items-center border-b border-chat-header-border bg-chat-header px-2 ${showTitleBar ? "h-11 justify-between" : "min-h-7 justify-end"} ${showKeyDock && !showTitleBar ? "[@media(pointer:coarse)]:min-h-11" : ""}`}>
+      <div className={headerRow
+        ? `flex shrink-0 items-center border-b border-chat-header-border bg-chat-header px-2 ${showTitleBar ? "h-11 justify-between" : "min-h-7 justify-end"} ${showKeyDock && !showTitleBar ? "[@media(pointer:coarse)]:min-h-11" : ""}`
+        : "contents"}>
         {showTitleBar ? (
           <div className="flex min-w-0 items-center gap-2">
             {onBack ? (
@@ -3204,22 +3311,22 @@ export function RemoteTerminal({
           <span
             data-testid="remote-terminal-connection-status"
             role="status"
-            className={connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null) ? "sr-only" : `${chip} text-chat-foreground-secondary`}
+            className={statusHidden ? "sr-only" : `${chip} text-chat-foreground-secondary`}
           >
             {connected ? null : <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
             {connectionLabel}
           </span>
-          {!connected && !outcomeVisible && retryInSeconds !== null ? (
+          {canRetryNow ? (
             <button
               type="button"
               data-testid="remote-terminal-retry-now"
               onClick={retryTerminal}
-              className="rounded-full border border-chat-border bg-chat-surface px-2 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 text-xs font-medium leading-tight text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="group inline-flex items-center focus-visible:outline-none [@media(pointer:coarse)]:min-h-11"
             >
-              Retry now
+              <span className="rounded-full bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors group-hover:bg-chat-surface-hover group-focus-visible:ring-1 group-focus-visible:ring-ring">Retry now</span>
             </button>
           ) : null}
-          {showKeyDock ? (
+          {showKeyDock && !hostedOptions ? (
             <button
               type="button"
               data-testid="remote-terminal-menu-button"
@@ -3340,15 +3447,96 @@ export function RemoteTerminal({
         onPointerDown={(event) => {
           activePointerTypeRef.current = event.pointerType;
           if (event.pointerType === "touch") return;
+          if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey) return;
+          if (outcomeVisible || elementOf(event.target)?.closest('button, a, [role="status"]')) return;
           event.preventDefault();
           if (selection !== null) {
             setSelection(null);
           }
-          if (!openFileLinkAt(event.clientX, event.clientY)) focusInput();
+          mousePointerDownRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+        }}
+        onPointerUp={(event) => {
+          if (event.pointerType === "touch") return;
+          const down = mousePointerDownRef.current;
+          if (!down || down.pointerId !== event.pointerId) return;
+          mousePointerDownRef.current = null;
+          if (outcomeVisible || Math.abs(event.clientX - down.x) > 8 || Math.abs(event.clientY - down.y) > 8) return;
+          if (!openFileLinkAt(event.clientX, event.clientY, event.target)) focusInput();
+        }}
+        onPointerCancel={(event) => {
+          if (mousePointerDownRef.current?.pointerId === event.pointerId) {
+            mousePointerDownRef.current = null;
+          }
         }}
         // Suppress the native/compatibility mouse focus transfer to the grid.
         // Touch focus belongs exclusively to the completed tap handler.
         onMouseDown={(event) => event.preventDefault()}
+        onContextMenu={(event) => {
+          if (outcomeVisible || (event.target instanceof Element && event.target.closest("button, a, input, textarea"))) {
+            return;
+          }
+          const nativePointerType = (event.nativeEvent as { pointerType?: string }).pointerType;
+          if (activePointerTypeRef.current === "touch" || nativePointerType === "touch") {
+            event.preventDefault();
+            return;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          let selectedText = "";
+          let fromGridSelection = false;
+          if (selection !== null && grid) {
+            selectedText = extractSelectionText(
+              grid.lines.map((line) => line.runs.map((run) => run.text).join("")),
+              normalizeSelectionRange(selection),
+            );
+            fromGridSelection = selectedText.length > 0;
+          }
+          if (!selectedText) {
+            const domSelection = window.getSelection?.();
+            const surface = surfaceRef.current;
+            if (
+              domSelection &&
+              !domSelection.isCollapsed &&
+              domSelection.rangeCount > 0 &&
+              surface &&
+              surface.contains(domSelection.getRangeAt(0).commonAncestorContainer)
+            ) {
+              selectedText = domSelection.toString();
+            }
+          }
+          const hasSelection = selectedText.length > 0;
+          const items: NativeMenuEntry[] = [
+            ...(hasSelection ? [{ kind: "item" as const, id: "copy-selection", label: "Copy" }] : []),
+            { kind: "item", id: "copy-screen", label: "Copy Screen", enabled: Boolean(grid) },
+            { kind: "item", id: "paste", label: "Paste" },
+            ...(userFontSize !== null
+              ? [{ kind: "separator" as const }, { kind: "item" as const, id: "reset-font", label: "Reset Text Size" }]
+              : []),
+          ];
+          menuAbortRef.current?.abort();
+          const controller = new AbortController();
+          menuAbortRef.current = controller;
+          void openContextMenu(
+            "cmd_native_terminal_context_menu",
+            items,
+            { x: event.clientX, y: event.clientY },
+            (id) => {
+              if (id === "copy-selection" && hasSelection) {
+                void copyTextToClipboard(selectedText);
+                if (fromGridSelection) setSelection(null);
+              } else if (id === "copy-screen") {
+                copyScreen();
+              } else if (id === "paste") {
+                void navigator.clipboard?.readText?.().then((text) => {
+                  if (text) pasteText(text);
+                }).catch(() => undefined);
+              } else if (id === "reset-font") {
+                setUserFontSize(null);
+              }
+            },
+            { signal: controller.signal, ariaLabel: "Terminal actions" },
+          ).catch(() => undefined);
+        }}
         onWheel={handleWheel}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
@@ -3823,7 +4011,9 @@ export function RemoteTerminal({
           }}
         />
       ) : null}
-      {showKeyDock ? (
+      {!showKeyDock ? null : hostedOptions ? (
+        optionsContainer ? createPortal(terminalOptions, optionsContainer) : null
+      ) : (
         <MobileSheet
           open={terminalMenuOpen}
           onOpenChange={setTerminalMenuOpen}
@@ -3831,74 +4021,9 @@ export function RemoteTerminal({
           ariaLabel="Terminal options"
           testId="remote-terminal-menu"
         >
-          <button
-            type="button"
-            data-testid="remote-terminal-copy-screen"
-            disabled={!grid}
-            onClick={copyScreen}
-            className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-          >
-            <ClipboardCopy className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-base leading-5">Copy screen</span>
-              <span role="status" className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
-                {copyState === "copied" ? "Copied" : copyState === "failed" ? "This browser blocked copying" : "Copy the visible terminal text"}
-              </span>
-            </span>
-          </button>
-          <button
-            type="button"
-            data-testid="remote-terminal-reset-text-size"
-            disabled={userFontSize === null}
-            onClick={() => setUserFontSize(null)}
-            className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-          >
-            <Type className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-base leading-5">Reset text size</span>
-              <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">Pinch the terminal to change it; now {activeFontSize}</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            data-testid="remote-terminal-show-keyboard"
-            onClick={() => {
-              setTerminalMenuOpen(false);
-              focusInput();
-            }}
-            className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <Keyboard className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-base leading-5">Show keyboard</span>
-              <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">Or tap the terminal to type</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={keepScreenOn && wakeLockSupported}
-            disabled={!wakeLockSupported}
-            data-testid="remote-terminal-keep-screen-on"
-            onClick={() => setKeepScreenOn(!keepScreenOn)}
-            className="flex min-h-12 w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-          >
-            <Sun className="size-[18px] shrink-0 text-chat-foreground-secondary" aria-hidden="true" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-base leading-5">Keep screen on</span>
-              <span className="mt-0.5 block truncate text-sm text-chat-foreground-secondary">
-                {wakeLockSupported ? "Stop the phone from dimming while this terminal is open" : "This browser can't keep the screen on"}
-              </span>
-            </span>
-            <span
-              aria-hidden="true"
-              className={`relative inline-flex h-6 w-10 shrink-0 items-center rounded-full transition-colors ${keepScreenOn && wakeLockSupported ? "bg-chat-primary" : "bg-chat-foreground-secondary/40"}`}
-            >
-              <span className={`inline-block size-5 rounded-full bg-chat-primary-foreground transition-transform motion-reduce:transition-none ${keepScreenOn && wakeLockSupported ? "translate-x-[18px]" : "translate-x-0.5"}`} />
-            </span>
-          </button>
+          {terminalOptions}
         </MobileSheet>
-      ) : null}
+      )}
     </div>
   );
 }

@@ -41,7 +41,65 @@ need_tools() {
       case "$t" in xz) pkgs+=(xz-utils);; *) pkgs+=("$t");; esac
     done
     apt_install "${pkgs[@]}"
+    local still=()
+    for t in "$@"; do command -v "$t" >/dev/null || still+=("$t"); done
+    [ ${#still[@]} -eq 0 ] && return 0
+    echo "need_tools: missing required tools on linux after install: ${still[*]}" >&2
+    return 1
+  else
+    echo "need_tools: missing required tools on $(os): ${missing[*]}" >&2
+    return 1
   fi
+}
+
+extract_zip() {
+  local archive="$1" dest="$2"
+  mkdir -p "$dest"
+  if [ "$(os)" = windows ]; then
+    local w_archive w_dest
+    if command -v cygpath >/dev/null 2>&1; then
+      w_archive=$(cygpath -w "$archive")
+      w_dest=$(cygpath -w "$dest")
+    else
+      w_archive="$archive"
+      w_dest="$dest"
+    fi
+    local win_tar="/c/Windows/System32/tar.exe"
+    if [ -x "$win_tar" ]; then
+      "$win_tar" -xf "$w_archive" -C "$w_dest" || {
+        echo "extract_zip: $win_tar failed extracting $archive" >&2
+        return 1
+      }
+    else
+      powershell -NoProfile -Command "Expand-Archive -LiteralPath '$w_archive' -DestinationPath '$w_dest' -Force" || {
+        echo "extract_zip: Expand-Archive failed extracting $archive" >&2
+        return 1
+      }
+    fi
+  else
+    unzip -q -o "$archive" -d "$dest" || {
+      echo "extract_zip: unzip failed extracting $archive" >&2
+      return 1
+    }
+  fi
+}
+
+ensure_windows_toolchain_env() {
+  [ "$(os)" = windows ] || return 0
+  # OpenSSL vendored builds fail under Git Bash's MSYS perl; prepend Strawberry Perl like build-test.yml.
+  if [ -d /c/Strawberry/perl/bin ]; then
+    case ":$PATH:" in
+      /c/Strawberry/perl/bin:*) ;;
+      *) PATH="/c/Strawberry/perl/bin:$PATH" ;;
+    esac
+  fi
+  if [ -d "$PWD/src-tauri/resources/ffmpeg/sdk/bin" ]; then
+    case ":$PATH:" in
+      *"$PWD/src-tauri/resources/ffmpeg/sdk/bin"*) ;;
+      *) PATH="$PWD/src-tauri/resources/ffmpeg/sdk/bin:$PATH" ;;
+    esac
+  fi
+  export PATH
 }
 
 ensure_rustup() {
@@ -61,22 +119,41 @@ ensure_protoc() {
     windows) asset=win64;;
   esac
   if [ ! -d "$dir" ]; then
-    curl -sSLo /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v$v/protoc-$v-$asset.zip"
-    mkdir -p "$dir" && unzip -q -o /tmp/protoc.zip -d "$dir"
+    curl -fsSLo /tmp/protoc.zip "https://github.com/protocolbuffers/protobuf/releases/download/v$v/protoc-$v-$asset.zip" || {
+      echo "ensure_protoc: download failed for protoc $v ($asset)" >&2
+      return 1
+    }
+    extract_zip /tmp/protoc.zip "$dir" || {
+      echo "ensure_protoc: extraction failed for protoc $v" >&2
+      return 1
+    }
+    rm -f /tmp/protoc.zip
   fi
   export PROTOC="$dir/bin/protoc"
   [ "$(os)" = windows ] && PROTOC="$PROTOC.exe"
+  [ -x "$PROTOC" ] || { echo "ensure_protoc: missing executable $PROTOC" >&2; return 1; }
   "$PROTOC" --version
 }
 
 ensure_bun() {
   export PATH="$HOME/.bun/bin:$PATH"
-  command -v bun >/dev/null && return 0
-  if [ "$(os)" = windows ]; then
-    powershell -NoProfile -Command "irm bun.sh/install.ps1 | iex" >/dev/null
-  else
-    curl -fsSL https://bun.sh/install | bash >/dev/null
+  if ! command -v bun >/dev/null; then
+    if [ "$(os)" = windows ]; then
+      powershell -NoProfile -Command "irm bun.sh/install.ps1 | iex" >/dev/null || {
+        echo "ensure_bun: Windows bun install failed" >&2
+        return 1
+      }
+    else
+      curl -fsSL https://bun.sh/install | bash >/dev/null || {
+        echo "ensure_bun: bun install failed" >&2
+        return 1
+      }
+    fi
   fi
+  command -v bun >/dev/null || {
+    echo "ensure_bun: bun not found on PATH after install" >&2
+    return 1
+  }
   bun --version
 }
 
@@ -106,20 +183,33 @@ ensure_zig() {
     windows) key=x86_64-windows;;
   esac
   if [ ! -x "$dir/zig" ] && [ ! -x "$dir/zig.exe" ]; then
+    rm -rf "$dir" /tmp/zig-x /tmp/zig.zip
     mkdir -p "$dir"
     if [ "$(os)" = windows ]; then
-      curl -sSLo /tmp/zig.zip "https://ziglang.org/download/$v/zig-$key-$v.zip"
-      # Current windows-latest images ship no unzip; Python's zipfile is always there.
-      if command -v unzip >/dev/null; then
-        unzip -q -o /tmp/zig.zip -d /tmp/zig-x
-      else
-        python -m zipfile -e /tmp/zig.zip /tmp/zig-x
-      fi
-      mv /tmp/zig-x/*/* "$dir/"
+      curl -fsSLo /tmp/zig.zip "https://ziglang.org/download/$v/zig-$key-$v.zip" || {
+        echo "ensure_zig: download failed for zig $v ($key)" >&2
+        return 1
+      }
+      extract_zip /tmp/zig.zip /tmp/zig-x || {
+        echo "ensure_zig: extraction failed for zig $v ($key)" >&2
+        return 1
+      }
+      mv /tmp/zig-x/*/* "$dir/" || {
+        echo "ensure_zig: layout unexpected extracting zig $v into $dir" >&2
+        return 1
+      }
+      rm -rf /tmp/zig-x /tmp/zig.zip
     else
-      curl -sSL "https://ziglang.org/download/$v/zig-$key-$v.tar.xz" | tar -xJ -C "$dir" --strip-components=1
+      curl -fsSL "https://ziglang.org/download/$v/zig-$key-$v.tar.xz" | tar -xJ -C "$dir" --strip-components=1 || {
+        echo "ensure_zig: download/extract failed for zig $v ($key)" >&2
+        return 1
+      }
     fi
   fi
+  [ -x "$dir/zig" ] || [ -x "$dir/zig.exe" ] || {
+    echo "ensure_zig: zig $v executable missing in $dir after install" >&2
+    return 1
+  }
   export PATH="$dir:$PATH"
   zig version
 }

@@ -26,11 +26,16 @@ struct Sessions {
     worktree: PathBuf,
     outside: PathBuf,
     machine_workspace: Arc<parking_lot::Mutex<Option<String>>>,
+    live_cwd: Arc<parking_lot::Mutex<Option<PathBuf>>>,
 }
 
 impl RemoteSessionBackend for Sessions {
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(async { vec!["local".into(), "remote".into(), "feat".into()] })
+    }
+    fn live_cwd<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Option<PathBuf>> {
+        let cwd = (session_id == "local").then(|| self.live_cwd.lock().clone()).flatten();
+        Box::pin(async move { cwd })
     }
     fn describe_session<'a>(
         &'a self,
@@ -147,6 +152,7 @@ fn tree() -> Tree {
 struct Fixture {
     tree: Tree,
     machine_workspace: Arc<parking_lot::Mutex<Option<String>>>,
+    live_cwd: Arc<parking_lot::Mutex<Option<PathBuf>>>,
     daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>,
     state: Arc<RemoteGatewayState>,
     base: String,
@@ -178,12 +184,14 @@ async fn fixture_with(
 ) -> Fixture {
     let tree = crate::ipc::run_blocking(|| Ok(tree())).await.unwrap();
     let machine_workspace = Arc::new(parking_lot::Mutex::new(None));
+    let live_cwd = Arc::new(parking_lot::Mutex::new(None));
     let mut state = Arc::new(RemoteGatewayState::new_with_paths_backend(
         Arc::new(Sessions {
             root: tree.root.clone(),
             worktree: tree.worktree.clone(),
             outside: tree.outside.clone(),
             machine_workspace: Arc::clone(&machine_workspace),
+            live_cwd: Arc::clone(&live_cwd),
         }),
         tree.registry.clone(),
         Some(tree.dir.path().join("gateway/config.json")),
@@ -209,6 +217,7 @@ async fn fixture_with(
     Fixture {
         tree,
         machine_workspace,
+        live_cwd,
         daemon,
         state,
         base,
@@ -362,8 +371,11 @@ async fn a_managed_worktree_is_addressed_by_workspace_and_slug() {
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
-        (body["relPath"].as_str(), body["text"].as_str()),
-        (Some("a.txt"), Some("base\n"))
+        (
+            body["relPath"].as_str(),
+            body["text"].as_str().map(|s| s.replace("\r\n", "\n"))
+        ),
+        (Some("a.txt"), Some("base\n".to_string()))
     );
     let control = fixture.control_phone();
     let (status, _, body) = fixture
@@ -425,7 +437,10 @@ async fn a_mirror_view_phone_cannot_read_a_worktree_it_has_no_visible_session_in
             )
             .await;
         assert_eq!(status, 200, "{worktree} -> {body}");
-        assert_eq!(body["text"], "base\n");
+        assert_eq!(
+            body["text"].as_str().map(|s| s.replace("\r\n", "\n")),
+            Some("base\n".to_string())
+        );
     }
     fixture.close().await;
 }
@@ -766,4 +781,405 @@ fn the_kernel_path_of_an_opened_file_is_its_canonical_path() {
         "{opened:?} vs {root:?}"
     );
     assert_eq!(opened.file_name(), file_path.file_name());
+}
+
+#[tokio::test]
+async fn a_session_relative_path_falls_back_to_live_cwd_inside_the_jail_only() {
+    let fixture = fixture().await;
+    let nested = fixture.tree.root.join("ui").join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("App.tsx"), "export const App = () => null;\n").unwrap();
+
+    // Without live_cwd, `App.tsx` is not at the session root.
+    fixture
+        .refused(
+            json!({ "sessionId": "local", "path": "App.tsx" }),
+            404,
+            "FILE_NOT_FOUND",
+        )
+        .await;
+
+    // Shell cd'd into `ui/src`: relative `App.tsx` and `../../src/a.rs` both resolve inside root.
+    *fixture.live_cwd.lock() = Some(nested);
+    let (status, body) = fixture
+        .read(json!({ "sessionId": "local", "path": "App.tsx", "line": 1 }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["relPath"], "ui/src/App.tsx");
+    assert_eq!(body["language"], "tsx");
+
+    let (status, body) = fixture
+        .read(json!({ "sessionId": "local", "path": "../../src/a.rs", "line": 5 }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["relPath"], "src/a.rs");
+    assert_eq!(body["line"], 5);
+
+    // Escaping past the session root from live_cwd is still refused.
+    fixture
+        .refused(
+            json!({ "sessionId": "local", "path": "../../../outside/secret.txt" }),
+            403,
+            "FILE_OUTSIDE_WORKTREE",
+        )
+        .await;
+
+    // A live_cwd that left the workspace is ignored completely (no leak of files in `outside`).
+    *fixture.live_cwd.lock() = Some(fixture.tree.outside.clone());
+    fixture
+        .refused(
+            json!({ "sessionId": "local", "path": "secret.txt" }),
+            404,
+            "FILE_NOT_FOUND",
+        )
+        .await;
+    fixture.close().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn a_verified_symlink_root_alias_accepts_absolute_paths_without_escaping() {
+    use crate::remote::worktree_file_read::{read_in_root_with_options, WorktreeFileReadError};
+    let dir = tempfile::tempdir().unwrap();
+    let real_root = dir.path().join("real-root");
+    std::fs::create_dir_all(real_root.join("src")).unwrap();
+    std::fs::write(real_root.join("src/a.rs"), "fn ok() {}\n").unwrap();
+    let alias_root = dir.path().join("alias-root");
+    std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
+    let canonical_root = std::fs::canonicalize(real_root).unwrap();
+
+    let via_alias = alias_root.join("src/a.rs");
+    let read = read_in_root_with_options(
+        &canonical_root,
+        &[alias_root.clone()],
+        None,
+        via_alias.to_str().unwrap(),
+        Some(1),
+    )
+    .expect("verified alias must be accepted");
+    assert_eq!(read.rel_path, "src/a.rs");
+    assert_eq!(read.line, Some(1));
+
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "nope\n").unwrap();
+    assert_eq!(
+        read_in_root_with_options(
+            &canonical_root,
+            &[alias_root],
+            None,
+            outside.to_str().unwrap(),
+            None,
+        )
+        .unwrap_err(),
+        WorktreeFileReadError::OutsideWorktree
+    );
+}
+
+#[tokio::test]
+async fn headless_machine_catalog_worktree_reads_work_for_machine_devices_and_hide_from_mirror() {
+    let fixture = fixture_with_machine_services().await;
+    let workspaces = Arc::clone(&fixture.state.machine_services.as_ref().unwrap().workspaces);
+    let repo = fixture.tree.dir.path().join("headless-repo");
+    crate::ipc::run_blocking({
+        let repo = repo.clone();
+        move || {
+            std::fs::create_dir(&repo).unwrap();
+            run_git(&repo, &["init", "-q", "-b", "main"]).unwrap();
+            run_git(&repo, &["config", "user.name", "Fixture"]).unwrap();
+            run_git(&repo, &["config", "user.email", "fixture@example.invalid"]).unwrap();
+            run_git(&repo, &["config", "commit.gpgsign", "false"]).unwrap();
+            run_git(&repo, &["config", "core.autocrlf", "false"]).unwrap();
+            std::fs::write(repo.join("hello.rs"), "fn main() {}\n").unwrap();
+            run_git(&repo, &["add", "hello.rs"]).unwrap();
+            run_git(&repo, &["commit", "-q", "-m", "init"]).unwrap();
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    let repo_str = host_path(&repo);
+    let ws_id = crate::ipc::run_blocking({
+        let workspaces = Arc::clone(&workspaces);
+        move || Ok(workspaces.register_machine(&repo_str).unwrap())
+    })
+    .await
+    .unwrap();
+    crate::ipc::run_blocking({
+        let workspaces = Arc::clone(&workspaces);
+        let ws_id = ws_id.clone();
+        move || {
+            let manager = workspaces.worktree_manager(&ws_id, false).unwrap();
+            let wt = manager.worktree_path_for(&ws_id, "lane").unwrap();
+            manager
+                .create_worktree(CreateWorktreeOptions::new(&ws_id, "lane", &wt))
+                .unwrap();
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    // Mirror Control cannot read a non-mirror-exposed machine catalog worktree.
+    let control_mirror = fixture.control_phone();
+    let (status, _, body) = fixture
+        .post(
+            ROUTE,
+            &control_mirror,
+            json!({ "worktreeId": format!("{ws_id}/lane"), "path": "hello.rs" }),
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "WORKTREE_NOT_FOUND");
+
+    // Machine-scoped device reads the headless catalog worktree cleanly.
+    let pin = fixture
+        .state
+        .auth_manager
+        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .unwrap();
+    let (machine, _) = fixture
+        .state
+        .auth_manager
+        .exchange_pairing_code(&pin, "desk")
+        .unwrap();
+    let (status, _, body) = fixture
+        .post(
+            ROUTE,
+            &machine,
+            json!({ "worktreeId": format!("{ws_id}/lane"), "path": "hello.rs" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["relPath"], "hello.rs");
+    assert_eq!(body["text"], "fn main() {}\n");
+    fixture.close().await;
+}
+
+#[test]
+fn empty_file_and_special_filenames_report_accurate_line_and_language() {
+    use crate::remote::worktree_file_read::read_in_root;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+    std::fs::write(dir.path().join("Dockerfile.dev"), "FROM alpine\n").unwrap();
+    std::fs::write(dir.path().join(".zshrc"), "export PATH=$PATH\n").unwrap();
+    std::fs::write(dir.path().join("Makefile"), "all:\n\t@true\n").unwrap();
+
+    let empty = read_in_root(dir.path(), "empty.txt", Some(5)).unwrap();
+    assert_eq!(empty.text, "");
+    assert_eq!(empty.line, None);
+    assert_eq!(
+        read_in_root(dir.path(), "Dockerfile.dev", None)
+            .unwrap()
+            .language
+            .as_deref(),
+        Some("dockerfile")
+    );
+    assert_eq!(
+        read_in_root(dir.path(), ".zshrc", None)
+            .unwrap()
+            .language
+            .as_deref(),
+        Some("bash")
+    );
+    assert_eq!(
+        read_in_root(dir.path(), "Makefile", None)
+            .unwrap()
+            .language
+            .as_deref(),
+        Some("makefile")
+    );
+}
+
+#[test]
+fn worktree_id_root_supports_nested_slugs_and_preserves_ssh_prefix() {
+    use crate::remote::worktree_file_read::{ReadRoot, WorktreeFileReadRequest};
+    let nested = WorktreeFileReadRequest {
+        session_id: None,
+        worktree_id: Some("ws1/feat/login".into()),
+        path: "src/a.rs".into(),
+        line: None,
+    };
+    assert_eq!(
+        nested.root().unwrap(),
+        ReadRoot::Worktree {
+            workspace_id: "ws1".into(),
+            slug: "feat/login".into(),
+        }
+    );
+
+    let ssh = WorktreeFileReadRequest {
+        session_id: None,
+        worktree_id: Some("ssh:build-box/feat/nested".into()),
+        path: "src/a.rs".into(),
+        line: None,
+    };
+    assert_eq!(
+        ssh.root().unwrap(),
+        ReadRoot::Worktree {
+            workspace_id: "ssh:build-box".into(),
+            slug: "feat/nested".into(),
+        }
+    );
+}
+
+#[test]
+fn without_verbatim_prefix_handles_utf8_boundaries_and_nested_verbatim_prefixes() {
+    use crate::remote::worktree_file_read::without_verbatim_prefix;
+    // Byte index 8 lands inside `'글'` (bytes 7..10); must never panic.
+    assert_eq!(
+        without_verbatim_prefix(Path::new("src/한글.rs")),
+        PathBuf::from("src/한글.rs")
+    );
+    assert_eq!(
+        without_verbatim_prefix(Path::new(r"\\?\한글")),
+        PathBuf::from("한글")
+    );
+    assert_eq!(
+        without_verbatim_prefix(Path::new(r"\\?\UNC\한글\share\a.rs")),
+        PathBuf::from(r"\\한글\share\a.rs")
+    );
+    assert_eq!(
+        without_verbatim_prefix(Path::new(r"\\?\unc\host\share")),
+        PathBuf::from(r"\\host\share")
+    );
+    assert_eq!(
+        without_verbatim_prefix(Path::new(r"\\?\\\?\C:\Users\me\repo\..\..\outside")),
+        PathBuf::from(r"C:\Users\me\repo\..\..\outside")
+    );
+    // Malformed UNC tails must never synthesize a new verbatim (`\\?\`) or device (`\\.\`) prefix,
+    // and calling `without_verbatim_prefix` twice must be idempotent.
+    for malformed in [r"\\?\UNC\?\C:\Users\me\repo\a.rs", r"\\?\UNC\.\pipe\foo"] {
+        let once = without_verbatim_prefix(Path::new(malformed));
+        assert_eq!(once, PathBuf::from(malformed));
+        assert_eq!(without_verbatim_prefix(&once), once);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_symlink_outside_worktree_is_never_an_existence_oracle() {
+    use crate::remote::worktree_file_read::{read_in_root, WorktreeFileReadError};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(outside.join("sub")).unwrap();
+    std::fs::write(root.join("src/ok.rs"), "fn ok() {}\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), "secret\n").unwrap();
+
+    std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+    std::os::unix::fs::symlink(outside.join("sub"), root.join("escape_sub")).unwrap();
+    std::os::unix::fs::symlink(outside.join("missing.txt"), root.join("dangling_out")).unwrap();
+    std::os::unix::fs::symlink(outside.join("missing_dir"), root.join("dangling_dir")).unwrap();
+    // Multi-hop chains, `<escaping_link>/..`, and symlink loops must all answer OutsideWorktree.
+    std::os::unix::fs::symlink("dangling_out", root.join("two_hop_missing")).unwrap();
+    std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("out_file")).unwrap();
+    std::os::unix::fs::symlink("out_file", root.join("two_hop_existing")).unwrap();
+    std::os::unix::fs::symlink("dangling_dir/probe.txt", root.join("hop_dangling_dir")).unwrap();
+    std::os::unix::fs::symlink("escape_sub/../secret.txt", root.join("tricky_existing")).unwrap();
+    std::os::unix::fs::symlink("escape_sub/../missing.txt", root.join("tricky_missing")).unwrap();
+    std::os::unix::fs::symlink("loop_b", root.join("loop_a")).unwrap();
+    std::os::unix::fs::symlink("loop_a", root.join("loop_b")).unwrap();
+    std::os::unix::fs::symlink(root.join("src"), root.join("inside_link")).unwrap();
+    std::os::unix::fs::symlink("src/missing.rs", root.join("dangling_in")).unwrap();
+
+    // Existing, missing, multi-hop, `<escaping_link>/..`, and dangling targets leaving the root
+    // all answer OutsideWorktree identically (never leaking NotFound for external paths).
+    for probe in [
+        "escape/secret.txt",
+        "escape/does-not-exist.txt",
+        "escape/deep/missing.txt",
+        "dangling_out",
+        "two_hop_missing",
+        "two_hop_existing",
+        "hop_dangling_dir",
+        "tricky_existing",
+        "tricky_missing",
+        "loop_a",
+    ] {
+        assert_eq!(
+            read_in_root(&root, probe, None).unwrap_err(),
+            WorktreeFileReadError::OutsideWorktree,
+            "probe {probe} leaked outside state"
+        );
+    }
+
+    // Internal dangling symlink and ENOTDIR through a regular file answer NotFound.
+    assert_eq!(
+        read_in_root(&root, "dangling_in", None).unwrap_err(),
+        WorktreeFileReadError::NotFound
+    );
+    assert_eq!(
+        read_in_root(&root, "src/ok.rs/child", None).unwrap_err(),
+        WorktreeFileReadError::NotFound
+    );
+
+    // An internal directory symlink stays readable and reports its canonical root-relative path.
+    let ok = read_in_root(&root, "inside_link/ok.rs", Some(1)).unwrap();
+    assert_eq!(ok.rel_path, "src/ok.rs");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_cwd_fallback_does_not_downgrade_escaping_symlink_refusal_to_not_found() {
+    let fixture = fixture().await;
+    let nested = fixture.tree.root.join("ui").join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::os::unix::fs::symlink(
+        fixture.tree.outside.join("secret.txt"),
+        fixture.tree.root.join("passwd"),
+    )
+    .unwrap();
+    *fixture.live_cwd.lock() = Some(nested);
+
+    // Even when live_cwd is a deeper subdirectory inside root, an escaping symlink without `..`
+    // must keep its 403 FILE_OUTSIDE_WORKTREE refusal instead of retrying into 404 FILE_NOT_FOUND.
+    fixture
+        .refused(
+            json!({ "sessionId": "local", "path": "passwd" }),
+            403,
+            "FILE_OUTSIDE_WORKTREE",
+        )
+        .await;
+    fixture.close().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn verified_root_aliases_rejects_unnormalized_symlink_parent_alias() {
+    use crate::remote::worktree_file_read::{read_in_root_with_options, WorktreeFileReadError};
+    let dir = tempfile::tempdir().unwrap();
+    let real_root = dir.path().join("real");
+    let real_sub = real_root.join("sub");
+    let decoy = dir.path().join("decoy");
+    std::fs::create_dir_all(&real_sub).unwrap();
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::write(decoy.join("other.txt"), "nope\n").unwrap();
+    std::os::unix::fs::symlink(real_sub, decoy.join("link")).unwrap();
+
+    // `decoy/link/..` canonicalizes to `real`, but its lexical spelling is `decoy`, which does
+    // NOT canonicalize to `real` and must never be admitted as an allowed root alias.
+    let tricky_alias = decoy.join("link").join("..");
+    let probe = decoy.join("other.txt");
+    assert_eq!(
+        read_in_root_with_options(
+            &real_root,
+            &[tricky_alias],
+            None,
+            probe.to_str().unwrap(),
+            None,
+        )
+        .unwrap_err(),
+        WorktreeFileReadError::OutsideWorktree
+    );
+}
+
+#[test]
+fn relative_root_never_admits_external_absolute_paths() {
+    use crate::remote::worktree_file_read::{read_in_root, WorktreeFileReadError};
+    let external = std::env::temp_dir().join("ferryx-nonexistent-external-probe.txt");
+    assert_eq!(
+        read_in_root(Path::new("."), external.to_str().unwrap(), None).unwrap_err(),
+        WorktreeFileReadError::OutsideWorktree
+    );
 }

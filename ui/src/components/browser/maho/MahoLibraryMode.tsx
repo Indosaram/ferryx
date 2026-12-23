@@ -41,6 +41,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 
+import { browserErrorText, describeBrowserError } from "../../../lib/browserErrorText";
 import { extractDownloadName, formatBytes } from "../../BrowserDownloadRow";
 import { downloadFailureLabel } from "../../../lib/browserSystem";
 import { useBrowserDownloadActions, useBrowserDownloads } from "../../BrowserDownloadsShelf";
@@ -48,12 +49,18 @@ import {
   addBookmark,
   createBookmarkFolder,
   deleteBookmark,
-  errorCode,
   listHostHistory,
   updateBookmark,
   useBookmarks,
   type HostHistoryEntry,
 } from "../../../lib/browserLibrary";
+import { copyTextToClipboard } from "../../../lib/clipboard";
+import {
+  handleContextMenuKeyDown,
+  openContextMenu,
+  type NativeMenuEntry,
+  type NativeMenuPoint,
+} from "../../../lib/contextMenu";
 import { browserStore, selectSpaceList, useBrowserStore, type BrowserStore } from "../../../state/browserStore";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
@@ -105,6 +112,7 @@ export type MahoLibraryModeProps = {
   onOpenUrl?: (url: string) => void;
   onClose?: () => void;
   showMedia?: boolean;
+  thumbnails?: Readonly<Record<string, string>>;
   railOnly?: boolean;
   contentOnly?: boolean;
 };
@@ -119,6 +127,7 @@ export function MahoLibraryMode({
   onOpenUrl,
   onClose,
   showMedia = false,
+  thumbnails,
   railOnly = false,
   contentOnly = false,
 }: MahoLibraryModeProps) {
@@ -219,7 +228,7 @@ export function MahoLibraryMode({
           ) : active === "spaces" ? (
             <LibrarySpaces store={store} onOpenTab={onOpenTab} />
           ) : active === "media" ? (
-            <LibraryMedia store={store} onOpenTab={onOpenTab} />
+            <LibraryMedia store={store} onOpenTab={onOpenTab} thumbnails={thumbnails} />
           ) : active === "bookmarks" ? (
             <BookmarksPanel onOpenUrl={onOpenUrl} />
           ) : (
@@ -268,10 +277,52 @@ function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: 
   ))}</div>;
 }
 
-function LibraryMedia({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (id: string) => void }) {
-  const tabs = useBrowserStore((state) => Object.values(state.tabs), store);
-  const media = tabs.filter((tab) => /\.(?:mp4|webm|mp3|ogg|wav|png|jpe?g|gif|webp)(?:[?#]|$)/i.test(tab.url));
-  return <div className="maho-library-media">{media.map((tab) => <button type="button" key={tab.browserId} onClick={() => onOpenTab?.(tab.browserId)}>{/\.(?:png|jpe?g|gif|webp)(?:[?#]|$)/i.test(tab.url) ? <img src={tab.url} alt="" /> : <Images aria-hidden="true" />}<span>{tab.title || compactLocation(tab.url)}</span></button>)}</div>;
+function isSafeLocalImageSrc(src: string | undefined): src is string {
+  if (!src) return false;
+  const trimmed = src.trim();
+  return /^data:image\//i.test(trimmed) || /^blob:/i.test(trimmed);
+}
+
+function LibraryMedia({
+  store,
+  onOpenTab,
+  thumbnails,
+}: {
+  store: BrowserStore;
+  onOpenTab?: (id: string) => void;
+  thumbnails?: Readonly<Record<string, string>>;
+}) {
+  const state = useBrowserStore((snapshot) => snapshot, store);
+  const media = Object.values(state.tabs).filter(
+    (tab) =>
+      !tab.private
+      && tab.browserId !== state.miniBrowserId
+      && /\.(?:mp4|webm|mp3|ogg|wav|png|jpe?g|gif|webp)(?:[?#]|$)/i.test(tab.url),
+  );
+  if (media.length === 0) {
+    return (
+      <div className="maho-library-media" data-testid="maho-library-media">
+        <div className="maho-library-empty">
+          <Images aria-hidden="true" />
+          <strong>No media tabs</strong>
+          <span>Open an image, audio, or video tab to see it here.</span>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="maho-library-media" data-testid="maho-library-media">
+      {media.map((tab) => {
+        const thumbnail = !tab.private ? thumbnails?.[tab.browserId] : undefined;
+        return (
+          <button type="button" key={tab.browserId} onClick={() => onOpenTab?.(tab.browserId)}>
+            {isSafeLocalImageSrc(thumbnail) ? <img src={thumbnail} alt="" /> : <Images aria-hidden="true" />}
+            <span>{tab.title || compactLocation(tab.url)}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 function SearchField({
@@ -319,16 +370,22 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
   const archive = useBrowserStore((state) => state.archive, store);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("Any time");
-  const [menu, setMenu] = useState<{ browserId: string; x: number; y: number } | null>(null);
-  const deleteEntry = (id: string) => store.setState((state) => ({ ...state, archive: state.archive.filter((entry) => entry.tab.browserId !== id) }));
-  useEffect(() => {
-    if (!menu) return;
-    const close = () => setMenu(null);
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
-    window.addEventListener("click", close);
-    window.addEventListener("keydown", key);
-    return () => { window.removeEventListener("click", close); window.removeEventListener("keydown", key); };
-  }, [menu]);
+  const [error, setError] = useState<string | null>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
+  const deleteEntry = (id: string) => {
+    try {
+      const exists = store.getState().archive.some((entry) => entry.tab.browserId === id);
+      if (!exists) {
+        setError("Delete failed: That archived tab is no longer available.");
+        return;
+      }
+      store.setState((state) => ({ ...state, archive: state.archive.filter((entry) => entry.tab.browserId !== id) }));
+      setError(null);
+    } catch (err: unknown) {
+      setError(`Delete failed: ${describeBrowserError(err)}`);
+    }
+  };
   const terms = useMemo(() => searchTerms(query), [query]);
   const rows = useMemo(() => {
     const today = new Date().setHours(0, 0, 0, 0);
@@ -346,8 +403,44 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
   const sections = useMemo(() => groupArchiveRows(rows), [rows]);
 
   const restore = (browserId: string) => {
-    const result = store.restoreFromArchive(browserId);
-    if (result.ok) onOpenTab?.(browserId);
+    try {
+      const result = store.restoreFromArchive(browserId);
+      if (!result.ok) {
+        const detail = result.error === "unknown-archive-entry"
+          ? "That archived tab is no longer available."
+          : "Could not restore that archived tab.";
+        setError(`Restore failed: ${detail}`);
+        return;
+      }
+      setError(null);
+      onOpenTab?.(browserId);
+    } catch (err: unknown) {
+      setError(`Restore failed: ${describeBrowserError(err)}`);
+    }
+  };
+
+  const openArchiveMenu = (browserId: string, url: string, position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const hasUrl = Boolean(url.trim() && url !== "about:blank");
+    const items: NativeMenuEntry[] = [
+      { kind: "item", id: "restore", label: "Restore" },
+      ...(hasUrl ? [{ kind: "item" as const, id: "copy-url", label: "Copy URL" }] : []),
+      { kind: "separator" },
+      { kind: "item", id: "delete", label: "Delete", destructive: true },
+    ];
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "restore") restore(browserId);
+        else if (id === "copy-url" && hasUrl) void copyTextToClipboard(url);
+        else if (id === "delete") deleteEntry(browserId);
+      },
+      { signal: controller.signal, ariaLabel: "Archived tab actions" },
+    ).catch(() => undefined);
   };
 
   return (
@@ -359,6 +452,11 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
           {["Any time", "Today", "Past week", "Older"].map((value) => <option key={value}>{value}</option>)}
         </select>
       </div>
+      {error ? (
+        <div role="alert" className="px-2 py-1 text-[11px] text-destructive">
+          {error}
+        </div>
+      ) : null}
       <ul aria-label="Archived tabs" className="maho-library-list">
         {rows.length === 0 ? (
           <li className="maho-library-empty">
@@ -380,9 +478,13 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
                   <li key={entry.tab.browserId}>
                     <div
                       className="maho-library-row"
+                      onKeyDown={(event) => {
+                        handleContextMenuKeyDown(event, (position) => openArchiveMenu(entry.tab.browserId, entry.tab.url, position));
+                      }}
                       onContextMenu={(event) => {
                         event.preventDefault();
-                        setMenu({ browserId: entry.tab.browserId, x: event.clientX, y: event.clientY });
+                        event.stopPropagation();
+                        openArchiveMenu(entry.tab.browserId, entry.tab.url, { x: event.clientX, y: event.clientY });
                       }}
                     >
                       <button type="button" aria-label={`Restore archived tab ${label}`} onClick={() => restore(entry.tab.browserId)} className="maho-library-row__open">
@@ -403,19 +505,6 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
           </li>
         ))}
       </ul>
-      {menu ? (
-        <div
-          role="dialog"
-          aria-label="Archived tab actions"
-          className="maho-library-context"
-          style={{ left: menu.x, top: menu.y }}
-        >
-          <div role="menu">
-            <button type="button" role="menuitem" onClick={() => { restore(menu.browserId); setMenu(null); }}>Restore</button>
-            <button type="button" role="menuitem" onClick={() => { deleteEntry(menu.browserId); setMenu(null); }}>Delete</button>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 }
@@ -528,6 +617,8 @@ export function downloadTimestampText(timestamp: number, now = Date.now()): stri
 
 function DownloadsPanel() {
   const [query, setQuery] = useState("");
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
   const { downloads, loadErrorCode, loading } = useBrowserDownloads();
   const { missingFileIds, actionErrors, handleCancel, handlePause, handleOpen, handleReveal } =
     useBrowserDownloadActions();
@@ -552,12 +643,51 @@ function DownloadsPanel() {
     return grouped;
   }, [sorted]);
 
+  const openDownloadMenu = (record: (typeof sorted)[number], position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const isInProgress = IN_PROGRESS_STATUSES.has(record.status);
+    const isCompletedPresent = record.status === "completed" && !missingFileIds.has(record.id);
+    const items: NativeMenuEntry[] = [];
+    if (isCompletedPresent) {
+      items.push({ kind: "item", id: "open", label: "Open" });
+      items.push({ kind: "item", id: "reveal", label: "Show in Folder" });
+    }
+    if (isInProgress) {
+      if (record.canPause) {
+        items.push({ kind: "item", id: "pause", label: record.status === "paused" ? "Resume Download" : "Pause Download" });
+      }
+      if (record.canCancel !== false) {
+        items.push({ kind: "item", id: "cancel", label: "Cancel Download", destructive: true });
+      }
+    }
+    if (record.url.trim()) {
+      items.push({ kind: "separator" });
+      items.push({ kind: "item", id: "copy-url", label: "Copy URL" });
+    }
+    if (items.length === 0) return;
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "open") void handleOpen(record);
+        else if (id === "reveal") void handleReveal(record);
+        else if (id === "pause") void handlePause(record.id, record.status !== "paused");
+        else if (id === "cancel") void handleCancel(record.id);
+        else if (id === "copy-url") void copyTextToClipboard(record.url);
+      },
+      { signal: controller.signal, ariaLabel: "Download actions" },
+    ).catch(() => undefined);
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="maho-library-downloads">
       <SearchField label="Search downloads" placeholder="Search downloads..." value={query} onChange={setQuery} />
       {loadErrorCode ? (
-        <div className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
-          Could not read the download list <span className="font-mono text-[10px]">{loadErrorCode}</span>
+        <div role="alert" className="rounded border border-destructive/40 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
+          Could not read the download list: {browserErrorText(loadErrorCode)}
         </div>
       ) : null}
       {sorted.length === 0 && !loading && !loadErrorCode ? (
@@ -580,7 +710,19 @@ function DownloadsPanel() {
               const timestamp = downloadTimestampText(record.createdAtMs);
               return (
                 <div role="listitem" key={record.id}>
-                  <div className="maho-library-download-row" data-testid={`download-row-${record.id}`} data-file-kind={downloadFileKind(name)}>
+                  <div
+                    className="maho-library-download-row"
+                    data-testid={`download-row-${record.id}`}
+                    data-file-kind={downloadFileKind(name)}
+                    onKeyDown={(event) => {
+                      handleContextMenuKeyDown(event, (position) => openDownloadMenu(record, position));
+                    }}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openDownloadMenu(record, { x: event.clientX, y: event.clientY });
+                    }}
+                  >
                     <span className="maho-library-tile" aria-hidden="true"><FileIcon /></span>
                     <div className="min-w-0 flex-1">
                       <span className="maho-library-row__title">{name}</span>
@@ -588,7 +730,7 @@ function DownloadsPanel() {
                         {record.status === "failed" ? downloadFailureLabel(record.failure, record.error) : missingFileIds.has(record.id) ? "Deleted on disk" : record.status === "cancelled" ? "Cancelled" : `${record.status === "paused" ? "Paused - " : ""}${formatBytes(record.receivedBytes)}${record.totalBytes && record.status !== "completed" ? ` of ${formatBytes(record.totalBytes)}` : ""} from ${compactLocation(record.url).split(" / ")[0]}`}
                       </span>
                       {timestamp ? <span className="maho-library-row__timestamp" data-testid={`download-time-${record.id}`}>{timestamp}</span> : null}
-                      {actionErrors[record.id] ? <span role="alert" className="text-destructive text-xs">{actionErrors[record.id]}</span> : null}
+                      {actionErrors[record.id] ? <span role="alert" className="text-destructive text-xs">{browserErrorText(actionErrors[record.id])}</span> : null}
                     </div>
                     <div className="maho-library-download-actions">
                       {IN_PROGRESS_STATUSES.has(record.status) ? (
@@ -623,7 +765,32 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const [editing, setEditing] = useState<{ id: string; title: string; url: string } | null>(null);
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [folderName, setFolderName] = useState("");
+  const [savingBookmark, setSavingBookmark] = useState(false);
+  const [savingFolder, setSavingFolder] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
+
+  const mountedRef = useRef(true);
+  const savingBookmarkRef = useRef(false);
+  const savingFolderRef = useRef(false);
+  const savingEditRef = useRef(false);
+  const titleRef = useRef(title);
+  const urlRef = useRef(url);
+  const folderNameRef = useRef(folderName);
+  const editingRef = useRef(editing);
+  titleRef.current = title;
+  urlRef.current = url;
+  folderNameRef.current = folderName;
+  editingRef.current = editing;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // `useBookmarks` reports the host's recovery marker through the same channel as a
   // load failure; the two are different states and must never share a message.
@@ -635,27 +802,99 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const run = (action: () => Promise<unknown>, label: string) => {
     void action()
       .then(() => {
+        if (!mountedRef.current) return;
         setError(null);
         refresh();
       })
-      .catch((err: unknown) => setError(`${label} failed: ${errorCode(err)}`));
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        setError(`${label} failed: ${describeBrowserError(err)}`);
+      });
   };
 
   const submitBookmark = () => {
-    const nextTitle = title.trim();
-    const nextUrl = url.trim();
+    if (savingBookmarkRef.current) return;
+    const submittedTitle = title;
+    const submittedUrl = url;
+    const nextTitle = submittedTitle.trim();
+    const nextUrl = submittedUrl.trim();
     if (!nextTitle || !nextUrl) return;
-    setTitle("");
-    setUrl("");
-    run(() => addBookmark(nextTitle, nextUrl), "Add bookmark");
+    savingBookmarkRef.current = true;
+    setSavingBookmark(true);
+    void addBookmark(nextTitle, nextUrl)
+      .then(() => {
+        if (!mountedRef.current) return;
+        setError(null);
+        if (titleRef.current === submittedTitle) setTitle("");
+        if (urlRef.current === submittedUrl) setUrl("");
+        refresh();
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        setError(`Add bookmark failed: ${describeBrowserError(err)}`);
+      })
+      .finally(() => {
+        savingBookmarkRef.current = false;
+        if (mountedRef.current) setSavingBookmark(false);
+      });
   };
 
   const submitFolder = () => {
-    const name = folderName.trim();
+    if (savingFolderRef.current) return;
+    const submittedName = folderName;
+    const name = submittedName.trim();
     if (!name) return;
-    setCreatingFolder(false);
-    setFolderName("");
-    run(() => createBookmarkFolder(name), "New folder");
+    savingFolderRef.current = true;
+    setSavingFolder(true);
+    void createBookmarkFolder(name)
+      .then(() => {
+        if (!mountedRef.current) return;
+        setError(null);
+        if (folderNameRef.current === submittedName) {
+          setCreatingFolder(false);
+          setFolderName("");
+        }
+        refresh();
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        setError(`New folder failed: ${describeBrowserError(err)}`);
+      })
+      .finally(() => {
+        savingFolderRef.current = false;
+        if (mountedRef.current) setSavingFolder(false);
+      });
+  };
+
+  const submitEdit = () => {
+    const submittedEdit = editing;
+    if (savingEditRef.current || !submittedEdit) return;
+    if (!submittedEdit.title.trim() || !submittedEdit.url.trim()) return;
+    savingEditRef.current = true;
+    setSavingEdit(true);
+    void updateBookmark(submittedEdit.id, { title: submittedEdit.title, url: submittedEdit.url })
+      .then(() => {
+        if (!mountedRef.current) return;
+        setError(null);
+        const current = editingRef.current;
+        if (
+          current
+          && current.id === submittedEdit.id
+          && current.title === submittedEdit.title
+          && current.url === submittedEdit.url
+        ) {
+          setEditing(null);
+        }
+        refresh();
+      })
+      .catch((err: unknown) => {
+        if (!mountedRef.current) return;
+        setError(`Save bookmark failed: ${describeBrowserError(err)}`);
+      })
+      .finally(() => {
+        savingEditRef.current = false;
+        if (mountedRef.current) setSavingEdit(false);
+      });
   };
 
   const terms = useMemo(() => searchTerms(query), [query]);
@@ -691,7 +930,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         <button
           type="submit"
           aria-label="Add bookmark"
-          disabled={!title.trim() || !url.trim()}
+          disabled={savingBookmark || !title.trim() || !url.trim()}
           className="shrink-0 rounded border border-border px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
         >
           Add
@@ -723,18 +962,19 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
           />
           <button
             type="submit"
-            disabled={!folderName.trim()}
+            disabled={savingFolder || !folderName.trim()}
             className="rounded border border-border px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
           >
             Create folder
           </button>
           <button
             type="button"
+            disabled={savingFolder}
             onClick={() => {
               setCreatingFolder(false);
               setFolderName("");
             }}
-            className="rounded px-1.5 py-1 text-[10px] hover:bg-accent"
+            className="rounded px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
           >
             Cancel
           </button>
@@ -752,7 +992,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       ) : null}
       {loadError ? (
         <div role="alert" className="px-2 py-1 text-[11px] text-destructive">
-          Bookmarks: {loadError}
+          Bookmarks: {browserErrorText(loadError)}
         </div>
       ) : null}
       {error ? (
@@ -782,27 +1022,60 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
                 />
                 <button
                   type="button"
-                  onClick={() => {
-                    const edit = editing;
-                    setEditing(null);
-                    run(() => updateBookmark(edit.id, { title: edit.title, url: edit.url }), "Save bookmark");
-                  }}
-                  className="rounded border border-border px-1.5 py-1 text-[10px] hover:bg-accent"
+                  disabled={savingEdit || !editing.title.trim() || !editing.url.trim()}
+                  onClick={submitEdit}
+                  className="rounded border border-border px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
                 >
                   Save
                 </button>
                 <button
                   type="button"
+                  disabled={savingEdit}
                   onClick={() => setEditing(null)}
-                  className="rounded px-1.5 py-1 text-[10px] hover:bg-accent"
+                  className="rounded px-1.5 py-1 text-[10px] hover:bg-accent disabled:opacity-40"
                 >
                   Cancel
                 </button>
               </li>
             );
           }
+          const openBookmarkMenu = (position: NativeMenuPoint) => {
+            menuAbortRef.current?.abort();
+            const controller = new AbortController();
+            menuAbortRef.current = controller;
+            const items: NativeMenuEntry[] = [
+              ...(onOpenUrl ? [{ kind: "item" as const, id: "open", label: "Open" }] : []),
+              { kind: "item", id: "copy-url", label: "Copy URL" },
+              { kind: "separator" },
+              { kind: "item", id: "edit", label: "Edit" },
+              { kind: "item", id: "delete", label: "Delete", destructive: true },
+            ];
+            void openContextMenu(
+              "cmd_native_sidebar_context_menu",
+              items,
+              position,
+              (id) => {
+                if (id === "open") onOpenUrl?.(mark.url);
+                else if (id === "copy-url") void copyTextToClipboard(mark.url);
+                else if (id === "edit") setEditing({ id: mark.id, title: mark.title, url: mark.url });
+                else if (id === "delete") run(() => deleteBookmark(mark.id), "Delete bookmark");
+              },
+              { signal: controller.signal, ariaLabel: "Bookmark actions" },
+            ).catch(() => undefined);
+          };
           return (
-            <li key={mark.id} className="group flex items-center gap-1.5 rounded px-1.5 py-1 hover:bg-accent/60">
+            <li
+              key={mark.id}
+              className="group flex items-center gap-1.5 rounded px-1.5 py-1 hover:bg-accent/60"
+              onKeyDown={(event) => {
+                handleContextMenuKeyDown(event, openBookmarkMenu);
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openBookmarkMenu({ x: event.clientX, y: event.clientY });
+              }}
+            >
               <Globe className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
               <button
                 type="button"
@@ -844,6 +1117,8 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
   const [error, setError] = useState<string | null>(null);
   // Overlapping reads resolve out of order; only the newest query may set the list.
   const requestSeqRef = useRef(0);
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
 
   useEffect(() => {
     const seq = ++requestSeqRef.current;
@@ -858,7 +1133,7 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
       .catch((err: unknown) => {
         if (seq !== requestSeqRef.current) return;
         setLoaded(true);
-        setError(`History failed: ${errorCode(err)}`);
+        setError(`History failed: ${describeBrowserError(err)}`);
       });
   }, [query]);
 
@@ -884,8 +1159,38 @@ function HistoryPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
         ) : null}
         {rows.map((entry) => {
           const label = entry.title || entry.url;
+          const openHistoryMenu = (position: NativeMenuPoint) => {
+            menuAbortRef.current?.abort();
+            const controller = new AbortController();
+            menuAbortRef.current = controller;
+            const items: NativeMenuEntry[] = [
+              ...(onOpenUrl ? [{ kind: "item" as const, id: "open", label: "Open" }] : []),
+              { kind: "item", id: "copy-url", label: "Copy URL" },
+            ];
+            void openContextMenu(
+              "cmd_native_sidebar_context_menu",
+              items,
+              position,
+              (id) => {
+                if (id === "open") onOpenUrl?.(entry.url);
+                else if (id === "copy-url") void copyTextToClipboard(entry.url);
+              },
+              { signal: controller.signal, ariaLabel: "History entry actions" },
+            ).catch(() => undefined);
+          };
           return (
-            <li key={entry.url} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-accent/60">
+            <li
+              key={entry.url}
+              className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-accent/60"
+              onKeyDown={(event) => {
+                handleContextMenuKeyDown(event, openHistoryMenu);
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                openHistoryMenu({ x: event.clientX, y: event.clientY });
+              }}
+            >
               <span className="w-[64px] shrink-0 font-mono text-[10px] text-muted-foreground">
                 {new Date(entry.lastVisitedAt).toLocaleTimeString()}
               </span>

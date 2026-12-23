@@ -3,7 +3,11 @@ use super::machine_protocol::{Operation, OperationOutcome};
 use crate::agent_control::events::{JournalBatch, ObservationHistory};
 use crate::agent_control::pending_input::{PendingInput, PendingInputEntry};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,7 +127,13 @@ impl FileStamp {
 struct JournalState {
     store: Result<Store, String>,
     stamp: Option<FileStamp>,
+    /// While `store` is an error: when the file may be loaded again, and the delay after that.
+    reload: Option<(Instant, Duration)>,
 }
+
+/// First delay before an unreadable journal is loaded again; it doubles up to the cap.
+const RELOAD_BACKOFF_MIN: Duration = Duration::from_millis(250);
+const RELOAD_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 impl JournalState {
     fn as_ref(&self) -> Result<&Store, &String> {
@@ -286,8 +296,20 @@ impl MachineOperationJournal {
         Ok(record)
     }
     pub(crate) fn open(path: PathBuf) -> Self {
+        let state = Self::load(&path);
+        Self {
+            path,
+            state: parking_lot::Mutex::new(state),
+            #[cfg(test)]
+            probe: parking_lot::RwLock::new(None),
+        }
+    }
+
+    /// The committed file as a fresh state. A pending dispatched input or external side effect
+    /// in it becomes `OutcomeUnknown`: whoever began it may not have seen it through.
+    fn load(path: &Path) -> JournalState {
         use std::io::Read as _;
-        let state = match std::fs::File::open(&path) {
+        match std::fs::File::open(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => JournalState {
                 store: Ok(Store {
                     version: 1,
@@ -300,11 +322,16 @@ impl MachineOperationJournal {
                     agent_stamps: BTreeMap::new(),
                 }),
                 stamp: None,
+                reload: None,
             },
-            Err(_) => JournalState {
-                store: Err("MACHINE_SERVICE_UNAVAILABLE".into()),
-                stamp: None,
-            },
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "machine journal was not opened");
+                JournalState {
+                    store: Err("MACHINE_SERVICE_UNAVAILABLE".into()),
+                    stamp: None,
+                    reload: None,
+                }
+            }
             Ok(mut file) => {
                 let file_stamp = file
                     .metadata()
@@ -338,16 +365,40 @@ impl MachineOperationJournal {
                         Ok(s)
                     });
                 let stamp = if store.is_ok() { file_stamp } else { None };
-                JournalState { store, stamp }
+                JournalState {
+                    store,
+                    stamp,
+                    reload: None,
+                }
             }
-        };
-        Self {
-            path,
-            state: parking_lot::Mutex::new(state),
-            #[cfg(test)]
-            probe: parking_lot::RwLock::new(None),
         }
     }
+
+    /// The journal state, loaded again from the file when a failed open or write left it
+    /// unavailable. The file is the store of record and every write replaces it atomically, so a
+    /// write that failed (a full disk, an I/O error) left the last committed journal in place:
+    /// reloading it is all recovery takes, and nothing else has to restart. While the file stays
+    /// unreadable the load is retried with backoff instead of on every call.
+    fn lock(&self) -> parking_lot::MutexGuard<'_, JournalState> {
+        let mut state = self.state.lock();
+        if state.store.is_err() {
+            let now = Instant::now();
+            if state.reload.is_none_or(|(at, _)| now >= at) {
+                let fresh = Self::load(&self.path);
+                if fresh.store.is_ok() {
+                    tracing::info!(path = %self.path.display(), "machine journal recovered");
+                    *state = fresh;
+                } else {
+                    let delay = state.reload.map_or(RELOAD_BACKOFF_MIN, |(_, delay)| {
+                        delay.saturating_mul(2).min(RELOAD_BACKOFF_MAX)
+                    });
+                    state.reload = Some((now + delay, delay));
+                }
+            }
+        }
+        state
+    }
+
     fn refresh_locked(&self, state: &mut JournalState) -> Result<std::fs::File, String> {
         state.store.as_ref().map_err(Clone::clone)?;
         let mut options = std::fs::OpenOptions::new();
@@ -417,13 +468,15 @@ impl MachineOperationJournal {
     fn persist(&self, state: &mut JournalState, candidate: Store) -> Result<(), String> {
         #[cfg(test)]
         self.probe("persist");
-        let result = super::auth::write_private_json(&self.path, &candidate)
-            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string());
+        let result = super::auth::write_private_json(&self.path, &candidate);
         #[cfg(unix)]
         let result = result.and_then(|()| {
             std::fs::File::open(self.path.parent().expect("journal parent"))
                 .and_then(|f| f.sync_all())
-                .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())
+        });
+        let result = result.map_err(|error| {
+            tracing::warn!(%error, path = %self.path.display(), "machine journal write failed");
+            "MACHINE_SERVICE_UNAVAILABLE".to_string()
         });
         match result {
             Ok(()) => {
@@ -434,8 +487,10 @@ impl MachineOperationJournal {
                 Ok(())
             }
             Err(e) => {
+                // The candidate is dropped; the next `lock` reloads the committed file.
                 state.store = Err(e.clone());
                 state.stamp = None;
+                state.reload = None;
                 Err(e)
             }
         }
@@ -448,7 +503,7 @@ impl MachineOperationJournal {
         digest: &str,
         resource: &str,
     ) -> Result<Begin, String> {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut s = state.as_ref().map_err(Clone::clone)?.clone();
         let k = key(device_id, request_id);
@@ -502,7 +557,7 @@ impl MachineOperationJournal {
     pub fn reconcile(&self, device_id: &str, request_id: &str) -> Result<Option<Record>, String> {
         #[cfg(test)]
         self.probe("reconcile");
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         Ok(state
             .as_ref()
@@ -521,7 +576,7 @@ impl MachineOperationJournal {
         use super::companion_state::{
             CompanionReconcileReport, CompanionStateError, ReplaySafeEntry, RETENTION_MS,
         };
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         let horizon = now_ms.saturating_sub(RETENTION_MS);
@@ -679,7 +734,6 @@ impl MachineOperationJournal {
         #[cfg(test)]
         self.probe("sessions");
         Ok(self
-            .state
             .lock()
             .as_ref()
             .map_err(Clone::clone)?
@@ -690,16 +744,12 @@ impl MachineOperationJournal {
     }
     pub(crate) fn session_revision(&self) -> Result<crate::scoped_contracts::Epoch, String> {
         Ok(crate::scoped_contracts::Epoch(
-            self.state
-                .lock()
-                .as_ref()
-                .map_err(Clone::clone)?
-                .session_revision,
+            self.lock().as_ref().map_err(Clone::clone)?.session_revision,
         ))
     }
     /// Includes unacknowledged spawns, fencing mirror admission before metadata publication.
     pub(crate) fn owns_session(&self, id: &str) -> bool {
-        let state = self.state.lock();
+        let state = self.lock();
         let Ok(store) = state.as_ref() else {
             return true;
         };
@@ -719,7 +769,7 @@ impl MachineOperationJournal {
         request: &str,
         session: MachineSession,
     ) -> Result<(), String> {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         let record = candidate
@@ -755,7 +805,6 @@ impl MachineOperationJournal {
     }
     pub(crate) fn session(&self, id: &str) -> Result<Option<MachineSession>, String> {
         Ok(self
-            .state
             .lock()
             .as_ref()
             .map_err(Clone::clone)?
@@ -767,7 +816,7 @@ impl MachineOperationJournal {
     pub(crate) fn agent_stamps(
         &self,
     ) -> Result<BTreeMap<String, crate::agent_control::events::SessionStamps>, String> {
-        let state = self.state.lock();
+        let state = self.lock();
         let store = state.as_ref().map_err(Clone::clone)?;
         let mut stamps: BTreeMap<_, _> = store
             .sessions
@@ -797,7 +846,6 @@ impl MachineOperationJournal {
         #[cfg(test)]
         self.probe("observation_history");
         Ok(self
-            .state
             .lock()
             .as_ref()
             .map_err(Clone::clone)?
@@ -824,7 +872,7 @@ impl MachineOperationJournal {
         if stamps.is_empty() && observations.is_empty() && removed.is_empty() {
             return Ok(());
         }
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let current = state.store.as_ref().map_err(Clone::clone)?;
         let stamps_differ = stamps
@@ -875,7 +923,7 @@ impl MachineOperationJournal {
     /// Returns whether any row was removed.
     #[cfg(test)]
     pub(crate) fn clear_observation_history(&self) -> Result<bool, String> {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         if candidate.observation_history.is_empty() {
@@ -898,7 +946,7 @@ impl MachineOperationJournal {
     ) -> Result<Option<crate::agent_control::pending_input::PendingInput>, String> {
         #[cfg(test)]
         self.probe("reconcile_pending_inputs");
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let before = state.as_ref().map_err(Clone::clone)?.clone();
         let mut candidate = before.clone();
@@ -959,7 +1007,7 @@ impl MachineOperationJournal {
     ) -> Result<Option<crate::agent_control::pending_input::PendingInput>, String> {
         #[cfg(test)]
         self.probe("pending_input");
-        let state = self.state.lock();
+        let state = self.lock();
         let store = state.as_ref().map_err(Clone::clone)?;
         // Counted over the rows, not over one physical key: a legacy bare-key row and a pane-scoped
         // row for the same public id are two candidates, and answering with either would hand one
@@ -974,7 +1022,7 @@ impl MachineOperationJournal {
     ) -> Result<PendingInputEntry, String> {
         #[cfg(test)]
         self.probe("pending_input_for_session");
-        let state = self.state.lock();
+        let state = self.lock();
         let store = state.as_ref().map_err(Clone::clone)?;
         Ok(match pending_slot(store, prompt_id, session_id).1 {
             Some(row) => PendingInputEntry::Owned(Box::new(row)),
@@ -990,7 +1038,7 @@ impl MachineOperationJournal {
     ) -> Result<Vec<crate::agent_control::pending_input::PendingInput>, String> {
         #[cfg(test)]
         self.probe("open_pending_inputs");
-        let state = self.state.lock();
+        let state = self.lock();
         let mut open: Vec<_> = state
             .as_ref()
             .map_err(Clone::clone)?
@@ -1026,7 +1074,7 @@ impl MachineOperationJournal {
     ) -> Result<T, String> {
         #[cfg(test)]
         self.probe("update_pending_input");
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let before = state.as_ref().map_err(Clone::clone)?.clone();
         let unique = pending_unique_slot(&before, prompt_id);
@@ -1080,7 +1128,7 @@ impl MachineOperationJournal {
     ) -> Result<T, String> {
         #[cfg(test)]
         self.probe("update_pending_input_for_session");
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let current = state.as_ref().map_err(Clone::clone)?.clone();
         let (slot, own) = pending_slot(&current, prompt_id, session_id);
@@ -1112,7 +1160,7 @@ impl MachineOperationJournal {
         prune_resolved_pending_inputs(&mut candidate.pending_inputs, now());
     }
     pub(crate) fn save_session(&self, session: MachineSession) -> Result<(), String> {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         let mut merged = session;
@@ -1147,7 +1195,7 @@ impl MachineOperationJournal {
         )>,
         String,
     > {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         let current = candidate
@@ -1182,7 +1230,7 @@ impl MachineOperationJournal {
     }
     /// Preserve ambiguity without allowing a same-process retry to repeat Git.
     pub(crate) fn mark_unknown(&self, device: &str, request: &str) -> Result<(), String> {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         let record = candidate
@@ -1202,7 +1250,7 @@ impl MachineOperationJournal {
         status: u16,
         outcome: OperationOutcome,
     ) -> Result<Record, String> {
-        let mut state = self.state.lock();
+        let mut state = self.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut s = state.as_ref().map_err(Clone::clone)?.clone();
         let r = s
@@ -1618,6 +1666,8 @@ mod agent_stamp_tests {
                 start_sequence: Epoch(0),
                 end_sequence: Epoch(0),
                 pid: None,
+                thread_title: None,
+                foreground: None,
             },
             exit: None,
             agent_stamps: None,
@@ -1630,6 +1680,46 @@ mod agent_stamp_tests {
             journal.save_session(machine_session(id)).unwrap();
         }
         journal
+    }
+
+    /// A failed write (a full disk, an I/O error) must not leave the journal unavailable for the
+    /// rest of the daemon's life: reads keep answering from the file while writes fail, and the
+    /// first write after the failure clears succeeds without a daemon restart.
+    #[test]
+    fn a_failed_write_does_not_leave_the_journal_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-operations.v1.json");
+        let journal = journal_with(&dir, &["s1"]);
+        let revision = journal.session_revision().unwrap().0;
+        // Occupy the staging file `write_private_json` writes first, so the next persist fails
+        // with an I/O error the way it does on a full disk.
+        let staging = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::create_dir(&staging).unwrap();
+        assert_eq!(
+            journal.save_session(machine_session("s2")).unwrap_err(),
+            "MACHINE_SERVICE_UNAVAILABLE"
+        );
+        // Inventory snapshots and the paired-terminal capability check read these while the
+        // disk is still full; they answer from the last committed file.
+        assert_eq!(journal.session_revision().unwrap().0, revision);
+        let ids: Vec<String> = journal
+            .sessions()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.session.target.session_id)
+            .collect();
+        assert_eq!(ids, ["s1"]);
+
+        std::fs::remove_dir(&staging).unwrap();
+        journal.save_session(machine_session("s2")).unwrap();
+        assert!(journal.session_revision().unwrap().0 > revision);
+        assert_eq!(journal.sessions().unwrap().len(), 2);
+        let reopened = MachineOperationJournal::open(path);
+        assert_eq!(
+            reopened.sessions().unwrap().len(),
+            2,
+            "the write reached the file"
+        );
     }
 
     #[test]

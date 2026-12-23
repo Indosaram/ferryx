@@ -942,6 +942,41 @@ mod tests {
         );
     }
 
+    /// An engine tab has no webview, so a viewer's input must go to the engine.
+    #[tokio::test]
+    async fn remote_input_reaches_an_engine_tab() {
+        use crate::ipc::browser::GuiBrowserCommandExecutor;
+        use crate::remote::browser_backend::{BrowserCommandContext, BrowserCommandExecutor};
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let cdp = FakeCdp::start("page-remote-input", |_, _| {
+            evaluated(json!(r#"{"ok":true}"#))
+        });
+        session(&manager, &cdp.tab);
+        let executor = GuiBrowserCommandExecutor::new(app.handle().clone(), Arc::clone(&manager));
+        for (command, params) in [
+            ("click", json!({ "u": 0.5, "v": 0.5 })),
+            (
+                "scroll",
+                json!({ "u": 0.5, "v": 0.5, "deltaX": 0, "deltaY": 40 }),
+            ),
+            ("insertText", json!({ "text": "typed" })),
+            ("keypress", json!({ "key": "Enter" })),
+        ] {
+            let before = cdp.expressions().len();
+            executor
+                .execute(BrowserCommandContext {
+                    browser_id: cdp.tab.clone(),
+                    command: command.into(),
+                    params: Some(params),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{command}: {error:?}"));
+            assert_eq!(cdp.expressions().len(), before + 1, "{command}");
+        }
+    }
+
     #[tokio::test]
     async fn capture_of_an_engine_tab_is_a_cdp_screenshot() {
         use base64::Engine as _;

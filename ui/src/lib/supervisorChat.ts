@@ -9,12 +9,14 @@ import { listen as tauriListen } from "@tauri-apps/api/event";
 import type { SupervisorFrameBus } from "../remote/home/machineSupervisorSources";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remote/remoteSupervisor";
 import {
+  CHAT_NOT_IMPLEMENTED,
   CHAT_OFFLINE,
   CHAT_OP_UNAVAILABLE,
   chatEventTouchesThread,
   parseChatEvent,
   SUPERVISOR_CHAT_EVENT,
   SUPERVISOR_CHAT_FRAME,
+  type AttachmentRef,
   type ChatAnswer,
   type ChatAnswers,
   type ChatError,
@@ -26,6 +28,7 @@ import {
   type MemoryQuery,
   type PutMemoryInput,
   type SendTurnInput,
+  type StageAttachmentInput,
   type SupervisorChatTransport,
   type ThreadListQuery,
   type TurnAttachment,
@@ -136,6 +139,12 @@ export function desktopChatTransport(deps: { readonly invoke?: ChatInvoke; reado
         if (chatEventTouchesThread(event, threadId)) onChange();
       });
     },
+    async stageAttachment(_input: StageAttachmentInput): Promise<ChatResult<AttachmentRef>> {
+      return {
+        ok: false,
+        error: chatError(CHAT_NOT_IMPLEMENTED, "attachment staging is not yet implemented", null, null),
+      };
+    },
   };
 }
 
@@ -191,6 +200,8 @@ export function phoneChatRoute(op: ChatOp): PhoneRoute | null {
       return { method: "GET", path: `${BASE}/chat/outbox` };
     case "outboxDiscard":
       return { method: "DELETE", path: `${BASE}/chat/outbox/${id(op.requestId)}` };
+    case "cancelTurn":
+      return { method: "POST", path: `${BASE}/chat/threads/${id(op.threadId)}/turns/${id(op.requestId)}/cancel` };
   }
 }
 
@@ -209,7 +220,9 @@ export function httpChatError(response: SupervisorHttpResponse): ChatError {
   const envelope = objectOf(data?.error) ?? data;
   const details = objectOf(envelope?.details) ?? envelope;
   const code = text(envelope?.code) ?? `HTTP_${response.status}`;
-  const message = text(envelope?.message) ?? `Supervisor chat request failed (${response.status})`;
+  // A route that is missing answers its code as the message; a code is not a sentence to show.
+  const sent = text(envelope?.message);
+  const message = sent && !/^[A-Z][A-Z0-9_]*$/.test(sent) ? sent : "The supervisor couldn't answer that. Try again.";
   return chatError(code, message, response.status, details);
 }
 
@@ -246,7 +259,9 @@ export function phoneChatTransport({ fetch, machineId, bus, pollIntervalMs = PHO
         body: route.body === undefined ? undefined : JSON.stringify(route.body),
       });
     } catch (error) {
-      return { ok: false, error: chatError(CHAT_OFFLINE, error instanceof Error ? error.message : String(error), null, null) };
+      // The transport's own text ("STREAM_CLOSED: ...") is for the log, never for the screen.
+      console.warn("[supervisorChat] request failed", route.path, error);
+      return { ok: false, error: chatError(CHAT_OFFLINE, CHAT_UNREACHABLE_COPY, null, null) };
     }
     if (response.status >= 200 && response.status < 300) {
       return { ok: true, value: decode(response.body) as ChatAnswer<O> };
@@ -284,6 +299,22 @@ export function phoneChatTransport({ fetch, machineId, bus, pollIntervalMs = PHO
         clearInterval(timer);
         unsubscribe();
       };
+    },
+    async stageAttachment(input: StageAttachmentInput): Promise<ChatResult<AttachmentRef>> {
+      let response: SupervisorHttpResponse;
+      try {
+        response = await fetch(`${BASE}/chat/attachments`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(input),
+        });
+      } catch (error) {
+        return { ok: false, error: chatError(CHAT_OFFLINE, error instanceof Error ? error.message : String(error), null, null) };
+      }
+      if (response.status >= 200 && response.status < 300) {
+        return { ok: true, value: decode(response.body) as AttachmentRef };
+      }
+      return { ok: false, error: httpChatError(response) };
     },
   };
 }
@@ -327,6 +358,8 @@ export type SupervisorChatClient = {
   forgetMemory(memoryId: string): Promise<ChatResult<ChatAnswers["forgetMemory"]>>;
   outboxList(): Promise<ChatResult<ChatAnswers["outboxList"]>>;
   outboxDiscard(requestId: string): Promise<ChatResult<ChatAnswers["outboxDiscard"]>>;
+  cancelTurn(threadId: string, requestId: string): Promise<ChatResult<ChatAnswers["cancelTurn"]>>;
+  stageAttachment(input: StageAttachmentInput): Promise<ChatResult<AttachmentRef>>;
   subscribe(handler: (event: ChatEvent) => void): () => void;
   watchThread(threadId: string, onChange: () => void): () => void;
 };
@@ -350,6 +383,14 @@ export function createSupervisorChatClient(transport: SupervisorChatTransport): 
     forgetMemory: (memoryId) => transport.run({ op: "forgetMemory", memoryId }),
     outboxList: () => transport.run({ op: "outboxList" }),
     outboxDiscard: (requestId) => transport.run({ op: "outboxDiscard", requestId }),
+    cancelTurn: (threadId, requestId) => transport.run({ op: "cancelTurn", threadId, requestId }),
+    stageAttachment: (input) =>
+      transport.stageAttachment
+        ? transport.stageAttachment(input)
+        : Promise.resolve({
+            ok: false,
+            error: chatError(CHAT_NOT_IMPLEMENTED, "attachment staging is not available on this transport", null, null),
+          }),
     subscribe: (handler) => transport.subscribe(handler),
     watchThread: (threadId, onChange) => transport.watchThread(threadId, onChange),
   };

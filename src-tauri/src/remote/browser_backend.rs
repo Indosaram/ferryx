@@ -1694,6 +1694,8 @@ impl RemoteBrowserBackend for LocalIpcBrowserBackend {
                     "click".into(),
                     "fill".into(),
                     "keypress".into(),
+                    "scroll".into(),
+                    "insertText".into(),
                     "eval".into(),
                     "wait".into(),
                     "getState".into(),
@@ -2118,7 +2120,7 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
 
             match ctx.command.as_str() {
                 "snapshot" | "getState" | "navigate" | "back" | "forward" | "reload" | "click"
-                | "fill" | "keypress" | "eval" | "wait" | "show" => {}
+                | "fill" | "keypress" | "scroll" | "insertText" | "eval" | "wait" | "show" => {}
                 _ => {
                     return Err(RemoteBrowserError::InvalidRequest(format!(
                         "Unsupported command: '{}'",
@@ -2347,7 +2349,7 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                         })
                     }
                 }
-                "click" | "fill" | "keypress" => {
+                "click" | "fill" | "keypress" | "scroll" | "insertText" => {
                     if let Some(exec) = executor {
                         exec.execute(ctx).await
                     } else {
@@ -2628,6 +2630,8 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                 "click".into(),
                 "fill".into(),
                 "keypress".into(),
+                "scroll".into(),
+                "insertText".into(),
                 "eval".into(),
                 "wait".into(),
                 "getState".into(),

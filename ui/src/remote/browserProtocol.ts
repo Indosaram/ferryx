@@ -511,6 +511,8 @@ export type BrowserCommandName =
   | "click"
   | "fill"
   | "keypress"
+  | "scroll"
+  | "insertText"
   | "eval"
   | "wait"
   | "getState"

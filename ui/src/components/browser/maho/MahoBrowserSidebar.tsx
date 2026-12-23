@@ -16,11 +16,12 @@ import { useCallback, useMemo, useState, type CSSProperties, type ReactNode } fr
 
 import {
   browserStore,
-  selectActiveBrowserId,
+  selectFocusedBrowserId,
   selectSpaceList,
   useBrowserStore,
   type BrowserStore,
 } from "../../../state/browserStore";
+import { useBrowserTabNavigation } from "../../../lib/browserTabNavigation";
 import { isMacHost } from "../../../lib/platform";
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { MahoCreateSpace } from "./MahoCreateSpace";
@@ -77,8 +78,8 @@ export function MahoBrowserSidebar({
   collapsed = false,
   onToggleSidebar,
   activeBrowserId,
-  canGoBack = false,
-  canGoForward = false,
+  canGoBack,
+  canGoForward,
   onBack,
   onForward,
   onReload,
@@ -103,7 +104,15 @@ export function MahoBrowserSidebar({
     () => spaces.find((candidate) => candidate.id === (spaceId ?? state.activeSpaceId)) ?? spaces[0],
     [spaceId, spaces, state.activeSpaceId],
   );
-  const selectedBrowserId = activeBrowserId ?? selectActiveBrowserId(state, space?.id);
+  const selectedBrowserId = activeBrowserId ?? selectFocusedBrowserId(state, space?.id);
+  const selectedTab = selectedBrowserId ? state.tabs[selectedBrowserId] ?? null : null;
+  const navigation = useBrowserTabNavigation(
+    selectedBrowserId ?? "",
+    Boolean(selectedTab?.canGoBack),
+    Boolean(selectedTab?.canGoForward),
+  );
+  const resolvedCanGoBack = canGoBack ?? navigation.canGoBack;
+  const resolvedCanGoForward = canGoForward ?? navigation.canGoForward;
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -141,8 +150,8 @@ export function MahoBrowserSidebar({
           showNavigation={false}
           collapsed={collapsed}
           onToggleSidebar={onToggleSidebar}
-          canGoBack={canGoBack}
-          canGoForward={canGoForward}
+          canGoBack={resolvedCanGoBack}
+          canGoForward={resolvedCanGoForward}
           onBack={onBack}
           onForward={onForward}
           onReload={onReload}
@@ -159,6 +168,7 @@ export function MahoBrowserSidebar({
               activeBrowserId={selectedBrowserId}
               onActivateTab={onActivateTab}
               onOpenBesideTerminal={onOpenBesideTerminal}
+              onSessionClosed={onSessionClosed}
             />
             <MahoSpaceHeader store={store} space={space} />
             {agentSection ? <div className="maho-sidebar__agents">{agentSection}</div> : null}

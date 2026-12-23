@@ -28,8 +28,12 @@ export const BROWSER_STORE_MIGRATION_KEY = "ferryx.browser.store.migrated:v1";
 /** Browser mode's 2-way split ratio (0.25-0.75), persisted so the divider keeps its place. */
 export const BROWSER_SPLIT_RATIO_STORAGE_KEY = "ferryx.browser.splitRatio";
 export const GENERAL_SETTINGS_STORAGE_KEY = "ferryx.settings.general";
+/** MCP settings UI preferences (selected client snippet tab: "claude" | "codex" | "cursor"). */
+export const MCP_UI_SETTINGS_STORAGE_KEY = "ferryx.settings.mcp";
 export const SHORTCUT_OVERRIDES_STORAGE_KEY = "ferryx.settings.shortcuts";
 export const SHORTCUT_PRESET_STORAGE_KEY = "ferryx.shortcuts.preset";
+/** Recently jumped targets in the desktop Command Palette (non-private items only). */
+export const COMMAND_PALETTE_MRU_STORAGE_KEY = "ferryx.commandPalette.mru:v1";
 export const DISMISSED_UPDATE_VERSION_STORAGE_KEY = "ferryx.update.dismissedVersion";
 export const UPDATE_CHANNEL_STORAGE_KEY = "ferryx.update.channel";
 /** Download a found update in the background instead of only when the user asks: "true" or "false". */

@@ -1,4 +1,6 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
 import type { DagNodeSnapshot, DagNodeState } from "../../lib/dagTypes";
 import { formatDurationMs, formatRouteText, getNodeStateGlyph } from "./dagViewUtils";
 
@@ -91,6 +93,32 @@ export function DagNodeCard({
   const durationText = node.runStats?.runtimeMs
     ? formatDurationMs(node.runStats.runtimeMs)
     : null;
+  const menuAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => menuAbortRef.current?.abort(), []);
+
+  const openNodeMenu = (position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const items: NativeMenuEntry[] = [
+      ...(onClick ? [{ kind: "item" as const, id: "inspect", label: "Inspect Node" }] : []),
+      { kind: "item", id: "copy-node-id", label: "Copy Node ID" },
+      ...(node.taskId ? [{ kind: "item" as const, id: "copy-task-id", label: "Copy Task ID" }] : []),
+      ...(node.error?.message ? [{ kind: "item" as const, id: "copy-error", label: "Copy Error" }] : []),
+    ];
+    void openContextMenu(
+      "cmd_native_popup_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "inspect") onClick?.();
+        else if (id === "copy-node-id") void copyTextToClipboard(node.id);
+        else if (id === "copy-task-id" && node.taskId) void copyTextToClipboard(node.taskId);
+        else if (id === "copy-error" && node.error?.message) void copyTextToClipboard(node.error.message);
+      },
+      { signal: controller.signal, ariaLabel: `Node actions for ${displayLabel}` },
+    ).catch(() => undefined);
+  };
 
   return (
     <div
@@ -101,7 +129,13 @@ export function DagNodeCard({
       role={onClick ? "button" : undefined}
       tabIndex={onClick ? 0 : undefined}
       onClick={onClick}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openNodeMenu({ x: event.clientX, y: event.clientY });
+      }}
       onKeyDown={(e) => {
+        if (handleContextMenuKeyDown(e, openNodeMenu)) return;
         if (onClick && (e.key === "Enter" || e.key === " ")) {
           e.preventDefault();
           onClick();

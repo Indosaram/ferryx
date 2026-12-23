@@ -18,6 +18,9 @@ pub fn configure(command: &mut std::process::Command, parent: isize) {
     command.arg(format!("--ferryx-parent-hwnd={parent}"));
 }
 
+/// Switches every Windows engine (windowed or headless) needs for its layout: none.
+pub fn configure_launch(_command: &mut std::process::Command, _engine_dir: &std::path::Path) {}
+
 /// Lets Chromium's sandboxed child processes read the engine files. They run as AppContainer
 /// processes, which a user-profile directory does not admit by default, and Chromium then
 /// logs "Sandbox cannot access executable" and starts them with weaker isolation.

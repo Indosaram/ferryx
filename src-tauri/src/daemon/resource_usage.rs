@@ -29,6 +29,24 @@ pub struct SessionProbe {
     pub worktree_path: Option<String>,
 }
 
+/// Maximum number of processes reported per session tree or in the host-wide top list.
+const MAX_SESSION_PROCESSES: usize = 12;
+const MAX_TOP_PROCESSES: usize = 12;
+const MAX_HOST_ADDRESSES: usize = 8;
+
+/// One process's resource reading, carrying only its sanitized executable name (never a full
+/// command line or filesystem path).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessResourceUsage {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
+}
+
 /// Every field is optional: a session whose process exited between the listing and the
 /// aggregation, or a platform that cannot report one of these, reports `None` rather than `0`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +59,13 @@ pub struct SessionResourceUsage {
     pub cpu_percent: Option<f32>,
     pub resident_bytes: Option<u64>,
     pub process_count: Option<u32>,
+    /// Primary running process in this session's tree (prefers active non-shell descendants
+    /// over shell wrappers, falling back to the root process). Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    /// Top processes inside this session's process tree, ordered by cost. Additive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<ProcessResourceUsage>,
 }
 
 /// The operating system's own verdict on memory pressure, normalized across platforms:
@@ -83,6 +108,18 @@ pub struct HostResourceSnapshot {
     pub disk_free_bytes: Option<u64>,
     pub process_count: Option<u32>,
     pub sessions: Vec<SessionResourceUsage>,
+    /// Top named processes across the host, ordered by cost. Empty on host-only placement
+    /// samples (`sample_host`) and older daemons. Additive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_processes: Vec<ProcessResourceUsage>,
+    /// Private/Tailscale IP addresses currently held by this host (tailnet first, then RFC 1918
+    /// LAN; never loopback, link-local, or public). Lets a client match SSH host aliases to this
+    /// paired or local machine even in relay mode. Additive.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_addresses: Vec<String>,
+    /// This host's system hostname (`gethostname` / `COMPUTERNAME`), sanitized. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     /// Metric names this host could not read, so a UI can say which gap it is showing instead
     /// of rendering a missing number as zero. Empty when every field above is populated.
     pub unavailable: Vec<String>,
@@ -102,10 +139,11 @@ pub struct MemoryReading {
     pub swap_used_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessRow {
     pub pid: u32,
     pub parent: u32,
+    pub name: String,
     pub resident_bytes: u64,
     /// Share of one core. The platform fills in the lifetime average; the sampler replaces it
     /// with the rate since its previous sample when `cpu_time_ns` lets it.
@@ -153,7 +191,10 @@ impl ResourceSampler {
     /// executor worker.
     pub fn sample(&self, probes: &[SessionProbe], disk_path: &Path) -> HostResourceSnapshot {
         self.prime_cpu_counters();
-        self.sample_reading(probes, platform::read(disk_path, true))
+        let mut snapshot = self.sample_reading(probes, platform::read(disk_path, true));
+        snapshot.host_addresses = collect_host_addresses();
+        snapshot.host_name = local_host_name();
+        snapshot
     }
 
     /// The host-wide figures only (CPU, memory, pressure, disk): the process table is not
@@ -252,22 +293,32 @@ impl ResourceSampler {
         if !reading.process_cpu {
             unavailable.push("sessionCpuPercent".to_string());
         }
-        let sessions = match processes {
-            Some(rows) => probes
-                .iter()
-                .map(|probe| session_usage(probe, &rows, reading.process_cpu))
-                .collect(),
-            None => probes
-                .iter()
-                .map(|probe| SessionResourceUsage {
-                    session_id: probe.session_id.clone(),
-                    pid: probe.pid,
-                    worktree_path: probe.worktree_path.clone(),
-                    cpu_percent: None,
-                    resident_bytes: None,
-                    process_count: None,
-                })
-                .collect(),
+        let (sessions, top_processes) = match processes {
+            Some(rows) => {
+                let sessions = probes
+                    .iter()
+                    .map(|probe| session_usage(probe, &rows, reading.process_cpu))
+                    .collect();
+                let top_processes =
+                    build_top_host_processes(&rows, reading.process_cpu, MAX_TOP_PROCESSES);
+                (sessions, top_processes)
+            }
+            None => (
+                probes
+                    .iter()
+                    .map(|probe| SessionResourceUsage {
+                        session_id: probe.session_id.clone(),
+                        pid: probe.pid,
+                        worktree_path: probe.worktree_path.clone(),
+                        cpu_percent: None,
+                        resident_bytes: None,
+                        process_count: None,
+                        process_name: None,
+                        processes: Vec::new(),
+                    })
+                    .collect(),
+                Vec::new(),
+            ),
         };
 
         HostResourceSnapshot {
@@ -289,6 +340,9 @@ impl ResourceSampler {
             disk_free_bytes,
             process_count,
             sessions,
+            top_processes,
+            host_addresses: Vec::new(),
+            host_name: None,
             unavailable,
         }
     }
@@ -442,6 +496,141 @@ fn apply_process_cpu_deltas(state: &mut SampleState, rows: &mut [ProcessRow], no
     }
 }
 
+/// Strips control/bidi characters and any leading filesystem path from a process name, keeping
+/// non-path slashes such as Linux kernel thread names (`kworker/0:1`).
+pub fn sanitize_process_name(raw: &str) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Login shells sometimes appear as `-/bin/zsh`.
+    let candidate = trimmed
+        .strip_prefix('-')
+        .filter(|rest| looks_like_path(rest))
+        .unwrap_or(trimmed);
+    let base = if looks_like_path(candidate) {
+        candidate
+            .rsplit(['/', '\\'])
+            .find(|segment| !segment.is_empty())
+            .unwrap_or(candidate)
+    } else {
+        candidate
+    };
+    let base = base.trim();
+    if is_shell_wrapper(base) {
+        base.trim_start_matches('-').to_owned()
+    } else {
+        base.to_owned()
+    }
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.starts_with('/')
+        || value.starts_with("~/")
+        || value.starts_with('\\')
+        || value.contains('\\')
+        || (value.len() >= 3
+            && value.as_bytes()[0].is_ascii_alphabetic()
+            && value.as_bytes()[1] == b':'
+            && matches!(value.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn is_shell_wrapper(name: &str) -> bool {
+    let base = name.trim().trim_start_matches('-').to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "csh"
+            | "tcsh"
+            | "ksh"
+            | "nu"
+            | "nushell"
+            | "pwsh"
+            | "pwsh.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "cmd"
+            | "cmd.exe"
+            | "login"
+            | "su"
+            | "sudo"
+            | "env"
+            | "script"
+            | "conhost.exe"
+            | "openconsole.exe"
+    )
+}
+
+/// Filters a list of interface IPs down to private/Tailscale addresses for machine deduplication
+/// (tailnet first, then RFC 1918 LAN; never loopback, link-local, or public).
+pub fn filter_host_addresses(ips: &[std::net::IpAddr]) -> Vec<String> {
+    let mut tailnet: Vec<String> = ips
+        .iter()
+        .copied()
+        .filter(|ip| crate::remote::endpoint_hints::is_tailnet_ip(*ip))
+        .map(|ip| ip.to_string())
+        .collect();
+    tailnet.sort();
+    tailnet.dedup();
+    let mut lan: Vec<String> = ips
+        .iter()
+        .copied()
+        .filter(|ip| crate::remote::endpoint_hints::is_rfc1918_ip(*ip))
+        .map(|ip| ip.to_string())
+        .collect();
+    lan.sort();
+    lan.dedup();
+    tailnet.extend(lan);
+    tailnet.truncate(MAX_HOST_ADDRESSES);
+    tailnet
+}
+
+fn collect_host_addresses() -> Vec<String> {
+    let Ok(interfaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let ips: Vec<std::net::IpAddr> = interfaces.into_iter().map(|iface| iface.ip()).collect();
+    filter_host_addresses(&ips)
+}
+
+#[cfg(unix)]
+fn local_host_name() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is a writable buffer of `buf.len()` bytes.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = sanitize_process_name(std::str::from_utf8(&buf[..len]).ok()?);
+    (!name.is_empty() && !name.eq_ignore_ascii_case("localhost")).then_some(name)
+}
+
+#[cfg(windows)]
+fn local_host_name() -> Option<String> {
+    let raw = std::env::var("COMPUTERNAME").ok()?;
+    let name = sanitize_process_name(&raw);
+    (!name.is_empty() && !name.eq_ignore_ascii_case("localhost")).then_some(name)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn local_host_name() -> Option<String> {
+    None
+}
+
 fn session_usage(
     probe: &SessionProbe,
     rows: &[ProcessRow],
@@ -454,17 +643,30 @@ fn session_usage(
         cpu_percent: None,
         resident_bytes: None,
         process_count: None,
+        process_name: None,
+        processes: Vec::new(),
     };
     let Some(root) = probe.pid else {
         return usage;
     };
     let children = children_index(rows);
-    let Some((cpu, resident, count)) = tree_totals(root, rows, &children) else {
+    let Some(collected) = collect_tree(root, rows, &children) else {
         return usage;
     };
-    usage.cpu_percent = process_cpu.then_some(cpu);
-    usage.resident_bytes = Some(resident);
-    usage.process_count = Some(count);
+    usage.cpu_percent = process_cpu.then_some(collected.cpu);
+    usage.resident_bytes = Some(collected.resident);
+    usage.process_count = Some(collected.count);
+    usage.process_name = pick_primary_process_name(&collected.nodes, process_cpu);
+    usage.processes = build_process_list(
+        &collected
+            .nodes
+            .iter()
+            .map(|(row, _)| *row)
+            .collect::<Vec<_>>(),
+        process_cpu,
+        MAX_SESSION_PROCESSES,
+        false,
+    );
     usage
 }
 
@@ -476,34 +678,195 @@ fn children_index(rows: &[ProcessRow]) -> HashMap<u32, Vec<usize>> {
     children
 }
 
+struct CollectedTree<'a> {
+    cpu: f32,
+    resident: u64,
+    count: u32,
+    nodes: Vec<(&'a ProcessRow, usize)>,
+}
+
 /// `None` when `root` is not in the table: its process already exited, which is a gap rather
 /// than a tree of zero cost.
-fn tree_totals(
+fn collect_tree<'a>(
     root: u32,
-    rows: &[ProcessRow],
+    rows: &'a [ProcessRow],
     children: &HashMap<u32, Vec<usize>>,
-) -> Option<(f32, u64, u32)> {
+) -> Option<CollectedTree<'a>> {
     let by_pid: HashMap<u32, usize> = rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
     let root_index = *by_pid.get(&root)?;
     let mut cpu = 0.0f32;
     let mut resident = 0u64;
     let mut count = 0u32;
-    let mut queue = vec![root_index];
+    let mut nodes = Vec::new();
+    let mut queue = std::collections::VecDeque::from([(root_index, 0usize)]);
     let mut seen = vec![false; rows.len()];
-    while let Some(index) = queue.pop() {
+    while let Some((index, depth)) = queue.pop_front() {
         if seen[index] {
             continue;
         }
         seen[index] = true;
-        let row = rows[index];
+        let row = &rows[index];
         cpu += row.cpu_percent;
         resident = resident.saturating_add(row.resident_bytes);
         count += 1;
+        nodes.push((row, depth));
         if let Some(next) = children.get(&row.pid) {
-            queue.extend(next.iter().copied());
+            for &child in next {
+                queue.push_back((child, depth + 1));
+            }
         }
     }
-    Some((cpu, resident, count))
+    Some(CollectedTree {
+        cpu,
+        resident,
+        count,
+        nodes,
+    })
+}
+
+fn pick_primary_process_name(tree: &[(&ProcessRow, usize)], process_cpu: bool) -> Option<String> {
+    let named: Vec<(&ProcessRow, usize)> = tree
+        .iter()
+        .copied()
+        .filter(|(row, _)| !row.name.is_empty())
+        .collect();
+    if named.is_empty() {
+        return None;
+    }
+    let non_shell: Vec<(&ProcessRow, usize)> = named
+        .iter()
+        .copied()
+        .filter(|(row, _)| !is_shell_wrapper(&row.name))
+        .collect();
+    let pool = if non_shell.is_empty() {
+        &named
+    } else {
+        &non_shell
+    };
+    let active_cpu = process_cpu && pool.iter().any(|(row, _)| row.cpu_percent >= 1.0);
+    let best = pool.iter().max_by(|(a, depth_a), (b, depth_b)| {
+        let cpu_cmp = a
+            .cpu_percent
+            .partial_cmp(&b.cpu_percent)
+            .unwrap_or(std::cmp::Ordering::Equal);
+        if active_cpu {
+            cpu_cmp
+                .then_with(|| a.resident_bytes.cmp(&b.resident_bytes))
+                .then_with(|| depth_a.cmp(depth_b))
+                .then_with(|| a.pid.cmp(&b.pid))
+        } else {
+            a.resident_bytes
+                .cmp(&b.resident_bytes)
+                .then(cpu_cmp)
+                .then_with(|| depth_a.cmp(depth_b))
+                .then_with(|| a.pid.cmp(&b.pid))
+        }
+    })?;
+    let name = best.0.name.as_str();
+    Some(if is_shell_wrapper(name) {
+        name.trim_start_matches('-').to_owned()
+    } else {
+        name.to_owned()
+    })
+}
+
+fn build_top_host_processes(
+    rows: &[ProcessRow],
+    process_cpu: bool,
+    limit: usize,
+) -> Vec<ProcessResourceUsage> {
+    let refs: Vec<&ProcessRow> = rows.iter().collect();
+    build_process_list(&refs, process_cpu, limit, true)
+}
+
+fn build_process_list(
+    rows: &[&ProcessRow],
+    process_cpu: bool,
+    limit: usize,
+    require_nonzero_cost: bool,
+) -> Vec<ProcessResourceUsage> {
+    let mut candidates: Vec<&ProcessRow> = rows
+        .iter()
+        .copied()
+        .filter(|row| {
+            !row.name.is_empty()
+                && (!require_nonzero_cost
+                    || row.resident_bytes > 0
+                    || (process_cpu && row.cpu_percent > 0.0))
+        })
+        .collect();
+    if candidates.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    let mut chosen_pids = std::collections::HashSet::with_capacity(limit);
+    let mut chosen: Vec<&ProcessRow> = Vec::with_capacity(limit.min(candidates.len()));
+
+    // Reserve up to half the slots for actively CPU-heavy processes so a busy low-RSS worker
+    // (e.g. a compiler or tight loop) is not hidden behind larger idle processes.
+    if process_cpu && candidates.len() > limit {
+        let mut by_cpu = candidates.clone();
+        by_cpu.sort_by(|a, b| {
+            b.cpu_percent
+                .partial_cmp(&a.cpu_percent)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.resident_bytes.cmp(&a.resident_bytes))
+                .then_with(|| a.pid.cmp(&b.pid))
+        });
+        for row in by_cpu
+            .into_iter()
+            .filter(|row| row.cpu_percent >= 0.5)
+            .take(limit / 2)
+        {
+            if chosen_pids.insert(row.pid) {
+                chosen.push(row);
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.resident_bytes
+            .cmp(&a.resident_bytes)
+            .then_with(|| {
+                b.cpu_percent
+                    .partial_cmp(&a.cpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    for row in candidates {
+        if chosen.len() >= limit {
+            break;
+        }
+        if chosen_pids.insert(row.pid) {
+            chosen.push(row);
+        }
+    }
+
+    chosen.sort_by(|a, b| {
+        b.resident_bytes
+            .cmp(&a.resident_bytes)
+            .then_with(|| {
+                b.cpu_percent
+                    .partial_cmp(&a.cpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+
+    chosen
+        .into_iter()
+        .map(|row| ProcessResourceUsage {
+            pid: row.pid,
+            name: if is_shell_wrapper(&row.name) {
+                row.name.trim_start_matches('-').to_owned()
+            } else {
+                row.name.clone()
+            },
+            cpu_percent: process_cpu.then_some(row.cpu_percent),
+            resident_bytes: (row.resident_bytes > 0).then_some(row.resident_bytes),
+        })
+        .collect()
 }
 
 /// Columns are user, nice, system, idle, iowait, irq, softirq, steal. Idle time is
@@ -589,10 +952,11 @@ fn parse_meminfo_available(text: &str) -> Option<u64> {
 
 /// One `/proc/<pid>/stat` line, reduced to the fields the process table needs. Times are in
 /// clock ticks and the resident size in pages, as the kernel prints them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcPidStat {
     pub pid: u32,
     pub parent: u32,
+    pub name: String,
     pub cpu_ticks: u64,
     pub start_ticks: u64,
     pub rss_pages: u64,
@@ -606,6 +970,7 @@ impl ProcPidStat {
         ProcessRow {
             pid: self.pid,
             parent: self.parent,
+            name: self.name,
             resident_bytes: self.rss_pages.saturating_mul(page_size),
             cpu_percent: lifetime_cpu_percent(
                 self.cpu_ticks,
@@ -622,13 +987,18 @@ impl ProcPidStat {
 pub fn parse_proc_pid_stat(text: &str) -> Option<ProcPidStat> {
     let open = text.find('(')?;
     let close = text.rfind(')')?;
+    if open >= close {
+        return None;
+    }
     let pid = text.get(..open)?.trim().parse::<u32>().ok()?;
+    let name = sanitize_process_name(text.get(open + 1..close)?);
     let fields: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
     // `fields[0]` is field 3 (state) in proc(5) numbering.
     let field = |number: usize| -> Option<u64> { fields.get(number - 3)?.parse::<u64>().ok() };
     Some(ProcPidStat {
         pid,
         parent: u32::try_from(field(4)?).ok()?,
+        name,
         cpu_ticks: field(14)?.checked_add(field(15)?)?,
         start_ticks: field(22)?,
         rss_pages: field(24)?,
@@ -967,13 +1337,15 @@ mod platform {
     }
 
     /// `libc` binds no `kinfo_proc` for Apple targets, so its fields are read by offset, as
-    /// `terminal::session::kinfo_proc_stat` does (the layout is the same on arm64 and x86_64): the
-    /// 296-byte `extern_proc` holds `p_starttime` at 0 and `p_pid` at 40, and `eproc.e_ppid`
-    /// follows at 560.
+    /// `terminal::foreground::macos` does (the layout is the same on arm64 and x86_64): the
+    /// 296-byte `extern_proc` holds `p_starttime` at 0, `p_pid` at 40, and `p_comm` (`MAXCOMLEN + 1`
+    /// bytes) at 243, and `eproc.e_ppid` follows at 560.
     const KINFO_PROC_SIZE: usize = 648;
     const P_STARTTIME_SEC: usize = 0;
     const P_STARTTIME_USEC: usize = 8;
     const P_PID: usize = 40;
+    const P_COMM: usize = 243;
+    const P_COMM_LEN: usize = 17;
     const E_PPID: usize = 560;
 
     /// The listing is the `kern.proc.all` sysctl that `ps` reads, because `proc_pidinfo` refuses
@@ -1052,9 +1424,12 @@ mod platform {
         timebase: MachTimebase,
     ) -> ProcessRow {
         let pid = read_i32(entry, P_PID);
+        let comm = &entry[P_COMM..P_COMM + P_COMM_LEN];
+        let comm = &comm[..comm.iter().position(|&b| b == 0).unwrap_or(comm.len())];
         let mut row = ProcessRow {
             pid: pid as u32,
             parent: read_i32(entry, E_PPID) as u32,
+            name: sanitize_process_name(&String::from_utf8_lossy(comm)),
             resident_bytes: 0,
             cpu_percent: 0.0,
             cpu_time_ns: None,
@@ -1216,9 +1591,17 @@ mod platform {
         // SAFETY: valid snapshot handle and an entry whose dwSize is set.
         let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
         while more {
+            let exe_len = entry
+                .szExeFile
+                .iter()
+                .position(|&ch| ch == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name =
+                sanitize_process_name(&String::from_utf16_lossy(&entry.szExeFile[..exe_len]));
             rows.push(ProcessRow {
                 pid: entry.th32ProcessID,
                 parent: entry.th32ParentProcessID,
+                name,
                 resident_bytes: working_set(entry.th32ProcessID).unwrap_or(0),
                 cpu_percent: 0.0,
                 cpu_time_ns: None,
@@ -1458,11 +1841,113 @@ SReclaimable:     100000 kB
             .map(|&(pid, parent, kib, cpu_percent)| ProcessRow {
                 pid,
                 parent,
+                name: format!("proc-{pid}"),
                 resident_bytes: kib * 1024,
                 cpu_percent,
                 cpu_time_ns: None,
             })
             .collect()
+    }
+
+    fn named_rows(table: &[(u32, u32, &str, u64, f32)]) -> Vec<ProcessRow> {
+        table
+            .iter()
+            .map(|&(pid, parent, name, kib, cpu_percent)| ProcessRow {
+                pid,
+                parent,
+                name: sanitize_process_name(name),
+                resident_bytes: kib * 1024,
+                cpu_percent,
+                cpu_time_ns: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn session_usage_prefers_active_non_shell_process_name_and_lists_tree() {
+        let table = named_rows(&[
+            (100, 1, "-zsh", 4_000, 0.0),
+            (101, 100, "sh", 1_000, 0.0),
+            (102, 101, "mhc", 180_000, 0.4),
+            (103, 102, "rustc", 900_000, 85.0),
+            (999, 1, "unrelated", 2_000_000, 5.0),
+        ]);
+        let usage = session_usage(&probes()[0], &table, true);
+        assert_eq!(usage.process_name.as_deref(), Some("rustc"));
+        assert_eq!(usage.processes.len(), 4);
+        assert_eq!(usage.processes[0].name, "rustc");
+        assert_eq!(usage.processes[1].name, "mhc");
+        assert!(usage.processes.iter().any(|p| p.name == "zsh"));
+
+        // Idle login shell falls back cleanly without its leading dash.
+        let idle_shell = named_rows(&[(100, 1, "-zsh", 4_000, 0.0)]);
+        let idle_usage = session_usage(&probes()[0], &idle_shell, true);
+        assert_eq!(idle_usage.process_name.as_deref(), Some("zsh"));
+        assert_eq!(idle_usage.processes.len(), 1);
+        assert_eq!(idle_usage.processes[0].name, "zsh");
+    }
+
+    #[test]
+    fn host_top_processes_include_busy_cpu_workers_and_top_memory_consumers() {
+        let mut table = Vec::new();
+        for i in 1..=15u32 {
+            table.push(ProcessRow {
+                pid: i,
+                parent: 1,
+                name: format!("mem-{i}"),
+                resident_bytes: u64::from(i) * 10 * 1024 * 1024,
+                cpu_percent: 0.0,
+                cpu_time_ns: None,
+            });
+        }
+        table.push(ProcessRow {
+            pid: 99,
+            parent: 1,
+            name: "busy-worker".into(),
+            resident_bytes: 1024 * 1024,
+            cpu_percent: 78.5,
+            cpu_time_ns: None,
+        });
+        let top = build_top_host_processes(&table, true, MAX_TOP_PROCESSES);
+        assert_eq!(top.len(), MAX_TOP_PROCESSES);
+        assert!(top
+            .iter()
+            .any(|p| p.pid == 99 && p.name == "busy-worker" && p.cpu_percent == Some(78.5)));
+        assert_eq!(top[0].name, "mem-15");
+    }
+
+    #[test]
+    fn sanitize_process_name_strips_paths_and_controls_but_keeps_kernel_slashes() {
+        assert_eq!(sanitize_process_name("/usr/local/bin/cargo"), "cargo");
+        assert_eq!(
+            sanitize_process_name("C:\\Windows\\System32\\cmd.exe"),
+            "cmd.exe"
+        );
+        assert_eq!(sanitize_process_name("-/bin/zsh"), "zsh");
+        assert_eq!(sanitize_process_name("-zsh"), "zsh");
+        assert_eq!(sanitize_process_name("kworker/0:1"), "kworker/0:1");
+        assert_eq!(
+            sanitize_process_name("tmux: server (1)"),
+            "tmux: server (1)"
+        );
+        assert_eq!(sanitize_process_name("bad\u{202e}\x1bname"), "badname");
+    }
+
+    #[test]
+    fn filter_host_addresses_keeps_only_tailnet_then_lan_ips() {
+        let ips: Vec<std::net::IpAddr> = vec![
+            "127.0.0.1".parse().unwrap(),
+            "169.254.1.2".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+            "192.168.1.40".parse().unwrap(),
+            "100.90.254.115".parse().unwrap(),
+            "100.90.254.115".parse().unwrap(),
+            "10.0.0.5".parse().unwrap(),
+        ];
+        assert_eq!(
+            filter_host_addresses(&ips),
+            vec!["100.90.254.115", "10.0.0.5", "192.168.1.40"]
+        );
     }
 
     #[test]
@@ -1693,6 +2178,7 @@ SReclaimable:     100000 kB
             ProcPidStat {
                 pid: 4242,
                 parent: 4241,
+                name: "tmux: server (1)".to_string(),
                 cpu_ticks: 200,
                 start_ticks: 9_000,
                 rss_pages: 2_048
@@ -1764,6 +2250,7 @@ SReclaimable:     100000 kB
         ProcessRow {
             pid,
             parent: 1,
+            name: format!("proc-{pid}"),
             resident_bytes: 0,
             cpu_percent,
             cpu_time_ns: Some(cpu_time_ns),
@@ -1818,6 +2305,7 @@ SReclaimable:     100000 kB
             .find(|row| row.pid == std::process::id())
             .expect("own pid listed");
         assert!(own.resident_bytes > 0);
+        assert!(!own.name.is_empty(), "own process name populated");
         #[cfg(unix)]
         assert_eq!(
             own.parent,

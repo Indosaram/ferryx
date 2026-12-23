@@ -865,52 +865,22 @@ mod pane_liveness_adopted_ownership_tests {
     }
 }
 
-/// Returns the compile-time development profile. Debug builds isolate session state and daemon
-/// endpoints so a release GUI cannot attach to a dev daemon; release paths remain byte-identical.
-pub(crate) fn is_dev_runtime() -> bool {
-    cfg!(debug_assertions)
-}
-
-/// Returns the QA and multi-instance session directory override. See
-/// `docs/SESSION_STATE_WIPE_2026-08-31.md`; release defaults intentionally remain byte-identical.
-pub(crate) fn session_dir_override() -> Option<PathBuf> {
-    std::env::var_os("FERRYX_SESSION_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-}
-
+#[cfg(unix)]
+pub use ferryx_foundation::runtime_paths::clear_cloexec;
 #[cfg(feature = "local-split-qa")]
-fn transport_qa_isolated_profile(runtime_dir: &Path, data_dir: Option<&std::ffi::OsStr>) -> bool {
-    let Some(data_dir) = data_dir.filter(|dir| !dir.is_empty()) else {
-        return false;
-    };
-    let data_dir = Path::new(data_dir);
-    let Ok(runtime_dir) = runtime_dir.canonicalize() else {
-        return false;
-    };
-    let Ok(data_dir) = data_dir.canonicalize() else {
-        return false;
-    };
-    runtime_dir != Path::new("/")
-        && data_dir != Path::new("/")
-        && runtime_dir != data_dir
-        && !runtime_dir.starts_with(&data_dir)
-        && !data_dir.starts_with(&runtime_dir)
-}
-
-#[cfg(feature = "local-split-qa")]
-fn active_transport_qa_profile() -> bool {
-    transport_qa_isolated_profile(
-        &get_runtime_dir(),
-        std::env::var_os("FERRYX_DATA_DIR").as_deref(),
-    )
-}
-
-/// QA-only gateway port (supervisor F3 harness): an isolated QA daemon must not try to bind the
-/// production gateway port a live Ferryx on the same host already owns. Honored only in a
-/// `local-split-qa` build while the QA run marker is set; a value that is not a port in
-/// 1024..=65535 is refused instead of silently falling back to the production port.
-pub(crate) const QA_GATEWAY_PORT_ENV: &str = "FERRYX_QA_GATEWAY_PORT";
+pub(crate) use ferryx_foundation::runtime_paths::{
+    active_transport_qa_profile, transport_qa_isolated_profile,
+};
+pub use ferryx_foundation::runtime_paths::{
+    agent_state_socket_path, get_agent_state_socket_path, get_default_session_path,
+    get_file_mtime_ms, get_legacy_runtime_dir, get_legacy_socket_path, get_lock_path,
+    get_runtime_dir, get_socket_path, resolve_binary_identity, resolve_binary_identity_with,
+    resolve_upgrade_target_exe, resolve_upgrade_target_exe_with,
+};
+pub(crate) use ferryx_foundation::runtime_paths::{
+    dirs_next, get_persistent_lock_path, is_dev_runtime, resolve_session_path,
+    session_dir_override, QA_GATEWAY_PORT_ENV,
+};
 
 /// Whether another listener holds the loopback gateway `port`, decided by a probe bind so the
 /// gateway's bind error text is never parsed.
@@ -977,156 +947,6 @@ fn qa_gateway_port_is_qa_only_and_never_falls_back_silently() {
     }
 }
 
-#[cfg(all(test, feature = "local-split-qa"))]
-#[test]
-fn transport_qa_profile_refuses_missing_and_shared_profile_paths() {
-    use std::ffi::OsStr;
-    use std::path::Path;
-
-    let root = tempfile::tempdir().expect("isolated guard fixture");
-    let profile = root.path().join("profile");
-    let runtime = profile.join("runtime");
-    let sibling = root.path().join("other");
-    std::fs::create_dir_all(&runtime).expect("profile runtime");
-    std::fs::create_dir_all(&sibling).expect("sibling data dir");
-
-    assert!(!transport_qa_isolated_profile(&runtime, None));
-    assert!(!transport_qa_isolated_profile(
-        &runtime,
-        Some(profile.as_os_str())
-    ));
-    assert!(!transport_qa_isolated_profile(
-        &profile,
-        Some(profile.as_os_str())
-    ));
-    assert!(transport_qa_isolated_profile(
-        &runtime,
-        Some(sibling.as_os_str())
-    ));
-    assert!(!transport_qa_isolated_profile(
-        Path::new("/qa/runtime"),
-        Some(OsStr::new("/"))
-    ));
-}
-
-pub(crate) fn resolve_session_path(
-    env_dir: Option<&Path>,
-    is_dev: bool,
-    release_path: &Path,
-    dev_path: &Path,
-) -> PathBuf {
-    env_dir
-        .map(|dir| dir.join("session_state.json"))
-        .unwrap_or_else(|| {
-            if is_dev {
-                dev_path.to_path_buf()
-            } else {
-                release_path.to_path_buf()
-            }
-        })
-}
-
-#[cfg(test)]
-mod session_path_tests {
-    use super::resolve_session_path;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn session_path_override_wins_for_release() {
-        assert_eq!(
-            resolve_session_path(
-                Some(Path::new("/qa/session")),
-                false,
-                Path::new("/app/rorca/session_state.json"),
-                Path::new("/app/rorca-dev/session_state.json"),
-            ),
-            PathBuf::from("/qa/session/session_state.json")
-        );
-    }
-
-    #[test]
-    fn session_path_dev_uses_isolated_path_without_override() {
-        assert_eq!(
-            resolve_session_path(
-                None,
-                true,
-                Path::new("/app/rorca/session_state.json"),
-                Path::new("/app/rorca-dev/session_state.json"),
-            ),
-            PathBuf::from("/app/rorca-dev/session_state.json")
-        );
-    }
-
-    #[test]
-    fn session_path_release_preserves_existing_path_without_override() {
-        assert_eq!(
-            resolve_session_path(
-                None,
-                false,
-                Path::new("/app/rorca/session_state.json"),
-                Path::new("/app/rorca-dev/session_state.json"),
-            ),
-            PathBuf::from("/app/rorca/session_state.json")
-        );
-    }
-
-    #[test]
-    fn session_path_override_wins_for_dev() {
-        assert_eq!(
-            resolve_session_path(
-                Some(Path::new("/qa/session")),
-                true,
-                Path::new("/app/rorca/session_state.json"),
-                Path::new("/app/rorca-dev/session_state.json"),
-            ),
-            PathBuf::from("/qa/session/session_state.json")
-        );
-    }
-}
-
-/// Returns the daemon runtime directory (`/tmp/ferryx-{uid}`). Debug builds use a separate
-/// directory to prevent dev and release daemons from sharing endpoints.
-#[cfg(unix)]
-pub fn get_runtime_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FERRYX_RUNTIME_DIR") {
-        return PathBuf::from(dir);
-    }
-    // SAFETY:
-    // Category: Foreign Function Interface (FFI).
-    // Invariant: `libc::getuid` is a stateless, side-effect-free POSIX syscall wrapper that
-    // takes no arguments, dereferences no pointers, and always returns the current process's UID.
-    let uid = unsafe { libc::getuid() };
-    let suffix = if is_dev_runtime() { "-dev" } else { "" };
-    PathBuf::from(format!("/tmp/ferryx-{uid}{suffix}"))
-}
-
-/// The runtime directory used before the rename (`/tmp/rorca-{uid}`). For one release the daemon
-/// also listens on `daemon.sock` here, so a GUI from before the rename still connects, and a new
-/// client still finds a daemon from before the rename. Under a `FERRYX_RUNTIME_DIR` override
-/// there is no legacy directory unless `FERRYX_LEGACY_RUNTIME_DIR` names one (isolated tests/QA).
-#[cfg(unix)]
-pub fn get_legacy_runtime_dir() -> Option<PathBuf> {
-    if std::env::var_os("FERRYX_RUNTIME_DIR").is_some() {
-        return std::env::var_os("FERRYX_LEGACY_RUNTIME_DIR")
-            .filter(|dir| !dir.is_empty())
-            .map(PathBuf::from);
-    }
-    // SAFETY: `getuid` takes no arguments and returns the current process UID.
-    let uid = unsafe { libc::getuid() };
-    let suffix = if is_dev_runtime() { "-dev" } else { "" };
-    Some(PathBuf::from(format!("/tmp/rorca-{uid}{suffix}")))
-}
-
-#[cfg(not(unix))]
-pub fn get_legacy_runtime_dir() -> Option<PathBuf> {
-    None
-}
-
-/// `daemon.sock` in [`get_legacy_runtime_dir`].
-pub fn get_legacy_socket_path() -> Option<PathBuf> {
-    get_legacy_runtime_dir().map(|dir| dir.join("daemon.sock"))
-}
-
 /// True when a daemon from before the rename still holds the legacy directory's `daemon.lock`.
 #[cfg(unix)]
 fn legacy_lock_held_elsewhere(legacy_dir: &Path) -> bool {
@@ -1174,33 +994,6 @@ fn take_legacy_lock(path: &Path, wait: bool) -> Result<Option<DaemonLockFile>, S
         ));
     }
     Ok(Some(DaemonLockFile::from_locked_file(file)))
-}
-
-#[cfg(not(unix))]
-pub fn get_runtime_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("FERRYX_RUNTIME_DIR") {
-        return PathBuf::from(dir);
-    }
-    std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("TEMP"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"))
-        .join("Ferryx")
-        .join(if is_dev_runtime() {
-            "runtime-dev"
-        } else {
-            "runtime"
-        })
-}
-
-#[cfg(unix)]
-pub fn get_socket_path() -> PathBuf {
-    get_runtime_dir().join("daemon.sock")
-}
-
-#[cfg(not(unix))]
-pub fn get_socket_path() -> PathBuf {
-    get_runtime_dir().join("daemon.port")
 }
 
 /// Resolves once the connection's reader reaches EOF or an error, i.e. the client is gone. The
@@ -1319,88 +1112,6 @@ mod qa_write_ack_hold_close_tests {
     }
 }
 
-pub fn get_lock_path() -> PathBuf {
-    get_runtime_dir().join("daemon.lock")
-}
-
-pub fn get_file_mtime_ms(path: &Path) -> Option<u64> {
-    let metadata = fs::metadata(path).ok()?;
-    let modified = metadata.modified().ok()?;
-    let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(duration.as_millis() as u64)
-}
-
-pub fn resolve_binary_identity_with<FExe, FMtime>(
-    get_exe: FExe,
-    get_mtime: FMtime,
-) -> (Option<String>, Option<u64>)
-where
-    FExe: Fn() -> std::io::Result<PathBuf>,
-    FMtime: Fn(&Path) -> Option<u64>,
-{
-    match get_exe() {
-        Ok(exe_path) => {
-            let mtime = get_mtime(&exe_path);
-            (Some(exe_path.to_string_lossy().into_owned()), mtime)
-        }
-        Err(error) => {
-            tracing::warn!("Failed to determine current_exe for binary identity: {error}");
-            (None, None)
-        }
-    }
-}
-
-pub fn resolve_binary_identity() -> (Option<String>, Option<u64>) {
-    resolve_binary_identity_with(std::env::current_exe, get_file_mtime_ms)
-}
-
-/// Resolve the executable a daemon upgrade or handover should launch.
-///
-/// A daemon that survived an in-place application replacement keeps executing from an
-/// unlinked inode, so `current_exe()` can name a path that no longer exists. Launching that
-/// path fails, and it fails *after* the canonical listener has already been handed over,
-/// which would leave no daemon serving either socket. Only ever resolve to a file that
-/// exists right now; the caller must treat `None` as "upgrade unavailable".
-pub fn resolve_upgrade_target_exe_with<FExe>(
-    explicit: Option<&str>,
-    get_exe: FExe,
-) -> Option<PathBuf>
-where
-    FExe: Fn() -> std::io::Result<PathBuf>,
-{
-    if let Some(path) = explicit.map(PathBuf::from) {
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    match get_exe() {
-        Ok(exe) if exe.is_file() => Some(exe),
-        _ => None,
-    }
-}
-
-pub fn resolve_upgrade_target_exe(explicit: Option<&str>) -> Option<PathBuf> {
-    resolve_upgrade_target_exe_with(explicit, std::env::current_exe)
-}
-
-#[cfg(unix)]
-pub fn clear_cloexec(fd: std::os::unix::io::RawFd) -> Result<(), std::io::Error> {
-    // SAFETY: Foreign Function Interface to fcntl.
-    // Invariant: fd is a valid open file descriptor.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if (flags & libc::FD_CLOEXEC) != 0
-            && libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 #[cfg(unix)]
 pub fn perform_daemon_exec_with_path(exe: &std::path::Path) -> Result<(), std::io::Error> {
     use std::os::unix::process::CommandExt;
@@ -1425,92 +1136,6 @@ pub fn perform_daemon_exec() -> Result<(), std::io::Error> {
     perform_daemon_exec_with_path(&exe)
 }
 
-pub(crate) fn get_persistent_lock_path() -> Option<PathBuf> {
-    std::env::var_os("FERRYX_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            #[cfg(unix)]
-            {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ferryx"))
-            }
-            #[cfg(windows)]
-            {
-                std::env::var_os("APPDATA")
-                    .map(|appdata| PathBuf::from(appdata).join("Ferryx"))
-                    .or_else(|| {
-                        std::env::var_os("USERPROFILE")
-                            .map(|home| PathBuf::from(home).join(".ferryx"))
-                    })
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ferryx"))
-            }
-        })
-        .map(|base| {
-            base.join("locks").join(if is_dev_runtime() {
-                "daemon-dev.lock"
-            } else {
-                "daemon.lock"
-            })
-        })
-}
-
-pub fn get_default_session_path() -> PathBuf {
-    let override_dir = session_dir_override();
-    let is_dev = is_dev_runtime();
-    if override_dir.is_some() {
-        let path = resolve_session_path(
-            override_dir.as_deref(),
-            is_dev,
-            Path::new(""),
-            Path::new(""),
-        );
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        return path;
-    }
-
-    let path = if let Some(base) = dirs_next().or_else(dirs_fallback) {
-        resolve_session_path(
-            override_dir.as_deref(),
-            is_dev,
-            &base.join("rorca").join("session_state.json"),
-            &base.join("rorca-dev").join("session_state.json"),
-        )
-    } else {
-        let runtime_dir = get_runtime_dir();
-        resolve_session_path(
-            override_dir.as_deref(),
-            is_dev,
-            &runtime_dir.join("session_state.json"),
-            &runtime_dir.join("session_state.dev.json"),
-        )
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    path
-}
-
-fn dirs_next() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("APPDATA").map(PathBuf::from)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-    }
-}
-
 /// Root of the immutable generation-keyed daemon runtime copies (`daemon::runtime_stage`).
 /// `FERRYX_DATA_DIR` isolates QA. Windows uses `%LOCALAPPDATA%` like `get_runtime_dir`, not
 /// `dirs_next` (APPDATA there), because roaming profiles must not carry executables.
@@ -1526,10 +1151,6 @@ pub fn daemon_runtime_root() -> Option<PathBuf> {
         std::env::var_os("FERRYX_DATA_DIR").as_deref(),
         platform_base,
     )
-}
-
-fn dirs_fallback() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rorca"))
 }
 
 #[derive(Clone, Copy)]
@@ -2249,14 +1870,6 @@ fn transport_token_from_line(line: &str) -> Option<String> {
     value.get("token")?.as_str().map(str::to_owned)
 }
 
-pub fn get_agent_state_socket_path() -> PathBuf {
-    get_runtime_dir().join("agent-state.sock")
-}
-
-pub fn agent_state_socket_path() -> String {
-    get_agent_state_socket_path().to_string_lossy().into_owned()
-}
-
 /// One parsed agent-state ingress report: session id, state, agent, provider session, detail.
 type AgentStateIngressReport = (
     String,
@@ -2418,8 +2031,12 @@ pub(crate) fn binding_discovery(
     found: String,
     source: crate::ipc::agents::DiscoverySource,
 ) -> Option<String> {
+    use crate::agent_detect::registry::{discovery, Discovery};
     let launch_only = source == crate::ipc::agents::DiscoverySource::LaunchArgv;
-    (!(launch_only && agent_has_no_process_bound_session(agent))).then_some(found)
+    // omo and maho switch conversations in the TUI under an unchanged argv too.
+    let argv_goes_stale = agent_has_no_process_bound_session(agent)
+        || discovery(agent) == Some(Discovery::EnvironmentThenOpenFiles);
+    (!(launch_only && argv_goes_stale)).then_some(found)
 }
 
 /// What one attempt to apply a corrected identity achieved.
@@ -2624,11 +2241,12 @@ const MACHINE_IDENTITY_PROBE_CEILING: Duration = Duration::from_secs(60);
 const MACHINE_IDENTITY_PROBE_ATTEMPTS: u32 = 40;
 
 /// Should the foreground observer try process discovery for this pane's agent? Only a family the
-/// machine publishes (`MACHINE_RESUME_AGENTS`), only on a machine-owned pane (a local pane's UI
-/// probes for itself), and never while the pane already holds an identity discovery must not
-/// replace (`agent_state::holds_live_provider`).
-fn machine_identity_probe_wanted(agent: &str, machine_only: bool, holds_provider: bool) -> bool {
-    crate::terminal::resume_cwd::machine_admits_agent(agent) && machine_only && !holds_provider
+/// machine publishes (`MACHINE_RESUME_AGENTS`), and never while the pane already holds an identity
+/// discovery must not replace (`agent_state::holds_live_provider`). Local panes are included: a
+/// daemon started by handover knows no conversation until the agent next reports, and without one
+/// an idle pane has no chat history and no name on a remote client.
+fn machine_identity_probe_wanted(agent: &str, holds_provider: bool) -> bool {
+    crate::terminal::resume_cwd::machine_admits_agent(agent) && !holds_provider
 }
 
 /// Wait before probe number `attempts` (0-based), or `None` once the budget is spent. Doubles
@@ -2701,6 +2319,8 @@ type ProcessSnapshotCapture =
 
 /// How often the foreground marker of a pane with recent activity is re-read.
 const FOREGROUND_POLL: Duration = Duration::from_millis(250);
+/// How long a paired retry waits for a proxy that is still dialing to report a result.
+const PAIRED_ATTACH_WAIT: Duration = Duration::from_secs(5);
 /// How long after a pane's last input or output its marker keeps being re-read: a program the
 /// input started takes the foreground a moment after the echo that woke the observer.
 const FOREGROUND_ACTIVITY_TRAIL: Duration = Duration::from_secs(1);
@@ -4006,6 +3626,8 @@ mod live_inventory_paired_tests {
     struct MockHost {
         origin: String,
         received: tokio::sync::watch::Receiver<Vec<u8>>,
+        /// The query string of every terminal attach, in order.
+        attaches: Arc<parking_lot::Mutex<Vec<String>>>,
         shutdown: Option<tokio::sync::oneshot::Sender<()>>,
         server: tokio::task::JoinHandle<()>,
     }
@@ -4015,6 +3637,8 @@ mod live_inventory_paired_tests {
         let address = listener.local_addr().unwrap();
         let (received_tx, received) = tokio::sync::watch::channel(Vec::<u8>::new());
         let received_tx = Arc::new(received_tx);
+        let attaches = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&attaches);
         let session = || {
             json!({
                 "target": {"machineId": "a", "daemonEpoch": "1", "sessionId": "s"},
@@ -4038,7 +3662,8 @@ mod live_inventory_paired_tests {
                 Json(json!({"status": "running", "session": session()}))
             }))
             .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket": "fixture-ticket"})) }))
-            .route("/host/a/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
+            .route("/host/a/api/v1/terminal/s", get(move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
+                recorded.lock().push(query.unwrap_or_default());
                 let received_tx = Arc::clone(&received_tx);
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
@@ -4073,6 +3698,7 @@ mod live_inventory_paired_tests {
         MockHost {
             origin: format!("http://{address}"),
             received,
+            attaches,
             shutdown: Some(shutdown),
             server,
         }
@@ -4221,6 +3847,117 @@ mod live_inventory_paired_tests {
         assert_eq!(after.local_child_start_time, None);
 
         teardown(host, accept, daemon, &id).await;
+    }
+
+    /// Sends `RetryPairedSession` and returns (admitted, owner_unavailable, stale_tuple).
+    async fn retry_flags(
+        client: &crate::daemon::client::DaemonClient,
+        id: &str,
+        epoch: &str,
+        incarnation: &str,
+    ) -> (bool, bool, bool) {
+        match client
+            .retry_paired_session(id.into(), epoch.into(), incarnation.into())
+            .await
+            .unwrap()
+        {
+            DaemonResponse::RetryPairedSessionResult {
+                admitted,
+                owner_unavailable,
+                stale_tuple,
+                ..
+            } => (admitted, owner_unavailable, stale_tuple),
+            other => panic!("unexpected retry answer: {other:?}"),
+        }
+    }
+
+    /// An app update, crash or reboot replaces the daemon without a handover: the new one has
+    /// only the stored descriptors, and the pane still carries what the old daemon told it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn paired_identity_survives_daemon_replacement() {
+        let host = mock_host().await;
+        let old_root = tempfile::tempdir().unwrap();
+        let (old, socket, descriptor, accept) =
+            daemon_with_paired_host(old_root.path(), &host).await;
+        let store = old_root.path().join("paired_descriptors.json");
+        old.terminal_service.paired().set_store_path(store.clone());
+        let client = crate::daemon::client::DaemonClient::new_with_socket(socket);
+        let (id, _generation) = reattach_attached(&old, &client, descriptor).await;
+        let saved = client.describe_session(&id).await.unwrap();
+        let (epoch, incarnation) = (saved.target_epoch.unwrap(), saved.incarnation.unwrap());
+        assert_eq!(epoch, "1");
+        old.terminal_service
+            .paired()
+            .flush_descriptors()
+            .await
+            .unwrap();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+        old.terminal_service.paired().abort_actor(&id).await;
+        accept.abort();
+        let _ = accept.await;
+        drop((client, old));
+
+        // An older daemon must still be able to load the store: it refuses unknown keys.
+        let mut keys: Vec<_> = stored[&id].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["afterSequence", "generation", "hostId", "target"]);
+        // Output had been received before the replacement.
+        stored[&id]["afterSequence"] = json!("10");
+
+        let new_root = tempfile::tempdir().unwrap();
+        let (new, socket, _descriptor, accept) =
+            daemon_with_paired_host(new_root.path(), &host).await;
+        let store = new_root.path().join("paired_descriptors.json");
+        fs::write(&store, stored.to_string()).unwrap();
+        new.terminal_service.paired().set_store_path(store);
+        assert!(!new.terminal_service.paired().contains(&id));
+        let client = crate::daemon::client::DaemonClient::new_with_socket(socket);
+
+        assert_eq!(
+            retry_flags(&client, "daemon-session:unknown", &epoch, &incarnation).await,
+            (false, true, false),
+            "nothing is known about this id"
+        );
+        assert_eq!(
+            retry_flags(&client, &id, &epoch, &incarnation).await,
+            (true, false, false),
+            "the values saved under the old daemon must be admitted by the new one"
+        );
+        let restored = client.describe_session(&id).await.unwrap();
+        assert_eq!(restored.incarnation.as_deref(), Some(incarnation.as_str()));
+        assert_eq!(restored.target_epoch.as_deref(), Some(epoch.as_str()));
+        assert!(
+            restored.running,
+            "the retry answers once the proxy attached"
+        );
+        let other = crate::remote::machine_protocol::proxy_incarnation("daemon-session:other");
+        assert_eq!(
+            retry_flags(&client, &id, &epoch, &other).await,
+            (false, false, true),
+            "another session's identity stays refused"
+        );
+        let attach = host.attaches.lock().last().cloned().unwrap();
+        assert!(
+            !attach.contains("afterSequence"),
+            "an empty daemon must ask for the whole history: {attach}"
+        );
+
+        // After a handover the successor has already installed the proxy, which is still dialing.
+        let paired = new.terminal_service.paired();
+        let descriptor = paired.descriptor(&id).unwrap();
+        paired.abort_actor(&id).await;
+        new.rearm_paired_proxy(&id, descriptor).unwrap();
+        assert_eq!(
+            retry_flags(&client, &id, &epoch, &incarnation).await,
+            (true, false, false)
+        );
+        assert!(
+            client.describe_session(&id).await.unwrap().running,
+            "a retry during the dial answers once the proxy attached"
+        );
+
+        teardown(host, accept, new, &id).await;
     }
 
     /// Makes daemon a committed predecessor that kept its paired session: prepared on a
@@ -5337,6 +5074,7 @@ mod long_poll_ask_tests {
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
+            supervisor_id: None,
         }
     }
 
@@ -5827,32 +5565,12 @@ impl StreamStatusSource {
                 {
                     return false;
                 }
-                let state = match outcome.state.as_str() {
-                    "proxy_attached" => crate::terminal::remote::RemoteConnectionState::Connected,
-                    "affirmative_exit" => crate::terminal::remote::RemoteConnectionState::Expired,
-                    "blocked" => crate::terminal::remote::RemoteConnectionState::Disconnected,
-                    _ => crate::terminal::remote::RemoteConnectionState::Reconnecting,
-                };
+                let (state, failure) = outcome.connection();
                 if state == crate::terminal::remote::RemoteConnectionState::Connected
                     && outcome.generation.is_none()
                 {
                     return false;
                 }
-                let failure = outcome
-                    .blocked_reason
-                    .as_ref()
-                    .map(|reason| crate::terminal::remote::RemoteFailure {
-                        kind: crate::terminal::remote::RemoteFailureKind::Disconnected,
-                        message: reason.clone(),
-                    })
-                    .or_else(|| {
-                        (outcome.state == "blocked").then(|| {
-                            crate::terminal::remote::RemoteFailure {
-                                kind: crate::terminal::remote::RemoteFailureKind::Disconnected,
-                                message: "blocked".to_string(),
-                            }
-                        })
-                    });
                 let status = DaemonStreamMessage::RemoteStatus {
                     session_id: Cow::Borrowed(session_id),
                     state,
@@ -6372,7 +6090,10 @@ impl DaemonServer {
                                     break;
                                 }
                             }
-                            if panel.lock().moved(&observation) {
+                            if !crate::terminal::paired_runtime::Runtime::owns(
+                                &observation.session_id,
+                            ) && panel.lock().moved(&observation)
+                            {
                                 if let Some(state) = panel_state.upgrade() {
                                     tokio::spawn(relay_panel_session(
                                         state,
@@ -6718,6 +6439,7 @@ impl DaemonServer {
             capabilities
                 .push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY.into());
             capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY.into());
+            capabilities.push(super::protocol::PAIRED_BROWSER_CAPABILITY.into());
             capabilities.push("pairedHostE2EV1".into());
         }
         capabilities.push(crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY.into());
@@ -6746,6 +6468,7 @@ impl DaemonServer {
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
+        capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
@@ -7056,9 +6779,7 @@ impl DaemonServer {
 
     /// Rejects states the UI cannot render and drops a provider session the agent cannot resume.
     fn admit_agent_state_report(report: AgentStateReport) -> Option<AgentStateIngressReport> {
-        if !matches!(report.state.as_str(), "working" | "blocked" | "idle") {
-            return None;
-        }
+        ferryx_core::protocol_kernels::AgentStateWord::admit(&report.state)?;
         let provider_session = report.provider_session.filter(|provider| {
             report.agent.as_deref().is_some_and(|agent| {
                 crate::terminal::shell::resolve_agent_resume_plan(agent, provider).is_ok()
@@ -7507,9 +7228,11 @@ impl DaemonServer {
             )
             .await;
         match resolved {
-            // Only an admitted identity is published; a refusal or a local pane publishes nothing,
-            // so a discovered guess can never reach the hub unverified.
-            Some((IngressOutcome::Admitted, state)) if state.provider_session.is_some() => {
+            // A refused identity is never published. A local pane has no machine owner to ask: the
+            // id was read from the pane's own agent process, which is the proof.
+            Some((IngressOutcome::Admitted | IngressOutcome::Local, state))
+                if state.provider_session.is_some() =>
+            {
                 self.agent_states
                     .publish_discovered(state, baseline.as_ref());
                 true
@@ -7617,21 +7340,16 @@ impl DaemonServer {
         let done = done.clone();
         let session_id = session_id.to_string();
         tokio::spawn(async move {
-            let machine_only = server
-                .session_service
-                .machine_only_async(&session_id)
-                .await
-                .unwrap_or(false);
             let holds = crate::daemon::agent_state::holds_live_provider(
                 server.agent_states.current(&session_id).as_ref(),
                 baseline.as_ref(),
             );
-            let finished = if machine_identity_probe_wanted(agent, machine_only, holds) {
+            let finished = if machine_identity_probe_wanted(agent, holds) {
                 server
                     .admit_discovered_machine_agent(&session_id, agent, pty_pid, baseline)
                     .await
             } else {
-                // A local pane's UI probes for itself, and an identity already present stays.
+                // An identity already present stays.
                 true
             };
             let _ = done.send((session_id, agent_pid, finished));
@@ -10110,11 +9828,11 @@ impl DaemonServer {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
-        Box::pin(self.handle_client_on_transport(
+        crate::hub_runtime::with_admission(Box::pin(self.handle_client_on_transport(
             stream,
             super::supervisor_peer::PeerOrigin::Unknown,
             ConnectionTransport::Paired,
-        ))
+        )))
         .await;
     }
 
@@ -10125,8 +9843,12 @@ impl DaemonServer {
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        self.handle_client_on_transport(stream, origin, ConnectionTransport::Local)
-            .await;
+        crate::hub_runtime::with_admission(Box::pin(self.handle_client_on_transport(
+            stream,
+            origin,
+            ConnectionTransport::Local,
+        )))
+        .await;
     }
 
     async fn handle_client_on_transport<S>(
@@ -10219,6 +9941,7 @@ impl DaemonServer {
                             | Ok(DaemonRequest::SubscribeRemoteEvents)
                             | Ok(DaemonRequest::SubscribeDag { .. })
                             | Ok(DaemonRequest::PairedExecAttach { .. })
+                            | Ok(DaemonRequest::PairedBrowserAttach { .. })
                             | Ok(DaemonRequest::PairedTcpForwardAttach { .. })
                             | Ok(DaemonRequest::PairedSshAttach { .. })
                             | Ok(DaemonRequest::SubscribeMail)
@@ -10249,11 +9972,11 @@ impl DaemonServer {
                         Ok(DaemonRequest::SupervisorRequestV1 { .. } | DaemonRequest::SupervisorConverseV1 { .. })
                     )
                         // A pane process may read supervisor chat, never send or write as the owner.
-                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorChatV1 { op }) if op.mutates())
-                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorDispatch { request }) if request.mutates())
+                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorChatV1 { op, .. }) if op.mutates())
+                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorDispatch { request, .. }) if request.mutates())
                         || matches!(
                             req.as_ref(),
-                            Ok(DaemonRequest::SupervisorSetup { request })
+                            Ok(DaemonRequest::SupervisorSetup { request, .. })
                                 if !matches!(
                                     request,
                                     super::protocol::SupervisorSetupAction::Status
@@ -10378,6 +10101,28 @@ impl DaemonServer {
                     } else { None };
                     let mut commit_reply_sent: Option<tokio::sync::oneshot::Sender<()>> = None;
                     let mut caller_gone = false;
+                    crate::hub_runtime::reset_admission();
+                    let bot_refusal = match req.as_ref().ok().and_then(|r| r.supervisor_bot_scope()) {
+                        Some(raw_bot)
+                            if busy_refusal.is_none()
+                                && recovery_refusal.is_none()
+                                && peer_refusal.is_none() =>
+                        {
+                            crate::hub_runtime::require_hosted_bot_async(
+                                Some(self.remote_state().as_ref()),
+                                raw_bot,
+                                crate::hub_runtime::AbsentBot::Hosted,
+                            )
+                            .await
+                            .err()
+                            .map(|failure| DaemonResponse::Error {
+                                message: failure.message.clone(),
+                                code: Some(failure.code.clone()),
+                                details: Some(failure.to_json()),
+                            })
+                        }
+                        _ => None,
+                    };
                     // On standby the lease holder answers the owner's supervisor calls; a
                     // refused or busy request never goes out. `holder_response` boxes its own
                     // future, so this poll frame holds a pointer rather than the future.
@@ -10386,16 +10131,18 @@ impl DaemonServer {
                             if is_local
                                 && busy_refusal.is_none()
                                 && recovery_refusal.is_none()
-                                && peer_refusal.is_none() =>
+                                && peer_refusal.is_none()
+                                && bot_refusal.is_none() =>
                         {
                             crate::hub_runtime::holder_response(self.remote_state(), request, pane_peer).await
                         }
                         _ => None,
                     };
-                    let resp = match req {
+                    let mut resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),
                 _ if peer_refusal.is_some() => peer_refusal.expect("checked above"),
+                _ if bot_refusal.is_some() => bot_refusal.expect("checked above"),
                 _ if holder_answer.is_some() => holder_answer.take().expect("checked above"),
                 // A committed predecessor never serves a local session it transferred: the
                 // successor is that session's only owner (todo 8).
@@ -10517,21 +10264,6 @@ impl DaemonServer {
                         .await,
                     }
                 }
-                Ok(DaemonRequest::StructuredChatForward { route, request }) => {
-                    let descriptor = match &route {
-                        crate::daemon::protocol::StructuredChatRoute::Pane { backend_session_id } => {
-                            self.terminal_service.paired().descriptor(backend_session_id)
-                        }
-                        crate::daemon::protocol::StructuredChatRoute::Host { .. } => None,
-                    };
-                    crate::remote::structured_chat_forward::forward(
-                        self.paired_hosts(),
-                        descriptor,
-                        &route,
-                        &request,
-                    )
-                    .await
-                }
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,
                 Ok(DaemonRequest::CommitOwnerResolve { request }) => {
@@ -10584,6 +10316,11 @@ impl DaemonServer {
                         Err(error) => DaemonResponse::WorktreeError { error },
                     }
                 }
+                Ok(DaemonRequest::RemoteSessionDetails { session_id })
+                    if crate::terminal::paired_runtime::Runtime::owns(&session_id) =>
+                {
+                    Box::pin(self.paired_session_details(&session_id)).await
+                }
                 Ok(DaemonRequest::RemoteSessionDetails { session_id }) => {
                     // A session that already settled out of the runtime still has to answer for
                     // itself: the pane kept the id and waits to resume on it. Without the recorded
@@ -10619,7 +10356,7 @@ impl DaemonServer {
                         Some(response) => response,
                         None => {
                             let legacy_direct_ssh = local_details.is_none() && self.session_metadata.read().get(&session_id).is_some_and(|m| crate::ssh::projects::is_remote(&m.workspace_id));
-                            DaemonResponse::RemoteSessionDetailsOk { details: local_details.map(Box::new), legacy_direct_ssh }
+                            DaemonResponse::RemoteSessionDetailsOk { details: local_details.map(Box::new), legacy_direct_ssh, paired: None }
                         }
                     }
                 }
@@ -10737,6 +10474,11 @@ impl DaemonServer {
                         Ok(detail) => DaemonResponse::MachineSessionDetailOk { detail },
                         Err(message) => daemon_error(message),
                     }
+                }
+                Ok(DaemonRequest::RetryRemoteSession { session_id })
+                    if crate::terminal::paired_runtime::Runtime::owns(&session_id) =>
+                {
+                    Box::pin(self.retry_paired_session(&session_id)).await
                 }
                 Ok(DaemonRequest::RetryRemoteSession { session_id }) => {
                     // Retry must reach the daemon that owns the controller: during a rolling
@@ -11434,6 +11176,7 @@ impl DaemonServer {
                                         running: session.running,
                                         daemon_epoch,
                                         incarnation: session.incarnation,
+                                        target_epoch: session.target_epoch,
                                     })
                                 }
                                 _ => None,
@@ -11729,7 +11472,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::RetryPairedSession { backend_session_id, daemon_epoch, incarnation }) => {
-                    match self.terminal_service.paired().retry_owned(&backend_session_id, &daemon_epoch, &incarnation).await {
+                    match Box::pin(self.retry_owned_paired_session(&backend_session_id, &daemon_epoch, &incarnation)).await {
                         Ok(result) => DaemonResponse::RetryPairedSessionResult {
                             admitted: result.admitted,
                             owner_unavailable: result.owner_unavailable,
@@ -11944,7 +11687,43 @@ impl DaemonServer {
                             {
                                 return;
                             }
-                            bridge_paired_exec_stream(reader.into_inner(), write_half, stream).await;
+                            bridge_paired_message_stream(
+                                reader.into_inner(),
+                                write_half,
+                                stream.socket,
+                                stream.lease,
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(error) => DaemonResponse::PairedHostOperationError { error },
+                    }
+                }
+                Ok(DaemonRequest::PairedBrowserAttach {
+                    host_id,
+                    generation,
+                    browser_id,
+                }) => {
+                    match Box::pin(crate::paired_host::client::MachineClient::new()
+                        .attach_browser(&self.paired_hosts, host_id, generation, &browser_id))
+                        .await
+                    {
+                        Ok(stream) => {
+                            let mut resp_json =
+                                serde_json::to_string(&DaemonResponse::PairedBrowserAttachOk).unwrap();
+                            resp_json.push('\n');
+                            if write_half.write_all(resp_json.as_bytes()).await.is_err()
+                                || write_half.flush().await.is_err()
+                            {
+                                return;
+                            }
+                            Box::pin(bridge_paired_message_stream(
+                                reader.into_inner(),
+                                write_half,
+                                stream.socket,
+                                stream.lease,
+                            ))
+                            .await;
                             return;
                         }
                         Err(error) => DaemonResponse::PairedHostOperationError { error },
@@ -12109,10 +11888,10 @@ impl DaemonServer {
                 Ok(DaemonRequest::GetAgentIntegration) => DaemonResponse::AgentIntegrationOk {
                     enabled: self.agent_integration.enabled(),
                 },
-                Ok(DaemonRequest::SupervisorSnapshot) => DaemonResponse::SupervisorSnapshotOk {
+                Ok(DaemonRequest::SupervisorSnapshot { .. }) => DaemonResponse::SupervisorSnapshotOk {
                     snapshot: crate::hub_runtime::supervisor_snapshot(self.remote_state()).await,
                 },
-                Ok(DaemonRequest::SupervisorDispatch { request }) => {
+                Ok(DaemonRequest::SupervisorDispatch { request, .. }) => {
                     match crate::hub_runtime::supervisor_dispatch(self.remote_state(), request).await {
                         Ok(result) => DaemonResponse::SupervisorDispatchOk { result },
                         Err(error) => DaemonResponse::Error {
@@ -12157,7 +11936,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorGlobalPause { paused }) => {
+                Ok(DaemonRequest::SupervisorGlobalPause { paused, .. }) => {
                     match crate::hub_runtime::set_supervisor_paused(self.remote_state(), paused, "desktop").await {
                         Ok(changed) => DaemonResponse::SupervisorControlOk {
                             result: serde_json::json!({ "paused": paused, "changed": changed }),
@@ -12169,7 +11948,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorSettings { enabled }) => {
+                Ok(DaemonRequest::SupervisorSettings { enabled, .. }) => {
                     match crate::hub_runtime::supervisor_settings(self.remote_state(), enabled).await {
                         Ok(result) => DaemonResponse::SupervisorControlOk { result },
                         Err(error) => DaemonResponse::Error {
@@ -12179,7 +11958,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorActionUndo { id }) => {
+                Ok(DaemonRequest::SupervisorActionUndo { id, .. }) => {
                     match crate::hub_runtime::undo_supervisor_action(self.remote_state(), id).await {
                         Ok(()) => DaemonResponse::SupervisorControlOk { result: serde_json::json!({ "undone": id }) },
                         Err(error) => DaemonResponse::Error {
@@ -12189,7 +11968,23 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorHubStart) => {
+                Ok(DaemonRequest::SupervisorBots { .. }) if !is_local => DaemonResponse::Error {
+                    message: "supervisor bots are managed over the local owner socket or the device routes".into(),
+                    code: Some(super::supervisor_peer::FORBIDDEN.into()),
+                    details: None,
+                },
+                Ok(DaemonRequest::SupervisorBots { request }) => {
+                    // Boxed for the reason the recovery future above is.
+                    match Box::pin(crate::hub_runtime::bots::run(self.remote_state(), request, "local")).await {
+                        Ok(result) => DaemonResponse::SupervisorControlOk { result },
+                        Err(failure) => DaemonResponse::Error {
+                            message: failure.message.clone(),
+                            code: Some(failure.code.clone()),
+                            details: Some(failure.to_json()),
+                        },
+                    }
+                }
+                Ok(DaemonRequest::SupervisorHubStart { .. }) => {
                     use crate::hub_runtime::HubStartError;
                     match crate::hub_runtime::start_supervisor(self.remote_state(), "desktop").await {
                         Ok(started) => DaemonResponse::SupervisorControlOk {
@@ -12212,7 +12007,7 @@ impl DaemonServer {
                         }
                     }
                 }
-                Ok(DaemonRequest::SupervisorSetPaused { lane_key, paused }) => {
+                Ok(DaemonRequest::SupervisorSetPaused { lane_key, paused, .. }) => {
                     let gate = crate::hub_runtime::PauseGate { peer_refusal: pause_peer_refusal.clone() };
                     match crate::hub_runtime::set_lane_paused_gated(self.remote_state(), &lane_key, paused, "desktop", gate).await {
                         Ok(_) => DaemonResponse::SupervisorSetPausedOk { paused },
@@ -12228,7 +12023,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorHandOver { host_id, session_id, instruction }) => {
+                Ok(DaemonRequest::SupervisorHandOver { host_id, session_id, instruction, .. }) => {
                     match crate::hub_runtime::panel_autonomy::hand_to_supervisor(&host_id, &session_id, &instruction).await {
                         Some(Ok(admission)) => DaemonResponse::SupervisorHandOverOk { goal_id: admission.receipt.goal_id },
                         // No hub is open in this daemon: the answer an absent supervisor service gives,
@@ -12245,7 +12040,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorGoal { request }) => {
+                Ok(DaemonRequest::SupervisorGoal { request, .. }) => {
                     match crate::hub_runtime::supervisor_goal(self.remote_state(), request).await {
                         Ok(snapshot) => DaemonResponse::SupervisorGoalOk { snapshot },
                         Err(error) => DaemonResponse::Error {
@@ -12255,7 +12050,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorEngine { request }) => {
+                Ok(DaemonRequest::SupervisorEngine { request, .. }) => {
                     match crate::hub_runtime::supervisor_engine(self.remote_state(), request).await {
                         Ok(snapshot) => DaemonResponse::SupervisorEngineOk { snapshot },
                         Err(error) => DaemonResponse::Error {
@@ -12265,7 +12060,13 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorMoveHere { force, replace_local }) => {
+                Ok(DaemonRequest::SupervisorChatToken { sha256, .. }) => {
+                    DaemonResponse::SupervisorChatTokenOk {
+                        value: crate::hub_runtime::chat_token_request(self.remote_state(), sha256)
+                            .await,
+                    }
+                }
+                Ok(DaemonRequest::SupervisorMoveHere { force, replace_local, .. }) => {
                     match crate::supervisor_move::move_supervisor_here(
                         self.remote_state(),
                         &self.paired_hosts,
@@ -12283,7 +12084,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorRequestV1 { envelope, cli, mcp }) => {
+                Ok(DaemonRequest::SupervisorRequestV1 { envelope, cli, mcp, .. }) => {
                     let caller = if mcp {
                         crate::hub_runtime::SupervisorCaller::Mcp
                     } else if cli {
@@ -12300,7 +12101,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::LaneLifecycle { operation, body }) => {
+                Ok(DaemonRequest::LaneLifecycle { operation, body, .. }) => {
                     match crate::hub_runtime::lane_lifecycle(&operation, body).await {
                         Ok((status, value)) => DaemonResponse::LaneLifecycleOk { status, value },
                         Err(failure) => DaemonResponse::Error {
@@ -12310,8 +12111,8 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorReadV1 { request }) => {
-                    match crate::hub_runtime::supervisor_read(self.remote_state(), request).await {
+                Ok(DaemonRequest::SupervisorReadV1 { request, .. }) => {
+                    match crate::hub_runtime::supervisor_read_apart(self.remote_state(), request).await {
                         Ok(value) => DaemonResponse::SupervisorReadV1Ok { value },
                         Err(failure) => DaemonResponse::Error {
                             message: failure.message.clone(),
@@ -12320,7 +12121,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorConverseV1 { text, mentions, request_id, question_id }) => {
+                Ok(DaemonRequest::SupervisorConverseV1 { text, mentions, request_id, question_id, .. }) => {
                     let input = ferryx_hub::supervisor::transcript::ConverseInput { text, mentions, request_id, question_id };
                     match crate::hub_runtime::supervisor_converse(
                         self.remote_state(),
@@ -12337,7 +12138,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorChatV1 { op }) => {
+                Ok(DaemonRequest::SupervisorChatV1 { op, .. }) => {
                     match crate::hub_runtime::chat_dispatch::handle(
                         self.remote_state(),
                         op,
@@ -12353,7 +12154,7 @@ impl DaemonServer {
                         },
                     }
                 }
-                Ok(DaemonRequest::SupervisorSetup { request }) => {
+                Ok(DaemonRequest::SupervisorSetup { request, .. }) => {
                     match crate::hub_runtime::supervisor_setup(self.remote_state(), request).await {
                         Ok(value) => DaemonResponse::SupervisorSetupOk { value },
                         Err(error) => DaemonResponse::Error {
@@ -13197,9 +12998,26 @@ impl DaemonServer {
                         Err(message) => daemon_error(message),
                     }
                 }
-                Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account }) => {
+                Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account, supervisor_id }) => {
                     let serve = async {
-                        match crate::agent_control::fence::SupervisorFence::from_wire(supervisor_fence, supervisor_account) {
+                        // A card answer mutates the hosted bot's hub; the fence below keeps
+                        // its own per-pane meaning of `supervisorId`.
+                        if crate::remote::server::agent_control_service::is_recovery_card_answer(&request) {
+                            if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
+                                Some(&self.remote_state),
+                                supervisor_id.as_deref(),
+                                crate::hub_runtime::AbsentBot::Hosted,
+                            )
+                            .await
+                            {
+                                return DaemonResponse::Error {
+                                    message: failure.message.clone(),
+                                    code: Some(failure.code.clone()),
+                                    details: Some(failure.to_json()),
+                                };
+                            }
+                        }
+                        match crate::agent_control::fence::SupervisorFence::from_wire_for(supervisor_fence, supervisor_account, supervisor_id) {
                             Err(refusal) => crate::remote::server::agent_control_service::fence_response(&refusal),
                             Ok(fence) => {
                                 // A recovery card is answered by this daemon's scheduler wherever its
@@ -13369,6 +13187,13 @@ impl DaemonServer {
             drop(legacy_route_guard);
             if caller_gone {
                 break;
+            }
+            if let Some(failure) = crate::hub_runtime::admission_override() {
+                resp = DaemonResponse::Error {
+                    message: failure.message.clone(),
+                    code: Some(failure.code.clone()),
+                    details: Some(failure.to_json()),
+                };
             }
 
             response_buf.clear();
@@ -14004,6 +13829,166 @@ impl DaemonServer {
                 .session_router
                 .find_legacy_peer_for_session(session_id)
                 .is_none()
+    }
+
+    /// The recovery outcome of paired proxy `session_id`, asked of the older generation that kept
+    /// it across an upgrade when there is one. `None` when no proxy runs for it.
+    async fn paired_outcome(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::terminal::paired_runtime::PairedRecoveryOutcome>, String> {
+        let Some(peer) = self.session_router.find_legacy_peer_for_session(session_id) else {
+            let paired = self.terminal_service.paired();
+            return Ok(paired.recovery_outcome(session_id).filter(|outcome| {
+                paired.contains(session_id) || outcome.state == "affirmative_exit"
+            }));
+        };
+        match peer
+            .send_request(&DaemonRequest::PairedRecoveryOutcome {
+                backend_session_id: session_id.to_owned(),
+            })
+            .await?
+        {
+            DaemonResponse::PairedRecoveryOutcomeResult { outcome } => Ok(outcome),
+            other => Err(format!("Legacy peer paired outcome failed: {other:?}")),
+        }
+    }
+
+    /// Answers `RemoteSessionDetails` for a paired proxy. A pane opened on an SSH target's own
+    /// daemon has no SSH helper session, which must not read as one an older version started.
+    async fn paired_session_details(&self, session_id: &str) -> DaemonResponse {
+        use crate::terminal::paired_runtime::PairedSessionStatus;
+        let paired = match self.paired_outcome(session_id).await {
+            Ok(Some(outcome)) => Some(PairedSessionStatus::from(&outcome)),
+            Ok(None) => self
+                .terminal_service
+                .paired()
+                .descriptor(session_id)
+                .map(|_| PairedSessionStatus::owner_unavailable()),
+            Err(message) => return daemon_error(message),
+        };
+        DaemonResponse::RemoteSessionDetailsOk {
+            details: None,
+            legacy_direct_ssh: false,
+            paired,
+        }
+    }
+
+    /// Answers `RetryRemoteSession` for a paired proxy, on the daemon that owns it.
+    async fn retry_paired_session(&self, session_id: &str) -> DaemonResponse {
+        if let Some(peer) = self.session_router.find_legacy_peer_for_session(session_id) {
+            let outcome = match self.paired_outcome(session_id).await {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => return daemon_error("OWNER_UNAVAILABLE"),
+                Err(message) => return daemon_error(message),
+            };
+            return match peer
+                .send_request(&DaemonRequest::RetryPairedSession {
+                    backend_session_id: session_id.to_owned(),
+                    daemon_epoch: outcome.daemon_epoch,
+                    incarnation: outcome.incarnation,
+                })
+                .await
+            {
+                Ok(DaemonResponse::RetryPairedSessionResult { admitted: true, .. }) => {
+                    DaemonResponse::RetryRemoteSessionOk
+                }
+                Ok(other) => {
+                    daemon_error(format!("Legacy peer refused the paired retry: {other:?}"))
+                }
+                Err(message) => daemon_error(message),
+            };
+        }
+        if let Err(error) = self.validate_session_ssh_target(session_id).await {
+            return DaemonResponse::Error {
+                message: error.message,
+                code: Some(error.code.to_string()),
+                details: error.details,
+            };
+        }
+        let paired = self.terminal_service.paired();
+        let Some(descriptor) = paired.descriptor(session_id) else {
+            return DaemonResponse::Error {
+                message: format!("Session '{session_id}' not found"),
+                code: Some("SESSION_NOT_FOUND".into()),
+                details: None,
+            };
+        };
+        match self.rearm_paired_proxy(session_id, descriptor) {
+            Ok(()) => DaemonResponse::RetryRemoteSessionOk,
+            Err(error) => DaemonResponse::PairedHostOperationError { error },
+        }
+    }
+
+    fn rearm_paired_proxy(
+        &self,
+        session_id: &str,
+        descriptor: crate::terminal::paired_daemon::Descriptor,
+    ) -> Result<(), crate::paired_host::client::ClientError> {
+        self.terminal_service
+            .paired()
+            .get_or_rearm(
+                descriptor,
+                self.terminal_service.output_hub().clone(),
+                self.paired_hosts.clone(),
+                self.desktop_geometry(session_id),
+            )
+            .map(|_| ())
+    }
+
+    /// Answers `RetryPairedSession` for a proxy no older generation owns. A daemon that replaced
+    /// another one without a handover holds only the stored descriptor, so the pane's first retry
+    /// installs the proxy; `retry_owned` then checks the caller's tuple as for any other owner.
+    async fn retry_owned_paired_session(
+        &self,
+        session_id: &str,
+        daemon_epoch: &str,
+        incarnation: &str,
+    ) -> Result<crate::terminal::paired_runtime::RetryOwnedResult, &'static str> {
+        use crate::terminal::paired_runtime::RetryOwnedResult;
+        let paired = self.terminal_service.paired();
+        let exited = paired
+            .recovery_outcome(session_id)
+            .is_some_and(|outcome| outcome.state == "affirmative_exit");
+        if !paired.contains(session_id) && !exited && !self.handover_manager.is_draining() {
+            if let Some(descriptor) = paired.descriptor(session_id) {
+                if let Err(error) = self.rearm_paired_proxy(session_id, descriptor) {
+                    return Ok(match error.code.as_str() {
+                        "PAIRED_HOST_STALE_GENERATION" | "INVALID_REQUEST" => {
+                            RetryOwnedResult::blocked(&error.code)
+                        }
+                        _ => RetryOwnedResult::owner_unavailable(),
+                    });
+                }
+            }
+        }
+        let result = paired
+            .retry_owned(session_id, daemon_epoch, incarnation)
+            .await?;
+        if !result.admitted {
+            return Ok(result);
+        }
+        // The caller replays `connected` only for an attached proxy. Answering while this one
+        // still dials, as it does right after a handover too, would leave the pane waiting for its
+        // next retry.
+        let Some(mut outcome) = paired.subscribe_recovery_outcome(session_id) else {
+            return Ok(result);
+        };
+        if outcome.borrow().state != "owner_unavailable" {
+            return Ok(result);
+        }
+        let settled = tokio::time::timeout(
+            PAIRED_ATTACH_WAIT,
+            outcome.wait_for(|outcome| outcome.state != "owner_unavailable"),
+        )
+        .await
+        .is_ok();
+        if !settled {
+            return Ok(result);
+        }
+        paired
+            .retry_owned(session_id, daemon_epoch, incarnation)
+            .await
     }
 
     /// Answers `ReleaseRetainedSession`. Kept out of `handle_client_on_transport`, whose poll frame
@@ -15917,8 +15902,9 @@ mod protocol_release_tests {
         use ferryx_hub::supervisor::panel_contract::{AttentionGroup, FleetSession, SessionRef};
         use std::os::unix::fs::PermissionsExt;
 
-        const APPROVAL_SCREEN: &str =
-            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        const APPROVAL_SCREEN: &str = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+        );
         const IDLE_TURN_SCREEN: &str = "❯ list it\n\n⏺ Listed the directory.\n  It has README.md and src.\n\n✻ Baked for 4s · done 4:03 PM\n\n\n────────────────────────────────────────\n❯\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n";
 
         let (root, data_dir) = crate::ipc::run_blocking(|| {
@@ -16842,9 +16828,24 @@ mod live_relay_apply_tests {
             .commit_handover_v5(&server.0.terminal_service)
             .expect("commit");
 
+        // A child another test is spawning holds a copy of the listener between its fork and its
+        // exec, so the bind may be refused for that moment. This loop never yields to the runtime,
+        // so a close left to the serve task still fails here.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let rebound = loop {
+            match std::net::TcpListener::bind(address) {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                result => break result,
+            }
+        };
         assert!(
-            std::net::TcpListener::bind(address).is_ok(),
-            "the successor must be able to bind {address} as soon as the commit returns"
+            rebound.is_ok(),
+            "the successor must be able to bind {address} once the commit returns: {rebound:?}"
         );
         assert!(server.0.remote_server_handle.lock().is_none());
         assert!(server.0.remote_state.relay_client.read().is_none());
@@ -16984,10 +16985,13 @@ mod live_relay_apply_tests {
     }
 }
 
-async fn bridge_paired_exec_stream<R, W>(
+/// Carries a paired host's WebSocket messages over the local socket, each as a kind byte
+/// (`0x01` binary, `0x02` text, `0x00` closed), a big-endian length and the payload.
+async fn bridge_paired_message_stream<R, W>(
     mut uds_read: R,
     mut uds_write: W,
-    stream: crate::paired_host::client::PairedExecStream,
+    socket: crate::paired_host::secure_http::PairedSocket,
+    _lease: crate::paired_host::inventory::CredentialLease,
 ) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -16996,10 +17000,9 @@ async fn bridge_paired_exec_stream<R, W>(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-    let (mut ws_tx, mut ws_rx) = stream.socket.split();
-    let _lease = stream.lease;
+    let (mut ws_tx, mut ws_rx) = socket.split();
 
-    // Resolves to true when the CLI side ended (EOF, a read error, a close frame or a bad
+    // Resolves to true when the local side ended (EOF, a read error, a close frame or a bad
     // frame). That always closes the socket, so the remote job and this lease end now rather
     // than at the next output.
     let mut inbound = tokio::spawn(async move {
@@ -17284,40 +17287,6 @@ mod tests {
                 "remote cwd {cwd} under {repo} must not silently select repository root"
             );
         }
-    }
-
-    #[test]
-    fn resolve_upgrade_target_exe_only_resolves_paths_that_exist() {
-        let live = std::env::current_exe().expect("test binary path");
-        let deleted = PathBuf::from("/nonexistent/Ferryx.app.bak-deleted/Contents/MacOS/ferryx");
-
-        let explicit_wins = {
-            let live = live.clone();
-            resolve_upgrade_target_exe_with(live.to_str(), || {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "current_exe unavailable",
-                ))
-            })
-        };
-        assert_eq!(explicit_wins.as_deref(), Some(live.as_path()));
-
-        let falls_back = {
-            let live = live.clone();
-            resolve_upgrade_target_exe_with(deleted.to_str(), move || Ok(live.clone()))
-        };
-        assert_eq!(falls_back.as_deref(), Some(live.as_path()));
-
-        // An orphaned daemon: current_exe names an unlinked image and the caller supplied
-        // nothing usable. Resolving here would exec a path that cannot be launched.
-        let orphaned = {
-            let deleted = deleted.clone();
-            resolve_upgrade_target_exe_with(None, move || Ok(deleted.clone()))
-        };
-        assert!(
-            orphaned.is_none(),
-            "must not resolve to an executable that no longer exists"
-        );
     }
 
     struct AbortTask(tokio::task::JoinHandle<()>);
@@ -18517,63 +18486,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn test_runtime_paths_are_profile_aware() {
-        struct RestoreRuntimeDir(Option<std::ffi::OsString>);
-        impl Drop for RestoreRuntimeDir {
-            fn drop(&mut self) {
-                match &self.0 {
-                    Some(value) => std::env::set_var("FERRYX_RUNTIME_DIR", value),
-                    None => std::env::remove_var("FERRYX_RUNTIME_DIR"),
-                }
-            }
-        }
-        // This Unix-only test reads no other environment overrides. Restore even
-        // on assertion failure; environment-mutating tests run serially.
-        let _restore = RestoreRuntimeDir(std::env::var_os("FERRYX_RUNTIME_DIR"));
-        std::env::remove_var("FERRYX_RUNTIME_DIR");
-        // SAFETY: `getuid` takes no arguments and returns the current process UID.
-        let uid = unsafe { libc::getuid() };
-        let expected = if cfg!(debug_assertions) {
-            PathBuf::from(format!("/tmp/ferryx-{uid}-dev"))
-        } else {
-            PathBuf::from(format!("/tmp/ferryx-{uid}"))
-        };
-        assert_eq!(get_runtime_dir(), expected);
-
-        let expected = if cfg!(debug_assertions) {
-            PathBuf::from(format!("/tmp/ferryx-{uid}-dev/daemon.sock"))
-        } else {
-            PathBuf::from(format!("/tmp/ferryx-{uid}/daemon.sock"))
-        };
-        assert_eq!(get_socket_path(), expected);
-        assert_eq!(get_lock_path(), get_runtime_dir().join("daemon.lock"));
-
-        let legacy = if cfg!(debug_assertions) {
-            PathBuf::from(format!("/tmp/rorca-{uid}-dev/daemon.sock"))
-        } else {
-            PathBuf::from(format!("/tmp/rorca-{uid}/daemon.sock"))
-        };
-        assert_eq!(get_legacy_socket_path(), Some(legacy));
-    }
-
-    #[test]
-    fn test_persistent_lock_filename_is_profile_aware() {
-        let expected = if cfg!(debug_assertions) {
-            "daemon-dev.lock"
-        } else {
-            "daemon.lock"
-        };
-        assert_eq!(
-            get_persistent_lock_path()
-                .expect("persistent daemon lock path")
-                .file_name()
-                .and_then(|name| name.to_str()),
-            Some(expected)
-        );
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_runtime_dir_and_socket_symlink_protection() {
         let dir = tempdir().unwrap();
@@ -18727,6 +18639,27 @@ mod tests {
         drop(locks);
     }
 
+    /// The next desktop event, bounded so a regression fails instead of hanging the suite. Panel
+    /// events are skipped: they come from a process-wide channel that other tests publish to.
+    async fn next_desktop_event(
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    ) -> DaemonRemoteEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line).await.expect("read event line");
+                assert!(read > 0, "subscription closed before delivering the event");
+                let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+                if event.event != SUPERVISOR_PANEL_EVENT {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("desktop event must arrive")
+    }
+
     /// End-to-end proof of the path a phone tap actually travels: HTTP POST on
     /// the real gateway (hosted by this daemon) -> desktop event sink -> the
     /// GUI's subscribed socket connection. Before the sink existed this event
@@ -18771,16 +18704,7 @@ mod tests {
         // Opening the desktop stream invalidates its sidebar snapshot before any
         // selection event. Assert that protocol event instead of mistaking it
         // for the selection requested below.
-        line.clear();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("initial desktop resync must arrive")
-        .expect("read initial desktop resync");
-        assert!(read > 0, "subscription closed before initial resync");
-        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        let event = next_desktop_event(&mut reader).await;
         assert_eq!(event.event, "desktop_local_projects_resync");
         assert_eq!(event.payload, serde_json::Value::Null);
 
@@ -18815,16 +18739,7 @@ mod tests {
 
         // The GUI must observe the request that arrived over HTTP. Bounded so a
         // regression fails the test instead of hanging the suite.
-        line.clear();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("desktop event must arrive")
-        .expect("read event line");
-        assert!(read > 0, "subscription closed before delivering the event");
-        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        let event = next_desktop_event(&mut reader).await;
         assert_eq!(event.event, "remote_selection_requested");
         assert_eq!(event.payload["workspaceId"], "ws");
 
@@ -18863,16 +18778,7 @@ mod tests {
         // Opening the desktop stream invalidates its sidebar snapshot before any
         // selection event. Assert that protocol event instead of mistaking it
         // for the selection requested below.
-        line.clear();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("initial desktop resync must arrive")
-        .expect("read initial desktop resync");
-        assert!(read > 0, "subscription closed before initial resync");
-        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        let event = next_desktop_event(&mut reader).await;
         assert_eq!(event.event, "desktop_local_projects_resync");
         assert_eq!(event.payload, serde_json::Value::Null);
 
@@ -18881,16 +18787,7 @@ mod tests {
             serde_json::json!({ "workspaceId": "ws", "tabId": "tab:a::leaf:b" }),
         );
 
-        line.clear();
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            reader.read_line(&mut line),
-        )
-        .await
-        .expect("selection event must arrive")
-        .expect("read selection event");
-        assert!(read > 0, "subscription closed before selection event");
-        let event: DaemonRemoteEvent = serde_json::from_str(line.trim()).unwrap();
+        let event = next_desktop_event(&mut reader).await;
         assert_eq!(event.event, "remote_selection_requested");
         assert_eq!(event.payload["tabId"], "tab:a::leaf:b");
     }
@@ -19826,6 +19723,68 @@ mod tests {
         assert_eq!(snapshot["isSnapshot"], true);
     }
 
+    /// Agent reports through the real ingress (`ingest_agent_state_report`, which resolves them
+    /// with `resolve_agent_state_report` and publishes them on the hub) mixed with the daemon's own
+    /// releases and sightings. The records are the hub's own decisions, for
+    /// `specs/AgentStateTrace.tla`.
+    #[tokio::test]
+    async fn trace_export_agent_state_ingress() {
+        const ID: &str = "trace-ingress";
+        let server = Arc::new(DaemonServer::new());
+        let states = Arc::clone(&server.agent_states);
+        let sessions = server.session_service.clone();
+        let epoch = crate::scoped_contracts::Epoch(server.epoch);
+        let mut lines: Vec<String> = Vec::new();
+        let step = |lines: &mut Vec<String>| {
+            let records = states.take_trace_records(lines.len() as u64 + 1);
+            assert_eq!(records.len(), 1, "one kernel decision per publication");
+            lines.extend(records);
+        };
+
+        assert_eq!(
+            DaemonServer::parse_agent_state_report(&format!(
+                r#"{{"type":"agentState","sessionId":"{ID}","state":"Working","agent":"omo"}}"#
+            )),
+            None,
+            "a state word outside the whitelist is never admitted"
+        );
+        for (word, release) in [("working", true), ("blocked", false), ("idle", false)] {
+            let report = DaemonServer::parse_agent_state_report(&format!(
+                r#"{{"type":"agentState","sessionId":"{ID}","state":"{word}","agent":"omo"}}"#
+            ))
+            .expect("an admitted report");
+            server
+                .ingest_agent_state_report(&states, &sessions, epoch, report, None)
+                .await;
+            step(&mut lines);
+            assert_eq!(
+                states.current(ID).map(|state| state.state),
+                Some(word.to_string())
+            );
+            if release {
+                states.release_foreground(ID);
+                step(&mut lines);
+                states.observe_foreground_agent(ID, Some("omo"), false);
+                step(&mut lines);
+            }
+        }
+        states.release_manual(ID);
+        step(&mut lines);
+
+        let current = states.current(ID).expect("retained state");
+        assert_eq!(
+            current.origin,
+            crate::daemon::protocol::AgentStateOrigin::ManualReset
+        );
+        let dir = std::env::var_os("FERRYX_TRACE_OUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ferryx-t5-traces"));
+        std::fs::create_dir_all(&dir).expect("create trace output dir");
+        let mut content = lines.join("\n");
+        content.push('\n');
+        std::fs::write(dir.join("agent_state.ingress.ndjson"), content).expect("write trace");
+    }
+
     #[test]
     fn agent_state_reports_are_parsed_and_filtered() {
         assert_eq!(
@@ -19993,26 +19952,18 @@ mod tests {
     // Re-explore-4 G2. Each row names a family; dropping an agent from MACHINE_RESUME_AGENTS or
     // from the observer's decision breaks its row.
     #[test]
-    fn machine_identity_probe_runs_for_every_published_family_on_machine_panes_only() {
+    fn machine_identity_probe_runs_for_every_published_family() {
         for agent in crate::terminal::resume_cwd::MACHINE_RESUME_AGENTS {
-            assert!(machine_identity_probe_wanted(agent, true, false), "{agent}");
-            // A local pane's UI probes for itself.
-            assert!(
-                !machine_identity_probe_wanted(agent, false, false),
-                "{agent}"
-            );
+            assert!(machine_identity_probe_wanted(agent, false), "{agent}");
             // An identity already present is never replaced.
-            assert!(!machine_identity_probe_wanted(agent, true, true), "{agent}");
+            assert!(!machine_identity_probe_wanted(agent, true), "{agent}");
         }
         for agent in ["kimi", "copilot", "gjc"] {
-            assert!(machine_identity_probe_wanted(agent, true, false), "{agent}");
+            assert!(machine_identity_probe_wanted(agent, false), "{agent}");
         }
         // Families whose discovery is a cwd guess stay out (C25).
         for agent in ["pi", "antigravity", "opencode", "aider", "unknown"] {
-            assert!(
-                !machine_identity_probe_wanted(agent, true, false),
-                "{agent}"
-            );
+            assert!(!machine_identity_probe_wanted(agent, false), "{agent}");
         }
     }
 
@@ -20161,6 +20112,10 @@ mod tests {
         // Measured: after `claude --resume A` then `/clear`, claude writes session B while its
         // argv still names A. For claude and omp the argv id is dropped, so B is admitted on its
         // own store file instead of being refused as a mismatch.
+        for agent in ["omo", "maho"] {
+            let found = binding_discovery(agent, stale.into(), DiscoverySource::LaunchArgv);
+            assert_eq!(found, None, "{agent}");
+        }
         for agent in ["claude", "omp", "cline", "crush"] {
             let found = binding_discovery(agent, stale.into(), DiscoverySource::LaunchArgv);
             assert_eq!(found, None, "{agent}");
@@ -20577,41 +20532,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_binary_identity_helper_pure_and_injection() {
-        // Injection test: successful exe and mtime
-        let mock_exe = || Ok(PathBuf::from("/opt/ferryx/bin/ferryx"));
-        let mock_mtime = |_path: &Path| Some(1725280000000u64);
-        let (path, mtime) = resolve_binary_identity_with(mock_exe, mock_mtime);
-        assert_eq!(path, Some("/opt/ferryx/bin/ferryx".to_string()));
-        assert_eq!(mtime, Some(1725280000000u64));
-
-        // Injection test: exe failure
-        let mock_exe_err = || {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "not found",
-            ))
-        };
-        let (path_err, mtime_err) = resolve_binary_identity_with(mock_exe_err, mock_mtime);
-        assert_eq!(path_err, None);
-        assert_eq!(mtime_err, None);
-
-        // Injection test: mtime failure
-        let mock_mtime_none = |_path: &Path| None;
-        let (path_no_mtime, mtime_none) = resolve_binary_identity_with(mock_exe, mock_mtime_none);
-        assert_eq!(path_no_mtime, Some("/opt/ferryx/bin/ferryx".to_string()));
-        assert_eq!(mtime_none, None);
-
-        // Live identity test
-        let (live_path, live_mtime) = resolve_binary_identity();
-        assert!(live_path.is_some(), "live binary path should be resolved");
-        assert!(
-            live_mtime.is_some_and(|t| t > 0),
-            "live binary mtime should be non-zero"
-        );
-    }
-
     #[tokio::test]
     async fn test_handle_upgrade_binary_idempotent_when_not_needed() {
         let server = Arc::new(DaemonServer::new());
@@ -20621,86 +20541,6 @@ mod tests {
         assert!(matches!(resp, DaemonResponse::UpgradeNotNeeded));
         #[cfg(not(unix))]
         assert!(matches!(resp, DaemonResponse::UpgradeUnsupported));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_clear_cloexec_and_fd_inheritance_across_exec() {
-        use std::io::Write;
-        use std::os::unix::io::FromRawFd;
-
-        // 1. Create a pipe
-        let mut pipe_fds = [0i32; 2];
-        let ret = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) };
-        assert_eq!(ret, 0);
-        let [read_fd, write_fd] = pipe_fds;
-
-        // 2. Set FD_CLOEXEC explicitly on read_fd (simulating portable-pty behavior)
-        let set_cloexec_ret = unsafe { libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-        assert_eq!(set_cloexec_ret, 0);
-
-        let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
-        assert_ne!(flags & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
-
-        // 3. Clear FD_CLOEXEC using clear_cloexec
-        clear_cloexec(read_fd).expect("clear_cloexec must succeed");
-
-        let flags_cleared = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
-        assert_eq!(
-            flags_cleared & libc::FD_CLOEXEC,
-            0,
-            "FD_CLOEXEC must be cleared"
-        );
-
-        // 4. Write data to write_fd
-        let test_message = b"ferryx-inherited-fd-payload\n";
-        let mut write_file = unsafe { std::fs::File::from_raw_fd(write_fd) };
-        write_file.write_all(test_message).expect("write to pipe");
-        drop(write_file); // Close writer so reader hits EOF
-
-        // 5. Read the inherited read_fd in an exec'd child through /dev/fd/N, which Linux and
-        // macOS both resolve to the child's own descriptor N. No shell fd syntax is involved:
-        // dash (Ubuntu's sh) only parses single-digit fds in `<&N`, and under a parallel test
-        // run the pipe is routinely allocated at fd 10 or above. One line, not EOF: a child
-        // another test forks meanwhile may hold an inherited copy of the write end open.
-        let read_inherited = |fd: i32| {
-            std::process::Command::new("head")
-                .args(["-n", "1"])
-                .arg(format!("/dev/fd/{fd}"))
-                .output()
-                .expect("spawn helper process")
-        };
-        let output = read_inherited(read_fd);
-
-        unsafe {
-            libc::close(read_fd);
-        }
-
-        assert!(output.status.success(), "{output:?}");
-        let stdout_str = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(stdout_str.trim(), "ferryx-inherited-fd-payload");
-
-        // 6. Control: the same probe must not see a descriptor that keeps FD_CLOEXEC, so the
-        // success above is owed to clear_cloexec and not to the probe.
-        let mut control_fds = [0i32; 2];
-        let ret = unsafe { libc::pipe(control_fds.as_mut_ptr()) };
-        assert_eq!(ret, 0);
-        let [control_read, control_write] = control_fds;
-        let set_cloexec_ret = unsafe { libc::fcntl(control_read, libc::F_SETFD, libc::FD_CLOEXEC) };
-        assert_eq!(set_cloexec_ret, 0);
-        let mut control_file = unsafe { std::fs::File::from_raw_fd(control_write) };
-        control_file
-            .write_all(b"ferryx-cloexec-control-payload\n")
-            .expect("write to control pipe");
-        drop(control_file);
-        let control = read_inherited(control_read);
-        unsafe {
-            libc::close(control_read);
-        }
-        assert!(
-            !String::from_utf8_lossy(&control.stdout).contains("ferryx-cloexec-control-payload"),
-            "a close-on-exec descriptor must not survive exec: {control:?}"
-        );
     }
 
     #[tokio::test]
@@ -21348,8 +21188,9 @@ mod tests {
     #[tokio::test]
     async fn attach_stream_carries_the_daemons_screen_readings() {
         use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
-        const APPROVAL_SCREEN: &str =
-            include_str!("../remote/reference_chat/fixtures/claude/prompt/approval-command.screen");
+        const APPROVAL_SCREEN: &str = include_str!(
+            "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
+        );
         let (directory, script) = crate::ipc::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("fake-agent");

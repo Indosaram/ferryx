@@ -896,6 +896,7 @@ mod spawn_owner_tests {
                     machine_id: "rec-a".into(),
                     fence,
                     deadline_unix_ms: 1_800_000_105_000,
+                    supervisor_id: "default".into(),
                 },
             )
         }
@@ -1063,6 +1064,7 @@ mod spawn_owner_tests {
             machine_id: "rec-a".into(),
             fence: 7,
             deadline_unix_ms: 1_800_000_105_000,
+            supervisor_id: "default".into(),
         };
         let write = |state: HandoverState, rollback_reason: Option<&str>| {
             let mut record =

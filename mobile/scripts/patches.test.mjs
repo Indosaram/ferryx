@@ -7,9 +7,9 @@ import {
   AGP_VERSION, BIOMETRIC_BRIDGE_PROGUARD, BIOMETRIC_BRIDGE_TARGET, BIOMETRIC_BRIDGE_TEMPLATE, BIOMETRIC_DEPENDENCY, GRADLE_VERSION, MAIN_ACTIVITY,
   NDK_VERSION, NETWORK_SECURITY_ATTRIBUTE, NETWORK_SECURITY_DEBUG_TARGET, NETWORK_SECURITY_TARGET, NETWORK_SECURITY_TEMPLATE,
   NOTIFICATION_TAP_BRIDGE_PROGUARD, NOTIFICATION_TAP_BRIDGE_TARGET, NOTIFICATION_TAP_BRIDGE_TEMPLATE, TRANSCRIPT_EXPORT_BRIDGE_PROGUARD,
-  TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, installBiometricBridge,
+  TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, FCM_EXTENSION_FILE, installAndroidExtensions, installBiometricBridge,
   installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchGradleWrapper,
-  patchManifestNetworkSecurity,
+  patchManifestExtensions, patchManifestNetworkSecurity,
   patchTheme,
 } from "./android-patches.mjs";
 import {
@@ -257,6 +257,28 @@ describe("android patches", () => {
     expect(once).toContain(`<application\n        ${NETWORK_SECURITY_ATTRIBUTE}\n        android:icon=`);
     expect(patchManifestNetworkSecurity(once)).toBe(once);
     expect(() => patchManifestNetworkSecurity("<manifest></manifest>")).toThrow(/application element/);
+  });
+
+  test("the FCM service and its manifest entries ship only with google-services.json", () => {
+    const mobileRoot = fileURLToPath(new URL("..", import.meta.url));
+    const manifest = `<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <application>\n    </application>\n</manifest>\n`;
+    for (const fcm of [false, true]) {
+      const genRoot = mkdtempSync(path.join(tmpdir(), "ferryx-android-gen-"));
+      try {
+        const installed = installAndroidExtensions(mobileRoot, genRoot, { fcm });
+        expect(installed.includes(path.join(genRoot, FCM_EXTENSION_FILE.target))).toBe(fcm);
+        expect(installed).toContain(path.join(genRoot, "app/src/main/java/com/ferryx/mobile/ShareReceiveActivity.kt"));
+        const sources = installed.map(file => readFileSync(file, "utf8")).join("\n");
+        expect(sources.includes("com.google.firebase")).toBe(fcm);
+        const out = patchManifestExtensions(manifest, { fcm });
+        expect(out.includes("firebase")).toBe(fcm);
+        expect(out.includes('android:name=".FerryxMessagingService"')).toBe(fcm);
+        expect(out).toContain('android:name=".ShareReceiveActivity"');
+        expect(patchManifestExtensions(out, { fcm })).toBe(out);
+      } finally {
+        rmSync(genRoot, { recursive: true, force: true });
+      }
+    }
   });
 });
 

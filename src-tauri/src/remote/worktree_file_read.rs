@@ -11,10 +11,12 @@ use super::server::{machine_error, Refusal};
 use crate::ipc::file_preview_text::{count_lines, decode_text, limits};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_PATH_CHARS: usize = 4096;
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// `POST /api/v1/workspace/worktree-file-read` body: exactly one of `sessionId` and
 /// `worktreeId` names the root; `path` is relative to it, or absolute inside it.
@@ -47,7 +49,7 @@ impl WorktreeFileReadRequest {
         }
         match (present(&self.session_id), present(&self.worktree_id)) {
             (Some(session), None) => Ok(ReadRoot::Session(session.to_string())),
-            (None, Some(worktree)) => match worktree.rsplit_once('/') {
+            (None, Some(worktree)) => match worktree.split_once('/') {
                 Some((workspace_id, slug)) if !workspace_id.is_empty() && !slug.is_empty() => {
                     Ok(ReadRoot::Worktree {
                         workspace_id: workspace_id.to_string(),
@@ -132,7 +134,9 @@ impl From<WorktreeFileReadError> for Refusal {
 
 fn io_error(error: std::io::Error) -> WorktreeFileReadError {
     match error.kind() {
-        std::io::ErrorKind::NotFound => WorktreeFileReadError::NotFound,
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            WorktreeFileReadError::NotFound
+        }
         std::io::ErrorKind::PermissionDenied => WorktreeFileReadError::Denied,
         _ => WorktreeFileReadError::Unavailable,
     }
@@ -156,8 +160,18 @@ fn lexical(path: &Path) -> PathBuf {
 
 fn language_of(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?;
-    if name.eq_ignore_ascii_case("dockerfile") {
+    let lower = name.to_ascii_lowercase();
+    if lower == "dockerfile" || lower.starts_with("dockerfile.") {
         return Some("dockerfile".into());
+    }
+    if matches!(
+        lower.as_str(),
+        ".bashrc" | ".bash_profile" | ".zshrc" | ".zprofile" | ".profile"
+    ) {
+        return Some("bash".into());
+    }
+    if matches!(lower.as_str(), "makefile" | "gnumakefile") {
+        return Some("makefile".into());
     }
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -252,14 +266,32 @@ pub fn opened_path(_file: &std::fs::File) -> Option<PathBuf> {
 }
 
 /// `\\?\C:\x` -> `C:\x` and `\\?\UNC\host\share` -> `\\host\share`, so a final path and a
-/// canonicalized root compare component by component whichever spelling each one uses.
-#[cfg(windows)]
-fn without_verbatim_prefix(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
+/// canonicalized root compare component by component whichever spelling each one uses, and
+/// Windows `Path::components()` still splits `/` and `..` instead of treating them literally
+/// under a verbatim prefix. Strips repeated `\\?\` prefixes iteratively and never slices inside
+/// a multi-byte UTF-8 character.
+#[cfg(any(windows, test))]
+pub(crate) fn without_verbatim_prefix(path: &Path) -> PathBuf {
+    let owned = path.to_string_lossy();
+    let mut s = owned.as_ref();
+    while let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            let tail = &rest[4..];
+            // Only rewrite a real UNC `host\share`; never synthesize a verbatim (`\\?\`),
+            // device (`\\.\`), or empty (`\\`) prefix out of `\\?\UNC\?...` / `\\?\UNC\....`.
+            if !tail.is_empty() && !matches!(tail.as_bytes()[0], b'?' | b'.' | b'\\' | b'/') {
+                return PathBuf::from(format!(r"\\{tail}"));
+            }
+            break;
+        }
+        s = rest;
+    }
+    if s.len() != owned.len() {
+        PathBuf::from(s)
     } else {
         path.to_path_buf()
     }
@@ -275,6 +307,76 @@ fn comparable(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Component-wise containment check, stripping Windows verbatim prefixes and comparing
+/// components case-insensitively on Windows while keeping exact component equality on Unix.
+pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let path = comparable(path);
+        let base = comparable(base);
+        let mut path_components = path.components();
+        for base_component in base.components() {
+            let Some(path_component) = path_components.next() else {
+                return false;
+            };
+            if !path_component
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&base_component.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
+    }
+}
+
+/// Whether a failed relative read against the session root may legitimately succeed when
+/// anchored at the shell's live working directory inside that root.
+///
+/// Only pure relative paths (no root dir or Windows drive prefix) qualify, and an
+/// `OutsideWorktree` failure only qualifies when the input contains `..` (so `../a.rs`
+/// from a subdirectory can resolve inside the root, whereas an escaping symlink like
+/// `passwd` keeps its `403 FILE_OUTSIDE_WORKTREE` refusal instead of turning into `404`).
+pub(crate) fn can_retry_from_live_cwd(input: &str, err: WorktreeFileReadError) -> bool {
+    let path = comparable(Path::new(input));
+    let mut has_parent = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => return false,
+            Component::ParentDir => has_parent = true,
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    match err {
+        WorktreeFileReadError::NotFound => true,
+        WorktreeFileReadError::OutsideWorktree => has_parent,
+        _ => false,
+    }
+}
+
+/// Root-relative `/`-separated path for a canonical file already proven inside `canonical_root`.
+fn relative_slash_path(canonical: &Path, canonical_root: &Path) -> Option<String> {
+    if !path_starts_with(canonical, canonical_root) {
+        return None;
+    }
+    let canonical = comparable(canonical);
+    let canonical_root = comparable(canonical_root);
+    let root_len = canonical_root.components().count();
+    Some(
+        canonical
+            .components()
+            .skip(root_len)
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
 /// The post-open half of the jail: the descriptor actually opened must sit under the canonical
 /// root. An unknown path is refused.
 pub fn ensure_opened_inside(
@@ -282,9 +384,201 @@ pub fn ensure_opened_inside(
     canonical_root: &Path,
 ) -> Result<(), WorktreeFileReadError> {
     match opened {
-        Some(opened) if comparable(opened).starts_with(comparable(canonical_root)) => Ok(()),
+        Some(opened) if path_starts_with(opened, canonical_root) => Ok(()),
         _ => Err(WorktreeFileReadError::OutsideWorktree),
     }
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    path_starts_with(a, b) && path_starts_with(b, a)
+}
+
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+enum ResolveStep {
+    Parent,
+    Normal(std::ffi::OsString),
+}
+
+/// Resolves `candidate` under `matched_root` step by step using bounded-hop symlink expansion
+/// (`VecDeque`), without ever following a symlink or reparse point outside `canonical_root`.
+/// This eliminates existence and permission oracles for external paths across single-hop,
+/// multi-hop, dangling, and `<symlink>/..` chains.
+fn resolve_inside_root(
+    candidate: &Path,
+    matched_root: &Path,
+    canonical_root: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, WorktreeFileReadError> {
+    let candidate = comparable(candidate);
+    let matched_root = comparable(matched_root);
+    let root_len = matched_root.components().count();
+    let mut pending: VecDeque<ResolveStep> = VecDeque::new();
+    for component in candidate.components().skip(root_len) {
+        let Component::Normal(segment) = component else {
+            return Err(WorktreeFileReadError::OutsideWorktree);
+        };
+        pending.push_back(ResolveStep::Normal(segment.to_os_string()));
+    }
+
+    let mut rel_segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(step) = pending.pop_front() {
+        let segment = match step {
+            ResolveStep::Parent => {
+                if rel_segments.pop().is_none() {
+                    return Err(WorktreeFileReadError::OutsideWorktree);
+                }
+                continue;
+            }
+            ResolveStep::Normal(seg) => seg,
+        };
+        let mut next = canonical_root.to_path_buf();
+        for part in &rel_segments {
+            next.push(part);
+        }
+        next.push(&segment);
+        let meta = std::fs::symlink_metadata(&next).map_err(io_error)?;
+        if is_link_or_reparse(&meta) {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(WorktreeFileReadError::OutsideWorktree);
+            }
+            match std::fs::read_link(&next) {
+                Ok(raw_target) => {
+                    let target = comparable(&raw_target);
+                    let mut prepend = Vec::new();
+                    if target.is_absolute() {
+                        let Some(target_root) = allowed_roots
+                            .iter()
+                            .find(|allowed| path_starts_with(&target, allowed))
+                        else {
+                            return Err(WorktreeFileReadError::OutsideWorktree);
+                        };
+                        let target_root = comparable(target_root);
+                        let target_root_len = target_root.components().count();
+                        rel_segments.clear();
+                        for comp in target.components().skip(target_root_len) {
+                            match comp {
+                                Component::CurDir => {}
+                                Component::ParentDir => prepend.push(ResolveStep::Parent),
+                                Component::Normal(seg) => {
+                                    prepend.push(ResolveStep::Normal(seg.to_os_string()))
+                                }
+                                _ => return Err(WorktreeFileReadError::OutsideWorktree),
+                            }
+                        }
+                    } else {
+                        for comp in target.components() {
+                            match comp {
+                                Component::CurDir => {}
+                                Component::ParentDir => prepend.push(ResolveStep::Parent),
+                                Component::Normal(seg) => {
+                                    prepend.push(ResolveStep::Normal(seg.to_os_string()))
+                                }
+                                // A relative target carrying a root dir or Windows drive prefix
+                                // (e.g. `\foo` or `C:foo`) cannot stay inside the jail.
+                                _ => return Err(WorktreeFileReadError::OutsideWorktree),
+                            }
+                        }
+                    }
+                    for item in prepend.into_iter().rev() {
+                        pending.push_front(item);
+                    }
+                }
+                Err(_) => {
+                    // On Windows, non-symlink cloud reparse points (e.g. OneDrive placeholders)
+                    // fail `read_link`; allow them only if they are not symlinks and resolve
+                    // canonically inside `canonical_root`. Otherwise fail closed.
+                    if meta.file_type().is_symlink() {
+                        return Err(WorktreeFileReadError::OutsideWorktree);
+                    }
+                    let resolved = std::fs::canonicalize(next)
+                        .map_err(|_| WorktreeFileReadError::OutsideWorktree)?;
+                    if !path_starts_with(&resolved, canonical_root) {
+                        return Err(WorktreeFileReadError::OutsideWorktree);
+                    }
+                    let resolved_cmp = comparable(&resolved);
+                    let canon_cmp = comparable(canonical_root);
+                    let base_len = canon_cmp.components().count();
+                    rel_segments.clear();
+                    for comp in resolved_cmp.components().skip(base_len) {
+                        let Component::Normal(seg) = comp else {
+                            return Err(WorktreeFileReadError::OutsideWorktree);
+                        };
+                        rel_segments.push(seg.to_os_string());
+                    }
+                }
+            }
+        } else {
+            rel_segments.push(segment);
+        }
+    }
+
+    let mut final_path = canonical_root.to_path_buf();
+    for part in &rel_segments {
+        final_path.push(part);
+    }
+    let canonical = std::fs::canonicalize(final_path).map_err(io_error)?;
+    if !path_starts_with(&canonical, canonical_root) {
+        return Err(WorktreeFileReadError::OutsideWorktree);
+    }
+    Ok(canonical)
+}
+
+/// Known uncanonicalized spellings of `canonical_root` that may appear in absolute paths printed
+/// by a shell or agent (e.g. a symlinked workspace root or macOS `/var` / `/tmp` -> `/private/*`).
+/// Every alias must be absolute and its lexically normalized spelling must itself canonicalize to
+/// `canonical_root` before admission.
+fn verified_root_aliases(
+    root: &Path,
+    canonical_root: &Path,
+    extra_aliases: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut allowed = vec![lexical(&comparable(canonical_root))];
+    let mut maybe_add = |candidate: &Path| {
+        let lex = lexical(&comparable(candidate));
+        if !lex.is_absolute() || allowed.iter().any(|existing| paths_equal(existing, &lex)) {
+            return;
+        }
+        if std::fs::canonicalize(&lex)
+            .ok()
+            .is_some_and(|resolved| paths_equal(&resolved, canonical_root))
+        {
+            allowed.push(lex);
+        }
+    };
+    maybe_add(root);
+    for alias in extra_aliases {
+        maybe_add(alias);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for (private_prefix, public_prefix) in [
+            ("/private/var", "/var"),
+            ("/private/tmp", "/tmp"),
+            ("/private/etc", "/etc"),
+        ] {
+            if let Ok(rest) = canonical_root.strip_prefix(private_prefix) {
+                let public = Path::new(public_prefix).join(rest);
+                maybe_add(&public);
+            }
+        }
+    }
+    allowed
 }
 
 /// Reads `input` under `root`. Blocking: call only on a blocking worker.
@@ -293,28 +587,78 @@ pub fn read_in_root(
     input: &str,
     line: Option<u32>,
 ) -> Result<WorktreeFileRead, WorktreeFileReadError> {
+    read_in_root_with_options(root, &[], None, input, line)
+}
+
+/// Reads `input` under `root`, accepting verified uncanonicalized `root_aliases` for absolute
+/// inputs and an optional `relative_base` (must itself canonicalize inside `root`) for relative
+/// inputs such as a shell's live working directory. The returned `rel_path` and jail are always
+/// anchored at `root`. Blocking: call only on a blocking worker.
+pub fn read_in_root_with_options(
+    root: &Path,
+    root_aliases: &[PathBuf],
+    relative_base: Option<&Path>,
+    input: &str,
+    line: Option<u32>,
+) -> Result<WorktreeFileRead, WorktreeFileReadError> {
     if input.is_empty() || input.len() > MAX_PATH_CHARS || input.chars().any(char::is_control) {
         return Err(WorktreeFileReadError::InvalidRequest);
     }
     let canonical_root =
         std::fs::canonicalize(root).map_err(|_| WorktreeFileReadError::WorktreeNotFound)?;
-    let lexical_root = lexical(root);
-    let requested = Path::new(input);
-    let candidate = lexical(&if requested.is_absolute() {
-        requested.to_path_buf()
+    let allowed_roots = verified_root_aliases(root, &canonical_root, root_aliases);
+    let requested = comparable(Path::new(input));
+    let candidate = if requested.is_absolute() {
+        lexical(&requested)
     } else {
-        lexical_root.join(requested)
-    });
+        let anchor = match relative_base {
+            Some(base) => {
+                let canonical_base =
+                    std::fs::canonicalize(base).map_err(|_| WorktreeFileReadError::NotFound)?;
+                if !path_starts_with(&canonical_base, &canonical_root) {
+                    return Err(WorktreeFileReadError::OutsideWorktree);
+                }
+                lexical(&comparable(&canonical_base))
+            }
+            None => lexical(&comparable(&canonical_root)),
+        };
+        lexical(&anchor.join(requested))
+    };
     // Refused before any filesystem access, so a path outside the root learns nothing about
-    // what exists there. An absolute path may spell the root either way (e.g. macOS `/var`
-    // and `/private/var`).
-    if !(candidate.starts_with(&lexical_root) || candidate.starts_with(&canonical_root)) {
-        return Err(WorktreeFileReadError::OutsideWorktree);
-    }
-    let canonical = std::fs::canonicalize(&candidate).map_err(io_error)?;
-    if !canonical.starts_with(&canonical_root) {
-        return Err(WorktreeFileReadError::OutsideWorktree);
-    }
+    // what exists there. An absolute path may spell the root through any verified alias (e.g.
+    // macOS `/var` and `/private/var`, or a symlinked workspace root).
+    let matched_root: PathBuf = match allowed_roots
+        .iter()
+        .find(|allowed| path_starts_with(&candidate, allowed))
+    {
+        Some(allowed) => allowed.clone(),
+        None => {
+            #[cfg(windows)]
+            {
+                // On Windows an absolute path can spell the same root with an 8.3 short name
+                // (e.g. `RUNNER~1` vs `runneradmin`). Find the ancestor spelling that itself
+                // canonicalizes to `canonical_root`, and map any failure to `OutsideWorktree`
+                // so callers learn nothing about paths outside.
+                let short_root = if candidate.is_absolute() {
+                    candidate.ancestors().find(|ancestor| {
+                        std::fs::canonicalize(ancestor)
+                            .ok()
+                            .is_some_and(|resolved| paths_equal(&resolved, &canonical_root))
+                    })
+                } else {
+                    None
+                };
+                match short_root {
+                    Some(root_alias) => root_alias.to_path_buf(),
+                    None => return Err(WorktreeFileReadError::OutsideWorktree),
+                }
+            }
+            #[cfg(not(windows))]
+            return Err(WorktreeFileReadError::OutsideWorktree);
+        }
+    };
+    let canonical =
+        resolve_inside_root(&candidate, &matched_root, &canonical_root, &allowed_roots)?;
     if !std::fs::metadata(&canonical).map_err(io_error)?.is_file() {
         return Err(WorktreeFileReadError::NotFound);
     }
@@ -341,18 +685,17 @@ pub fn read_in_root(
     if lines > limits::MAX_RENDERED_LINES {
         return Err(WorktreeFileReadError::TooLarge);
     }
-    let rel_path = canonical
-        .strip_prefix(&canonical_root)
-        .map_err(|_| WorktreeFileReadError::OutsideWorktree)?
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
+    let rel_path = relative_slash_path(&canonical, &canonical_root)
+        .ok_or(WorktreeFileReadError::OutsideWorktree)?;
     Ok(WorktreeFileRead {
         language: language_of(&canonical),
         rel_path,
         text,
         truncated: false,
-        line: line.map(|line| line.clamp(1, lines.max(1) as u32)),
+        line: if lines == 0 {
+            None
+        } else {
+            line.map(|line| line.clamp(1, lines as u32))
+        },
     })
 }

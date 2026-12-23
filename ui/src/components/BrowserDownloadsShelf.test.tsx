@@ -161,13 +161,21 @@ describe("BrowserDownloadsShelf lifecycle and events", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText("DOWNLOAD_ALREADY_FINISHED")).toBeDefined();
+      expect(screen.getByText("That download has already finished.")).toBeDefined();
+      expect(screen.queryByText("DOWNLOAD_ALREADY_FINISHED")).toBeNull();
       expect(screen.queryByText("Download has finished already")).toBeNull();
-      expect(screen.queryByText("Cancel failed")).toBeNull();
+    });
+
+    tauriCoreMocks.invoke.mockResolvedValue(true);
+    await act(async () => {
+      fireEvent.click(cancelButton);
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("That download has already finished.")).toBeNull();
     });
   });
 
-  it("surfaces structured error code when listener registration fails", async () => {
+  it("surfaces plain-words error text when listener registration fails", async () => {
     browserTauriMocks.onBrowserDownloadUpdated.mockRejectedValueOnce({
       code: "EVENT_LISTEN_FAILED",
       message: "Tauri event listen rejected",
@@ -177,8 +185,25 @@ describe("BrowserDownloadsShelf lifecycle and events", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("downloads-load-error")).toBeDefined();
-      expect(screen.getByText("EVENT_LISTEN_FAILED")).toBeDefined();
+      expect(screen.getByTestId("downloads-load-error")).toHaveTextContent("Live updates couldn't start.");
+      expect(screen.queryByText("EVENT_LISTEN_FAILED")).toBeNull();
     });
+  });
+
+  it("keeps the list that loads after live updates failed to start, and the failure with it", async () => {
+    let resolveList!: (records: DownloadRecord[]) => void;
+    tauriCoreMocks.invoke.mockImplementation((cmd: string) =>
+      cmd === "cmd_browser_download_list"
+        ? new Promise<DownloadRecord[]>((resolve) => { resolveList = resolve; })
+        : Promise.resolve(undefined));
+    browserTauriMocks.onBrowserDownloadUpdated.mockRejectedValueOnce({ code: "EVENT_LISTEN_FAILED", message: "rejected" });
+
+    render(<BrowserDownloadsShelf browserId="b-1" />);
+    expect(await screen.findByTestId("downloads-load-error")).toHaveTextContent("Live updates couldn't start.");
+
+    await act(async () => resolveList([engineRecord({})]));
+    expect(screen.getByTestId("download-row-wv-1")).toBeDefined();
+    expect(screen.getByTestId("downloads-load-error")).toHaveTextContent("Live updates couldn't start.");
   });
 
   const engineRecord = (overrides: Partial<DownloadRecord>): DownloadRecord => ({
@@ -271,7 +296,22 @@ describe("BrowserDownloadsShelf lifecycle and events", () => {
     await act(async () => {
       fireEvent.click(within(row).getByRole("button", { name: "Reveal in folder" }));
     });
-    expect(await within(row).findByText("PATH_NOT_FOUND")).toBeDefined();
+    expect(await within(row).findByText("That file could not be found.")).toBeDefined();
+    expect(within(row).queryByText("PATH_NOT_FOUND")).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { name: "Dismiss error for file.bin" }));
+    expect(within(row).queryByText("That file could not be found.")).toBeNull();
+  });
+
+  it("surfaces download list load failures with readable text and a Dismiss button", async () => {
+    tauriCoreMocks.invoke.mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "disk" });
+    render(<BrowserDownloadsShelf browserId="b-1" />);
+
+    const alert = await screen.findByTestId("downloads-load-error");
+    expect(alert).toHaveTextContent("An internal browser error occurred.");
+    expect(alert).not.toHaveTextContent("INTERNAL_ERROR");
+
+    fireEvent.click(within(alert).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByTestId("downloads-load-error")).toBeNull();
   });
 
   it("keeps a newer download event over an older list response and drops out-of-order list reads", async () => {

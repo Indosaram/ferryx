@@ -8,9 +8,11 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { NativeMenuEntry } from "./nativeMenu";
 
 export const BROWSER_OSR_CURSOR_EVENT = "browser_osr_cursor";
 export const BROWSER_OSR_CARET_EVENT = "browser_osr_caret";
+export const BROWSER_OSR_CONTEXT_MENU_EVENT = "browser_osr_context_menu";
 
 /** CEF event flags (`cef_event_flags_t`), as the host passes them on. */
 export const OSR_MODIFIERS = {
@@ -36,7 +38,8 @@ export type OffscreenInput =
   | { kind: "ime"; action: "set"; text: string; start: number; end: number }
   | { kind: "ime"; action: "commit"; text: string }
   | { kind: "ime"; action: "finish" | "cancel" }
-  | { kind: "focus"; focused: boolean };
+  | { kind: "focus"; focused: boolean }
+  | { kind: "contextMenuSelect"; requestId: number; commandId: number | null };
 
 let offscreenSession: Promise<boolean> | null = null;
 
@@ -63,6 +66,20 @@ export type OffscreenCaret = { browserId: string; x: number; y: number; width: n
 
 export function onOffscreenCaret(listener: (payload: OffscreenCaret) => void): Promise<UnlistenFn> {
   return listen<OffscreenCaret>(BROWSER_OSR_CARET_EVENT, (event) => listener(event.payload));
+}
+
+export type OffscreenContextMenuPayload = {
+  browserId: string;
+  requestId: number;
+  x: number;
+  y: number;
+  items: NativeMenuEntry[];
+};
+
+export function onOffscreenContextMenu(
+  listener: (payload: OffscreenContextMenuPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<OffscreenContextMenuPayload>(BROWSER_OSR_CONTEXT_MENU_EVENT, (event) => listener(event.payload));
 }
 
 type ModifierSource = Pick<KeyboardEvent, "shiftKey" | "ctrlKey" | "altKey" | "metaKey"> & {

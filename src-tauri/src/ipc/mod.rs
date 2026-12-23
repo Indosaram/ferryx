@@ -66,6 +66,8 @@ pub mod mail;
 #[cfg(feature = "desktop")]
 pub mod mail_window;
 #[cfg(feature = "desktop")]
+pub mod mcp;
+#[cfg(feature = "desktop")]
 pub mod native_menu;
 #[cfg(feature = "native-terminal")]
 pub mod native_terminal;
@@ -75,6 +77,8 @@ pub mod native_terminal_disabled;
 pub mod native_terminal_hyperlink;
 #[cfg(feature = "desktop")]
 pub mod notifications;
+#[cfg(feature = "desktop")]
+pub mod paired_browser;
 pub mod paired_host;
 #[cfg(test)]
 pub mod pane_liveness_contract;
@@ -115,8 +119,6 @@ pub mod remote_file;
 pub mod session;
 pub mod ssh;
 pub mod ssh_tunnel;
-#[cfg(feature = "desktop")]
-pub mod structured_chat;
 pub mod summary;
 #[cfg(feature = "desktop")]
 pub mod supervisor;
@@ -145,15 +147,7 @@ pub mod worktree_disk;
 #[cfg(all(test, feature = "desktop"))]
 mod worktree_disk_tests;
 
-pub(crate) async fn run_blocking<T, F>(operation: F) -> Result<T, error::IpcError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, error::IpcError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(|error| error::IpcError::internal(format!("blocking task failed: {error}")))?
-}
+pub(crate) use ferryx_foundation::blocking::run_blocking;
 
 #[cfg(test)]
 mod blocking_contract_tests;
@@ -188,6 +182,8 @@ pub use native_terminal_disabled::*;
 pub use native_terminal_hyperlink::*;
 #[cfg(feature = "desktop")]
 pub use notifications::*;
+#[cfg(feature = "desktop")]
+pub use paired_browser::*;
 #[cfg(feature = "desktop")]
 pub use permissions::*;
 #[cfg(feature = "desktop")]

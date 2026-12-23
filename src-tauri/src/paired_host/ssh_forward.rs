@@ -234,6 +234,62 @@ pub fn normalize_machine_token(raw: &str) -> String {
     trimmed
 }
 
+fn canonical_machine_slug(raw: &str) -> String {
+    let token = normalize_machine_token(raw);
+    let mut slug = String::with_capacity(token.len());
+    let mut prev_dash = false;
+    for ch in token.chars() {
+        if matches!(ch, '\'' | '\u{2019}') {
+            continue;
+        }
+        if ch.is_whitespace() || matches!(ch, '_' | '-') {
+            if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+        } else {
+            slug.push(ch);
+            prev_dash = false;
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+/// True when two machine display names/hostnames refer to the same host, tolerating spaces vs
+/// hyphens, apostrophes, and possessive leading owner tokens (`Indo MacBook Air` vs
+/// `indos-macbook-air.taila0cef2.ts.net`).
+pub fn machine_names_match(left: &str, right: &str) -> bool {
+    let l_tok = normalize_machine_token(left);
+    let r_tok = normalize_machine_token(right);
+    if l_tok.is_empty() || r_tok.is_empty() {
+        return false;
+    }
+    if l_tok == r_tok {
+        return true;
+    }
+    let l_slug = canonical_machine_slug(left);
+    let r_slug = canonical_machine_slug(right);
+    if l_slug.is_empty() || r_slug.is_empty() {
+        return false;
+    }
+    if l_slug == r_slug {
+        return true;
+    }
+    if let (Some((l_head, l_rest)), Some((r_head, r_rest))) =
+        (l_slug.split_once('-'), r_slug.split_once('-'))
+    {
+        if l_rest == r_rest
+            && !l_head.is_empty()
+            && !r_head.is_empty()
+            && (l_head.strip_suffix('s') == Some(r_head)
+                || r_head.strip_suffix('s') == Some(l_head))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn origin_host_and_port(origin: &str) -> Option<(String, Option<u16>)> {
     let url = reqwest::Url::parse(origin).ok()?;
     let host = url
@@ -300,14 +356,13 @@ pub fn match_ssh_hosts(
         }
     }
 
-    let wanted = normalize_machine_token(display_label);
-    if !wanted.is_empty() {
+    if !normalize_machine_token(display_label).is_empty() {
         let mut matched_ips = HashSet::new();
         let mut direct_label_matches = Vec::new();
         for host in &enabled {
-            let label_norm = normalize_machine_token(&host.label);
-            let host_norm = normalize_machine_token(&host.hostname);
-            if label_norm == wanted || host_norm == wanted {
+            if machine_names_match(display_label, &host.label)
+                || machine_names_match(display_label, &host.hostname)
+            {
                 matched_ips.insert(host.hostname.trim().to_ascii_lowercase());
                 direct_label_matches.push(*host);
             }

@@ -39,8 +39,77 @@ pub(crate) const SUPERVISOR_CHAT_PEER_CAPABILITY: &str = "supervisorChatPeerV1";
 /// (`POST supervisor/peer/memory-sync`, end-to-end only; `remote/supervisor_memory_peer_api.rs`).
 pub(crate) const SUPERVISOR_MEMORY_SYNC_CAPABILITY: &str = "supervisorMemorySyncV1";
 
+#[path = "supervisor_bots_api.rs"]
+pub(crate) mod bots;
+
+/// Capability of a machine whose memory exchange also carries the memory of its agent harnesses
+/// (`agentMemory` in the same rounds). Which harnesses it supports is in each round, not here.
+pub(crate) const SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY: &str = "supervisorAgentMemorySyncV1";
+
 #[path = "supervisor_peer_api.rs"]
 pub(crate) mod peer;
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SupervisorBotQuery {
+    #[serde(default)]
+    pub(crate) supervisor_id: Option<String>,
+}
+
+pub(crate) fn extract_supervisor_id_opt(
+    value: &mut serde_json::Value,
+) -> Result<Option<String>, ()> {
+    let Some(obj) = value.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(raw) = obj.remove("supervisorId") else {
+        return Ok(None);
+    };
+    match raw {
+        // An explicit null is not "absent": it is refused like any other non-string.
+        serde_json::Value::String(id) => Ok(Some(id)),
+        _ => Err(()),
+    }
+}
+
+/// The one bot a request names through its query and body; two different ids are refused.
+pub(crate) fn merge_bot_ids(
+    query: Option<String>,
+    body: Option<String>,
+) -> Result<Option<String>, Response> {
+    match (query, body) {
+        (Some(query), Some(body)) if query != body => Err(reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId in the query and the body differ",
+        )),
+        (query, body) => Ok(query.or(body)),
+    }
+}
+
+pub(crate) async fn require_hosted_bot_http(
+    state: &RemoteGatewayState,
+    supervisor_id: Option<&str>,
+    absent: crate::hub_runtime::AbsentBot,
+) -> Result<(), Response> {
+    crate::hub_runtime::require_hosted_bot_async(Some(state), supervisor_id, absent)
+        .await
+        .map(|_| ())
+        .map_err(|failure| service_refusal(&failure))
+}
+
+fn supervisor_id_from_bytes(body: &axum::body::Bytes) -> Result<Option<String>, Response> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| reference_chat_error(ScopeErrorCode::InvalidRequest, "invalid JSON body"))?;
+    extract_supervisor_id_opt(&mut value).map_err(|()| {
+        reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        )
+    })
+}
 
 /// `POST /api/v1/supervisor/observe`: a standby's observation of its own panes (keystrokes,
 /// relayed input, worker report), applied here as if local with `host_id` the paired host key
@@ -52,6 +121,7 @@ pub(crate) mod peer;
 pub(crate) async fn http_observe(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<SupervisorBotQuery>,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await
@@ -59,19 +129,41 @@ pub(crate) async fn http_observe(
         Ok(device) => device,
         Err(response) => return *response,
     };
-    let Ok(Json(observation)) = body else {
+    let Ok(Json(mut observation)) = body else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be one observation",
         );
     };
+    let Ok(body_bot) = extract_supervisor_id_opt(&mut observation) else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        );
+    };
+    let supervisor_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Default,
+    )
+    .await
+    {
+        return response;
+    }
     let hosts = crate::supervisor_move::paired_host_views().await;
     let sender = device
         .account_machine_id
         .as_deref()
         .or(device.installation_id.as_deref());
     match crate::hub_runtime::apply_observation(sender, &hosts, observation).await {
-        Ok(value) => no_store(value),
+        Ok(value) => {
+            crate::hub_runtime::mark_changed(&value);
+            no_store(value)
+        }
         Err(failure) => service_refusal(&failure),
     }
 }
@@ -82,6 +174,11 @@ pub(crate) struct LaneLifecycleBody {
     operation: String,
     #[serde(default)]
     body: serde_json::Value,
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/supervisor/lane-lifecycle`: a standby machine forwards desktop lane-lifecycle
@@ -92,6 +189,7 @@ pub(crate) struct LaneLifecycleBody {
 pub(crate) async fn http_lane_lifecycle(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<SupervisorBotQuery>,
     body: Result<Json<LaneLifecycleBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(response) =
@@ -99,12 +197,36 @@ pub(crate) async fn http_lane_lifecycle(
     {
         return *response;
     }
-    let Ok(Json(request)) = body else {
+    let Ok(Json(mut request)) = body else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be a lane lifecycle request",
         );
     };
+    let body_bot = match extract_supervisor_id_opt(&mut request.body) {
+        Ok(bot) => bot,
+        Err(()) => {
+            return reference_chat_error(
+                ScopeErrorCode::InvalidRequest,
+                "supervisorId must be a string",
+            );
+        }
+    };
+    let bot_id = match merge_bot_ids(request.supervisor_id, body_bot)
+        .and_then(|body| merge_bot_ids(query.supervisor_id, body))
+    {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Default,
+    )
+    .await
+    {
+        return response;
+    }
     match crate::hub_runtime::lane_lifecycle_local(&request.operation, request.body).await {
         Ok((status, value)) => no_store(serde_json::json!({ "status": status, "value": value })),
         Err(failure) => service_refusal(&failure),
@@ -120,13 +242,37 @@ pub(crate) struct PauseBody {
     #[serde(default)]
     lane_key: Option<String>,
     paused: bool,
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 pub(crate) async fn http_snapshot(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
+        return response;
+    }
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        query.supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
         return response;
     }
     (
@@ -142,8 +288,27 @@ pub(crate) async fn http_snapshot(
 pub(crate) async fn http_panel(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
+        return response;
+    }
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        query.supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
         return response;
     }
     no_store(serde_json::json!(
@@ -159,8 +324,27 @@ pub(crate) async fn http_panel(
 pub(crate) async fn http_prs(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
+        return response;
+    }
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        query.supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
         return response;
     }
     let lane =
@@ -182,19 +366,29 @@ pub(crate) async fn http_fleet_sessions(
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
-    no_store(
-        serde_json::json!({ "sessions": crate::hub_runtime::panel_autonomy::fleet_sessions(&state).await }),
-    )
+    let sessions = crate::hub_runtime::panel_autonomy::fleet_sessions(&state).await;
+    crate::hub_runtime::admitted_is_hosted();
+    no_store(serde_json::json!({ "sessions": sessions }))
 }
 
 pub(crate) async fn http_pause(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
     body: Result<Json<PauseBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
+    };
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
     };
     let Ok(Json(body)) = body else {
         return reference_chat_error(
@@ -202,6 +396,19 @@ pub(crate) async fn http_pause(
             "the pause body must be {paused} or {laneKey, paused}",
         );
     };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body.supervisor_id) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     let by = format!("remote:{}", device.id);
     let Some(lane_key) = body.lane_key else {
         return match crate::hub_runtime::set_supervisor_paused(&state, body.paused, &by).await {
@@ -254,11 +461,39 @@ pub(crate) async fn http_action_undo(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    let body_bot = match supervisor_id_from_bytes(&body) {
+        Ok(bot) => bot,
+        Err(response) => return response,
+    };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     let Ok(id) = id.parse::<i64>() else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
@@ -293,11 +528,39 @@ fn pause_refusal(error: &LanePauseError) -> Response {
 pub(crate) async fn http_start(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    let body_bot = match supervisor_id_from_bytes(&body) {
+        Ok(bot) => bot,
+        Err(response) => return response,
+    };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     let by = format!("remote:{}", device.id);
     match crate::hub_runtime::start_supervisor(&state, &by).await {
         Ok(started) => (
@@ -357,8 +620,27 @@ fn setup_refusal(error: &crate::hub_runtime::SetupError) -> Response {
 pub(crate) async fn http_setup_status(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
+        return response;
+    }
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        query.supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
         return response;
     }
     match crate::hub_runtime::supervisor_setup_status(&state).await {
@@ -373,15 +655,47 @@ pub(crate) async fn http_setup_status(
 pub(crate) async fn http_setup_run(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<
-        Json<crate::hub_runtime::SetupRunRequest>,
-        axum::extract::rejection::JsonRejection,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
     >,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
         return response;
     }
-    let Ok(Json(request)) = body else {
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    let Ok(Json(mut value)) = body else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the setup body must be {importMemory, projects: [{name, path}]}",
+        );
+    };
+    let Ok(body_bot) = extract_supervisor_id_opt(&mut value) else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        );
+    };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
+    let Ok(request) = serde_json::from_value::<crate::hub_runtime::SetupRunRequest>(value) else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the setup body must be {importMemory, projects: [{name, path}]}",
@@ -398,11 +712,39 @@ pub(crate) async fn http_setup_run(
 pub(crate) async fn http_adopt_all(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+    body: axum::body::Bytes,
 ) -> Response {
     let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    let body_bot = match supervisor_id_from_bytes(&body) {
+        Ok(bot) => bot,
+        Err(response) => return response,
+    };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     let caller = crate::hub_runtime::SupervisorCaller::Remote {
         device_id: device.id.clone(),
     };
@@ -445,6 +787,10 @@ pub(crate) fn no_store(value: serde_json::Value) -> Response {
 pub(crate) async fn http_request(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await
@@ -452,12 +798,37 @@ pub(crate) async fn http_request(
         Ok(device) => device,
         Err(response) => return *response,
     };
-    let Ok(Json(envelope)) = body else {
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    let Ok(Json(mut envelope)) = body else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be a supervisor request envelope",
         );
     };
+    let Ok(body_bot) = extract_supervisor_id_opt(&mut envelope) else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        );
+    };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     let caller = crate::hub_runtime::SupervisorCaller::Remote {
         device_id: device.id.clone(),
     };
@@ -473,6 +844,8 @@ pub(crate) struct ConversationQuery {
     project_id: String,
     #[serde(default)]
     after: Option<i64>,
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 /// `GET /api/v1/supervisor/conversation?projectId=...&after=...`.
@@ -494,6 +867,15 @@ pub(crate) async fn http_conversation(
             "the query must be projectId[&after]",
         );
     };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        query.supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     let caller = crate::hub_runtime::SupervisorCaller::Remote {
         device_id: device.id.clone(),
     };
@@ -516,16 +898,50 @@ pub(crate) async fn http_conversation(
 pub(crate) async fn http_converse(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<
-        Json<ferryx_hub::supervisor::transcript::ConverseInput>,
-        axum::extract::rejection::JsonRejection,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
     >,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
-    let Ok(Json(input)) = body else {
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    let Ok(Json(mut value)) = body else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be {text, mentions, requestId}",
+        );
+    };
+    let Ok(body_bot) = extract_supervisor_id_opt(&mut value) else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        );
+    };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
+    let Ok(input) =
+        serde_json::from_value::<ferryx_hub::supervisor::transcript::ConverseInput>(value)
+    else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be {text, mentions, requestId}",
@@ -541,10 +957,12 @@ pub(crate) async fn http_converse(
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct TranscriptQuery {
     #[serde(default)]
     cursor: Option<i64>,
+    #[serde(default)]
+    supervisor_id: Option<String>,
 }
 
 /// `GET /api/v1/supervisor/transcript?cursor=`: one page of the app transcript, oldest first.
@@ -559,6 +977,15 @@ pub(crate) async fn http_transcript(
     let Ok(axum::extract::Query(query)) = query else {
         return reference_chat_error(ScopeErrorCode::InvalidRequest, "the query must be [cursor]");
     };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        query.supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     match crate::hub_runtime::supervisor_transcript(&state, query.cursor.unwrap_or(0)).await {
         Ok(page) => no_store(page),
         Err(failure) => service_refusal(&failure),
@@ -570,11 +997,30 @@ pub(crate) async fn http_transcript(
 pub(crate) async fn http_memory(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
     let device = match agent_control_service::http_device_async(&state, &headers, false).await {
         Ok(device) => device,
         Err(response) => return response,
     };
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        query.supervisor_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     let caller = crate::hub_runtime::SupervisorCaller::Remote {
         device_id: device.id.clone(),
     };
@@ -588,18 +1034,47 @@ pub(crate) async fn http_memory(
 pub(crate) async fn http_memory_post(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
     };
-    let Ok(Json(envelope)) = body else {
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
+    let Ok(Json(mut envelope)) = body else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be a teach or forget envelope",
         );
     };
+    let Ok(body_bot) = extract_supervisor_id_opt(&mut envelope) else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "supervisorId must be a string",
+        );
+    };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body_bot) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     if !matches!(
         envelope.get("action").and_then(serde_json::Value::as_str),
         Some("teach" | "forget")
@@ -636,6 +1111,11 @@ pub(crate) struct AdoptArchivedBody {
     /// The archived goals to adopt; missing or empty adopts every adoptable goal (`--all`).
     #[serde(default)]
     goal_ids: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/supervisor/adopt-archived` on the machine whose archived supervisor owns the
@@ -651,11 +1131,21 @@ pub(crate) struct AdoptArchivedBody {
 pub(crate) async fn http_adopt_archived(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
     body: Result<Json<AdoptArchivedBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let device = match agent_control_service::http_device_async(&state, &headers, true).await {
         Ok(device) => device,
         Err(response) => return response,
+    };
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
     };
     let Ok(Json(body)) = body else {
         return reference_chat_error(
@@ -663,6 +1153,19 @@ pub(crate) async fn http_adopt_archived(
             "the body must be {goalIds?}",
         );
     };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body.supervisor_id) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     let selections: Vec<Option<String>> = match body.goal_ids.filter(|ids| !ids.is_empty()) {
         Some(ids) => ids.into_iter().map(Some).collect(),
         None => vec![None],
@@ -731,6 +1234,11 @@ fn all_failed(
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ReleaseToBody {
     target_machine_id: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+    )]
+    supervisor_id: Option<String>,
 }
 
 /// `POST /api/v1/supervisor/release-to` on the holder, reached by the move target over the
@@ -740,6 +1248,10 @@ pub(crate) struct ReleaseToBody {
 pub(crate) async fn http_release_to(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
     body: Result<Json<ReleaseToBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(response) =
@@ -747,14 +1259,36 @@ pub(crate) async fn http_release_to(
     {
         return *response;
     }
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
+        );
+    };
     let Ok(Json(body)) = body else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
             "the body must be {targetMachineId}",
         );
     };
+    let bot_id = match merge_bot_ids(query.supervisor_id, body.supervisor_id) {
+        Ok(bot_id) => bot_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_hosted_bot_http(
+        &state,
+        bot_id.as_deref(),
+        crate::hub_runtime::AbsentBot::Hosted,
+    )
+    .await
+    {
+        return response;
+    }
     match crate::hub_runtime::release_supervisor_to(&body.target_machine_id).await {
-        Ok(checkpoint_id) => no_store(serde_json::json!({ "checkpointId": checkpoint_id })),
+        Ok(checkpoint_id) => {
+            crate::hub_runtime::mark_committed();
+            no_store(serde_json::json!({ "checkpointId": checkpoint_id }))
+        }
         Err(error) => move_refusal(error),
     }
 }
@@ -767,29 +1301,78 @@ pub(crate) async fn http_release_to(
 pub(crate) async fn http_checkpoint(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<SupervisorBotQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> Response {
-    if let Err(response) =
-        agent_control_service::http_machine_peer_async(&state, &headers, true).await
+    let device = match agent_control_service::http_machine_peer_async(&state, &headers, true).await
     {
-        return *response;
-    }
-    let Some(dir) = crate::supervisor_checkpoint::checkpoint_dir() else {
-        return machine_error_with_details(
-            StatusCode::NOT_FOUND,
-            "NOT_FOUND",
-            "no supervisor checkpoint",
-            serde_json::Map::new(),
+        Ok(device) => device,
+        Err(response) => return *response,
+    };
+    let Ok(axum::extract::Query(query)) = query else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the query must be [supervisorId]",
         );
     };
-    let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
-    let read = tokio::task::spawn_blocking(move || {
-        let newest = store.newest()?;
-        let bytes = std::fs::read(store.path_of(&newest.id)).ok()?;
-        Some((newest.id, bytes))
-    })
+    checkpoint_answer(
+        &state,
+        &device,
+        query.supervisor_id.as_deref(),
+        &crate::hub_runtime::hosted_state(),
+        crate::supervisor_checkpoint::checkpoint_dir_for,
+    )
     .await
-    .ok()
-    .flatten();
+}
+
+/// Answers `device` the newest checkpoint of the bot `raw` names (the hosted one when absent),
+/// from that bot's own store (`dir_of`) and never another's.
+///
+/// This is the one supervisor read that outlives hosting: after an `unhost` or a switch, the
+/// machine that takes the bot next needs the final checkpoint the relay recorded, and only this
+/// machine has it. So a bot this machine no longer hosts is served too, to a machine the account
+/// vouched for that names it, while the account still has that bot.
+pub(crate) async fn checkpoint_answer(
+    state: &Arc<RemoteGatewayState>,
+    device: &crate::remote::auth::DeviceInfo,
+    raw: Option<&str>,
+    hosted: &crate::hub_runtime::HostedBot,
+    dir_of: impl Fn(&ferryx_hub::supervisor_home::SupervisorId) -> Option<std::path::PathBuf>,
+) -> Response {
+    let admitted = crate::hub_runtime::require_hosted_bot_against(
+        hosted,
+        raw,
+        crate::hub_runtime::AbsentBot::Hosted,
+    );
+    let bot = match (admitted, raw) {
+        (Ok(bot), _) => bot,
+        (Err(failure), Some(raw))
+            if failure.code == crate::hub_runtime::SUPERVISOR_NOT_HOSTED
+                && device.account_machine_id.is_some() =>
+        {
+            let Ok(bot) = ferryx_hub::supervisor_home::SupervisorId::parse(raw) else {
+                return service_refusal(&failure);
+            };
+            if let Err(failure) = crate::hub_runtime::bots::confirm_exists(state, &bot).await {
+                return service_refusal(&failure);
+            }
+            bot
+        }
+        (Err(failure), _) => return service_refusal(&failure),
+    };
+    let read = match dir_of(&bot).map(crate::supervisor_checkpoint::CheckpointStore::new) {
+        Some(store) => tokio::task::spawn_blocking(move || {
+            let newest = store.newest()?;
+            let bytes = std::fs::read(store.path_of(&newest.id)).ok()?;
+            Some((newest.id, bytes))
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
     match read {
         Some((id, bytes)) => (
             StatusCode::OK,

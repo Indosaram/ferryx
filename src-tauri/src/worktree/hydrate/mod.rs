@@ -1419,7 +1419,9 @@ mod tests {
             "TOKEN=local\n"
         );
         assert_eq!(
-            fs::read_to_string(created.path.join("README.md")).unwrap(),
+            fs::read_to_string(created.path.join("README.md"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "# Test Repo\n"
         );
         assert_eq!(

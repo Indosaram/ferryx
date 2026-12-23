@@ -1594,6 +1594,7 @@ mod route_absence_tests {
             let response = DaemonResponse::RemoteSessionDetailsOk {
                 details: None,
                 legacy_direct_ssh,
+                paired: None,
             };
             assert!(!peer.forget_explicitly_missing_session(&request, &response));
             assert!(peer.contains_session("local"));
@@ -2077,6 +2078,7 @@ mod legacy_recovery_tests {
         let details_line = serde_json::to_string(&DaemonResponse::RemoteSessionDetailsOk {
             details: Some(Box::new(details)),
             legacy_direct_ssh: false,
+            paired: None,
         })
         .unwrap();
         tokio::spawn(async move {

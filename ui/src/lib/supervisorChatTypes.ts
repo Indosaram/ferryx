@@ -15,11 +15,14 @@ export const CHAT_ATTACHMENTS_NOT_QUEUEABLE = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
 export const CHAT_OFFLINE = "OFFLINE";
 /** The op has no route on this transport (harness writes on the phone). */
 export const CHAT_OP_UNAVAILABLE = "OP_UNAVAILABLE";
+/** Wave 0 stub returned until Wave 1 implements the owning handler. */
+export const CHAT_NOT_IMPLEMENTED = "NOT_IMPLEMENTED";
 
 export type PermissionMode = "supervised" | "auto" | "plan" | "full_access";
 export type HarnessKind = "mhc" | "claude_code" | "codex" | "opencode" | "cursor" | "acp" | "custom";
 export type MemoryScope = "all_projects" | "project" | "thread";
 export type TurnStatus = "running" | "completed" | "error";
+export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | "idle";
 
 export type ByokStatus = {
   readonly provider: string | null;
@@ -211,6 +214,29 @@ export type TurnAttachment = {
   readonly data: string;
 };
 
+/** Metadata reference to a staged chat attachment (hub `AttachmentRef`). */
+export type AttachmentRef = {
+  readonly attachmentId: string;
+  readonly mediaType: string;
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+};
+
+/** Result of cancelling an in-flight supervisor chat turn (hub `CancelTurnResult`). */
+export type CancelTurnResult = {
+  readonly cancelled: boolean;
+  readonly status: string;
+};
+
+/** Payload sent when staging an attachment before `sendTurn`. */
+export type StageAttachmentInput = {
+  readonly name: string;
+  readonly mediaType: string;
+  /** Standard base64 of the bytes, without a `data:` prefix. */
+  readonly data: string;
+};
+
 /** The hub's limits on a turn's images (supervisor_chat MAX_TURN_IMAGES / MAX_TURN_IMAGE_BYTES). */
 export const MAX_TURN_IMAGES = 8;
 export const MAX_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -284,6 +310,44 @@ export type OutboxEntry = {
 
 export type OutboxList = { readonly machineId: string; readonly entries: readonly OutboxEntry[] };
 
+/** One agent harness's memory sync on the answering machine; `error` reads `CODE: message`. */
+export type MemorySyncHarness = {
+  readonly harness: string;
+  /** False without an error: not looked at yet. */
+  readonly enabled: boolean;
+  readonly error: string | null;
+  /** The memory identities this machine has; rows of others wait here. */
+  readonly identities: readonly string[];
+  /** Memory identities that could not be read, exported or applied. */
+  readonly identityErrors: Readonly<Record<string, string>>;
+  /** Memories per identity that are not shared: secret, malformed or too large. */
+  readonly leftOut: Readonly<Record<string, number>>;
+};
+
+/** How one memory identity of a harness stands in the bot's group. */
+export type MemorySyncIdentity = {
+  readonly harness: string;
+  readonly identityKey: string;
+  readonly memories: number;
+  readonly conflicts: number;
+  readonly pending: number;
+  readonly refused: number;
+  readonly withheld: number;
+};
+
+/** Memory sync on the answering machine (`hub.memorySync`, `memory_sync::snapshot`). */
+export type MemorySync = {
+  readonly status: {
+    readonly holderOutdated: string | null;
+    readonly storeError: { readonly code: string; readonly message: string } | null;
+    readonly holderOffline: boolean;
+    readonly holderUnsupported: readonly string[];
+    readonly harnesses: readonly MemorySyncHarness[];
+  };
+  /** Absent while no store is open. */
+  readonly agentMemory?: readonly MemorySyncIdentity[];
+};
+
 /** One supervisor chat operation (`ChatOp`, tagged by `op`). */
 export type ChatOp =
   | { readonly op: "listThreads"; readonly query?: ThreadListQuery }
@@ -301,7 +365,8 @@ export type ChatOp =
   | { readonly op: "putMemory"; readonly input: PutMemoryInput }
   | { readonly op: "forgetMemory"; readonly memoryId: string }
   | { readonly op: "outboxList" }
-  | { readonly op: "outboxDiscard"; readonly requestId: string };
+  | { readonly op: "outboxDiscard"; readonly requestId: string }
+  | { readonly op: "cancelTurn"; readonly threadId: string; readonly requestId: string };
 
 export type ChatOpName = ChatOp["op"];
 
@@ -318,14 +383,35 @@ export type ChatAnswers = {
   readonly upsertHarness: { readonly harness: HarnessView };
   readonly deleteHarness: { readonly deleted: boolean; readonly harnessId: string };
   readonly runtimeStamps: { readonly stamps: readonly RuntimeStamp[] };
-  readonly queryMemories: { readonly memories: readonly SyncedMemory[] };
+  /** `sync` is absent from an older daemon. */
+  readonly queryMemories: { readonly memories: readonly SyncedMemory[]; readonly sync?: MemorySync };
   readonly putMemory: { readonly memory: SyncedMemory };
   readonly forgetMemory: { readonly forgotten: true; readonly memoryId: string };
   readonly outboxList: OutboxList;
   readonly outboxDiscard: { readonly discarded: boolean; readonly requestId: string };
+  readonly cancelTurn: CancelTurnResult;
 };
 
 export type ChatAnswer<O extends ChatOp> = ChatAnswers[O["op"]];
+
+/** Incremental text delta for an in-flight assistant turn. */
+export type TurnDelta = {
+  readonly kind: "turnDelta";
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly requestId: string;
+  readonly delta: string;
+  readonly seq: number;
+};
+
+/** Live activity state update for an in-flight supervisor chat turn. */
+export type ActivityChanged = {
+  readonly kind: "activityChanged";
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly state: ActivityState;
+  readonly label?: string;
+};
 
 /** One chat change (`supervisor_chat_event` / the `supervisorChat` frame payload). */
 export type ChatEvent =
@@ -359,7 +445,9 @@ export type ChatEvent =
       readonly createdAt: string;
     }
   | { readonly kind: "outboxChanged"; readonly machineId: string; readonly queued: number; readonly failed: number }
-  | { readonly kind: "memoryChanged"; readonly applied: number };
+  | { readonly kind: "memoryChanged"; readonly applied: number }
+  | TurnDelta
+  | ActivityChanged;
 
 /** A refusal with its stable code (never matched on message text). */
 export type ChatError = {
@@ -385,9 +473,19 @@ export interface SupervisorChatTransport {
    * on the phone a changed `threadEvents` read while no `supervisorChat` frame has arrived yet.
    */
   watchThread(threadId: string, onChange: () => void): () => void;
+  /** Stages an attachment before `sendTurn` (stubbed `NOT_IMPLEMENTED` until Wave 1). */
+  stageAttachment?(input: StageAttachmentInput): Promise<ChatResult<AttachmentRef>>;
 }
 
-const CHAT_EVENT_KINDS = new Set(["turnUser", "turnAssistant", "turnError", "outboxChanged", "memoryChanged"]);
+const CHAT_EVENT_KINDS = new Set([
+  "turnUser",
+  "turnAssistant",
+  "turnError",
+  "outboxChanged",
+  "memoryChanged",
+  "turnDelta",
+  "activityChanged",
+]);
 
 /** A chat event payload, or null for anything else. */
 export function parseChatEvent(value: unknown): ChatEvent | null {
@@ -404,6 +502,9 @@ export function chatEventTouchesThread(event: ChatEvent, threadId: string): bool
       return true;
     case "memoryChanged":
       return false;
+    case "turnDelta":
+    case "activityChanged":
+      return event.threadId === threadId;
     default:
       return event.threadId === threadId || event.parentThreadId === threadId;
   }

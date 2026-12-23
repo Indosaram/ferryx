@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Parcelable
 import android.provider.OpenableColumns
 import java.io.File
 import java.util.UUID
@@ -80,7 +81,7 @@ class ShareReceiveActivity : Activity() {
     }
 
     @Suppress("DEPRECATION")
-    private inline fun <reified T> parcelableExtra(intent: Intent, key: String): T? =
+    private inline fun <reified T : Parcelable> parcelableExtra(intent: Intent, key: String): T? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(key, T::class.java)
         } else {
@@ -88,7 +89,7 @@ class ShareReceiveActivity : Activity() {
         }
 
     @Suppress("DEPRECATION")
-    private inline fun <reified T> parcelableArrayListExtra(intent: Intent, key: String): ArrayList<T>? =
+    private inline fun <reified T : Parcelable> parcelableArrayListExtra(intent: Intent, key: String): ArrayList<T>? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableArrayListExtra(key, T::class.java)
         } else {

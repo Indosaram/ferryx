@@ -1,4 +1,4 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { OVERLAY_HISTORY_KEY, PHONE_HISTORY_KEY, useOverlayHistory, usePhoneNavigation } from "./usePhoneNavigation";
@@ -51,6 +51,27 @@ describe("usePhoneNavigation", () => {
     expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
   });
 
+  it("keeps the tab a menu item chose when that menu's own entry is popped", () => {
+    const { result } = renderHook(() => usePhoneNavigation(true));
+    act(() => result.current.selectTab("supervisor"));
+    const underMenu = window.history.state;
+    const menu = renderHook(() => useOverlayHistory(true, vi.fn()));
+    act(() => result.current.selectTab("worktrees"));
+    menu.unmount();
+    popTo(underMenu);
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+  });
+
+  it("opens a session from a menu in that menu's entry, so one back returns home", () => {
+    const { result } = renderHook(() => usePhoneNavigation(true));
+    renderHook(() => useOverlayHistory(true, vi.fn()));
+    const withMenu = window.history.length;
+    act(() => result.current.openSession());
+    expect(window.history.length).toBe(withMenu);
+    expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBeUndefined();
+    expect(result.current.screen).toEqual({ kind: "session", from: "worktrees" });
+  });
+
   it("neither reads nor writes history while disabled", () => {
     window.history.replaceState({ other: 1 }, "");
     const start = window.history.length;
@@ -77,6 +98,58 @@ describe("usePhoneNavigation", () => {
     act(() => result.current.reset());
     expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
     expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "home", destination: "worktrees" });
+  });
+
+  it("stays on home and reaches the home history entry when back runs while an overlay pop is pending", async () => {
+    const { result } = renderHook(() => usePhoneNavigation(true));
+    act(() => result.current.openSession());
+    const sheet = renderHook(({ open }) => useOverlayHistory(open, vi.fn()), { initialProps: { open: true } });
+
+    act(() => {
+      sheet.rerender({ open: false });
+      result.current.back();
+    });
+
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+    await waitFor(() => {
+      expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "home", destination: "worktrees" });
+      expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBeUndefined();
+    });
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+  });
+
+  it("stays on home and reaches the home history entry when back runs while an overlay pop is in flight", async () => {
+    const { result } = renderHook(() => usePhoneNavigation(true));
+    act(() => result.current.openSession());
+    const sheet = renderHook(({ open }) => useOverlayHistory(open, vi.fn()), { initialProps: { open: true } });
+
+    sheet.rerender({ open: false });
+    await Promise.resolve();
+    act(() => result.current.back());
+
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+    await waitFor(() => {
+      expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "home", destination: "worktrees" });
+      expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBeUndefined();
+    });
+    expect(result.current.screen).toEqual({ kind: "home", destination: "worktrees" });
+  });
+
+  it("pushes a clean session entry when reopened while a closing overlay pop is in flight", async () => {
+    const { result } = renderHook(() => usePhoneNavigation(true));
+    act(() => result.current.openSession());
+    const sessionState = window.history.state;
+    const sheet = renderHook(({ open }) => useOverlayHistory(open, vi.fn()), { initialProps: { open: true } });
+
+    sheet.rerender({ open: false });
+    await Promise.resolve();
+    act(() => result.current.back());
+    act(() => result.current.openSession());
+
+    expect(window.history.state?.[OVERLAY_HISTORY_KEY]).toBeUndefined();
+    expect(window.history.state?.[PHONE_HISTORY_KEY]).toEqual({ kind: "session", from: "worktrees" });
+    popTo(sessionState);
+    expect(result.current.screen).toEqual({ kind: "session", from: "worktrees" });
   });
 });
 

@@ -2,7 +2,8 @@
 //!
 //! omo's plist carried `OMON_GITHUB_SOURCE_ENABLED`, `OMON_DEFAULT_EFFORT`, `SLACK_HOME_CHANNEL`,
 //! and related settings in `EnvironmentVariables`. The ferryx daemon is started with its
-//! own environment, so those settings are copied once into `~/.ferryx/hub/env` (mode 0600,
+//! own environment, so those settings are copied once into the hub env file (`env` in the hosted
+//! bot's home, [`crate::supervisor_home`]; mode 0600,
 //! `KEY=VALUE` lines) by `ferryx hub env import --from-plist <plist>`. The hub reads every
 //! setting through [`var`]: the daemon's own environment wins, then the file. Child processes
 //! get the file's entries too, unless the daemon already sets them, as omo's children did.
@@ -12,8 +13,9 @@ use std::collections::BTreeMap;
 use std::env::VarError;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
+use crate::supervisor_home::SupervisorId;
 use crate::{HubError, Result};
 
 /// Keys that describe the process rather than a hub setting. They are not imported.
@@ -36,6 +38,52 @@ const PROCESS_KEYS: &[&str] = &[
 
 static FILE_ENV: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 
+/// Active non-default bot and its cached env file. `None` means the `default` bot is active
+/// (which uses `std::env` and `FILE_ENV` / `FERRYX_HUB_ENV_FILE`).
+static ACTIVE_BOT_ENV: RwLock<Option<(SupervisorId, Arc<BTreeMap<String, String>>)>> =
+    RwLock::new(None);
+
+/// Switches the active bot for process-wide helpers ([`var`], [`var_os`], [`read_file_env`],
+/// [`env_file_path`], [`child_env`]). `default` clears the override so daemon env and
+/// `~/.ferryx/hub/env` apply again; any other bot reads only `~/.ferryx/hubs/<id>/env`.
+pub fn set_active_bot(id: SupervisorId) {
+    if id.is_default() {
+        *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    let entries = Arc::new(read_file_env_for(&id));
+    *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = Some((id, entries));
+}
+
+/// Switches the active bot using `home` as the user home directory (for isolated tests and
+/// callers that already resolved home).
+pub fn set_active_bot_in(home: &Path, id: SupervisorId) {
+    if id.is_default() {
+        *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    let entries = Arc::new(read_file_env_for_in(home, &id));
+    *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = Some((id, entries));
+}
+
+/// The bot currently active in this process (`default` unless [`set_active_bot`] selected another).
+pub fn active_bot() -> SupervisorId {
+    ACTIVE_BOT_ENV
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(id, _)| id.clone())
+        .unwrap_or_default()
+}
+
+fn active_non_default_env() -> Option<Arc<BTreeMap<String, String>>> {
+    ACTIVE_BOT_ENV
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(_, entries)| Arc::clone(entries))
+}
+
 /// The user's home directory: `HOME`, else `USERPROFILE` (Windows). Empty values are unset.
 /// `None` when neither resolves; callers must not fall back to a relative path.
 pub fn home_dir() -> Option<PathBuf> {
@@ -54,27 +102,61 @@ pub fn home() -> Option<PathBuf> {
     home_dir()
 }
 
+/// The hub workspace root for bot `id`: an explicit `OMON_WORKSPACE_ROOT` value if set (a blank
+/// value counts as unset), else `workspace` in bot `id`'s home.
+pub fn workspace_root_for(
+    configured: Option<String>,
+    home: Option<&std::path::Path>,
+    id: &SupervisorId,
+) -> Option<PathBuf> {
+    configured
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.map(|home| {
+                crate::supervisor_home::supervisor_home_in(home, id)
+                    .join(crate::supervisor_home::WORKSPACE_DIR)
+            })
+        })
+}
+
 /// The hub workspace root: an explicit `OMON_WORKSPACE_ROOT` value if set (a blank value counts
-/// as unset), else `<home>/.ferryx/hub/workspace`. Lives here, not in the Slack client, so a
+/// as unset), else `workspace` in the default bot's home. Lives here, not in the Slack client, so a
 /// build without `hub-slack` still resolves the workspace every hub session runs in.
 pub fn workspace_root_from(
     configured: Option<String>,
     home: Option<&std::path::Path>,
 ) -> Option<PathBuf> {
-    configured
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|home| home.join(".ferryx").join("hub").join("workspace")))
+    workspace_root_for(configured, home, &SupervisorId::default())
 }
 
-/// `~/.ferryx/hub/env`, or `FERRYX_HUB_ENV_FILE`. The home is [`home_dir`].
+/// `<home>/.ferryx/hub/env` for `default`, else `<home>/.ferryx/hubs/<id>/env`.
+pub fn env_file_path_for_in(home: &Path, id: &SupervisorId) -> PathBuf {
+    crate::supervisor_home::supervisor_home_in(home, id).join("env")
+}
+
+/// The env file for bot `id`. Only `default` honors `FERRYX_HUB_ENV_FILE`. Under tests or
+/// `test-env-isolation`, returns `None` when not explicitly overridden for `default`.
+pub fn env_file_path_for(id: &SupervisorId) -> Option<PathBuf> {
+    if id.is_default() {
+        return env_file_path_from(std::env::var_os("FERRYX_HUB_ENV_FILE"), home_dir());
+    }
+    if cfg!(any(test, feature = "test-env-isolation")) {
+        return None;
+    }
+    home_dir().map(|home| env_file_path_for_in(&home, id))
+}
+
+/// `env` in the active bot's home (`default` also honors `FERRYX_HUB_ENV_FILE`). The home is
+/// [`home_dir`].
 ///
 /// A test of this crate, or of the app (feature `test-env-isolation`, which only the app's
 /// dev-dependencies enable), never falls back to the default path: on the machine that runs the
 /// hub that file holds the live Slack token and home channel, and a test that read them posted
-/// a fixture alert to the owner's channel. An explicit `FERRYX_HUB_ENV_FILE` is still honored.
+/// a fixture alert to the owner's channel. An explicit `FERRYX_HUB_ENV_FILE` is still honored
+/// for `default`.
 pub fn env_file_path() -> Option<PathBuf> {
-    env_file_path_from(std::env::var_os("FERRYX_HUB_ENV_FILE"), home_dir())
+    env_file_path_for(&active_bot())
 }
 
 fn env_file_path_from(explicit: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
@@ -84,29 +166,39 @@ fn env_file_path_from(explicit: Option<OsString>, home: Option<PathBuf>) -> Opti
     if cfg!(any(test, feature = "test-env-isolation")) {
         return None;
     }
-    home.map(|home| home.join(".ferryx").join("hub").join("env"))
+    home.map(|home| env_file_path_for_in(&home, &SupervisorId::default()))
 }
 
-/// Entries from the hub env file, read once. A missing or unreadable file is empty.
+/// Entries from the default hub env file, read once. A missing or unreadable file is empty.
 pub fn file_env() -> &'static BTreeMap<String, String> {
     FILE_ENV.get_or_init(|| {
-        let entries = read_file_env();
+        let entries = read_file_env_for(&SupervisorId::default());
         tracing::info!(keys = entries.len(), "hub env file loaded");
         entries
     })
 }
 
-/// Entries of the hub env file as they are on disk now, read again on every call (unlike the
-/// cached [`file_env`]), so a setting written by [`set_file_entries`] is seen without a process
-/// restart. A missing or unreadable file is empty.
-pub fn read_file_env() -> BTreeMap<String, String> {
-    match env_file_path() {
+/// Entries of bot `id`'s env file under `home`, read fresh from disk.
+pub fn read_file_env_for_in(home: &Path, id: &SupervisorId) -> BTreeMap<String, String> {
+    read_env_file_at(&env_file_path_for_in(home, id))
+}
+
+/// Entries of bot `id`'s env file as they are on disk now.
+pub fn read_file_env_for(id: &SupervisorId) -> BTreeMap<String, String> {
+    match env_file_path_for(id) {
         Some(path) => read_env_file_at(&path),
         None => BTreeMap::new(),
     }
 }
 
-fn read_env_file_at(path: &Path) -> BTreeMap<String, String> {
+/// Entries of the active bot's hub env file as they are on disk now, read again on every call
+/// (unlike the cached [`file_env`]), so a setting written by [`set_file_entries`] is seen without
+/// a process restart. A missing or unreadable file is empty.
+pub fn read_file_env() -> BTreeMap<String, String> {
+    read_file_env_for(&active_bot())
+}
+
+pub fn read_env_file_at(path: &Path) -> BTreeMap<String, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse_env_file(&text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
@@ -147,20 +239,60 @@ fn set_entries_at(dest: &Path, entries: &BTreeMap<String, String>) -> Result<Vec
     write_merged(dest, entries)
 }
 
-/// The daemon environment first, then the hub env file, then the task's
-/// [`with_fallback`] entries.
+/// Looks up `key` for bot `id`: only `default` reads `process`; every other bot reads only its
+/// own `file`.
+pub fn var_for(
+    key: &str,
+    id: &SupervisorId,
+    file: &BTreeMap<String, String>,
+    process: impl FnOnce(&str) -> std::result::Result<String, VarError>,
+) -> std::result::Result<String, VarError> {
+    if id.is_default() {
+        lookup(key, process(key), file)
+    } else {
+        file.get(key).cloned().ok_or(VarError::NotPresent)
+    }
+}
+
+/// For `default`: the daemon environment first, then `~/.ferryx/hub/env`, then the task's
+/// [`with_fallback`] entries. For any other bot: only that bot's env file (never the daemon
+/// process environment), then the task's [`with_fallback`] entries.
 pub fn var(key: &str) -> std::result::Result<String, VarError> {
-    match lookup(key, std::env::var(key), file_env()) {
+    let found = if let Some(bot_env) = active_non_default_env() {
+        bot_env.get(key).cloned().ok_or(VarError::NotPresent)
+    } else {
+        return default_var(key);
+    };
+    or_fallback(key, found)
+}
+
+/// [var] as the default bot reads it, whichever bot is active.
+pub fn default_var(key: &str) -> std::result::Result<String, VarError> {
+    or_fallback(key, lookup(key, std::env::var(key), file_env()))
+}
+
+fn or_fallback(
+    key: &str,
+    found: std::result::Result<String, VarError>,
+) -> std::result::Result<String, VarError> {
+    match found {
         Err(VarError::NotPresent) => fallback(key).ok_or(VarError::NotPresent),
-        found => found,
+        other => other,
     }
 }
 
 /// [`var`] as an `OsString`.
 pub fn var_os(key: &str) -> Option<OsString> {
-    std::env::var_os(key)
-        .or_else(|| file_env().get(key).map(OsString::from))
-        .or_else(|| fallback(key).map(OsString::from))
+    if let Some(bot_env) = active_non_default_env() {
+        bot_env
+            .get(key)
+            .map(OsString::from)
+            .or_else(|| fallback(key).map(OsString::from))
+    } else {
+        std::env::var_os(key)
+            .or_else(|| file_env().get(key).map(OsString::from))
+            .or_else(|| fallback(key).map(OsString::from))
+    }
 }
 
 tokio::task_local! {
@@ -177,7 +309,7 @@ pub async fn with_fallback<F: std::future::Future>(
     FALLBACK.scope(entries, future).await
 }
 
-fn fallback(key: &str) -> Option<String> {
+pub(crate) fn fallback(key: &str) -> Option<String> {
     FALLBACK
         .try_with(|entries| entries.get(key).cloned())
         .ok()
@@ -226,9 +358,31 @@ fn lookup(
     }
 }
 
-/// File entries the daemon environment does not set, for child processes.
+/// File entries for child processes of bot `id`. For `default`, entries the daemon environment
+/// already sets are skipped (the child inherits them); for any other bot, every non-process entry
+/// of that bot's env file is passed so daemon process env never shadows it.
+pub fn child_env_for(
+    id: &SupervisorId,
+    file: &BTreeMap<String, String>,
+    present: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    if id.is_default() {
+        child_env_from(file, present)
+    } else {
+        file.iter()
+            .filter(|(key, _)| !PROCESS_KEYS.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    }
+}
+
+/// File entries for child processes of the active bot.
 pub fn child_env() -> Vec<(String, String)> {
-    child_env_from(file_env(), |key| std::env::var_os(key).is_some())
+    if let Some(bot_env) = active_non_default_env() {
+        child_env_for(&active_bot(), &bot_env, |_| false)
+    } else {
+        child_env_from(file_env(), |key| std::env::var_os(key).is_some())
+    }
 }
 
 fn child_env_from(

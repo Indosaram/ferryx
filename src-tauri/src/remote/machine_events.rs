@@ -708,6 +708,9 @@ pub(crate) async fn serve(
                 _ = watch.changed() => { reason = "filesystem"; break; },
                 observation = agent_rx.recv(), if agent_open => match observation {
                     Ok(observation) => {
+                        if crate::terminal::paired_runtime::Runtime::owns(&observation.session_id) {
+                            continue;
+                        }
                         if !tombstones.admits(&observation) { continue; }
                         if let Some(frame) = prompts.frame(&observation) {
                             if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), socket.send(Message::Text(frame.into()))).await, Ok(Ok(()))) { return; }
@@ -728,6 +731,9 @@ pub(crate) async fn serve(
                 },
                 removed = removed_rx.recv(), if removed_open => match removed {
                     Ok((session_id, head)) => {
+                        if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
+                            continue;
+                        }
                         // A session id that comes back is a new session: its first reading is a
                         // transition again.
                         panel.remove(&session_id);

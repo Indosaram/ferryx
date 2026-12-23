@@ -9,6 +9,11 @@ import { SettingField, SettingsGroup, SettingsHeading } from "./primitives";
 import type { TerminalSectionProps } from "./types";
 import { isMacShortcutPlatform } from "../../lib/shortcuts";
 import { loadFileLinkEditor, parseFileLinkEditor, saveFileLinkEditor } from "../../lib/fileLinkSettings";
+import {
+  loadTerminalSettings,
+  saveTerminalSettings,
+  type TerminalRightClickAction,
+} from "../../lib/terminalSettings";
 import { getSystemPermissionsStatus } from "../../lib/tauri";
 
 type ShellPreset = { value: string; label: string };
@@ -49,6 +54,9 @@ export function TerminalSection({
 }: TerminalSectionProps) {
   const [familyDraft, setFamilyDraft] = useState(fontFamily);
   const [fileEditor, setFileEditor] = useState(loadFileLinkEditor);
+  const [rightClickAction, setRightClickAction] = useState<TerminalRightClickAction>(
+    () => loadTerminalSettings().rightClickAction,
+  );
   const [sizeDraft, setSizeDraft] = useState(String(fontSize));
   const [scrollbackDraft, setScrollbackDraft] = useState(String(scrollback));
 
@@ -83,6 +91,18 @@ export function TerminalSection({
   useEffect(() => {
     setScrollbackDraft(String(scrollback));
   }, [scrollback]);
+
+  useEffect(() => {
+    const syncRightClickAction = () => {
+      setRightClickAction(loadTerminalSettings().rightClickAction);
+    };
+    window.addEventListener("orca:terminal-settings", syncRightClickAction);
+    window.addEventListener("storage", syncRightClickAction);
+    return () => {
+      window.removeEventListener("orca:terminal-settings", syncRightClickAction);
+      window.removeEventListener("storage", syncRightClickAction);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -334,6 +354,33 @@ export function TerminalSection({
               />
             </div>
           ) : null}
+        </SettingField>
+        <SettingField
+          label="Right-click action"
+          htmlFor="terminal-right-click-action"
+          description="Hold Shift while right-clicking to always open the context menu, even inside mouse-tracking TUI apps."
+        >
+          <select
+            id="terminal-right-click-action"
+            value={rightClickAction}
+            onChange={(event) => {
+              const next = event.target.value as TerminalRightClickAction;
+              setRightClickAction(next);
+              const current = loadTerminalSettings();
+              saveTerminalSettings({ ...current, rightClickAction: next });
+            }}
+            className="h-8 w-full rounded-md border border-input bg-transparent px-3 py-1 text-[12.5px] shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+          >
+            <option value="context-menu" className="bg-popover text-popover-foreground">
+              Show context menu
+            </option>
+            <option value="paste" className="bg-popover text-popover-foreground">
+              Paste from clipboard
+            </option>
+            <option value="copy-or-paste" className="bg-popover text-popover-foreground">
+              Copy selection, or paste
+            </option>
+          </select>
         </SettingField>
         {isMacShortcutPlatform() && (
           <div className="flex items-center justify-between gap-4 px-4 py-3 last:rounded-b-[9px]">

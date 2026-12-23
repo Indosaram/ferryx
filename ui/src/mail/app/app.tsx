@@ -85,6 +85,7 @@ import { CreateEventDialog } from "./components/calendar/CreateEventDialog";
 import { CalendarGrid } from "./components/calendar/CalendarGrid";
 import { CommandPalette } from "./components/ui/CommandPalette";
 import type { PaletteCommand } from "./hooks/useCommandRegistry";
+import { publishMailPaletteBridge } from "../../lib/commandPalette/mailBridge";
 import { cn } from "./lib/utils";
 import { parseAddressList } from "./utils/addresses";
 import {
@@ -1790,6 +1791,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     t,
     toast,
   ]);
+
+  useEffect(() => {
+    publishMailPaletteBridge({ commands: paletteCommands, openCompose });
+    return () => publishMailPaletteBridge(null);
+  }, [openCompose, paletteCommands]);
 
   const sidebarContent = (
     <Sidebar

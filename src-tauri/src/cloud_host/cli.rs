@@ -84,7 +84,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::bootstrap::{self, Pins, Role};
-use super::catalog::{Catalog, CatalogRow, CatalogStore};
+use super::catalog::{Catalog, CatalogRow, CatalogStore, Profile};
 use super::enroll::{self, AttachProver, EnrollmentCodeIssuer, ProvePolicy};
 use super::lifecycle::{self, LifecycleError, ProviderRegistry};
 use super::pool::PoolRegistry;
@@ -121,6 +121,8 @@ pub const EXIT_NO_RELAY_SLOT: i32 = enroll::EXIT_NO_RELAY_SLOT;
 /// How long a created machine gets to reach `ready`. A provider that has not provisioned in five
 /// minutes is reported rather than waited on: the machine exists, and `list` will show it.
 pub const READY_BUDGET: Duration = Duration::from_secs(300);
+mod run;
+
 const READY_POLL: Duration = Duration::from_secs(5);
 /// The bootstrap installs a pinned Node and then a pinned engine over the network.
 const BOOTSTRAP_TIMEOUT_SECONDS: u64 = 900;
@@ -208,15 +210,24 @@ release <name> [--lease <id>] [--delete] [--force]\n  \
 sync-in <name> --local-cwd <dir> --task-id <id> [--json]\n  \
 sync-out <name> --task-id <id> --patch-out <file> [--cleanup] [--json]\n  \
 run [--provider <p|auto>] [--name <n>] [--ttl 30m] [--cwd <dir>] [--model <m>] [--keep] [--json] --prompt <text>\n  \
+run [--provider <p|auto>] [--name <n>] [--ttl 30m] [--timeout 10m] [--sync <dir>] [--patch-out <file>] [--keep] [--json] [<credentials>] -- <cmd...>\n  \
 providers [--json]\n  \
-create --provider <p> --name <n> [--ttl 30m] [--json]\n  \
+create --provider <p> --name <n> [--profile omo|bare] [--ttl 30m] [--json]\n  \
 list [--json]\n  \
 stop <name> | resume <name> | delete <name>\n  \
 socket <name>            (MODE=A: prints the local socket path)\n  \
 mhc <name> -- <args...>  (MODE=B: runs the engine on the box)\n  \
-exec <name> [--timeout 10m] -- <cmd...>  (one-shot command on the box, exit code passthrough;\n    \
-one <cmd> is a shell line, several are an argv)\n  \
-reconcile                (the reaper entry calls this every 5 minutes)";
+exec <name> [--timeout 10m] [--cwd <dir>] [<credentials>] -- <cmd...>  (one-shot command on the box, exit code\n    \
+passthrough; one <cmd> is a shell line, several are an argv)\n  \
+proxy <name> [<credentials>]  (hold a bare box's credential proxy open; other shells source ~/.ferryx-cloud/proxy-env)\n  \
+reconcile                (the reaper entry calls this every 5 minutes)\n\
+<credentials>, bare boxes only; the box sees a placeholder and the value stays on this host:\n  \
+--secret anthropic|openai|google|github|npm|pypi[=vault:<item>]\n  \
+--secret ENV@host[,host][:<shape>]=vault:<item>\n  \
+--inject ENV@host[:port][,host][:<shape>]            (value of ENV on this host)\n  \
+--inject-cmd ENV@host[:port][,host][:<shape>]=<cmd>  (output of a command on this host)\n  \
+--base-url                                           (also point SDK base URLs at the proxy)\n  \
+<shape>: <Header>[:<prefix>] | basic[:<user>] | query:<name>; default Authorization: Bearer";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudCliCommand {
@@ -264,6 +275,7 @@ pub enum CloudCliCommand {
         provider: String,
         name: String,
         ttl: Option<u64>,
+        profile: Profile,
         json: bool,
     },
     List {
@@ -292,6 +304,14 @@ pub enum CloudCliCommand {
         name: String,
         argv: Vec<String>,
         timeout_secs: u64,
+        proxy: run::ProxyOptions,
+    },
+    /// `run -- <cmd...>`: a command on a bare machine that is deleted afterwards.
+    RunCommand(run::RunCommand),
+    /// Hold a bare machine's credential proxy open until interrupted.
+    Proxy {
+        name: String,
+        proxy: run::ProxyOptions,
     },
     Reconcile,
 }
@@ -508,6 +528,24 @@ where
             }
             Ok(CloudCliCommand::Providers { json })
         }
+        "run" if rest.iter().any(|arg| arg == "--") => {
+            run::parse(rest).map(CloudCliCommand::RunCommand)
+        }
+        "proxy" => {
+            let mut proxy = run::ProxyOptions::default();
+            let mut names = Vec::new();
+            let mut index = 0;
+            while index < rest.len() {
+                if !proxy.take(rest, &mut index)? {
+                    names.push(rest[index].clone());
+                    index += 1;
+                }
+            }
+            Ok(CloudCliCommand::Proxy {
+                name: single_name(&names, verb)?,
+                proxy,
+            })
+        }
         "run" => {
             let mut provider: Option<String> = None;
             let mut name: Option<String> = None;
@@ -581,6 +619,7 @@ where
             let mut provider: Option<String> = None;
             let mut name: Option<String> = None;
             let mut ttl: Option<u64> = None;
+            let mut profile: Option<Profile> = None;
             let mut json = false;
             let mut index = 0;
             while index < rest.len() {
@@ -591,6 +630,18 @@ where
                     }
                     "--name" if name.is_none() => {
                         name = Some(value_after(rest, index, "--name")?);
+                        index += 2;
+                    }
+                    "--profile" if profile.is_none() => {
+                        profile = Some(match value_after(rest, index, "--profile")?.as_str() {
+                            "omo" => Profile::Omo,
+                            "bare" => Profile::Bare,
+                            other => {
+                                return Err(format!(
+                                    "--profile must be bare or omo, got `{other}`\n{CLOUD_USAGE}"
+                                ))
+                            }
+                        });
                         index += 2;
                     }
                     "--ttl" if ttl.is_none() => {
@@ -616,6 +667,7 @@ where
                 provider,
                 name,
                 ttl,
+                profile: profile.unwrap_or_default(),
                 json,
             })
         }
@@ -660,9 +712,13 @@ where
             };
             let mut timeout_secs: Option<u64> = None;
             let mut names = Vec::new();
+            let mut proxy = run::ProxyOptions::default();
             let head = &rest[..separator];
             let mut index = 0;
             while index < head.len() {
+                if verb == "exec" && proxy.take(head, &mut index)? {
+                    continue;
+                }
                 match head[index].as_str() {
                     "--timeout" if verb == "exec" && timeout_secs.is_none() => {
                         let value = value_after(head, index, "--timeout")?;
@@ -689,6 +745,7 @@ where
                     name,
                     argv,
                     timeout_secs: timeout_secs.unwrap_or(EXEC_TIMEOUT_SECONDS),
+                    proxy,
                 }
             })
         }
@@ -886,8 +943,9 @@ async fn run(command: CloudCliCommand) -> i32 {
             provider,
             name,
             ttl,
+            profile,
             json,
-        } => create(&registry, &provider, &name, ttl, json).await,
+        } => create(&registry, &provider, &name, ttl, profile, json).await,
         CloudCliCommand::List { json } => list(&registry, json).await,
         CloudCliCommand::Stop { name } => stop(&registry, &name).await,
         CloudCliCommand::Resume { name } => resume(&registry, &name).await,
@@ -899,7 +957,10 @@ async fn run(command: CloudCliCommand) -> i32 {
             name,
             argv,
             timeout_secs,
-        } => exec(&registry, &name, &argv, timeout_secs).await,
+            proxy,
+        } => exec(&registry, &name, &argv, timeout_secs, proxy).await,
+        CloudCliCommand::RunCommand(command) => run::run_command(&registry, command).await,
+        CloudCliCommand::Proxy { name, proxy } => run::hold_proxy(&registry, &name, proxy).await,
         CloudCliCommand::Reconcile => reconcile(&registry).await,
     }
 }
@@ -954,6 +1015,8 @@ enum CreateStep {
     Enroll,
     /// The host daemon answers, so the first dispatch is not the first failure.
     EnsureHost,
+    /// A bare machine has the one thing the tunnel needs: `python3`.
+    VerifyBare,
 }
 
 impl CreateStep {
@@ -968,6 +1031,7 @@ impl CreateStep {
             CreateStep::ModelEgress => "model_egress",
             CreateStep::Enroll => "enroll",
             CreateStep::EnsureHost => "ensure_host",
+            CreateStep::VerifyBare => "verify_bare",
         }
     }
 }
@@ -988,15 +1052,26 @@ trait ProvisionSteps: Send + Sync {
     async fn model_egress(&self, home: &str) -> Result<ModelEgress, StepFailure>;
     async fn enroll(&self) -> Result<Option<String>, StepFailure>;
     async fn ensure_host(&self) -> Result<(), StepFailure>;
+    async fn verify_bare(&self) -> Result<(), StepFailure>;
 }
 
 /// Run every step in order, stopping at the first failure.
 ///
+/// A bare machine takes none of the steps that install something or push a credential.
 async fn run_steps<S: ProvisionSteps + ?Sized>(
     steps: &S,
     role: Role,
     transport: Transport,
+    profile: Profile,
 ) -> Result<ModelEgress, StepFailure> {
+    if profile == Profile::Bare {
+        eprintln!("[cloud 1/2] waiting for sandbox ready...");
+        steps.wait_ready().await?;
+        eprintln!("[cloud 2/2] checking the bare sandbox...");
+        steps.connect().await?;
+        steps.verify_bare().await?;
+        return Ok(ModelEgress::Direct);
+    }
     eprintln!("[cloud 1/5] waiting for sandbox ready...");
     steps.wait_ready().await?;
     eprintln!("[cloud 2/5] connecting and pushing agent credentials...");
@@ -1040,7 +1115,12 @@ async fn finish_create(
     steps: &dyn ProvisionSteps,
 ) -> Result<ModelEgress, StepFailure> {
     let rollback = MachineRollback { context, provider };
-    rollback_on_failure(&rollback, &row.name, run_steps(steps, role, transport)).await
+    rollback_on_failure(
+        &rollback,
+        &row.name,
+        run_steps(steps, role, transport, row.profile),
+    )
+    .await
 }
 
 /// The production rollback: [`discard`], which deletes the machine and releases its slot.
@@ -1212,6 +1292,13 @@ impl ProvisionSteps for LiveSteps<'_> {
         let access = self.access().await?;
         ensure_host(access).await.map_err(|error| {
             StepFailure::new(format!("{}: {error}", CreateStep::EnsureHost.as_str()))
+        })
+    }
+
+    async fn verify_bare(&self) -> Result<(), StepFailure> {
+        let access = self.access().await?;
+        verify_bare(access).await.map_err(|error| {
+            StepFailure::new(format!("{}: {error}", CreateStep::VerifyBare.as_str()))
         })
     }
 }
@@ -1387,11 +1474,13 @@ async fn acquire_box(
     };
     let pid = owner_pid.unwrap_or_else(std::process::id);
 
-    if let Ok(mut current) = catalog.load().await {
+    if let Ok(current) = catalog.load().await {
         let ready_names: Vec<String> = current
             .rows
             .iter()
             .filter(|r| !r.is_tombstone() && r.state == SandboxState::Ready)
+            // The caller gets a dispatch socket, which only an omo machine can answer.
+            .filter(|r| r.profile == Profile::Omo)
             .filter(|r| explicit_provider.is_none_or(|p| r.provider == p))
             .map(|r| r.name.clone())
             .collect();
@@ -1407,9 +1496,14 @@ async fn acquire_box(
                         if live_ready {
                             match ensure_socket_for_row(provider, &row).await {
                                 Ok((socket_path, remote_home)) => {
-                                    row.last_used_at = now_ms();
-                                    current.upsert(row.clone());
-                                    let _ = catalog.save(&current).await;
+                                    let used_at = now_ms();
+                                    let row_name = row.name.clone();
+                                    row.last_used_at = used_at;
+                                    let _ = catalog
+                                        .modify(move |latest| {
+                                            latest.touch(&row_name, used_at);
+                                        })
+                                        .await;
                                     print_acquired(
                                         &row,
                                         &socket_path,
@@ -1463,7 +1557,7 @@ async fn acquire_box(
             Err(error) => return fail(EXIT_FAILURE, &error),
         };
         eprintln!("[cloud] provisioning pooled box `{machine_name}` on {provider_name}...");
-        match provision_machine(&context, provider_name, &machine_name, ttl).await {
+        match provision_machine(&context, provider_name, &machine_name, ttl, Profile::Omo).await {
             Ok((row, _egress)) => {
                 let Some(provider) = registry.get(&row.provider) else {
                     let _ = pool.release(&row.name, Some(&lease.lease_id), true);
@@ -1544,16 +1638,70 @@ async fn release_box(
         return delete(registry, name).await;
     }
     if let Ok(catalog) = catalog_store() {
-        if let Ok(mut current) = catalog.load().await {
-            if let Some(mut row) = current.row(name).cloned() {
-                row.last_used_at = now_ms();
-                current.upsert(row);
-                let _ = catalog.save(&current).await;
-            }
-        }
+        let row_name = name.to_string();
+        let used_at = now_ms();
+        let _ = catalog
+            .modify(move |latest| {
+                latest.touch(&row_name, used_at);
+            })
+            .await;
     }
     println!("{name} released");
     EXIT_OK
+}
+
+/// A workspace on the box, committed as the baseline a later diff is taken against.
+struct SyncedWorkspace {
+    remote_home: String,
+    remote_cwd: String,
+    file_count: usize,
+    skipped_large: usize,
+    archive_bytes: usize,
+}
+
+async fn upload_workspace(
+    access: &Access,
+    task_id: &str,
+    local_cwd: &str,
+) -> Result<SyncedWorkspace, String> {
+    let packed = sync::pack_local_workspace(Path::new(local_cwd))?;
+    let remote_home = access.home().await?;
+    let archive_bytes = packed.archive_bytes.len();
+    access
+        .push(
+            &remote_home,
+            &sync::remote_archive_rel(task_id),
+            packed.archive_bytes,
+            0o600,
+        )
+        .await
+        .map_err(|error| format!("sync-in upload failed: {error}"))?;
+    let script = sync::build_remote_unpack_script(&remote_home, task_id);
+    let result = access
+        .run(&script, EXEC_TIMEOUT_SECONDS)
+        .await
+        .map_err(|error| format!("sync-in unpack failed: {error}"))?;
+    if result.exit_code != Some(0) {
+        return Err(format!(
+            "sync-in remote unpack exited {:?}: {}",
+            result.exit_code,
+            tail(&result.stderr, 300)
+        ));
+    }
+    let remote_cwd = result
+        .stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| sync::remote_workspace_dir(&remote_home, task_id));
+    Ok(SyncedWorkspace {
+        remote_home,
+        remote_cwd,
+        file_count: packed.file_count,
+        skipped_large: packed.skipped_large,
+        archive_bytes,
+    })
 }
 
 async fn sync_in_workspace(
@@ -1571,48 +1719,15 @@ async fn sync_in_workspace(
         Ok(found) => found,
         Err(code) => return code,
     };
-    let packed = match sync::pack_local_workspace(Path::new(local_cwd)) {
-        Ok(packed) => packed,
-        Err(error) => return fail(EXIT_FAILURE, &error),
-    };
     let access = match open_access(&provider, &row).await {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
-    let remote_home = match access.home().await {
-        Ok(home) => home,
+    let synced = match upload_workspace(&access, &task_id, local_cwd).await {
+        Ok(synced) => synced,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
-    let archive_bytes_len = packed.archive_bytes.len();
-    let archive_rel = sync::remote_archive_rel(&task_id);
-    if let Err(error) = access
-        .push(&remote_home, &archive_rel, packed.archive_bytes, 0o600)
-        .await
-    {
-        return fail(EXIT_FAILURE, &format!("sync-in upload failed: {error}"));
-    }
-    let script = sync::build_remote_unpack_script(&remote_home, &task_id);
-    let result = match access.run(&script, EXEC_TIMEOUT_SECONDS).await {
-        Ok(result) => result,
-        Err(error) => return fail(EXIT_FAILURE, &format!("sync-in unpack failed: {error}")),
-    };
-    if result.exit_code != Some(0) {
-        return fail(
-            EXIT_FAILURE,
-            &format!(
-                "sync-in remote unpack exited {:?}: {}",
-                result.exit_code,
-                tail(&result.stderr, 300)
-            ),
-        );
-    }
-    let remote_cwd = result
-        .stdout
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| sync::remote_workspace_dir(&remote_home, &task_id));
+    let remote_cwd = synced.remote_cwd;
 
     if json {
         println!(
@@ -1621,9 +1736,9 @@ async fn sync_in_workspace(
                 "machine": row.name,
                 "taskId": task_id,
                 "remoteCwd": remote_cwd,
-                "fileCount": packed.file_count,
-                "skippedLarge": packed.skipped_large,
-                "archiveBytes": archive_bytes_len,
+                "fileCount": synced.file_count,
+                "skippedLarge": synced.skipped_large,
+                "archiveBytes": synced.archive_bytes,
             })
         );
     } else {
@@ -1706,6 +1821,7 @@ async fn provision_machine(
     provider_name: &str,
     name: &str,
     ttl: Option<u64>,
+    profile: Profile,
 ) -> Result<(CatalogRow, ModelEgress), (i32, String)> {
     let CreateContext {
         registry,
@@ -1722,6 +1838,12 @@ async fn provision_machine(
             ),
         ));
     };
+    if profile == Profile::Bare && !provider.supports_bare() {
+        return Err((
+            EXIT_REFUSED,
+            format!("BARE_UNSUPPORTED: the credential tunnel is not verified on {provider_name}"),
+        ));
+    }
     sweep_after(registry, catalog).await;
 
     let request = CreateSandbox {
@@ -1737,6 +1859,7 @@ async fn provision_machine(
         catalog,
         slots,
         scheduler,
+        profile,
     )
     .await
     .map_err(|error| {
@@ -1816,7 +1939,7 @@ async fn run_task(
             .map(str::to_string)
             .unwrap_or_else(|| format!("fx-run-{}-{attempt}", unix_seconds()));
         eprintln!("[cloud] provisioning `{machine_name}` on {provider_name}...");
-        match provision_machine(&context, provider_name, &machine_name, ttl).await {
+        match provision_machine(&context, provider_name, &machine_name, ttl, Profile::Omo).await {
             Ok(result) => {
                 provisioned = Some(result);
                 break;
@@ -1904,8 +2027,14 @@ async fn execute_prompt_on_machine(
         .is_err()
     {
         eprintln!("[cloud] opening dispatch socket for `{}`...", row.name);
-        holder_guard = Some(spawn_scoped_holder(&row.name)?);
-        wait_for_socket(&socket_path, Duration::from_secs(30)).await?;
+        let mut child = spawn_scoped_holder(&row.name)?;
+        if let Err(error) =
+            wait_for_scoped_socket(&socket_path, &mut child, Duration::from_secs(45)).await
+        {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+        holder_guard = Some(child);
     }
 
     let socket_str = socket_path.to_string_lossy().to_string();
@@ -2110,7 +2239,7 @@ fn spawn_scoped_holder(name: &str) -> Result<tokio::process::Child, String> {
         .args(["cloud", "socket", name, "--hold"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     command
         .spawn()
@@ -2122,6 +2251,7 @@ async fn create(
     provider_name: &str,
     name: &str,
     ttl: Option<u64>,
+    profile: Profile,
     json: bool,
 ) -> i32 {
     let catalog = match catalog_store() {
@@ -2142,7 +2272,7 @@ async fn create(
         slots: &slots,
         scheduler: &scheduler,
     };
-    create_with(&context, provider_name, name, ttl, json).await
+    create_with(&context, provider_name, name, ttl, profile, json).await
 }
 
 async fn create_with(
@@ -2150,9 +2280,10 @@ async fn create_with(
     provider_name: &str,
     name: &str,
     ttl: Option<u64>,
+    profile: Profile,
     json: bool,
 ) -> i32 {
-    let (row, egress) = match provision_machine(context, provider_name, name, ttl).await {
+    let (row, egress) = match provision_machine(context, provider_name, name, ttl, profile).await {
         Ok(pair) => pair,
         Err((code, detail)) => return fail(code, &detail),
     };
@@ -2170,7 +2301,11 @@ async fn create_with(
         println!("sandbox   {}", row.sandbox_id);
         println!("transport {}", transport_token(transport));
         println!("egress    {}", egress.as_str());
-        println!("socket    ferryx-cli cloud socket {}", row.name);
+        println!("profile   {}", row.profile.as_str());
+        match row.profile {
+            Profile::Omo => println!("socket    ferryx-cli cloud socket {}", row.name),
+            Profile::Bare => println!("exec      ferryx-cli cloud exec {} -- <cmd...>", row.name),
+        }
     }
     sweep_after(context.registry, context.catalog).await;
     EXIT_OK
@@ -2236,7 +2371,7 @@ async fn list_with(registry: &ProviderRegistry, catalog: &CatalogStore, json: bo
 }
 
 async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
-    let (catalog, mut current, row, provider) = match load_row(registry, name).await {
+    let (catalog, _current, row, provider) = match load_row(registry, name).await {
         Ok(found) => found,
         Err(code) => return code,
     };
@@ -2252,8 +2387,13 @@ async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
     }
     let mut updated = row;
     updated.state = state_after(provider.as_ref(), &updated).await;
-    current.upsert(updated.clone());
-    if let Err(error) = catalog.save(&current).await {
+    let updated_to_save = updated.clone();
+    if let Err(error) = catalog
+        .modify(move |latest| {
+            latest.upsert(updated_to_save);
+        })
+        .await
+    {
         return fail(EXIT_FAILURE, &format!("cannot record the stop: {error:?}"));
     }
     println!("{} {}", updated.name, updated.state);
@@ -2262,7 +2402,7 @@ async fn stop(registry: &ProviderRegistry, name: &str) -> i32 {
 }
 
 async fn resume(registry: &ProviderRegistry, name: &str) -> i32 {
-    let (catalog, mut current, row, provider) = match load_row(registry, name).await {
+    let (catalog, _current, row, provider) = match load_row(registry, name).await {
         Ok(found) => found,
         Err(code) => return code,
     };
@@ -2275,8 +2415,13 @@ async fn resume(registry: &ProviderRegistry, name: &str) -> i32 {
     updated.state = state_after(provider.as_ref(), &updated).await;
     // Resuming is use: the idle clock starts again from here.
     updated.last_used_at = now_ms();
-    current.upsert(updated.clone());
-    if let Err(error) = catalog.save(&current).await {
+    let updated_to_save = updated.clone();
+    if let Err(error) = catalog
+        .modify(move |latest| {
+            latest.upsert(updated_to_save);
+        })
+        .await
+    {
         return fail(
             EXIT_FAILURE,
             &format!("cannot record the resume: {error:?}"),
@@ -2363,6 +2508,61 @@ async fn wait_for_socket(path: &Path, budget: Duration) -> Result<(), String> {
     }
 }
 
+/// Wait until a scoped socket holder answers on `path`, surfacing its stderr immediately if the
+/// child exits early instead of waiting out the entire timeout.
+async fn wait_for_scoped_socket(
+    path: &Path,
+    child: &mut tokio::process::Child,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if crate::paired_host::socket_forward::probe(path)
+            .await
+            .is_ok()
+        {
+            if let Some(mut stderr) = child.stderr.take() {
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                });
+            }
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let detail = drain_child_stderr(child).await;
+            return Err(if detail.is_empty() {
+                format!(
+                    "the dispatch socket holder exited with {status} before {} answered",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "the dispatch socket holder exited with {status} before {} answered: {detail}",
+                    path.display()
+                )
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the dispatch socket {} did not answer within {}ms",
+                path.display(),
+                budget.as_millis()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn drain_child_stderr(child: &mut tokio::process::Child) -> String {
+    use tokio::io::AsyncReadExt as _;
+    let Some(mut stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(500), stderr.read_to_end(&mut buf)).await;
+    tail(&String::from_utf8_lossy(&buf), 400)
+}
+
 /// MODE=A: publish a local socket that answers the box's RPC protocol, print it, and let the
 /// holder that serves it outlive this command.
 async fn socket(registry: &ProviderRegistry, name: &str) -> i32 {
@@ -2373,6 +2573,9 @@ async fn socket(registry: &ProviderRegistry, name: &str) -> i32 {
         Ok(found) => found,
         Err(code) => return code,
     };
+    if let Err(code) = require_omo(&row) {
+        return code;
+    }
     let access = match open_access(&provider, &row).await {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
@@ -2398,7 +2601,7 @@ async fn socket(registry: &ProviderRegistry, name: &str) -> i32 {
     }
     // The holder owns the forward, so readiness is proven the same way for both transports: the
     // published path must answer one RPC line.
-    if let Err(error) = wait_for_socket(&path, Duration::from_secs(30)).await {
+    if let Err(error) = wait_for_socket(&path, Duration::from_secs(45)).await {
         return fail(EXIT_FAILURE, &error);
     }
     println!("{}", path.display());
@@ -2417,6 +2620,9 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
         Ok(found) => found,
         Err(code) => return code,
     };
+    if let Err(code) = require_omo(&row) {
+        return code;
+    }
     match row.transport {
         Transport::Ssh => {
             #[cfg(not(unix))]
@@ -2472,9 +2678,33 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                     };
                     let files = files.clone();
                     let box_home = home.clone();
+                    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
                     let mut bridge = tokio::spawn(async move {
-                        serve_model_bridge(&program, &files, &box_home).await
+                        serve_model_bridge(&program, &files, &box_home, Some(ready_tx)).await
                     });
+                    // Wait until `model-bridge.py` binds its loopback listener and sends its
+                    // `ready` frame before running the in-box `--probe`; launching both at once
+                    // races and fails with Connection refused.
+                    let listening = tokio::select! {
+                        waited = tokio::time::timeout(Duration::from_secs(30), ready_rx) => match waited {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(_)) => Err("the bridge channel closed before listening".to_string()),
+                            Err(_) => Err("the model bridge did not report ready within 30s".to_string()),
+                        },
+                        joined = &mut bridge => {
+                            let detail = match joined {
+                                Ok(Ok(())) => "the channel closed before listening".to_string(),
+                                Ok(Err(error)) => error,
+                                Err(error) => error.to_string(),
+                            };
+                            Err(detail)
+                        }
+                    };
+                    if let Err(error) = listening {
+                        eprintln!("cannot bridge {name}'s model calls: {error}");
+                        bridge.abort();
+                        return EXIT_FAILURE;
+                    }
                     let mut probe = Box::pin(prove_model_bridge(&access, &home));
                     let ready = tokio::select! {
                         result = &mut probe => Some(result),
@@ -2620,6 +2850,7 @@ async fn serve_model_bridge(
     program: &str,
     files: &crate::ssh::socket_forward::MachineFiles,
     home: &str,
+    mut ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), String> {
     let local = local_home()?;
     let models = std::fs::read(local.join(MODELS_FILE))
@@ -2662,7 +2893,13 @@ async fn serve_model_bridge(
         let Some(frame) = read_frame(&mut output).await? else {
             return Ok(());
         };
-        if frame.get("t").and_then(Value::as_str) != Some("req") {
+        let kind = frame.get("t").and_then(Value::as_str);
+        if matches!(kind, Some("ready" | "req")) {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        if kind != Some("req") {
             continue;
         }
         let writer = writer.clone();
@@ -2854,6 +3091,9 @@ async fn mhc(registry: &ProviderRegistry, name: &str, argv: &[String]) -> i32 {
         Ok(found) => found,
         Err(code) => return code,
     };
+    if let Err(code) = require_omo(&row) {
+        return code;
+    }
     let access = match open_access(&provider, &row).await {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
@@ -2877,17 +3117,34 @@ async fn mhc(registry: &ProviderRegistry, name: &str, argv: &[String]) -> i32 {
 }
 
 /// One-shot command on the box, exit code passed through unchanged.
-async fn exec(registry: &ProviderRegistry, name: &str, argv: &[String], timeout_secs: u64) -> i32 {
+async fn exec(
+    registry: &ProviderRegistry,
+    name: &str,
+    argv: &[String],
+    timeout_secs: u64,
+    proxy: run::ProxyOptions,
+) -> i32 {
     let (catalog, _current, row, provider) = match load_row(registry, name).await {
         Ok(found) => found,
         Err(code) => return code,
     };
+    if row.profile == Profile::Bare {
+        let code = run::exec_bare(&catalog, &row, &provider, argv, timeout_secs, proxy).await;
+        sweep_after(registry, &catalog).await;
+        return code;
+    }
+    if proxy != run::ProxyOptions::default() {
+        return fail(
+            EXIT_REFUSED,
+            &format!("NOT_BARE: {name} was created with the omo profile; credential options and --cwd need `cloud create --profile bare`"),
+        );
+    }
     let access = match open_access(&provider, &row).await {
         Ok(access) => access,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
     let command = exec_command_line(argv);
-    let result = match access.run(&command, timeout_secs).await {
+    let result = match while_in_use(&catalog, name, access.run(&command, timeout_secs)).await {
         Ok(result) => result,
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
@@ -3354,6 +3611,64 @@ async fn establish_model_egress(
         ));
     }
     Ok(egress)
+}
+
+/// The tunnel's box half is a stdlib Python script, so `python3` is all a bare machine must have.
+async fn verify_bare(access: &Access) -> Result<(), String> {
+    let result = access.run("command -v python3 >/dev/null", 60).await?;
+    if result.exit_code != Some(0) {
+        return Err(format!(
+            "the sandbox image has no python3, which the credential tunnel needs: {}",
+            tail(&result.stderr, 300)
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a verb that talks to the omo runtime on a machine that was created without one.
+fn require_omo(row: &CatalogRow) -> Result<(), i32> {
+    match row.profile {
+        Profile::Omo => Ok(()),
+        Profile::Bare => Err(fail(
+            EXIT_REFUSED,
+            &format!(
+                "BARE_MACHINE: {} has no agent runtime; run a command with `ferryx-cli cloud exec {} -- <cmd...>`",
+                row.name, row.name
+            ),
+        )),
+    }
+}
+
+/// How often a running command marks its machine as used. Below the 60 s floor of an idle window,
+/// so no permitted window can expire under a live command.
+const USE_HEARTBEAT: Duration = Duration::from_secs(20);
+
+/// Drive `work` while keeping `name` out of the sweep's idle stop. The hard deadline still holds.
+async fn while_in_use<T>(
+    catalog: &CatalogStore,
+    name: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    let mut work = std::pin::pin!(work);
+    let mut beat = tokio::time::interval(USE_HEARTBEAT);
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            result = &mut work => return result,
+            _ = beat.tick() => {
+                let row_name = name.to_string();
+                let used_at = now_ms();
+                if let Err(error) = catalog
+                    .modify(move |latest| {
+                        latest.touch(&row_name, used_at);
+                    })
+                    .await
+                {
+                    eprintln!("[cloud] cannot mark {name} as in use: {error:?}");
+                }
+            }
+        }
+    }
 }
 
 /// `omo host ensure`, run before any dispatch: the host daemon exits after 15 minutes idle.
@@ -3909,6 +4224,7 @@ fn row_json(row: &CatalogRow, live: Option<SandboxState>) -> Value {
         "hardDeadline": row.hard_deadline,
         "socketPath": row.socket_path,
         "slot": row.slot,
+        "profile": row.profile.as_str(),
     })
 }
 
@@ -4148,9 +4464,39 @@ mod tests {
                 provider: "e2b".into(),
                 name: "box-1".into(),
                 ttl: None,
+                profile: Profile::Omo,
                 json: false,
             })
         );
+        assert!(matches!(
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "create",
+                "--provider",
+                "e2b",
+                "--name",
+                "b",
+                "--profile",
+                "bare"
+            ]),
+            Ok(CloudCliCommand::Create {
+                profile: Profile::Bare,
+                ..
+            })
+        ));
+        assert!(parse(&[
+            "ferryx-cli",
+            "cloud",
+            "create",
+            "--provider",
+            "e2b",
+            "--name",
+            "b",
+            "--profile",
+            "x"
+        ])
+        .is_err());
         assert_eq!(
             parse(&[
                 "ferryx-cli",
@@ -4168,6 +4514,7 @@ mod tests {
                 provider: "e2b".into(),
                 name: "box-1".into(),
                 ttl: Some(1_800),
+                profile: Profile::Omo,
                 json: true,
             })
         );
@@ -4250,6 +4597,7 @@ mod tests {
                 name: "box-1".into(),
                 argv: vec!["uname".into(), "-a".into()],
                 timeout_secs: EXEC_TIMEOUT_SECONDS,
+                proxy: run::ProxyOptions::default(),
             })
         );
         // Without `--` there is no way to tell the remote argv from this parser's own flags.
@@ -4273,6 +4621,7 @@ mod tests {
             name: "box-1".into(),
             argv: vec!["make".into()],
             timeout_secs: 7_200,
+            proxy: run::ProxyOptions::default(),
         };
         assert_eq!(parse(&args), Ok(expected));
         // `mhc` keeps refusing every option before `--`.
@@ -4417,6 +4766,7 @@ mod tests {
             state: SandboxState::Ready,
             socket_path: None,
             slot: Some("record-1".into()),
+            profile: Profile::Omo,
         };
         let live = row_json(&row, Some(SandboxState::Stopped));
         assert_eq!(live["state"], "stopped");
@@ -4871,6 +5221,65 @@ mod housekeeping_tests {
         async fn ensure_host(&self) -> Result<(), StepFailure> {
             self.step(CreateStep::EnsureHost)
         }
+
+        async fn verify_bare(&self) -> Result<(), StepFailure> {
+            self.step(CreateStep::VerifyBare)
+        }
+    }
+
+    /// The whole point of a bare machine: no step that installs an engine, pushes a credential or
+    /// enrolls a relay record is ever reached, and a failure still deletes the machine.
+    #[tokio::test]
+    async fn a_bare_create_runs_no_credential_step_and_rolls_back_on_failure() {
+        let fixture = Fixture::new();
+        let provider = std::sync::Arc::new(crate::cloud_host::provider::fake::FakeProvider::new());
+        let mut registry = ProviderRegistry::new();
+        registry.insert("fake", provider.clone());
+        let created = lifecycle::create_with_scheduler(
+            provider.as_ref(),
+            "fake",
+            CreateSandbox {
+                idempotency_key: "fx-bare".to_string(),
+                name: "bare-1".to_string(),
+                ttl_seconds: None,
+                env: BTreeMap::new(),
+            },
+            &fixture.catalog,
+            &fixture.slots,
+            &fixture.scheduler,
+            Profile::Bare,
+        )
+        .await
+        .expect("created");
+
+        let steps = FaultySteps::failing_at(CreateStep::VerifyBare);
+        let failure = finish_create(
+            fixture.context(&registry),
+            provider.as_ref(),
+            &created.row,
+            Role::Relay,
+            Transport::Relay,
+            &steps,
+        )
+        .await
+        .expect_err("verify_bare failed");
+        assert!(
+            failure.detail.starts_with("verify_bare"),
+            "{}",
+            failure.detail
+        );
+        assert_eq!(
+            steps.reached(),
+            vec![
+                CreateStep::WaitReady,
+                CreateStep::Connect,
+                CreateStep::VerifyBare
+            ]
+        );
+        assert!(
+            provider.live_ids().is_empty(),
+            "the bare machine is still billing"
+        );
     }
 
     /// Every step a relay create runs, in order, so a step added to `run_steps` without a case
@@ -4911,6 +5320,7 @@ mod housekeeping_tests {
                 &fixture.catalog,
                 &fixture.slots,
                 &fixture.scheduler,
+                Profile::Omo,
             )
             .await
             .expect("created");
@@ -4987,6 +5397,7 @@ mod housekeeping_tests {
             &fixture.catalog,
             &fixture.slots,
             &fixture.scheduler,
+            Profile::Omo,
         )
         .await
         .expect("created");
@@ -5047,6 +5458,7 @@ mod housekeeping_tests {
             &fixture.catalog,
             &fixture.slots,
             &fixture.scheduler,
+            Profile::Omo,
         )
         .await
         .expect("created");
@@ -5110,6 +5522,7 @@ mod housekeeping_tests {
             &fixture.catalog,
             &fixture.slots,
             &fixture.scheduler,
+            Profile::Omo,
         )
         .await
         .expect("created");
@@ -5156,7 +5569,7 @@ mod housekeeping_tests {
         let context = fixture.context(&registry);
 
         assert_eq!(
-            create_with(&context, "nope", "box-1", None, false).await,
+            create_with(&context, "nope", "box-1", None, Profile::Omo, false).await,
             EXIT_USAGE
         );
         // The pre-create sweep lists every provider, so a check moved after it shows up here.
@@ -5209,6 +5622,7 @@ mod housekeeping_tests {
             state: SandboxState::Stopped,
             socket_path: None,
             slot: None,
+            profile: Profile::Omo,
         });
         fixture.catalog.save(&catalog).await.expect("saved");
 
@@ -5661,6 +6075,10 @@ mod housekeeping_tests {
         assert!(
             MODEL_BRIDGE_SCRIPT.contains("!I"),
             "the bridge has no length framing"
+        );
+        assert!(
+            MODEL_BRIDGE_SCRIPT.contains("\"ready\""),
+            "the bridge must signal readiness after binding its loopback port"
         );
         assert_eq!(BOX_MODEL_BRIDGE, ".ferryx-cloud/model-bridge.py");
         assert_eq!(

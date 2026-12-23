@@ -438,7 +438,7 @@ describe("TabBar", () => {
 
     fireEvent.contextMenu(getTab("main"));
     expect(menuItem("close").enabled).toBe(false);
-    expect(menuItem("pin").label).toBe("Unpin tab");
+    expect(menuItem("pin").label).toBe("Unpin Tab");
     clickMenuItem("pin");
     expect(onTogglePin).toHaveBeenLastCalledWith("tab-a", false);
     expect(onClose).not.toHaveBeenCalled();
@@ -1069,5 +1069,85 @@ describe("TabBar account launch", () => {
     });
     expect(onLaunchAgent).toHaveBeenCalledWith(agents[0], null);
     expect(screen.queryByTestId("agent-account-launch-dialog")).toBeNull();
+  });
+
+  it("drops stale async listOtherWindows replies when another tab menu opens first", async () => {
+    let resolveFirst!: (windows: string[]) => void;
+    let resolveSecond!: (windows: string[]) => void;
+    const listOtherWindows = vi
+      .fn<() => Promise<string[]>>()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve; }));
+    const onMoveTabToWindow = vi.fn();
+
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "alpha"), terminalTab("tab-b", "beta")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={vi.fn()}
+        onMoveTabToWindow={onMoveTabToWindow}
+        listOtherWindows={listOtherWindows}
+      />,
+    );
+
+    const { openNativePopupMenu } = await import("../lib/nativeMenu");
+    vi.mocked(openNativePopupMenu).mockClear();
+
+    fireEvent.contextMenu(getTab("alpha"));
+    fireEvent.contextMenu(getTab("beta"));
+
+    await act(async () => {
+      resolveSecond(["win-2"]);
+      await Promise.resolve();
+    });
+    expect(openNativePopupMenu).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst(["win-stale"]);
+      await Promise.resolve();
+    });
+    // The stale first response must be ignored.
+    expect(openNativePopupMenu).toHaveBeenCalledTimes(1);
+    clickMenuItem("move-window:win-2");
+    expect(onMoveTabToWindow).toHaveBeenCalledWith("tab-b", "win-2");
+  });
+
+  it("opens the new-tab menu on empty tab-strip right-click and tab menu on Shift+F10", async () => {
+    const onAdd = vi.fn();
+    render(
+      <TabBar
+        tabs={[terminalTab("tab-a", "alpha")]}
+        activeTabId="tab-a"
+        onActivate={vi.fn()}
+        onClose={vi.fn()}
+        onAdd={onAdd}
+      />,
+    );
+
+    const { openNativePopupMenu } = await import("../lib/nativeMenu");
+    vi.mocked(openNativePopupMenu).mockClear();
+
+    fireEvent.contextMenu(screen.getByTestId("tab-strip"));
+    expect(openNativePopupMenu).toHaveBeenLastCalledWith(
+      "cmd_native_new_tab_menu",
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
+    clickMenuItem("new-terminal");
+    expect(onAdd).toHaveBeenCalledTimes(1);
+
+    vi.mocked(openNativePopupMenu).mockClear();
+    fireEvent.keyDown(getTab("alpha"), { key: "F10", shiftKey: true });
+    expect(openNativePopupMenu).toHaveBeenLastCalledWith(
+      "cmd_native_tab_context_menu",
+      expect.any(Array),
+      expect.any(Object),
+      expect.any(Function),
+      expect.any(AbortSignal),
+    );
   });
 });

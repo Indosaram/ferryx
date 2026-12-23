@@ -48,6 +48,7 @@ import {
   paneSelectionOption,
   RemoteWorkspaceMirror,
   sidebarRowOption,
+  sidebarSessionOption,
   sshOwnerTarget,
   useRemoteDesktopSidebar,
   workspaceDisplayLabel,
@@ -70,19 +71,28 @@ import {
   type ReasoningEffortId,
 } from "./chat/ModelReasoningSheet";
 import {
-  decodeStructuredCapabilities,
-  type StructuredModelInfo,
-  type StructuredPermissionMode,
-} from "../lib/structuredChatTypes";
+  buildSessionAgentLaunchStartup,
+  isChatPermissionMode,
+  LAUNCHABLE_CHAT_HARNESSES,
+  normalizeLaunchAgentId,
+  SESSION_AGENT_LAUNCH_CAPABILITY,
+  type ChatPermissionMode,
+  type SessionCreateStartup,
+} from "../lib/chatLaunchTypes";
 import { ChatDensityProvider } from "./chat/ChatDensityContext";
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
-import { agentDisplayNameForType } from "../lib/agentTitle";
+import { sessionLabel } from "./sessionLabel";
 import { machineDisplayLabel } from "../lib/machineLabel";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
 import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
-import { RemoteFileViewerSheet, WORKTREE_FILE_READ_ROUTE, type FileViewerTarget } from "./RemoteFileViewerSheet";
-import type { RemoteSidebarTarget } from "./RemoteSidebar";
+import {
+  RemoteFileViewerSheet,
+  WORKTREE_FILE_READ_ROUTE,
+  type FileReadSendOptions,
+  type FileViewerTarget,
+} from "./RemoteFileViewerSheet";
+import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
@@ -120,11 +130,6 @@ import {
 import { ReferencePromptCard } from "./chat/ReferencePromptCard";
 import { referenceAnswerAttachmentStore } from "./chat/promptAttach/referencePromptAttach";
 import { answerAttachSeam, composerControlsFromCapabilities } from "./chat/workspace/seams";
-import {
-  bindStructuredChatRemote,
-  remoteStructuredChatTransport,
-  STRUCTURED_CHAT_EVENTS_TIMEOUT_MS,
-} from "../lib/structuredChatRemote";
 import { imageActionHandlers } from "./chat/messages/imageActions";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { saveRenderMath } from "../lib/paneChatPreferences";
@@ -195,6 +200,7 @@ import {
   type ReferencePartRenderContext,
 } from "./chat/MobileChatComponents";
 import {
+  buildRemoteSessionCreateRequest,
   hostTransportUrl,
   noteTokenRotation,
   onDeviceTokenRotated,
@@ -226,7 +232,6 @@ import {
 } from "./useAccountWorktrees";
 import {
   cookieSessionLabel,
-  credentialOrNull,
   currentPageHostname,
   onCookieSessionExpired,
   probeCookieSession,
@@ -273,20 +278,6 @@ const RemoteBrowserNoTab = lazy(() =>
 const MobileChatWorkspace = lazy(() =>
   import("./chat/MobileChatWorkspace").then((m) => ({ default: m.MobileChatWorkspace }))
 );
-
-const StructuredChatPane = lazy(() =>
-  import("./chat/structured/StructuredChatPane").then((m) => ({ default: m.StructuredChatPane }))
-);
-
-const REMOTE_STRUCTURED_PROVIDERS = new Set([
-  "codex",
-  "claude",
-  "maho",
-  "omo",
-  "antigravity",
-  "opencode",
-  "cline",
-]);
 import {
   getStoredAccountSessionToken,
   getStoredAccountId,
@@ -344,6 +335,7 @@ import {
 import { directSidebarInventory } from "./directSidebarInventory";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
 import { AccountButton } from "./home/AccountButton";
+import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
 import { PhoneHomeView } from "./home/PhoneHomeView";
 import { SupervisorSessionStrip } from "./home/SupervisorSessionStrip";
@@ -355,7 +347,7 @@ import { usePhonePanel, type PanelActionResult } from "./supervisorPanel/usePhon
 import type { SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
 import {
   effectivePanelState,
-  NO_HUB_HOST_MESSAGE,
+  noHubHostMessage,
   panelSessionTarget,
   pickSetupHost,
   pinPanelHost,
@@ -397,6 +389,7 @@ import {
   REPAIR_REQUIRED,
 } from "./relayE2E";
 import { userFacingError } from "./userFacingError";
+import { collapseAgentFailures, collapseAgentFailureTurns } from "./chat/agentFailure";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import { createRemoteMailTransport } from "./remoteMailTransport";
@@ -415,15 +408,22 @@ type SelectionFailureCode =
   | "EXTERNAL_WORKTREE_UNSUPPORTED"
   | "INVENTORY_INCOMPLETE"
   | "CREATE_FAILED"
-  | "SELECT_FAILED";
+  | "SELECT_FAILED"
+  | "AGENT_NOT_INSTALLED"
+  | "AGENT_LAUNCH_UNSUPPORTED"
+  | "AGENT_LAUNCH_CAPABILITY_MISSING"
+  | "OUTCOME_UNKNOWN";
 
 /** Host capability: git writes may target the repository root checkout (no slug). */
 export const GIT_ROOT_CHECKOUT_CAPABILITY = "gitRootCheckout";
 
+/** Restore outcomes the phone home answers by itself (the list is the choice), so no notice is shown. */
+const SILENT_RESTORE_OUTCOMES: ReadonlySet<string> = new Set(["session-gone", "worktree-gone", "machine-unknown"]);
+
 /** A selection refusal with its cause as a code; the status stays for diagnostics only. */
 export class SelectionFailure extends Error {
-  constructor(readonly code: SelectionFailureCode, readonly status?: number) {
-    super(status === undefined ? code : `${code} (${status})`);
+  constructor(readonly code: SelectionFailureCode, readonly status?: number, readonly detail?: string | null) {
+    super(detail ?? (status === undefined ? code : `${code} (${status})`));
     this.name = "SelectionFailure";
   }
 }
@@ -439,6 +439,10 @@ const SELECTION_FAILURE_COPY: Record<SelectionFailureCode, string> = {
   INVENTORY_INCOMPLETE: "Your computer is still listing its terminals. Try again in a moment.",
   CREATE_FAILED: "Couldn't start a new terminal on your computer. Try again.",
   SELECT_FAILED: "Your computer didn't accept that choice. Try again.",
+  AGENT_NOT_INSTALLED: "That agent isn't installed on your computer.",
+  AGENT_LAUNCH_UNSUPPORTED: "Your computer doesn't support launching that agent with those options.",
+  AGENT_LAUNCH_CAPABILITY_MISSING: "Update Ferryx on your computer to start a chat",
+  OUTCOME_UNKNOWN: "Your computer didn't confirm whether the chat started. It will not be started again on its own.",
 };
 
 /** The refusal in plain words; an SSH project names the computer that reaches it, since that
@@ -448,7 +452,20 @@ export function selectionErrorMessage(error: unknown, machineName?: string | nul
   if (error instanceof SelectionFailure && error.code === "SSH_NO_TERMINAL" && name) {
     return `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`;
   }
-  if (error instanceof SelectionFailure) return SELECTION_FAILURE_COPY[error.code];
+  if (error instanceof SelectionFailure && error.code === "AGENT_LAUNCH_CAPABILITY_MISSING") {
+    return `Update Ferryx on ${name || "your computer"} to start a chat`;
+  }
+  if (error instanceof SelectionFailure) {
+    const detail = error.detail?.trim();
+    if (
+      (error.code === "AGENT_NOT_INSTALLED" || error.code === "AGENT_LAUNCH_UNSUPPORTED") &&
+      detail &&
+      detail !== error.code
+    ) {
+      return detail;
+    }
+    return SELECTION_FAILURE_COPY[error.code];
+  }
   return userFacingError(error, { action: "open this worktree" });
 }
 
@@ -641,8 +658,6 @@ const ROUTE_LABEL: Record<CandidateEndpointType, string> = {
   tailscale: "Tailscale direct",
   relay: "Relay",
 };
-/** The key a shell overlay's history entry carries; the phone screens use their own key. */
-const OVERLAY_HISTORY_KEY = "ferryxOverlay";
 /** How long a tapped phone alert waits for its session before it is reported as gone. */
 const ALERT_TAP_TIMEOUT_MS = 10000;
 
@@ -1205,6 +1220,23 @@ function continuationMachineErrorCode(body: unknown): string | null {
   return error === null ? null : chatText(error.code);
 }
 
+function continuationMachineErrorMessage(body: unknown): string | null {
+  const error = chatRecord(chatRecord(body)?.error);
+  return error === null ? null : chatText(error.message);
+}
+
+type SelectContextLaunchOptions = {
+  readonly startup?: SessionCreateStartup;
+  readonly requestId?: string;
+  readonly onCreatedSession?: (created: {
+    readonly sessionId: string;
+    readonly daemonEpoch: string | null;
+    readonly agentType: string | null;
+  }) => void;
+  readonly onFailure?: (error: unknown) => void;
+  readonly onSettled?: () => void;
+};
+
 /**
  * Classify a continuation create response.
  *
@@ -1350,6 +1382,8 @@ export async function fetchChatSessionRows(args: {
 }
 
 const CHAT_REFRESH_WARNING = "Couldn't refresh the chat. Showing the last messages received.";
+/** The same failure while there is nothing on screen yet; the read repeats every few seconds. */
+const CHAT_LOAD_WARNING = "Couldn't load this chat yet. Trying again.";
 const CHAT_UNAVAILABLE_WARNING = "This session's chat can't be shown on this phone.";
 const CHAT_NO_READER_WARNING =
   "No agent is running in this terminal, so there is no chat to show. Open the terminal to see its output.";
@@ -1430,6 +1464,9 @@ function chatTurnDuration(startedAt?: string | null, endedAt?: string | null): s
   const start = Date.parse(startedAt);
   const end = Date.parse(endedAt);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  // A turn stamped with the same start and end (still streaming, or a record without timing)
+  // has no measured work time; "Worked for 0ms" would be a false claim.
+  if (end - start < 1000) return undefined;
   return formatReferenceDuration(end - start);
 }
 
@@ -1473,7 +1510,9 @@ function chatSlideJoin(previous: readonly MobileChatMessageProps[], next: readon
 function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[] {
   return page.turns.map((turn) => {
     const seed = chatTurnSeed(turn);
-    const text = turn.parts
+    // The agent's own failed requests arrive as `Error: ...` text; they are notices, not prose.
+    const parts = turn.role === "assistant" ? collapseAgentFailures(turn.parts) : turn.parts;
+    const text = parts
       .map((part) =>
         part.kind === "text" || part.kind === "thinking" || part.kind === "compact" ? part.text : null,
       )
@@ -1484,7 +1523,7 @@ function mapReferenceTurns(page: ReferenceHistoryPage): MobileChatMessageProps[]
       role: turn.role,
       content: text,
       timestamp: turn.startedAt ?? undefined,
-      referenceParts: turn.parts,
+      referenceParts: parts,
       referenceSource: turn.source ?? null,
       referenceAbandoned: turn.abandoned ?? null,
       referenceMeta: turn.meta ?? null,
@@ -1711,7 +1750,7 @@ function referenceChatReadQuery(
   params.set("ownerId", ownerId);
   params.set("epoch", epoch);
   params.set("backendSessionId", backendSessionId);
-  params.set("registryId", canonicalReferenceRegistryId(registryId));
+  params.set("registryId", registryId);
   const providerSessionId = target.providerSessionId;
   if (typeof providerSessionId === "string" && providerSessionId.trim().length > 0) {
     params.set("providerSessionId", providerSessionId);
@@ -1740,8 +1779,7 @@ async function readChatErrorCode(response: Response): Promise<string> {
   return chatStatusErrorCode(response.status);
 }
 
-/** One history read, bound to the target and the registry entry the pane runs. */
-async function readChatHistory(args: {
+type ChatHistoryReadArgs = {
   baseUrl: string;
   sessionId: string;
   token: string;
@@ -1752,11 +1790,39 @@ async function readChatHistory(args: {
   after?: ReferenceHistoryAnchor | null;
   signal?: AbortSignal;
   transport?: Pick<TunnelTransport, "fetchLike"> | null;
-}): Promise<
+};
+
+type ChatHistoryRead =
   | { kind: "page"; page: ReferenceHistoryPage; fence: ReferenceHistoryFence; fingerprints: readonly (string | null)[] }
   | { kind: "delta"; delta: Extract<import("./chat/referenceTypes").ReferenceHistoryDeltaResponse, { mode: "delta" }>; fence: ReferenceHistoryFence }
-  | { kind: "reset"; reason: import("./chat/referenceTypes").ReferenceHistoryResetReason; page: ReferenceHistoryPage; fence: ReferenceHistoryFence }
-> {
+  | { kind: "reset"; reason: import("./chat/referenceTypes").ReferenceHistoryResetReason; page: ReferenceHistoryPage; fence: ReferenceHistoryFence };
+
+/** Daemon incarnations that read an mhc transcript only under its reader's id (`omo`). */
+const readerIdOnlyHosts = new Set<string>();
+
+/**
+ * One history read, bound to the target and the registry entry the pane runs.
+ *
+ * The host lists models by running the CLI this id names, so mhc is read as `maho`: under the
+ * reader's id `omo` a computer without the omo CLI lists none. A host that does not know `maho`
+ * answers with plain scrollback and is read again under the reader's id.
+ */
+async function readChatHistory(args: ChatHistoryReadArgs): Promise<ChatHistoryRead> {
+  const readerId = canonicalReferenceRegistryId(args.registryId);
+  const { ownerId, epoch } = args.target.target;
+  const host = `${ownerId}\u0000${epoch}`;
+  const isMaho = readerId === "omo" && args.registryId.trim().toLowerCase() !== "omo";
+  if (!isMaho || readerIdOnlyHosts.has(host)) {
+    return fetchChatHistory({ ...args, registryId: readerId });
+  }
+  const read = await fetchChatHistory({ ...args, registryId: "maho" });
+  if (read.kind === "delta" || read.page.availability !== "scrollback") return read;
+  const retried = await fetchChatHistory({ ...args, registryId: readerId });
+  if (retried.kind === "delta" || retried.page.availability !== "scrollback") readerIdOnlyHosts.add(host);
+  return retried;
+}
+
+async function fetchChatHistory(args: ChatHistoryReadArgs): Promise<ChatHistoryRead> {
   const path = `${referenceChatRoute(args.sessionId, "history")}?${referenceChatReadQuery(
     args.target,
     args.registryId,
@@ -2044,8 +2110,9 @@ export function sameRemoteWorktree(a: RemoteWorktreeRef, b: RemoteWorktreeRef): 
  */
 export function viewModeAfterOpen(
   current: RemoteViewMode,
-  opened: { readonly sameWorktree: boolean; readonly createTerminal: boolean },
+  opened: { readonly sameWorktree: boolean; readonly createTerminal: boolean; readonly preferTerminal?: boolean },
 ): RemoteViewMode {
+  if (opened.preferTerminal) return "terminal";
   if (opened.sameWorktree && (current === "chat" || current === "terminal")) return current;
   return opened.createTerminal ? "terminal" : "chat";
 }
@@ -2077,13 +2144,14 @@ export function machineTabsFromInventory(
     }
     return [{
       id: entry.sessionId,
-      label: entry.title ?? "Terminal",
+      label: sessionLabel(entry, worktreeLabel),
       sessionId: entry.sessionId,
       ...(worktreeSlug ? { worktreeSlug } : {}),
       ...(worktreeLabel ? { worktreeLabel } : {}),
       ...(scope?.worktreePath ? { worktreePath: scope.worktreePath } : {}),
       ...(entry.daemonEpoch ? { daemonEpoch: entry.daemonEpoch } : {}),
       ...(entry.activityState ? { activityState: entry.activityState } : {}),
+      ...(entry.explicitIdle ? { explicitIdle: true } : {}),
       ...(entry.agentType ? { agentType: entry.agentType } : {}),
     }];
   });
@@ -2145,6 +2213,13 @@ export const RemoteHostConnection: React.FC<{
   const modelRef = useRef(model);
   /** The session opened on this phone, including continuation, kept over desktop refreshes. */
   const localSessionRef = useRef<{ workspaceId: string; tabId: string; terminal: RemoteTerminalItem } | null>(null);
+  /** Direct-mode freshly launched pane kept over early /workspace/state refreshes before desktop adoption. */
+  const pendingDirectLaunchRef = useRef<{
+    workspaceId: string;
+    tab: RemoteTerminalTabInfo;
+    terminal: RemoteTerminalItem;
+    startedAt: number;
+  } | null>(null);
   const modelMachineIdRef = useRef<string | null>(null);
   // Set by every user-driven selection that names a session or tab: the read-only
   // desktop-context sync must never replace an independently chosen session.
@@ -2154,6 +2229,8 @@ export const RemoteHostConnection: React.FC<{
   const [selectorOpen, setSelectorOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  /** Where the open Actions sheet shows the terminal's own options. */
+  const [terminalOptionsSlot, setTerminalOptionsSlot] = useState<HTMLDivElement | null>(null);
   const [phoneAlertsOpen, setPhoneAlertsOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [chatPreferencesOpen, setChatPreferencesOpen] = useState(false);
@@ -2218,6 +2295,9 @@ export const RemoteHostConnection: React.FC<{
   const followUpIdleClockRef = useRef<FollowUpIdleClock>({ seq: 0, wasIdle: false, targetKey: null, answeredKey: null });
   const followUpIdleConsumedRef = useRef(0);
   const followUpIdleDeliveredTurnRef = useRef<string | null>(null);
+  const launchPendingSessionsRef = useRef<Set<string>>(new Set());
+  const pendingLaunchDeliveryRef = useRef<{ readonly sessionId: string; readonly text: string } | null>(null);
+  const preserveLaunchFailureOnceRef = useRef(false);
   const chatFollowUpQueueRef = useRef(false);
   const chatActivityRef = useRef<string | null>(null);
   const chatPromptRef = useRef<ReferencePrompt | null>(null);
@@ -2334,8 +2414,10 @@ export const RemoteHostConnection: React.FC<{
     /** Ephemeral like sessionId: a published Inbox row opens only what already runs. */
     attachOnly?: boolean;
     createTerminal?: boolean;
+    preferTerminal?: boolean;
     continuitySource?: "explicit" | "restore" | "follow";
     continuityPublication?: PhoneContinuityPublication | null;
+    launchOptions?: SelectContextLaunchOptions;
   } | null>(null);
   // Read by selection callbacks so their identities (and the event socket that depends
   // on them) do not churn every time the account target changes.
@@ -2509,6 +2591,8 @@ export const RemoteHostConnection: React.FC<{
     optimisticSocketSessionIdRef.current = null;
     optimisticSocketClosedRef.current = false;
     pendingSelectionRef.current = null;
+    localSessionRef.current = null;
+    pendingDirectLaunchRef.current = null;
     lateSelectionRef.current = null;
     selectionRequestAcceptedRef.current = false;
     selectionEventReceivedRef.current = false;
@@ -2579,6 +2663,12 @@ export const RemoteHostConnection: React.FC<{
   } = accountDiscovery;
   const accountDiscoveryRef = useRef(accountDiscovery);
   accountDiscoveryRef.current = accountDiscovery;
+  // Moving to another computer closes the previous one's connection; it is linked again at once,
+  // because the account supervisor may be running there.
+  const relinkComputers = accountDiscovery.relink;
+  useEffect(() => {
+    void relinkComputers();
+  }, [activeTunnelConnection, relinkComputers]);
   // Phone home: the signed-in account email (Account sheet) and the per-machine fan-out of
   // `/api/v1/events` frames the supervisor feed listens to.
   const [accountEmail, setAccountEmail] = useState<string | null>(() => getStoredAccountEmail());
@@ -2704,7 +2794,9 @@ export const RemoteHostConnection: React.FC<{
     if (!continuityLoaded || restoreAttemptedForTokenRef.current === accountSessionToken) return;
     const result = resolveAccountContinuity(continuityPointer, accountDiscovery);
     if (result.kind !== "session-alive") {
-      if (result.kind !== "absent") setContinuityNotice(continuityRestoreMessages[result.kind]);
+      // A last session that is simply gone needs no notice: the home list is the choice.
+      // Such an outcome also takes back the "Finding your last session" an earlier pass published.
+      setContinuityNotice(result.kind === "absent" || SILENT_RESTORE_OUTCOMES.has(result.kind) ? null : continuityRestoreMessages[result.kind]);
       /* Only a pointer that names a target this account can no longer reach justifies spending
          the attempt on the device-local target. A listing that is still in flight, a partial
          listing, or a transport error says nothing about the target being gone: falling back
@@ -3281,14 +3373,59 @@ export const RemoteHostConnection: React.FC<{
     if (!next || workspaceRefreshVersionRef.current !== refreshVersion) return null;
     // A session opened on this phone stays on screen while it is listed:
     // a desktop refresh updates the mirror around it, never takes it back.
+    const DIRECT_LAUNCH_ADOPTION_GRACE_MS = 15_000;
     const local = localSessionRef.current;
+    const pendingLaunch = pendingDirectLaunchRef.current;
     const localTab = local && next.context.workspaceId === local.workspaceId
-      ? next.context.terminalTabs?.find((tab) => tab.id === local.tabId && tab.sessionId === local.terminal.sessionId)
+      ? next.context.terminalTabs?.find(
+          (tab) =>
+            (tab.id === local.tabId && tab.sessionId === local.terminal.sessionId) ||
+            tab.sessionId === local.terminal.sessionId,
+        )
       : undefined;
-    if (local && !localTab) localSessionRef.current = null;
+    if (localTab && pendingLaunch && localTab.sessionId === pendingLaunch.terminal.sessionId) {
+      pendingDirectLaunchRef.current = null;
+    }
+    const preservePendingLaunch = Boolean(
+      local &&
+      !localTab &&
+      pendingLaunch &&
+      pendingLaunch.terminal.sessionId === local.terminal.sessionId &&
+      next.context.workspaceId === pendingLaunch.workspaceId &&
+      Date.now() - pendingLaunch.startedAt < DIRECT_LAUNCH_ADOPTION_GRACE_MS,
+    );
+    if (local && !localTab && !preservePendingLaunch) {
+      localSessionRef.current = null;
+      if (pendingLaunch && pendingLaunch.terminal.sessionId === local.terminal.sessionId) {
+        pendingDirectLaunchRef.current = null;
+      }
+    }
     const shown = localTab && local
-      ? { ...next, context: { ...next.context, activeTabId: local.tabId, activeTerminal: local.terminal } }
-      : next;
+      ? {
+          ...next,
+          context: {
+            ...next.context,
+            activeTabId: localTab.id,
+            activeTerminal: {
+              ...local.terminal,
+              ...(localTab.label ? { title: localTab.label } : {}),
+            },
+          },
+        }
+      : preservePendingLaunch && pendingLaunch
+        ? {
+            ...next,
+            context: {
+              ...next.context,
+              activeTabId: pendingLaunch.tab.id,
+              activeTerminal: pendingLaunch.terminal,
+              terminalTabs: [
+                ...(next.context.terminalTabs ?? []).filter((tab) => tab.id !== pendingLaunch.tab.id),
+                pendingLaunch.tab,
+              ],
+            },
+          }
+        : next;
     setModel(shown);
     return shown;
   }, [loadWorkspace]);
@@ -3771,7 +3908,8 @@ export const RemoteHostConnection: React.FC<{
       if (pendingSelectionRef.current !== option) return;
       if (creationSessionsRef.current) {
         setCreationError("Your computer didn't confirm the new terminal. Check it before trying again.");
-      } else if (initialAccountTargetRef.current) {
+      } else if (initialAccountTargetRef.current && initialAccountTargetRef.current.continuitySource !== "restore") {
+        // An automatic restore that the computer never confirms is not the person's failed pick.
         setCreationError("Your computer didn't confirm this worktree. It may be asleep. Try again or go back.");
       }
       clearPendingSelection();
@@ -3780,8 +3918,12 @@ export const RemoteHostConnection: React.FC<{
     }, CONFIRMATION_TIMEOUT_MS);
   }, [clearPendingSelection]);
 
-  const selectContextOnce = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
-    if (!token || pendingSelectionRef.current) return false;
+  const selectContextOnce = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
+    const startup: SessionCreateStartup = launchOptions?.startup ?? { kind: "shell" };
+    if (!token || pendingSelectionRef.current) {
+      launchOptions?.onSettled?.();
+      return false;
+    }
     const publication = source === "explicit" ? (capturedPublication === undefined ? beginContinuityPublication() : capturedPublication) : null;
     if (source === "explicit") {
       exactContinuityRestoreRef.current = false;
@@ -3790,8 +3932,9 @@ export const RemoteHostConnection: React.FC<{
     }
     // A user selection naming a session (or an explicit tab) is an independent choice:
     // the read-only desktop-context sync must never replace it afterwards.
-    independentSessionRef.current = Boolean(requestedOption.sessionId || requestedOption.tabId);
+    independentSessionRef.current = Boolean(requestedOption.sessionId || requestedOption.tabId || startup.kind === "agentLaunch");
     localSessionRef.current = null;
+    pendingDirectLaunchRef.current = null;
     // A picker can reuse an option object; each attempt needs its own identity.
     const option = { ...requestedOption };
     lateSelectionRef.current = null;
@@ -3825,6 +3968,27 @@ export const RemoteHostConnection: React.FC<{
         ...(option.tabId ? { tabId: option.tabId } : {}),
         ...(!option.tabId && option.sessionId ? { sessionId: option.sessionId } : {}),
         ...(createTerminal ? { createTerminal: true } : {}),
+      };
+
+      const classifyCreateError = (resStatus: number, errBody: unknown, hasExternalWorktreePath: boolean): SelectionFailure => {
+        const errCode = continuationMachineErrorCode(errBody);
+        const errMessage = continuationMachineErrorMessage(errBody);
+        if (startup.kind === "agentLaunch") {
+          if (continuationCreateDisposition(resStatus, errBody) === "unknown") {
+            return new SelectionFailure("OUTCOME_UNKNOWN", resStatus, errMessage);
+          }
+          if (errCode === "AGENT_NOT_INSTALLED") {
+            return new SelectionFailure("AGENT_NOT_INSTALLED", resStatus, errMessage);
+          }
+          if (errCode === "AGENT_LAUNCH_UNSUPPORTED") {
+            return new SelectionFailure("AGENT_LAUNCH_UNSUPPORTED", resStatus, errMessage);
+          }
+        }
+        if (hasExternalWorktreePath && resStatus === 400 && errCode === "INVALID_REQUEST") {
+          return new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED", resStatus);
+        }
+        if (option.workspaceId.startsWith("ssh:")) return new SelectionFailure("SSH_NO_TERMINAL", resStatus);
+        return new SelectionFailure(resStatus >= 500 ? "SERVER" : "CREATE_FAILED", resStatus, errMessage);
       };
 
       if (activeTunnelConnection) {
@@ -3974,6 +4138,24 @@ export const RemoteHostConnection: React.FC<{
           if (option.workspaceId.startsWith("ssh:")) {
             throw new SelectionFailure("SSH_NO_TERMINAL");
           }
+          if (startup.kind === "agentLaunch") {
+            let gateway = chatGatewayRef.current;
+            if (gateway === null) {
+              gateway = await readChatGatewayIdentity({
+                baseUrl: chatBaseUrlRef.current,
+                token,
+                transport: activeTunnelConnection.transport,
+              });
+              if (!attemptIsCurrent()) return false;
+              if (gateway !== null) {
+                chatGatewayRef.current = gateway;
+                setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
+              }
+            }
+            if (!gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
+              throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
+            }
+          }
           if (!isComplete) {
             throw new SelectionFailure("INVENTORY_INCOMPLETE");
           }
@@ -3984,56 +4166,60 @@ export const RemoteHostConnection: React.FC<{
           ) {
             throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED");
           }
-          const createPayload = {
-            requestId: crypto.randomUUID(),
+          const createPayload = buildRemoteSessionCreateRequest({
+            requestId: launchOptions?.requestId ?? crypto.randomUUID(),
             workspaceId: option.workspaceId,
-            worktree: option.worktreeSlug
-              ? { wsId: option.workspaceId, slug: option.worktreeSlug }
-              : null,
-            ...(optionWorktreePath ? { worktreePath: optionWorktreePath } : {}),
-            cols: 80,
-            rows: 24,
-            inheritFromSessionId: null,
-            cwdRelative: null,
-            startup: { kind: "shell" },
-          };
-          const createRes = await activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify(createPayload),
+            worktreeSlug: option.worktreeSlug,
+            worktreePath: optionWorktreePath,
+            startup,
           });
+          let createRes: { status: number; headers?: Record<string, string>; body: Uint8Array };
+          try {
+            createRes = await activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify(createPayload),
+            });
+          } catch (postError) {
+            if (startup.kind === "agentLaunch") {
+              throw new SelectionFailure("OUTCOME_UNKNOWN");
+            }
+            throw postError;
+          }
           if (!attemptIsCurrent()) return false;
 
           if (createRes.status >= 200 && createRes.status < 300) {
-            targetSession = JSON.parse(new TextDecoder().decode(createRes.body));
+            let parsedCreated: unknown = null;
+            try {
+              parsedCreated = JSON.parse(new TextDecoder().decode(createRes.body));
+            } catch {
+              parsedCreated = null;
+            }
+            if (startup.kind === "agentLaunch" && createdSessionIdentity(parsedCreated) === null) {
+              throw new SelectionFailure("OUTCOME_UNKNOWN", createRes.status);
+            }
+            targetSession = parsedCreated as MinimalMachineSession;
             noteSessionsPayload(machineId, { completeness: "partial", sessions: [targetSession] });
           } else {
             status = createRes.status;
-            if (optionWorktreePath && createRes.status === 400) {
-              let errCode: string | null = null;
-              try {
-                const errBody = JSON.parse(new TextDecoder().decode(createRes.body));
-                errCode = continuationMachineErrorCode(errBody);
-              } catch {
-                // Non-JSON error body
-              }
-              if (errCode === "INVALID_REQUEST") {
-                throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED", createRes.status);
-              }
+            let errBody: unknown = null;
+            try {
+              errBody = JSON.parse(new TextDecoder().decode(createRes.body));
+            } catch {
+              errBody = null;
             }
-            // A computer that reaches the project over SSH cannot spawn there (the desktop answers
-            // INVALID_PATH or a 5xx); report that, not a retryable generic failure.
-            if (option.workspaceId.startsWith("ssh:")) throw new SelectionFailure("SSH_NO_TERMINAL", createRes.status);
-            throw new SelectionFailure(createRes.status >= 500 ? "SERVER" : "CREATE_FAILED", createRes.status);
+            throw classifyCreateError(createRes.status, errBody, Boolean(optionWorktreePath));
           }
         }
 
         if (targetSession) {
           ok = true;
           const sid = targetSession.target?.sessionId ?? targetSession.sessionId;
+          const resolvedAgentType =
+            targetSession.agentType ?? (startup.kind === "agentLaunch" ? startup.agentType : undefined);
           if (sid && publication?.isCurrent()) {
             const target = { machineId: activeTunnelConnection.machine.machineId, workspaceId: option.workspaceId, worktreeSlug: option.worktreeSlug ?? null, sessionId: sid };
             setAccountLastSelectedTarget(relayUrl, {
@@ -4069,6 +4255,13 @@ export const RemoteHostConnection: React.FC<{
             if (!optionWorktreePath) {
               setAccountPreferredSessionId(relayUrl, machineId, option.workspaceId, option.worktreeSlug, sid);
             }
+            if (createTerminal) {
+              launchOptions?.onCreatedSession?.({
+                sessionId: sid,
+                daemonEpoch: epoch !== undefined && epoch !== null ? String(epoch) : null,
+                agentType: resolvedAgentType ?? null,
+              });
+            }
           }
 
           const isRunning = targetSession.running !== false;
@@ -4088,13 +4281,13 @@ export const RemoteHostConnection: React.FC<{
                 ...baseTabs,
                 {
                   id: sid,
-                  label: targetSession.title ?? "Terminal",
+                  label: targetSession.title ?? (resolvedAgentType ? harnessDescriptor(resolvedAgentType).label : "Terminal"),
                   sessionId: sid,
                   ...(option.worktreeSlug ? { worktreeSlug: option.worktreeSlug } : {}),
                   ...(contextLabel ? { worktreeLabel: contextLabel } : {}),
                   ...(optionWorktreePath ? { worktreePath: optionWorktreePath } : {}),
                   ...(epoch !== undefined && epoch !== null ? { daemonEpoch: String(epoch) } : {}),
-                  ...(targetSession.agentType ? { agentType: targetSession.agentType } : {}),
+                  ...(resolvedAgentType ? { agentType: resolvedAgentType } : {}),
                 },
               ]
             : baseTabs;
@@ -4107,7 +4300,7 @@ export const RemoteHostConnection: React.FC<{
               ? {
                   sessionId: sid,
                   running: isRunning,
-                  title: targetSession.title ?? "Terminal",
+                  title: targetSession.title ?? (resolvedAgentType ? harnessDescriptor(resolvedAgentType).label : "Terminal"),
                   workspaceId: option.workspaceId,
                   worktreeLabel: contextLabel,
                 }
@@ -4135,6 +4328,132 @@ export const RemoteHostConnection: React.FC<{
           clearPendingSelection(true);
           return true;
         }
+      } else if (startup.kind === "agentLaunch") {
+        if (option.workspaceId.startsWith("ssh:")) {
+          throw new SelectionFailure("SSH_NO_TERMINAL");
+        }
+        let gateway = chatGatewayRef.current;
+        if (gateway === null) {
+          gateway = await readChatGatewayIdentity({
+            baseUrl: transportBaseUrl,
+            token,
+            signal: selectionAbortRef.current.signal,
+          });
+          if (!attemptIsCurrent()) return false;
+          if (gateway !== null) {
+            chatGatewayRef.current = gateway;
+            setChatGatewayAnswer({ scope: chatGatewayScope(token, transportBaseUrl), identity: gateway });
+          }
+        }
+        if (!gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
+          throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
+        }
+        if (
+          directWorktreePath &&
+          chatGatewayRef.current !== null &&
+          !chatGatewayRef.current.capabilities.includes(EXTERNAL_WORKTREE_SPAWN_V1)
+        ) {
+          throw new SelectionFailure("EXTERNAL_WORKTREE_UNSUPPORTED");
+        }
+        const createPayload = buildRemoteSessionCreateRequest({
+          requestId: launchOptions?.requestId ?? crypto.randomUUID(),
+          workspaceId: option.workspaceId,
+          worktreeSlug: option.worktreeSlug,
+          worktreePath: directWorktreePath,
+          startup,
+        });
+        let response: Response;
+        try {
+          response = await remoteFetch(
+            transportBaseUrl,
+            "/api/v1/sessions",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+              body: JSON.stringify(createPayload),
+              signal: selectionAbortRef.current.signal,
+            },
+          );
+        } catch {
+          throw new SelectionFailure("OUTCOME_UNKNOWN");
+        }
+        if (!attemptIsCurrent()) return false;
+        let parsedBody: unknown = null;
+        try {
+          parsedBody = await response.json();
+        } catch {
+          parsedBody = null;
+        }
+        if (!response.ok) {
+          throw classifyCreateError(response.status, parsedBody, Boolean(directWorktreePath));
+        }
+        const created = createdSessionIdentity(parsedBody);
+        if (created === null) {
+          throw new SelectionFailure("OUTCOME_UNKNOWN", response.status);
+        }
+        const createdRow = chatRecord(parsedBody);
+        const resolvedAgentType = (createdRow ? chatText(createdRow.agentType) : null) ?? startup.agentType;
+        const resolvedTitle = (createdRow ? chatText(createdRow.title) : null) ?? harnessDescriptor(resolvedAgentType).label;
+        const epoch = created.daemonEpoch;
+        if (epoch !== null) {
+          sessionEpochsRef.current.set(created.sessionId, epoch);
+          setSessionEpochs((prev) => ({ ...prev, [created.sessionId]: epoch }));
+        }
+        option.sessionId = created.sessionId;
+        launchOptions?.onCreatedSession?.({
+          sessionId: created.sessionId,
+          daemonEpoch: epoch,
+          agentType: resolvedAgentType,
+        });
+        const contextLabel = option.worktreeLabel ?? option.worktreeSlug ?? modelRef.current.context.worktreeLabel ?? "main";
+        const active: RemoteTerminalItem = {
+          sessionId: created.sessionId,
+          running: true,
+          title: resolvedTitle,
+          workspaceId: option.workspaceId,
+          worktreeLabel: contextLabel,
+          ...(epoch !== null ? { daemonEpoch: epoch } : {}),
+        };
+        independentSessionRef.current = true;
+        localSessionRef.current = { workspaceId: option.workspaceId, tabId: created.sessionId, terminal: active };
+        const existingTabs = modelRef.current.context.workspaceId === option.workspaceId
+          ? (modelRef.current.context.terminalTabs ?? [])
+          : [];
+        const nextTab: RemoteTerminalTabInfo = {
+          id: created.sessionId,
+          sessionId: created.sessionId,
+          label: resolvedTitle,
+          agentType: resolvedAgentType,
+          ...(option.worktreeSlug ? { worktreeSlug: option.worktreeSlug } : {}),
+          ...(contextLabel ? { worktreeLabel: contextLabel } : {}),
+          ...(directWorktreePath ? { worktreePath: directWorktreePath } : {}),
+          ...(epoch !== null ? { daemonEpoch: epoch } : {}),
+        };
+        pendingDirectLaunchRef.current = {
+          workspaceId: option.workspaceId,
+          tab: nextTab,
+          terminal: active,
+          startedAt: Date.now(),
+        };
+        const terminalTabs = existingTabs.some((tab) => tab.sessionId === created.sessionId)
+          ? existingTabs.map((tab) => (tab.sessionId === created.sessionId ? { ...tab, ...nextTab } : tab))
+          : [...existingTabs, nextTab];
+        const nextContext = {
+          workspaceId: option.workspaceId,
+          worktreeSlug: option.worktreeSlug ?? null,
+          worktreeLabel: contextLabel,
+          ...(directWorktreePath ? { worktreePath: directWorktreePath } : {}),
+          activeTerminal: active,
+          activeTabId: created.sessionId,
+          terminalTabs,
+        };
+        workspaceRefreshVersionRef.current += 1;
+        modelRef.current = { ...modelRef.current, context: nextContext };
+        setModel((prev) => ({ ...prev, context: nextContext }));
+        setInitialAccountTarget(null);
+        setCreationError(null);
+        clearPendingSelection(true);
+        return true;
       } else {
         if (
           directWorktreePath &&
@@ -4165,11 +4484,34 @@ export const RemoteHostConnection: React.FC<{
     } catch (error) {
       if (!attemptIsCurrent()) return false;
       console.warn("Selection failed", error);
-      setCreationError(selectionErrorMessage(error, activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null));
+      if (startup.kind === "agentLaunch" && initialAccountTargetRef.current) {
+        if (!modelRef.current.context.workspaceId) {
+          const contextLabel = option.worktreeLabel ?? option.worktreeSlug ?? "main";
+          const fallbackContext = {
+            workspaceId: option.workspaceId,
+            worktreeSlug: option.worktreeSlug ?? null,
+            worktreeLabel: contextLabel,
+            ...(option.worktreePath ? { worktreePath: option.worktreePath } : {}),
+            activeTerminal: null,
+            activeTabId: null,
+            terminalTabs: [],
+          };
+          modelRef.current = { ...modelRef.current, context: fallbackContext };
+          setModel((prev) => ({ ...prev, context: fallbackContext }));
+        }
+        preserveLaunchFailureOnceRef.current = true;
+        setInitialAccountTarget(null);
+      }
+      launchOptions?.onFailure?.(error);
+      // Only a pick the person made gets the inline error; an automatic restore or desktop follow
+      // that misses (its session closed meanwhile) must not leave a banner on the home screen.
+      if (source === "explicit" && startup.kind !== "agentLaunch") {
+        setCreationError(selectionErrorMessage(error, activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null));
+      }
       clearPendingSelection();
       if (source === "restore") {
         const failure = continuityRestoreFailureFor(error instanceof SelectionFailure ? error : null);
-        setContinuityNotice(continuityRestoreMessages[failure]);
+        if (!SILENT_RESTORE_OUTCOMES.has(failure)) setContinuityNotice(continuityRestoreMessages[failure]);
         // Only "the session this machine no longer lists" revokes the connection; a transient
         // refusal leaves it in place so the released marker can retry on the next change.
         if (failure === "session-gone") {
@@ -4186,6 +4528,8 @@ export const RemoteHostConnection: React.FC<{
         }
       }
       return false;
+    } finally {
+      launchOptions?.onSettled?.();
     }
   }, [activeTunnelConnection, armConfirmationTimeout, clearPendingSelection, confirmSelection, model, token, transportBaseUrl, relayUrl, disconnect, beginContinuityPublication]);
 
@@ -4193,7 +4537,7 @@ export const RemoteHostConnection: React.FC<{
      selection succeeded: a refused pick (SESSION_GONE, a stale epoch) keeps the current view.
      A pathless slugless pick that names a session of this checkout (an inventory row of the tab
      strip or Sessions sheet) is this checkout, not the repository root. */
-  const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null): Promise<boolean> => {
+  const selectContext = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     const current = model.context;
     const namesCurrentSession = Boolean(requestedOption.sessionId)
       && (current.terminalTabs ?? []).some((tab) => tab.sessionId === requestedOption.sessionId && !tab.worktreeSlug);
@@ -4206,11 +4550,19 @@ export const RemoteHostConnection: React.FC<{
     // Opening a worktree (its row, a desktop follow, an unpaned session) is what lands in Chat.
     const paneNavigation = Boolean(requestedOption.tabId)
       && (current.terminalTabs ?? []).some((tab) => tab.id === requestedOption.tabId);
-    const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication);
+    const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication, launchOptions);
+    if (launchOptions?.startup?.kind === "agentLaunch") {
+      if (viewModeRef.current !== "chat") setViewMode("chat");
+      return ok;
+    }
     if (!ok || source === "restore") return ok;
     // The desktop moving its focus within this worktree is not an open; another worktree is.
     if (source === "follow" && sameWorktree) return ok;
-    const nextView = viewModeAfterOpen(viewModeRef.current, { sameWorktree: sameWorktree || paneNavigation, createTerminal });
+    const nextView = viewModeAfterOpen(viewModeRef.current, {
+      sameWorktree: sameWorktree || paneNavigation,
+      createTerminal,
+      preferTerminal: Boolean(requestedOption.preferTerminal),
+    });
     if (nextView !== viewModeRef.current) setViewMode(nextView);
     return ok;
   }, [model.context, selectContextOnce, setViewMode]);
@@ -4258,7 +4610,20 @@ export const RemoteHostConnection: React.FC<{
       ...(target.sessionId ? { sessionId: target.sessionId } : {}),
       ...(target.daemonEpoch ? { daemonEpoch: target.daemonEpoch } : {}),
       ...(target.attachOnly ? { attachOnly: true } : {}),
-    }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication).then((confirmed) => {
+      ...(target.preferTerminal ? { preferTerminal: true } : {}),
+    }, Boolean(target.createTerminal), target.continuitySource ?? "explicit", target.continuityPublication, target.launchOptions).then((confirmed) => {
+      // A refused switch beside an open session keeps that session and says why above it. A
+      // failed agent launch on mobile also returns to the chat view so the failure banner, Retry,
+      // and View terminal replace the connecting spinner.
+      const isAgentLaunch = target.launchOptions?.startup?.kind === "agentLaunch";
+      if (
+        !confirmed &&
+        generation === accountSelectionGenerationRef.current &&
+        (isAgentLaunch ||
+          (desktopSidebar && target.continuitySource === "explicit" && modelRef.current.context.activeTerminal))
+      ) {
+        setInitialAccountTarget(null);
+      }
       if (target.continuitySource !== "restore" || generation !== accountSelectionGenerationRef.current ||
         account !== accountSessionTokenRef.current) return;
       restoreAttemptInFlightRef.current = false;
@@ -4275,7 +4640,7 @@ export const RemoteHostConnection: React.FC<{
         setContinuityNotice(null);
       }
     });
-  }, [token, activeTunnelConnection, initialAccountTarget, selectContext, initialRetry, releaseExactContinuityRestore]);
+  }, [token, activeTunnelConnection, desktopSidebar, initialAccountTarget, selectContext, initialRetry, releaseExactContinuityRestore]);
 
   /* Always-follow (account route): the machine's published desktop focus is the view.
      After a connection is established and whenever the desktop publishes a focus change,
@@ -4525,7 +4890,21 @@ export const RemoteHostConnection: React.FC<{
     [panelHostId, panelCanSend, supervisorBus],
   );
   // The panel is the home with or without a hub: no pinned host is the setup card, not a fallback.
-  const panelState = effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading);
+  const panelHostName = phoneSupervisor.machines.find((machine) => machine.machineId === panelHostId)?.label;
+  // Memoized: the name is written into every session row, and the panel re-renders on identity.
+  const panelSessionTitles = useMemo(
+    () => new Map(Object.values(accountDiscovery.sessionInventories).flatMap((inventory) =>
+      inventory.entries.flatMap((entry) => {
+        const label = sessionLabel(entry, entry.workspaceId);
+        // A plain terminal has no name of its own; the host's folder name says more.
+        return label === "Terminal" ? [] : [[entry.sessionId, label] as const];
+      }))),
+    [accountDiscovery.sessionInventories],
+  );
+  const panelState = useMemo(
+    () => effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles),
+    [panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
+  );
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
   const onlineAccountMachines = accountDiscovery.machines.filter((m) => m.online);
   const panelComputerLabel =
@@ -4539,7 +4918,7 @@ export const RemoteHostConnection: React.FC<{
   const panelTurnOn = async (): Promise<PanelActionResult> => {
     if (panelHostId !== null) return phonePanel.actions.turnOn();
     if (setupHost.kind !== "host") {
-      return { ok: false, stale: false, message: setupHost.kind === "none" ? NO_HUB_HOST_MESSAGE : SEVERAL_HUB_HOSTS_MESSAGE };
+      return { ok: false, stale: false, message: setupHost.kind === "none" ? noHubHostMessage(phoneSupervisor.host, phoneSupervisor.machines) : SEVERAL_HUB_HOSTS_MESSAGE };
     }
     const result = await phoneSupervisor.startHub(setupHost.machineId);
     return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: result.message };
@@ -4550,6 +4929,16 @@ export const RemoteHostConnection: React.FC<{
   const panelLease = phoneHome ? null : supervisorLeaseCards(phoneSupervisor, false);
   const [decisionGoneAtMs, setDecisionGoneAtMs] = useState<number | null>(null);
   const phoneLeaseNotices = phoneHome ? supervisorLeaseNotices(phoneSupervisor) : [];
+  // Lease news replaces the setup card, but archived goals alone do not say why there is nobody
+  // to talk to: without this line the screen has no message box and no reason for it.
+  if (panelState.kind === "ready" && panelHostId === null && setupHost.kind === "none" &&
+    phoneLeaseNotices.length > 0 && !phoneLeaseNotices.some((notice) => notice.tone === "warning")) {
+    phoneLeaseNotices.push({
+      key: "no-supervisor-host",
+      tone: "warning",
+      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{noHubHostMessage(phoneSupervisor.host, phoneSupervisor.machines)}</p>,
+    });
+  }
   if (phoneHome && decisionGoneAtMs !== null) {
     phoneLeaseNotices.push({
       key: `decision-gone:${decisionGoneAtMs}`,
@@ -4779,42 +5168,13 @@ export const RemoteHostConnection: React.FC<{
     }
   };
   const phoneBack = phoneNav.back;
-  // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
-  // show, so the screen returns to the home it came from.
-  /* Platform back closes the topmost shell overlay before it walks the phone screens: an open
-     sheet, drawer or picker owns one history entry, and a popstate while it is open closes it.
-     Closing it any other way pops that entry so back never revisits a closed overlay. */
-  /* The worktree drawer, host drawer, Account sheet, overflow sheet, and session switcher all own
-     their entries through useOverlayHistory; counting them here too would push twice and pop an
-     incoming sheet (such as Actions -> Search) on the next tick. */
-  const overlayOpen = !desktopSidebar && phoneAlertsOpen;
-  const overlayEntryRef = useRef(false);
-  useEffect(() => {
-    if (!overlayOpen) {
-      if (overlayEntryRef.current) {
-        overlayEntryRef.current = false;
-        if (window.history.state?.[OVERLAY_HISTORY_KEY]) window.history.back();
-      }
-      return;
-    }
-    if (!overlayEntryRef.current) {
-      overlayEntryRef.current = true;
-      const base = window.history.state && typeof window.history.state === "object" ? window.history.state : {};
-      window.history.pushState({ ...base, [OVERLAY_HISTORY_KEY]: true }, "");
-    }
-    const onPop = (event: PopStateEvent) => {
-      if ((event.state as Record<string, unknown> | null)?.[OVERLAY_HISTORY_KEY]) return;
-      overlayEntryRef.current = false;
-      setPhoneAlertsOpen(false);
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, [overlayOpen]);
   /** The worktree a phone tap is opening while its tunnel is acquired; shown at once on the Session screen. */
   const [phoneOpening, setPhoneOpening] = useState<string | null>(null);
   const openPhoneSessionRef = useRef<(option: AccountWorktreeOption) => void>(() => {});
   const openPanelSessionRef = useRef<(sessionRef: string) => void>(() => {});
   const phoneSessionLost = phoneHome && phoneNav.screen.kind === "session" && !token && !initialAccountTarget && phoneOpening === null;
+  // A selection backed out of on the Session screen ("Back to Worktrees") leaves no session to
+  // show, so the screen returns to the home it came from.
   useEffect(() => {
     if (phoneSessionLost) phoneBack();
   }, [phoneBack, phoneSessionLost]);
@@ -4908,18 +5268,22 @@ export const RemoteHostConnection: React.FC<{
       const observed = entry.activityState ?? null;
       const snapshot = tab.activityState ?? null;
       const nextActivity = observed ?? snapshot;
+      const nextExplicitIdle = nextActivity ? undefined : (entry.explicitIdle ?? tab.explicitIdle);
       const nextAgent = entry.agentType ?? tab.agentType;
       const nextEpoch = entryEpoch ?? tab.daemonEpoch;
       if (
         nextActivity === snapshot &&
+        nextExplicitIdle === tab.explicitIdle &&
         nextAgent === tab.agentType &&
         nextEpoch === tab.daemonEpoch
       ) {
         return tab;
       }
+      const { explicitIdle: _prevExplicitIdle, ...restTab } = tab;
       return {
-        ...tab,
+        ...restTab,
         ...(nextActivity ? { activityState: nextActivity } : {}),
+        ...(nextExplicitIdle ? { explicitIdle: true } : {}),
         ...(nextAgent ? { agentType: nextAgent } : {}),
         ...(nextEpoch !== undefined && nextEpoch !== null ? { daemonEpoch: nextEpoch } : {}),
       };
@@ -4946,37 +5310,20 @@ export const RemoteHostConnection: React.FC<{
       ? activeMachineInventory?.entries.find((entry) => entry.sessionId === activeChatSessionId)?.agentType
       : null)
     ?? null;
-  const chatActivity = activeObservedTab?.activityState ?? null;
+  const chatActivity = activeObservedTab?.activityState ?? (activeObservedTab?.explicitIdle ? "idle" : null);
   // The gateway's own capabilities answer is the exact value the route compares a target
-  // against, so it wins; the session row is the fallback for a host that publishes it there.
+  // against, so it wins for existing sessions; a freshly launched session prefers the epoch
+  // returned by POST /api/v1/sessions so a lagging gateway cache never drops its first message.
+  const sessionDaemonEpoch = effectiveSessionId
+    ? sessionEpochs[effectiveSessionId] ?? sessionEpochsRef.current.get(effectiveSessionId) ?? null
+    : null;
   const chatDaemonEpoch =
-    chatGateway?.daemonEpoch ??
-    (effectiveSessionId
-      ? sessionEpochs[effectiveSessionId] ?? sessionEpochsRef.current.get(effectiveSessionId) ?? null
-      : null);
+    (effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)
+      ? sessionDaemonEpoch ?? chatGateway?.daemonEpoch
+      : chatGateway?.daemonEpoch ?? sessionDaemonEpoch) ?? null;
   const chatAgentIsNative = referenceNativeKindIsNative(
     referenceNativeKindFromRegistryId(chatAgentType ?? ""),
   );
-  // The pane's own liveness signal, as the workspace mirror publishes it. Nothing here invents
-  // a turn: a running pane simply offers Stop instead of Send.
-  // The desktop omits activityState once a turn is seen and not working. A published pane with
-  // no working mark is that idle observation; a missing pane, or a prompt not yet read, is not.
-  // waiting (daemon blocked) and any other explicit mark are not idle.
-  const chatIsRunning = chatActivity === "working" || chatPrompt !== null;
-  const chatObservedIdle = referenceChatObservedIdle({
-    tabPresent: activeObservedTab != null,
-    activity: chatActivity,
-    promptPresent: chatPrompt !== null,
-    promptKnown: chatPromptKnown,
-  });
-  const chatFollowUpQueue = chatPage?.composer?.followUp.queue === true;
-  chatFollowUpIdleRef.current = chatObservedIdle;
-  chatFollowUpQueueRef.current = chatFollowUpQueue;
-  chatActivityRef.current = chatActivity;
-  chatPromptRef.current = chatPrompt;
-  chatPageRef.current = chatPage;
-  chatDeltaCapableRef.current = chatGateway?.capabilities.includes(REFERENCE_HISTORY_DELTA_V1) === true;
-
   const chatReferenceTarget = useMemo<ReferenceTargetRef | null>(() => {
     // The owner is the authority the gateway PUBLISHED, on the same instance lifetime as the
     // epoch. The workspace this UI happens to be showing is not a substitute: with no published
@@ -5000,6 +5347,36 @@ export const RemoteHostConnection: React.FC<{
     };
   }, [chatDaemonEpoch, chatGateway, chatProviderSession, effectiveSessionId]);
   const chatTargetKey = chatReferenceTarget === null ? null : referenceTargetKey(chatReferenceTarget);
+  // The pane's own liveness signal, as the workspace mirror publishes it. Nothing here invents
+  // a turn: a running pane simply offers Stop instead of Send.
+  // Existing panes treat omitted activityState as idle; a freshly launched pane waits for an
+  // explicit idle/done mark so its first message is never typed before the agent finishes starting.
+  const chatIsRunning = chatActivity === "working" || chatPrompt !== null;
+  const hasLaunchQueuedMessage = chatQueued.some(
+    (row) => row.phase === "queued" && row.requireExplicitIdle === true,
+  );
+  const chatRequiresExplicitIdle =
+    (effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)) ||
+    hasLaunchQueuedMessage ||
+    (chatReferenceTarget !== null && referenceFollowUps.requiresExplicitIdle(chatReferenceTarget));
+  const chatObservedIdle = referenceChatObservedIdle({
+    tabPresent: activeObservedTab != null,
+    activity: chatActivity,
+    promptPresent: chatPrompt !== null,
+    promptKnown: chatPromptKnown,
+    requireExplicitIdle: chatRequiresExplicitIdle,
+  });
+  if (chatObservedIdle && effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)) {
+    launchPendingSessionsRef.current.delete(effectiveSessionId);
+  }
+  const chatFollowUpQueue = chatPage?.composer?.followUp.queue === true;
+  const canDrainFollowUps = chatFollowUpQueue || hasLaunchQueuedMessage;
+  chatFollowUpIdleRef.current = chatObservedIdle;
+  chatFollowUpQueueRef.current = canDrainFollowUps;
+  chatActivityRef.current = chatActivity;
+  chatPromptRef.current = chatPrompt;
+  chatPageRef.current = chatPage;
+  chatDeltaCapableRef.current = chatGateway?.capabilities.includes(REFERENCE_HISTORY_DELTA_V1) === true;
   // Settings -> Chat (t3code activity-log.md): tool-row visibility and the announcement level are
   // device-local preferences; the remote surface reads the same ones the desktop pane does, so a
   // setting changed in Settings applies to both without a per-surface copy.
@@ -5160,6 +5537,7 @@ export const RemoteHostConnection: React.FC<{
     noteSessionActivity(machineId, {
       sessionId: frame.sessionId,
       state: frame.state,
+      ...(frame.explicitIdle ? { explicitIdle: true } : {}),
       source: "agent_state",
       machineId,
       daemonEpoch: frame.daemonEpoch,
@@ -5348,7 +5726,7 @@ export const RemoteHostConnection: React.FC<{
     ): Promise<ReadonlySet<string>> => {
       const bearer = route.token;
       if (!bearer || files.length === 0) return new Set();
-      const query = referenceChatReadQuery({ target: target.target }, chatAgentTypeRef.current ?? "", undefined, null);
+      const query = referenceChatReadQuery({ target: target.target }, canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""), undefined, null);
       const answers = await Promise.all(
         files.map(async (file) => {
           const id = file.receipt.attachmentId;
@@ -5459,6 +5837,11 @@ export const RemoteHostConnection: React.FC<{
     setChatHeld([...referenceQueues.read(chatReferenceTarget)]);
     referenceFollowUps.refresh(chatReferenceTarget);
     const droppedFollowUps = referenceFollowUps.dropStale(chatReferenceTarget);
+    if (pendingLaunchDeliveryRef.current?.sessionId === chatReferenceTarget.target.backendSessionId) {
+      const pendingLaunch = pendingLaunchDeliveryRef.current;
+      pendingLaunchDeliveryRef.current = null;
+      referenceFollowUps.admit(chatReferenceTarget, pendingLaunch.text, { requireExplicitIdle: true });
+    }
     setChatQueued([...referenceFollowUps.read(chatReferenceTarget)]);
     if (droppedFollowUps.length > 0) setChatComposerNotice(FOLLOW_UP_DROPPED_NOTICE);
     // Files the owning host still holds staged for this pane - an upload whose response was lost
@@ -5470,7 +5853,7 @@ export const RemoteHostConnection: React.FC<{
     const signal = chatLaneAbortRef.current.signal;
     const query = referenceChatReadQuery(
       { target: rehydrateTarget.target },
-      chatAgentTypeRef.current ?? "",
+      canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""),
       undefined,
       null,
     );
@@ -5903,7 +6286,7 @@ export const RemoteHostConnection: React.FC<{
         sessionId,
         token: bearer,
         target,
-        registryId: canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""),
+        registryId: chatAgentTypeRef.current ?? "",
         limit: CHAT_HISTORY_PAGE_LIMIT,
         cursor,
         signal,
@@ -6314,7 +6697,7 @@ export const RemoteHostConnection: React.FC<{
         if (!sessionId || !bearer) return false;
         const query = referenceChatReadQuery(
           { target },
-          chatAgentTypeRef.current ?? "",
+          canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""),
           undefined,
           null,
         );
@@ -6333,7 +6716,7 @@ export const RemoteHostConnection: React.FC<{
         const sessionId = chatSessionIdRef.current;
         const bearer = chatTokenRef.current;
         if (!sessionId || !bearer) return false;
-        const query = referenceChatReadQuery({ target }, chatAgentTypeRef.current ?? "", undefined, null);
+        const query = referenceChatReadQuery({ target }, canonicalReferenceRegistryId(chatAgentTypeRef.current ?? ""), undefined, null);
         try {
           const response = await remoteFetch(
             chatBaseUrlRef.current,
@@ -6606,8 +6989,14 @@ export const RemoteHostConnection: React.FC<{
     const target = chatTargetRef.current;
     const trimmed = text.trim();
     if (!target || !trimmed) return;
+    const existing = referenceFollowUps.read(target).find((row) => row.id === id);
+    if (!existing) return;
     if (!referenceFollowUps.cancel(target, id)) return;
-    referenceFollowUps.admit(target, trimmed);
+    referenceFollowUps.admit(
+      target,
+      trimmed,
+      existing.requireExplicitIdle ? { requireExplicitIdle: true } : undefined,
+    );
     setChatQueued([...referenceFollowUps.read(target)]);
   }, []);
 
@@ -6628,15 +7017,19 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [handleChatComposerSend, steerChatMessage]);
 
-  const [chatStructuredMode, setChatStructuredMode] = useState(false);
-  const [chatStructuredSessionId, setChatStructuredSessionId] = useState<string | null>(null);
-  const [chatStructuredProvider, setChatStructuredProvider] = useState<string | null>(null);
-  const [chatStructuredError, setChatStructuredError] = useState<string | null>(null);
-  const [chatStructuredOpening, setChatStructuredOpening] = useState(false);
+  const [chatLaunchingAgent, setChatLaunchingAgent] = useState<HarnessId | null>(null);
+  const [chatLaunchFailure, setChatLaunchFailure] = useState<{
+    readonly agentType: HarnessId;
+    readonly prompt: string | null;
+    readonly message: string;
+    readonly unknownOutcome: boolean;
+  } | null>(null);
+  const chatLaunchingRef = useRef(false);
   const [preferredNewChatProvider, setPreferredNewChatProvider] = useState<HarnessId>(() => {
     try {
       const saved = localStorage.getItem("ferryx.mobile.preferredHarness.v1");
-      if (saved && REMOTE_STRUCTURED_PROVIDERS.has(saved)) return saved as HarnessId;
+      const norm = normalizeLaunchAgentId(saved);
+      if (norm && LAUNCHABLE_CHAT_HARNESSES.has(norm)) return norm as HarnessId;
     } catch {
       // Ignore storage failures.
     }
@@ -6652,339 +7045,41 @@ export const RemoteHostConnection: React.FC<{
     }
     return "standard";
   });
-  const [preferredPermissionMode, setPreferredPermissionMode] = useState<StructuredPermissionMode>(() => {
+  const [preferredPermissionMode, setPreferredPermissionMode] = useState<ChatPermissionMode>(() => {
     try {
       const saved = localStorage.getItem("ferryx.mobile.preferredPermissionMode.v1");
-      if (saved === "full-access" || saved === "auto" || saved === "auto-accept-edits" || saved === "supervised") {
-        return saved;
-      }
+      if (isChatPermissionMode(saved)) return saved;
     } catch {
       // Ignore storage failures.
     }
     return "full-access";
   });
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
-  const [structuredLiveModels, setStructuredLiveModels] = useState<readonly StructuredModelInfo[]>([]);
-  const [structuredModelsLoading, setStructuredModelsLoading] = useState(false);
 
+  const chatLaunchContextKey = `${effectiveSessionId ?? ""}\u0000${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
+  const prevChatLaunchContextKeyRef = useRef(chatLaunchContextKey);
   useEffect(() => {
-    if (!chatStructuredMode || !chatStructuredSessionId) {
-      setStructuredLiveModels([]);
-      setStructuredModelsLoading(false);
+    if (prevChatLaunchContextKeyRef.current === chatLaunchContextKey) return;
+    prevChatLaunchContextKeyRef.current = chatLaunchContextKey;
+    if (preserveLaunchFailureOnceRef.current) {
+      preserveLaunchFailureOnceRef.current = false;
       return;
     }
-    const controller = new AbortController();
-    setStructuredModelsLoading(true);
-    void remoteStructuredChatTransport()(
-      { op: "capabilities", sessionId: chatStructuredSessionId, body: {} },
-      controller.signal,
-    )
-      .then((raw) => {
-        if (controller.signal.aborted) return;
-        const caps = decodeStructuredCapabilities(raw);
-        setStructuredLiveModels(caps?.models ?? []);
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) setStructuredLiveModels([]);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setStructuredModelsLoading(false);
-      });
-    return () => controller.abort();
-  }, [chatStructuredMode, chatStructuredSessionId]);
-
-  const structuredChatTransport = useCallback<ReturnType<typeof remoteStructuredChatTransport>>(
-    (request, signal) => remoteStructuredChatTransport()(request, signal),
-    [],
-  );
-
+    setChatLaunchFailure(null);
+  }, [chatLaunchContextKey]);
   useEffect(() => {
-    const credential = credentialOrNull(token);
-    const tunnelConnection = activeTunnelConnection;
-    // Requests ride the account tunnel; the events long-poll gets the tunnel of its own so a held
-    // poll never queues the sends and reads behind it.
-    const viaTunnel =
-      (fetchLike: AccountConnection["transport"]["fetchLike"], timeoutMs?: number) =>
-      async (path: string, init: RequestInit) => {
-        init.signal?.throwIfAborted();
-        const headers: Record<string, string> = {};
-        if (init.headers) {
-          new Headers(init.headers).forEach((v, k) => {
-            headers[k] = v;
-          });
-        }
-        const body =
-          typeof init.body === "string"
-            ? init.body
-            : init.body instanceof Uint8Array
-              ? init.body
-              : undefined;
-        const raw = await fetchLike(path, {
-          method: init.method,
-          headers,
-          body,
-          signal: init.signal ?? undefined,
-          ...(timeoutMs === undefined ? {} : { timeoutMs }),
-        });
-        init.signal?.throwIfAborted();
-        return tunnelRawToResponse(raw);
-      };
-    bindStructuredChatRemote(
-      credential
-        ? {
-            baseUrl: transportBaseUrl,
-            credential,
-            ...(tunnelConnection
-              ? {
-                  fetchImpl: viaTunnel((path, init) => tunnelConnection.transport.fetchLike(path, init)),
-                  fetchHeldImpl: viaTunnel(
-                    (path, init) => tunnelConnection.fetchHeld(path, init),
-                    STRUCTURED_CHAT_EVENTS_TIMEOUT_MS,
-                  ),
-                }
-              : {}),
-          }
-        : null,
-    );
-    return () => {
-      bindStructuredChatRemote(null);
-    };
-  }, [activeTunnelConnection, token, transportBaseUrl]);
-
-  const structuredChatOpenAbortRef = useRef<AbortController | null>(null);
-  // Switching terminals is a new context too: a structured chat belongs to the terminal it opened beside.
-  const structuredChatContextKey = `${effectiveSessionId ?? ""}\u0000${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
-  const structuredChatContextKeyRef = useRef(structuredChatContextKey);
-  structuredChatContextKeyRef.current = structuredChatContextKey;
-
-  useEffect(() => {
-    structuredChatOpenAbortRef.current?.abort();
-    structuredChatOpenAbortRef.current = null;
-    setChatStructuredOpening(false);
-    setChatStructuredMode(false);
-    setChatStructuredSessionId(null);
-    setChatStructuredProvider(null);
-    setChatStructuredError(null);
-    return () => {
-      structuredChatOpenAbortRef.current?.abort();
-    };
-  }, [structuredChatContextKey]);
-
-  const resolvedWorktreeCwd = useMemo<string | null>(() => {
-    if (model.context.worktreePath && isAbsoluteRemoteWorktreePath(model.context.worktreePath)) {
-      return model.context.worktreePath;
-    }
-    const wsId = model.context.workspaceId;
-    const repoRoot = wsId && activeMachineId
-      ? accountDiscovery.machineStatuses[activeMachineId]?.projectRepoRoots?.[wsId] ?? null
-      : null;
-    if (wsId) {
-      if (!model.context.worktreeSlug && repoRoot && isAbsoluteRemoteWorktreePath(repoRoot)) {
-        return repoRoot;
-      }
-      for (const sec of sidebarSections) {
-        if (activeMachineId && sec.machineId !== activeMachineId) continue;
-        // Skip synthetic discoverySidebarModel fallback paths (`/${folder}`) when no real repoRoot is known.
-        if (sec.model?.source === "inventory" && sec.state === "disconnected" && !repoRoot) continue;
-        for (const proj of sec.model?.projects ?? []) {
-          if (model.context.worktreeSlug !== null) {
-            const matched = proj.worktrees.find(
-              (node) =>
-                node.workspaceId === wsId &&
-                node.worktreeSlug === model.context.worktreeSlug &&
-                isAbsoluteRemoteWorktreePath(node.path),
-            );
-            if (matched) return matched.path;
-          } else {
-            const matchedRoot = proj.worktrees.find(
-              (node) =>
-                node.workspaceId === wsId &&
-                node.worktreeSlug === null &&
-                isAbsoluteRemoteWorktreePath(node.path) &&
-                (!repoRoot || normalizeRemoteWorktreePath(node.path) === normalizeRemoteWorktreePath(repoRoot)),
-            );
-            if (matchedRoot) return matchedRoot.path;
-          }
-        }
-      }
-    }
-    const activeEntry = effectiveSessionId
-      ? activeMachineInventory?.entries.find((e) => e.sessionId === effectiveSessionId)
-      : null;
-    if (activeEntry?.cwd && isAbsoluteRemoteWorktreePath(activeEntry.cwd)) {
-      return activeEntry.cwd;
-    }
-    return null;
-  }, [
-    accountDiscovery.machineStatuses,
-    activeMachineId,
-    activeMachineInventory?.entries,
-    effectiveSessionId,
-    model.context.workspaceId,
-    model.context.worktreePath,
-    model.context.worktreeSlug,
-    sidebarSections,
-  ]);
+    preserveLaunchFailureOnceRef.current = false;
+  }, [chatLaunchFailure]);
 
   const normalizedChatProvider = (chatAgentType ?? "").trim().toLowerCase();
-  const activeStructuredProvider = chatStructuredProvider ?? (normalizedChatProvider || "claude");
-  const supportsRemoteStructured =
-    REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider) ||
-    (!chatAgentType && resolvedWorktreeCwd !== null);
-
-  const openRemoteStructuredChat = useCallback(async (providerOverride?: string, initialPrompt?: string) => {
-    const provider = (providerOverride ?? (REMOTE_STRUCTURED_PROVIDERS.has(normalizedChatProvider) ? normalizedChatProvider : preferredNewChatProvider))
-      .trim()
-      .toLowerCase();
-    if (!REMOTE_STRUCTURED_PROVIDERS.has(provider) || chatStructuredOpening || !token) return;
-    // A chat belongs to the terminal it was opened beside: the host resolves that shell's cwd, so
-    // the phone needs a worktree path only when no terminal is in view.
-    const terminalSessionId = effectiveSessionId;
-    // The worktree cwd rides along: a host that cannot resolve the terminal's shell locally (SSH,
-    // relayed) opens the chat there instead, unbound, as it did before terminal binding.
-    const createBody = terminalSessionId || resolvedWorktreeCwd
-      ? {
-          provider,
-          ...(terminalSessionId ? { terminalSessionId } : {}),
-          ...(resolvedWorktreeCwd ? { cwd: resolvedWorktreeCwd } : {}),
-          ...(preferredModelId ? { model: preferredModelId } : {}),
-          ...(preferredEffort ? { effort: preferredEffort } : {}),
-          ...(preferredPermissionMode ? { permissionMode: preferredPermissionMode } : {}),
-        }
-      : null;
-    if (!createBody) {
-      setChatStructuredError("Worktree path is not available yet.");
-      return;
-    }
-    const openContextKey = structuredChatContextKeyRef.current;
-    structuredChatOpenAbortRef.current?.abort();
-    const controller = new AbortController();
-    structuredChatOpenAbortRef.current = controller;
-    const isStillCurrent = () =>
-      !controller.signal.aborted &&
-      structuredChatOpenAbortRef.current === controller &&
-      structuredChatContextKeyRef.current === openContextKey;
-
-    setChatStructuredOpening(true);
-    setChatStructuredError(null);
-    try {
-      const transport = remoteStructuredChatTransport();
-      const targetNorm = normalizeRemoteWorktreePath(resolvedWorktreeCwd);
-      const listed = await transport({ op: "listSessions", body: {} }, controller.signal);
-      if (!isStillCurrent()) return;
-      if (listed.ok) {
-        // Only the chat opened beside THIS terminal, for this agent: any other running session
-        // of the same provider belongs to another pane, possibly in another repository.
-        const active = listed.data.find(
-          (row) =>
-            row.provider === provider &&
-            row.state === "running" &&
-            ((terminalSessionId !== null && row.terminalSessionId === terminalSessionId) ||
-              (row.terminalSessionId === undefined && normalizeRemoteWorktreePath(row.cwd) === targetNorm)),
-        );
-        if (active) {
-          setChatStructuredProvider(provider);
-          setChatStructuredSessionId(active.sessionId);
-          setChatStructuredMode(true);
-          if (initialPrompt?.trim()) {
-            await transport({ op: "turn", sessionId: active.sessionId, body: { text: initialPrompt.trim() } }, controller.signal);
-          }
-          return;
-        }
-      }
-      const created = await transport(
-        {
-          op: "createSession",
-          body: createBody,
-        },
-        controller.signal,
-      );
-      if (!isStillCurrent()) return;
-      if (created.ok) {
-        setChatStructuredProvider(provider);
-        setChatStructuredSessionId(created.data.sessionId);
-        setChatStructuredMode(true);
-        if (initialPrompt?.trim()) {
-          await transport({ op: "turn", sessionId: created.data.sessionId, body: { text: initialPrompt.trim() } }, controller.signal);
-        }
-      } else {
-        setChatStructuredError(created.message);
-        setChatStructuredMode(false);
-      }
-    } catch (reason: unknown) {
-      if (!isStillCurrent()) return;
-      setChatStructuredError(reason instanceof Error ? reason.message : String(reason));
-      setChatStructuredMode(false);
-    } finally {
-      if (structuredChatOpenAbortRef.current === controller) {
-        structuredChatOpenAbortRef.current = null;
-        setChatStructuredOpening(false);
-      }
-    }
-  }, [
-    chatStructuredOpening,
-    effectiveSessionId,
-    normalizedChatProvider,
-    preferredEffort,
-    preferredModelId,
-    preferredNewChatProvider,
-    preferredPermissionMode,
-    resolvedWorktreeCwd,
-    token,
-  ]);
-
-  // On mobile, when entering a plain-shell worktree in chat view, auto-attach any already-running
-  // structured chat session for this worktree/terminal so the user lands directly in their conversation.
-  const autoCheckedStructuredKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (desktopSidebar || viewMode !== "chat" || !supportsRemoteStructured || normalizedChatProvider || chatStructuredMode || chatStructuredOpening || !token) {
-      return;
-    }
-    const terminalSessionId = effectiveSessionId;
-    const targetNorm = normalizeRemoteWorktreePath(resolvedWorktreeCwd);
-    if (!terminalSessionId && !targetNorm) return;
-    const contextKey = structuredChatContextKeyRef.current;
-    if (autoCheckedStructuredKeyRef.current === contextKey) return;
-    autoCheckedStructuredKeyRef.current = contextKey;
-    const controller = new AbortController();
-    void remoteStructuredChatTransport()({ op: "listSessions", body: {} }, controller.signal)
-      .then((listed) => {
-        if (controller.signal.aborted || structuredChatContextKeyRef.current !== contextKey || !listed.ok) return;
-        const active =
-          listed.data.find(
-            (row) =>
-              REMOTE_STRUCTURED_PROVIDERS.has(row.provider) &&
-              row.state === "running" &&
-              terminalSessionId !== null &&
-              row.terminalSessionId === terminalSessionId,
-          ) ??
-          (targetNorm
-            ? listed.data.find(
-                (row) =>
-                  REMOTE_STRUCTURED_PROVIDERS.has(row.provider) &&
-                  row.state === "running" &&
-                  normalizeRemoteWorktreePath(row.cwd) === targetNorm,
-              )
-            : undefined);
-        if (active) {
-          setChatStructuredProvider(active.provider);
-          setChatStructuredSessionId(active.sessionId);
-          setChatStructuredMode(true);
-        }
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [
-    chatStructuredMode,
-    chatStructuredOpening,
-    desktopSidebar,
-    effectiveSessionId,
-    normalizedChatProvider,
-    resolvedWorktreeCwd,
-    supportsRemoteStructured,
-    token,
-    viewMode,
-  ]);
+  const hostSupportsAgentLaunch = chatGateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY) === true;
+  const chatHostDisplayName =
+    (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null) ||
+    activeHost?.name?.trim() ||
+    chatGateway?.machineId ||
+    "your computer";
+  const canLaunchChatOnPlainShell =
+    !desktopSidebar && !normalizedChatProvider && Boolean(model.context.workspaceId) && hostSupportsAgentLaunch;
 
   useEffect(() => referenceFollowUps.subscribe(() => {
     const target = chatTargetRef.current;
@@ -6994,7 +7089,7 @@ export const RemoteHostConnection: React.FC<{
 
   useEffect(() => {
     const target = chatReferenceTarget;
-    if (!target || !chatObservedIdle || !chatFollowUpQueue) return;
+    if (!target || !chatObservedIdle || !canDrainFollowUps) return;
     const observation = followUpIdleSeq;
     let stopped = false;
     const drain = async () => {
@@ -7059,7 +7154,7 @@ export const RemoteHostConnection: React.FC<{
       stopDraft();
       stopQueue();
     };
-  }, [chatFollowUpQueue, chatObservedIdle, chatReferenceTarget, chatTargetIsCurrent, followUpIdleSeq]);
+  }, [canDrainFollowUps, chatObservedIdle, chatReferenceTarget, chatTargetIsCurrent, followUpIdleSeq]);
 
   const payloadCapable = chatGateway?.capabilities.includes(REFERENCE_PAYLOAD_V1) === true;
   useEffect(() => {
@@ -7309,6 +7404,7 @@ export const RemoteHostConnection: React.FC<{
         };
         independentSessionRef.current = true;
         localSessionRef.current = { workspaceId, tabId, terminal: active };
+        pendingDirectLaunchRef.current = null;
         const apply = (prev: RemoteWorkspaceModel): RemoteWorkspaceModel => {
           if (prev.context.workspaceId !== workspaceId) return prev;
           const tabs = prev.context.terminalTabs ?? [];
@@ -7405,7 +7501,9 @@ export const RemoteHostConnection: React.FC<{
   /** Older pages first, then the newest page and the user's own pending echoes. */
   const chatTranscript = useMemo(
     () => {
-      const all = chatOlderMessages.length === 0 ? chatMessages : [...chatOlderMessages, ...chatMessages];
+      const all = collapseAgentFailureTurns(
+        chatOlderMessages.length === 0 ? chatMessages : [...chatOlderMessages, ...chatMessages],
+      );
       // A turn id is its content, so a repeated turn repeats it: each repeat gets its own key.
       const seen = new Map<string, number>();
       return all.map((message) => {
@@ -7492,6 +7590,11 @@ export const RemoteHostConnection: React.FC<{
     machineDisplayName?: string;
   } | null>(null);
   const newWorktreeSlug = worktreeSlugFrom(newWorktreeName);
+  const newWorktreeProject = workspaceDisplayLabel(newWorktreeTarget?.workspaceId ?? null);
+  const newWorktreeTargetLabel = [
+    newWorktreeProject ? `In ${newWorktreeProject}` : null,
+    newWorktreeTarget?.machineDisplayName ? `on ${newWorktreeTarget.machineDisplayName}` : null,
+  ].filter(Boolean).join(" ");
   const openWorktreeDialogFor = useCallback((target: { machineId: string | null; workspaceId: string; machineDisplayName?: string } | null) => {
     if (!target?.workspaceId || target.workspaceId.startsWith("ssh:")) return;
     setNewWorktreeTarget(target);
@@ -7536,14 +7639,19 @@ export const RemoteHostConnection: React.FC<{
   const worktreeRequest = useCallback(async (
     machineId: string | null,
     path: string,
-    init: { readonly method: "GET" | "POST" | "DELETE"; readonly body?: string },
+    init: { readonly method: "GET" | "POST" | "DELETE"; readonly body?: string; readonly signal?: AbortSignal },
   ): Promise<WorktreeResponse | null> => {
     const headers = (bearer: string) => ({
       Authorization: `Bearer ${bearer}`,
       ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
     });
     if (token && (!isAccountMode || !machineId || machineId === activeMachineId)) {
-      const response = await remoteFetch(transportBaseUrl, path, { method: init.method, headers: headers(token), body: init.body });
+      const response = await remoteFetch(transportBaseUrl, path, {
+        method: init.method,
+        headers: headers(token),
+        body: init.body,
+        signal: init.signal,
+      });
       return { status: response.status, body: await response.text() };
     }
     if (!isAccountMode || !machineId) return null;
@@ -7552,15 +7660,18 @@ export const RemoteHostConnection: React.FC<{
         method: init.method,
         headers: headers(link.deviceToken),
         ...(init.body === undefined ? {} : { body: init.body }),
+        ...(init.signal === undefined ? {} : { signal: init.signal }),
       });
       return { status: response.status, body: new TextDecoder().decode(response.body) };
     };
     // Borrowing the pooled tunnel keeps the sidebar's link open, so its refetch sees the change.
     const pooled = accountDiscovery.peekConnection(machineId);
     if (pooled) return send(pooled);
+    if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const connection = await accountDiscovery.acquireConnection(machineId);
     if (!connection) return null;
     try {
+      if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       return await send(connection);
     } finally {
       try { connection.close(); } catch {}
@@ -7628,28 +7739,49 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [accountDiscovery.machines, activeMachineId, isAccountMode, model.context.workspaceId, newWorktreeBusy, newWorktreeName, newWorktreeTarget, phoneHome, phoneNav, selectContext, token, worktreeRequest]);
 
-  /* Chat file links open the read-only viewer, read under the chat's own session root. */
+  /* Chat and terminal file links open the read-only viewer under the active session (or managed
+     worktree when a chat runs without a PTY). The target pins the owning machine so a machine
+     switch never reads from the wrong computer, and any context switch or disconnect dismisses
+     the sheet. */
   const [fileViewerTarget, setFileViewerTarget] = useState<FileViewerTarget | null>(null);
+  const fileViewerScopeKey = `${token ? "1" : "0"}\u0000${activeMachineId ?? ""}\u0000${effectiveSessionId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}\u0000${phoneHome ? phoneNav.screen.kind : "wide"}`;
+  useEffect(() => {
+    setFileViewerTarget(null);
+  }, [fileViewerScopeKey]);
+  const canOpenFile = Boolean(effectiveSessionId || (model.context.workspaceId && model.context.worktreeSlug));
   const openChatFile = useCallback((path: string, line?: number) => {
-    if (!effectiveSessionId) return;
-    setFileViewerTarget({ sessionId: effectiveSessionId, path, ...(line ? { line } : {}) });
-  }, [effectiveSessionId]);
-  /* A path the terminal printed is relative to the shell's working directory, not the session
-     root: when the machine reports the session's cwd inside the known checkout, the link is
-     re-based onto it (still relative to the root the read route jails to). An unknown cwd keeps
-     the root. */
+    if (effectiveSessionId) {
+      setFileViewerTarget({
+        sessionId: effectiveSessionId,
+        path,
+        machineId: activeMachineId,
+        ...(line ? { line } : {}),
+      });
+      return;
+    }
+    if (model.context.workspaceId && model.context.worktreeSlug) {
+      setFileViewerTarget({
+        worktreeId: `${model.context.workspaceId}/${model.context.worktreeSlug}`,
+        path,
+        machineId: activeMachineId,
+        ...(line ? { line } : {}),
+      });
+    }
+  }, [activeMachineId, effectiveSessionId, model.context.workspaceId, model.context.worktreeSlug]);
+  /* The gateway resolves a session's paths against its registered root and falls back to the
+     shell's live working directory inside that root; forwarding the token directly avoids
+     double-prefixing sessions spawned in a subdirectory of the checkout. */
   const openTerminalFile = useCallback((path: string, line?: number) => {
-    const root = normalizeRemoteWorktreePath(model.context.worktreePath);
-    const cwd = effectiveSessionId
-      ? normalizeRemoteWorktreePath(activeMachineInventory?.entries.find((entry) => entry.sessionId === effectiveSessionId)?.cwd)
-      : null;
-    const relativeCwd = root && cwd && cwd !== root && isRemotePathWithinWorktree(cwd, root) ? cwd.slice(root.length).replace(/^[\\/]+/, "") : "";
-    const isRelative = !/^([\\/]|[A-Za-z]:[\\/]|~)/.test(path);
-    openChatFile(isRelative && relativeCwd ? `${relativeCwd}/${path.replace(/^\.\//, "")}` : path, line);
-  }, [activeMachineInventory, effectiveSessionId, model.context.worktreePath, openChatFile]);
+    openChatFile(path, line);
+  }, [openChatFile]);
   const closeFileViewer = useCallback(() => setFileViewerTarget(null), []);
   const readWorktreeFile = useCallback(
-    (body: string) => worktreeRequest(activeMachineId, WORKTREE_FILE_READ_ROUTE, { method: "POST", body }),
+    (body: string, options?: FileReadSendOptions) =>
+      worktreeRequest(
+        options?.machineId !== undefined ? options.machineId : activeMachineId,
+        WORKTREE_FILE_READ_ROUTE,
+        { method: "POST", body, signal: options?.signal },
+      ),
     [activeMachineId, worktreeRequest],
   );
 
@@ -7941,10 +8073,6 @@ export const RemoteHostConnection: React.FC<{
         ? { workspaceId: model.context.workspaceId, slug: null }
         : null;
   const canRunGitActions = e2eChannelUp && gitWorktree !== null;
-  const toggleStructuredChat = () => {
-    if (chatStructuredMode) setChatStructuredMode(false);
-    else void openRemoteStructuredChat();
-  };
   /* The route this page's traffic takes right now. A browser page served by the computer itself
      has no route to name; a browser page through the relay is locked there. */
   const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
@@ -8092,6 +8220,9 @@ export const RemoteHostConnection: React.FC<{
   const accountStatuses = Object.values(accountDiscovery.machineStatuses);
   const accountInventoryLoading =
     accountDiscovery.loading || accountStatuses.some((status) => status.status === "tunneling");
+  // Once any worktree is listed, a computer still connecting is shown in its own section;
+  // a page-level skeleton or "taking longer" banner above a full list is noise.
+  const accountInventoryBlocking = accountInventoryLoading && accountDiscovery.accountOptions.length === 0;
   const failedStatuses = accountStatuses.filter((status) => status.status === "error");
   const failedMachineIds = failedStatuses.map((status) => status.machine.machineId);
   // Machines already rendered as their own sidebar section show a single per-machine status card
@@ -8122,7 +8253,7 @@ export const RemoteHostConnection: React.FC<{
         : null;
   const accountPickerStatus =
     isAccountMode &&
-    (accountInventoryLoading || accountDiscovery.error || unlistedFailedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
+    (accountInventoryBlocking || accountDiscovery.error || unlistedFailedMachineIds.length > 0 || accountEmptyReason || continuityNotice || !continuityLoaded) ? (
     <div data-testid="remote-account-inventory-status" className="space-y-1 pb-1">
       {continuityNotice || !continuityLoaded ? (
         <div className="mx-3 mt-1 mb-2 space-y-2 rounded-xl border border-chat-border bg-chat-surface-raised/60 px-3.5 py-2.5">
@@ -8139,14 +8270,14 @@ export const RemoteHostConnection: React.FC<{
           ) : null}
         </div>
       ) : null}
-      {accountInventoryLoading && accountInventoryRead !== "stalled" ? (
+      {accountInventoryBlocking && accountInventoryRead !== "stalled" ? (
         <div role="status" aria-label="Loading worktrees" className="space-y-1.5 px-2 py-1">
           {[0, 1, 2].map((row) => (
             <div key={row} aria-hidden="true" className="h-11 rounded-lg bg-chat-surface-raised animate-pulse motion-reduce:animate-none" />
           ))}
         </div>
       ) : null}
-      {accountInventoryLoading && accountInventoryRead === "stalled" ? (
+      {accountInventoryBlocking && accountInventoryRead === "stalled" ? (
         <div data-testid="remote-account-inventory-stalled" className="space-y-1 px-2 py-1 text-sm text-chat-foreground">
           <p role="status">Loading worktrees from your computers is taking longer than expected.</p>
           <div className="flex flex-wrap gap-2">
@@ -8193,7 +8324,7 @@ export const RemoteHostConnection: React.FC<{
     </div>
   ) : null;
 
-  const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false): Promise<boolean> => {
+  const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     if (accountAcquireInFlightRef.current || pendingSelectionRef.current) return false;
     if (planLimitSuspendedRef.current) return false;
     const continuityPublication = source === "explicit" ? beginContinuityPublication() : null;
@@ -8230,7 +8361,9 @@ export const RemoteHostConnection: React.FC<{
       sessionId: accountOpt.sessionId ?? null,
       daemonEpoch: (accountOpt as { daemonEpoch?: string | null }).daemonEpoch ?? inventoryEpoch,
       ...(accountOpt.attachOnly ? { attachOnly: true } : {}),
+      ...(accountOpt.preferTerminal ? { preferTerminal: true } : {}),
       ...(createTerminal ? { createTerminal: true } : {}),
+      ...(launchOptions ? { launchOptions } : {}),
     };
     setCreationError(null);
 
@@ -8271,12 +8404,15 @@ export const RemoteHostConnection: React.FC<{
     }
 
     if (!conn) {
+      if (source === "restore") {
+        // The last session's computer is not answering: say so in the status line, not as an error banner.
+        setContinuityNotice(continuityRestoreMessages["machine-offline"]);
+        return false;
+      }
       setCreationError(`Couldn't reach ${accountOpt.machineDisplayName || "your computer"}. Check that Ferryx is running on it, then try again.`);
       return false;
     }
 
-    // acquireConnection transferred ownership, so this only closes exploratory tunnels.
-    accountDiscovery.closeAllExcept(null);
     // Everything below belonged to the previous machine; the replaced connection is
     // closed by the activeTunnelConnection effect cleanup.
     clearPendingSelection();
@@ -8352,9 +8488,7 @@ export const RemoteHostConnection: React.FC<{
 
   const terminalTabs =
     effectiveModel.context.terminalTabs ?? model.context.terminalTabs ?? [];
-  // The Sessions sheet lists exactly what the terminal tab strip lists - every desktop pane plus
-  // the running sessions of this worktree no pane shows - so the phone can hide the strip in Chat
-  // without losing a session, and a pick resolves to the same option either way.
+  // Every desktop pane plus the running sessions of this worktree no pane shows.
   const sessionStripTabs = stripTabs(mirrorInventory(effectiveModel, activeMachineId), model.context.activeTabId ?? null, {
     workspaceId: model.context.workspaceId,
     worktreeSlug: model.context.worktreeSlug,
@@ -8362,15 +8496,37 @@ export const RemoteHostConnection: React.FC<{
     activeMachineId,
     activeSessionId: effectiveSessionId,
   });
-  const sessionSheetTabs: RemoteTerminalTabInfo[] = sessionStripTabs.map((tab) => tab.pane ?? {
+  // The phone's Sessions sheet lists what its home counts under this worktree: the home places a
+  // session by its folder, so the strip alone misses shells another workspace id reported.
+  const listedSessions = phoneHome
+    ? listedWorktreeSessions(sidebarSections.find((section) => section.machineId === activeMachineId), model.context)
+    : null;
+  const sheetStripTabs = listedSessions
+    ? sessionStripTabs.filter((tab) =>
+        tab.pane
+          ? tab.active || !tab.sessionId || !listedSessions.elsewhere.has(tab.sessionId)
+          : tab.active && !listedSessions.sessions.some((session) => session.sessionId === tab.sessionId))
+    : sessionStripTabs;
+  const sheetOnlySessions = listedSessions
+    ? listedSessions.sessions.filter((session) => !sheetStripTabs.some((tab) => tab.sessionId === session.sessionId))
+    : [];
+  const sessionSheetTabs: RemoteTerminalTabInfo[] = [...sheetStripTabs.map((tab) => tab.pane ?? {
     id: tab.key,
     label: tab.label,
     ...(tab.sessionId ? { sessionId: tab.sessionId } : {}),
     ...(tab.agentType ? { agentType: tab.agentType } : {}),
     ...(tab.activity && tab.activity !== "failed" ? { activityState: tab.activity } : {}),
-  });
-  const activeSessionSheetTab = sessionStripTabs.find((tab) => tab.active);
-  const activeSessionSheetId = activeSessionSheetTab ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key) : null;
+  }), ...sheetOnlySessions.map((session) => ({
+    id: `session:${session.sessionId}`,
+    label: sessionLabel(session, model.context.worktreeLabel),
+    sessionId: session.sessionId,
+    ...(session.agentType ? { agentType: session.agentType } : {}),
+    ...(session.activityState ? { activityState: session.activityState } : {}),
+  }))];
+  const activeSessionSheetTab = sheetStripTabs.find((tab) => tab.active);
+  const activeSessionSheetId = activeSessionSheetTab
+    ? (activeSessionSheetTab.pane?.id ?? activeSessionSheetTab.key)
+    : sessionSheetTabs.find((tab) => tab.sessionId && tab.sessionId === effectiveSessionId)?.id ?? null;
   /** New terminal in the open worktree. An SSH project's checkout is started on the paired
       machine that hosts it when that machine is online here (the computer reaching it over SSH
       cannot spawn there); otherwise the refusal names the computer. */
@@ -8421,20 +8577,196 @@ export const RemoteHostConnection: React.FC<{
   /* The header names the checkout, never a pane's own title: a plain shell titles itself with
      user@host:path (a local path the phone must not show) and an agent often titles its pane with
      the repo name. Which session is open is the Sessions sheet's job. */
-  const mobileTitle =
-    chatStructuredMode
-      ? (agentDisplayNameForType(activeStructuredProvider) ?? activeStructuredProvider)
-      : checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
-  const mobileContextLabel = checkoutName ?? contextName(model.context);
-  const mobileAgentType = chatStructuredMode ? activeStructuredProvider : (activeTerminalTab?.agentType ?? null);
+  const mobileTitle = checkoutName ?? agentTitle ?? model.context.workspaceId ?? "Ferryx";
+  // Under the checkout the phone names its project: "main" alone is the same in every one.
+  const mobileContextLabel = phoneHome
+    ? workspaceDisplayLabel(model.context.workspaceId) ?? ""
+    : checkoutName ?? contextName(model.context);
+  const mobileAgentType = activeTerminalTab?.agentType ?? null;
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
+  const launchAgentChat = async (
+    providerOverride?: HarnessId,
+    initialPrompt?: string,
+    targetOverride?: RemoteContextOption,
+  ): Promise<boolean> => {
+    const accountOverride = targetOverride && (targetOverride as Partial<AccountWorktreeOption>).machineId
+      ? (targetOverride as AccountWorktreeOption)
+      : null;
+    const workspaceId = targetOverride ? targetOverride.workspaceId : model.context.workspaceId;
+    const worktreeSlug = targetOverride ? targetOverride.worktreeSlug : model.context.worktreeSlug;
+    const worktreeLabel = targetOverride ? targetOverride.worktreeLabel : model.context.worktreeLabel;
+    const worktreePath = targetOverride ? (targetOverride.worktreePath ?? null) : (model.context.worktreePath ?? null);
+    if (chatLaunchingRef.current || !workspaceId || (!accountOverride && !token)) return false;
+    const agentType = harnessDescriptor(providerOverride ?? preferredNewChatProvider).id;
+    const startup = buildSessionAgentLaunchStartup({
+      agentType,
+      model: preferredModelId,
+      effort: preferredEffort,
+      permissionMode: preferredPermissionMode,
+    });
+    const trimmedPrompt = initialPrompt?.trim() ? initialPrompt.trim() : null;
+    const previousTarget = chatTargetRef.current;
+    if (trimmedPrompt !== null) {
+      if (previousTarget !== null) referenceDrafts.set(previousTarget, trimmedPrompt);
+      setChatDraftText(trimmedPrompt);
+    }
+    if (!startup) {
+      setChatLaunchFailure({
+        agentType,
+        prompt: trimmedPrompt,
+        message: `${harnessDescriptor(agentType).label} can't be started from chat.`,
+        unknownOutcome: false,
+      });
+      return false;
+    }
+
+    const owned = !accountOverride && isAccountMode && activeMachineId && workspaceId.startsWith("ssh:")
+      ? sshOwnerTarget(sidebarSections, activeMachineId, workspaceId, worktreeSlug, worktreePath)
+      : null;
+    const targetMachineName = accountOverride?.machineDisplayName?.trim() || chatHostDisplayName;
+    const routingToAccountTarget = Boolean(accountOverride || owned);
+
+    if (!routingToAccountTarget && token) {
+      let gateway = chatGatewayRef.current;
+      if (gateway === null) {
+        gateway = await readChatGatewayIdentity({
+          baseUrl: chatBaseUrlRef.current,
+          token,
+          transport: activeTunnelConnection?.transport,
+        });
+        if (gateway !== null) {
+          chatGatewayRef.current = gateway;
+          setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
+        }
+      }
+      if (!gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
+        setChatLaunchFailure({
+          agentType,
+          prompt: trimmedPrompt,
+          message: `Update Ferryx on ${targetMachineName} to start a chat`,
+          unknownOutcome: false,
+        });
+        return false;
+      }
+    }
+
+    chatLaunchingRef.current = true;
+    setChatLaunchingAgent(agentType);
+    setChatLaunchFailure(null);
+
+    const requestId = newChatRequestId();
+    const finishLaunch = () => {
+      chatLaunchingRef.current = false;
+      setChatLaunchingAgent(null);
+    };
+    const launchOptions: SelectContextLaunchOptions = {
+      startup,
+      requestId,
+      onCreatedSession: (created) => {
+        launchPendingSessionsRef.current.add(created.sessionId);
+        if (created.daemonEpoch) {
+          sessionEpochsRef.current.set(created.sessionId, created.daemonEpoch);
+          setSessionEpochs((prev) =>
+            prev[created.sessionId] === created.daemonEpoch
+              ? prev
+              : { ...prev, [created.sessionId]: created.daemonEpoch as string },
+          );
+          const currentToken = chatTokenRef.current;
+          if (currentToken) {
+            const scope = chatGatewayScope(currentToken, chatBaseUrlRef.current);
+            if (chatGatewayRef.current && chatGatewayRef.current.daemonEpoch !== created.daemonEpoch) {
+              chatGatewayRef.current = { ...chatGatewayRef.current, daemonEpoch: created.daemonEpoch };
+            }
+            setChatGatewayAnswer((prev) =>
+              prev && prev.scope === scope && prev.identity.daemonEpoch !== created.daemonEpoch
+                ? { scope, identity: { ...prev.identity, daemonEpoch: created.daemonEpoch as string } }
+                : prev,
+            );
+          }
+        }
+        if (trimmedPrompt !== null) {
+          const gw = chatGatewayRef.current;
+          const resolvedEpoch = created.daemonEpoch ?? gw?.daemonEpoch ?? null;
+          if (gw?.referenceOwnerId && resolvedEpoch && !routingToAccountTarget) {
+            const newTarget: ReferenceTargetRef = {
+              target: {
+                hostId: gw.referenceHostId ?? REFERENCE_CHAT_DEFAULT_HOST_ID,
+                ownerId: gw.referenceOwnerId,
+                epoch: resolvedEpoch,
+                backendSessionId: created.sessionId,
+              },
+            };
+            referenceFollowUps.admit(newTarget, trimmedPrompt, { requireExplicitIdle: true });
+            pendingLaunchDeliveryRef.current = null;
+          } else {
+            pendingLaunchDeliveryRef.current = { sessionId: created.sessionId, text: trimmedPrompt };
+          }
+          if (previousTarget !== null) referenceDrafts.set(previousTarget, "");
+          setChatDraftText("");
+        }
+        setChatLaunchFailure(null);
+      },
+      onFailure: (error) => {
+        if (trimmedPrompt !== null) {
+          if (previousTarget !== null) referenceDrafts.set(previousTarget, trimmedPrompt);
+          setChatDraftText(trimmedPrompt);
+        }
+        const unknownOutcome = error instanceof SelectionFailure && error.code === "OUTCOME_UNKNOWN";
+        setChatLaunchFailure({
+          agentType,
+          prompt: trimmedPrompt,
+          message: selectionErrorMessage(error, targetMachineName),
+          unknownOutcome,
+        });
+      },
+      onSettled: finishLaunch,
+    };
+
+    if (accountOverride) {
+      setViewMode("chat");
+      openPhoneSession(accountOverride, true, launchOptions);
+      return true;
+    }
+
+    if (owned) {
+      const option = sidebarRowOption(effectiveModel, owned);
+      if ((option as Partial<AccountWorktreeOption>).machineId) {
+        const handedOff = await selectAccountOption(
+          option as AccountWorktreeOption,
+          "explicit",
+          true,
+          launchOptions,
+        );
+        if (!handedOff) {
+          finishLaunch();
+          setCreationError(null);
+          setChatLaunchFailure({
+            agentType,
+            prompt: trimmedPrompt,
+            message: `Couldn't reach ${(option as AccountWorktreeOption).machineDisplayName || "your computer"} to start a chat.`,
+            unknownOutcome: false,
+          });
+        }
+        return handedOff;
+      }
+    }
+
+    return selectContext(
+      { workspaceId, worktreeSlug, worktreeLabel, worktreePath: worktreePath ?? null },
+      true,
+      "explicit",
+      undefined,
+      launchOptions,
+    );
+  };
+  const retryLaunchAgentChat = () => {
+    if (!chatLaunchFailure || chatLaunchFailure.unknownOutcome) return;
+    const retryPrompt = chatDraftText.trim() || chatLaunchFailure.prompt || undefined;
+    void launchAgentChat(chatLaunchFailure.agentType, retryPrompt);
+  };
   const handleMobileNewChat = () => {
     setViewMode("chat");
-    if (supportsRemoteStructured) {
-      void openRemoteStructuredChat(preferredNewChatProvider);
-    } else {
-      createTerminalHere();
-    }
+    void launchAgentChat(preferredNewChatProvider);
   };
   const mobileAttention = firstWaiting
     ? {
@@ -8459,8 +8791,15 @@ export const RemoteHostConnection: React.FC<{
      the worktree picker uses, then pushes the Session screen once the selection is under way. */
   const showPhoneHome = phoneHome
     && (phoneNav.screen.kind === "home" || (!token && !initialAccountTarget && phoneOpening === null));
-  const openPhoneSession = (option: AccountWorktreeOption, createTerminal = false) => {
-    if (phoneOpening !== null) return;
+  const openPhoneSession = (
+    option: AccountWorktreeOption,
+    createTerminal = false,
+    launchOptions?: SelectContextLaunchOptions,
+  ) => {
+    if (phoneOpening !== null) {
+      launchOptions?.onSettled?.();
+      return;
+    }
     let resolvedOption = option;
     // When opening a worktree from phone Home without an explicit sessionId, attach directly
     // to an existing running agent session in that worktree (waiting > working > idle agent)
@@ -8487,10 +8826,11 @@ export const RemoteHostConnection: React.FC<{
     setPhoneOpening(resolvedOption.worktreeLabel ?? resolvedOption.worktreeSlug ?? resolvedOption.machineDisplayName ?? "your worktree");
     phoneNav.openSession();
     const generationBefore = accountSelectionGenerationRef.current;
-    const attempt = selectAccountOption(resolvedOption, "explicit", createTerminal);
+    const attempt = selectAccountOption(resolvedOption, "explicit", createTerminal, launchOptions);
     const generation = accountSelectionGenerationRef.current;
     void attempt.then((ok) => {
       setPhoneOpening(null);
+      if (!ok) launchOptions?.onSettled?.();
       // A refused start leaves no target, so phoneSessionLost returns the screen to home.
       if (generation === generationBefore) return;
       if (!ok && accountSelectionGenerationRef.current === generation) {
@@ -8662,7 +9002,7 @@ export const RemoteHostConnection: React.FC<{
   const phoneWorktrees = (
     <WorktreesHome
       headerAction={
-        <div className="flex items-center gap-0.5">
+        <>
           <WorktreesFilterButton
             open={worktreeFilterOpen}
             hasActiveFilter={hasWorktreeFilter}
@@ -8674,14 +9014,13 @@ export const RemoteHostConnection: React.FC<{
             title="New worktree"
             disabled={pending !== null || !phoneWorktreeTarget}
             onClick={() => openWorktreeDialogFor(phoneWorktreeTarget)}
-            className="grid size-10 shrink-0 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40"
+            className={HOME_HEADER_ICON}
           >
-            <Plus aria-hidden="true" className="size-5" />
+            <Plus aria-hidden="true" className="size-[21px]" />
           </button>
           <AccountButton onOpen={() => setAccountSheetOpen(true)} />
-        </div>
+        </>
       }
-      contextTitle={model.context.workspaceId && contextWorktreeListed ? contextName(model.context) : null}
       loading={isAccountMode && accountInventoryLoading}
     >
       <WorktreesFilterPopover
@@ -8724,10 +9063,11 @@ export const RemoteHostConnection: React.FC<{
             ? (option as AccountWorktreeOption)
             : null;
           if (accountOpt) {
-            openPhoneSession(accountOpt, true);
+            void launchAgentChat(preferredNewChatProvider, undefined, accountOpt);
             return;
           }
-          void selectContext(option, true).then((ok) => {
+          setViewMode("chat");
+          void launchAgentChat(preferredNewChatProvider, undefined, option).then((ok) => {
             if (ok) phoneNav.openSession();
           });
         }}
@@ -8753,7 +9093,8 @@ export const RemoteHostConnection: React.FC<{
           });
         }}
         onCreateWorktree={() => openWorktreeDialogFor(phoneWorktreeTarget)}
-        creationError={creationError}
+        // A refused open is already explained on its own screen, with its own Try again.
+        creationError={initialAccountTarget ? null : creationError}
       />
     </WorktreesHome>
   );
@@ -8944,8 +9285,8 @@ export const RemoteHostConnection: React.FC<{
           canSwitchSessions={phoneHome && sessionSheetTabs.length >= 1}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
-          onNewChat={phoneHome ? handleMobileNewChat : undefined}
-          newChatDisabled={chatStructuredOpening || pending !== null || !model.context.workspaceId}
+          onNewChat={phoneHome || (!desktopSidebar && hostSupportsAgentLaunch) ? handleMobileNewChat : undefined}
+          newChatDisabled={chatLaunchingAgent !== null || pending !== null || !model.context.workspaceId}
           menuOpen={menuOpen}
           onOpenMenu={() => setMenuOpen(true)}
           hideControls={accountPreselection}
@@ -9176,9 +9517,8 @@ export const RemoteHostConnection: React.FC<{
         onCreateWorktree={createWorktree}
         // No terminal to mirror: the mirror draws its own empty state with these actions.
         onBackToChat={() => setViewMode("chat")}
-        // The phone switches panes from the top bar's session switcher; the strip stays only
-        // beside the terminal, where a tab bar is the terminal's own.
-        showTabStrip={desktopSidebar || viewMode === "terminal"}
+        // The phone switches sessions from the top bar's Sessions sheet only.
+        showTabStrip={desktopSidebar}
         creationError={initialAccountTarget || accountPreselection ? null : creationError}
       >
         {planLimitNotice ? (
@@ -9217,112 +9557,64 @@ export const RemoteHostConnection: React.FC<{
             />
           ) : viewMode === "chat" ? renderLazy(
             <div className="flex-1 flex flex-col min-h-0 bg-chat-screen overflow-hidden">
-              {/* On phones, empty-state agent launchers live inside MobileChatWorkspace's hero
-                  instead of stacking a second top bar; keep this strip on desktop, on structured
-                  errors, or when a plain shell already has chat messages. */}
-              {supportsRemoteStructured && desktopSidebar ? (
-                <div className="flex min-h-11 items-center justify-between gap-2 border-b border-chat-border bg-chat-surface px-3 py-1.5 text-xs text-chat-foreground-secondary">
-                  <span className="min-w-0 truncate">
-                    {chatStructuredMode && chatStructuredSessionId
-                      ? `Structured chat · ${activeStructuredProvider}`
-                      : chatStructuredError
-                        ? `Structured unavailable: ${chatStructuredError}`
-                        : normalizedChatProvider
-                          ? `PTY Chat · ${normalizedChatProvider}`
-                          : "Start an agent chat in this worktree"}
-                  </span>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {!normalizedChatProvider && !chatStructuredMode ? (
-                      <>
-                        <button
-                          type="button"
-                          data-testid="remote-chat-structured-open-claude"
-                          disabled={chatStructuredOpening}
-                          onClick={() => void openRemoteStructuredChat("claude")}
-                          className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                        >
-                          {chatStructuredOpening ? "Opening…" : "Claude"}
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="remote-chat-structured-open-codex"
-                          disabled={chatStructuredOpening}
-                          onClick={() => void openRemoteStructuredChat("codex")}
-                          className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                        >
-                          {chatStructuredOpening ? "Opening…" : "Codex"}
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        data-testid="remote-chat-structured-toggle"
-                        disabled={chatStructuredOpening}
-                        onClick={toggleStructuredChat}
-                        className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                      >
-                        {chatStructuredMode
-                          ? "PTY Chat"
-                          : chatStructuredOpening
-                            ? "Opening…"
-                            : "Structured Chat"}
-                      </button>
-                    )}
-                  </div>
+              {chatLaunchingAgent !== null ? (
+                <div
+                  data-testid="remote-chat-launch-status"
+                  role="status"
+                  className="mx-3 mt-2 flex items-center gap-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground-secondary"
+                >
+                  <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
+                  <span>{`Starting ${harnessDescriptor(chatLaunchingAgent).label}...`}</span>
                 </div>
               ) : null}
-              {!desktopSidebar && chatStructuredError ? (
-                <div role="alert" className="mx-3 mt-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground-secondary">
-                  {chatStructuredError}
+              {chatLaunchFailure !== null ? (
+                <div
+                  data-testid="remote-chat-launch-error"
+                  role="alert"
+                  data-unknown-outcome={chatLaunchFailure.unknownOutcome ? "true" : undefined}
+                  className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-chat-surface-raised px-3 py-2 text-xs text-chat-foreground"
+                >
+                  <span className="min-w-0 flex-1">{chatLaunchFailure.message}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {!chatLaunchFailure.unknownOutcome ? (
+                      <button
+                        type="button"
+                        data-testid="remote-chat-launch-retry"
+                        onClick={retryLaunchAgentChat}
+                        className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      >
+                        Retry
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-testid="remote-chat-launch-view-terminal"
+                      onClick={() => setViewMode("terminal")}
+                      className="min-h-8 [@media(pointer:coarse)]:min-h-11 rounded-lg border border-chat-border bg-chat-surface px-3 py-1 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      View terminal
+                    </button>
+                  </div>
                 </div>
               ) : null}
               <ChatDensityProvider value={desktopSidebar ? "desktop" : "mobile"}>
               {(() => {
-                const activeHarness = harnessDescriptor(
-                  chatStructuredMode ? activeStructuredProvider : (normalizedChatProvider || preferredNewChatProvider),
-                );
+                const activeHarness = harnessDescriptor(normalizedChatProvider || preferredNewChatProvider);
                 const effortLabel = REASONING_EFFORTS.find((e) => e.id === preferredEffort)?.label ?? "Standard";
-                const mobileHarnessTrigger = !desktopSidebar && supportsRemoteStructured ? (
+                const mobileHarnessTrigger = !desktopSidebar && Boolean(model.context.workspaceId) ? (
                   <button
                     type="button"
                     data-testid="composer-harness-trigger"
                     aria-label={`Model and reasoning (${activeHarness.label})`}
                     title={`${activeHarness.label} · ${effortLabel}`}
-                    onClick={() => {
-                      const activeId = chatStructuredMode && REMOTE_STRUCTURED_PROVIDERS.has(activeStructuredProvider)
-                        ? (activeStructuredProvider as HarnessId)
-                        : normalizedChatProvider
-                          ? harnessDescriptor(normalizedChatProvider).id
-                          : null;
-                      if (activeId) setPreferredNewChatProvider(activeId);
-                      setModelSheetOpen(true);
-                    }}
+                    onClick={() => setModelSheetOpen(true)}
                     className="inline-flex h-11 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <HarnessIcon id={activeHarness.id} className="size-4" />
                     <ChevronDown aria-hidden="true" className="size-3.5 opacity-80" />
                   </button>
                 ) : undefined;
-                return chatStructuredMode && chatStructuredSessionId ? (
-                <div className="flex-1 min-h-0 flex flex-col" data-testid="remote-structured-chat-pane">
-                  <StructuredChatPane
-                    transport={structuredChatTransport}
-                    sessionId={chatStructuredSessionId}
-                    workspaceLabel={workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
-                    showHeader={desktopSidebar}
-                    headerTitle={`${activeHarness.label} · structured`}
-                    headerSubtitle={model.context.worktreeLabel ?? workspaceDisplayLabel(model.context.workspaceId) ?? undefined}
-                    onBack={() => setSelectorOpen(true)}
-                    composerPlaceholder={`Message ${activeHarness.label}...`}
-                    harnessTrigger={mobileHarnessTrigger}
-                    minimalEmptyState={false}
-                    toolCallVisibility={paneChatPreferences.toolCallVisibility}
-                    announceLevel={paneChatPreferences.announceLevel}
-                    active={viewMode === "chat"}
-                    visible={viewMode === "chat"}
-                  />
-                </div>
-              ) : (
+                return (
               <MobileChatWorkspace
                 showHeader={desktopSidebar}
                 headerTitle={
@@ -9337,7 +9629,7 @@ export const RemoteHostConnection: React.FC<{
                 agentType={chatAgentType}
                 onBack={() => setSelectorOpen(true)}
                 messages={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode && chatPage?.availability === "scrollback"
+                  canLaunchChatOnPlainShell && chatPage?.availability === "scrollback"
                     ? []
                     : chatTranscript
                 }
@@ -9345,29 +9637,29 @@ export const RemoteHostConnection: React.FC<{
                 // (`pending-` ids) appears on a plain shell too, where the banner must stay.
                 // On mobile instant-chat-ready plain shells, hide the no-reader warning so the clean T3Code hero renders.
                 warnings={
-                  (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) ||
+                  canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
                     ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING)
-                    : chatWarnings
+                    : chatWarnings.map((warning) => warning === CHAT_REFRESH_WARNING ? CHAT_LOAD_WARNING : warning)
                 }
-                isRunning={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
-                    ? false
-                    : chatIsRunning
-                }
+                isRunning={canLaunchChatOnPlainShell ? false : chatIsRunning}
                 activityState={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
+                  canLaunchChatOnPlainShell
                     ? "idle"
                     : chatActivity === "working"
                       ? "thinking"
                       : "idle"
                 }
                 onSendMessage={(text) => {
-                  if (!desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode) {
+                  if (
+                    !desktopSidebar &&
+                    !normalizedChatProvider &&
+                    model.context.workspaceId
+                  ) {
                     const trimmed = text.trim();
-                    if (!trimmed || chatStructuredOpening) return false;
-                    void openRemoteStructuredChat(preferredNewChatProvider, trimmed);
-                    return true;
+                    if (!trimmed || chatLaunchingAgent !== null) return false;
+                    void launchAgentChat(preferredNewChatProvider, trimmed);
+                    return false;
                   }
                   return handleChatComposerSend(text);
                 }}
@@ -9375,7 +9667,7 @@ export const RemoteHostConnection: React.FC<{
                 onStopExecution={() => void stopChatExecution()}
                 onInterrupt={() => void stopChatExecution()}
                 onOpenTerminal={() => setViewMode("terminal")}
-                onOpenFile={openChatFile}
+                onOpenFile={canOpenFile ? openChatFile : undefined}
                 continuationOffers={continuationAffordance?.modes}
                 onContinueInNewPane={continuationAffordance ? continueInNewPane : undefined}
                 continuationHeld={
@@ -9387,7 +9679,7 @@ export const RemoteHostConnection: React.FC<{
                 pageDisclosure={
                   !desktopSidebar &&
                   ((chatPage?.availability === "scrollback" && (!normalizedChatProvider || chatTranscript.length > 0)) ||
-                    (supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode))
+                    canLaunchChatOnPlainShell)
                     ? null
                     : chatPageDisclosure
                 }
@@ -9430,7 +9722,7 @@ export const RemoteHostConnection: React.FC<{
                 }
                 composerWarningAction={chatComposerNotice === CHAT_HELD_REMOVED_NOTICE ? chatComposerNoticeAction : null}
                 composerPlaceholder={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode
+                  canLaunchChatOnPlainShell
                     ? `Message ${activeHarness.label}...`
                     : chatComposerPlaceholder
                 }
@@ -9449,18 +9741,18 @@ export const RemoteHostConnection: React.FC<{
                 referenceContext={chatPartContext}
                 active={viewMode === "chat"}
                 emptyStateActions={
-                  !desktopSidebar && supportsRemoteStructured && !normalizedChatProvider && !chatStructuredMode ? (
+                  canLaunchChatOnPlainShell ? (
                     <button
                       type="button"
                       data-testid="remote-chat-open-model-sheet"
-                      disabled={chatStructuredOpening}
+                      disabled={chatLaunchingAgent !== null}
                       onClick={() => setModelSheetOpen(true)}
                       className="inline-flex min-h-10 items-center gap-2 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
                     >
                       <HarnessIcon id={activeHarness.id} className="size-4" />
                       <span>
-                        {chatStructuredOpening
-                          ? `Starting ${activeHarness.label}…`
+                        {chatLaunchingAgent !== null
+                          ? `Starting ${harnessDescriptor(chatLaunchingAgent).label}...`
                           : `${activeHarness.label} · ${preferredModelId ?? `${activeHarness.label} default`} · ${effortLabel}`}
                       </span>
                       <ChevronDown aria-hidden="true" className="size-3.5 text-chat-foreground-tertiary" />
@@ -9472,9 +9764,10 @@ export const RemoteHostConnection: React.FC<{
                 onSaveImage={chatImageActions.onSaveImage}
                 onCopyImage={chatImageActions.onCopyImage}
                 disabled={
-                  chatReferenceTarget !== null &&
-                  chatPrompt === null &&
-                  referenceDrafts.isUnknownHeld(chatReferenceTarget)
+                  chatLaunchingAgent !== null ||
+                  (chatReferenceTarget !== null &&
+                    chatPrompt === null &&
+                    referenceDrafts.isUnknownHeld(chatReferenceTarget))
                 }
               />
                 );
@@ -9553,6 +9846,8 @@ export const RemoteHostConnection: React.FC<{
                 ? { ...current, takeoverSessionId: null } : current)}
               onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
               connectionNoticeShown={Boolean(connectionStripModel && token)}
+              optionsContainer={desktopSidebar ? undefined : terminalOptionsSlot}
+              onOptionsClose={() => setMenuOpen(false)}
             />
           ) : null}
       </RemoteWorkspaceMirror>
@@ -9580,11 +9875,16 @@ export const RemoteHostConnection: React.FC<{
         disabled={pending !== null || !model.context.workspaceId}
         onSelectTab={(picked) => {
           const tab = sessionStripTabs.find((candidate) => (candidate.pane?.id ?? candidate.key) === picked.id);
-          const option = tab ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option) : null;
+          const session = sheetOnlySessions.find((candidate) => `session:${candidate.sessionId}` === picked.id);
+          const option = tab
+            ? (tab.pane ? paneSelectionOption(effectiveModel, tab.pane) : tab.option)
+            : session && listedSessions
+              ? sidebarSessionOption(effectiveModel, sidebarSections, { ...listedSessions.target, session })
+              : null;
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
-        onNewChat={phoneHome ? handleMobileNewChat : undefined}
+        onNewChat={phoneHome || (!desktopSidebar && hostSupportsAgentLaunch) ? handleMobileNewChat : undefined}
         onNewTerminal={createTerminalHere}
       />
 
@@ -9592,9 +9892,9 @@ export const RemoteHostConnection: React.FC<{
         open={menuOpen}
         onOpenChange={setMenuOpen}
         onOpenSearch={historySearchAvailable ? () => setSearchOpen(true) : undefined}
-        onOpenSwitcher={phoneHome && sessionSheetTabs.length >= 1 ? () => setSwitcherOpen(true) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
+        terminalOptionsRef={!desktopSidebar && viewMode === "terminal" ? setTerminalOptionsSlot : undefined}
         onNewTerminal={phoneHome ? undefined : createTerminalHere}
         onNewWorktree={phoneHome ? undefined : createWorktree}
         onOpenMachines={phoneHome || isAccountMode ? undefined : () => setHostDrawerOpen(true)}
@@ -9603,15 +9903,6 @@ export const RemoteHostConnection: React.FC<{
         onOpenPreview={phoneHome ? undefined : (token ? () => setPreviewOpen(true) : undefined)}
         onOpenAppearance={phoneHome ? undefined : () => setAppearanceOpen(true)}
         onOpenChatPreferences={phoneHome ? undefined : () => setChatPreferencesOpen(true)}
-        structuredChat={
-          !phoneHome && !desktopSidebar && viewMode === "chat" && supportsRemoteStructured && (Boolean(normalizedChatProvider) || chatStructuredMode)
-            ? {
-                label: chatStructuredMode ? "Use terminal chat" : chatStructuredOpening ? "Opening…" : "Use structured chat",
-                disabled: chatStructuredOpening,
-                onSelect: toggleStructuredChat,
-              }
-            : undefined
-        }
         onGitAction={phoneHome ? undefined : canRunGitActions ? setGitAction : undefined}
         onSignOut={phoneHome ? undefined : (isAccountMode ? handleSignOut : undefined)}
         connectionLabel={
@@ -9662,28 +9953,20 @@ export const RemoteHostConnection: React.FC<{
         open={modelSheetOpen}
         onClose={() => setModelSheetOpen(false)}
         selectedHarness={preferredNewChatProvider}
-        selectedModelId={preferredModelId ?? (!chatStructuredMode ? (chatPage?.composer?.models?.current ?? null) : null)}
+        selectedModelId={preferredModelId ?? (chatPage?.composer?.models?.current ?? null)}
         selectedEffort={preferredEffort}
         selectedPermissionMode={preferredPermissionMode}
-        liveModels={
-          chatStructuredMode && chatStructuredSessionId
-            ? structuredLiveModels
-            : (chatPage?.composer?.models?.choices ?? []).map((choice) => ({
-                id: choice.id,
-                label: choice.label || choice.id,
-                efforts: [],
-              }))
-        }
-        liveHarnessId={
-          chatStructuredMode && chatStructuredSessionId
-            ? harnessDescriptor(activeStructuredProvider).id
-            : normalizedChatProvider
-              ? harnessDescriptor(normalizedChatProvider).id
-              : null
-        }
-        loadingModels={chatStructuredMode ? structuredModelsLoading : false}
+        liveModels={(chatPage?.composer?.models?.choices ?? []).map((choice) => ({
+          id: choice.id,
+          label: choice.label || choice.id,
+          efforts: choice.efforts,
+        }))}
+        liveHarnessId={normalizedChatProvider ? harnessDescriptor(normalizedChatProvider).id : null}
+        loadingModels={false}
         onSelectHarness={(nextHarness) => {
-          // Browsing harness tabs switches the viewed tab locally without spawning a session.
+          if (nextHarness !== preferredNewChatProvider) {
+            setPreferredModelId(null);
+          }
           setPreferredNewChatProvider(nextHarness);
           try {
             localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
@@ -9699,14 +9982,8 @@ export const RemoteHostConnection: React.FC<{
           } catch {
             // Ignore storage failures.
           }
-          if (chatStructuredMode && nextHarness !== activeStructuredProvider) {
-            void openRemoteStructuredChat(nextHarness);
-          } else if (chatStructuredMode && chatStructuredSessionId) {
-            void remoteStructuredChatTransport()(
-              { op: "settings", sessionId: chatStructuredSessionId, body: { model: nextModelId } },
-              new AbortController().signal,
-            ).catch(() => undefined);
-          } else if (!chatStructuredMode && nextModelId && chatPage?.composer?.models) {
+          const runningHarness = normalizedChatProvider ? harnessDescriptor(normalizedChatProvider).id : null;
+          if (runningHarness === nextHarness && nextModelId && chatPage?.composer?.models) {
             applyChatControl({
               controlId: "model",
               valueId: nextModelId,
@@ -9722,12 +9999,6 @@ export const RemoteHostConnection: React.FC<{
           } catch {
             // Ignore storage failures.
           }
-          if (chatStructuredMode && chatStructuredSessionId) {
-            void remoteStructuredChatTransport()(
-              { op: "settings", sessionId: chatStructuredSessionId, body: { effort: nextEffort } },
-              new AbortController().signal,
-            ).catch(() => undefined);
-          }
         }}
         onSelectPermissionMode={(nextMode) => {
           setPreferredPermissionMode(nextMode);
@@ -9735,12 +10006,6 @@ export const RemoteHostConnection: React.FC<{
             localStorage.setItem("ferryx.mobile.preferredPermissionMode.v1", nextMode);
           } catch {
             // Ignore storage failures.
-          }
-          if (chatStructuredMode && chatStructuredSessionId) {
-            void remoteStructuredChatTransport()(
-              { op: "settings", sessionId: chatStructuredSessionId, body: { permissionMode: nextMode } },
-              new AbortController().signal,
-            ).catch(() => undefined);
           }
         }}
       />
@@ -9785,6 +10050,9 @@ export const RemoteHostConnection: React.FC<{
               void submitNewWorktree();
             }}
           >
+            {newWorktreeTargetLabel ? (
+              <p data-testid="new-worktree-target" className="text-sm text-chat-foreground-secondary">{newWorktreeTargetLabel}</p>
+            ) : null}
             <label htmlFor="new-worktree-name" className="block text-sm font-medium text-chat-foreground">
               Worktree name
             </label>
@@ -9812,7 +10080,7 @@ export const RemoteHostConnection: React.FC<{
               disabled={newWorktreeBusy || !newWorktreeSlug}
               className="flex h-11 w-full items-center justify-center rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
             >
-              {newWorktreeBusy ? "Creating..." : "Create worktree"}
+              {newWorktreeBusy ? "Creating…" : "Create worktree"}
             </button>
           </form>
         )}
@@ -9830,7 +10098,7 @@ export const RemoteHostConnection: React.FC<{
         target={fileViewerTarget}
         send={readWorktreeFile}
         onClose={closeFileViewer}
-        edgeSwipe={edgeSwipeHost}
+        edgeSwipe={!desktopSidebar && edgeSwipeHost}
       />
 
       {isAccountMode ? (

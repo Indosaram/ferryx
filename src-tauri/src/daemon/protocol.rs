@@ -14,6 +14,8 @@ use std::path::PathBuf;
 
 /// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
+/// The daemon serves `PairedBrowserAttach`.
+pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
 /// Batched terminal identities for listing without per-session requests.
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
@@ -29,6 +31,9 @@ pub struct SessionSummaryEntry {
     pub running: bool,
     pub daemon_epoch: Option<String>,
     pub incarnation: Option<String>,
+    /// See `DaemonSessionDetails::target_epoch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_epoch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,10 +84,10 @@ pub const AGENT_PROMPT_CAPABILITY: &str = "agentPromptV1";
 /// all. The caller therefore negotiates this name on the very connection that would carry the
 /// request, instead of inferring support from the older name.
 pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveAmbiguousV1";
-/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile` and
-/// `StructuredChatForward`, the requests that forward a pane's chat to the paired host owning it.
+/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile`, the request that
+/// forwards a pane's chat file operations to the paired host owning it.
 ///
-/// A daemon older than the GUI cannot decode either request and answers it with a code-less
+/// A daemon older than the GUI cannot decode the request and answers it with a code-less
 /// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
 pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
@@ -91,8 +96,10 @@ pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
-/// Advertised by a host that accepts `agentContinue` and builds the continuation argv itself.
-pub const TERMINAL_CONTINUE_CAPABILITY: &str = "terminalContinueV1";
+pub use ferryx_foundation::agent_session::{
+    store_semantics, AgentLauncher, AgentProviderSession, AgentProviderSessionKey, StoreSemantics,
+    TERMINAL_CONTINUE_CAPABILITY,
+};
 /// Advertised in `GetCapabilities` by a daemon that honours `Attach { controlOnly: true }`.
 pub const CONTROL_STREAM_CAPABILITY: &str = "controlStreamV1";
 /// Advertised by a daemon that answers `Attach { binaryOutput: true }` with
@@ -442,53 +449,6 @@ pub fn restore_segmented_history(history: &mut Bytes, segments: &mut [HistorySeg
     *history = flat;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentProviderSessionKey {
-    SessionId,
-    ConversationId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentLauncher {
-    Mhc,
-}
-
-/// Which store layout a provider session's record lives in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreSemantics {
-    /// The agent's own store, named by its registry entry.
-    Own,
-    /// The pre-split store `mhc` wrote under omo's roots, which a `maho` pane may still use.
-    OmoCompatible,
-}
-
-/// The store layout `agent`'s provider claims, read off the launcher it names.
-///
-/// The launcher is the only field that survives serialization, so it is what this decision can
-/// consult on every path (a replayed report included). `omo` is the pre-split name of the same
-/// store, so it is compatible with itself; `maho` reaches it only when `mhc` - the binary that
-/// wrote there - is the one hosting the pane.
-pub fn store_semantics(agent: &str, launcher: Option<AgentLauncher>) -> StoreSemantics {
-    if agent == "omo" || (agent == "maho" && launcher == Some(AgentLauncher::Mhc)) {
-        StoreSemantics::OmoCompatible
-    } else {
-        StoreSemantics::Own
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentProviderSession {
-    pub key: AgentProviderSessionKey,
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transcript_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launcher: Option<AgentLauncher>,
-}
-
 fn deserialize_optional_provider_session<'de, D>(
     deserializer: D,
 ) -> Result<Option<AgentProviderSession>, D::Error>
@@ -677,6 +637,10 @@ pub struct DaemonSessionDetails {
     /// Absent from older daemons and from sessions served by a legacy peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_attachments: Option<StreamAttachmentCounts>,
+    /// For a paired proxy, the epoch of the paired machine's daemon that a pane binding carries.
+    /// The serving daemon's own epoch is a different value and changes when it is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_epoch: Option<String>,
 }
 
 /// Live attach streams of one session as counted by the daemon serving it.
@@ -761,6 +725,7 @@ impl DaemonSessionDetails {
             is_paired_proxy: None,
             generation: None,
             stream_attachments: None,
+            target_epoch: None,
         }
     }
 }
@@ -936,6 +901,66 @@ pub enum SupervisorSetupAction {
         repo_identity: String,
         enabled: bool,
     },
+}
+
+/// The account's supervisor bots and which one this machine hosts (`ferryx-cli supervisor bots`,
+/// the desktop switcher and `/api/v1/supervisor/bots*`). Gated by `supervisorBotsV1`; these name a
+/// bot of the account, never the hosted one the request is bound to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SupervisorBotsAction {
+    /// Every bot of the account with the machine holding it, and what this machine hosts.
+    List,
+    Create {
+        name: String,
+    },
+    Rename {
+        supervisor_id: String,
+        name: String,
+    },
+    /// Refused `SUPERVISOR_HOSTED` while any machine hosts or holds the bot.
+    Delete {
+        supervisor_id: String,
+    },
+    /// This machine hosts `supervisor_id` instead of the bot it hosts now.
+    Host {
+        supervisor_id: String,
+    },
+    /// This machine hosts no bot.
+    Unhost,
+    /// `to` (a machine id, a paired host id or its label) hosts the bot and takes its lease.
+    Move {
+        supervisor_id: String,
+        to: String,
+    },
+    /// The bot group a machine that hosts no bot syncs agent memory with; `None` syncs nothing.
+    SyncGroup {
+        #[serde(default)]
+        supervisor_id: Option<String>,
+    },
+    /// One existing supervisor peer operation for a bot another machine holds, sent to that
+    /// machine (plan per-supervisor-lease D18).
+    Call {
+        supervisor_id: String,
+        operation: Box<crate::paired_host::client::Operation>,
+    },
+}
+
+impl SupervisorBotsAction {
+    /// Whether the action changes the registry, this machine or the called bot.
+    pub fn mutates(&self) -> bool {
+        match self {
+            Self::List => false,
+            Self::Call { operation, .. } => {
+                crate::hub_runtime::holder_link::holder_writes(operation)
+            }
+            _ => true,
+        }
+    }
 }
 
 /// A read of the unified supervisor the desktop view needs besides the snapshot: one project's
@@ -1814,17 +1839,38 @@ pub enum DaemonRequest {
         enabled: bool,
     },
     /// What the supervisor drives and watches, and the input it recently typed.
-    SupervisorSnapshot,
+    #[serde(rename_all = "camelCase")]
+    SupervisorSnapshot {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
+    },
     /// Submit owner work to a chosen pane, or read a goal's dispatches. Gated by
     /// `supervisorDispatchV1`.
+    #[serde(rename_all = "camelCase")]
     SupervisorDispatch {
         request: SupervisorDispatchAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// A person pauses or resumes one supervised lane; the supervisor stops typing into it.
     #[serde(rename_all = "camelCase")]
     SupervisorSetPaused {
         lane_key: String,
         paused: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Hand a running pane to the supervisor as one observed goal: the goal watches the pane the
     /// owner already runs and nothing is typed into it. `instruction` is the owner's own words for
@@ -1834,14 +1880,47 @@ pub enum DaemonRequest {
         host_id: String,
         session_id: String,
         instruction: String,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Show or steer one lane's goal contract. Gated by `supervisorGoalV1`.
+    #[serde(rename_all = "camelCase")]
     SupervisorGoal {
         request: SupervisorGoalAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Read or consult the retained mhc supervisor engine. Gated by `supervisorEngineV1`.
+    #[serde(rename_all = "camelCase")]
     SupervisorEngine {
         request: SupervisorEngineAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
+    },
+    /// The hosted bot's chat token changes: `sha256` is the hash of a token about to be saved
+    /// (the daemon claims it at the relay), `None` says one was removed. Never the token.
+    #[serde(rename_all = "camelCase")]
+    SupervisorChatToken {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Move the supervisor to this machine (`ferryx hub move-here`, the desktop move button).
     /// `force` takes over from an unreachable holder whose last checkpoint this machine lacks.
@@ -1853,6 +1932,12 @@ pub enum DaemonRequest {
         force: bool,
         #[serde(default)]
         replace_local: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// One unified supervisor request envelope `{requestId, projectId?, goalId?,
     /// expectedRevision?, action, payload}`, served by the hub's shared request service.
@@ -1868,18 +1953,36 @@ pub enum DaemonRequest {
         cli: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mcp: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Desktop lane lifecycle surface, using the hub's shared wire contract.
     #[serde(rename_all = "camelCase")]
     LaneLifecycle {
         operation: String,
         body: serde_json::Value,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// A read-only unified supervisor view (conversation page or memory receipts), served by
     /// the same hub service as the remote `GET /api/v1/supervisor/*` routes.
     #[serde(rename = "supervisorReadV1", rename_all = "camelCase")]
     SupervisorReadV1 {
         request: SupervisorReadAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// One owner message from the panel composer, answered by the supervisor on the `app`
     /// channel; both are stored in the app transcript. Gated by `supervisorConverseV1`.
@@ -1891,6 +1994,12 @@ pub enum DaemonRequest {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question_id: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// One supervisor chat op (`ferryx_hub::supervisor_chat::ops::ChatOp`), run on the holder,
     /// forwarded there from a standby, or queued in a standby's outbox. Gated by
@@ -1898,11 +2007,23 @@ pub enum DaemonRequest {
     #[serde(rename = "supervisorChatV1", rename_all = "camelCase")]
     SupervisorChatV1 {
         op: ferryx_hub::supervisor_chat::ops::ChatOp,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Automatic supervisor setup. Gated by `supervisorSetupV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorSetup {
         request: SupervisorSetupAction,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Host load and per-session process cost, sampled by the daemon on demand.
     ResourceUsage,
@@ -2061,6 +2182,14 @@ pub enum DaemonRequest {
     PairedExecAttach {
         host_id: String,
         generation: crate::scoped_contracts::Epoch,
+    },
+    /// Turns this connection into the message stream of one browser tab on a paired host
+    /// (`/api/v1/browser/{browserId}`), framed like [`Self::PairedExecAttach`].
+    #[serde(rename_all = "camelCase")]
+    PairedBrowserAttach {
+        host_id: String,
+        generation: crate::scoped_contracts::Epoch,
+        browser_id: String,
     },
     #[serde(rename_all = "camelCase")]
     PairedTcpForwardAttach {
@@ -2271,7 +2400,8 @@ pub enum DaemonRequest {
     /// `supervisor_fence` and `supervisor_account` mark a supervisor request: the executing
     /// daemon refuses a fence below the highest it has seen for that account
     /// (`STALE_SUPERVISOR_FENCE`) and raises its maximum on a higher one. Requests without them
-    /// (manual, user, older hubs) are never fenced. Older peers omit both.
+    /// (manual, user, older hubs) are never fenced. Older peers omit both. `supervisor_id` is
+    /// the bot whose lease issued the fence; absent = `default` (fences are per bot).
     #[serde(rename_all = "camelCase")]
     AgentControl {
         request: crate::agent_control::AgentControlOp,
@@ -2281,6 +2411,12 @@ pub enum DaemonRequest {
         supervisor_fence: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supervisor_account: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// The Settings card: the agent-control switch, excluded devices and the newest audit lines.
     AgentControlSettingsGet,
@@ -2331,6 +2467,12 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     SupervisorGlobalPause {
         paused: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Read the persisted supervisor settings, or with `enabled` set the owner turns the
     /// supervisor on or off first. Gated by `supervisorControlV1`.
@@ -2338,17 +2480,43 @@ pub enum DaemonRequest {
     SupervisorSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
     },
     /// Undo one action-log entry through its undo handle. Gated by `supervisorControlV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorActionUndo {
         id: i64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
+    },
+    /// Manage the account's supervisor bots from this machine's owner socket. Changes are
+    /// owner-gated: a process inside a pane is refused. Answered `SupervisorControlOk`.
+    #[serde(rename_all = "camelCase")]
+    SupervisorBots {
+        request: SupervisorBotsAction,
     },
     /// Start the stopped hub in this daemon, as `ferryx hub start` does on the unix control
     /// socket: the desktop's Turn on where there is no control socket (Windows). Starting clears
     /// the owner's Stop, so it is owner-gated: a process inside a pane is refused. Answered `SupervisorControlOk {result: {started}}`. An older daemon
     /// answers an untyped "Malformed request" and the desktop keeps its control-socket path.
-    SupervisorHubStart,
+    #[serde(rename_all = "camelCase")]
+    SupervisorHubStart {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        )]
+        supervisor_id: Option<String>,
+    },
     /// The remote desktop host's settings and live state. Gated by `remoteDesktopV1`.
     RemoteDesktopHostGet,
     /// Turns the remote desktop host on or off and sets its input/clipboard/microphone policy.
@@ -2386,13 +2554,6 @@ pub enum DaemonRequest {
     ReferenceChatFile {
         session_id: String,
         op: ReferenceChatFileOp,
-    },
-    /// One Structured Chat op for a session that runs on a paired host, forwarded to that host's
-    /// own route. Answered with [`DaemonResponse::StructuredChatForwardOk`].
-    #[serde(rename_all = "camelCase")]
-    StructuredChatForward {
-        route: StructuredChatRoute,
-        request: crate::structured_chat::StructuredChatRequest,
     },
     /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
     #[serde(rename_all = "camelCase")]
@@ -2513,20 +2674,6 @@ fn deserialize_desktop_reference_target<'de, D: serde::Deserializer<'de>>(
 pub struct DesktopReferenceChatReply {
     pub status: u16,
     pub body: serde_json::Value,
-}
-
-/// Which paired host a forwarded Structured Chat op goes to.
-///
-/// `Pane` names a proxy pane and is accepted only for `openForPane`: the host comes from this
-/// daemon's descriptor for the pane, once, when the session opens. Every later op names the
-/// `Host` the open answered, so a session stays drivable after its terminal pane exits.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum StructuredChatRoute {
-    #[serde(rename_all = "camelCase")]
-    Pane { backend_session_id: String },
-    #[serde(rename_all = "camelCase")]
-    Host { host_id: String },
 }
 
 /// One chat-file operation the desktop lens asks the daemon to forward for a proxy pane.
@@ -2696,7 +2843,7 @@ impl DaemonRequest {
         match self {
             Self::SupervisorGlobalPause { .. }
             | Self::SupervisorActionUndo { .. }
-            | Self::SupervisorHubStart
+            | Self::SupervisorHubStart { .. }
             | Self::AgentControlEnableOwner
             | Self::VaultOwnerV1 { .. }
             | Self::SupervisorHandOver { .. }
@@ -2705,8 +2852,72 @@ impl DaemonRequest {
             | Self::AccountProfilesUpsert { .. }
             | Self::AccountProfilesDelete { .. }
             | Self::AccountProfilesSetChain { .. } => true,
-            Self::SupervisorSettings { enabled } => enabled.is_some(),
+            Self::SupervisorSettings { enabled, .. } => enabled.is_some(),
+            Self::SupervisorBots { request } => request.mutates(),
             _ => false,
+        }
+    }
+
+    /// For any supervisor hub or lane-lifecycle request, returns `Some(supervisor_id)` so the
+    /// daemon's entry guard validates that it targets the hosted bot (`None` for non-supervisor
+    /// requests, including `AgentControl` whose `supervisor_id` is a per-pane fence).
+    pub fn supervisor_bot_scope(&self) -> Option<Option<&str>> {
+        match self {
+            Self::SupervisorSnapshot { supervisor_id }
+            | Self::SupervisorDispatch { supervisor_id, .. }
+            | Self::SupervisorSetPaused { supervisor_id, .. }
+            | Self::SupervisorHandOver { supervisor_id, .. }
+            | Self::SupervisorGoal { supervisor_id, .. }
+            | Self::SupervisorEngine { supervisor_id, .. }
+            | Self::SupervisorChatToken { supervisor_id, .. }
+            | Self::SupervisorMoveHere { supervisor_id, .. }
+            | Self::SupervisorRequestV1 { supervisor_id, .. }
+            | Self::LaneLifecycle { supervisor_id, .. }
+            | Self::SupervisorReadV1 { supervisor_id, .. }
+            | Self::SupervisorConverseV1 { supervisor_id, .. }
+            | Self::SupervisorChatV1 { supervisor_id, .. }
+            | Self::SupervisorSetup { supervisor_id, .. }
+            | Self::SupervisorGlobalPause { supervisor_id, .. }
+            | Self::SupervisorSettings { supervisor_id, .. }
+            | Self::SupervisorActionUndo { supervisor_id, .. }
+            | Self::SupervisorHubStart { supervisor_id } => Some(supervisor_id.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// Explicit `supervisorId` carried by this request, if any (supervisor hub requests and
+    /// `AgentControl`). Used by `DaemonClient` to strip `"default"` or refuse non-default
+    /// against daemons lacking `supervisorBotsV1`.
+    pub fn supervisor_id(&self) -> Option<&str> {
+        match self {
+            Self::AgentControl { supervisor_id, .. } => supervisor_id.as_deref(),
+            _ => self.supervisor_bot_scope().flatten(),
+        }
+    }
+
+    /// Replaces the `supervisorId` field on any request that carries one.
+    pub fn set_supervisor_id(&mut self, next: Option<String>) {
+        match self {
+            Self::SupervisorSnapshot { supervisor_id }
+            | Self::SupervisorDispatch { supervisor_id, .. }
+            | Self::SupervisorSetPaused { supervisor_id, .. }
+            | Self::SupervisorHandOver { supervisor_id, .. }
+            | Self::SupervisorGoal { supervisor_id, .. }
+            | Self::SupervisorEngine { supervisor_id, .. }
+            | Self::SupervisorChatToken { supervisor_id, .. }
+            | Self::SupervisorMoveHere { supervisor_id, .. }
+            | Self::SupervisorRequestV1 { supervisor_id, .. }
+            | Self::LaneLifecycle { supervisor_id, .. }
+            | Self::SupervisorReadV1 { supervisor_id, .. }
+            | Self::SupervisorConverseV1 { supervisor_id, .. }
+            | Self::SupervisorChatV1 { supervisor_id, .. }
+            | Self::SupervisorSetup { supervisor_id, .. }
+            | Self::SupervisorGlobalPause { supervisor_id, .. }
+            | Self::SupervisorSettings { supervisor_id, .. }
+            | Self::SupervisorActionUndo { supervisor_id, .. }
+            | Self::SupervisorHubStart { supervisor_id }
+            | Self::AgentControl { supervisor_id, .. } => *supervisor_id = next,
+            _ => {}
         }
     }
 }
@@ -2802,6 +3013,7 @@ pub enum DaemonResponse {
         error: crate::paired_host::client::ClientError,
     },
     PairedExecAttachOk,
+    PairedBrowserAttachOk,
     RemoteSshGrantOk {
         grant: crate::remote::auth::SshLoginGrant,
     },
@@ -2966,6 +3178,10 @@ pub enum DaemonResponse {
     RemoteSessionDetailsOk {
         details: Option<Box<crate::terminal::remote::RemoteSessionDetails>>,
         legacy_direct_ssh: bool,
+        /// Set instead of `details` for a pane that runs on its SSH target's own daemon, reached
+        /// through a paired proxy. Daemons older than this field omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired: Option<crate::terminal::paired_runtime::PairedSessionStatus>,
     },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
@@ -3162,6 +3378,10 @@ pub enum DaemonResponse {
     SupervisorEngineOk {
         snapshot: serde_json::Value,
     },
+    /// `{status, code?, error?}` of a `SupervisorChatToken`.
+    SupervisorChatTokenOk {
+        value: serde_json::Value,
+    },
     /// Whether `SupervisorMoveHere` moved the supervisor here (false: it already ran here).
     SupervisorMoveHereOk {
         moved: bool,
@@ -3335,15 +3555,6 @@ pub enum DaemonResponse {
     ReferenceChatFileOk {
         #[serde(default)]
         reply: Option<DesktopChatFileReply>,
-    },
-    /// The owning host's answer to one forwarded Structured Chat op, or this daemon's refusal in
-    /// the same `{ error: { code, message, details } }` shape. `host_id` is empty when no host
-    /// was resolved.
-    #[serde(rename_all = "camelCase")]
-    StructuredChatForwardOk {
-        host_id: String,
-        status: u16,
-        body: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesOk {
@@ -3526,125 +3737,10 @@ pub enum DaemonStreamMessage<'a> {
     },
 }
 
-/// Who produced an agent-state frame.
-///
-/// The frame's `state` alone cannot answer "is this session still owned by an agent?": a running
-/// agent reporting `idle` between turns and a daemon releasing a session whose agent process has
-/// exited both look like `idle` on the wire. Consumers that choose between authoritative reports
-/// and screen inference need that distinction, so it travels with the frame.
-///
-/// ROLLING-UPGRADE LIMITATION: this field is new, and the daemon that predates it emitted plain
-/// `idle` frames for BOTH kinds of event — a self-report and a `release_foreground` /
-/// `release_manual` release. A frame arriving without `origin` is therefore genuinely ambiguous,
-/// not provably self-reported. It decodes to [`AgentStateOrigin::Agent`] because that is the
-/// conservative choice for the consumer (it keeps extension ownership rather than handing a live
-/// agent back to screen inference), NOT because the producer is known. While a predecessor daemon
-/// still serves a session, its releases consequently do not re-arm screen inference on this side;
-/// that session recovers when its next origin-carrying frame arrives.
-///
-/// WIRE RULE: older peers decode `origin` with no fallback variant, so an origin they do not know
-/// fails the whole frame. [`AgentStateOrigin::Protocol`] therefore never serializes as itself
-/// (`#[serde(skip)]`): it travels as the omitted wire default plus `stateSource: "protocol"`. An
-/// unknown origin from a newer peer decodes to the default instead of failing the frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentStateOrigin {
-    /// The agent reported its own state through the Ferryx extension. Authoritative.
-    #[default]
-    Agent,
-    /// The daemon observed the agent process leave this PTY; the reported state is a release.
-    ProcessReleased,
-    /// The daemon observed an agent process running in this PTY again. Carries no new activity.
-    ProcessObserved,
-    /// The daemon read this pane's provider session id from the agent process itself (its open
-    /// session file or resume argv) because the agent reports nothing of its own. It names the
-    /// session only; the activity is still the screen's to infer, so it never suppresses inference.
-    ProcessDiscovered,
-    /// The user reset this session's activity by hand.
-    ManualReset,
-    /// The program in the pane reported its state through OSC 7501 (program status). It claims
-    /// the activity like a self-report, but never replaces a live extension report.
-    #[serde(skip)]
-    Protocol,
-}
-
-/// Wire marker for producers that `origin` cannot name compatibly. See [`AgentStateOrigin`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentStateWireSource {
-    Protocol,
-}
-
-/// How a reported turn ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentOutcome {
-    Done,
-    Error,
-}
-
-/// What a blocked session needs from the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentBlockedKind {
-    Permission,
-    Question,
-    Auth,
-}
-
-impl AgentStateOrigin {
-    /// A frame from the agent itself is the wire default, so it is omitted when serializing and
-    /// absence decodes back to it. See the type docs for why absence is ambiguous in practice.
-    pub fn is_self_reported(&self) -> bool {
-        matches!(self, AgentStateOrigin::Agent)
-    }
-
-    /// Origins that serialize as the omitted `origin` field: the self-report, and a protocol
-    /// report, which is marked by `stateSource` instead.
-    pub fn is_wire_default(&self) -> bool {
-        matches!(self, AgentStateOrigin::Agent | AgentStateOrigin::Protocol)
-    }
-
-    /// The `stateSource` marker this origin travels with.
-    pub fn wire_source(&self) -> Option<AgentStateWireSource> {
-        match self {
-            AgentStateOrigin::Protocol => Some(AgentStateWireSource::Protocol),
-            _ => None,
-        }
-    }
-
-    /// Recombines a decoded `origin` with its `stateSource` marker.
-    pub fn from_wire(origin: AgentStateOrigin, source: Option<AgentStateWireSource>) -> Self {
-        match (origin, source) {
-            (AgentStateOrigin::Agent, Some(AgentStateWireSource::Protocol)) => {
-                AgentStateOrigin::Protocol
-            }
-            (origin, _) => origin,
-        }
-    }
-
-    /// Whether the state is the program's own report (extension or OSC 7501), which outranks the
-    /// screen in `derive_status`.
-    pub fn is_provider_report(&self) -> bool {
-        matches!(self, AgentStateOrigin::Agent | AgentStateOrigin::Protocol)
-    }
-
-    /// Whether a frame of this origin claims the session's activity, which suppresses screen
-    /// inference on the consumer: the agent's own report (for as long as it lives) and a process
-    /// release (the exited agent's screen must not resurrect its activity), and a protocol report.
-    /// A process sighting, a discovered provider session and a manual reset carry no activity of
-    /// their own.
-    pub fn claims_activity(&self) -> bool {
-        match self {
-            AgentStateOrigin::Agent
-            | AgentStateOrigin::ProcessReleased
-            | AgentStateOrigin::Protocol => true,
-            AgentStateOrigin::ProcessObserved
-            | AgentStateOrigin::ProcessDiscovered
-            | AgentStateOrigin::ManualReset => false,
-        }
-    }
-}
+/// The agent-state wire types live with the precedence rules that decide them.
+pub use ferryx_core::protocol_kernels::{
+    AgentBlockedKind, AgentOutcome, AgentStateOrigin, AgentStateWireSource,
+};
 
 /// One state report from the Ferryx agent extension running inside a PTY session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4396,6 +4492,7 @@ mod tests {
                 running: true,
                 daemon_epoch: Some("7".into()),
                 incarnation: Some("inc-1".into()),
+                target_epoch: Some("41".into()),
             },
             SessionSummaryEntry {
                 session_id: "legacy".into(),
@@ -4403,6 +4500,7 @@ mod tests {
                 running: false,
                 daemon_epoch: None,
                 incarnation: None,
+                target_epoch: None,
             },
         ];
         let response = serde_json::to_string(&DaemonResponse::ListSessionSummariesOk {
@@ -4842,12 +4940,21 @@ mod tests {
         let manifest: toml::Value =
             toml::from_str(include_str!("../../Cargo.toml")).expect("manifest");
         let features = manifest["features"].as_table().expect("features");
+        // It only forwards to the crate that holds the runtime paths, which must not default to it.
         assert_eq!(
-            features["local-split-qa"]
-                .as_array()
-                .expect("QA feature")
-                .len(),
-            0
+            features["local-split-qa"],
+            toml::Value::from(vec!["ferryx-foundation/local-split-qa"])
+        );
+        let foundation: toml::Value =
+            toml::from_str(include_str!("../../../crates/ferryx-foundation/Cargo.toml"))
+                .expect("foundation manifest");
+        assert_eq!(
+            foundation["features"]["default"],
+            toml::Value::Array(vec![])
+        );
+        assert_eq!(
+            foundation["features"]["local-split-qa"],
+            toml::Value::Array(vec![])
         );
         assert!(!features["default"]
             .as_array()
@@ -4928,10 +5035,11 @@ mod tests {
         for (action, wire) in cases {
             let request = DaemonRequest::SupervisorGoal {
                 request: action.clone(),
+                supervisor_id: None,
             };
             assert_eq!(serde_json::to_value(&request).unwrap(), wire);
             match serde_json::from_value::<DaemonRequest>(wire).unwrap() {
-                DaemonRequest::SupervisorGoal { request } => assert_eq!(request, action),
+                DaemonRequest::SupervisorGoal { request, .. } => assert_eq!(request, action),
                 other => panic!("decoded as {other:?}"),
             }
         }
@@ -4956,7 +5064,7 @@ mod tests {
         let request: DaemonRequest = serde_json::from_value(pause.clone()).unwrap();
         assert!(matches!(
             request,
-            DaemonRequest::SupervisorGlobalPause { paused: true }
+            DaemonRequest::SupervisorGlobalPause { paused: true, .. }
         ));
         assert_eq!(serde_json::to_value(&request).unwrap(), pause);
         assert!(request.is_owner_supervisor_control());
@@ -4966,7 +5074,7 @@ mod tests {
                 .unwrap();
         assert!(matches!(
             undo,
-            DaemonRequest::SupervisorActionUndo { id: 7 }
+            DaemonRequest::SupervisorActionUndo { id: 7, .. }
         ));
         assert!(undo.is_owner_supervisor_control());
 
@@ -4978,7 +5086,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"type":"supervisorSettings"})).unwrap();
         assert!(matches!(
             read,
-            DaemonRequest::SupervisorSettings { enabled: None }
+            DaemonRequest::SupervisorSettings { enabled: None, .. }
         ));
         assert!(
             !read.is_owner_supervisor_control(),
@@ -4996,11 +5104,14 @@ mod tests {
             serde_json::json!({"type":"supervisorSettings"}),
             "an absent switch is omitted on the wire"
         );
-        assert!(!DaemonRequest::SupervisorSnapshot.is_owner_supervisor_control());
+        assert!(!DaemonRequest::SupervisorSnapshot {
+            supervisor_id: None
+        }
+        .is_owner_supervisor_control());
 
         let start: DaemonRequest =
             serde_json::from_value(serde_json::json!({"type":"supervisorHubStart"})).unwrap();
-        assert!(matches!(start, DaemonRequest::SupervisorHubStart));
+        assert!(matches!(start, DaemonRequest::SupervisorHubStart { .. }));
         assert_eq!(
             serde_json::to_value(&start).unwrap(),
             serde_json::json!({"type":"supervisorHubStart"})
@@ -5023,6 +5134,7 @@ mod tests {
             request: SupervisorDispatchAction::Status {
                 goal_id: "g-1".into(),
             },
+            supervisor_id: None,
         };
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
@@ -5033,13 +5145,16 @@ mod tests {
             "work":{"title":"t","instruction":"i","requirements":[{"id":"r1","text":"x","verifier":"v"}]}
         }});
         match serde_json::from_value::<DaemonRequest>(wire.clone()).unwrap() {
-            DaemonRequest::SupervisorDispatch { request } => {
+            DaemonRequest::SupervisorDispatch { request, .. } => {
                 assert!(request.mutates());
                 assert!(
                     matches!(&request, SupervisorDispatchAction::Submit { session_id: Some(session), host_id: Some(host), .. }
                     if session == "pane-1" && host == "paired-1")
                 );
-                let back = DaemonRequest::SupervisorDispatch { request };
+                let back = DaemonRequest::SupervisorDispatch {
+                    request,
+                    supervisor_id: None,
+                };
                 assert_eq!(
                     serde_json::to_value(&back).unwrap()["request"]["sessionId"],
                     "pane-1"
@@ -5091,10 +5206,11 @@ mod tests {
         for (action, wire) in cases {
             let request = DaemonRequest::SupervisorEngine {
                 request: action.clone(),
+                supervisor_id: None,
             };
             assert_eq!(serde_json::to_value(&request).unwrap(), wire);
             match serde_json::from_value::<DaemonRequest>(wire).unwrap() {
-                DaemonRequest::SupervisorEngine { request } => assert_eq!(request, action),
+                DaemonRequest::SupervisorEngine { request, .. } => assert_eq!(request, action),
                 other => panic!("decoded as {other:?}"),
             }
         }
@@ -5124,6 +5240,7 @@ mod tests {
             envelope: envelope.clone(),
             cli: true,
             mcp: false,
+            supervisor_id: None,
         };
         let wire = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -5135,6 +5252,7 @@ mod tests {
                 envelope: decoded,
                 cli,
                 mcp,
+                ..
             } => {
                 assert_eq!(decoded, envelope);
                 assert!(cli);
@@ -5147,6 +5265,7 @@ mod tests {
             envelope: envelope.clone(),
             cli: true,
             mcp: true,
+            supervisor_id: None,
         };
         let wire = serde_json::to_value(&forwarded).unwrap();
         assert_eq!(wire["mcp"], true);
@@ -5285,14 +5404,17 @@ mod tests {
         .unwrap();
         assert!(matches!(
             &run,
-            DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::Run { import_memory: true, projects } }
+            DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::Run { import_memory: true, projects }, .. }
                 if projects.len() == 1 && projects[0].path == "/r"
         ));
         for (action, wire) in [
             (SupervisorSetupAction::Status, "status"),
             (SupervisorSetupAction::AdoptAll, "adoptAll"),
         ] {
-            let request = DaemonRequest::SupervisorSetup { request: action };
+            let request = DaemonRequest::SupervisorSetup {
+                request: action,
+                supervisor_id: None,
+            };
             assert_eq!(
                 serde_json::to_value(&request).unwrap(),
                 serde_json::json!({"type": "supervisorSetup", "request": {"action": wire}})
@@ -5310,6 +5432,7 @@ mod tests {
                 project_id: "p1".into(),
                 after: Some(3),
             },
+            supervisor_id: None,
         };
         assert_eq!(
             serde_json::to_value(&conversation).unwrap(),
@@ -5322,7 +5445,8 @@ mod tests {
         assert!(matches!(
             memory,
             DaemonRequest::SupervisorReadV1 {
-                request: SupervisorReadAction::Memory
+                request: SupervisorReadAction::Memory,
+                ..
             }
         ));
         let first: DaemonRequest = serde_json::from_value(serde_json::json!(
@@ -5332,7 +5456,8 @@ mod tests {
         assert!(matches!(
             first,
             DaemonRequest::SupervisorReadV1 {
-                request: SupervisorReadAction::Conversation { after: None, .. }
+                request: SupervisorReadAction::Conversation { after: None, .. },
+                ..
             }
         ));
         let ok = DaemonResponse::SupervisorReadV1Ok {
@@ -5350,7 +5475,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             request,
-            DaemonRequest::SupervisorConverseV1 { ref text, ref mentions, ref request_id, ref question_id }
+            DaemonRequest::SupervisorConverseV1 { ref text, ref mentions, ref request_id, ref question_id, .. }
                 if text == "hi" && mentions.is_empty() && request_id == "r1" && question_id.as_deref() == Some("q-123")
         ));
         let transcript: DaemonRequest = serde_json::from_value(serde_json::json!(
@@ -5360,7 +5485,8 @@ mod tests {
         assert!(matches!(
             transcript,
             DaemonRequest::SupervisorReadV1 {
-                request: SupervisorReadAction::Transcript { cursor: Some(4) }
+                request: SupervisorReadAction::Transcript { cursor: Some(4) },
+                ..
             }
         ));
         let chat: DaemonRequest = serde_json::from_value(serde_json::json!(
@@ -5370,9 +5496,56 @@ mod tests {
         assert!(matches!(
             chat,
             DaemonRequest::SupervisorChatV1 {
-                op: ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail { ref thread_id }
+                op: ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail { ref thread_id },
+                ..
             } if thread_id == "thr-1"
         ));
+        let explicit_default = DaemonRequest::SupervisorSnapshot {
+            supervisor_id: Some("default".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&explicit_default).unwrap(),
+            serde_json::json!({"type": "supervisorSnapshot", "supervisorId": "default"})
+        );
+        assert_eq!(
+            serde_json::to_value(&DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None
+            })
+            .unwrap(),
+            serde_json::json!({"type": "supervisorSnapshot"})
+        );
+        let mut work_req = DaemonRequest::SupervisorHubStart {
+            supervisor_id: Some("work".into()),
+        };
+        assert_eq!(work_req.supervisor_bot_scope(), Some(Some("work")));
+        assert_eq!(work_req.supervisor_id(), Some("work"));
+        work_req.set_supervisor_id(None);
+        assert_eq!(work_req.supervisor_id(), None);
+        let mut token = DaemonRequest::SupervisorChatToken {
+            sha256: Some("ab".into()),
+            supervisor_id: Some("work".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&token).unwrap(),
+            serde_json::json!({
+                "type": "supervisorChatToken", "sha256": "ab", "supervisorId": "work"
+            })
+        );
+        assert_eq!(token.supervisor_bot_scope(), Some(Some("work")));
+        token.set_supervisor_id(None);
+        assert_eq!(token.supervisor_bot_scope(), Some(None));
+        assert!(
+            DaemonRequest::AgentControl {
+                host_id: None,
+                request: crate::agent_control::AgentControlOp::List,
+                supervisor_fence: None,
+                supervisor_account: None,
+                supervisor_id: Some("work".into()),
+            }
+            .supervisor_bot_scope()
+            .is_none(),
+            "AgentControl carries a per-pane fence, not the machine's hosted hub scope"
+        );
         let chat_ok = serde_json::to_string(&DaemonResponse::SupervisorChatOk {
             value: serde_json::json!({"threads": []}),
         })
@@ -5459,74 +5632,6 @@ mod tests {
         let bare: DaemonResponse = serde_json::from_value(bare).unwrap();
         let wire = serde_json::to_value(bare).unwrap();
         assert_eq!(wire["reply"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn a_structured_chat_forward_request_and_reply_round_trip_on_the_daemon_wire() {
-        let open: crate::structured_chat::StructuredChatRequest =
-            serde_json::from_value(serde_json::json!({
-                "op": "openForPane",
-                "body": { "provider": "codex" },
-            }))
-            .unwrap();
-        let turn: crate::structured_chat::StructuredChatRequest =
-            serde_json::from_value(serde_json::json!({
-                "op": "turn",
-                "sessionId": "sc-1",
-                "body": { "text": "hi" },
-            }))
-            .unwrap();
-        let requests = [
-            (
-                DaemonRequest::StructuredChatForward {
-                    route: StructuredChatRoute::Pane {
-                        backend_session_id: "daemon-session:abc".into(),
-                    },
-                    request: open,
-                },
-                serde_json::json!({
-                    "type": "structuredChatForward",
-                    "route": { "pane": { "backendSessionId": "daemon-session:abc" } },
-                    "request": { "op": "openForPane", "body": { "provider": "codex" } },
-                }),
-            ),
-            (
-                DaemonRequest::StructuredChatForward {
-                    route: StructuredChatRoute::Host {
-                        host_id: "host-1".into(),
-                    },
-                    request: turn,
-                },
-                serde_json::json!({
-                    "type": "structuredChatForward",
-                    "route": { "host": { "hostId": "host-1" } },
-                    "request": { "op": "turn", "sessionId": "sc-1", "body": { "text": "hi" } },
-                }),
-            ),
-        ];
-        for (request, wire) in requests {
-            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
-            let decoded: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
-        }
-
-        let response = DaemonResponse::StructuredChatForwardOk {
-            host_id: "host-1".into(),
-            status: 410,
-            body: serde_json::json!({ "error": { "code": "TARGET_EXPIRED" } }),
-        };
-        let wire = serde_json::to_value(&response).unwrap();
-        assert_eq!(
-            wire,
-            serde_json::json!({
-                "type": "structuredChatForwardOk",
-                "hostId": "host-1",
-                "status": 410,
-                "body": { "error": { "code": "TARGET_EXPIRED" } },
-            })
-        );
-        let decoded: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
     }
 
     #[test]
@@ -6761,6 +6866,7 @@ mod tests {
                 is_paired_proxy: None,
                 generation: None,
                 stream_attachments: None,
+                target_epoch: None,
             },
         };
         let desc_resp_json = serde_json::to_string(&desc_resp).expect("serialize describe resp");
@@ -7388,5 +7494,57 @@ mod tests {
             decoded,
             DaemonResponse::VaultOwnerV1Ok { result } if result["entries"] == 3
         ));
+    }
+
+    #[test]
+    fn agent_control_request_enforces_one_supervisor_id_wire_rule() {
+        let base = serde_json::json!({
+            "type": "agentControl",
+            "request": {
+                "op": "stop",
+                "sessionId": "s-1",
+                "requestId": "r-1"
+            }
+        });
+        let absent: DaemonRequest = serde_json::from_value(base.clone()).unwrap();
+        assert!(matches!(
+            absent,
+            DaemonRequest::AgentControl {
+                supervisor_id: None,
+                ..
+            }
+        ));
+
+        let mut with_work = base.clone();
+        with_work["supervisorId"] = serde_json::json!("work");
+        let work: DaemonRequest = serde_json::from_value(with_work).unwrap();
+        assert!(matches!(
+            work,
+            DaemonRequest::AgentControl {
+                supervisor_id: Some(ref id),
+                ..
+            } if id == "work"
+        ));
+
+        let overlong = "a".repeat(33);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!("Work"),
+            serde_json::json!("../x"),
+            serde_json::json!("1abc"),
+            serde_json::json!(overlong),
+        ] {
+            let mut payload = base.clone();
+            payload["supervisorId"] = bad.clone();
+            assert!(
+                serde_json::from_value::<DaemonRequest>(payload).is_err(),
+                "DaemonRequest::AgentControl must refuse supervisorId {bad}"
+            );
+        }
     }
 }
