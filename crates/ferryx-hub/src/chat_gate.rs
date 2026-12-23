@@ -143,7 +143,11 @@ pub struct Withheld {
 impl Withheld {
     /// Whether `read` still gives the tokens this is about. A replaced token leaves no refusal.
     pub fn is_current(&self, read: impl Fn(&str) -> Option<String>) -> bool {
-        if self.borrowed.as_ref().is_some_and(|name| read(name).is_none()) {
+        if self
+            .borrowed
+            .as_ref()
+            .is_some_and(|name| read(name).is_none())
+        {
             return true;
         }
         self.tokens.iter().all(|token| {
@@ -399,7 +403,16 @@ mod tests {
         let work = SupervisorId::parse("work").unwrap();
         let (home, other) = (TempHome::new(), TempHome::new());
         confirm(home.path(), "xoxb-one");
-        let admit = |dir: &Path, token: &str| gate.admit(SLACK, token.to_owned(), dir, &work, true, Some("SLACK_BOT_TOKEN"));
+        let admit = |dir: &Path, token: &str| {
+            gate.admit(
+                SLACK,
+                token.to_owned(),
+                dir,
+                &work,
+                true,
+                Some("SLACK_BOT_TOKEN"),
+            )
+        };
         assert!(admit(home.path(), "xoxb-one").is_some());
         // Replaced while running, or read from another bot's home.
         assert_eq!(admit(home.path(), "xoxb-two"), None);
@@ -420,7 +433,8 @@ mod tests {
             tokens: Vec::new(),
         };
         store_claims(home.path(), &claims).unwrap();
-        let admit = |bot: &SupervisorId| gate.admit(SLACK, "xoxb".into(), home.path(), bot, true, None);
+        let admit =
+            |bot: &SupervisorId| gate.admit(SLACK, "xoxb".into(), home.path(), bot, true, None);
         assert!(admit(&SupervisorId::default()).is_some());
         assert!(admit(&SupervisorId::parse("work").unwrap()).is_none());
     }

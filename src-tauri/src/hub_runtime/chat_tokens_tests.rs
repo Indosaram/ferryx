@@ -532,15 +532,26 @@ async fn a_send_and_a_hub_start_report_the_refusal() {
         .round()
         .await;
     let work = Host::new(&relay, HOLDER, &relay.work, PAIR);
-    let reported = tokio::join!(reasons_after_round(&work.gate, work.check().lookup, BOUND), async {
-        let mut wake = work.gate.subscribe_wake();
-        wake.wait_for(|n| *n > 0).await.unwrap();
-        work.round().await;
-    })
+    let reported = tokio::join!(
+        reasons_after_round(&work.gate, work.check().lookup, BOUND),
+        async {
+            let mut wake = work.gate.subscribe_wake();
+            wake.wait_for(|n| *n > 0).await.unwrap();
+            work.round().await;
+        }
+    )
     .0;
     assert!(reported[0].contains("CHAT_TOKEN_IN_USE"), "{reported:?}");
     let read = |name: &str| (work.check().lookup)(name);
-    let waited = settle_with(&work.gate, chat_gate::SLACK, read, || true, &work.bot, BOUND).await;
+    let waited = settle_with(
+        &work.gate,
+        chat_gate::SLACK,
+        read,
+        || true,
+        &work.bot,
+        BOUND,
+    )
+    .await;
     assert!(waited.unwrap().contains("(default)"));
 
     // The refusal is about the old token: a send with its replacement waits for a round.
@@ -645,6 +656,32 @@ async fn a_token_replaced_during_a_round_leaves_no_refusal() {
 }
 
 #[tokio::test]
+async fn a_borrowed_token_is_claimed_until_the_bot_has_its_own() {
+    let relay = Relay::new(true);
+    let default = Host::new(&relay, HOLDER, &SupervisorId::default(), PAIR);
+    default.round().await;
+    let work = Host::new(&relay, HOLDER, &relay.work, &[]);
+    let borrow = |token: &str| {
+        let (home, token) = (work.bot_home(), token.to_owned());
+        work.gate
+            .admit(chat_gate::SLACK, token, &home, &work.bot, true, Some(BOT))
+    };
+    assert!(borrow("xoxb-shared-secret").is_none());
+    work.round().await;
+    assert_eq!(work.refusal("slack"), Some("CHAT_TOKEN_IN_USE"));
+    assert!(borrow("xoxb-lent").is_none());
+    work.round().await;
+    assert!(borrow("xoxb-lent").is_some());
+
+    work.gate.forget_wanted();
+    assert!(borrow("xoxb-shared-secret").is_none());
+    work.set(&[(BOT, "xoxb-work")]);
+    work.round().await;
+    assert!(work.gate.all().is_empty());
+    assert!(work.read("slack", "xoxb-work").is_some());
+}
+
+#[tokio::test]
 async fn a_refusal_holds_while_it_cannot_be_recorded() {
     let relay = Relay::new(true);
     let default = Host::new(&relay, HOLDER, &SupervisorId::default(), PAIR);
@@ -672,7 +709,10 @@ async fn a_refusal_holds_while_it_cannot_be_recorded() {
 async fn a_token_an_older_relay_left_unchecked_is_not_confirmed_without_an_answer() {
     let old = Relay::new(false);
     let default = Host::new(&old, HOLDER, &SupervisorId::default(), PAIR);
-    assert!(matches!(default.save("1:saved").await, Ok(Saved::Active(_))));
+    assert!(matches!(
+        default.save("1:saved").await,
+        Ok(Saved::Active(_))
+    ));
     default.round().await;
     assert!(default.read("telegram", "1:saved").is_some());
 
