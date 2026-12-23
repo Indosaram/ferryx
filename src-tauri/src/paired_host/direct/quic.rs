@@ -21,6 +21,27 @@ const LIVENESS_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// probe was sent is closed as lost. The QUIC idle timeout alone takes 20 s, and longer still
 /// when only one direction is dropped, because the packets that still arrive keep resetting it.
 pub const LIVENESS_DEADLINE: Duration = Duration::from_secs(2);
+const MIN_LIVENESS_DEADLINE_MS: u64 = 1_000;
+const MAX_LIVENESS_DEADLINE_MS: u64 = 15_000;
+
+fn parse_liveness_deadline_env(raw: Option<&str>) -> Duration {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|ms| {
+            Duration::from_millis(ms.clamp(MIN_LIVENESS_DEADLINE_MS, MAX_LIVENESS_DEADLINE_MS))
+        })
+        .unwrap_or(LIVENESS_DEADLINE)
+}
+
+/// Effective direct liveness deadline, defaulting to [`LIVENESS_DEADLINE`] (`2 s`) and optionally
+/// tunable via `FERRYX_DIRECT_LIVENESS_DEADLINE_MS` (clamped to `1_000..=15_000` ms) for lossy
+/// WAN / Wi-Fi links.
+pub(crate) fn effective_liveness_deadline() -> Duration {
+    parse_liveness_deadline_env(
+        std::env::var("FERRYX_DIRECT_LIVENESS_DEADLINE_MS")
+            .ok()
+            .as_deref(),
+    )
+}
 /// How often the watch reads the connection's ACK count. Detection lands at most this much after
 /// the deadline.
 const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_millis(250);
@@ -69,6 +90,7 @@ pub fn make_transport_config() -> Result<Arc<TransportConfig>, DirectTransportEr
 struct LivenessClock {
     acks: u64,
     last_wake: tokio::time::Instant,
+    last_actual_wake: tokio::time::Instant,
     last_probe: Option<tokio::time::Instant>,
     unanswered_since: Option<tokio::time::Instant>,
 }
@@ -78,39 +100,55 @@ impl LivenessClock {
         Self {
             acks,
             last_wake: now,
+            last_actual_wake: now,
             last_probe: None,
             unanswered_since: None,
         }
     }
 
-    /// Records one wake. Returns how long the oldest unanswered probe has waited once that is at
-    /// least `deadline`: the peer is lost.
+    /// Records one wake. `due` is the scheduled tick instant (`check.tick()`) used to keep
+    /// regular probe spacing aligned with the check interval; `actual_now` is the real monotonic
+    /// wake time (`Instant::now()`). Checking both catches the first wake after an App Nap or
+    /// runtime stall under `MissedTickBehavior::Delay`, where `due` is still `last_wake + 250ms`
+    /// even though `actual_now` jumped seconds ahead.
+    ///
+    /// Returns how long the oldest unanswered probe has waited once that is at least `deadline`.
     fn observe(
         &mut self,
-        now: tokio::time::Instant,
+        due: tokio::time::Instant,
+        actual_now: tokio::time::Instant,
         acks: u64,
         deadline: Duration,
     ) -> Option<Duration> {
-        let stalled = now.duration_since(self.last_wake) >= LIVENESS_STALL;
-        self.last_wake = now;
+        let stalled = actual_now.saturating_duration_since(due) >= LIVENESS_STALL
+            || actual_now.saturating_duration_since(self.last_actual_wake) >= LIVENESS_STALL
+            || due.saturating_duration_since(self.last_wake) >= LIVENESS_STALL;
+        let effective_now = if stalled { actual_now } else { due };
+        self.last_wake = effective_now;
+        self.last_actual_wake = actual_now;
         if acks != self.acks {
             self.acks = acks;
             self.unanswered_since = None;
             return None;
         }
         if stalled {
-            // The ACKs may be sitting unread behind the stall; ask again before judging.
+            // The ACKs may be sitting unread behind the stall; re-anchor to `actual_now` and ask
+            // again before judging.
             self.unanswered_since = None;
             self.last_probe = None;
             return None;
         }
-        let waited = now.duration_since(self.unanswered_since?);
+        let waited = effective_now.saturating_duration_since(self.unanswered_since?);
         (waited >= deadline).then_some(waited)
+    }
+
+    fn effective_now(&self) -> tokio::time::Instant {
+        self.last_wake
     }
 
     fn probe_due(&self, now: tokio::time::Instant) -> bool {
         self.last_probe
-            .is_none_or(|at| now.duration_since(at) >= LIVENESS_PROBE_INTERVAL)
+            .is_none_or(|at| now.saturating_duration_since(at) >= LIVENESS_PROBE_INTERVAL)
     }
 
     fn probe_sent(&mut self, now: tokio::time::Instant) {
@@ -142,18 +180,27 @@ pub fn spawn_liveness_watch(connection: Connection) -> tokio::task::JoinHandle<(
             connection.stats().frame_rx.acks,
             tokio::time::Instant::now(),
         );
+        let base_deadline = effective_liveness_deadline();
         loop {
             // The tick's own instant is when it was due, not when this task ran. Probe spacing and
             // the deadline are whole multiples of the check interval, so timing them on the wake
             // instead let a few microseconds of scheduling delay miss a due probe or verdict by a
             // full interval: detection ran 2.25 s after a probe that went out 0.75 s after the
             // loss instead of 2.0 s after one at 0.5 s, past the relay fallback's 3 s budget.
-            let now = tokio::select! {
+            // We also pass `Instant::now()` so a multi-second App Nap / runtime stall is caught on
+            // the very first delayed tick instead of falsely closing at `silent_ms = 2000`.
+            let due = tokio::select! {
                 _ = &mut closed => return,
                 due = check.tick() => due,
             };
-            let deadline = LIVENESS_DEADLINE.max(connection.rtt() * 4);
-            if let Some(silent) = clock.observe(now, connection.stats().frame_rx.acks, deadline) {
+            let actual_now = tokio::time::Instant::now();
+            let deadline = base_deadline.max(connection.rtt() * 4);
+            if let Some(silent) = clock.observe(
+                due,
+                actual_now,
+                connection.stats().frame_rx.acks,
+                deadline,
+            ) {
                 tracing::info!(
                     silent_ms = silent.as_millis() as u64,
                     "direct path stopped acknowledging; closing it"
@@ -161,9 +208,10 @@ pub fn spawn_liveness_watch(connection: Connection) -> tokio::task::JoinHandle<(
                 connection.close(VarInt::from_u32(LIVENESS_CLOSE_CODE), b"liveness lost");
                 return;
             }
-            if clock.probe_due(now) {
+            let probe_now = clock.effective_now();
+            if clock.probe_due(probe_now) {
                 match connection.send_datagram(Bytes::from_static(LIVENESS_PROBE)) {
-                    Ok(()) => clock.probe_sent(now),
+                    Ok(()) => clock.probe_sent(probe_now),
                     Err(error) => tracing::debug!(%error, "direct liveness probe not sent"),
                 }
             }
@@ -260,9 +308,19 @@ mod liveness_tests {
 
     /// Steps one regular wake: observe, then probe when due, as the watch does.
     fn wake(clock: &mut LivenessClock, now: tokio::time::Instant, acks: u64) -> Option<Duration> {
-        let verdict = clock.observe(now, acks, LIVENESS_DEADLINE);
-        if verdict.is_none() && clock.probe_due(now) {
-            clock.probe_sent(now);
+        wake_with(clock, now, now, acks)
+    }
+
+    fn wake_with(
+        clock: &mut LivenessClock,
+        due: tokio::time::Instant,
+        actual_now: tokio::time::Instant,
+        acks: u64,
+    ) -> Option<Duration> {
+        let verdict = clock.observe(due, actual_now, acks, LIVENESS_DEADLINE);
+        let probe_now = clock.effective_now();
+        if verdict.is_none() && clock.probe_due(probe_now) {
+            clock.probe_sent(probe_now);
         }
         verdict
     }
@@ -335,11 +393,59 @@ mod liveness_tests {
         let start = tokio::time::Instant::now();
         let mut clock = LivenessClock::new(0, start);
         for step in 1..=40u32 {
-            assert_eq!(
-                clock.observe(start + TICK * step, 0, LIVENESS_DEADLINE),
-                None
-            );
+            let now = start + TICK * step;
+            assert_eq!(clock.observe(now, now, 0, LIVENESS_DEADLINE), None);
         }
+    }
+
+    /// Regression for `MissedTickBehavior::Delay`: when App Nap or runtime scheduling stalls the
+    /// process right before a probe hits `LIVENESS_DEADLINE`, the first delayed tick returns the
+    /// old scheduled `due` (`last_wake + 250ms`) while `actual_now` has jumped seconds ahead.
+    /// Checking `actual_now` catches the stall on that first wake and reprobes instead of closing
+    /// a healthy connection with `silent_ms = 2000`.
+    #[test]
+    fn first_wake_after_delay_stall_reprobes_instead_of_closing_at_deadline() {
+        let start = tokio::time::Instant::now();
+        let mut clock = LivenessClock::new(0, start);
+        // Tick 1 sends the first probe at `start + 250ms`. Steps 2..=8 advance to 1.75s elapsed.
+        for step in 1..=8u32 {
+            let now = start + TICK * step;
+            assert_eq!(wake(&mut clock, now, 0), None, "step {step}");
+        }
+        // Now the process stalls for 10s. The first delayed tick fires with `due = start + 2.25s`
+        // (exactly `LIVENESS_DEADLINE` after the first probe!) while `actual_now` is 10s later.
+        let due = start + TICK * 9;
+        let actual_now = start + TICK * 8 + Duration::from_secs(10);
+        assert_eq!(
+            wake_with(&mut clock, due, actual_now, 0),
+            None,
+            "stalled first wake must reprobe instead of falsely closing at 2000ms"
+        );
+        assert_eq!(
+            clock.last_probe,
+            Some(actual_now),
+            "reprobe must be anchored at actual_now, not the stale due tick"
+        );
+        // Peer answers the reprobe on the next tick: connection stays alive.
+        assert_eq!(wake(&mut clock, actual_now + TICK, 1), None);
+    }
+
+    #[test]
+    fn liveness_deadline_env_defaults_and_clamps_bounds() {
+        assert_eq!(parse_liveness_deadline_env(None), LIVENESS_DEADLINE);
+        assert_eq!(parse_liveness_deadline_env(Some("not-a-number")), LIVENESS_DEADLINE);
+        assert_eq!(
+            parse_liveness_deadline_env(Some("200")),
+            Duration::from_millis(MIN_LIVENESS_DEADLINE_MS)
+        );
+        assert_eq!(
+            parse_liveness_deadline_env(Some("5000")),
+            Duration::from_millis(5_000)
+        );
+        assert_eq!(
+            parse_liveness_deadline_env(Some("999999")),
+            Duration::from_millis(MAX_LIVENESS_DEADLINE_MS)
+        );
     }
 
     #[test]
