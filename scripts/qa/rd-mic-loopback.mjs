@@ -365,6 +365,13 @@ async function main() {
   if (args["same-graph"]) {
     await graphReaches("the host loopback", async () => (await run("pw-link", ["-l"])).includes("ferryx_mic:"));
   }
+  // Temporary: more than 2000 frames of speech before anything is counted, so
+  // the host has a whole arrival history.
+  const warmup = path.join(work, "warmup.wav");
+  await run("espeak-ng", ["-w", warmup, "-s", "150", Array(12).fill(SPEECH).join(" ")]);
+  log("warm-up start");
+  await run("pw-play", ["--target", "rdmic_in", warmup]);
+  log("warm-up end");
   const clean = await chirpPass("latency", CHIRPS);
   await stopLoopback();
 
