@@ -235,9 +235,17 @@ pub struct HarnessDiscovery {
     pub machine_id: String,
 }
 
-/// Whether `var` holds a non-blank value on this machine. Only this bool ever leaves the hub.
+/// The active bot's own BYOK key named `var`: a bot other than `default` never gets the key the
+/// daemon's environment holds.
+fn byok_secret(var: &str) -> Option<String> {
+    crate::hub_env::var(var)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Whether `var` holds a non-blank value for the active bot. Only this bool ever leaves the hub.
 fn env_var_configured(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
+    byok_secret(var).is_some()
 }
 
 /// Immutable execution stamp persisted for every supervisor/worker turn.
@@ -901,13 +909,13 @@ async fn execute_cli_subprocess(
     if let Some(ws) = workspace_dir {
         cmd.current_dir(ws);
     }
-    // Local-only BYOK pass-through: reads from the executing host's env and never persists/echoes.
+    // Local-only BYOK pass-through: reads on the executing host and never persists/echoes. A key
+    // the bot does not have is not inherited from the daemon either.
     if let Some(env_name) = byok_env_var {
-        if let Ok(secret) = std::env::var(env_name) {
-            if !secret.trim().is_empty() {
-                cmd.env(env_name, secret);
-            }
-        }
+        match byok_secret(env_name) {
+            Some(secret) => cmd.env(env_name, secret),
+            None => cmd.env_remove(env_name),
+        };
     }
 
     let mut child = cmd

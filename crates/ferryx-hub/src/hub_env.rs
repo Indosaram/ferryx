@@ -36,6 +36,53 @@ const PROCESS_KEYS: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
+/// Facts of the machine a daemon runs on that a hub reads by name: where the owner's tools keep
+/// their homes, the platform's directories, locale and proxy, and the Ferryx directories and
+/// programs installed here. With [`PROCESS_KEYS`] they are the only process variables a bot other
+/// than `default` sees ([`var`]). A token, secret, channel, owner, account or model setting is
+/// never one of them.
+const MACHINE_KEYS: &[&str] = &[
+    // Homes of the machine's tools.
+    "USERPROFILE",
+    "OMO_HOME",
+    "HERMES_HOME",
+    "MAHO_CODING_AGENT_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_REMOTE_MEMORY_DIR",
+    "CLAUDE_CODE_PROJECT_DIR_NAME",
+    "CODEX_HOME",
+    // Platform.
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "XDG_RUNTIME_DIR",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    // Ferryx directories and programs.
+    "FERRYX_RUNTIME_DIR",
+    "FERRYX_DATA_DIR",
+    "FERRYX_HUB_MHC_BIN",
+    "FERRYX_HUB_WEB_ROOT",
+    "DASHBOARD_WEB_ROOT",
+    "FERRYX_HUB_EXTRA_PATH",
+    "OMON_EXTRA_PATH",
+    "EXTRA_PATH",
+    "OMON_WHISPER_MODEL",
+    crate::cron_exec::CRON_LLM_BIN_ENV,
+    crate::cron_exec::CRON_ASIDE_BIN_ENV,
+];
+
 static FILE_ENV: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 
 /// Active non-default bot and its cached env file. `None` means the `default` bot is active
@@ -45,7 +92,8 @@ static ACTIVE_BOT_ENV: RwLock<Option<(SupervisorId, Arc<BTreeMap<String, String>
 
 /// Switches the active bot for process-wide helpers ([`var`], [`var_os`], [`read_file_env`],
 /// [`env_file_path`], [`child_env`]). `default` clears the override so daemon env and
-/// `~/.ferryx/hub/env` apply again; any other bot reads only `~/.ferryx/hubs/<id>/env`.
+/// `~/.ferryx/hub/env` apply again; any other bot reads only `~/.ferryx/hubs/<id>/env` and the
+/// facts of the machine ([`var`]).
 pub fn set_active_bot(id: SupervisorId) {
     if id.is_default() {
         *ACTIVE_BOT_ENV.write().unwrap_or_else(|e| e.into_inner()) = None;
@@ -239,8 +287,8 @@ fn set_entries_at(dest: &Path, entries: &BTreeMap<String, String>) -> Result<Vec
     write_merged(dest, entries)
 }
 
-/// Looks up `key` for bot `id`: only `default` reads `process`; every other bot reads only its
-/// own `file`.
+/// Looks up `key` for bot `id`: `default` reads `process`, then its `file`; every other bot reads
+/// its own `file` and, for a fact of the machine alone, `process` ([`bot_value`]).
 pub fn var_for(
     key: &str,
     id: &SupervisorId,
@@ -250,20 +298,33 @@ pub fn var_for(
     if id.is_default() {
         lookup(key, process(key), file)
     } else {
-        file.get(key).cloned().ok_or(VarError::NotPresent)
+        bot_value(key, file.get(key).cloned(), || process(key).ok()).ok_or(VarError::NotPresent)
+    }
+}
+
+/// What a bot other than `default` reads for `key`. A [`PROCESS_KEYS`] entry describes the running
+/// process, so the process answers first. Another fact of the machine ([`MACHINE_KEYS`]) comes from
+/// the process unless the bot's own env file names it. Everything else is the bot's own file or
+/// nothing: the process may carry the settings and secrets of `default`.
+fn bot_value<T>(key: &str, own: Option<T>, process: impl FnOnce() -> Option<T>) -> Option<T> {
+    if PROCESS_KEYS.contains(&key) {
+        process().or(own)
+    } else if MACHINE_KEYS.contains(&key) {
+        own.or_else(process)
+    } else {
+        own
     }
 }
 
 /// For `default`: the daemon environment first, then `~/.ferryx/hub/env`, then the task's
-/// [`with_fallback`] entries. For any other bot: only that bot's env file (never the daemon
-/// process environment), then the task's [`with_fallback`] entries.
+/// [`with_fallback`] entries. For any other bot: that bot's env file and the facts of the machine
+/// ([`bot_value`]), then the task's [`with_fallback`] entries.
 pub fn var(key: &str) -> std::result::Result<String, VarError> {
-    let found = if let Some(bot_env) = active_non_default_env() {
-        bot_env.get(key).cloned().ok_or(VarError::NotPresent)
-    } else {
+    let Some(bot_env) = active_non_default_env() else {
         return default_var(key);
     };
-    or_fallback(key, found)
+    let found = bot_value(key, bot_env.get(key).cloned(), || std::env::var(key).ok());
+    or_fallback(key, found.ok_or(VarError::NotPresent))
 }
 
 /// [var] as the default bot reads it, whichever bot is active.
@@ -284,10 +345,10 @@ fn or_fallback(
 /// [`var`] as an `OsString`.
 pub fn var_os(key: &str) -> Option<OsString> {
     if let Some(bot_env) = active_non_default_env() {
-        bot_env
-            .get(key)
-            .map(OsString::from)
-            .or_else(|| fallback(key).map(OsString::from))
+        bot_value(key, bot_env.get(key).map(OsString::from), || {
+            std::env::var_os(key)
+        })
+        .or_else(|| fallback(key).map(OsString::from))
     } else {
         std::env::var_os(key)
             .or_else(|| file_env().get(key).map(OsString::from))
@@ -360,7 +421,8 @@ fn lookup(
 
 /// File entries for child processes of bot `id`. For `default`, entries the daemon environment
 /// already sets are skipped (the child inherits them); for any other bot, every non-process entry
-/// of that bot's env file is passed so daemon process env never shadows it.
+/// of that bot's env file is passed so daemon process env never shadows it. The facts of the
+/// machine reach every child by inheritance.
 pub fn child_env_for(
     id: &SupervisorId,
     file: &BTreeMap<String, String>,

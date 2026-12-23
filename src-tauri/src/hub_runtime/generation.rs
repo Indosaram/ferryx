@@ -69,7 +69,11 @@ pub(super) async fn telegram_setup(config_owner: Option<String>) -> TelegramSetu
                 || ferryx_hub::config::configured_secret(ferryx_hub::chat::telegram::TOKEN_KEY)
                     .is_some(),
             owner: telegram_owner_now(
-                std::env::var(TELEGRAM_OWNER_KEY).ok(),
+                // The daemon environment names the owner of `default` alone.
+                ferryx_hub::hub_env::active_bot()
+                    .is_default()
+                    .then(|| std::env::var(TELEGRAM_OWNER_KEY).ok())
+                    .flatten(),
                 &ferryx_hub::hub_env::read_file_env(),
                 config_owner.as_deref(),
             ),

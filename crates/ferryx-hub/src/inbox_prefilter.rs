@@ -1,5 +1,5 @@
 //! omo-gateway's inbox prefilter (`src/inbox/prefilter.rs`): noise that never reaches triage.
-//! Rules are read from `inbox-filters.json` in the default bot's home (never written here); a missing file
+//! Rules are read from `inbox-filters.json` in the active bot's home (never written here); a missing file
 //! uses omo's defaults. Drops are counted per owner-local day in `inbox_filter_stats` like omo.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -21,12 +21,9 @@ pub struct PrefilterRules {
 }
 
 pub fn rules_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        crate::supervisor_home::supervisor_home_in(
-            Path::new(&home),
-            &crate::supervisor_home::SupervisorId::default(),
-        )
-        .join("inbox-filters.json")
+    crate::hub_env::home_dir().map(|home| {
+        crate::supervisor_home::supervisor_home_in(&home, &crate::hub_env::active_bot())
+            .join("inbox-filters.json")
     })
 }
 
