@@ -871,7 +871,10 @@ mod tests {
         resume(&mut decoder, &tone);
         let stats = decoder.stats();
         // One unsent tick stays ahead of the talkspurt.
-        assert_eq!((stats.last_pull, stats.buffered_ms), (FrameKind::Silence, 20));
+        assert_eq!(
+            (stats.last_pull, stats.buffered_ms),
+            (FrameKind::Silence, 20)
+        );
     }
 
     #[test]
