@@ -3,10 +3,11 @@ import { useSyncExternalStore } from "react";
 import { COMMAND_PALETTE_MRU_STORAGE_KEY } from "../storageKeys";
 
 export const MAX_PALETTE_MRU_ENTRIES = 25;
+const EMPTY_MRU: readonly string[] = Object.freeze([]);
 
 const subscribers = new Set<() => void>();
 let cachedRaw: string | null | undefined;
-let cachedList: readonly string[] = [];
+let cachedList: readonly string[] = EMPTY_MRU;
 
 function defaultStorage(): Storage | null {
   if (typeof window === "undefined") return null;
@@ -41,17 +42,18 @@ function notify(): void {
 }
 
 export function loadPaletteMru(storage: Storage | null = defaultStorage()): readonly string[] {
-  if (!storage) return [];
+  if (!storage) return EMPTY_MRU;
   let raw: string | null = null;
   try {
     raw = storage.getItem(COMMAND_PALETTE_MRU_STORAGE_KEY);
   } catch {
-    return [];
+    return EMPTY_MRU;
   }
   if (storage === defaultStorage()) {
     if (raw === cachedRaw) return cachedList;
     cachedRaw = raw;
-    cachedList = parseMruJson(raw);
+    const parsed = parseMruJson(raw);
+    cachedList = parsed.length === 0 ? EMPTY_MRU : parsed;
     return cachedList;
   }
   return parseMruJson(raw);
@@ -87,7 +89,7 @@ export function clearPaletteMru(storage: Storage | null = defaultStorage()): voi
   }
   if (storage === defaultStorage()) {
     cachedRaw = null;
-    cachedList = [];
+    cachedList = EMPTY_MRU;
     notify();
   }
 }
@@ -103,6 +105,6 @@ export function usePaletteMru(): readonly string[] {
   return useSyncExternalStore(
     subscribePaletteMru,
     () => loadPaletteMru(),
-    () => [],
+    () => EMPTY_MRU,
   );
 }
