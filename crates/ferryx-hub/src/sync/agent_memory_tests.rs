@@ -1198,7 +1198,10 @@ async fn a_text_exported_after_a_start_over_is_no_successor_of_what_was_held() {
     let offered = a.pending().await;
     assert_eq!(offered.len(), 1);
     assert_eq!(offered[0].content, "one");
-    assert_eq!(offered[0].parent_sha256, None, "it must not replace the text");
+    assert_eq!(
+        offered[0].parent_sha256, None,
+        "it must not replace the text"
+    );
 }
 
 #[tokio::test]

@@ -178,17 +178,28 @@ fn own_notes_and_summaries_go_out_and_a_pruned_summary_deletes_nothing() {
 fn the_summary_of_a_session_that_went_on_replaces_the_older_one() {
     let b = Fixture::new();
     let summaries = b.files.summaries();
-    put(&summaries, "2026-12-21T01-02-03-aB9z-first_title.md", "one\n");
+    put(
+        &summaries,
+        "2026-12-21T01-02-03-aB9z-first_title.md",
+        "one\n",
+    );
     let mut cursor = None;
     let first = b.export(&mut cursor).export.rows;
     std::fs::remove_dir_all(&summaries).unwrap();
-    put(&summaries, "2026-12-21T01-02-03-aB9z-a_title.md", "one, two\n");
+    put(
+        &summaries,
+        "2026-12-21T01-02-03-aB9z-a_title.md",
+        "one, two\n",
+    );
 
     let next = b.export(&mut cursor).export.rows;
 
     assert_eq!(next.len(), 1);
     assert_eq!(next[0].id, first[0].id);
-    assert_eq!(next[0].parent_sha256.as_ref(), Some(&first[0].content_sha256));
+    assert_eq!(
+        next[0].parent_sha256.as_ref(),
+        Some(&first[0].content_sha256)
+    );
     // Another session of the same second is another memory.
     put(&summaries, "2026-12-21T01-02-03-aB9y-a_title.md", "x\n");
     assert_ne!(b.export(&mut cursor).export.rows[0].id, first[0].id);
@@ -203,7 +214,10 @@ fn a_version_that_does_not_follow_the_one_here_is_kept_as_well() {
         assert_eq!(outcomes, [landed(Some("one\n"), false)]);
     }
     let texts: BTreeSet<String> = b.notes().iter().map(|name| b.read(name)).collect();
-    assert_eq!(texts, ["earlier\n", "later\n", "one\n"].map(str::to_owned).into());
+    assert_eq!(
+        texts,
+        ["earlier\n", "later\n", "one\n"].map(str::to_owned).into()
+    );
     // Nor does the delete of a version that is not here remove the one that is.
     let gone = AgentMemoryRow {
         content: String::new(),

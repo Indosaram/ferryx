@@ -321,7 +321,10 @@ impl Files {
                 let modified = std::fs::symlink_metadata(dir.join(&name))
                     .and_then(|metadata| metadata.modified())
                     .ok();
-                if items.last().is_some_and(|last| last.kind == kind && last.key == key) {
+                if items
+                    .last()
+                    .is_some_and(|last| last.kind == kind && last.key == key)
+                {
                     if modified < written {
                         continue;
                     }

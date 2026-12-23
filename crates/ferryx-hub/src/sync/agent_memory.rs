@@ -250,7 +250,9 @@ impl AgentMemoryAnswer {
 #[derive(Clone, Copy)]
 enum Source<'a> {
     /// This machine's harness, whose current content they are; see [`AgentExport::restarted`].
-    Harness { restarted: bool },
+    Harness {
+        restarted: bool,
+    },
     Peer(&'a str),
 }
 

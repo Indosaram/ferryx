@@ -414,9 +414,7 @@ impl<X> SyncState<X> {
             return None;
         }
         let gone = tracked.iter().filter(|name| !names.contains(name));
-        let (deleted, missing) = gone
-            .cloned()
-            .partition(|name| self.missing.contains(name));
+        let (deleted, missing) = gone.cloned().partition(|name| self.missing.contains(name));
         self.missing = missing;
         Some(deleted)
     }

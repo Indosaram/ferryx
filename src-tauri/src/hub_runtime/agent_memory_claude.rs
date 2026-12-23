@@ -549,7 +549,10 @@ impl Files {
             let mut state = load::<State>(&path);
             let own = &state.folder.path;
             let (here, elsewhere) = (
-                project.memories.get(own).or_else(|| project.places.get(own)),
+                project
+                    .memories
+                    .get(own)
+                    .or_else(|| project.places.get(own)),
                 !project.memories.is_empty() || !project.places.is_empty(),
             );
             let away = here.is_none() && project.away.contains(own);
@@ -845,7 +848,9 @@ fn apply_topic(
             (here @ Some(_), Some(held)) if *held == row.content_sha256 => {
                 swap(&path, found.as_deref(), None)?;
                 state.known.insert(slot, known_of(row, String::new()));
-                let made = here.map(|item| made_entry(key, &item.text)).unwrap_or_default();
+                let made = here
+                    .map(|item| made_entry(key, &item.text))
+                    .unwrap_or_default();
                 let known = state.known.get(&self::slot(INDEX_KIND, key));
                 // One that was edited since is the owner's.
                 let unedited = |line: &str| {
@@ -1006,7 +1011,8 @@ fn apply_entry(
     let made = text.as_ref().map(|text| made_entry(topic, &shared(text)));
     let found = entry_line(&index, topic);
     // A line made here is nobody's: the peer's takes its place.
-    let here = found.filter(|line| !state.is_made(topic, line, made.as_deref().unwrap_or_default()));
+    let here =
+        found.filter(|line| !state.is_made(topic, line, made.as_deref().unwrap_or_default()));
     let holds = here.map(|line| state.held(&entry_item(topic, line)));
     if row.deleted {
         // Goes out with a deleted topic. A topic that is here, edited since, keeps its line and

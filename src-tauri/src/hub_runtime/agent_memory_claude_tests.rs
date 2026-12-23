@@ -289,7 +289,10 @@ fn a_deleted_topic_goes_out_once_with_its_line() {
 
     let rows = b.exports_after_two_looks(&mut cursor);
 
-    let gone: Vec<_> = rows.iter().map(|r| (r.id.kind.as_str(), r.deleted)).collect();
+    let gone: Vec<_> = rows
+        .iter()
+        .map(|r| (r.id.kind.as_str(), r.deleted))
+        .collect();
     assert_eq!(gone, [(TOPIC_KIND, true), (INDEX_KIND, true)]);
     assert_eq!(Some(rows[0].content_sha256.clone()), holds("text\n"));
     assert!(b.export(&mut cursor).export.rows.is_empty());
@@ -317,7 +320,11 @@ fn files_missing_from_another_or_a_cleared_folder_are_no_deletions() {
             },
             1,
         ),
-        ("removed", &|b| std::fs::remove_dir_all(&b.memory).unwrap(), 0),
+        (
+            "removed",
+            &|b| std::fs::remove_dir_all(&b.memory).unwrap(),
+            0,
+        ),
         (
             "made again, empty",
             &|b| {
@@ -353,7 +360,10 @@ fn files_missing_from_another_or_a_cleared_folder_are_no_deletions() {
         let export = b.export(&mut cursor).export;
         assert!(export.restarted, "{what}");
         assert_eq!(export.rows.len(), left, "{what}");
-        assert!(export.rows.iter().all(|r| !r.deleted && r.parent_sha256.is_none()));
+        assert!(export
+            .rows
+            .iter()
+            .all(|r| !r.deleted && r.parent_sha256.is_none()));
 
         let next = b.export(&mut cursor).export;
         assert!(!next.restarted && next.rows.is_empty(), "{what}");
