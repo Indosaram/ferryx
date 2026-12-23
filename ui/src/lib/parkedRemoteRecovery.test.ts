@@ -182,4 +182,86 @@ describe("startParkedRemoteRecovery", () => {
     expect(pairedDispose).toHaveBeenCalledTimes(1);
     expect(listeners.size).toBe(0);
   });
+
+  it("retries a parked paired refresh after a cancelled timeout until ready or mounted", async () => {
+    vi.useFakeTimers();
+    try {
+      const paired = "daemon:studio:site";
+      const states = { [paired]: state(paired, [session("p1", paired)]) };
+      let mounted = "local";
+      const listeners = new Set<() => void>();
+      const cancelCallbacks: Array<() => void> = [];
+      const refreshPaired = vi.fn((
+        _workspaceId: string,
+        _sessionId: string,
+        _onReady: (s: TerminalSession) => void,
+        onCancelled?: () => void,
+      ) => {
+        if (onCancelled) cancelCallbacks.push(onCancelled);
+        return () => undefined;
+      });
+      const stop = startParkedRemoteRecovery({
+        projects: [{ workspaceId: paired, target: { kind: "pairedDaemon" } }],
+        isMounted: (ws) => ws === mounted,
+        getState: (ws) => states[ws as keyof typeof states] ?? null,
+        dispatch: vi.fn(),
+        subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+        startSsh: vi.fn(() => () => undefined),
+        refreshPaired,
+        pairedRetryIntervalMs: 30_000,
+      });
+
+      expect(refreshPaired).toHaveBeenCalledTimes(1);
+      // First 15s admission times out ("cancelled") while the host is still offline.
+      cancelCallbacks.shift()?.();
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(refreshPaired).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(refreshPaired).toHaveBeenCalledTimes(2);
+
+      // Mounting the workspace cancels any queued retry timer cleanly.
+      cancelCallbacks.shift()?.();
+      mounted = paired;
+      for (const listener of listeners) listener();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(refreshPaired).toHaveBeenCalledTimes(2);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts parked SSH recovery when an initially mounted SSH workspace is switched away from", () => {
+    const sshWs = "ssh:host-a";
+    let mounted = sshWs;
+    const listeners = new Set<() => void>();
+    const sshStop = vi.fn();
+    const startSsh = vi.fn(() => sshStop);
+    const states = { [sshWs]: state(sshWs, [session("s1", sshWs)]) };
+
+    const stop = startParkedRemoteRecovery({
+      listProjects: () => [{ workspaceId: sshWs, target: { kind: "ssh" } }],
+      isMounted: (ws) => ws === mounted,
+      getState: (ws) => states[ws as keyof typeof states] ?? null,
+      dispatch: vi.fn(),
+      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+      startSsh,
+      refreshPaired: vi.fn(() => () => undefined),
+    });
+
+    // Mounted at boot: parked SSH recovery does not run yet.
+    expect(startSsh).not.toHaveBeenCalled();
+
+    // User switches to local workspace -> SSH workspace becomes parked and starts recovering.
+    mounted = "local";
+    for (const listener of listeners) listener();
+    expect(startSsh).toHaveBeenCalledTimes(1);
+
+    // User switches back to SSH workspace -> parked SSH recovery hands back cleanly.
+    mounted = sshWs;
+    for (const listener of listeners) listener();
+    expect(sshStop).toHaveBeenCalledTimes(1);
+
+    stop();
+  });
 });

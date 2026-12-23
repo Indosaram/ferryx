@@ -712,7 +712,7 @@ pub fn read_in_root_with_options(
             }
             None => lexical(&comparable(&canonical_root)),
         };
-        lexical(&anchor.join(requested))
+        lexical(&anchor.join(&requested))
     };
     // Refused before any filesystem access, so a path outside the root learns nothing about
     // what exists there. An absolute path may spell the root through any verified alias (e.g.

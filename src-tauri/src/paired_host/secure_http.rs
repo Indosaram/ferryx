@@ -246,7 +246,7 @@ pub async fn connect_net_websocket_with_response(
         })
         .ok_or(tungstenite::Error::Url(UrlError::UnsupportedUrlScheme))?;
     let tcp = TcpStream::connect((host.as_str(), port)).await?;
-    tcp.set_nodelay(true)?;
+    crate::remote::tcp_keepalive::configure_relay_tcp(&tcp);
     tokio_tungstenite::client_async_tls_with_config(
         request,
         PairedStream::Net(tcp),
@@ -692,7 +692,7 @@ async fn dial_direct_attach(
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
     let url = format!("{}/api/v1/attach", ws_base.trim_end_matches('/'));
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
+    let (ws, _, _) = crate::remote::tcp_keepalive::connect_relay_websocket(url, None)
         .await
         .map_err(|error| format!("direct dial failed: {error}"))?;
     super::attach::attach_handshake(
@@ -923,15 +923,16 @@ async fn establish_stream_with_path(
                             "{}/tunnel/opaque/{session_id}",
                             ws_base.trim_end_matches('/')
                         );
-                        let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
-                            .await
-                            .map_err(|error| {
-                                record_candidate_failure(
-                                    failures.as_ref(),
-                                    path,
-                                    format!("relay tunnel dial failed: {error}"),
-                                );
-                            })?;
+                        let (ws, _, _) =
+                            crate::remote::tcp_keepalive::connect_relay_websocket(url, None)
+                                .await
+                                .map_err(|error| {
+                                    record_candidate_failure(
+                                        failures.as_ref(),
+                                        path,
+                                        format!("relay tunnel dial failed: {error}"),
+                                    );
+                                })?;
                         let attached = super::attach::attach_handshake(
                             ws,
                             &identity,

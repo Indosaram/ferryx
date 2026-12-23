@@ -5,6 +5,7 @@ pub mod agent_hook;
 pub mod api_catalog;
 pub mod ask;
 pub mod crash_report;
+pub mod dispatch;
 pub mod exec;
 pub mod file_cp;
 pub mod ssh;
