@@ -129,6 +129,7 @@ const REFUSED_BEFORE_THE_TURN: ReadonlySet<string> = new Set([
   SUPERVISOR_STANDBY, // a machine that does not hold the supervisor runs nothing
   "SUPERVISOR_NOT_HOSTED", // nor does one that hosts no such bot
   "FORBIDDEN", // the caller may not do this at all
+  "THREAD_BUSY", // a busy thread takes no new turn
 ]);
 const ALREADY_RAN = "This message had already run. It was not run again.";
 

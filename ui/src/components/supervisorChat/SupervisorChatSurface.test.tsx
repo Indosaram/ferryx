@@ -902,7 +902,7 @@ describe("a send that was not confirmed", () => {
     expect(await screen.findByText("This message had already run. It was not run again.")).toBeInTheDocument();
   });
 
-  it.each(["INVALID_REQUEST", "NOT_FOUND", "REQUEST_CONFLICT", "SUPERVISOR_STANDBY", "SUPERVISOR_NOT_HOSTED", "FORBIDDEN"])(
+  it.each(["INVALID_REQUEST", "NOT_FOUND", "REQUEST_CONFLICT", "SUPERVISOR_STANDBY", "SUPERVISOR_NOT_HOSTED", "FORBIDDEN", "THREAD_BUSY"])(
     "is not called unconfirmed after %s, which the holder decides before any turn",
     async (code) => {
       await lose(code);
