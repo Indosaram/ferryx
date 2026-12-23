@@ -2047,14 +2047,14 @@ async fn a_snapshot_or_panel_that_loses_its_bot_is_refused_on_the_wire() {
 #[test]
 fn the_deepest_supervisor_read_fits_a_small_stack() {
     use crate::daemon::protocol::SupervisorReadAction;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let server = runtime.block_on(async { Arc::new(DaemonServer::new()) });
     std::thread::Builder::new()
         .stack_size(1024 * 1024)
-        .spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let server = Arc::new(DaemonServer::new());
+        .spawn(move || {
             // The task is polled by the runtime on this thread, as the connection loop's is.
             let read = crate::hub_runtime::supervisor_read_apart(
                 server.remote_state(),
