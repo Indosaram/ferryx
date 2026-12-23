@@ -59,6 +59,7 @@ pub mod ssh_server;
 pub mod state;
 pub mod sync_gate;
 pub mod tcp_forward;
+pub mod tcp_keepalive;
 pub mod terminal_wire;
 pub(crate) mod theme_api;
 pub(crate) mod vault_sync_api;

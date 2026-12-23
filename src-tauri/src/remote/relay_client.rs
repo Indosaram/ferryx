@@ -51,6 +51,11 @@ const ALLOCATE_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// bound covers the relay's 30s wait for the peer's half plus the handshake itself.
 const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Periodic ping and silence ceiling for non-mux relay data channels (`proxy_ws_to_tcp` and
+/// `bridge_gateway_websocket`). Catches half-open sockets when the local IP did not change
+/// (e.g. upstream NAT drop) without interfering with active or briefly idle sessions.
+const DATA_PING_INTERVAL: Duration = Duration::from_secs(30);
+const DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Set to `0` to stop advertising [`DAEMON_WS_BRIDGE_CAPABILITIES`]; read at every control
 /// connect, so the change applies from the next reconnect.
 const WS_BRIDGE_KILL_SWITCH_ENV: &str = "FERRYX_RELAY_WS_BRIDGE";
@@ -966,16 +971,15 @@ impl RelayClient {
     pub async fn connect_control(&self) -> anyhow::Result<ControlSocket> {
         self.connect_control_with_capabilities()
             .await
-            .map(|(socket, _)| socket)
+            .map(|(socket, _, _)| socket)
     }
 
-    /// Authenticates the control channel and returns the capabilities the relay advertised in
-    /// its challenge (none for a token-authenticated client, which receives no challenge). A
-    /// relay that never finishes the upgrade or the handshake fails it after
-    /// [`CONTROL_CONNECT_TIMEOUT`].
+    /// Authenticates the control channel and returns the socket, bound local IP, and capabilities
+    /// the relay advertised in its challenge (none for a token-authenticated client). A relay that
+    /// never finishes the upgrade or the handshake fails it after [`CONTROL_CONNECT_TIMEOUT`].
     async fn connect_control_with_capabilities(
         &self,
-    ) -> anyhow::Result<(ControlSocket, Vec<String>)> {
+    ) -> anyhow::Result<(ControlSocket, Option<std::net::IpAddr>, Vec<String>)> {
         match tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, self.connect_control_unbounded()).await
         {
             Ok(result) => result,
@@ -1022,7 +1026,9 @@ impl RelayClient {
             .await
     }
 
-    async fn connect_control_unbounded(&self) -> anyhow::Result<(ControlSocket, Vec<String>)> {
+    async fn connect_control_unbounded(
+        &self,
+    ) -> anyhow::Result<(ControlSocket, Option<std::net::IpAddr>, Vec<String>)> {
         let device_key = if self.identity.is_some() {
             self.control_device_key().await
         } else {
@@ -1031,9 +1037,9 @@ impl RelayClient {
         let request = self.control_upgrade_request(ws_bridge_enabled(std::env::var_os(
             WS_BRIDGE_KILL_SWITCH_ENV,
         )))?;
-        // Nagle off: control frames are small and latency-sensitive on the WAN leg.
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async_with_config(request, None, true).await?;
+        // Nagle off + TCP keepalive: control frames stay low-latency and half-open sockets die promptly.
+        let (mut socket, _, local_ip) =
+            crate::remote::tcp_keepalive::connect_relay_websocket(request, None).await?;
         let mut capabilities = Vec::new();
         if let Some(identity) = &self.identity {
             capabilities = tokio::time::timeout(REGISTER_ACK_TIMEOUT, async {
@@ -1073,7 +1079,7 @@ impl RelayClient {
             })
             .await??;
         }
-        Ok((socket, capabilities))
+        Ok((socket, local_ip, capabilities))
     }
 
     /// The control upgrade request. A relay that predates [`DAEMON_CAPABILITIES_HEADER`]
@@ -1131,9 +1137,11 @@ impl RelayClient {
         let mut backoff = INITIAL_BACKOFF;
         let mut first_attempt = true;
         // Data channels outlive the control session that announced them: each has its own relay
-        // socket and liveness, so a control reconnect must not cut a running terminal or exec.
-        // They end with this task.
+        // socket and liveness, so a same-network control reconnect must not cut a running terminal
+        // or exec. If the control link comes back on a DIFFERENT non-loopback local IP (Wi-Fi/VPN
+        // switch), `active_local_ip` notifies older data sessions bound to the old IP to close.
         let mut sessions = tokio::task::JoinSet::new();
+        let (active_local_ip, _) = watch::channel::<Option<std::net::IpAddr>>(None);
         loop {
             if !first_attempt {
                 let mut health = self.control_health.lock();
@@ -1141,7 +1149,9 @@ impl RelayClient {
             }
             first_attempt = false;
             let started = tokio::time::Instant::now();
-            let result = self.run_control_session(&mut sessions).await;
+            let result = self
+                .run_control_session(&mut sessions, &active_local_ip)
+                .await;
             backoff = self.backoff_after_session(started.elapsed(), backoff);
             match result {
                 // Still reconnect - the daemon is expected to stay tunneled for as long
@@ -1231,11 +1241,18 @@ impl RelayClient {
     async fn run_control_session(
         &self,
         sessions: &mut tokio::task::JoinSet<()>,
+        active_local_ip: &watch::Sender<Option<std::net::IpAddr>>,
     ) -> anyhow::Result<()> {
         let result = match self.connect_control_with_capabilities().await {
-            Ok((socket, capabilities)) => {
-                self.serve_control_session(socket, &capabilities, sessions)
-                    .await
+            Ok((socket, local_ip, capabilities)) => {
+                self.serve_control_session_with_ip(
+                    socket,
+                    local_ip,
+                    &capabilities,
+                    sessions,
+                    Some(active_local_ip),
+                )
+                .await
             }
             Err(err) => Err(err),
         };
@@ -1248,11 +1265,24 @@ impl RelayClient {
     /// Services an authenticated control socket until it closes or errors.
     /// `capabilities` are the ones the relay advertised in its challenge; the data channels it
     /// announces are spawned onto `sessions`, which the caller keeps across reconnects.
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn serve_control_session(
         &self,
         socket: ControlSocket,
         capabilities: &[String],
         sessions: &mut tokio::task::JoinSet<()>,
+    ) -> anyhow::Result<()> {
+        self.serve_control_session_with_ip(socket, None, capabilities, sessions, None)
+            .await
+    }
+
+    async fn serve_control_session_with_ip(
+        &self,
+        socket: ControlSocket,
+        control_local_ip: Option<std::net::IpAddr>,
+        capabilities: &[String],
+        sessions: &mut tokio::task::JoinSet<()>,
+        active_local_ip: Option<&watch::Sender<Option<std::net::IpAddr>>>,
     ) -> anyhow::Result<()> {
         // Set only after authentication succeeds. Drop clears every exit, including a later reject.
         let reconnected = self
@@ -1262,6 +1292,18 @@ impl RelayClient {
             .is_some();
         let _admitted =
             ControlChannelAdmission::admit(&self.control_accepted, &self.control_health);
+        if let (Some(tx), Some(ip)) = (active_local_ip, control_local_ip) {
+            if !ip.is_loopback() {
+                tx.send_if_modified(|current| {
+                    if *current != Some(ip) {
+                        *current = Some(ip);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
         // The control link came back after a drop: the network most likely changed (sleep, Wi-Fi
         // switch, VPN). Direct hole punches that kept failing may work now, so their backoff is
         // reset instead of holding every host on the relay for up to the full retry cap.
@@ -1497,8 +1539,17 @@ impl RelayClient {
                                 }
                             }
                             let client = self.clone();
+                            let ip_rx = active_local_ip.map(watch::Sender::subscribe);
                             sessions.spawn(async move {
-                                match client.handle_session(&session_id, opaque, ws_bridge).await {
+                                match client
+                                    .handle_session_with_ip_watch(
+                                        &session_id,
+                                        opaque,
+                                        ws_bridge,
+                                        ip_rx,
+                                    )
+                                    .await
+                                {
                                     Ok(()) => tracing::debug!(
                                         "relay data channel for session {session_id} ended"
                                     ),
@@ -1546,41 +1597,60 @@ impl RelayClient {
     /// frames bidirectionally between it and the local loopback gateway
     /// until either side disconnects. A plaintext `ws_bridge` session bridges WebSocket
     /// messages to a gateway WebSocket instead of bytes to a gateway TCP connection.
-    async fn handle_session(
+    async fn handle_session_with_ip_watch(
         &self,
         session_id: &str,
         opaque: bool,
         ws_bridge: bool,
+        active_local_ip: Option<watch::Receiver<Option<std::net::IpAddr>>>,
     ) -> anyhow::Result<()> {
         let url = self.data_url(session_id)?;
-        // Nagle off on the WAN leg too: terminal echoes must not wait on delayed ACKs.
-        let (ws, _response) = tokio::time::timeout(
+        // Nagle off + TCP keepalive on the WAN leg too: terminal echoes must not wait on delayed
+        // ACKs and half-open sockets bound to an old local IP must not linger for hours.
+        let (ws, _response, session_local_ip) = tokio::time::timeout(
             DATA_CONNECT_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(url, None, true),
+            crate::remote::tcp_keepalive::connect_relay_websocket(url, None),
         )
         .await
         .map_err(|_| anyhow::anyhow!("relay data channel connect timed out"))??;
-        if ws_bridge && !opaque {
-            return bridge_gateway_websocket(ws, &self.gateway_addr).await;
-        }
-        if !opaque {
-            return proxy_ws_to_tcp(ws, self.connect_gateway().await?).await;
-        }
 
-        let (attach, enrollment_record) = crate::ipc::run_blocking(|| {
-            Ok((
-                crate::remote::attach_identity::load_or_generate_canonical_attach_identity(),
-                crate::account::enroll_client::load_enrollment_record(),
-            ))
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let attach = attach.map_err(|error| anyhow::anyhow!(error))?;
-        let enrollment_epoch = enrollment_record
-            .map(|record| record.enrollment_epoch)
-            .unwrap_or_default();
-        self.serve_opaque_session(ws, session_id, attach, enrollment_epoch)
+        let run = async {
+            if ws_bridge && !opaque {
+                return bridge_gateway_websocket(ws, &self.gateway_addr).await;
+            }
+            if !opaque {
+                return proxy_ws_to_tcp(ws, self.connect_gateway().await?).await;
+            }
+
+            let (attach, enrollment_record) = crate::ipc::run_blocking(|| {
+                Ok((
+                    crate::remote::attach_identity::load_or_generate_canonical_attach_identity(),
+                    crate::account::enroll_client::load_enrollment_record(),
+                ))
+            })
             .await
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            let attach = attach.map_err(|error| anyhow::anyhow!(error))?;
+            let enrollment_epoch = enrollment_record
+                .map(|record| record.enrollment_epoch)
+                .unwrap_or_default();
+            self.serve_opaque_session(ws, session_id, attach, enrollment_epoch)
+                .await
+        };
+
+        let stale = wait_until_local_ip_stale(session_local_ip, active_local_ip);
+        tokio::select! {
+            result = run => result,
+            new_ip = stale => {
+                tracing::info!(
+                    session_id,
+                    old_ip = ?session_local_ip,
+                    %new_ip,
+                    "closing stale relay data channel after local IP change"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Runs the attach handshake on an opaque data channel and, once the peer is
@@ -1847,6 +1917,31 @@ pub fn live_relay_url(url: &str) -> std::borrow::Cow<'_, str> {
 /// and a local TCP connection (the loopback gateway) until either side
 /// closes or errors. Once one direction ends, the other gets
 /// [`PROXY_DRAIN_TIMEOUT`] to flush what is in flight and is then dropped, so a
+/// Resolves with the new local IP once the control channel reconnects on a different non-loopback
+/// address, proving this data channel's socket is bound to a stale network interface.
+async fn wait_until_local_ip_stale(
+    session_ip: Option<std::net::IpAddr>,
+    active_ip: Option<watch::Receiver<Option<std::net::IpAddr>>>,
+) -> std::net::IpAddr {
+    let (Some(session_ip), Some(mut active_ip)) = (
+        session_ip.filter(|ip| !ip.is_loopback()),
+        active_ip,
+    ) else {
+        return std::future::pending().await;
+    };
+    loop {
+        let current = *active_ip.borrow_and_update();
+        if let Some(new_ip) = current {
+            if crate::remote::tcp_keepalive::local_ip_changed(Some(session_ip), Some(new_ip)) {
+                return new_ip;
+            }
+        }
+        if active_ip.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// dead side cannot keep the other connection (and this task) alive.
 async fn proxy_ws_to_tcp(
     ws: tokio_tungstenite::WebSocketStream<
@@ -1854,21 +1949,44 @@ async fn proxy_ws_to_tcp(
     >,
     tcp: TcpStream,
 ) -> anyhow::Result<()> {
+    proxy_ws_to_tcp_with_liveness(ws, tcp, DATA_PING_INTERVAL, DATA_IDLE_TIMEOUT).await
+}
+
+async fn proxy_ws_to_tcp_with_liveness(
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    tcp: TcpStream,
+    ping_interval: Duration,
+    idle_timeout: Duration,
+) -> anyhow::Result<()> {
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
+    let last_inbound = Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now()));
+    let last_inbound_rx = Arc::clone(&last_inbound);
+    let (pong_tx, mut pong_rx) = mpsc::channel::<tokio_tungstenite::tungstenite::Bytes>(4);
 
     let ws_to_tcp = std::pin::pin!(async {
         loop {
             match ws_rx.next().await {
                 Some(Ok(Message::Binary(data))) => {
+                    *last_inbound_rx.lock() = tokio::time::Instant::now();
                     if tcp_tx.write_all(&data).await.is_err() {
                         break;
                     }
                 }
                 Some(Ok(Message::Text(text))) => {
+                    *last_inbound_rx.lock() = tokio::time::Instant::now();
                     if tcp_tx.write_all(text.as_bytes()).await.is_err() {
                         break;
                     }
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    *last_inbound_rx.lock() = tokio::time::Instant::now();
+                    let _ = pong_tx.try_send(payload);
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    *last_inbound_rx.lock() = tokio::time::Instant::now();
                 }
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Ok(_)) => continue,
@@ -1881,29 +1999,67 @@ async fn proxy_ws_to_tcp(
     let tcp_to_ws = std::pin::pin!(async {
         // 64 KiB matches the relay data channel's per-message cap (relay_server MAX_MESSAGE_SIZE).
         let mut buf = vec![0u8; 64 * 1024];
+        let mut ping = tokio::time::interval(ping_interval);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ping.tick().await;
+        let mut send_close = false;
+        let mut idle_timed_out = false;
         loop {
-            match tcp_rx.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if ws_tx
-                        .send(Message::Binary(buf[..n].to_vec().into()))
-                        .await
-                        .is_err()
-                    {
+            tokio::select! {
+                read = tcp_rx.read(&mut buf) => match read {
+                    Ok(0) => {
+                        send_close = true;
+                        break;
+                    }
+                    Err(_) => break,
+                    Ok(n) => {
+                        if ws_tx
+                            .send(Message::Binary(buf[..n].to_vec().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                },
+                Some(payload) = pong_rx.recv() => {
+                    if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                _ = ping.tick() => {
+                    if last_inbound.lock().elapsed() >= idle_timeout {
+                        idle_timed_out = true;
+                        break;
+                    }
+                    if !matches!(
+                        tokio::time::timeout(
+                            CONTROL_WRITE_TIMEOUT,
+                            ws_tx.send(Message::Ping(Vec::new().into())),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        idle_timed_out = true;
                         break;
                     }
                 }
             }
         }
-        let _ = ws_tx.send(Message::Close(None)).await;
+        if send_close {
+            let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, ws_tx.send(Message::Close(None))).await;
+        }
+        idle_timed_out
     });
 
     match futures_util::future::select(ws_to_tcp, tcp_to_ws).await {
         futures_util::future::Either::Left(((), remaining)) => {
             let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, remaining).await;
         }
-        futures_util::future::Either::Right(((), remaining)) => {
-            let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, remaining).await;
+        futures_util::future::Either::Right((idle_timed_out, remaining)) => {
+            if !idle_timed_out {
+                let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, remaining).await;
+            }
         }
     }
     Ok(())
@@ -1990,8 +2146,23 @@ async fn open_bridge_gateway(
 /// [`WsBridgeReady`] within [`DATA_HANDSHAKE_TIMEOUT`], then forwards messages 1:1 between the
 /// relay and the gateway WebSocket. The gateway keeps enforcing its own message limits.
 async fn bridge_gateway_websocket(
+    relay: ControlSocket,
+    gateway_addr: &str,
+) -> anyhow::Result<()> {
+    bridge_gateway_websocket_with_liveness(
+        relay,
+        gateway_addr,
+        DATA_PING_INTERVAL,
+        DATA_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+async fn bridge_gateway_websocket_with_liveness(
     mut relay: ControlSocket,
     gateway_addr: &str,
+    ping_interval: Duration,
+    idle_timeout: Duration,
 ) -> anyhow::Result<()> {
     let opened = tokio::time::timeout(
         DATA_HANDSHAKE_TIMEOUT,
@@ -2020,16 +2191,29 @@ async fn bridge_gateway_websocket(
 
     let (relay_tx, relay_rx) = relay.split();
     let (gateway_tx, gateway_rx) = gateway.split();
-    let upstream = std::pin::pin!(forward_ws_messages(relay_rx, gateway_tx));
-    let downstream = std::pin::pin!(forward_ws_messages(gateway_rx, relay_tx));
+    let last_relay_inbound = Arc::new(parking_lot::Mutex::new(tokio::time::Instant::now()));
+    let upstream = std::pin::pin!(forward_ws_messages_tracking(
+        relay_rx,
+        gateway_tx,
+        Some(Arc::clone(&last_relay_inbound)),
+    ));
+    let downstream = std::pin::pin!(forward_ws_messages_with_ping(
+        gateway_rx,
+        relay_tx,
+        last_relay_inbound,
+        ping_interval,
+        idle_timeout,
+    ));
     // The side that did not end yet carries the peer's close acknowledgement; it gets one drain
     // window, so a dead peer cannot pin this task.
     match futures_util::future::select(upstream, downstream).await {
         futures_util::future::Either::Left(((), remaining)) => {
             let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, remaining).await;
         }
-        futures_util::future::Either::Right(((), remaining)) => {
-            let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, remaining).await;
+        futures_util::future::Either::Right((idle_timed_out, remaining)) => {
+            if !idle_timed_out {
+                let _ = tokio::time::timeout(PROXY_DRAIN_TIMEOUT, remaining).await;
+            }
         }
     }
     Ok(())
@@ -2042,7 +2226,11 @@ async fn bridge_gateway_websocket(
 /// as the relay's `pump_relay_direction` does, so a burst of small frames (terminal output is
 /// mostly 1 KiB messages) costs one write rather than one per message. A burst is capped so a
 /// source that never pauses is still flushed; nothing waits on a timer, so latency is unchanged.
-async fn forward_ws_messages<R, W>(mut source: R, mut sink: W)
+async fn forward_ws_messages_tracking<R, W>(
+    mut source: R,
+    mut sink: W,
+    last_inbound: Option<Arc<parking_lot::Mutex<tokio::time::Instant>>>,
+)
 where
     R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
     W: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
@@ -2068,6 +2256,9 @@ where
                 source.next().await
             }
         };
+        if let (Some(tracker), Some(Ok(_))) = (&last_inbound, &next) {
+            *tracker.lock() = tokio::time::Instant::now();
+        }
         // `send` flushes, so a Close or the final Close(None) also delivers what was queued.
         match next {
             Some(Ok(Message::Frame(_))) => continue,
@@ -2084,6 +2275,83 @@ where
             Some(Err(_)) | None => {
                 let _ = sink.send(Message::Close(None)).await;
                 return;
+            }
+        }
+    }
+}
+
+/// Like [`forward_ws_messages_tracking`], plus periodic `Message::Ping` frames toward the relay
+/// and a silence timeout so half-open `ws_bridge` sockets are reaped instead of accumulating.
+/// Returns `true` when closed due to silence/ping failure (skipping close drain).
+async fn forward_ws_messages_with_ping<R, W>(
+    mut source: R,
+    mut sink: W,
+    last_relay_inbound: Arc<parking_lot::Mutex<tokio::time::Instant>>,
+    ping_interval: Duration,
+    idle_timeout: Duration,
+) -> bool
+where
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    W: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    use futures_util::FutureExt as _;
+    const MAX_UNFLUSHED_MESSAGES: usize = 32;
+    let mut unflushed = 0usize;
+    let mut ping = tokio::time::interval(ping_interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await;
+    loop {
+        let ready = if unflushed < MAX_UNFLUSHED_MESSAGES {
+            source.next().now_or_never()
+        } else {
+            None
+        };
+        let next = match ready {
+            Some(next) => next,
+            None => {
+                if unflushed > 0 {
+                    if sink.flush().await.is_err() {
+                        return false;
+                    }
+                    unflushed = 0;
+                }
+                loop {
+                    tokio::select! {
+                        item = source.next() => break item,
+                        _ = ping.tick() => {
+                            if last_relay_inbound.lock().elapsed() >= idle_timeout {
+                                return true;
+                            }
+                            if !matches!(
+                                tokio::time::timeout(
+                                    CONTROL_WRITE_TIMEOUT,
+                                    sink.send(Message::Ping(Vec::new().into())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        match next {
+            Some(Ok(Message::Frame(_))) => continue,
+            Some(Ok(Message::Close(frame))) => {
+                let _ = sink.send(Message::Close(frame)).await;
+                return false;
+            }
+            Some(Ok(message)) => {
+                if sink.feed(message).await.is_err() {
+                    return false;
+                }
+                unflushed += 1;
+            }
+            Some(Err(_)) | None => {
+                let _ = sink.send(Message::Close(None)).await;
+                return false;
             }
         }
     }
@@ -4214,5 +4482,66 @@ mod tests {
             None,
             "a persisted device_key_omitted opt-out must suppress control-channel backfill"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_until_local_ip_stale_triggers_only_on_non_loopback_ip_change() {
+        let old_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20));
+        let new_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 20, 10, 5));
+        let (tx, rx) = watch::channel(Some(old_ip));
+
+        // Same IP on reconnect (e.g. relay server restart on same network): must stay pending.
+        let mut stale = Box::pin(wait_until_local_ip_stale(Some(old_ip), Some(rx)));
+        tx.send(Some(old_ip)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stale)
+                .await
+                .is_err(),
+            "same local IP must not cut live data channels"
+        );
+
+        // Switching to a different non-loopback local IP must wake immediately.
+        tx.send(Some(new_ip)).unwrap();
+        let observed = tokio::time::timeout(Duration::from_millis(200), &mut stale)
+            .await
+            .expect("local IP change must trigger stale data channel cancellation");
+        assert_eq!(observed, new_ip);
+    }
+
+    #[tokio::test]
+    async fn proxy_ws_to_tcp_exits_when_silent_peer_misses_liveness_timeout() {
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway.local_addr().unwrap();
+
+        let _gw = tokio::spawn(async move {
+            let (_tcp, _) = gateway.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let _silent_peer = tokio::spawn(async move {
+            let (tcp, _) = relay.accept().await.unwrap();
+            // Accept WS upgrade, then stop reading/answering (simulates half-open peer).
+            let _ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{relay_addr}/tunnel/data/s"))
+            .await
+            .unwrap();
+        let tcp = TcpStream::connect(gateway_addr).await.unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            proxy_ws_to_tcp_with_liveness(
+                ws,
+                tcp,
+                Duration::from_millis(40),
+                Duration::from_millis(120),
+            ),
+        )
+        .await
+        .expect("silent non-mux proxy must terminate after idle timeout")
+        .unwrap();
     }
 }

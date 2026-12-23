@@ -544,3 +544,37 @@ async fn a_channel_over_its_byte_budget_waits_for_the_writer_to_drain() {
         .expect("a dead queue wakes the waiting reader");
     assert!(!admitted);
 }
+
+#[tokio::test]
+async fn probe_liveness_now_marks_silent_mux_dead_within_reprobe_grace() {
+    let (client_secure, mut server_secure) = encrypted_pair().await;
+    // Complete only the FXMUX1 hello handshake, then go completely silent (simulate half-open IP).
+    let server_task = tokio::spawn(async move {
+        let hello = server_secure.recv_frame().await.unwrap();
+        assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
+        server_secure.send_frame(RELAY_MUX_HELLO_OK).await.unwrap();
+        // Hold the stream open without answering any Ping frames.
+        std::future::pending::<()>().await;
+    });
+
+    // Long regular ping/silence timers; `probe_liveness_now()` must evict much faster.
+    let client = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_millis(240),
+    )
+    .await
+    .expect("handshake succeeds");
+    assert!(client.is_live());
+
+    client.probe_liveness_now();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.is_live() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("probe_liveness_now must mark silent mux dead within reprobe grace");
+
+    server_task.abort();
+}
