@@ -458,7 +458,9 @@ pub(super) async fn boot_generation(
 
 /// The boot of [`start_opened`]: the running slot is published with the hub for the view, the
 /// phone and control.sock, and the boot generation (if any) goes into it. The relay may have
-/// granted the lease already, so the boot takes the state the grant names like any other start.
+/// granted the lease already: a grant that names a state to import is left to [`follow_lease`], as
+/// the opener holds [`HUB_TRANSITION`]. An import there would hold up every later switch and park,
+/// which can abort the follower at once.
 pub(super) async fn boot_hub(
     launch: &HubLaunch,
     stopped: bool,
@@ -468,7 +470,14 @@ pub(super) async fn boot_hub(
     // Taken before the slot is published, so nobody sees the hub as not running meanwhile.
     let mut slot = running.lock().await;
     publish_hub(launch, &running);
-    *slot = boot_generation(launch, stopped, lease).await;
+    // The lease client sends the start with every grant, so the follower hears of this one.
+    let imports = lease.is_some()
+        && crate::supervisor_checkpoint::shared()
+            .pending_import()
+            .is_some();
+    if !imports {
+        *slot = boot_generation(launch, stopped, lease).await;
+    }
     drop(slot);
     running
 }
@@ -695,7 +704,9 @@ async fn swap_staged_state(mut launch: HubLaunch) -> Result<HubLaunch, HubError>
             .map_err(|error| HubError::message(format!("{}: {}", error.code, error.message)))?;
     }
     #[cfg(test)]
-    takeover_reaches("staged").await;
+    if owes {
+        takeover_reaches("staged").await;
+    }
     let staged = match close_for_staged_swap(&launch.hub.pool, &database).await {
         Ok(staged) => staged,
         Err(error) => {
