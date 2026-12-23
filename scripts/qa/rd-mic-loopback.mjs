@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
-import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, longestGapMs, percentile, readFloats, readWav, rms, sentFault, wav } from "./rd-mic-signal.mjs";
+import { babble, chirpHoles, chirpSnrDb, chirpTrain, db, delaysMs, envelopeMatch, longestGapMs, percentile, readFloats, readWav, rms, sentFault, verdict, wav } from "./rd-mic-signal.mjs";
 
 const { values: args } = parseArgs({
   options: {
@@ -38,9 +38,7 @@ if (!args.host || !args.json) {
 
 // One per second. A minute of them shows whether the latency grows over the run.
 const CHIRPS = Number(args.chirps);
-const TARGET_MS = { p50: 40, p95: 70 };
 const IMPAIRED_CHIRPS = 30;
-const SPEECH_MAX_DROP_DB = 10;
 const STEP_TIMEOUT_MS = 30_000;
 const SPEECH = "The quick brown fox jumps over the lazy dog. Please confirm that you can hear me clearly. One, two, three, four, five.";
 const NETEM = ["netem", "loss", "5%", "delay", "15ms", "30ms"];
@@ -336,6 +334,8 @@ async function main() {
 
   // A later pass that fails must not cost the measurements before it.
   const failures = [];
+  const checks = [];
+  let speechLevels = null;
   const pass = async (name, body) => {
     try {
       return await body();
@@ -380,10 +380,7 @@ async function main() {
     const match = envelopeMatch(sent, received);
     const sentDb = db(rms(sent));
     const receivedDb = db(rms(received));
-    // Speech that arrives this much quieter than it was said is a user who is barely heard.
-    if (receivedDb < sentDb - SPEECH_MAX_DROP_DB) {
-      failures.push(`speech arrived ${round(sentDb - receivedDb)} dB low`);
-    }
+    speechLevels = { sentDb, receivedDb };
     return {
       sent_db: round(sentDb),
       received_db: round(receivedDb),
@@ -440,14 +437,10 @@ async function main() {
     const downstreamMs = (median(during(report.mic.downlink).map(([, us]) => us)) ?? Number.NaN) / 1000;
     const derived = roundTrip.map((ms) => ms - downstreamMs);
     const uplink = args["same-graph"] ? delaysMs(sent, direct, count) : derived;
-    const fault = sentFault(sent, count);
-    if (fault) failures.push(`${name}: testbed fault, ${fault}`);
-    if (uplink.length < count / 2) failures.push(`${name}: only ${uplink.length} of ${count} chirps arrived`);
     const p50 = median(uplink);
     const agreement = statsMs === null || p50 === null ? null : statsMs - p50;
     const holes = args["same-graph"] ? chirpHoles(sent, direct, count) : null;
-    // Only the latency pass runs on a clean link.
-    if (name === "latency" && holes?.holes > 0) failures.push(`${name}: ${holes.holes} silent holes in ${holes.chirps} chirps`);
+    checks.push({ name, count, arrived: uplink.length, fault: sentFault(sent, count), holes });
     const edge = Math.min(10, Math.floor(uplink.length / 2));
     return {
       chirps_sent: count,
@@ -485,11 +478,10 @@ async function main() {
     };
   }
   const measured = measure(clean);
-  // The latency target binds the direct path only; other paths report their figures.
-  const direct = report.directPath;
   const { p50, p95 } = measured.uplink_latency_ms;
-  const target = direct ? { ...TARGET_MS, met: p50 <= TARGET_MS.p50 && p95 <= TARGET_MS.p95 } : null;
-  if (target && !target.met) failures.push(`latency target missed: p50 ${p50} ms, p95 ${p95} ms`);
+  const judged = verdict({ passes: checks, speech: speechLevels, directPath: report.directPath, p50, p95 });
+  const { target } = judged;
+  failures.push(...judged.failures);
   log(`latency target: ${target ? (target.met ? "MET" : "MISSED") : "not applied to this path"} (p50 ${p50}, p95 ${p95})`);
   // One row per host report: milliseconds since the pass began, stats latency, jitter buffer depth.
   const statsSeries = report.mic.latency
