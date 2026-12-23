@@ -54,3 +54,10 @@ it("names the holder in a memory status", () => {
   render(<MemorySyncStatus sync={sync} mobile={false} computer="omarchy" />);
   expect(screen.getByTestId("memory-sync-problem").textContent).toContain("on omarchy");
 });
+
+it("does not call an unnamed answering computer the holder, and starts its sentence properly", () => {
+  const sync = { status: { harnesses: [], identities: [], storeError: null, holderUnsupported: [], holderOffline: false, holderOutdated: null }, agentMemory: [] };
+  const withProblem = { ...sync, status: { ...sync.status, storeError: { code: "X", message: "x" } } } as never;
+  render(<MemorySyncStatus sync={withProblem} mobile computer="the computer that answered" />);
+  expect(screen.getByTestId("memory-sync-problem").textContent).toContain("on the computer that answered");
+});

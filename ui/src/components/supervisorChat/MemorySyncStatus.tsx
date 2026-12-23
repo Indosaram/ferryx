@@ -114,7 +114,7 @@ function linesOf({ status, agentMemory = [] }: MemorySync): IdentityLine[] {
 
 /** `computer` names the machine the status is about; absent for this one. */
 export function MemorySyncStatus({ sync, mobile, computer }: { readonly sync: MemorySync; readonly mobile: boolean; readonly computer?: string }) {
-  const named = (text: string) => (computer ? text.replace(/[Tt]his computer/g, () => computer) : text);
+  const named = (text: string) => (computer ? text.replace(/[Tt]his computer/g, (match) => (match.startsWith("T") ? computer.charAt(0).toUpperCase() + computer.slice(1) : computer)) : text);
   const problems = problemsOf(sync).map(named);
   const absences = absencesOf(sync).map(named);
   const lines = linesOf(sync).map((line) => ({ ...line, notes: line.notes.map(named) }));

@@ -54,6 +54,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
   const [filterScope, setFilterScope] = useState<MemoryScope>("all_projects");
   const [load, setLoad] = useState<LoadState>({ kind: "loading" });
   const [sync, setSync] = useState<MemorySync | null>(null);
+  const [answeredOn, setAnsweredOn] = useState<string | undefined>(undefined);
   const [draft, setDraft] = useState("");
   const [draftScope, setDraftScope] = useState<MemoryScope>("all_projects");
   const [remembering, setRemembering] = useState(false);
@@ -75,6 +76,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
     if (result.ok) {
       setLoad({ kind: "ready", memories: result.value.memories });
       setSync(result.value.sync ?? null);
+      setAnsweredOn(result.value.answeredOn);
     } else {
       setLoad({ kind: "error", message: result.error.message });
     }
@@ -191,7 +193,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
         </div> : null}
       </div>
 
-      {sync ? <MemorySyncStatus sync={sync} mobile={mobile} computer={computer ?? client.computer} /> : null}
+      {sync ? <MemorySyncStatus sync={sync} mobile={mobile} computer={answeredOn ?? computer ?? client.computer} /> : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {load.kind === "loading" ? (

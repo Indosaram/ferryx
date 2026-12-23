@@ -374,7 +374,8 @@ export type ChatAnswers = {
   readonly deleteHarness: { readonly deleted: boolean; readonly harnessId: string };
   readonly runtimeStamps: { readonly stamps: readonly RuntimeStamp[] };
   /** `sync` is absent from an older daemon. */
-  readonly queryMemories: { readonly memories: readonly SyncedMemory[]; readonly sync?: MemorySync };
+  /** `answeredOn`: the label of the computer that answered, added by a client that asks more than one. */
+  readonly queryMemories: { readonly memories: readonly SyncedMemory[]; readonly sync?: MemorySync; readonly answeredOn?: string };
   readonly putMemory: { readonly memory: SyncedMemory };
   readonly forgetMemory: { readonly forgotten: true; readonly memoryId: string };
   readonly outboxList: OutboxList;

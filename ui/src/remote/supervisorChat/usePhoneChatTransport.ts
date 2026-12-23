@@ -121,21 +121,30 @@ export function createRoutedChatTransport(source: PhoneChatInputs | (() => Phone
     if (event.kind === "outboxChanged" && event.machineId === queueMachineId) update({ queued: event.queued });
   };
 
+  /** A memory answer says which computer gave it: its problems are not told of another one. */
+  const answeredOn = <O extends ChatOp>(op: O, result: ChatResult<ChatAnswer<O>>, machineId: string): ChatResult<ChatAnswer<O>> => {
+    const label = inputs().machines.find((entry) => entry.machineId === machineId)?.label;
+    if (op.op !== "queryMemories" || !result.ok || !label) return result;
+    return { ...result, value: { ...result.value, answeredOn: label } as ChatAnswer<O> };
+  };
+
   const onHolder = async <O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>> | null> => {
     const holderId = holderNow();
     if (!holderId) return null;
     const transport = transportFor(holderId);
     if (!transport) return null;
+    let answeredId = holderId;
     let result = await transport.run(op);
     if (!result.ok && result.error.code === SUPERVISOR_STANDBY && result.error.holderMachineId && result.error.holderMachineId !== holderId) {
       const named = transportFor(result.error.holderMachineId);
       if (named) {
         redirect = { from: inputs().holderMachineId, to: result.error.holderMachineId, label: result.error.holderLabel };
         changed();
+        answeredId = result.error.holderMachineId;
         result = await named.run(op);
       }
     }
-    return result;
+    return answeredOn(op, result, answeredId);
   };
 
   const run = async <O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>> => {
@@ -150,7 +159,7 @@ export function createRoutedChatTransport(source: PhoneChatInputs | (() => Phone
     if (!STANDBY_OPS.has(op.op)) return holderError;
     let last = holderError;
     for (const standby of standbys()) {
-      const result = await standby.transport.run(op);
+      const result = answeredOn(op, await standby.transport.run(op), standby.machineId);
       if (!result.ok && unreachable(result.error)) {
         last = result;
         continue;

@@ -317,7 +317,7 @@ function PhoneChatView({
         </div>
       </MobileSheet>
 
-      <SyncedMemoryDrawer client={client} computer={routing.holder?.label} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
+      <SyncedMemoryDrawer client={client} computer="the computer that answered" open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
 
       <MobileSheet open={sheet === "children"} onOpenChange={closeSheet} title="Sub-threads" ariaLabel="Sub-threads" testId="phone-chat-children-sheet">
         <FoldedChildrenSection
