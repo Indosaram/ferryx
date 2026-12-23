@@ -26,7 +26,7 @@ pub mod remote_service;
 mod remote_service_tests;
 
 pub use ferryx_vault::{
-    browser_sync_keys, cloud_secrets, device_sync, joiner, joiner_cli, store_lock,
+    browser_sync_keys, cloud_run_secret, cloud_secrets, device_sync, joiner, joiner_cli, store_lock,
 };
 
 pub mod mcp_register {

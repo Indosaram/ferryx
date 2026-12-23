@@ -1,6 +1,6 @@
 ---
 name: ferryx
-description: Use when running inside a Ferryx terminal pane, or when asked to watch, read, message, answer or stop other coding agents running in Ferryx panes, or to discover what the ferryx-cli command line can do.
+description: Use when running inside a Ferryx terminal pane, or when asked to watch, read, message, answer or stop other coding agents running in Ferryx panes, to run a command in a disposable cloud sandbox without giving it real credentials, or to discover what the ferryx-cli command line can do.
 ferryx-managed: true
 ---
 
@@ -129,6 +129,24 @@ the input may be typed twice.
 | 3 | not found: no such session, an expired target, or no Ferryx daemon running (`NOT_FOUND`, `TARGET_EXPIRED`) |
 | 4 | refused (`UNAUTHORIZED`, `FORBIDDEN`, `CONTROL_CONFLICT`, `REQUEST_CONFLICT`, `PROVIDER_OWNED`, `UNSUPPORTED`, `CAPTURE_UNSUPPORTED`, `SPAWN_LIMIT`) |
 | 5 | anything else, including an unknown outcome (`OPERATION_OUTCOME_UNKNOWN`, `TIMEOUT`, `INTERNAL`) |
+
+## Run a command in a cloud sandbox: `ferryx-cli cloud run`
+
+Creates a box, runs any command in it, deletes the box, and exits with the command's own code.
+Credentials stay on this machine: the command sees placeholders, and a proxy puts the real value
+only on requests to the hosts you name.
+
+```
+ferryx-cli cloud run --sync . --patch-out ./changes.patch --secret openai --secret github -- <cmd...>
+```
+
+- `--secret anthropic|openai|google|github|npm|pypi` uses this machine's usual variable. For
+  anything else use `--inject ENV@host[:Header[:prefix]]`, or `--inject-cmd ENV@host=<command>`.
+  Bind only what the command needs.
+- `--base-url` helps an SDK that ignores proxy settings. `--timeout` defaults to 10m (exit 124).
+- To run several commands on one box: `cloud create --provider <p> --name <n> --profile bare`, then
+  `cloud exec <n> [--secret ...] -- <cmd...>`, then `cloud delete <n>`. Always delete it.
+- `ferryx-cli cloud --help` lists every option.
 
 ## Drive a browser: `ferryx-cli browser`
 

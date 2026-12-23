@@ -20,7 +20,6 @@ use keyferryx_core::store::Store;
 use serde_json::{json, Value};
 
 use super::broker_host::VaultBrokerError;
-use super::cloud_secrets;
 use super::device_sync::{
     apply_device_introduction_with_lock, apply_sync_batch, approve_device_join_with_sink,
     auto_enroll_device_with_lock, build_device_introduction, build_sync_batches,
@@ -34,6 +33,7 @@ use super::joiner_cli;
 use super::remote_lease::{
     sha256_hex, RemoteExecPin, RemoteExecPinStore, RemoteLeaseError, RemotePinParam,
 };
+use super::{cloud_run_secret, cloud_secrets};
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use crate::ipc::vault_mcp::{mcp_error_to_ipc, set_agent_registration, SetMcpRequest};
 use crate::paired_host::client as paired_host_client;
@@ -989,6 +989,7 @@ fn is_cloud_method(method: &str) -> bool {
             | "cloud.provider_status"
             | "cloud.set_secret"
             | "cloud.provider_secret"
+            | "cloud.run_secret"
     )
 }
 
@@ -1216,6 +1217,33 @@ fn dispatch_cloud_secrets(
                 None => json!({ "key": key, "value": null }),
             })
         }
+        // One item for one run's credential proxy. Never cached: each run is its own decision.
+        "cloud.run_secret" => {
+            #[derive(serde::Deserialize)]
+            struct Params {
+                item: String,
+                hosts: Vec<String>,
+                injection: String,
+                ttl_seconds: u64,
+            }
+            let params: Params = serde_json::from_value(params.clone()).map_err(|error| {
+                cloud_error_to_ipc(cloud_secrets::CloudSecretsError::RunRefused(
+                    error.to_string(),
+                ))
+            })?;
+            let found = cloud_run_secret::resolve(
+                broker,
+                presence,
+                &cloud_run_secret::RunSecretRequest {
+                    item: params.item,
+                    hosts: params.hosts,
+                    injection: params.injection,
+                    ttl: std::time::Duration::from_secs(params.ttl_seconds),
+                },
+            )
+            .map_err(cloud_error_to_ipc)?;
+            Ok(json!({ "value": found.value.as_str(), "ttlSeconds": found.ttl.as_secs() }))
+        }
         "cloud.set_secret" => {
             let key = params.get("key").and_then(Value::as_str).ok_or_else(|| {
                 cloud_error_to_ipc(cloud_secrets::CloudSecretsError::Add(
@@ -1249,6 +1277,7 @@ fn cloud_error_to_ipc(error: cloud_secrets::CloudSecretsError) -> OwnerError {
         cloud_secrets::CloudSecretsError::PresenceDenied => "PRESENCE_DENIED",
         cloud_secrets::CloudSecretsError::PolicyDamaged => "POLICY_DAMAGED",
         cloud_secrets::CloudSecretsError::PolicyMerge(_) => "POLICY_MERGE_FAILED",
+        cloud_secrets::CloudSecretsError::RunRefused(_) => "CLOUD_RUN_SECRET_REFUSED",
     };
     OwnerError::Ipc(IpcError::new(
         IpcErrorCode::Custom(code.to_owned()),

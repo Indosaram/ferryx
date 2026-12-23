@@ -3,6 +3,7 @@
 //! and MCP registration. The broker host, owner IPC and remote leases stay in `ferryx`.
 
 pub mod browser_sync_keys;
+pub mod cloud_run_secret;
 pub mod cloud_secrets;
 pub mod device_sync;
 pub mod joiner;

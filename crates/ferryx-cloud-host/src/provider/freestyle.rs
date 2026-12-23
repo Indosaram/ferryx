@@ -410,6 +410,10 @@ impl SandboxProvider for FreestyleProvider {
         Ok(ssh_target_for(&vm.id, &token))
     }
 
+    fn supports_bare(&self) -> bool {
+        true
+    }
+
     async fn list(&self) -> Result<Vec<ListedSandbox>, SandboxError> {
         let mut out = Vec::new();
         let mut offset = 0usize;

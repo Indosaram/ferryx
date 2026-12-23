@@ -107,6 +107,8 @@ pub enum CloudSecretsError {
     PolicyDamaged,
     #[error("cannot merge the internal cloud rule into the policy: {0}")]
     PolicyMerge(String),
+    #[error("the vault item cannot be used for this run: {0}")]
+    RunRefused(String),
 }
 
 /// Read/write seam for the legacy provider secrets in the OS keyring.
@@ -460,6 +462,15 @@ pub fn reveal_with_presence(
     Ok(values)
 }
 
+/// This device's vault identity, from the OS keystore.
+pub(crate) fn vault_identity(home: &Path) -> Result<Identity, CloudSecretsError> {
+    let store =
+        identity_store(home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
+    let device = device_id(home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
+    keyferryx_core::identity::load_for_broker(store.as_ref(), device)
+        .map_err(|error| CloudSecretsError::Identity(error.to_string()))
+}
+
 /// Loads this device's identity and the vault home, then reads as the internal principal.
 ///
 /// This is the only value-reading entry in the tree. It runs in the daemon, which is also the
@@ -474,12 +485,7 @@ pub fn reveal_as_internal_principal(
     presence: &dyn Presence,
 ) -> Result<BTreeMap<String, String>, CloudSecretsError> {
     let home = crate::vault_home();
-    let identity_store =
-        identity_store(&home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
-    let device =
-        device_id(&home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
-    let identity = keyferryx_core::identity::load_for_broker(identity_store.as_ref(), device)
-        .map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
+    let identity = vault_identity(&home)?;
     let policy = internal_authorized_policy(broker)?;
     let values = reveal_with_presence(&home, &identity, presence, &policy)?;
     cache_install(values.clone());
@@ -548,10 +554,8 @@ pub fn provider_statuses_from_vault(
     broker: &Broker,
     presence: &dyn Presence,
 ) -> Result<Vec<ferryx_foundation::cloud_secrets::ProviderStatus>, CloudSecretsError> {
-    let values = cached_or_reveal(broker, presence)?;
-    Ok(ferryx_foundation::cloud_secrets::provider_statuses_with(
-        |key| values.get(key).cloned(),
-    ))
+    let _ = cached_or_reveal(broker, presence)?;
+    Ok(provider_statuses_from_sources())
 }
 
 /// Writes one provider key into its vault item, or reports that no item holds it yet.

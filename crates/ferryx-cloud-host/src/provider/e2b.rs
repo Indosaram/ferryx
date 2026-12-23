@@ -82,7 +82,7 @@ use serde_json::{json, Value};
 
 use super::{
     Capabilities, CreateSandbox, ErrorKind, ExecResult, ListedSandbox, SandboxError, SandboxInfo,
-    SandboxProvider, SandboxState, Transport,
+    SandboxProvider, SandboxState, Transport, TunnelTarget,
 };
 
 const PROVIDER: &str = "e2b";
@@ -297,6 +297,9 @@ impl SandboxProvider for E2bProvider {
             "timeout": Self::ttl_seconds(request.ttl_seconds),
             // Pause at the deadline instead of destroying the disk; `resume` reconnects.
             "autoPause": true,
+            // Create-only, and the condition for `open_tunnel`: a port answers only with the
+            // sandbox's traffic token. Nothing Ferryx runs on a box needs a public port.
+            "network": { "allowPublicTraffic": false },
             "metadata": { "launcher": "ferryx", "fx": request.name },
         });
         if !request.env.is_empty() {
@@ -606,6 +609,53 @@ impl SandboxProvider for E2bProvider {
         }
     }
 
+    fn supports_bare(&self) -> bool {
+        true
+    }
+
+    async fn open_tunnel(
+        &self,
+        sandbox_id: &str,
+        port: u16,
+        command: &str,
+    ) -> Result<TunnelTarget, SandboxError> {
+        let started = self
+            .exec(
+                sandbox_id,
+                &format!("nohup setsid {command} >/dev/null 2>&1 </dev/null &"),
+                30,
+            )
+            .await?;
+        if started.exit_code != Some(0) {
+            return Err(fatal(
+                "tunnel_start_failed",
+                format!("the tunnel did not start: {}", started.stderr.trim()),
+            ));
+        }
+        let response = self
+            .call(
+                reqwest::Method::POST,
+                &format!("/v2/sandboxes/{sandbox_id}/connect"),
+                Some(json!({ "timeout": MAX_TTL_SECONDS })),
+                None,
+            )
+            .await?;
+        if !matches!(response.status, 200 | 201) {
+            return Err(status_error(response.status, &response.body, "open_tunnel"));
+        }
+        let connected: Sandbox = parse_json(&response.body, "open_tunnel")?;
+        let token = connected.traffic_access_token.ok_or_else(|| {
+            config(
+                "public_ports",
+                "this sandbox was created with public ports; create a new one",
+            )
+        })?;
+        Ok(TunnelTarget {
+            url: format!("wss://{port}-{sandbox_id}.{}/", self.domain),
+            headers: vec![("e2b-traffic-access-token", token)],
+        })
+    }
+
     async fn list(&self) -> Result<Vec<ListedSandbox>, SandboxError> {
         let mut listed = Vec::new();
         let mut next: Option<String> = None;
@@ -644,6 +694,9 @@ struct ApiResponse {
 struct Sandbox {
     #[serde(rename = "sandboxID", alias = "sandboxId")]
     sandbox_id: String,
+    /// Returned by create and connect, never by get.
+    #[serde(rename = "trafficAccessToken", default)]
+    traffic_access_token: Option<String>,
 }
 
 /// One sandbox's detail. The id is deliberately not read back: the caller already holds it, and

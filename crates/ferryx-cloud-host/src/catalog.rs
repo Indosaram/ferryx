@@ -35,6 +35,27 @@ pub const CATALOG_FILE: &str = "cloud-hosts.json";
 /// Schema version this build writes. A file carrying a newer one is refused, never rewritten.
 pub const CATALOG_VERSION: u32 = 1;
 
+/// What `create` puts on a machine, and so which verbs may use it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    /// The omo runtime, the filtered agent files and a dispatch socket. Rows written before
+    /// profiles existed are all of this kind, which is why it is the default.
+    #[default]
+    Omo,
+    /// Nothing of ours: no engine, no credential, no relay record.
+    Bare,
+}
+
+impl Profile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Profile::Omo => "omo",
+            Profile::Bare => "bare",
+        }
+    }
+}
+
 /// One machine we created, from `create` until the provider confirms it is gone.
 ///
 /// Times are unix milliseconds so they line up with [`super::ListedSandbox::created_at`] and a
@@ -68,6 +89,9 @@ pub struct CatalogRow {
     /// cannot drift, and the keypair never enters the catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
+    /// What `create` installed. A bare machine has no engine to dispatch to.
+    #[serde(default)]
+    pub profile: Profile,
 }
 
 impl CatalogRow {
@@ -202,11 +226,114 @@ impl CatalogStore {
         run_blocking(move || read_catalog(&path)).await
     }
 
-    /// Replace the catalog atomically at mode 0600.
+    /// Replace the catalog atomically at mode 0600 under the cross-process catalog lock.
     pub async fn save(&self, catalog: &Catalog) -> Result<(), IpcError> {
         let path = self.path.clone();
         let catalog = catalog.clone();
-        run_blocking(move || write_catalog(&path, &catalog)).await
+        run_blocking(move || {
+            let _lock = CatalogLock::acquire(&path)?;
+            write_catalog(&path, &catalog)
+        })
+        .await
+    }
+
+    /// Read, mutate, and atomically write the catalog under one cross-process lock so concurrent
+    /// cloud commands never overwrite each other's rows.
+    pub async fn modify<F>(&self, mutate: F) -> Result<Catalog, IpcError>
+    where
+        F: FnOnce(&mut Catalog) + Send + 'static,
+    {
+        let path = self.path.clone();
+        run_blocking(move || {
+            let _lock = CatalogLock::acquire(&path)?;
+            let mut catalog = read_catalog(&path)?;
+            mutate(&mut catalog);
+            write_catalog(&path, &catalog)?;
+            Ok(catalog)
+        })
+        .await
+    }
+}
+
+struct CatalogLock {
+    _process: std::sync::MutexGuard<'static, ()>,
+    #[cfg(unix)]
+    file: std::fs::File,
+}
+
+impl CatalogLock {
+    fn acquire(catalog_path: &Path) -> Result<Self, IpcError> {
+        static IN_PROCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let process = IN_PROCESS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let parent = catalog_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| {
+                IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    "the catalog path has no parent directory",
+                )
+            })?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            IpcError::new(
+                IpcErrorCode::IoError,
+                format!("cannot create {}: {error}", parent.display()),
+            )
+        })?;
+        let _ = restrict(parent, 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            use std::os::unix::io::AsRawFd as _;
+            let lock_name = catalog_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| format!(".{name}.lock"))
+                .unwrap_or_else(|| ".cloud-hosts.json.lock".to_string());
+            let lock_path = parent.join(lock_name);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .open(&lock_path)
+                .map_err(|error| {
+                    IpcError::new(
+                        IpcErrorCode::IoError,
+                        format!("cannot open catalog lock {}: {error}", lock_path.display()),
+                    )
+                })?;
+            loop {
+                if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(IpcError::new(
+                        IpcErrorCode::IoError,
+                        format!("cannot lock catalog {}: {error}", lock_path.display()),
+                    ));
+                }
+            }
+            Ok(Self {
+                _process: process,
+                file,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self { _process: process })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for CatalogLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -339,6 +466,7 @@ mod tests {
             state,
             socket_path: None,
             slot: None,
+            profile: Profile::Omo,
         }
     }
 
@@ -352,6 +480,14 @@ mod tests {
             location_in(Path::new("/Users/someone")),
             PathBuf::from("/Users/someone/.ferryx/cloud-hosts.json")
         );
+    }
+
+    #[test]
+    fn a_row_written_before_profiles_existed_is_an_omo_machine() {
+        let mut value = serde_json::to_value(row("fx-a", SandboxState::Ready)).expect("serialize");
+        value.as_object_mut().expect("object").remove("profile");
+        let old: CatalogRow = serde_json::from_value(value).expect("an old row still loads");
+        assert_eq!(old.profile, Profile::Omo);
     }
 
     #[tokio::test]
@@ -551,6 +687,34 @@ mod tests {
     fn seconds_to_ms_saturates_instead_of_wrapping() {
         assert_eq!(seconds_to_ms(1_800), 1_800_000);
         assert_eq!(seconds_to_ms(u64::MAX), i64::MAX);
+    }
+
+    #[tokio::test]
+    async fn concurrent_modify_preserves_every_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CatalogStore::at(dir.path().join("cloud-hosts.json"));
+        let mut tasks = Vec::new();
+        for index in 0..16 {
+            let store = store.clone();
+            tasks.push(tokio::spawn(async move {
+                let entry = row(&format!("fx-box-{index:02}"), SandboxState::Ready);
+                store
+                    .modify(move |catalog| {
+                        catalog.upsert(entry);
+                    })
+                    .await
+                    .expect("modify succeeds");
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task joins");
+        }
+        let final_catalog = store.load().await.expect("load final catalog");
+        assert_eq!(
+            final_catalog.rows.len(),
+            16,
+            "concurrent catalog updates must never drop each other's rows"
+        );
     }
 
     fn mode_of(path: &Path) -> u32 {
