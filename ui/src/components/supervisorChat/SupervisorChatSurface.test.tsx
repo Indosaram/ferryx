@@ -874,6 +874,31 @@ describe("sending a message again", () => {
     expect(sends(fake)[1].input.requestId).toBe(sends(fake)[0].input.requestId);
   });
 
+  // The holder keeps the stop for a send it has not seen: a retry under that id would be stopped.
+  it("sends a stopped message again under a new request id", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Deploy");
+    let settle: (value: unknown) => void = () => undefined;
+    let held = true;
+    const run = ((op: ChatOp) => {
+      if (op.op === "cancelTurn") return Promise.resolve({ ok: true, value: { cancelled: true, status: "cancelling" } });
+      if (op.op !== "sendTurn" || !held) return fake.run(op);
+      held = false;
+      fake.calls.push(op);
+      return new Promise((resolve) => {
+        settle = resolve;
+      });
+    }) as FakeChatTransport["run"];
+    render(<SupervisorChatSurface client={createSupervisorChatClient(polledChatTransport({ ...fake, run }))} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    typeAndSend("deploy it");
+    fireEvent.click(await screen.findByTestId("chat-stop"));
+    await act(async () => settle({ ok: false, error: { code: "OFFLINE", message: "lost", status: null, holderMachineId: null, holderLabel: null } }));
+    fireEvent.click(screen.getByTestId("chat-retry"));
+    await screen.findByText("echo: deploy it");
+    expect(sends(fake)[1].input.requestId).not.toBe(sends(fake)[0].input.requestId);
+  });
+
   it("gives an edited message a new request id", async () => {
     const fake = await failOnce("OFFLINE");
     typeAndSend("deploy it now");

@@ -507,7 +507,7 @@ async fn switch_to(
 ) -> Result<Option<LeftBot>, ferryx_hub::supervisor::request::RequestFailure> {
     let home = ferryx_hub::hub_env::home_dir().unwrap();
     let unopened = |_, _| async { Err("the database is locked".to_owned()) };
-    switch_hosted_bot_in(&home, Arc::clone(server), target.cloned(), unopened).await
+    switch_hosted_bot_in(&home, Arc::clone(server), None, target.cloned(), unopened).await
 }
 
 #[tokio::test]

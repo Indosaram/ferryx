@@ -538,6 +538,10 @@ export function SupervisorChatSurface({
       setStopError(result.error.status === 404 ? STOP_UNSUPPORTED : result.error.message);
     } else if (result.value.status === "not_running") {
       setStopError("There is no running reply to stop. It may have just finished.");
+    } else if (result.value.status !== "completed") {
+      // The holder stops whatever arrives under this id, so sending the words again needs a new one.
+      forgetRequestId(selectedId, stoppable);
+      setPending((current) => (current?.requestId === stoppable ? { ...current, requestId: newRequestId() } : current));
     }
   };
 
@@ -588,6 +592,13 @@ export function SupervisorChatSurface({
     return thread.threadId;
   };
 
+  /** Drops the id kept for a send: the words sent again are then a new message. */
+  const forgetRequestId = (threadId: string, requestId: string) => {
+    if (typeof window !== "undefined" && loadSentRequest(window.localStorage, storedTarget(threadId))?.requestId === requestId) {
+      saveSentRequest(window.localStorage, storedTarget(threadId), null);
+    }
+  };
+
   const runSend = async (send: PendingSend) => {
     if (sendingRef.current || readOnly) return;
     sendingRef.current = true;
@@ -623,9 +634,7 @@ export function SupervisorChatSurface({
     }
     const answer = result.value;
     // The holder has it: the same words sent later are a new message.
-    if (typeof window !== "undefined" && loadSentRequest(window.localStorage, storedTarget(send.threadId))?.requestId === send.requestId) {
-      saveSentRequest(window.localStorage, storedTarget(send.threadId), null);
-    }
+    forgetRequestId(send.threadId, send.requestId);
     setDeferredQueued(null);
     const settled = !isDeferredTurn(answer);
     if (settled && answer.status === "error") {
