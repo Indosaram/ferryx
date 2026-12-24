@@ -269,10 +269,11 @@ async fn run_watcher_loop_observed(
     let (notify_tx, mut notify_rx) = tokio::sync::mpsc::channel(64);
 
     let root_for_target = root.clone();
-    let mut watch_target =
-        ferryx_foundation::task::spawn_blocking(move || resolve_watch_target_sync(&root_for_target))
-            .await
-            .unwrap_or_else(|_| root.clone());
+    let mut watch_target = ferryx_foundation::task::spawn_blocking(move || {
+        resolve_watch_target_sync(&root_for_target)
+    })
+    .await
+    .unwrap_or_else(|_| root.clone());
 
     // Hydrate before arming: starting a filesystem watch can stall for seconds on a loaded
     // host, and the current inventory must not wait on it.

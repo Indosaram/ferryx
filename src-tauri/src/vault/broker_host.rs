@@ -1125,7 +1125,9 @@ impl VaultBrokerSlot {
     async fn retry_recorded_revocations(&self, home: &Path) {
         let read = home.join(PENDING_REVOCATIONS_FILE);
         let recorded =
-            match ferryx_foundation::task::spawn_blocking(move || read_pending_revocations(&read)).await {
+            match ferryx_foundation::task::spawn_blocking(move || read_pending_revocations(&read))
+                .await
+            {
                 Ok(principals) => principals,
                 Err(error) => {
                     tracing::warn!(%error, "Pending session revocations could not be read");

@@ -3793,14 +3793,20 @@ mod qa_split_producers {
     /// the channel, so a launch without the runner env returns immediately.
     pub fn start_watchers(daemon_client: Arc<DaemonClient>) {
         let cancel_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move { run_cancel_watcher(cancel_client).await }));
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_cancel_watcher(cancel_client).await
+        }));
         let retry_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move { run_retry_watcher(retry_client).await }));
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_retry_watcher(retry_client).await
+        }));
         let batch_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(
-            async move { run_concurrent_batch_watcher(batch_client).await }),
-        );
-        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move { run_handover_watcher(daemon_client).await }));
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_concurrent_batch_watcher(batch_client).await
+        }));
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_handover_watcher(daemon_client).await
+        }));
     }
 
     async fn run_cancel_watcher(daemon_client: Arc<DaemonClient>) {

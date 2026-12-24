@@ -1982,9 +1982,10 @@ fn chunk_stream(
             let want = state.remaining.min(limits::STREAM_CHUNK_BYTES as u64) as usize;
             let file = Arc::clone(&state.file);
             let offset = state.offset;
-            let read = ferryx_foundation::task::spawn_blocking(move || read_chunk(&file, offset, want))
-                .await
-                .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+            let read =
+                ferryx_foundation::task::spawn_blocking(move || read_chunk(&file, offset, want))
+                    .await
+                    .unwrap_or_else(|error| Err(std::io::Error::other(error)));
             let buffer = match read {
                 Ok(buffer) => buffer,
                 Err(error) => {

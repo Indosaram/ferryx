@@ -2798,9 +2798,12 @@ pub async fn cmd_native_terminal_copy_selection<R: Runtime>(
         let _ = app;
         if !text.is_empty() {
             let selection = text.clone();
-            let written = ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
-                .await
-                .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?;
+            let written =
+                ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
+                    .await
+                    .map_err(|err| {
+                        IpcError::internal(format!("Clipboard write task failed: {err}"))
+                    })?;
             if !written {
                 return Err(IpcError::internal(
                     "Failed to write selection to Windows clipboard",
@@ -2813,9 +2816,12 @@ pub async fn cmd_native_terminal_copy_selection<R: Runtime>(
         let _ = app;
         if !text.is_empty() {
             let selection = text.clone();
-            let written = ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
-                .await
-                .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?;
+            let written =
+                ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
+                    .await
+                    .map_err(|err| {
+                        IpcError::internal(format!("Clipboard write task failed: {err}"))
+                    })?;
             if !written {
                 return Err(IpcError::internal(
                     "Failed to write selection to Linux system clipboard (no Wayland/X11 clipboard helper accepted the selection)",

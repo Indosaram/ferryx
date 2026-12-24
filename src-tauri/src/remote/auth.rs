@@ -1377,7 +1377,11 @@ impl AuthManager {
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => {
                     let manager = self.clone();
-                    drop(runtime.spawn_blocking(ferryx_foundation::task::boxed_job(move || manager.persist_best_effort())));
+                    drop(
+                        runtime.spawn_blocking(ferryx_foundation::task::boxed_job(move || {
+                            manager.persist_best_effort()
+                        })),
+                    );
                 }
                 Err(_) => self.persist_best_effort(),
             }

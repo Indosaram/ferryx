@@ -192,7 +192,9 @@ impl RemoteServerHandle {
         *state.relay_client.write() = Some(client.clone());
         self.published_pairing = Some((state, epoch));
         crate::hub_runtime::note_relay_published();
-        self.relay_task = Some(ferryx_foundation::task::spawn(async move { client.run().await }));
+        self.relay_task = Some(ferryx_foundation::task::spawn(
+            async move { client.run().await },
+        ));
         prev_task
     }
 

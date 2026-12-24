@@ -1243,7 +1243,9 @@ impl DaemonServer {
                 let sessions = sessions.clone();
                 let server = Arc::clone(&server);
                 while clients.try_join_next().is_some() {}
-                clients.spawn(ferryx_foundation::task::boxed(server.serve_agent_state_connection(states, sessions, stream)));
+                clients.spawn(ferryx_foundation::task::boxed(
+                    server.serve_agent_state_connection(states, sessions, stream),
+                ));
             }
         }))
     }

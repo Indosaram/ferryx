@@ -2321,7 +2321,9 @@ impl Drop for AskCallerGuard {
         let item_id = std::mem::take(&mut self.item_id);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(ferryx_foundation::task::boxed(async move { detach_ask_caller(&team, &item_id).await }));
+                runtime.spawn(ferryx_foundation::task::boxed(async move {
+                    detach_ask_caller(&team, &item_id).await
+                }));
             }
             Err(_) => {
                 tracing::warn!(%item_id, "a held ask lost its caller outside a runtime; it stays open")
@@ -3026,7 +3028,8 @@ where
     F: FnOnce(&crate::agent_control::pending_input::Journal) -> Result<T, String> + Send + 'static,
 {
     let services = Arc::clone(state.machine_services.as_ref()?);
-    let joined = ferryx_foundation::task::spawn_blocking(move || step(&services.workspaces.journal)).await;
+    let joined =
+        ferryx_foundation::task::spawn_blocking(move || step(&services.workspaces.journal)).await;
     Some(match joined {
         Ok(result) => result,
         Err(error) => Err(format!("the pending-input task did not finish: {error}")),

@@ -460,7 +460,9 @@ impl PairedFleetWatcher {
         let mut tasks = JoinSet::new();
         if let Some(path) = persist {
             self.restore(path.clone()).await;
-            tasks.spawn(ferryx_foundation::task::boxed(Arc::clone(&self).persist_loop(path)));
+            tasks.spawn(ferryx_foundation::task::boxed(
+                Arc::clone(&self).persist_loop(path),
+            ));
         }
         let mut watched: HashMap<String, (watch::Sender<WatchedHost>, tokio::task::AbortHandle)> =
             HashMap::new();
@@ -496,8 +498,8 @@ impl PairedFleetWatcher {
                     self.followed.lock().insert(host_id.clone(), false);
                     let (sender, receiver) = watch::channel(host);
                     let task = tasks.spawn(ferryx_foundation::task::boxed(
-                        HostTask::new(Arc::clone(&self), Arc::clone(&transport), receiver).run()),
-                    );
+                        HostTask::new(Arc::clone(&self), Arc::clone(&transport), receiver).run(),
+                    ));
                     watched.insert(host_id, (sender, task));
                 }
             }

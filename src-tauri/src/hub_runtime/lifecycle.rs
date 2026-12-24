@@ -1391,9 +1391,9 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
 /// which bot it hosts.
 fn own_hub(server: &Arc<DaemonServer>) {
     slot_set(&HUB_SERVER, Some(Arc::clone(server)));
-    HUB_TASKS.track(&ferryx_foundation::task::spawn(super::bots::follow_hosting(Arc::clone(
-        server.remote_state(),
-    ))));
+    HUB_TASKS.track(&ferryx_foundation::task::spawn(
+        super::bots::follow_hosting(Arc::clone(server.remote_state())),
+    ));
 }
 
 /// The boot decision of [`start`]: park the hub (only the control listener) or open it through
@@ -1464,9 +1464,9 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     crate::supervisor_move::install_hosts(server.paired_hosts().clone());
     // Host ids an earlier import could not map (this machine's own relay URL among them) hold
     // their goals; map what this machine can map now.
-    BOOT_TASKS.track(&ferryx_foundation::task::spawn(crate::supervisor_move::remap_unmapped_hosts(
-        hub.pool.clone(),
-    )));
+    BOOT_TASKS.track(&ferryx_foundation::task::spawn(
+        crate::supervisor_move::remap_unmapped_hosts(hub.pool.clone()),
+    ));
     BOOT_TASKS.track(&spawn_checkpoint_publisher());
     let remote = Arc::clone(server.remote_state());
     let handover = Arc::clone(&server.handover_manager);

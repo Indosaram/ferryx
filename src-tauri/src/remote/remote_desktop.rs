@@ -1894,7 +1894,8 @@ async fn pair_handler(
         Err(response) => return *response,
     };
     let host = Arc::clone(&state.remote_desktop);
-    match ferryx_foundation::task::spawn_blocking(move || host.pair(&device.id, &device.name)).await {
+    match ferryx_foundation::task::spawn_blocking(move || host.pair(&device.id, &device.name)).await
+    {
         Ok(Ok(grant)) => Json(grant).into_response(),
         Ok(Err(error)) => rd_error_response(&error),
         Err(_) => error_response(

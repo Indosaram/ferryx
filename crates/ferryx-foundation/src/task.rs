@@ -16,7 +16,6 @@ where
     Box::pin(future)
 }
 
-/// [`boxed`] for blocking jobs.
 pub fn boxed_job<F, R>(job: F) -> BoxedJob<R>
 where
     F: FnOnce() -> R + Send + 'static,
@@ -24,7 +23,6 @@ where
     Box::new(job)
 }
 
-/// `tokio::spawn` of the boxed future.
 #[track_caller]
 pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
 where
@@ -34,7 +32,6 @@ where
     tokio::task::spawn(boxed(future))
 }
 
-/// `tokio::task::spawn_blocking` of the boxed job.
 #[track_caller]
 pub fn spawn_blocking<F, R>(job: F) -> JoinHandle<R>
 where
@@ -50,7 +47,10 @@ mod tests {
     use tokio::sync::oneshot;
 
     fn panic_message(error: tokio::task::JoinError) -> &'static str {
-        error.into_panic().downcast::<&'static str>().map_or("", |message| *message)
+        error
+            .into_panic()
+            .downcast::<&'static str>()
+            .map_or("", |message| *message)
     }
 
     #[tokio::test]

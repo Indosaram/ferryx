@@ -102,7 +102,9 @@ impl RemoteVaultAgentSurface {
             stop_reason: Arc::clone(&stop_reason),
             rendezvous: Arc::clone(&rendezvous),
         };
-        ferryx_foundation::task::spawn(async move { accept_loop_loopback(bridge, serving, master).await });
+        ferryx_foundation::task::spawn(async move {
+            accept_loop_loopback(bridge, serving, master).await
+        });
         Ok(Self {
             broker,
             shutdown,

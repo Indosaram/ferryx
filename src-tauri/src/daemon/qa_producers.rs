@@ -166,7 +166,9 @@ pub async fn install_and_start(server: &Arc<super::server::DaemonServer>) {
     let server = Arc::clone(server);
     ferryx_foundation::task::spawn(run_write_ack_hold_watcher(Arc::clone(&channel)));
     let channel_for_held = Arc::clone(&channel);
-    ferryx_foundation::task::spawn(async move { run_held_rpc_watcher(server, channel_for_held).await });
+    ferryx_foundation::task::spawn(
+        async move { run_held_rpc_watcher(server, channel_for_held).await },
+    );
     ferryx_foundation::task::spawn(async move { run_daemon_owner_audit_watcher(channel).await });
 }
 

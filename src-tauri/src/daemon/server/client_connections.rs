@@ -70,10 +70,11 @@ impl DaemonServer {
         use std::os::unix::io::AsRawFd;
         let pid = crate::daemon::supervisor_peer::peer_pid(stream.as_raw_fd());
         // The pid is bound to its process start time now, so a reused pid is noticed later.
-        let origin =
-            ferryx_foundation::task::spawn_blocking(move || crate::daemon::supervisor_peer::identify(pid))
-                .await
-                .unwrap_or(crate::daemon::supervisor_peer::PeerOrigin::Unknown);
+        let origin = ferryx_foundation::task::spawn_blocking(move || {
+            crate::daemon::supervisor_peer::identify(pid)
+        })
+        .await
+        .unwrap_or(crate::daemon::supervisor_peer::PeerOrigin::Unknown);
         // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
         Box::pin(self.handle_client_with_origin(stream, origin)).await
     }

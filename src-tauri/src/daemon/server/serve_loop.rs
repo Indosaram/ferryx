@@ -1161,10 +1161,12 @@ impl DaemonServer {
             let keeper_attached = keeper_attached.take();
             #[cfg(not(target_os = "macos"))]
             let keeper_attached = Some(std::collections::HashSet::new());
-            ferryx_foundation::task::spawn(crate::daemon::handover_request::record_session_accounting(
-                pending,
-                keeper_attached,
-            ));
+            ferryx_foundation::task::spawn(
+                crate::daemon::handover_request::record_session_accounting(
+                    pending,
+                    keeper_attached,
+                ),
+            );
         }
 
         // Sessions this boot inherited are already running, so charging them must not consult the
@@ -1395,7 +1397,9 @@ impl DaemonServer {
         #[cfg(feature = "remote-desktop")]
         {
             let host = Arc::clone(&self.remote_state.remote_desktop);
-            drop(ferryx_foundation::task::spawn_blocking(move || host.restore()));
+            drop(ferryx_foundation::task::spawn_blocking(move || {
+                host.restore()
+            }));
         }
         crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
             &self.agent_integration,
@@ -1465,11 +1469,13 @@ impl DaemonServer {
             match effective_gateway_port() {
                 Ok(port) => {
                     if let Some(error) = self.restore_remote_gateway_once(port).await {
-                        ferryx_foundation::task::spawn(Arc::clone(&self).retry_remote_gateway_restore(
-                            port,
-                            error,
-                            crate::daemon::gateway_restore::FIRST_DELAY,
-                        ));
+                        ferryx_foundation::task::spawn(
+                            Arc::clone(&self).retry_remote_gateway_restore(
+                                port,
+                                error,
+                                crate::daemon::gateway_restore::FIRST_DELAY,
+                            ),
+                        );
                     }
                 }
                 Err(error) => {

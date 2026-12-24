@@ -2869,9 +2869,10 @@ pub(crate) async fn write_held_off_runtime(
     let session_id = session_id.to_string();
     let stage = stage.to_string();
     // `write_held` returns `()` and already discards its own write error.
-    let _ =
-        ferryx_foundation::task::spawn_blocking(move || channel.write_held(&spec, &session_id, &stage, extra))
-            .await;
+    let _ = ferryx_foundation::task::spawn_blocking(move || {
+        channel.write_held(&spec, &session_id, &stage, extra)
+    })
+    .await;
 }
 
 /// Off-runtime arm binding. A failed blocking hop is reported as a refusal

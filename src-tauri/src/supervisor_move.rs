@@ -528,17 +528,18 @@ async fn refuse_unless_live_provider_rollback(
     archive: &std::path::Path,
 ) -> Result<(), ReplaceError> {
     let archive = archive.to_owned();
-    let manifest =
-        ferryx_foundation::task::spawn_blocking(move || ferryx_hub::checkpoint::peek_manifest(&archive))
-            .await
-            .map_err(|error| ReplaceError {
-                code: "INTERNAL_ERROR".into(),
-                message: error.to_string(),
-            })?
-            .map_err(|error| ReplaceError {
-                code: error.code().to_owned(),
-                message: error.to_string(),
-            })?;
+    let manifest = ferryx_foundation::task::spawn_blocking(move || {
+        ferryx_hub::checkpoint::peek_manifest(&archive)
+    })
+    .await
+    .map_err(|error| ReplaceError {
+        code: "INTERNAL_ERROR".into(),
+        message: error.to_string(),
+    })?
+    .map_err(|error| ReplaceError {
+        code: error.code().to_owned(),
+        message: error.to_string(),
+    })?;
     let provider = manifest.and_then(|manifest| manifest.provider);
     let Some(provider) = provider else {
         return Ok(());
@@ -1137,9 +1138,10 @@ pub(crate) async fn known_holder_supervisor_id() -> Option<String> {
 /// archived.
 async fn learn_holder_identity(store: &cp::CheckpointStore, id: &str) {
     let path = store.path_of(id);
-    let read =
-        ferryx_foundation::task::spawn_blocking(move || ferryx_hub::adoption::checkpoint_supervisor_id(&path))
-            .await;
+    let read = ferryx_foundation::task::spawn_blocking(move || {
+        ferryx_hub::adoption::checkpoint_supervisor_id(&path)
+    })
+    .await;
     let supervisor_id = match read {
         Ok(Ok(Some(supervisor_id))) => supervisor_id,
         Ok(Ok(None)) => return,

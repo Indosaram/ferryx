@@ -2389,9 +2389,11 @@ impl DaemonSessionService {
     ) -> Result<crate::remote::machine_protocol::Session, String> {
         let service = Arc::clone(self);
         let target = target.clone();
-        ferryx_foundation::task::spawn_blocking(move || service.validate_machine_target_blocking(&target))
-            .await
-            .map_err(|error| format!("Machine target validation task failed: {error}"))?
+        ferryx_foundation::task::spawn_blocking(move || {
+            service.validate_machine_target_blocking(&target)
+        })
+        .await
+        .map_err(|error| format!("Machine target validation task failed: {error}"))?
     }
 
     fn validate_machine_target_blocking(

@@ -356,9 +356,9 @@ async fn map_projects(
     let mut results = Vec::with_capacity(projects.len());
     for project in projects {
         let path = project.path.clone();
-        let resolved = ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
-            crate::cli::supervisor_goal::local_project_mapping(&path)
-        }))
+        let resolved = ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(
+            move || crate::cli::supervisor_goal::local_project_mapping(&path),
+        ))
         .await
         .unwrap_or_else(|error| Err(("INTERNAL", error.to_string())));
         let (repo_identity, git_common_dir) = match resolved {
@@ -525,12 +525,13 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
             }
         }
     }
-    let resolves = ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
-        ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin())
-            .is_some()
-    }))
-    .await
-    .unwrap_or(true);
+    let resolves =
+        ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
+            ferryx_hub::child_env::resolve_executable(&ferryx_hub::meta::supervisor::mhc_bin())
+                .is_some()
+        }))
+        .await
+        .unwrap_or(true);
     if resolves || TRIED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         record_mhc_models(&pool).await;
         return;

@@ -729,7 +729,9 @@ fn start_driver(
         peer_closed: false,
         failed: false,
     };
-    tasks.spawn(ferryx_foundation::task::boxed(driver.run(Arc::new(discovery))));
+    tasks.spawn(ferryx_foundation::task::boxed(
+        driver.run(Arc::new(discovery)),
+    ));
     opened_rx
 }
 

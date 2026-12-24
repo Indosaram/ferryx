@@ -1460,11 +1460,13 @@ where
     // The hub crate's holder predicate (chat sends, goal settles) follows this client; a
     // rebound client replaces the previous client's gate.
     install_holder_gate(Some(Arc::clone(&gate)));
-    let pairing = ferryx_foundation::task::spawn(follow_holder_pairing(handle_roles, own_machine_id.clone()));
+    let pairing =
+        ferryx_foundation::task::spawn(follow_holder_pairing(handle_roles, own_machine_id.clone()));
     BOOT_TASKS.track(&pairing);
     let archiving = ferryx_foundation::task::spawn(archive_on_first_standby(roles, own_machine_id));
     BOOT_TASKS.track(&archiving);
-    let checks = ferryx_foundation::task::spawn(self_check_on_lease_change(gate_roles, no_holder, settled));
+    let checks =
+        ferryx_foundation::task::spawn(self_check_on_lease_change(gate_roles, no_holder, settled));
     BOOT_TASKS.track(&checks);
     let retries = ferryx_foundation::task::spawn(retry_unsent_lines(
         UNSENT_LINES.subscribe(),

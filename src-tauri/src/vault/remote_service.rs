@@ -55,8 +55,9 @@ impl RemoteVaultService {
         let surface =
             RemoteVaultAgentSurface::start_in(&runtime, Arc::clone(&broker), master).await?;
         let watcher = surface.clone();
-        let revocations =
-            ferryx_foundation::task::spawn(async move { run_master_revocations(broker, poller, watcher).await });
+        let revocations = ferryx_foundation::task::spawn(async move {
+            run_master_revocations(broker, poller, watcher).await
+        });
         Ok(Self {
             surface,
             revocations: Arc::new(revocations),

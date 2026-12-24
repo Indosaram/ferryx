@@ -300,10 +300,11 @@ pub fn run_mcp(args: &[String]) -> i32 {
         // On standby (or when this machine hosts no bot), the hub database is not this
         // machine's to serve: supervisor reads and writes are refused, and the file is never
         // opened (an empty in-memory store backs the agent tools only).
-        let (lease_configured, hosts_default) =
-            ferryx_foundation::task::spawn_blocking(|| (mcp_lease_configured(), mcp_hosts_default()))
-                .await
-                .unwrap_or((true, false));
+        let (lease_configured, hosts_default) = ferryx_foundation::task::spawn_blocking(|| {
+            (mcp_lease_configured(), mcp_hosts_default())
+        })
+        .await
+        .unwrap_or((true, false));
         // The bot whose database this process opens; the daemon must still host it.
         let served = hosted
             .bot()

@@ -73,9 +73,11 @@ pub(super) fn handover_failure_response(context: Option<&str>, message: String) 
 /// keep this process from exiting, so the caller must report it.
 #[cfg(unix)]
 pub(super) async fn wake_handover_accept(path: PathBuf) -> std::io::Result<()> {
-    ferryx_foundation::task::spawn_blocking(move || std::os::unix::net::UnixStream::connect(&path).map(drop))
-        .await
-        .map_err(std::io::Error::other)?
+    ferryx_foundation::task::spawn_blocking(move || {
+        std::os::unix::net::UnixStream::connect(&path).map(drop)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Expiry abort: wakes the parked accept worker and returns the abort reason, extended with the
