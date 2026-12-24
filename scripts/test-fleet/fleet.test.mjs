@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { dispatch, jobList, select, splitCrates, verdict } from "./fleet.mjs";
+import { dispatch, failedTests, jobList, select, splitCrates, verdict } from "./fleet.mjs";
 import { integrationTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
@@ -233,7 +233,7 @@ test("a shard that fails on one machine counts only where it ran again", async (
     const v = verdict(jobs, { sha: SHA, shards: 6, results });
     expect(v.problems).toHaveLength(flaky ? 0 : 1);
     if (!flaky) expect(v.problems[0]).toContain("FAILED t3");
-    expect(v.moves.join("\n")).toContain("t3");
+    expect((flaky ? v.unstable : v.moves).join("\n")).toContain("t3");
   }
 });
 
@@ -270,4 +270,85 @@ test("a split crate is tested with the features src-tauri enables for it", () =>
 test("integration targets come from cargo, with required features and own harnesses", () => {
   const meta = { packages: [{ id: "s", manifest_path: resolve("src-tauri/Cargo.toml"), targets: [{ name: "b", kind: ["test"], "required-features": ["desktop", "qa"] }, { name: "lib", kind: ["lib"] }, { name: "a", kind: ["test"] }] }], resolve: { nodes: [{ id: "s", features: ["desktop"] }] } };
   expect(integrationTargets(meta, { test: [{ name: "a", harness: false }] })).toEqual([{ name: "a", missing: [], harness: false }, { name: "b", missing: ["qa"], harness: true }]);
+});
+
+// A gha lane whose machine keeps answering GitHub and never ends its job unless told to.
+function hung(name, time, step = 10, limits = {}) {
+  let answer;
+  const late = new Promise(resolve => { answer = resolve; });
+  const lane = {
+    cls: "gha", name, silence: 1000, ...limits,
+    run: (batch, alive, signal) => {
+      lane.signal = signal;
+      lane.took = ids(batch);
+      alive(`${name}-box`);
+      queueMicrotask(() => time.advance(step));
+      return late;
+    },
+  };
+  return { lane, answer: () => answer(lane.took.map(id => ({ id, ok: true, machine: `${name}-box`, seconds: 1 }))) };
+}
+
+test("an overdue bundle build is started again, the first to finish counts and the other is cancelled", async () => {
+  for (const winner of ["second", "first"]) {
+    const time = clock(), jobs = select(list(), "lib"), results = [];
+    const limits = { hedge: 10, deadline: 100 };
+    const first = hung("g1", time, 10, limits);
+    let second;
+    const other = {
+      cls: "gha", name: "g2", ...limits,
+      run: async (batch, alive, signal) => {
+        second = signal;
+        alive("g2-box");
+        if (winner === "second") return batch.map(j => ({ id: j.id, ok: true, machine: "g2-box", seconds: 1 }));
+        first.answer();
+        return new Promise(() => {});
+      },
+    };
+    const late = shardLane("gha-shard", "s", undefined, () => first.answer());
+    await dispatch(jobs, [first.lane, other, late], { record: collect(results), timer: time.timer });
+    const build = jobs[0];
+    expect([build.state, build.ok, build.reports, build.machine]).toEqual(["done", true, 1, winner === "second" ? "g2-box" : "g1-box"]);
+    expect([first.lane.signal.aborted, second.aborted]).toEqual(winner === "second" ? [true, false] : [false, true]);
+    const v = verdict(jobs, { sha: SHA, shards: 6, results });
+    expect([v.problems, results.length]).toEqual([[], 6]);
+  }
+});
+
+test("a build lost past its deadline with no second runner leaves the shards to a host", async () => {
+  const time = clock(), jobs = select(list(), "lib"), results = [];
+  const stuck = hung("g1", time, 20, { hedge: 10, deadline: 20 });
+  const dropped = await dispatch(jobs, [stuck.lane, shardLane("host", "h")], { record: collect(results), timer: time.timer });
+  expect(dropped).toEqual(["g1: over its deadline"]);
+  expect(stuck.lane.signal.aborted).toBe(true);
+  expect(verdict(jobs, { sha: SHA, shards: 6, results }).problems).toEqual([]);
+});
+
+test("a command past its deadline moves although its machine still answers, and queueing does not count", async () => {
+  const time = clock(), jobs = select(list(), "fmt,ui");
+  const beat = (alive, working) => {
+    for (let i = 0; i < 4; i++) {
+      time.advance(8);
+      alive("box", working);
+    }
+  };
+  let signal, gone;
+  // Both lanes move the one clock, so the queued one waits for the stuck one to be given up on.
+  const givenUp = new Promise(resolve => { gone = resolve; });
+  const stuck = { cls: "gha", name: "stuck", silence: 10, deadline: 25, run: (batch, alive, s) => { signal = s; s.addEventListener("abort", gone); alive("stuck-box"); beat(alive, true); return new Promise(() => {}); } };
+  const queued = { cls: "gha", name: "queued", silence: 1000, deadline: 25, run: async (batch, alive) => { await givenUp; beat(alive, false); return batch.map(j => ({ id: j.id, ok: true, machine: "queued", seconds: 1 })); } };
+  expect(await dispatch(jobs, [stuck, queued], { timer: time.timer })).toEqual(["stuck: over its deadline"]);
+  expect(signal.aborted).toBe(true);
+  expect(jobs.map(j => [j.state, j.ok, j.machine, j.attempts])).toEqual([["done", true, "queued", 1], ["done", true, "queued", 0]]);
+  expect(verdict(jobs, { sha: SHA, shards: 6, results: [] }).moves.join("\n")).toContain("fmt: lost (over its deadline) on box, then ok on queued");
+});
+
+test("a job that failed once and then passed is listed as unstable, and still passes", async () => {
+  const jobs = select(list(), "fmt");
+  const lane = (name, ok) => ({ cls: "gha", name, run: async batch => batch.map(j => ({ id: j.id, ok, machine: name, seconds: 1, failed: ok ? undefined : ["mod::flaky"] })) });
+  await dispatch(jobs, [lane("g1", false), lane("g2", true)]);
+  const v = verdict(jobs, { sha: SHA, shards: 6, results: [] });
+  expect([v.problems, v.moves]).toEqual([[], []]);
+  expect(v.unstable).toEqual(["UNSTABLE fmt: failed (mod::flaky) on g1, then passed on g2"]);
+  expect(failedTests("test a::b ... ok\ntest a::c ... FAILED\n(fail) suite > name [1.23ms]\n")).toEqual(["a::c", "suite > name"]);
 });
