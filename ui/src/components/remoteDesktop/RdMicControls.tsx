@@ -33,6 +33,7 @@ const WINDOWS_PERMISSION_DENIED_TEXT =
 /** Reasons only the host can clear: the switch does nothing while one of them holds. */
 const BLOCKING: readonly RdMicReason[] = ["peer_unsupported", "not_granted", "not_installed", "needs_update", "host_unsupported"];
 
+const NOT_REACHING_TEXT = "Microphone is on, but the host has not confirmed any audio yet";
 const NOT_READY_TEXT = "The microphone is not ready yet.";
 /** Quietest input the level ring still shows. */
 const LEVEL_FLOOR_DB = -60;
@@ -64,6 +65,7 @@ function describe(state: RdMicState | null): string {
   if (!state) return NOT_READY_TEXT;
   if (state.reason) return reasonText(state, state.reason);
   if (!state.enabled) return "Turn on microphone";
+  if (!state.reachingHost) return NOT_REACHING_TEXT;
   return state.latencyMs === null ? "Microphone is live" : `Microphone is live, ${Math.round(state.latencyMs)} ms`;
 }
 
@@ -87,7 +89,9 @@ export function RdMicButton({ rdSessionId, connected, className, onError, afterC
   // An ended session sends no further state, so its last "on" must not outlive the connection.
   const enabled = connected && (state?.enabled ?? false);
   const failing = !blocked && enabled && state?.reason != null;
-  const live = !blocked && enabled && !failing;
+  const on = !blocked && enabled && !failing;
+  // Live is what the host confirms, not what this side sends.
+  const live = on && (state?.reachingHost ?? false);
   const level = live && state?.levelDb != null ? Math.min(1, Math.max(0, 1 - state.levelDb / LEVEL_FLOOR_DB)) : null;
   const text = connected ? describe(state) : NOT_READY_TEXT;
   // On, off and failing differ by glyph, so none of them relies on colour or a level reading.
@@ -109,6 +113,7 @@ export function RdMicButton({ rdSessionId, connected, className, onError, afterC
         "relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         className,
         blocked && "cursor-default opacity-45",
+        on && !live && "bg-accent text-foreground",
         live && "bg-destructive/15 text-destructive hover:bg-destructive/25 hover:text-destructive",
         failing && "bg-status-warning/15 text-status-warning hover:bg-status-warning/25 hover:text-status-warning",
       )}
@@ -143,14 +148,15 @@ export function RdMicIndicator({ rdSessionId, connected, testId }: { rdSessionId
   const state = useRdMicState(rdSessionId);
   if (!connected || !state?.enabled || (state.reason !== null && BLOCKING.includes(state.reason))) return null;
   const failing = state.reason !== null;
-  const text = failing ? "Microphone is on but not working" : "Microphone is live";
+  const live = !failing && state.reachingHost;
+  const text = failing ? "Microphone is on but not working" : live ? "Microphone is live" : NOT_REACHING_TEXT;
   const Icon = failing ? TriangleAlert : Mic;
   return (
     <span
       data-testid={testId}
       data-mic-look={failing ? "failing" : "on"}
       title={text}
-      className={cn("inline-flex shrink-0 items-center", failing ? "text-status-warning" : "text-destructive")}
+      className={cn("inline-flex shrink-0 items-center", failing ? "text-status-warning" : live ? "text-destructive" : "text-foreground")}
     >
       <Icon className="size-3" aria-hidden="true" />
       <span className="sr-only">{text}</span>

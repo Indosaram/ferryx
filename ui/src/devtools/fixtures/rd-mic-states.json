@@ -4,6 +4,7 @@
     "available": true,
     "reason": null,
     "enabled": false,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -13,6 +14,7 @@
     "available": true,
     "reason": null,
     "enabled": true,
+    "reachingHost": true,
     "levelDb": -18.0,
     "latencyMs": 35.0,
     "stats": null
@@ -22,6 +24,7 @@
     "available": false,
     "reason": "peer_unsupported",
     "enabled": false,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -31,6 +34,7 @@
     "available": false,
     "reason": "not_granted",
     "enabled": false,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -40,6 +44,7 @@
     "available": false,
     "reason": "not_installed",
     "enabled": false,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -49,6 +54,7 @@
     "available": false,
     "reason": "needs_update",
     "enabled": false,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -58,6 +64,7 @@
     "available": false,
     "reason": "host_unsupported",
     "enabled": false,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -67,6 +74,7 @@
     "available": false,
     "reason": "permission_denied",
     "enabled": false,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -76,6 +84,7 @@
     "available": false,
     "reason": "device_error",
     "enabled": true,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -85,6 +94,7 @@
     "available": true,
     "reason": "other_pane_active",
     "enabled": false,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null
@@ -94,6 +104,7 @@
     "available": true,
     "reason": null,
     "enabled": true,
+    "reachingHost": false,
     "levelDb": null,
     "latencyMs": null,
     "stats": null

@@ -1441,6 +1441,10 @@ pub fn read_stdio_frame_sync<R: std::io::Read>(
     Ok(Some((channel, payload.to_vec())))
 }
 
+/// How long a bridge whose sending failed still takes in what the other side sent before it went
+/// away: the reason the host ended the session is the last of it.
+pub(crate) const LAST_MESSAGES_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 async fn run_stdio_bridge_with_rx<W: tokio::io::AsyncWrite + Unpin>(
     tcp_port: u16,
     udp_port: u16,
@@ -1454,35 +1458,52 @@ async fn run_stdio_bridge_with_rx<W: tokio::io::AsyncWrite + Unpin>(
     let udp = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     udp.connect(udp_addr).await?;
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let mut tcp_buf = vec![0_u8; MAX_TCP_CHUNK];
-    let mut udp_buf = vec![0_u8; 64 * 1024];
-    loop {
-        tokio::select! {
-            incoming = in_rx.recv() => match incoming {
-                Some(Ok((StreamChannel::Tcp, payload))) => tcp_write.write_all(&payload).await?,
-                Some(Ok((StreamChannel::Udp, payload))) => {
+    // Each direction is a future of its own: a link that takes no more video must not hold up the
+    // viewer's input, microphone and keepalive.
+    let to_host = async {
+        while let Some(frame) = in_rx.recv().await {
+            match frame? {
+                (StreamChannel::Tcp, payload) => {
+                    if let Err(error) = tcp_write.write_all(&payload).await {
+                        // The host ended the session; its last messages still go out.
+                        tokio::time::sleep(LAST_MESSAGES_WAIT).await;
+                        return Err(error);
+                    }
+                }
+                (StreamChannel::Udp, payload) => {
                     let _ = udp.send(&payload).await;
                 }
-                Some(Err(error)) => return Err(error),
-                None => return Ok(()),
-            },
-            read = tcp_read.read(&mut tcp_buf) => {
-                let n = read?;
-                if n == 0 {
-                    return Ok(());
-                }
-                write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await?;
-            }
-            received = udp.recv(&mut udp_buf) => match received {
-                Ok(n) => {
-                    write_stdio_frame(&mut output, StreamChannel::Udp, &udp_buf[..n]).await?;
-                }
-                // Connected UDP sockets on Windows surface ICMP Port Unreachable as
-                // ConnectionReset; keep the session alive across transient datagram drops.
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                Err(error) => return Err(error),
             }
         }
+        Ok::<(), std::io::Error>(())
+    };
+    let to_viewer = async {
+        let mut tcp_buf = vec![0_u8; MAX_TCP_CHUNK];
+        let mut udp_buf = vec![0_u8; 64 * 1024];
+        loop {
+            tokio::select! {
+                read = tcp_read.read(&mut tcp_buf) => {
+                    let n = read?;
+                    if n == 0 {
+                        return Ok::<(), std::io::Error>(());
+                    }
+                    write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await?;
+                }
+                received = udp.recv(&mut udp_buf) => match received {
+                    Ok(n) => {
+                        write_stdio_frame(&mut output, StreamChannel::Udp, &udp_buf[..n]).await?;
+                    }
+                    // Connected UDP sockets on Windows surface ICMP Port Unreachable as
+                    // ConnectionReset; keep the session alive across transient datagram drops.
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    };
+    tokio::select! {
+        ended = to_host => ended,
+        ended = to_viewer => ended,
     }
 }
 
@@ -3102,6 +3123,56 @@ mod tests {
                 Some((StreamChannel::Udp, b"hello-udp".to_vec()))
             );
             assert_eq!(read_stdio_frame_sync(&mut cursor).expect("eof"), None);
+        }
+
+        /// The viewer's input reaches the host while the link takes no more output, so a slow
+        /// link does not cut the host off from the viewer.
+        #[tokio::test]
+        async fn stdio_bridge_delivers_input_while_its_output_is_blocked() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            tokio::time::timeout(BOUND, async {
+                let host_tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("bind tcp");
+                let host_udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("bind udp");
+                let (mut link_in, bridge_in) = tokio::io::duplex(4096);
+                // Held and never read.
+                let (bridge_out, _link_out) = tokio::io::duplex(4096);
+                let _bridge = tokio::spawn(run_stdio_bridge_io(
+                    host_tcp.local_addr().expect("tcp addr").port(),
+                    host_udp.local_addr().expect("udp addr").port(),
+                    bridge_in,
+                    bridge_out,
+                ));
+                let (server, _) = host_tcp.accept().await.expect("accept bridge tcp");
+                let (mut from_viewer, mut to_viewer) = server.into_split();
+                let sent = Arc::new(AtomicUsize::new(0));
+                let _host = tokio::spawn({
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        while to_viewer.write_all(&[0; 16 * 1024]).await.is_ok() {
+                            sent.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+                // Until the host has long been unable to send anything more.
+                let (mut last, mut unchanged) = (0, 0);
+                while last == 0 || unchanged < 200 {
+                    write_stdio_frame(&mut link_in, StreamChannel::Tcp, b"input")
+                        .await
+                        .expect("viewer input");
+                    let mut input = [0; 5];
+                    from_viewer.read_exact(&mut input).await.expect("host tcp");
+                    assert_eq!(&input, b"input");
+                    let now = sent.load(Ordering::SeqCst);
+                    unchanged = if now == last { unchanged + 1 } else { 0 };
+                    last = now;
+                }
+            })
+            .await
+            .expect("the blocked output held up the viewer's input");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

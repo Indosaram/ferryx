@@ -1070,6 +1070,8 @@ export type RdMicState = {
   available: boolean;
   reason: RdMicReason | null;
   enabled: boolean;
+  /** The host confirms that it receives the audio. */
+  reachingHost: boolean;
   /** Input level in dBFS while capturing. */
   levelDb: number | null;
   latencyMs: number | null;
