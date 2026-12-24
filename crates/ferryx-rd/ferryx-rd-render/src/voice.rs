@@ -186,7 +186,11 @@ impl EchoPathCheck {
         if self.delays.iter().any(|echo| echo.quiet < QUIET_FRAMES) {
             return None;
         }
-        let bound = self.delays.iter().map(|echo| echo.bound).fold(0.0, f32::max);
+        let bound = self
+            .delays
+            .iter()
+            .map(|echo| echo.bound)
+            .fold(0.0, f32::max);
         // Twice the bound, for bands in which the echo is stronger than on the whole.
         Some((2.0 * bound.sqrt()).clamp(MIN_ECHO_PATH_GAIN, WEAK_ECHO_PATH_GAIN))
     }
