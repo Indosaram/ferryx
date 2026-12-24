@@ -2,7 +2,7 @@
 //!
 //! A published route is only a hint: the client still has to complete the Noise IK
 //! handshake against the pinned machine attach key before it sends anything over it.
-//! The list is therefore kept small and honest so it fits a pairing QR code and never
+//! The list is therefore kept small and honest so it never
 //! points a phone at an address the host could not have bound:
 //!
 //! - at most one tailnet origin (Tailscale CGNAT `100.64.0.0/10` or its `fd7a:115c:a1e0::/48` ULA),
@@ -20,7 +20,7 @@ use serde::Serialize;
 use super::local_hostname::{is_valid_label, MDNS_SUFFIX};
 use crate::paired_host::inventory::{PublishedOrigin, PublishedOriginKind};
 
-/// Upper bound on published LAN origins; a third adds QR bytes without a new network.
+/// Upper bound on published LAN origins; a third rarely adds a new network.
 pub const MAX_LAN_HINTS: usize = 2;
 /// Upper bound on published tailnet origins.
 pub const MAX_TAILNET_HINTS: usize = 1;

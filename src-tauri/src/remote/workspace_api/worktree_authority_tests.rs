@@ -158,10 +158,7 @@ async fn followthrough_write_failures_non_head_and_prunable_preview() {
                     .unwrap();
                 let pin = state
                     .auth_manager
-                    .issue_test_grant(
-                        DevicePermission::Control,
-                        DeviceAccessScope::Machine,
-                    )
+                    .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                     .unwrap();
                 let token = state
                     .auth_manager

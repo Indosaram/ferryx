@@ -27,9 +27,9 @@ use crate::remote::{
     attach_router::AxumWebSocketStream,
     auth::{AuthManager, DeviceAccessScope, DevicePermission},
     relay_client::RelayClient,
-    state::RemoteGatewayState,
     relay_server::RELAY_E2E_HEADER,
     session_transport::{establish_session, serve_secure_gateway, SessionTransport},
+    state::RemoteGatewayState,
 };
 
 use super::{
@@ -432,9 +432,7 @@ pub(crate) async fn pair_gateway_at(
 pub(crate) async fn relay_ready(relay: &RelayClient) -> anyhow::Result<()> {
     tokio::time::timeout(
         Duration::from_secs(30),
-        relay
-            .subscribe_lease_capability()
-            .wait_for(Option::is_some),
+        relay.subscribe_lease_capability().wait_for(Option::is_some),
     )
     .await??;
     relay.allocate_opaque_session().await?;

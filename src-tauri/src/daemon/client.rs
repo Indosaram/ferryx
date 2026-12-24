@@ -952,15 +952,18 @@ mod paired_host_compatibility_tests {
             );
         };
         let client = DaemonClient::new_with_socket(socket);
-        let action = client.paired_host_redeem_grant(crate::paired_host::service::RedeemGrantRequest {
-            relay_origin: "https://relay.example".into(),
-            machine_id: "machine".into(),
-            display_label: "host".into(),
-            pairing_token: crate::paired_host::service::Secret("private-grant".into()),
-            machine_attach_public_key: "key".into(),
-            enrollment_epoch: String::new(),
-            account_session_token: crate::paired_host::service::Secret("private-session".into()),
-        });
+        let action =
+            client.paired_host_redeem_grant(crate::paired_host::service::RedeemGrantRequest {
+                relay_origin: "https://relay.example".into(),
+                machine_id: "machine".into(),
+                display_label: "host".into(),
+                pairing_token: crate::paired_host::service::Secret("private-grant".into()),
+                machine_attach_public_key: "key".into(),
+                enrollment_epoch: String::new(),
+                account_session_token: crate::paired_host::service::Secret(
+                    "private-session".into(),
+                ),
+            });
         let (_, result) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
                 .await

@@ -17,7 +17,6 @@ use crate::paired_host::{
     service::PairedHostService,
 };
 use crate::remote::{
-    auth::{DeviceAccessScope, DevicePermission},
     dag_api::DagFrame,
     machine_protocol as m,
 };

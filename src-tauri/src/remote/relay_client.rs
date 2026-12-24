@@ -14,7 +14,7 @@
 //! client reconnects automatically with exponential backoff.
 
 use crate::remote::auth::{
-    canonical_auth_path, sign_control_challenge, AuthManager, DevicePermission, MachineIdentity,
+    canonical_auth_path, sign_control_challenge, AuthManager, MachineIdentity,
 };
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
@@ -23,7 +23,6 @@ use crate::remote::protocol::{
     SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
-use parking_lot::RwLock;
 use rand::Rng;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,6 +30,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 type ControlSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+const REGISTER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on one whole control connect: TCP, TLS, WebSocket upgrade and the signed
 /// challenge exchange. A blackholed primary must give way to `fallback_urls` quickly.
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

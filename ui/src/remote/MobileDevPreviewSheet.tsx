@@ -83,7 +83,7 @@ function errorMessage(code: string): string {
     case "PREVIEW_TARGET_NOT_LOOPBACK":
       return "Preview only reaches 127.0.0.1 on the computer.";
     case "MACHINE_KEY_CHANGED":
-      return "The computer no longer proves the key this phone pinned. Re-pair it before previewing.";
+      return "The computer no longer proves the key this phone pinned. Add it again with your Ferryx account before previewing.";
     case "UNAUTHENTICATED":
       return "The computer does not recognise this phone.";
     case "UNREACHABLE":

@@ -11,7 +11,6 @@ use crate::daemon::{
     server::DaemonServer,
 };
 use crate::paired_host::service::PairedHostService;
-use crate::remote::auth::{DeviceAccessScope, DevicePermission};
 use std::{path::Path, sync::Arc, time::Duration};
 
 const CHECKPOINT: &str =

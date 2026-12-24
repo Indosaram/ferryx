@@ -766,7 +766,6 @@ impl ReferenceRouteFixture {
 
 #[tokio::test]
 async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
-    use crate::paired_host::inventory::HostAttach;
     use crate::paired_host::{
         secure_http::SecureHttpSession, service::PairedHostService,
         test_e2e_relay::pair_running_host,
@@ -802,12 +801,12 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
         public_key: STANDARD.encode(key.verifying_key().to_bytes()),
         private_key: STANDARD.encode(key.to_bytes()),
     };
-    let client = RelayClient::with_identity_and_auth(
+    let client = RelayClient::with_identity(
         format!("ws://{addr}"),
         identity,
         fixture.server.addr.to_string(),
-        (*fixture.state.auth_manager).clone(),
     )
+    .with_auth_manager((*fixture.state.auth_manager).clone())
     .with_enrollment_token("reference-route-enrollment");
     let running = client.clone();
     tasks.spawn(async move { running.run().await });

@@ -3468,7 +3468,7 @@ mod paired_host_native_tests {
         }
     }
     async fn exercise(root: &Path) -> anyhow::Result<()> {
-        use anyhow::{ensure, Context};
+        use anyhow::ensure;
         let data = root.join("data");
         fs::create_dir_all(&data)?;
         let mut daemon =
@@ -11432,7 +11432,6 @@ impl DaemonServer {
                             pairing_window: Some(
                                 self.remote_state.auth_manager.pairing_window_status(),
                             ),
-                            published_origins: self.remote_state.published_origins.read().clone(),
                         },
                     }
                 }
@@ -16636,10 +16635,7 @@ mod live_relay_apply_tests {
             server.0.remote_state.bound_address.read().as_deref(),
             Some(address.to_string().as_str())
         );
-        assert_ne!(
-            *server.0.remote_state.relay_epoch.read(),
-            previous_epoch
-        );
+        assert_ne!(*server.0.remote_state.relay_epoch.read(), previous_epoch);
         let persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(root.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(persisted["relayUrl"], next_url);
@@ -16669,10 +16665,7 @@ mod live_relay_apply_tests {
                 fs::read(root.path().join("config.json")).unwrap(),
                 previous_file
             );
-            assert_eq!(
-                *server.0.remote_state.relay_epoch.read(),
-                previous_epoch
-            );
+            assert_eq!(*server.0.remote_state.relay_epoch.read(), previous_epoch);
             assert!(*server.0.remote_state.is_running.read());
             assert_eq!(
                 server.0.remote_state.bound_address.read().as_deref(),

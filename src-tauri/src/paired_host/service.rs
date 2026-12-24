@@ -57,9 +57,14 @@ mod native_transport_tests {
         let (arrived, mut arrivals) =
             tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<()>>(2);
         let exchange = axum::routing::post(|Json(input): Json<serde_json::Value>| async move {
-            let code = input["code"].as_str().expect("the grant travels as code").to_owned();
+            let code = input["code"]
+                .as_str()
+                .expect("the grant travels as code")
+                .to_owned();
             let machine = if code == "other" { "b" } else { "a" };
-            Json(json!({"token":code,"machineId":machine,"device":{"id":"fixture","name":"fixture","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))
+            Json(
+                json!({"token":code,"machineId":machine,"device":{"id":"fixture","name":"fixture","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}),
+            )
         });
         let gateway = axum::Router::new().route("/api/v1/pair/exchange", exchange).route(
             "/api/v1/capabilities",
@@ -175,12 +180,28 @@ mod native_transport_tests {
     fn a_refused_exchange_maps_to_its_typed_code() {
         use reqwest::StatusCode;
         for (status, body, code) in [
-            (StatusCode::TOO_MANY_REQUESTS, r#"{"code":"pairing_rate_limited"}"#, "RATE_LIMITED"),
-            (StatusCode::SERVICE_UNAVAILABLE, r#"{"message":"Gateway down"}"#, "SERVICE_UNAVAILABLE"),
-            (StatusCode::UNAUTHORIZED, r#"{"message":"expired"}"#, "UNAUTHORIZED"),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"code":"pairing_rate_limited"}"#,
+                "RATE_LIMITED",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"message":"Gateway down"}"#,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"message":"expired"}"#,
+                "UNAUTHORIZED",
+            ),
             (StatusCode::BAD_REQUEST, "", "PAIRED_HOST_INVALID_INPUT"),
         ] {
-            assert_eq!(map_http_error(status, body.as_bytes()).code, code, "{status} {body}");
+            assert_eq!(
+                map_http_error(status, body.as_bytes()).code,
+                code,
+                "{status} {body}"
+            );
         }
     }
 

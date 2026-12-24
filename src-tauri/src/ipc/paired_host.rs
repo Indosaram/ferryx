@@ -3,9 +3,7 @@ use crate::{
     daemon::client::DaemonClient,
     paired_host::{
         inventory::{HostView, MigrationReceipt},
-        service::{
-            InventoryChangeEvent, MigrationRequest, RedeemGrantRequest, Result,
-        },
+        service::{InventoryChangeEvent, MigrationRequest, RedeemGrantRequest, Result},
     },
 };
 use std::sync::Arc;

@@ -7,7 +7,10 @@ use crate::paired_host::{
     service::PairedHostService,
     test_e2e_relay::{pair_running_host, relay_ready},
 };
-use crate::remote::{auth::AuthManager, relay_client::RelayClient};
+use crate::remote::{
+    auth::{AuthManager, DeviceAccessScope},
+    relay_client::RelayClient,
+};
 use anyhow::{ensure, Context};
 
 /// A running gateway's own relay link and device grants.
@@ -47,10 +50,7 @@ impl Fixture {
         });
         Ok(format!("http://{address}"))
     }
-    async fn native(
-        &mut self,
-        root: PathBuf,
-    ) -> anyhow::Result<(DaemonClient, PairedHostService)> {
+    async fn native(&mut self, root: PathBuf) -> anyhow::Result<(DaemonClient, PairedHostService)> {
         let data = root.join("native");
         let server = crate::ipc::run_blocking(move || {
             let mut server =

@@ -173,13 +173,6 @@ pub struct RemoteGatewayStatusResponse {
     pub public_exposure: bool,
     #[serde(default)]
     pub pairing_window: PairingWindowStatus,
-    /// This machine's attach public key (standard base64), which a pairing QR carries so the
-    /// device can bind its end-to-end channel to it; absent when the identity cannot be read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine_attach_pubkey: Option<String>,
-    /// Origins a paired device may dial without the relay, as the gateway publishes them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub route_hints: Vec<crate::paired_host::inventory::PublishedOrigin>,
     /// Direct-path telemetry of the process that runs the direct paths (the daemon, or this
     /// process when it owns the gateway). Empty against a daemon that predates it.
     #[serde(default)]
@@ -241,14 +234,6 @@ pub async fn cmd_remote_status(
     let local_insecure =
         crate::ipc::run_blocking(|| Ok(crate::remote::security_settings::active_insecure_modes()))
             .await?;
-    let machine_attach_pubkey = crate::ipc::run_blocking(|| {
-        crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
-            .map(|identity| identity.public_key)
-            .map_err(IpcError::internal)
-    })
-    .await
-    .inspect_err(|error| tracing::warn!(error = %error.message, "Machine attach key unavailable"))
-    .ok();
 
     match &manager.inner {
         RemoteGatewayManagerInner::Daemon(client) => {
@@ -284,8 +269,6 @@ pub async fn cmd_remote_status(
                 bind_scope,
                 public_exposure,
                 pairing_window: status.pairing_window.unwrap_or_default(),
-                machine_attach_pubkey,
-                route_hints: status.published_origins,
                 direct_path: client.direct_path_status().await.unwrap_or_else(|error| {
                     tracing::debug!(error = %error.message, "direct-path status unavailable");
                     Default::default()
@@ -341,8 +324,6 @@ pub async fn cmd_remote_status(
                     })
                 },
                 insecure_modes: local_insecure,
-                machine_attach_pubkey,
-                route_hints: state.published_origins.read().clone(),
                 direct_path: crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS.snapshot(),
             })
         }

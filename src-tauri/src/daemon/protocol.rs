@@ -758,10 +758,6 @@ pub struct DaemonRemoteStatus {
     /// Live pairing code state; absent from a daemon that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pairing_window: Option<crate::remote::auth::PairingWindowStatus>,
-    /// Origins the gateway's listeners publish for a paired device to dial without the relay;
-    /// empty for a loopback-only or stopped gateway and from a daemon that predates the field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub published_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
 }
 
 /// One action on a lane's goal contract, as the desktop (`cmd_supervisor_goal`), the CLI
@@ -6547,7 +6543,6 @@ mod tests {
                 insecure_modes: Vec::new(),
                 token_configured: false,
                 pairing_window: None,
-                published_origins: Vec::new(),
             },
         };
         let status_json = serde_json::to_string(&remote_status_resp).expect("serialize status");

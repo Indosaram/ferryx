@@ -151,14 +151,18 @@ async fn paired_host_separate_process_restart() {
 async fn restart(root: &Path) -> anyhow::Result<()> {
     use anyhow::{ensure, Context};
     let exchange = axum::routing::post(|| async {
-        axum::Json(serde_json::json!({"token": "process-secret", "machineId": "a", "device": {
+        axum::Json(
+            serde_json::json!({"token": "process-secret", "machineId": "a", "device": {
             "id": "process", "name": "process", "permission": "control", "accessScope": "machine",
-            "createdAt": 1, "lastSeenAt": 1}}))
+            "createdAt": 1, "lastSeenAt": 1}}),
+        )
     });
     let capabilities = axum::routing::get(|| async {
-        axum::Json(serde_json::json!({"apiVersion": 1, "machineId": "a", "daemonEpoch": "1",
+        axum::Json(
+            serde_json::json!({"apiVersion": 1, "machineId": "a", "daemonEpoch": "1",
             "platform": "linux", "accessScope": "machine", "permission": "control", "capabilities": [],
-            "limits": {"directoryEntries": 1000, "terminalSessions": 64}}))
+            "limits": {"directoryEntries": 1000, "terminalSessions": 64}}),
+        )
     });
     let relay = MockE2eRelay::spawn_enrolled(
         "a",

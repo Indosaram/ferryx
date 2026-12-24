@@ -33,13 +33,12 @@ use crate::account::supervisor_lease::{self as lease, LeaseError};
 use crate::remote::auth::{verify_control_challenge, write_private_json};
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, SupervisorBotAck,
-    SupervisorBotCreate, SupervisorBotDelete, SupervisorBotList, SupervisorBotOutcome,
-    SupervisorBotRename, SupervisorBotRequest, SupervisorHolderLookup, SupervisorLeaseAck,
-    SupervisorLeaseAcquire, SupervisorLeaseOutcome, SupervisorLeaseQuery, SupervisorLeaseRelease,
-    SupervisorLeaseRenew, SupervisorLeaseRequest, SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER,
-    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY,
-    SUPERVISOR_LEASE_V2_CAPABILITY,
+    ControlChallenge, SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete,
+    SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
+    SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
+    SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
+    SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY,
+    SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
 };
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{

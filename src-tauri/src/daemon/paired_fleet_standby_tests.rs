@@ -24,7 +24,6 @@ use crate::paired_host::{
     service::PairedHostService,
 };
 use crate::remote::{
-    auth::{DeviceAccessScope, DevicePermission},
     machine_protocol as m,
     state::{RemoteGatewayConfig, RemoteNetworkMode},
 };
