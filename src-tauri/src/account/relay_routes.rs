@@ -78,7 +78,7 @@ pub struct RelayNodeRecord {
     /// The node's token was revoked: its stored hash is empty and it stays `down`.
     pub revoked: bool,
     pub last_heartbeat: u64,
-    /// Set exactly while the node is `draining`.
+    /// Set while the node is `draining`, and kept while it is `down` in between.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain: Option<NodeDrain>,
 }
@@ -688,8 +688,12 @@ pub fn heartbeat(
     let mut node = live_node(conn, node_id)?;
     node.last_heartbeat = node.last_heartbeat.max(now);
     if node.state == NodeState::Down {
-        // It was silent and is back. The machines it lost stay where they went.
-        node.state = NodeState::Active;
+        // It was silent and is back. The machines it lost stay where they went, and an order to
+        // drain it still stands.
+        node.state = match node.drain {
+            Some(_) => NodeState::Draining,
+            None => NodeState::Active,
+        };
     }
     conn.execute(
         "UPDATE relay_nodes SET last_heartbeat = ?1, state = ?2 WHERE node_id = ?3",
@@ -934,8 +938,7 @@ pub fn failover_node(
     validate_remote_node_id(node_id)?;
     let marked = conn
         .execute(
-            "UPDATE relay_nodes SET state = 'down', drain_target = NULL, \
-             drain_started_at = NULL WHERE node_id = ?1",
+            "UPDATE relay_nodes SET state = 'down' WHERE node_id = ?1",
             params![node_id],
         )
         .map_err(sql_error("Failed to mark node down during failover"))?;
@@ -1301,9 +1304,18 @@ mod tests {
         assert_eq!(order.started_at, T0 + 9);
         set_node_state_in(dir.path(), "node-1", NodeState::Active).unwrap();
         assert_eq!(stored().drain, None);
-        drain("node-2", T0).unwrap();
+        let order = drain("node-2", T0).unwrap().drain;
         failover_node_in(dir.path(), "node-1", T0).unwrap();
-        assert_eq!((stored().state, stored().drain), (NodeState::Down, None));
+        assert_eq!(
+            (stored().state, stored().drain),
+            (NodeState::Down, order.clone())
+        );
+        heartbeat_in(dir.path(), "node-1", T0 + 60).unwrap();
+        assert_eq!(
+            (stored().state, stored().drain),
+            (NodeState::Draining, order),
+            "a silence does not cancel the operator's order"
+        );
         drain("node-2", T0).unwrap();
         assert_eq!(revoke_node_in(dir.path(), "node-1").unwrap().drain, None);
         assert_eq!(stored().drain, None);

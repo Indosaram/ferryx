@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::account::relay_routes::{
-    assign_machine, assign_machine_in, get_route, get_route_in, home_node_in, list_routes,
-    HomeNode, MachineRouteRecord, RouteError, CONTROL_NODE_ID,
+    assign_machine, get_route, get_route_in, home_node_in, list_routes, HomeNode,
+    MachineRouteRecord, RouteError, CONTROL_NODE_ID,
 };
 use crate::account::service::HomeRelayProbe;
 use crate::account::store::store_sqlite::lease_transaction;
@@ -89,16 +89,11 @@ impl RouteStore {
 
     /// Puts a machine that is routed to a node back on `node-0` under a new epoch.
     fn return_machine(&self, machine_id: &str) -> Result<Option<MachineRouteRecord>, RouteError> {
-        match get_route_in(&self.data_dir, machine_id)? {
-            Some(route) if route.node_id != CONTROL_NODE_ID => assign_machine_in(
-                &self.data_dir,
-                machine_id,
-                CONTROL_NODE_ID,
-                current_time_secs(),
-            )
-            .map(Some),
-            _ => Ok(None),
+        // Almost every machine is there already, and this look needs no write lock.
+        if !is_on_a_node(get_route_in(&self.data_dir, machine_id)?.as_ref()) {
+            return Ok(None);
         }
+        lease_transaction(&self.data_dir, |tx| return_machine(tx, machine_id))
     }
 
     fn return_every_machine(&self) -> Result<usize, RouteError> {
@@ -176,6 +171,21 @@ impl RouteStore {
     }
 }
 
+fn is_on_a_node(route: Option<&MachineRouteRecord>) -> bool {
+    route.is_some_and(|route| route.node_id != CONTROL_NODE_ID)
+}
+
+/// Reads the route again under the write lock, so that a newer assignment is not undone.
+pub(super) fn return_machine(
+    conn: &rusqlite::Connection,
+    machine_id: &str,
+) -> Result<Option<MachineRouteRecord>, RouteError> {
+    if !is_on_a_node(get_route(conn, machine_id)?.as_ref()) {
+        return Ok(None);
+    }
+    assign_machine(conn, machine_id, CONTROL_NODE_ID, current_time_secs()).map(Some)
+}
+
 /// A route store failure on the directory channel. The channel itself keeps working.
 fn log_route_error(machine_id: &str, error: &RouteError) {
     // An account store without route tables has no routes; that is not a failure.
@@ -191,6 +201,8 @@ pub(super) struct HomeChannel {
     store: RouteStore,
     /// The epoch the daemon has. `None` until it reported its saved route.
     known_epoch: Option<u64>,
+    /// The daemon's saved route while the store failed to say whether it holds.
+    unsettled: Option<HomeRoute>,
     refresh: tokio::time::Interval,
 }
 
@@ -207,6 +219,9 @@ impl HomeChannel {
     /// The announcement for a route that changed since the daemon last heard of one.
     pub(super) async fn changed_route(&mut self) -> Option<HomeRelayFrame> {
         let known_epoch = self.known_epoch?;
+        if let Some(saved) = self.unsettled.take() {
+            return self.settle(Some(saved)).await;
+        }
         let machine_id = self.machine_id.clone();
         let route = self
             .store
@@ -221,6 +236,25 @@ impl HomeChannel {
         Some(HomeRelayFrame::Announce(self.store.announcement(route)))
     }
 
+    /// Compares the daemon's saved route with the stored one. When the store fails, the next
+    /// refresh tries again.
+    async fn settle(&mut self, saved: Option<HomeRoute>) -> Option<HomeRelayFrame> {
+        let (machine_id, compared) = (self.machine_id.clone(), saved.clone());
+        let settled = self
+            .store
+            .blocking(move |store| store.settle(&machine_id, compared.as_ref()))
+            .await;
+        let route = settled.unwrap_or_else(|error| {
+            log_route_error(&self.machine_id, &error);
+            if matches!(error, RouteError::Store(_)) {
+                self.unsettled = saved;
+            }
+            None
+        })?;
+        self.known_epoch = Some(route.route_epoch);
+        Some(HomeRelayFrame::Announce(route))
+    }
+
     /// Handles the daemon's saved route or state; the answer goes back on the channel.
     async fn receive(
         &mut self,
@@ -230,17 +264,7 @@ impl HomeChannel {
         match frame {
             HomeRelayFrame::SavedRoute { route: saved } if self.known_epoch.is_none() => {
                 self.known_epoch = Some(saved.as_ref().map_or(0, |saved| saved.route_epoch));
-                let machine_id = self.machine_id.clone();
-                let settled = self
-                    .store
-                    .blocking(move |store| store.settle(&machine_id, saved.as_ref()))
-                    .await;
-                let route = settled.unwrap_or_else(|error| {
-                    log_route_error(&self.machine_id, &error);
-                    None
-                })?;
-                self.known_epoch = Some(route.route_epoch);
-                Some(HomeRelayFrame::Announce(route))
+                self.settle(saved).await
             }
             HomeRelayFrame::State {
                 route_epoch,
@@ -374,6 +398,7 @@ impl RelayState {
                 generation: channel.generation,
                 store,
                 known_epoch: None,
+                unsettled: None,
                 refresh,
             });
         }

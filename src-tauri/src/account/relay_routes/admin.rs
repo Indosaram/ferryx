@@ -115,7 +115,11 @@ impl AdminState {
                 .count() as u64;
             let served = load.map(|load| load.machines + load.sessions.unwrap_or(0));
             let is_empty = assigned == 0 && served == Some(0);
-            let drain = node.drain.as_ref();
+            // The order outlives a silence, but a node that is down drains nothing.
+            let drain = node
+                .drain
+                .as_ref()
+                .filter(|_| node.state == NodeState::Draining);
             NodeReport {
                 heartbeat_age_secs: (node.last_heartbeat > 0)
                     .then(|| now.saturating_sub(node.last_heartbeat)),
@@ -849,6 +853,11 @@ mod tests {
         for secret in &secrets {
             assert!(!shown.contains(secret), "{secret:?} in {shown}");
         }
+
+        failover_node_in(dir.path(), "node-1", now).unwrap();
+        let metrics = read("metrics").await;
+        let line = "ferryx_relay_node_drain_overdue{node=\"node-1\"} 0";
+        assert!(metrics.lines().any(|l| l == line), "{metrics}");
 
         server.abort();
     }

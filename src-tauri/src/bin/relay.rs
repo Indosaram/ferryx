@@ -372,7 +372,7 @@ fn node_settings(
     Ok(NodeSettings {
         control_origin,
         node_id,
-        token: read_non_empty_token_file(&token_file)?,
+        token: read_token_file("node", &token_file)?,
         audience,
     })
 }
@@ -545,12 +545,13 @@ fn admin_token_path(data_dir: &Path) -> PathBuf {
     data_dir.join(ADMIN_TOKEN_FILENAME)
 }
 
-fn read_non_empty_token_file(path: &Path) -> Result<String, String> {
+/// Reads the `admin` or `node` token, as `kind` says, and refuses an empty one.
+fn read_token_file(kind: &str, path: &Path) -> Result<String, String> {
     let raw = std::fs::read_to_string(path)
-        .map_err(|err| format!("failed to read admin token file {}: {err}", path.display()))?;
+        .map_err(|err| format!("failed to read {kind} token file {}: {err}", path.display()))?;
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
-        return Err(format!("admin token file {} is empty", path.display()));
+        return Err(format!("{kind} token file {} is empty", path.display()));
     }
     Ok(trimmed)
 }
@@ -566,7 +567,7 @@ fn resolve_server_admin_auth(
         return AdminAuth::from_plaintext_token(token);
     }
     if let Some(path) = &config.admin_token_file {
-        return AdminAuth::from_plaintext_token(&read_non_empty_token_file(path)?);
+        return AdminAuth::from_plaintext_token(&read_token_file("admin", path)?);
     }
     let path = admin_token_path(data_dir);
     if !path.exists() {
@@ -578,7 +579,7 @@ fn resolve_server_admin_auth(
             write_new_token_file(&path)?;
         }
     }
-    AdminAuth::from_plaintext_token(&read_non_empty_token_file(&path)?)
+    AdminAuth::from_plaintext_token(&read_token_file("admin", &path)?)
 }
 
 /// The admin API of this process: `route assign` asks the relay's live control channels, and
@@ -622,13 +623,13 @@ fn resolve_cli_admin_token(
         return Ok(token.clone());
     }
     if let Some(path) = &options.admin_token_file {
-        return read_non_empty_token_file(path);
+        return read_token_file("admin", path);
     }
     let loopback = reqwest::Url::parse(&options.control_origin)
         .is_ok_and(|url| url.host_str().is_some_and(is_loopback_host));
     if let Some(path) = data_dir.filter(|_| loopback).map(admin_token_path) {
         if path.exists() {
-            return read_non_empty_token_file(&path);
+            return read_token_file("admin", &path);
         }
     }
     Err(
@@ -1237,7 +1238,7 @@ mod tests {
         assert!(!path.exists(), "a standby writes nothing");
 
         resolve_server_admin_auth(&config, dir.path(), false).unwrap();
-        let token = read_non_empty_token_file(&path).unwrap();
+        let token = read_token_file("admin", &path).unwrap();
         assert_eq!(token.len(), 64);
         #[cfg(unix)]
         {
@@ -1247,7 +1248,7 @@ mod tests {
         }
 
         let auth = resolve_server_admin_auth(&config, dir.path(), false).unwrap();
-        assert_eq!(read_non_empty_token_file(&path).unwrap(), token);
+        assert_eq!(read_token_file("admin", &path).unwrap(), token);
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         assert!(auth.verify(&headers).is_ok());
@@ -1332,6 +1333,15 @@ mod tests {
         assert!(parse_node(&["--machine-token", "shared"], &env).is_err());
         assert!(parse_node(&["--tls-domain", "other.example.com"], &env).is_err());
         assert!(parse_node(&["--tls-domain", "node-1.example.com"], &env).is_ok());
+
+        let token_file = dir.path().join("node-token");
+        std::fs::write(&token_file, " \n").unwrap();
+        let empty = parse_node(&[], &env).err().unwrap();
+        std::fs::remove_file(&token_file).unwrap();
+        let missing = parse_node(&[], &env).err().unwrap();
+        for refusal in [empty, missing] {
+            assert!(refusal.contains("node token file"), "{refusal}");
+        }
     }
 
     #[test]

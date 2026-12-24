@@ -163,9 +163,9 @@ impl Forwards {
     ) -> Vec<(String, SuspensionSignal)> {
         self.sessions
             .lock()
-            .iter()
-            .filter(|(_, session)| machines.contains(&session.machine_id))
-            .map(|(session_id, session)| (session_id.clone(), Arc::clone(&session.suspension)))
+            .values()
+            .filter(|session| machines.contains(&session.machine_id))
+            .map(|session| (session.machine_id.clone(), Arc::clone(&session.suspension)))
             .collect()
     }
 

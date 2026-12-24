@@ -4171,9 +4171,9 @@ impl RelayState {
             .inner
             .pending_sessions
             .lock()
-            .iter()
-            .filter(|(_, entry)| stopped_keys.contains(&entry.owner))
-            .map(|(session_id, entry)| (session_id.clone(), Arc::clone(&entry.suspension)))
+            .values()
+            .filter(|entry| stopped_keys.contains(&entry.owner))
+            .map(|entry| (entry.owner.clone(), Arc::clone(&entry.suspension)))
             .collect();
         suspended_sessions.extend(self.inner.forwards.suspensions_of(&stopped_keys));
         let suspended_controls: Vec<SuspensionSignal> = {
@@ -4186,9 +4186,10 @@ impl RelayState {
 
         // Arm outside every lock: waking a splice task must never run while a relay map is
         // locked.
-        for (session_id, signal) in &suspended_sessions {
+        for (machine_id, signal) in &suspended_sessions {
+            // Not the session id: whoever knows it can use the session.
             tracing::warn!(
-                %session_id,
+                %machine_id,
                 reason,
                 "closing a relay session of a machine that may not go on"
             );
@@ -14427,13 +14428,27 @@ pub(crate) mod tests {
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
 
-        let (mut control, mut client, _data, _notice) = open_live_session(&base, &identity).await;
+        let (mut control, mut client, _data, notice) = open_live_session(&base, &identity).await;
 
         let virtual_now = now + crate::account::billing::entitlement::GRACE_SECS;
+        let log = tmp.path().join("log");
+        let logged = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(Arc::new(std::fs::File::create(&log).unwrap()))
+                .finish(),
+        );
         let sweep = state
             .sweep_suspended_owners(virtual_now)
             .await
             .expect("the sweep must evaluate the store");
+        drop(logged);
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(log.contains(SUSPENSION_REASON), "{log}");
+        assert!(log.contains(machine_id), "{log}");
+        assert!(
+            !log.contains(&notice.session_id),
+            "whoever knows the id can use the session"
+        );
         assert_eq!(
             sweep.stopped_owners, 1,
             "the injected clock is past the grace deadline"
