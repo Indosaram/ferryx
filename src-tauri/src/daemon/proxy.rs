@@ -992,9 +992,11 @@ impl SessionRouter {
     async fn validate_ssh_workspace(&self, session_id: &str) -> Result<(), String> {
         let target = self.workspace_ids.read().get(session_id).cloned();
         if let Some((id, Some(path))) = target {
-            ferryx_foundation::blocking::run_blocking(move || crate::ssh::projects::resolve(&path, &id))
-                .await
-                .map_err(|error| error.to_string())?;
+            ferryx_foundation::blocking::run_blocking(move || {
+                crate::ssh::projects::resolve(&path, &id)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -1052,7 +1054,9 @@ impl SessionRouter {
                 manifest.prune_dead_routes();
             })
             .map_err(|error| {
-                ferryx_foundation::ipc_error::IpcError::internal(format!("Failed to load handover routes: {error}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "Failed to load handover routes: {error}"
+                ))
             })
         })
         .await
@@ -1396,7 +1400,9 @@ impl RemoteSessionBackend for SessionRouter {
                         let service = Arc::clone(&self.terminal_service);
                         let lookup = session_id.clone();
                         let geometry = ferryx_foundation::blocking::run_blocking(move || {
-                            Ok::<_, ferryx_foundation::ipc_error::IpcError>(service.keeper_geometry(&lookup))
+                            Ok::<_, ferryx_foundation::ipc_error::IpcError>(
+                                service.keeper_geometry(&lookup),
+                            )
                         })
                         .await
                         .ok()

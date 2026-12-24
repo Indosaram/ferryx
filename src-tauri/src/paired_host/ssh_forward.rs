@@ -13,9 +13,9 @@ use super::inventory::{
 use super::path_select::{AttachPath, CandidatePath};
 use super::secure_http::{HttpResponse, SecureHttpSession};
 use super::service::{read_capabilities, read_exchange, PairedHostService, Secret, ServiceError};
-use ferryx_foundation::ipc_error::IpcError;
 use crate::ssh::runtime::RemoteExecutor;
 use crate::ssh::SshHost;
+use ferryx_foundation::ipc_error::IpcError;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -932,13 +932,14 @@ where
         return Ok(view);
     }
 
-    let client_key =
-        ferryx_foundation::blocking::run_blocking(|| Ok(super::secure_http::client_attach_public_key()))
-            .await
-            .map_err(|error| {
-                ServiceError::new(error.code.to_string(), error.message).with_details(error.details)
-            })?
-            .map_err(|error| ServiceError::new(error.code, "client attach identity unavailable"))?;
+    let client_key = ferryx_foundation::blocking::run_blocking(|| {
+        Ok(super::secure_http::client_attach_public_key())
+    })
+    .await
+    .map_err(|error| {
+        ServiceError::new(error.code.to_string(), error.message).with_details(error.details)
+    })?
+    .map_err(|error| ServiceError::new(error.code, "client attach identity unavailable"))?;
     let mut input = client_key.into_bytes();
     input.push(b'\n');
     let output = exec(

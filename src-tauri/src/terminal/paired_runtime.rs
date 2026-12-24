@@ -3621,13 +3621,7 @@ mod tests {
             after_sequence: None,
         };
 
-        (
-            relay_origin,
-            service,
-            descriptor,
-            shutdown,
-            server,
-        )
+        (relay_origin, service, descriptor, shutdown, server)
     }
 
     #[tokio::test]

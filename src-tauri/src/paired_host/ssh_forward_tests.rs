@@ -670,7 +670,10 @@ fn ssh_grant_exit_code_alone_names_an_absent_daemon() {
         crate::cli::SSH_GRANT_EXIT_NO_DAEMON
     );
     assert_eq!(ssh_grant_error(failed(1)).code, "SSH_GRANT_FAILED");
-    let transport = IpcError::new(ferryx_foundation::ipc_error::IpcErrorCode::Timeout, "timed out");
+    let transport = IpcError::new(
+        ferryx_foundation::ipc_error::IpcErrorCode::Timeout,
+        "timed out",
+    );
     assert_eq!(ssh_grant_error(transport).code, "SSH_GRANT_FAILED");
 }
 

@@ -1416,7 +1416,8 @@ impl<L: ExchangeLedger> Driver<L> {
                 Ok(answer) => answer,
                 Err(failure)
                     if failure.code == ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED
-                        || failure.code == ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD =>
+                        || failure.code
+                            == ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD =>
                 {
                     tracing::warn!(
                         holder,

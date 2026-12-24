@@ -539,8 +539,9 @@ pub async fn ensure_account_public_key(
         pinned_at: unix_now_secs(),
     };
     ferryx_foundation::blocking::run_blocking(move || {
-        let path = account_key_pin_path(dir.as_deref())
-            .ok_or_else(|| ferryx_foundation::ipc_error::IpcError::internal("cannot resolve remote dir"))?;
+        let path = account_key_pin_path(dir.as_deref()).ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::internal("cannot resolve remote dir")
+        })?;
         crate::remote::auth::write_private_json(&path, &pin)
             .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
     })

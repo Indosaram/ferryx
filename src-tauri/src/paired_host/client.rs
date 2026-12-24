@@ -538,7 +538,8 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
     }
     // The agent-control access refusal's fixed marker (no remote prose): a standby keys its
     // grant repair on it.
-    if code == "FORBIDDEN" && ferryx_agent_control_proto::policy::is_agent_control_refusal(&error.details)
+    if code == "FORBIDDEN"
+        && ferryx_agent_control_proto::policy::is_agent_control_refusal(&error.details)
     {
         details.insert(
             ferryx_agent_control_proto::policy::REFUSAL_DETAIL.into(),
@@ -1090,7 +1091,9 @@ impl Operation {
                     | ferryx_agent_control_proto::AgentControlOp::Answer { session_id, .. }
                     | ferryx_agent_control_proto::AgentControlOp::Stop { session_id, .. }
                     | ferryx_agent_control_proto::AgentControlOp::Wait { session_id, .. }
-                    | ferryx_agent_control_proto::AgentControlOp::Acknowledge { session_id, .. } => {
+                    | ferryx_agent_control_proto::AgentControlOp::Acknowledge {
+                        session_id, ..
+                    } => {
                         if !crate::agent_transcript::is_valid_session_id(session_id) {
                             return Err(ClientError::local("INVALID_REQUEST"));
                         }
@@ -1114,7 +1117,8 @@ impl Operation {
                         }
                         path = "agent-control/spawn";
                         // A host that cannot spawn is never sent one.
-                        r.capability = Some(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
+                        r.capability =
+                            Some(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
                     }
                     ferryx_agent_control_proto::AgentControlOp::Ask(_)
                     | ferryx_agent_control_proto::AgentControlOp::InboxAnswer(_)
@@ -1140,13 +1144,18 @@ impl Operation {
                 // reports causal start receipts; any other host is never sent it. Its budget
                 // covers the host's readiness wait, its submit deadline and the start wait.
                 // An older host without the read store is never sent an acknowledgement.
-                if matches!(op, ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. }) {
+                if matches!(
+                    op,
+                    ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. }
+                ) {
                     r.capability = Some(ferryx_agent_control_proto::required_capability(op, None));
                     r.method = Method::POST;
                 }
                 if let ferryx_agent_control_proto::AgentControlOp::Deliver { observe_ms, .. } = op {
-                    r.capability = Some(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
-                    let observe = ferryx_agent_control_proto::delivery::observe_deadline(*observe_ms);
+                    r.capability =
+                        Some(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
+                    let observe =
+                        ferryx_agent_control_proto::delivery::observe_deadline(*observe_ms);
                     let submit = crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS;
                     r.budget_secs = Some(
                         submit
@@ -1168,7 +1177,9 @@ impl Operation {
                     ..
                 } = op
                 {
-                    if !ferryx_agent_control_proto::events::until_is_known(until) || *timeout_ms == 0 {
+                    if !ferryx_agent_control_proto::events::until_is_known(until)
+                        || *timeout_ms == 0
+                    {
                         return Err(ClientError::local("INVALID_REQUEST"));
                     }
                     r.capability =
@@ -1211,12 +1222,18 @@ impl Operation {
                             | ferryx_agent_control_proto::AgentControlOp::Deliver { .. }
                     ) {
                         r.segments.push("send".into());
-                    } else if matches!(op, ferryx_agent_control_proto::AgentControlOp::Answer { .. }) {
+                    } else if matches!(
+                        op,
+                        ferryx_agent_control_proto::AgentControlOp::Answer { .. }
+                    ) {
                         r.segments.push("answer".into());
-                    } else if matches!(op, ferryx_agent_control_proto::AgentControlOp::Stop { .. }) {
-                        r.segments.push("stop".into());
-                    } else if matches!(op, ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. })
+                    } else if matches!(op, ferryx_agent_control_proto::AgentControlOp::Stop { .. })
                     {
+                        r.segments.push("stop".into());
+                    } else if matches!(
+                        op,
+                        ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. }
+                    ) {
                         r.segments.push("ack".into());
                     }
                 }

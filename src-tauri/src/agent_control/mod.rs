@@ -15,7 +15,14 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use ferryx_agent_control_proto::{
-    AGENT_CONTROL_CAPABILITY, AGENT_CONTROL_REMOTE_CAPABILITY, AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY, AGENT_CONTROL_RECEIPTS_CAPABILITY, AGENT_CONTROL_ACK_CAPABILITY, AGENT_CONTROL_EPISODE_ACK_CAPABILITY, AGENT_CONTROL_SPAWN_CAPABILITY, SPAWN_MAX_DEPTH, SPAWN_MAX_CHILDREN, SPAWN_LIMIT_CODE, AGENT_NOT_INSTALLED_CODE, Lineage, spawn_child_depth, AgentControlOp, AskPayload, AskHold, AskSecretRequest, InboxAnswerPayload, InboxCancelPayload, TriageState, TriagePayload, SendMode, ScheduledSendPayload, ClearUnknownDraftPayload, HostResourcesPayload, TeamMachineOp, required_capability, capability_advertised, AgentTier, AgentControlState, AgentStateSource,
+    capability_advertised, required_capability, spawn_child_depth, AgentControlOp,
+    AgentControlState, AgentStateSource, AgentTier, AskHold, AskPayload, AskSecretRequest,
+    ClearUnknownDraftPayload, HostResourcesPayload, InboxAnswerPayload, InboxCancelPayload,
+    Lineage, ScheduledSendPayload, SendMode, TeamMachineOp, TriagePayload, TriageState,
+    AGENT_CONTROL_ACK_CAPABILITY, AGENT_CONTROL_CAPABILITY, AGENT_CONTROL_EPISODE_ACK_CAPABILITY,
+    AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY, AGENT_CONTROL_RECEIPTS_CAPABILITY,
+    AGENT_CONTROL_REMOTE_CAPABILITY, AGENT_CONTROL_SPAWN_CAPABILITY, AGENT_NOT_INSTALLED_CODE,
+    SPAWN_LIMIT_CODE, SPAWN_MAX_CHILDREN, SPAWN_MAX_DEPTH,
 };
 
 pub mod delivery;

@@ -535,11 +535,12 @@ async fn local_worktree_errors_survive_owner_wire_and_native_adapter() {
     )
     .await;
     let missing = crate::ipc::worktree::worktree_response(missing).unwrap_err();
-    let missing_expected = ferryx_foundation::ipc_error::IpcError::from(WorktreeError::WorktreeIdentityNotFound {
-        workspace_id: "local".into(),
-        ws_id: "local".into(),
-        slug: "missing".into(),
-    });
+    let missing_expected =
+        ferryx_foundation::ipc_error::IpcError::from(WorktreeError::WorktreeIdentityNotFound {
+            workspace_id: "local".into(),
+            ws_id: "local".into(),
+            slug: "missing".into(),
+        });
     let preserved = tokio::task::spawn_blocking(move || path.join("dirty.txt").is_file())
         .await
         .unwrap();

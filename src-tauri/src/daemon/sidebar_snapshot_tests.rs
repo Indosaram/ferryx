@@ -187,7 +187,10 @@ async fn sidebar_sync_rejects_oversize_and_bad_schema_with_structured_errors() {
                 assert!(!message.is_empty());
                 // The desktop parses the code into a typed IpcError, never the message.
                 let parsed = ferryx_foundation::ipc_error::IpcErrorCode::from_code_str(expected);
-                assert_ne!(parsed, ferryx_foundation::ipc_error::IpcErrorCode::InternalError);
+                assert_ne!(
+                    parsed,
+                    ferryx_foundation::ipc_error::IpcErrorCode::InternalError
+                );
             }
             other => panic!("expected a structured refusal for {expected}, got {other:?}"),
         }

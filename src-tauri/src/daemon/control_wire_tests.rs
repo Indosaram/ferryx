@@ -949,10 +949,11 @@ async fn control_close_parked_after_session_removal_defers_exit_until_its_guard_
 #[tokio::test]
 async fn control_hello_and_retirement_marker_carry_the_generation_key() {
     let mut fixture = ControlFixture::new();
-    let key =
-        ferryx_foundation::blocking::run_blocking(|| Ok(crate::daemon::owner_admission::current_generation_key()))
-            .await
-            .unwrap();
+    let key = ferryx_foundation::blocking::run_blocking(|| {
+        Ok(crate::daemon::owner_admission::current_generation_key())
+    })
+    .await
+    .unwrap();
     match fixture.control(ControlRequest::Hello, None).await {
         ControlReply::Hello(hello) => {
             assert_eq!(hello.generation_key.as_deref(), Some(key.as_str()))

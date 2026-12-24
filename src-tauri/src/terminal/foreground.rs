@@ -1914,9 +1914,10 @@ mod tests {
         let mut transition = ProcessTransition::default();
         for _ in 0..2 {
             let session = Arc::clone(&session);
-            let observed = ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&session).unwrap()))
-                .await
-                .unwrap();
+            let observed =
+                ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&session).unwrap()))
+                    .await
+                    .unwrap();
             assert!(
                 matches!(observed, Some(Foreground::Agent { .. })),
                 "{observed:?}"
@@ -1933,9 +1934,11 @@ mod tests {
         session.write_input(b"done\n").unwrap();
         output_until(&mut output, "SHELL_READY>").await;
         let inspect_session = Arc::clone(&session);
-        let observed = ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&inspect_session).unwrap()))
-            .await
-            .unwrap();
+        let observed = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(inspect(&inspect_session).unwrap())
+        })
+        .await
+        .unwrap();
         assert_eq!(observed, Some(Foreground::Shell));
         assert_eq!(
             transition.observe(observed),
@@ -2981,9 +2984,10 @@ mod tests {
             .write_input(format!("/bin/sh '{}'\n", script.display()).as_bytes())
             .unwrap();
         output_until(&mut agent_output, "AGENT_READY>").await;
-        let snapshot = ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
-            .await
-            .unwrap();
+        let snapshot =
+            ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
+                .await
+                .unwrap();
         let classify = |session: &Arc<crate::terminal::PtySession>| {
             inspect_with_snapshot(session, &snapshot).unwrap()
         };
@@ -3045,9 +3049,11 @@ mod tests {
         // which listing is used.
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let snapshot = ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
-                    .await
-                    .unwrap();
+                let snapshot = ferryx_foundation::blocking::run_blocking(|| {
+                    Ok(capture_process_snapshot().unwrap())
+                })
+                .await
+                .unwrap();
                 let execed = snapshot
                     .processes
                     .iter()
@@ -3072,9 +3078,9 @@ mod tests {
         assert_eq!(leader.command(), "sleep 30");
         let observed = {
             let session = Arc::clone(&session);
-            ferryx_foundation::blocking::run_blocking(
-                move || Ok(inspect_with_snapshot(&session, &snapshot).unwrap()),
-            )
+            ferryx_foundation::blocking::run_blocking(move || {
+                Ok(inspect_with_snapshot(&session, &snapshot).unwrap())
+            })
             .await
             .unwrap()
         };

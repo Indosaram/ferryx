@@ -170,7 +170,9 @@ impl DaemonLogging {
     pub(crate) async fn start() -> anyhow::Result<Self> {
         let opened = ferryx_foundation::blocking::run_blocking(|| {
             open_log().map_err(|e| {
-                ferryx_foundation::ipc_error::IpcError::internal(format!("daemon log initialization: {e}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "daemon log initialization: {e}"
+                ))
             })
         })
         .await

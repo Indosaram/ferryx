@@ -2228,7 +2228,11 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         let Some(path) = self.lease_file.clone() else {
             return;
         };
-        match ferryx_foundation::blocking::run_blocking(move || Ok(write_persisted(&path, &snapshot))).await {
+        match ferryx_foundation::blocking::run_blocking(move || {
+            Ok(write_persisted(&path, &snapshot))
+        })
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!("supervisor lease state not saved: {error}"),
             Err(error) => tracing::warn!("supervisor lease state not saved: {}", error.message),

@@ -851,9 +851,9 @@ impl TerminalService {
             let id = id.to_string();
             return Ok(Box::pin(async move {
                 ferryx_foundation::blocking::run_blocking(move || {
-                    keeper
-                        .write_input(&id, &data)
-                        .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+                    keeper.write_input(&id, &data).map_err(|error| {
+                        ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+                    })
                 })
                 .await
                 .map_err(|error| PtyError::Other(error.to_string()))
@@ -1792,9 +1792,9 @@ impl TerminalService {
     ) -> Result<(), PtyError> {
         let id = session_id.to_string();
         ferryx_foundation::blocking::run_blocking(move || {
-            keeper
-                .close_authorized(&id, &*authorize)
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+            keeper.close_authorized(&id, &*authorize).map_err(|error| {
+                ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+            })
         })
         .await
         .map_err(|error| PtyError::Other(error.to_string()))?;

@@ -436,7 +436,8 @@ async fn capability_absence_fails_closed() {
 #[tokio::test]
 async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
     let (root, service, host, task) = fixture(Router::new()).await;
-    let work = || ferryx_agent_control_proto::fence::SupervisorFence::new("user-1", 2).for_bot("work");
+    let work =
+        || ferryx_agent_control_proto::fence::SupervisorFence::new("user-1", 2).for_bot("work");
     let error = MachineClient::new()
         .execute(
             &service,
@@ -507,9 +508,10 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
     assert_eq!(work_route.bots_capability, Some("supervisorBotsV1"));
 
     // Unattached legacy pairing refuses before probing capabilities (E2E-only invariant).
-    let unattached_root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
-        .await
-        .unwrap();
+    let unattached_root =
+        ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+            .await
+            .unwrap();
     let unattached_dir = unattached_root.path().join("data");
     let unattached_host = {
         let data_dir = unattached_dir.clone();
@@ -1163,9 +1165,7 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
         serde_json::to_value(&marked.details).unwrap(),
         json!({"refusal": "agentControl"})
     );
-    assert!(ferryx_agent_control_proto::policy::is_agent_control_refusal(
-        &marked.details
-    ));
+    assert!(ferryx_agent_control_proto::policy::is_agent_control_refusal(&marked.details));
     let plain = project_remote_error(error("FORBIDDEN", json!({})));
     assert!(plain.details.is_empty());
     let other = project_remote_error(error("FORBIDDEN", json!({"refusal": "fixture-secret"})));
@@ -2406,7 +2406,9 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("work-id".into()),
         },
-        fence: Some(ferryx_agent_control_proto::fence::SupervisorFence::new("user-1", 2).for_bot("work")),
+        fence: Some(
+            ferryx_agent_control_proto::fence::SupervisorFence::new("user-1", 2).for_bot("work"),
+        ),
     };
     let route = work.route().expect("work send route");
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
@@ -2752,7 +2754,10 @@ async fn delayed_paired_http_ack_does_not_read_a_newer_episode() {
         ferryx_agent_control_proto::AgentControlState::Working,
         None,
     ));
-    bus.publish(draft(ferryx_agent_control_proto::AgentControlState::Idle, None));
+    bus.publish(draft(
+        ferryx_agent_control_proto::AgentControlState::Idle,
+        None,
+    ));
     let peer_bus = bus.clone();
     let extra = Router::new().route(
         "/api/v1/agent-control/sessions/s-1/ack",

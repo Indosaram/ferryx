@@ -13,11 +13,11 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use ferryx_foundation::ipc_error::IpcError;
 use crate::scoped_contracts::{
     ATTACHMENT_MAX_FILES_PER_TURN, ATTACHMENT_MAX_FILE_BYTES, ATTACHMENT_MAX_TURN_BYTES,
     ATTACHMENT_UNREFERENCED_TTL_MS,
 };
+use ferryx_foundation::ipc_error::IpcError;
 
 pub use ferryx_hub::supervisor_chat::AttachmentRef;
 

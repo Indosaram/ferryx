@@ -936,7 +936,9 @@ impl PushService {
         let service = Arc::clone(self);
         ferryx_foundation::blocking::run_blocking(move || {
             service.vapid_blocking().map_err(|error| {
-                ferryx_foundation::ipc_error::IpcError::internal(format!("VAPID key unavailable: {error}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "VAPID key unavailable: {error}"
+                ))
             })
         })
         .await
@@ -1001,13 +1003,15 @@ impl PushService {
             return cached.clone();
         }
         let service = Arc::clone(self);
-        let probed = match ferryx_foundation::blocking::run_blocking(move || Ok(service.probe_apns())).await {
-            Ok(sender) => sender,
-            Err(error) => {
-                tracing::warn!("APNs probe failed: {}", error.message);
-                None
-            }
-        };
+        let probed =
+            match ferryx_foundation::blocking::run_blocking(move || Ok(service.probe_apns())).await
+            {
+                Ok(sender) => sender,
+                Err(error) => {
+                    tracing::warn!("APNs probe failed: {}", error.message);
+                    None
+                }
+            };
         self.apns.get_or_init(|| probed).clone()
     }
 

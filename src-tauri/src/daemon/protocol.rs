@@ -2868,7 +2868,9 @@ impl DaemonRequest {
     }
 }
 
-pub use ferryx_terminal_types::protocol::{PaneAttachTuple, PanePresentationReceipt, VtQueryOwnership};
+pub use ferryx_terminal_types::protocol::{
+    PaneAttachTuple, PanePresentationReceipt, VtQueryOwnership,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]

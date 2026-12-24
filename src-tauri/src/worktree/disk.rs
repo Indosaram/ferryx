@@ -1,6 +1,6 @@
 //! On-demand apparent-size measurement. Never follows links or publishes partial sizes.
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::worktree::{git, DirtyFile, Worktree, WorktreeManager};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};

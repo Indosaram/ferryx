@@ -26,8 +26,8 @@ pub use super::surface_snapshot::snapshot_for_layout;
 use super::terminal::NativeTerminal;
 use super::thread_ownership::{GpuThread, GpuWorker, LentSlot};
 use crate::daemon::{DaemonAttachment, DaemonStreamMessage};
-use ferryx_terminal_types::session::HistorySegment;
 use ferryx_terminal_types::preferences::cached_terminal_preferences;
+use ferryx_terminal_types::session::HistorySegment;
 
 pub const NATIVE_TERMINAL_TITLE_EVENT: &str = "native_terminal_title";
 pub const NATIVE_TERMINAL_BELL_EVENT: &str = "native_terminal_bell";
@@ -4866,7 +4866,10 @@ impl NativeTerminalSurfaceHostState {
     ///
     /// Holding each session's lock serializes this with that session's history replay, which runs
     /// under the same lock with PTY writes suppressed.
-    pub fn report_color_scheme_to_sessions(&self, appearance: ferryx_terminal_types::preferences::TerminalAppearance) {
+    pub fn report_color_scheme_to_sessions(
+        &self,
+        appearance: ferryx_terminal_types::preferences::TerminalAppearance,
+    ) {
         for (session_id, session) in self.session_handles() {
             let session = session.lock();
             if session.output_stream_ended {

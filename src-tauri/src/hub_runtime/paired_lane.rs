@@ -27,11 +27,11 @@ use serde_json::Value;
 
 use super::lane_launch::{self, LanePane, PaneView};
 use super::DaemonBridge;
-use ferryx_agent_control_proto::AgentControlOp;
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 use crate::paired_host::client::{ClientError, Operation, OperationRequest, OperationResult};
 use crate::paired_host::inventory::{AuthStatus, GrantScope, HostView};
 use crate::remote::machine_protocol as m;
+use ferryx_agent_control_proto::AgentControlOp;
 
 /// Most stdout (and, separately, stderr) a check keeps from a program run on a paired host.
 const STDOUT_MAX_BYTES: usize = 1 << 20;
@@ -480,10 +480,9 @@ impl PairedLaneHost for PairedLanes {
         use ferryx_hub::agent_control::{AGENT_LAUNCH_UNAVAILABLE, LANE_MODEL_UNVERIFIED};
         let host = self.host(host_id).await?;
         let capabilities = self.capabilities(&host).await?;
-        if !capabilities
-            .iter()
-            .any(|capability| capability == ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY)
-        {
+        if !capabilities.iter().any(|capability| {
+            capability == ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY
+        }) {
             return Err(refusal(
                 PAIRED_HOST_CAPABILITY_UNAVAILABLE,
                 format!(

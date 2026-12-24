@@ -99,9 +99,7 @@ impl From<NativeTerminalError> for IpcError {
         let code = match error {
             // A pane whose surface was released races its own in-flight geometry updates during a
             // tab switch. The frontend recognises this code and drops the update silently.
-            NativeTerminalError::SessionDetached(_) => {
-                IpcErrorCode::SessionNotFound
-            }
+            NativeTerminalError::SessionDetached(_) => IpcErrorCode::SessionNotFound,
             NativeTerminalError::GpuAdapterUnavailable(_)
             | NativeTerminalError::GpuDeviceUnavailable(_)
             | NativeTerminalError::GpuSurfaceUnsupported(_) => {

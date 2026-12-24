@@ -140,8 +140,9 @@ impl Machines {
             .unwrap();
         let relay_keys = root.path().join("relay-keys.json");
         let relay_state = ferryx_foundation::blocking::run_blocking(move || {
-            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_keys)
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_keys).map_err(
+                |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
+            )
         })
         .await
         .unwrap();
@@ -164,8 +165,9 @@ impl Machines {
             root.path().join("workspace"),
         );
         let (a, b) = ferryx_foundation::blocking::run_blocking(move || {
-            std::fs::create_dir_all(&workspace)
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
+            std::fs::create_dir_all(&workspace).map_err(|error| {
+                ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+            })?;
             let a =
                 DaemonServer::new_with_paths(Some(a_dir.join("config")), Some(a_dir.join("auth")));
             let mut b =
@@ -452,7 +454,10 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
     let before = machines.link.accepted();
     let since = Instant::now();
     machines.link.cut();
-    machines.report("working", ferryx_agent_control_proto::AgentControlState::Working);
+    machines.report(
+        "working",
+        ferryx_agent_control_proto::AgentControlState::Working,
+    );
     let (session, took) = row_frame(
         &mut desktop,
         &reference,
