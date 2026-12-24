@@ -546,19 +546,21 @@ pub fn composer_from_models(
                 current: None,
                 apply: ReferenceComposerOptionApply::StartOnly,
             });
-            options.push(ReferenceComposerOption {
-                id: CONTROL_EFFORT_ID.to_string(),
-                label: "Effort".to_string(),
-                values: vec![
-                    "low".into(),
-                    "medium".into(),
-                    "high".into(),
-                    "xhigh".into(),
-                    "max".into(),
-                ],
-                current: None,
-                apply: ReferenceComposerOptionApply::StartOnly,
-            });
+            if !options.iter().any(|o| o.id == CONTROL_EFFORT_ID) {
+                options.push(ReferenceComposerOption {
+                    id: CONTROL_EFFORT_ID.to_string(),
+                    label: "Effort".to_string(),
+                    values: vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                        "max".into(),
+                    ],
+                    current: None,
+                    apply: ReferenceComposerOptionApply::StartOnly,
+                });
+            }
         }
         "cline" => {
             options.push(ReferenceComposerOption {
@@ -568,28 +570,32 @@ pub fn composer_from_models(
                 current: None,
                 apply: ReferenceComposerOptionApply::StartOnly,
             });
-            options.push(ReferenceComposerOption {
-                id: CONTROL_EFFORT_ID.to_string(),
-                label: "Thinking".to_string(),
-                values: vec![
-                    "none".into(),
-                    "low".into(),
-                    "medium".into(),
-                    "high".into(),
-                    "xhigh".into(),
-                ],
-                current: None,
-                apply: ReferenceComposerOptionApply::StartOnly,
-            });
+            if !options.iter().any(|o| o.id == CONTROL_EFFORT_ID) {
+                options.push(ReferenceComposerOption {
+                    id: CONTROL_EFFORT_ID.to_string(),
+                    label: "Thinking".to_string(),
+                    values: vec![
+                        "none".into(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                    ],
+                    current: None,
+                    apply: ReferenceComposerOptionApply::StartOnly,
+                });
+            }
         }
         "kimi" => {
-            options.push(ReferenceComposerOption {
-                id: CONTROL_EFFORT_ID.to_string(),
-                label: "Thinking".to_string(),
-                values: vec!["off".into(), "on".into()],
-                current: None,
-                apply: ReferenceComposerOptionApply::Command,
-            });
+            if !options.iter().any(|o| o.id == CONTROL_EFFORT_ID) {
+                options.push(ReferenceComposerOption {
+                    id: CONTROL_EFFORT_ID.to_string(),
+                    label: "Thinking".to_string(),
+                    values: vec!["off".into(), "on".into()],
+                    current: None,
+                    apply: ReferenceComposerOptionApply::Command,
+                });
+            }
         }
         _ => {}
     }

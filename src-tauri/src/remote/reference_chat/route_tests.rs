@@ -6625,7 +6625,7 @@ async fn reference_chat_prompt_resolve_route_dismisses_ambiguous_prompt() {
     let parsed: serde_json::Value = serde_json::from_str(&body).expect("resolve json");
     assert_eq!(parsed, serde_json::json!({ "ok": true }));
 
-    // A second resolve against the already-dismissed prompt returns 409 REQUEST_CONFLICT.
+    // Repeating the dismiss against the same screenRevision is idempotent (200 ok).
     let (status, body) = fixture
         .server
         .request(
@@ -6637,6 +6637,24 @@ async fn reference_chat_prompt_resolve_route_dismisses_ambiguous_prompt() {
                 serde_json::json!({
                     "promptId": prompt_id,
                     "screenRevision": screen_revision,
+                }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // A resolve with a mismatched screenRevision returns 409 REQUEST_CONFLICT.
+    let (status, body) = fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route("prompt/resolve"),
+            Some(&fixture.control),
+            Some(&fixture.mutation(
+                &uuid::Uuid::new_v4().to_string(),
+                serde_json::json!({
+                    "promptId": prompt_id,
+                    "screenRevision": "rev-stale",
                 }),
             )),
         )

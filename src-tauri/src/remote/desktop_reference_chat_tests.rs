@@ -296,7 +296,7 @@ async fn desktop_v2_kinds_route_workspace_files_image_payload_control_and_resolv
         control_reply.body
     );
     assert_eq!(control_reply.body["ok"], true);
-    assert_eq!(control_reply.body["data"]["status"], "rejected");
+    assert_eq!(control_reply.body["data"]["outcome"], "rejected");
 
     let mut resolve = request(&state, DesktopReferenceChatKind::ResolvePrompt, &session);
     resolve.params = serde_json::json!({ "promptId": "missing-id", "screenRevision": "rev-1" });
