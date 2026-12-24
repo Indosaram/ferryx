@@ -153,7 +153,7 @@ function e2b() {
   };
 }
 
-function daytona(keyName) {
+export function daytona(keyName) {
   const base = "https://app.daytona.io/api";
   const headers = () => ({ authorization: `Bearer ${env(keyName)}` });
   const toolbox = new Map();
@@ -180,7 +180,13 @@ function daytona(keyName) {
       return { code: r.exitCode, out: r.result ?? "" };
     },
     upload: (id, path, content) => send("POST", `${toolbox.get(id)}/${id}/files/upload?path=${encodeURIComponent(path)}`, headers(), content, path),
-    destroy: id => api("DELETE", `${base}/sandbox/${id}`, headers(), undefined, { ok: [404, 409] }),
+    // A box still being created answers 409 and is not deleted.
+    destroy: id => api("DELETE", `${base}/sandbox/${id}`, headers(), undefined, { ok: [404] }),
+    // The list lags behind a new box, so absence from it alone does not prove a delete.
+    async gone(id) {
+      const s = await api("GET", `${base}/sandbox/${id}`, headers(), undefined, { ok: [404] });
+      return s.statusCode === 404 || s.state === "destroyed";
+    },
     async list() {
       const r = await api("GET", `${base}/sandbox?limit=100`, headers());
       return (r.items ?? r).filter(s => s.state !== "destroyed").map(s => ({ id: s.id, name: s.name, state: s.state }));
@@ -343,7 +349,7 @@ export const r2 = () => new Bun.S3Client({
 });
 
 const DAY_MS = 24 * 3600_000;
-export const TIMING = { pollMs: 10_000, probeMs: 45_000, everyMs: 3000, confirmMs: 120_000, lateMs: 60_000, attempts: 3 };
+export const TIMING = { pollMs: 10_000, probeMs: 45_000, everyMs: 3000, confirmMs: 120_000, deleteMs: 300_000, lateMs: 60_000, attempts: 3 };
 
 export async function stage(store, key, path, signal = new AbortController().signal) {
   const size = Bun.file(path).size;
@@ -402,6 +408,23 @@ async function attempt(times, everyMs, action) {
   }
 }
 
+// A box still being created can refuse its delete for a while, so this keeps asking until the
+// deadline, and at least `attempts` times.
+async function destroy(provider, p, id, t) {
+  const deadline = Date.now() + t.deleteMs;
+  const gone = async () => !(await p.list()).some(b => b.id === id) && (!p.gone || (await p.gone(id)));
+  for (let i = 1; ; i++) {
+    try {
+      await p.destroy(id);
+      await until(`${provider} to drop ${id}`, t.confirmMs, gone, t.everyMs);
+      return;
+    } catch (e) {
+      if (i >= t.attempts && Date.now() >= deadline) throw e;
+      await Bun.sleep(t.everyMs);
+    }
+  }
+}
+
 // Deletes what was registered under one name. A create that failed may still have made the box,
 // now or a little later, so the provider's list is watched for that name; no other name is touched.
 async function reap({ provider, p, name, settled, box }, t, leaks) {
@@ -423,10 +446,7 @@ async function reap({ provider, p, name, settled, box }, t, leaks) {
     for (const id of new Set([...(box.id ? [box.id] : []), ...listed])) {
       if (failed.has(id)) continue;
       try {
-        await attempt(t.attempts, t.everyMs, async () => {
-          await p.destroy(id);
-          await until(`${provider} to drop ${id}`, t.confirmMs, async () => !(await p.list()).some(b => b.id === id), t.everyMs);
-        });
+        await destroy(provider, p, id, t);
         console.log(`sandbox: ${provider} ${id} ${p.reused ? "cleaned and stopped" : "deleted"}, gone from the provider's list`);
       } catch (e) {
         failed.add(id);
