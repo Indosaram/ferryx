@@ -9,12 +9,7 @@ pub use ferryx_daemon_client::terminal::manual_ssh::ManualSshProcess;
 pub use ferryx_terminal::foreground::parse_procargs2;
 #[cfg(target_os = "macos")]
 use ferryx_terminal::foreground::procargs;
-
-pub const CODE_AMBIGUOUS: &str = "MANUAL_SSH_AMBIGUOUS";
-pub const CODE_UNSUPPORTED: &str = "MANUAL_SSH_UNSUPPORTED";
-pub const CODE_CHANGED: &str = "MANUAL_SSH_CHANGED";
-/// Inspection itself failed (syscall/snapshot error); distinct from an old daemon's uncoded error.
-pub const CODE_IO: &str = "MANUAL_SSH_IO";
+pub use ferryx_daemon_client::terminal::manual_ssh::{CODE_AMBIGUOUS, CODE_UNSUPPORTED, CODE_CHANGED, CODE_IO};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectError {

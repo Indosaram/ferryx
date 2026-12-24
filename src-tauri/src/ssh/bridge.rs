@@ -27,6 +27,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+pub(crate) use ferryx_daemon_client::ssh::bridge::DEFAULT_RPC_TIMEOUT;
 #[cfg(not(unix))]
 pub type RawFd = i32;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -34,7 +35,6 @@ use tokio::sync::Mutex;
 
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const PROTOCOL_VERSION: u32 = 1;
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval at which an otherwise idle control connection sends a no-op request.
 ///
 /// The remote `bridge --stdio` exits after 180 s without a request, which is what reaps bridges

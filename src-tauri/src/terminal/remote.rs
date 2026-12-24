@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+pub(crate) use ferryx_daemon_client::terminal::remote::INPUT_QUEUE_TIMEOUT;
 
 type Rpc<'a, T> = Pin<Box<dyn Future<Output = Result<T, BridgeError>> + Send + 'a>>;
 pub type RemoteOperation = Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send>>;
@@ -288,8 +289,6 @@ pub(crate) struct Session {
 }
 const MAX_PENDING_OPERATIONS: usize = 17;
 const MAX_PENDING_BYTES: usize = 256 * 1024;
-pub(crate) const INPUT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
-
 struct QueuePermits {
     allocated_entries: usize,
     allocated_bytes: usize,

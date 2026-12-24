@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot};
+pub(crate) use ferryx_daemon_client::daemon::handover::HANDOVER_BUSY;
 
 #[cfg(any(not(unix), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,18 +71,6 @@ pub(crate) fn upgrade_action(
         UpgradeAction::Refuse { live_sessions }
     }
 }
-
-/// Stable prefix of every refusal produced by the spawn/handover gate: the token
-/// `retain_spawn_owner` returns to a spawn that arrives while a handover is prepared, and
-/// the token `prepare_handover`, `commit_handover_v4` and `commit_handover_v5` return
-/// while a spawn is in flight.
-///
-/// The token is the caller's retry signal, so it is part of the contract: the gate reopens
-/// as soon as the last in-flight spawn's `SpawnOwnerGuard` drops, and a caller that
-/// receives the refusal must retry rather than read it as a structural handover failure.
-/// Every refusal also names the guard identity (the handover status, or the in-flight
-/// spawn count), so a blocked handover is observable instead of a bare token.
-pub(crate) const HANDOVER_BUSY: &str = "HANDOVER_BUSY";
 
 /// Answer of a committed predecessor to a request for a local session it transferred to its
 /// successor (todo 8): the successor is that session's only owner.

@@ -99,3 +99,7 @@ impl<'de> Deserialize<'de> for RemoteCursor {
         deserializer.deserialize_any(CursorVisitor)
     }
 }
+
+use std::time::Duration;
+
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);

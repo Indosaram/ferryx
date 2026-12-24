@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, Response};
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+pub(crate) use ferryx_daemon_client::ipc::terminal::remote_control_result;
 
 pub const TERMINAL_LIFECYCLE_EVENT: &str = "terminal_lifecycle";
 
@@ -6402,22 +6403,6 @@ pub async fn cmd_terminal_remote_resize(
     daemon_client
         .resize_terminal_at_generation(&session_id, Some(generation), cols, rows)
         .await
-}
-
-pub(crate) fn remote_control_result(
-    reply: crate::daemon::protocol::DaemonResponse,
-) -> Result<(), IpcError> {
-    use crate::daemon::protocol::DaemonResponse;
-    match reply {
-        DaemonResponse::WriteOk | DaemonResponse::ResizeOk => Ok(()),
-        DaemonResponse::RemoteSessionError { failure } => {
-            Err(IpcError::internal(failure.to_string()).with_details(
-                serde_json::to_value(failure).map_err(|e| IpcError::internal(e.to_string()))?,
-            ))
-        }
-        DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
-        _ => Err(IpcError::internal("Unexpected remote control response")),
-    }
 }
 
 #[cfg(feature = "desktop")]

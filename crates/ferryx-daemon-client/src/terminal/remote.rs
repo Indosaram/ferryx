@@ -73,3 +73,5 @@ pub struct TransportQaOwnerEvent {
     pub target: TargetRef,
     pub generation: Option<u64>,
 }
+
+pub const INPUT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);

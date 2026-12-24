@@ -15,6 +15,8 @@ use ferryx_daemon_client::paired_host::client::{Result, Route};
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use std::time::Duration;
+pub use ferryx_daemon_client::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT;
+pub(crate) use ferryx_daemon_client::paired_host::client::BROWSER_MAX_FRAME_BYTES;
 
 /// Rewrites host workspace ids into desktop ids. Rows are bounded by the host's caps.
 #[allow(clippy::result_large_err)]
@@ -772,9 +774,6 @@ pub struct PairedDagStream {
     pub socket: super::secure_http::PairedSocket,
     pub lease: CredentialLease,
 }
-
-/// Largest browser message, the gateway's own limit: one encoded frame plus its metadata.
-pub(crate) const BROWSER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Ticket target of the machine event socket.
 pub const MACHINE_EVENTS_SOCKET_TARGET: &str = "/api/v1/events";
@@ -3019,10 +3018,6 @@ pub async fn host_secure_request_with(
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
     }
 }
-
-/// Budget for one vault sync exchange. A snapshot of a full vault is up to
-/// `MAX_SYNC_ITEMS` records across several batches, so this is wider than the supervisor budget.
-pub const VAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
 mod browser_command_refusal_tests {

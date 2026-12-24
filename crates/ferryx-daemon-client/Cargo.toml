@@ -37,6 +37,9 @@ thiserror = "2.0"
 tokio = { version = "1.53", features = ["full"] }
 uuid = { version = "1.26", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3.17"
 
