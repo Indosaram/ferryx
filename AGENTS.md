@@ -14,7 +14,7 @@ ferryx/
 ├── src-tauri/          # Rust backend: headless PTY daemon, Tauri IPC, Axum remote server
 │   ├── src/daemon/    # UDS protocol v6 daemon; macOS launchd agent owns its lifetime
 │   ├── src/ipc/       # Tauri command handlers, run_blocking, 20-byte binary stream framing
-│   ├── src/remote/    # Axum gateway, PIN auth, active desktop session lock
+│   ├── src/remote/    # Axum gateway, device tokens, active desktop session lock
 │   ├── src/terminal/  # PTY readers, output hub (RawLog ring + RetainedHistory + screen mirror), Ghostty config
 │   ├── src/native_terminal/ # libghostty-vt FFI and WGPU child view rendering engine
 │   ├── src/worktree/  # Git worktree isolation in .ferryx-worktrees/ with root jail (naming.rs)
@@ -30,7 +30,7 @@ ferryx/
 |------|----------|-------|
 | Headless PTY Daemon & Sockets | `src-tauri/src/daemon/` | UDS v6 server at `/tmp/ferryx-{uid}/daemon.sock`, flock sync |
 | Binary IPC & Command Layer | `src-tauri/src/ipc/` | Typed Tauri commands, 20-byte stream headers, `run_blocking` |
-| Remote Gateway & Auth | `src-tauri/src/remote/` | Axum server, 6-digit PIN pairing, active desktop session lock |
+| Remote Gateway & Auth | `src-tauri/src/remote/` | Axum server, account and SSH machine grants, 6-digit code only for a browser on this machine's own gateway, active desktop session lock |
 | Cloud Host Sandboxes | `src-tauri/src/cloud_host/` | 6 provider adapters, pinned omo bootstrap, catalog/reaper, relay slots, `ferryx-cli cloud` |
 | Terminal Output Hub & PTY | `src-tauri/src/terminal/` | `portable-pty`, per-session heap `RawLog` recovery ring (512 KiB, `ReplayGap`), `RetainedHistory`, one `ScreenMirror` |
 | PTY Keeper (retired) | `crates/ferryx-ptykeeper/`, `src-tauri/src/daemon/keeper_*.rs` | No longer shipped or installed. Kept only for `daemon::keeper_adopt`, which moves the PTYs a still-running keeper owns into the daemon over SCM_RIGHTS at startup, and for the `RawLog` record format |

@@ -40,10 +40,12 @@ Token lifetime:
   `x-ferryx-rotated-token` response header. The presented token keeps working until its own
   expiry, so a client that misses the header loses nothing.
 
-### Pairing (PIN and QR)
+### Pairing exchange
 
-1. The owner opens pairing on the desktop, which shows a 6-digit PIN. A PIN is valid for
-   60 seconds (a machine-scope pairing code for 10 minutes).
+1. The client holds a machine grant, issued by the account (redeemed inside the encrypted attach
+   tunnel) or by `ferryx-cli remote ssh-grant` over SSH. A browser on the machine's own network
+   uses the 6-digit code from Settings > Remote Access instead; it is valid for 60 seconds and
+   gives `mirror` scope. The relay does not serve this route.
 2. The client calls `POST /api/v1/pair/exchange` with
    `{ "code", "deviceName", "installationId"?, "attachPublicKey"? }`.
 3. On success the answer is `{ "token", "device", "machineId", "displayName" }` with
@@ -53,11 +55,6 @@ Failures: `400 INVALID_PIN` and `401 PIN_EXPIRED`, both as
 `{ "code", "message", "details": { "remainingAttempts" } }`. Each source may fail 5 times
 and all sources together 50 times while the budget window is open; after that the exchange
 answers `429` with code `PAIRING_RATE_LIMITED`.
-
-The endpoint hints a host publishes for a pairing client (relay URL, pinned machine attach
-public key, at most one tailnet, one `.local` and two LAN origins) are kept small enough to
-fit a pairing QR code. A direct route is only a hint: the client must still complete the
-attach handshake against the pinned attach key.
 
 ### Socket tickets (WebSockets)
 
@@ -206,7 +203,7 @@ Machine routes answer the error envelope with `Cache-Control: no-store`:
 |-------|-------|
 | Most JSON request bodies | 64 KiB |
 | Socket ticket | single-use, 30 s, 256 pending |
-| Pairing PIN | 6 digits, 60 s; 5 failures per source, 50 overall |
+| Local browser code | 6 digits, 60 s; 5 failures per source, 50 overall |
 | Web-login ticket / session | 60 s / 1 h idle, 12 h absolute |
 | Terminal grid geometry | 512 columns x 256 rows |
 | Terminal frame | 1 MiB, metadata 16 KiB |

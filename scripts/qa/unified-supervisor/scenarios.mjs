@@ -19,6 +19,7 @@ import { awaitGone, HarnessError, isInside, POSIX, probeProcess, waitForPath } f
 import { awaitEngine, prepareEngineEnv, startProviderStub } from './mhc.mjs';
 import { runSlackLeg, runStuckThreadLeg } from './slack.mjs';
 import { runHold } from './hold.mjs';
+import { accountRelayEnv, addAccountMachine, enrollMachine, machineGrantRequest, runAccountLogin } from '../fixtures/machine-pairing.mjs';
 import { LANE_OVERSIGHT_REQUIRED_ASSERTIONS, runLaneOversight } from './lane-oversight.mjs';
 import { MEMORY_REQUIRED_ASSERTIONS, USAGE_REQUIRED_ASSERTIONS } from './memory-usage.mjs';
 import { LEGACY_REQUIRED_ASSERTIONS } from './legacy.mjs';
@@ -859,6 +860,7 @@ async function runRemoteDelivery(ctx) {
 
   const relayPort = await freeLoopbackPort();
   const relayUrl = `http://127.0.0.1:${relayPort}`;
+  const accountDataDir = join(data, 'relay-account');
   const machineToken = `qa-${ctx.runId}-${relayPort}`;
   const trackerPort = await freeLoopbackPort();
   const isolated = (root) => ({
@@ -866,7 +868,7 @@ async function runRemoteDelivery(ctx) {
     FERRYX_HUB_DB: join(root, 'hub', 'hub.sqlite'),
   });
   for (const dir of [join(target, 'home'), join(target, 'tmp'), join(target, 'runtime')]) mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const relayEnv = ctx.productEnv({ FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: machineToken, FERRYX_ACCOUNT_DATA_DIR: join(data, 'relay-account'), RUST_LOG: 'info' });
+  const relayEnv = ctx.productEnv({ FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: machineToken, ...accountRelayEnv(relayUrl, accountDataDir), RUST_LOG: 'info' });
   const targetEnv = ctx.productEnv({
     ...isolated(target), FERRYX_HUB: 'off', SHELL: shell, FERRYX_ALLOW_INSECURE_RELAY: '1', FERRYX_MACHINE_TOKEN: machineToken,
     FERRYX_RELAY_URL: relayUrl, FERRYX_SUPERVISOR_TURN_START_MS: String(TURN_START_MS),
@@ -897,19 +899,19 @@ async function runRemoteDelivery(ctx) {
   await targetReady;
   transcript(`target daemon pid=${targetDaemon.pid} socket=${targetSocket}`);
   const control = await daemonCall(ctx, targetSocket, 'target-agent-control-on', { type: 'agentControlSettingsSet', enabled: true, excludedDeviceIds: [] });
+  const enroll = (env, cwd) => enrollMachine({ accountDataDir, login: () => runAccountLogin({ cli: config.ferryxCli, env, cwd, email: 'qa-owner@example.invalid', origin: relayUrl }) });
+  await enroll(targetEnv, target);
   const configured = await daemonCall(ctx, targetSocket, 'target-relay-mode', { type: 'remoteConfigure', config: { mode: 'relay', port: GATEWAY_PORT, allowControl: true, relayUrl } });
   await relayConnected(1, 'target relay control channel');
-  const code = await daemonCall(ctx, targetSocket, 'target-pairing-code', { type: 'remoteCreateMachinePairingCode' });
-  ctx.assert('target-ready-for-pairing', control?.type === 'agentControlSettingsOk' && configured?.type === 'remoteConfigureOk'
-    && code?.type === 'remotePairingCodeOk' && typeof code.code === 'string', { control, configured, code: code && { type: code.type, machineId: code.machineId, relayUrl: code.relayUrl } });
-  if (code?.type !== 'remotePairingCodeOk') throw new HarnessError('PAIRING_FAILED', 'the target daemon issued no machine pairing code');
+  const { machineId } = JSON.parse(readFileSync(join(targetEnv.FERRYX_DATA_DIR, 'remote', 'identity.json'), 'utf8'));
+  ctx.assert('target-ready-for-pairing', control?.type === 'agentControlSettingsOk' && configured?.type === 'remoteConfigureOk' && typeof machineId === 'string', { control, configured, machineId });
 
-  // 2. The hub daemon pairs with the target through the relay.
+  // 2. The hub daemon signs in to the same account and adds the target through the relay.
   await ctx.startDaemon({ env: hubEnv, deadlineMs: 60_000 });
-  const paired = await daemonCall(ctx, hubSocket, 'hub-pair-target', { type: 'pairedHostPair', request: { relayOrigin: relayUrl, pin: code.code, displayLabel: 'qa-target' } }, 60_000);
-  const hostId = paired?.host?.hostId ?? null;
-  ctx.assert('hub-paired-with-target', paired?.type === 'pairedHostPairOk' && typeof hostId === 'string' && paired.host.grantScope === 'machine',
-    { paired: paired && { type: paired.type, host: paired.host ?? null, error: paired.error ?? paired.message ?? null } });
+  await enroll(hubEnv, data);
+  const paired = await addAccountMachine((request) => daemonCall(ctx, hubSocket, 'hub-add-target', request, 60_000), machineId);
+  const hostId = paired.hostId;
+  ctx.assert('hub-paired-with-target', typeof hostId === 'string' && paired.grantScope === 'machine', { paired });
   if (!hostId) throw new HarnessError('PAIRING_FAILED', 'the hub daemon did not pair with the target');
   transcript(`paired hostId=${hostId}`);
   // The route the hub uses for that host: the relay must carry the traffic, so restarting
@@ -1242,14 +1244,15 @@ async function runAuthority(ctx) {
     return entry;
   };
   const pair = async (label, request) => {
-    const code = await exchange(`${label}-code`, request);
-    if (code?.type !== 'remotePairingCodeOk') throw new HarnessError('PAIRING_FAILED', `${label}: ${JSON.stringify(code)}`);
-    const exchanged = await http(`${label}-pair`, 'POST', '/api/v1/pair/exchange', { body: { code: code.code, deviceName: `qa-${label}`, installationId: `qa-${label}-${ctx.runId}` } });
+    const issued = await exchange(`${label}-code`, request);
+    const code = issued?.grant?.pairingToken ?? issued?.code;
+    if (!code) throw new HarnessError('PAIRING_FAILED', `${label}: ${JSON.stringify(issued)}`);
+    const exchanged = await http(`${label}-pair`, 'POST', '/api/v1/pair/exchange', { body: { code, deviceName: `qa-${label}`, installationId: `qa-${label}-${ctx.runId}` } });
     if (exchanged.status !== 200 || !exchanged.body?.token) throw new HarnessError('PAIRING_FAILED', `${label}: HTTP ${exchanged.status}`);
     return { token: exchanged.body.token, id: exchanged.body.device?.id };
   };
-  const owner = await pair('owner-device', { type: 'remoteCreateMachinePairingCode' });
-  const excluded = await pair('excluded-device', { type: 'remoteCreateMachinePairingCode' });
+  const owner = await pair('owner-device', machineGrantRequest());
+  const excluded = await pair('excluded-device', machineGrantRequest());
   const mirror = await pair('mirror-device', { type: 'remoteCreatePairingCode', permission: 'control' });
   const policy = await exchange('agent-control-policy', { type: 'agentControlSettingsSet', enabled: true, excludedDeviceIds: [excluded.id] });
   ctx.assert('agent-control-policy-set', policy?.type === 'agentControlSettingsOk', policy);

@@ -3,9 +3,7 @@
 > **Current setup (2026-09-28):** Prefer the standalone `ferryx-cli` installer below and
 > `ferryx-cli account login --email you@example.com --origin https://your-account-service.example`
 > for headless machine enrollment. Run `ferryx-cli --daemon` under a service manager or in
-> a dedicated terminal. The legacy `ferryx pair generate` / `ferryx remote pair generate`
-> instructions in sections 6-7 are historical and now return `ACCOUNT_LOGIN_REQUIRED`;
-> they cannot issue new PINs. The older GUI binary dependency discussion below applies
+> a dedicated terminal. The older GUI binary dependency discussion below applies
 > to `ferryx`, not to the standalone `ferryx-cli`.
 
 This guide explains how to deploy and operate Ferryx in headless daemon mode on a Linux server without a graphical display. It documents mechanics confirmed in the source code, including process execution, Unix domain sockets, file locks, systemd service configuration, remote access network modes, pairing, and troubleshooting. External operational recommendations, such as unit definitions and package installation commands, require adaptation to your environment.
@@ -427,7 +425,7 @@ Ferryx does not terminate TLS on this internal listener (`:2225`). For untrusted
 ### Configuring the Gateway on Headless Servers
 
 The Ferryx command-line interface provides `remote status` and `remote pair`, but does not offer a dedicated `remote enable` subcommand (`src-tauri/src/cli.rs:300-325`).
-The retired `ferryx pair generate` command no longer changes gateway mode or issues a PIN. Configure remote access separately and enroll the headless machine through the account flow.
+Configure remote access separately and enroll the headless machine through the account flow.
 
 To configure other modes on a headless host, write `~/.ferryx/remote/remote-config.json` before starting the daemon (or restart the daemon after editing):
 
@@ -530,7 +528,7 @@ Probing checks local TCP and loopback HTTP response, not relay tunnel connectivi
 
 Ferryx uses a three-tier credential model:
 1. **Machine Identity:** A persistent Ed25519 keypair identifying the host server (`src-tauri/src/remote/auth.rs:75-104`).
-2. **Pairing PIN:** A short-lived 6-digit PIN used for initial client exchange (`src-tauri/src/remote/auth.rs:374-393`).
+2. **Grant:** A single-use capability the account service or `ferryx-cli remote ssh-grant` issues for one client key.
 3. **Device Bearer Token:** A long-lived 64-character token issued to paired clients (`src-tauri/src/remote/auth.rs:545-573`).
 
 ### Step 1: Machine Identity Creation
@@ -547,73 +545,14 @@ When created, it writes `~/.ferryx/remote/identity.json` with permissions `0600`
 Run `ferryx-cli account login --email you@example.com --origin https://your-account-service.example`
 on the headless host, then open the authorization link sent to that address. The command waits
 for approval and enrolls the existing daemon identity. If `FERRYX_ACCOUNT_ORIGIN` is set, omit
-`--origin`. `ferryx pair generate` and `ferryx remote pair generate` no longer issue codes:
-they return `ACCOUNT_LOGIN_REQUIRED` (exit status 2). See [account service](account-service.md)
-for the alternate one-time enrollment-code path.
+`--origin`. See [account service](account-service.md)
+for the alternate one-time enrollment-code path. A machine you reach over SSH needs no account: add it
+in the desktop app with Add machine > SSH.
 
-The PIN exchange details below describe the legacy protocol, not a working way to mint a
-new code from the current CLI.
+### Step 3: Clients
 
-### Pairing Constraints and Lifetimes
-
-* **Code Range:** Direct local pairing generates 6 decimal digits from `100000` to `999999` (`src-tauri/src/remote/auth.rs:376`). Relay pairing generates zero-padded 6 decimal digits from `000000` to `999999` (`src-tauri/src/remote/relay_client.rs:145`).
-* **Expiration Window:** Codes expire 60 seconds from creation timestamp (`src-tauri/src/remote/auth.rs:383`).
-* **Attempt Budget:** An in-memory failure counter allows up to 5 failed attempts in its window (`src-tauri/src/remote/auth.rs:269-286`). Subsequent attempts return HTTP 429 (`pairing_rate_limited` at `src-tauri/src/remote/server.rs:360`). This counter resets if the daemon restarts.
-* **PIN Persistence:** Active pairing codes are included in best-effort saves to `~/.ferryx/remote/remote-auth.json` (`src-tauri/src/remote/auth.rs:768-779`). Consumption and expiry pruning occur during pairing operations (`src-tauri/src/remote/auth.rs:446-467`), not through guaranteed immediate deletion from disk at the expiry deadline. A failed save can leave older state on disk.
-
-### Step 3: Client Exchange
-
-The client sends an HTTP POST request to `/api/v1/pair/exchange`:
-
-```http
-POST /api/v1/pair/exchange HTTP/1.1
-Host: <server-ip>:43821
-Content-Type: application/json
-
-{
-  "code": "849201",
-  "deviceName": "Alice Laptop",
-  "installationId": "optional-client-uuid"
-}
-```
-
-On success, the server responds with HTTP 200:
-
-```json
-{
-  "token": "a1b2c3d4e5f6...64-characters...",
-  "device": {
-    "id": "device-uuid",
-    "name": "Alice Laptop",
-    "permission": "control",
-    "createdAt": 1757635200,
-    "lastSeenAt": 1757635200,
-    "revoked": false
-  },
-  "machineId": "host-machine-uuid",
-  "displayName": "server-hostname"
-}
-```
-
-Authentication errors return JSON (`src-tauri/src/remote/server.rs:405-480`). `details.remainingAttempts` is the number of failed attempts this source may still make before it is rate limited:
-* Invalid PIN returns HTTP 400 with `{"code":"INVALID_PIN","message":"Invalid pairing code","details":{"remainingAttempts":N}}`.
-* Expired PIN returns HTTP 401 with the same shape and `"code":"PIN_EXPIRED"`, `"message":"Pairing code expired"`.
-* Rate limiting returns HTTP 429 with JSON `{"code":"pairing_rate_limited","error":{"code":"PAIRING_RATE_LIMITED",...}}` (unchanged).
-
-### Pre-approving from the CLI
-
-To approve a PIN explicitly on the server before client exchange:
-
-```bash
-ferryx pair approve 849201
-```
-
-Output:
-```text
-Pairing approved for 849201; ready for remote client exchange
-```
-
-This creates a device entry named `cli-paired-device` in `~/.ferryx/remote/remote-auth.json` (`src-tauri/src/cli.rs:282`, `src-tauri/src/remote/auth.rs:579-645`). When the client exchanges the PIN, it receives the approved token. This approval targets local PIN exchange; it does not approve a separate relay token fragment (`src-tauri/src/remote/relay_client.rs:147-155`).
+A desktop signed in to the same account adds the machine by itself and redeems its grant inside the
+end-to-end encrypted attach tunnel. A phone or browser signs in with the same account.
 
 ### Listing Paired Devices
 
@@ -626,12 +565,10 @@ ferryx pair list
 Output:
 ```text
 7c8e...-uuid	Alice Laptop	Control
-9f1a...-uuid	cli-paired-device	Control
 ```
 
-### Pairing Subcommands and Revocation Scope
+### Revocation Scope
 
-The Ferryx CLI supports `list`, `generate`, and `approve` subcommands (`src-tauri/src/cli.rs:152`).
 The CLI does not have a device revocation command. Revoking a paired device requires the desktop GUI settings (`ui/src/components/settings/RemoteAccessSection.tsx:252-263`) or calling the HTTP revocation API (`POST /api/v1/devices/{id}/revoke` at `src-tauri/src/remote/server.rs:1175-1208`). The web remote interface does not offer a device revocation control.
 
 ### Device Token Lifetime and Invalidation
@@ -704,7 +641,7 @@ Ferryx stores data across several categories:
 
 * **Remote Gateway State (`~/.ferryx/remote/` or `$FERRYX_DATA_DIR/remote/`):**
   * `remote-config.json`: Persisted desired network mode, port, and control flags (`src-tauri/src/remote/state.rs:419-433`).
-  * `remote-auth.json`: Paired devices, active tokens, and transient pairing PINs (`src-tauri/src/remote/auth.rs:735-779`).
+  * `remote-auth.json`: Paired devices, active tokens, and unredeemed grants (`src-tauri/src/remote/auth.rs:735-779`).
   * `identity.json`: Machine Ed25519 identity keypair and display name (`src-tauri/src/remote/auth.rs:75-104`).
 * **Persistent Locks (`~/.ferryx/locks/` or `$FERRYX_DATA_DIR/locks/`):**
   * `daemon.lock`: Inter-process coordination lock (`src-tauri/src/daemon/server.rs:270-298`).
@@ -807,22 +744,13 @@ The daemon continues running its local UDS client accept loop (`src-tauri/src/da
    ```
 3. A failed gateway restore does not prevent local daemon operation. For a future start without remote access, set `"mode": "off"` in `~/.ferryx/remote/remote-config.json`. Avoid restarting a live daemon solely to clear this condition.
 
-### Problem 4: Pairing Returns "Invalid pairing code" or "Pairing code expired"
+### Problem 4: A Saved Machine Asks to Be Added Again
 
-**Symptom:** Exchanging a pairing code fails with HTTP 400 or HTTP 401.
+**Symptom:** The client shows that the machine was added with a method Ferryx no longer supports (`REPAIR_REQUIRED`).
 
-**Cause:** Pairing PINs expire 60 seconds after creation (`src-tauri/src/remote/auth.rs:383`).
-The server returns JSON error bodies (`src-tauri/src/remote/server.rs:405-480`):
-* HTTP 400 returns `"code":"INVALID_PIN"` (`Invalid pairing code`).
-* HTTP 401 returns `"code":"PIN_EXPIRED"` (`Pairing code expired`).
-Both carry `details.remainingAttempts`, the failed attempts this source has left.
-Expired codes may be pruned before lookup, resulting in `INVALID_PIN`.
+**Cause:** The machine was saved by an old PIN pairing, which stored no end-to-end key for it.
 
-**Resolution:**
-The current CLI cannot mint a replacement PIN. Re-enroll through `ferryx-cli account login`
-or request a new account-issued grant through the desktop account flow. If you exceed 5 failed
-attempts on the legacy PIN exchange, the window enters rate limiting (`pairing_rate_limited`,
-HTTP 429); waiting for it to expire does not revive an expired PIN.
+**Resolution:** Run `ferryx-cli account login` on the host and sign the client in to the same account, or add the host over SSH. Then remove the old entry with Forget credentials.
 
 ### Problem 5: Missing `FERRYX_DAEMON_READY` in Automated Scripts
 
