@@ -184,8 +184,12 @@ describe("a terminal whose home node is silent", () => {
       />,
     );
     const grid = () => screen.getByTestId("remote-terminal-grid");
-    // The upgrade is checked with real cryptography, so these waits are for its result.
-    const until = (check: () => void) => act(async () => { await vi.waitFor(check, { timeout: 10_000 }); });
+    // The upgrade is checked with real cryptography, so these waits are for its result. React holds
+    // every render back until an act ends, so each look comes after an act and never inside one.
+    const until = (check: () => void) => vi.waitFor(async () => {
+      await act(async () => {});
+      check();
+    }, { timeout: 10_000 });
 
     await until(() => expect(grid().textContent).toContain("via-node"));
     const node = daemons[0].daemon;
