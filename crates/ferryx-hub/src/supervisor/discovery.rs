@@ -82,7 +82,7 @@ pub async fn local_candidates(
 /// The main checkouts under `roots`, scanned on the blocking pool without the cache. A scan
 /// that cannot finish finds nothing.
 pub async fn candidates_in(roots: Vec<PathBuf>) -> Vec<Candidate> {
-    match tokio::task::spawn_blocking(move || scan(&roots)).await {
+    match crate::running_bot::spawn_blocking(move || scan(&roots)).await {
         Ok(found) => found,
         Err(error) => {
             tracing::warn!(%error, "the project roots were not scanned");
@@ -165,7 +165,7 @@ pub(crate) async fn project_of_option(
         return Ok(option_id.to_owned());
     };
     let wanted = git_common_dir.to_owned();
-    let found = tokio::task::spawn_blocking(move || {
+    let found = crate::running_bot::spawn_blocking(move || {
         let root = PathBuf::from(checkout_root(&wanted));
         let name = root.file_name()?.to_str()?.to_owned();
         if !root.join(".git").is_dir() {

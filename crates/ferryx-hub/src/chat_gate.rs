@@ -344,6 +344,14 @@ impl ChatGate {
         locked(&self.reasons).values().cloned().collect()
     }
 
+    /// The refusals that still hold for the tokens `read` answers: what a person has to fix now.
+    pub fn current(&self, read: impl Fn(&str) -> Option<String> + Copy) -> Vec<Withheld> {
+        self.all()
+            .into_iter()
+            .filter(|reason| self.is_current(reason, read))
+            .collect()
+    }
+
     /// Waits until no connector holds a token outside `keep`.
     pub async fn stopped_using(&self, keep: &[Claim]) {
         let mut running = self.running.subscribe();
@@ -542,5 +550,22 @@ mod tests {
         let next = tokio::time::timeout(BOUND, starts.recv()).await.unwrap();
         assert_eq!(next, Some(Some("two".to_owned())));
         task.abort();
+    }
+
+    #[test]
+    fn only_a_refusal_of_a_token_still_configured_is_current() {
+        let gate = ChatGate::default();
+        let withheld = Withheld {
+            code: CHAT_TOKEN_IN_USE,
+            message: "the Slack token is used by another bot".into(),
+            bot: SupervisorId::parse("work").unwrap(),
+            tokens: vec![Claim::new(SLACK, sha256_hex("xoxb-one"))],
+        };
+        gate.publish(BTreeMap::from([(SLACK, withheld)]));
+        let reading = |token: &'static str| {
+            move |name: &str| (name == "SLACK_BOT_TOKEN").then(|| token.to_owned())
+        };
+        assert_eq!(gate.current(reading("xoxb-one")).len(), 1);
+        assert!(gate.current(reading("xoxb-two")).is_empty());
     }
 }

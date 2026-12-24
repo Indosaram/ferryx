@@ -152,7 +152,8 @@ function rowButton(scope: HTMLElement, label: string, index = 0): HTMLElement {
   const rows = within(scope).getAllByTestId("remote-sidebar-row").filter((row) => row.textContent?.startsWith(label));
   const row = rows[index];
   if (!row) throw new Error(`no sidebar row ${label}`);
-  return within(row).getByRole("button");
+  // A compact row also carries the shared actions button beside the one that opens it.
+  return within(row).getByRole("button", { name: (name) => name !== "Worktree actions" });
 }
 
 function strip(): HTMLElement {

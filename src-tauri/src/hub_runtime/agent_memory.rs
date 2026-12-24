@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use ferryx_hub::harness::HarnessKind;
 use ferryx_hub::supervisor_home::SupervisorId;
 use ferryx_hub::sync::{self, AgentExport, AgentMemoryRow, ForeignMemory, MemoryStore, RowOutcome};
 use tokio::sync::{watch, Notify};
@@ -609,9 +610,65 @@ fn rewatch(
     failed.map_or(Ok(()), Err)
 }
 
-/// The harnesses this build syncs.
-fn ports(home: &Path) -> Vec<Arc<dyn AgentMemoryPort>> {
-    vec![Arc::new(super::agent_memory_mhc::MhcPort::new(home))]
+/// A harness Ferryx runs and has no adapter for. Its status says so; no folder of it is guessed.
+struct Unsupported(HarnessKind);
+
+impl Unsupported {
+    fn error(&self) -> PortError {
+        PortError::new(
+            "UNSUPPORTED",
+            format!("{} memory cannot be synced", self.0.as_str()),
+        )
+    }
+}
+
+#[async_trait]
+impl AgentMemoryPort for Unsupported {
+    fn harness(&self) -> &'static str {
+        self.0.as_str()
+    }
+
+    async fn status(&self) -> Result<(), PortError> {
+        Err(self.error())
+    }
+
+    async fn identities(&self, _group: &SupervisorId) -> Result<PortIdentities, PortError> {
+        Err(self.error())
+    }
+
+    async fn export(
+        &self,
+        _identity: &str,
+        _cursor: Option<&str>,
+    ) -> Result<PortExport, PortError> {
+        Err(self.error())
+    }
+
+    async fn apply(
+        &self,
+        _identity: &str,
+        _rows: &[AgentMemoryRow],
+    ) -> Result<Vec<RowOutcome>, PortError> {
+        Err(self.error())
+    }
+}
+
+/// Every harness Ferryx registers. The adapters keep what they synced in `data_dir`.
+fn ports(home: &Path, data_dir: &Path, machine: &str) -> Vec<Arc<dyn AgentMemoryPort>> {
+    let states = data_dir.join("agent-memory");
+    vec![
+        Arc::new(super::agent_memory_mhc::MhcPort::new(home)),
+        Arc::new(super::agent_memory_claude::ClaudePort::new(
+            home, &states, machine,
+        )),
+        Arc::new(super::agent_memory_codex::CodexPort::new(
+            home, &states, machine,
+        )),
+        Arc::new(Unsupported(HarnessKind::OpenCode)),
+        Arc::new(Unsupported(HarnessKind::Cursor)),
+        Arc::new(Unsupported(HarnessKind::Acp)),
+        Arc::new(Unsupported(HarnessKind::Custom)),
+    ]
 }
 
 /// The agent memory driver of `bot`, until `stop`.
@@ -623,7 +680,9 @@ pub(super) async fn run_for(bot: SupervisorId, shared: Shared, stop: watch::Rece
     let changed = Arc::new(Notify::new());
     let incoming = Arc::clone(&shared.incoming);
     let dirs = Arc::new(NotifyWatch::new(Arc::clone(&changed)));
-    let sync = AgentSync::new(bot, shared, ports(&home), dirs, stop.clone());
+    let machine = super::checkpoint::lease_machine_id().await;
+    let ports = ports(&home, &shared.data_dir, &machine);
+    let sync = AgentSync::new(bot, shared, ports, dirs, stop.clone());
     run(&sync, changed, incoming, stop).await;
 }
 

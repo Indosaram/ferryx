@@ -52,6 +52,19 @@ function WorktreesToggle({ open, count, density, onToggle }: {
  */
 export const SidebarSupervisorVisibilityContext = createContext(true);
 
+/** The mounted Supervisor panel. Hidden, not unmounted, while Worktrees shows, so switching back is instant and an open chat stays. */
+export function SidebarSupervisorRegion({ active, children }: { readonly active: boolean; readonly children: ReactNode }) {
+  return (
+    <div
+      data-testid="supervisor-region"
+      hidden={!active || undefined}
+      className={cn("min-h-0 flex-1 flex-col", active ? "flex" : "hidden")}
+    >
+      <SidebarSupervisorVisibilityContext.Provider value={active}>{children}</SidebarSupervisorVisibilityContext.Provider>
+    </div>
+  );
+}
+
 /** Every action is optional except selection and collapse; an undefined action hides its control. */
 export type SidebarViewActions = {
   readonly selectWorktree: (project: SidebarProjectNode, node: SidebarWorktreeNode) => void;
@@ -276,18 +289,7 @@ export function SidebarView({
 
       {supervisor && actions.onViewChange ? <SidebarViewTabs view={activeView} onViewChange={actions.onViewChange} padTop={!showTitlebar} /> : null}
 
-      {/* Kept mounted while Worktrees shows, so switching back is instant: no reload, no "Loading" flash. */}
-      {supervisor ? (
-        <div
-          data-testid="supervisor-region"
-          hidden={activeView !== "supervisor" || undefined}
-          className={cn("min-h-0 flex-1 flex-col", activeView === "supervisor" ? "flex" : "hidden")}
-        >
-          <SidebarSupervisorVisibilityContext.Provider value={activeView === "supervisor"}>
-            {supervisor.content}
-          </SidebarSupervisorVisibilityContext.Provider>
-        </div>
-      ) : null}
+      {supervisor ? <SidebarSupervisorRegion active={activeView === "supervisor"}>{supervisor.content}</SidebarSupervisorRegion> : null}
 
       <div
         data-slot="sidebar-inner"

@@ -1,5 +1,5 @@
 import { useSortable } from "@dnd-kit/sortable";
-import { LockKeyhole, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { LockKeyhole, Plus, Trash2 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { toast } from "sonner";
 
@@ -25,6 +25,7 @@ import { SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
 import { worktreeLabel, worktreeRowHost } from "./sidebar/sidebarLabels";
 import { worktreeSortableId } from "./sidebar/sidebarRows";
 import { isSameWorktreePath, normalizeWorktreePath, supervisorTypingIn } from "./sidebar/sidebarSupervisor";
+import { WorktreeActionsButton } from "./sidebar/WorktreeActionsButton";
 import { IconButton } from "./ui/IconButton";
 import { SessionPreviewLine } from "./SessionPreviewLine";
 
@@ -391,19 +392,7 @@ export const WorktreeRow = memo(function WorktreeRow({
               <Trash2 className="size-3" />
             </IconButton>
           ) : null}
-          <IconButton
-            label="Worktree actions"
-            size="sm"
-            className="size-5"
-            onClick={(event) => {
-              event.stopPropagation();
-              const rect = event.currentTarget.getBoundingClientRect();
-              openWorktreeMenu({ x: rect.left, y: rect.bottom + 4 });
-            }}
-            onPointerDown={(event) => event.stopPropagation()}
-          >
-            <MoreHorizontal className="size-3" />
-          </IconButton>
+          <WorktreeActionsButton onOpen={openWorktreeMenu} />
         </>
       }
     />

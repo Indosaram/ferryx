@@ -2,7 +2,7 @@ import { cn } from '../../lib/cn';
 import { SupervisorMark } from './StatusLine';
 import type { SetupCardProps } from './types';
 
-export function SetupCard({ computer, touch, onTurnOn, pending, error }: SetupCardProps) {
+export function SetupCard({ computer, touch, onTurnOn, pending, error, blocked }: SetupCardProps) {
   return (
     <section
       aria-label="Supervisor setup"
@@ -24,19 +24,25 @@ export function SetupCard({ computer, touch, onTurnOn, pending, error }: SetupCa
       <p className={cn(touch ? 'text-phone-body text-chat-foreground-secondary' : 'text-xs text-muted-foreground')}>
         It never does anything irreversible on its own: deleting, pushing or migrating a database always waits for you.
       </p>
-      <button
-        type="button"
-        onClick={onTurnOn}
-        disabled={pending}
-        className={cn(
-          'inline-flex items-center justify-center self-start font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50',
-          touch
-            ? 'min-h-12 w-full rounded-xl bg-chat-primary px-4 text-phone-input text-chat-primary-foreground hover:bg-chat-primary/90'
-            : 'min-h-8 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90',
-        )}
-      >
-        Turn on
-      </button>
+      {blocked ? (
+        <p role="status" data-testid="setup-blocked" className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}>
+          {blocked}
+        </p>
+      ) : (
+        <button
+          type="button"
+          onClick={onTurnOn}
+          disabled={pending}
+          className={cn(
+            'inline-flex items-center justify-center self-start font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50',
+            touch
+              ? 'min-h-12 w-full rounded-xl bg-chat-primary px-4 text-phone-input text-chat-primary-foreground hover:bg-chat-primary/90'
+              : 'min-h-8 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90',
+          )}
+        >
+          Turn on
+        </button>
+      )}
       {error ? (
         <p role="alert" className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}>
           {error}

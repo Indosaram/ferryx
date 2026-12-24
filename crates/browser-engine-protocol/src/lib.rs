@@ -3301,7 +3301,8 @@ mod tests {
                 request_id: 9,
                 x: 120,
                 y: 240,
-                payload_json: r#"[{"kind":"item","id":"110","label":"Copy Image","enabled":true}]"#.into(),
+                payload_json: r#"[{"kind":"item","id":"110","label":"Copy Image","enabled":true}]"#
+                    .into(),
             },
         ];
         for event in events {
@@ -3326,7 +3327,10 @@ mod tests {
         ] {
             assert_eq!(Event::parse(line), None, "{line:?}");
         }
-        let huge = format!("@ferryx osr-context-menu t 1 10 20 {}", "a".repeat(128 * 1024 + 1));
+        let huge = format!(
+            "@ferryx osr-context-menu t 1 10 20 {}",
+            "a".repeat(128 * 1024 + 1)
+        );
         assert_eq!(Event::parse(&huge), None);
     }
 }

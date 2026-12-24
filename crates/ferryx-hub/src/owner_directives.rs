@@ -478,7 +478,7 @@ fn read_optional(path: &Path) -> Result<String> {
 /// Reads `system/{agreements,boundaries,human}.md` under `memory_root`; a missing file is empty.
 pub async fn load(memory_root: &Path) -> Result<Vec<Directive>> {
     let system = memory_root.join("system");
-    tokio::task::spawn_blocking(move || {
+    crate::running_bot::spawn_blocking(move || {
         let agreements = read_optional(&system.join("agreements.md"))?;
         let boundaries = read_optional(&system.join("boundaries.md"))?;
         let human = read_optional(&system.join("human.md"))?;
@@ -820,7 +820,7 @@ pub async fn latest(pool: &SqlitePool) -> Result<Option<Projection>> {
 /// Hash of the three source files, so the projection is rebuilt only when memory changes.
 async fn source_hash(memory_root: &Path) -> Result<String> {
     let system = memory_root.join("system");
-    tokio::task::spawn_blocking(move || {
+    crate::running_bot::spawn_blocking(move || {
         let mut hasher = Sha256::new();
         for name in ["agreements.md", "boundaries.md", "human.md"] {
             hasher.update(read_optional(&system.join(name))?.as_bytes());
@@ -836,7 +836,8 @@ async fn source_hash(memory_root: &Path) -> Result<String> {
 /// files changed since the last build; otherwise, or on a rebuild failure (logged), the last
 /// stored projection is returned.
 pub async fn current(pool: &SqlitePool) -> Result<Option<Projection>> {
-    let root = tokio::task::spawn_blocking(memory_root_from_env)
+    let read_root = crate::running_bot::carry_blocking(memory_root_from_env);
+    let root = crate::running_bot::spawn_blocking(read_root)
         .await
         .map_err(|error| HubError::message(format!("owner memory root task failed: {error}")))?;
     if let Some(root) = root {
@@ -1782,7 +1783,7 @@ pub fn login_config_path() -> Result<PathBuf> {
 /// JSON object is left alone.
 async fn write_login_method(path: &Path, site: &str, method: &str) -> Result<()> {
     let (path, site, method) = (path.to_owned(), site.to_owned(), method.to_owned());
-    tokio::task::spawn_blocking(move || {
+    crate::running_bot::spawn_blocking(move || {
         let failed =
             |error: std::io::Error| HubError::message(format!("{}: {error}", path.display()));
         let mut config = match std::fs::read_to_string(&path) {

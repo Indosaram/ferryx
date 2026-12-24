@@ -778,6 +778,9 @@ pub struct NativeTerminalSession {
     pub pump_generation: u64,
     /// Active 7-field attach tuple binding frontend/pane/binding/attempt to authoritative backend/incarnation/epoch.
     pub active_attach_tuple: Option<crate::daemon::protocol::PaneAttachTuple>,
+    /// Rows below a scrolled-up viewport when an output gap arrived, until
+    /// [`restore_reader_after_history`] puts the reader back.
+    rows_below_reader: Option<u64>,
     /// Attempt generation of the active attachment. Monotonically checked so older completions cannot overwrite newer streams.
     pub attempt_generation: u64,
     /// Incarnation identifier transferred unchanged across handovers.
@@ -3572,10 +3575,30 @@ fn feed_output_batch(
         if let Ok(true) = session.terminal.bracketed_paste_enabled() {
             session.bracketed_paste_seen = true;
         }
+        restore_reader_after_history(session, data);
         session.last_sequence = Some(*sequence);
         applied = Some(*sequence);
     }
     applied
+}
+
+/// A rebuild that adds older history resets the grid, which drops a scrolled-up reader to the
+/// bottom. Older rows only grow the top, so the same distance from the bottom is the same text.
+fn restore_reader_after_history(session: &mut NativeTerminalSession, data: &[u8]) {
+    let Some(rows_below) = session.rows_below_reader else {
+        return;
+    };
+    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    if memchr::memmem::find(data, marker).is_none() {
+        return;
+    }
+    session.rows_below_reader = None;
+    if let Ok(bar) = session.terminal.scrollbar() {
+        let row = bar.total.saturating_sub(bar.len + rows_below) as usize;
+        let _ = session
+            .terminal
+            .scroll_viewport(crate::native_terminal::ScrollViewport::Row(row));
+    }
 }
 
 /// Ownership token minted by [`NativeTerminalSurfaceHostState::begin_replay_request`].
@@ -4950,6 +4973,7 @@ impl NativeTerminalSurfaceHostState {
                     daemon_epoch: 0,
                     pump_generation: 0,
                     active_attach_tuple: None,
+                    rows_below_reader: None,
                     attempt_generation: 0,
                     incarnation: None,
                     update_sender,
@@ -5696,6 +5720,7 @@ impl NativeTerminalSurfaceHostState {
                     daemon_epoch: attachment.epoch,
                     pump_generation: initial_pump_gen,
                     active_attach_tuple: tuple,
+                    rows_below_reader: None,
                     attempt_generation: attempt_gen,
                     incarnation,
                     update_sender: update_sender.clone(),
@@ -6336,6 +6361,12 @@ impl NativeTerminalSurfaceHostState {
                                                 >= max_offset
                                                     .saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
                                     });
+                                sess.rows_below_reader = sess
+                                    .terminal
+                                    .scrollbar()
+                                    .ok()
+                                    .filter(|_| !was_at_bottom)
+                                    .map(|sb| sb.total.saturating_sub(sb.offset + sb.len));
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
                                 sess.terminal.set_pty_writes_suppressed(true);
@@ -7512,6 +7543,7 @@ impl NativeTerminalSurfaceHostState {
             daemon_epoch: epoch,
             pump_generation: 1,
             active_attach_tuple: None,
+            rows_below_reader: None,
             attempt_generation: 0,
             incarnation: None,
             update_sender,
@@ -7758,6 +7790,7 @@ impl NativeTerminalSurfaceHostState {
                     daemon_epoch: 0,
                     pump_generation: 0,
                     active_attach_tuple: None,
+                    rows_below_reader: None,
                     attempt_generation: 0,
                     incarnation: None,
                     update_sender,
@@ -9312,6 +9345,27 @@ mod tests {
             rx.try_recv(),
             Ok(DaemonStreamMessage::Output { .. })
         ));
+    }
+
+    #[test]
+    fn rebuilt_history_keeps_a_scrolled_up_reader_on_the_same_text() {
+        let state = NativeTerminalSurfaceHostState::default();
+        state
+            .attach_test_session_for_liveness("history-anchor", 1, Some(1))
+            .unwrap();
+        let handle = state.test_session("history-anchor");
+        let mut session = handle.lock();
+        let lines = |range: std::ops::Range<usize>| {
+            range.map(|n| format!("line {n}\r\n")).collect::<String>()
+        };
+        let mut rebuilt = b"\x1bc".to_vec();
+        rebuilt.extend_from_slice(lines(0..400).as_bytes());
+        rebuilt.extend_from_slice(crate::terminal::paired_daemon::HISTORY_REBUILT);
+        session.rows_below_reader = Some(50);
+        feed_output_batch(&mut session, "history-anchor", &[(2, rebuilt.into())]);
+        let bar = session.terminal.scrollbar().unwrap();
+        assert_eq!(bar.total - bar.offset - bar.len, 50);
+        assert_eq!(session.rows_below_reader, None);
     }
 
     #[test]

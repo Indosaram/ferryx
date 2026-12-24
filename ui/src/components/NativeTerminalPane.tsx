@@ -61,6 +61,7 @@ import {
   onNativeTerminalFocus,
   onNativeTerminalInputReceipt,
   onNativeTerminalPaste,
+  loadPairedHistory,
   onNativeTerminalScrollbar,
   setNativeTerminalScrollbarOverlay,
   setNativeTerminalAttentionFrame,
@@ -1157,6 +1158,20 @@ export function NativeTerminalPane({
     }
   }, []);
 
+  // One request per visit to the top: output at the top reports a new scrollbar every time.
+  const nearHistoryTopRef = useRef(false);
+  const requestHistoryNearTop = useCallback((metrics: NativeTerminalScrollbarPayload) => {
+    const scrolledUp = metrics.offset + metrics.len < metrics.total;
+    const nearTop = scrolledUp && metrics.offset <= metrics.len * 2;
+    const arrived = nearTop && !nearHistoryTopRef.current;
+    nearHistoryTopRef.current = nearTop;
+    if (!arrived) return;
+    loadPairedHistory(metrics.sessionId).catch((error: unknown) => {
+      // The next visit to the top asks again.
+      console.warn("Older terminal history could not be requested", error);
+    });
+  }, []);
+
   const updateScrollbar = useCallback((metrics: NativeTerminalScrollbarPayload | undefined) => {
     if (!metrics) return;
     scrollbarRevisionRef.current += 1;
@@ -1459,7 +1474,7 @@ export function NativeTerminalPane({
         if (previousOwner.active && previousOwner.targetSessionId === targetSessionId &&
             document.activeElement && document.activeElement !== document.body &&
             document.activeElement !== inputRef.current) return;
-        inputRef.current?.focus();
+        inputRef.current?.focus({ preventScroll: true });
       };
       focusInput();
       const frame = requestAnimationFrame(focusInput);
@@ -1474,7 +1489,7 @@ export function NativeTerminalPane({
         // owned it before the window blurred; focusInput applies the same rule.
         const focused = document.activeElement;
         if (focused && focused !== inputRef.current && isEditableElement(focused)) return;
-        inputRef.current?.focus();
+        inputRef.current?.focus({ preventScroll: true });
         if (targetSessionId && isTauri()) {
           acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
         }
@@ -2413,6 +2428,7 @@ export function NativeTerminalPane({
     void onNativeTerminalScrollbar((metrics) => {
       if (metrics.sessionId !== targetSessionId) return;
       updateScrollbar(metrics);
+      requestHistoryNearTop(metrics);
       // Output while copy mode is active: re-read pruning; the viewport stays frozen.
       copyModeOnOutput();
     }).then((listener) => {
@@ -2424,7 +2440,7 @@ export function NativeTerminalPane({
       disposed = true;
       unlisten?.();
     };
-  }, [copyModeOnOutput, targetSessionId, updateScrollbar, visible]);
+  }, [copyModeOnOutput, requestHistoryNearTop, targetSessionId, updateScrollbar, visible]);
 
   useEffect(() => {
     let plainDown: { clientX: number; clientY: number } | null = null;
@@ -3723,7 +3739,7 @@ export function NativeTerminalPane({
             }
           }
         } catch (error: unknown) {
-          if (!isSubscribed) return;
+          if (!isSubscribed || recoveryController.signal.aborted) return;
           isAttached = false;
           if (
             !currentOwner ||
@@ -3830,7 +3846,11 @@ export function NativeTerminalPane({
             error: String(error),
             retryCount,
           });
-          reportNativeTerminalIpcFailure("cmd_native_terminal_attach", error);
+          const isCancelledRecovery =
+            error instanceof Error && error.message === "Native recovery cancelled";
+          if (!isCancelledRecovery) {
+            reportNativeTerminalIpcFailure("cmd_native_terminal_attach", error);
+          }
           if (retryCount >= bannerRetryThreshold) {
             setError("Failed to attach native terminal");
           }

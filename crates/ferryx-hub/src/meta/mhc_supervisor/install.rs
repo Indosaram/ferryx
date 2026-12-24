@@ -14,7 +14,7 @@ impl Drop for StopOnDrop {
         let inner = self.inner.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(async move { inner.stop_engine().await });
+                runtime.spawn(crate::running_bot::carry(async move { inner.stop_engine().await }));
             }
             Err(_) => tracing::warn!(
                 "mhc supervisor stopped outside a runtime; its engine ends when stdin closes with this process"
@@ -174,7 +174,7 @@ pub(crate) async fn configured_model_with(
     if installed().is_some() {
         return model_when(true);
     }
-    let configured = tokio::task::spawn_blocking(shared).await.unwrap_or_else(|error| {
+    let configured = crate::running_bot::spawn_blocking(shared).await.unwrap_or_else(|error| {
         tracing::warn!(%error, "the hub env file was not read; the supervisor engine counts as not configured");
         false
     });

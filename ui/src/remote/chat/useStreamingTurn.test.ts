@@ -1,7 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { CancelTurnResult, ChatEvent } from "../../lib/supervisorChatTypes";
+import type { CancelTurnResult, ChatEvent, ChatResult } from "../../lib/supervisorChatTypes";
 import { useStreamingTurn } from "./useStreamingTurn";
 
 function makeMockClient(overrides?: {
@@ -102,14 +102,14 @@ describe("useStreamingTurn", () => {
     expect(result.current.activityLabel).toBe("bash");
     expect(result.current.activeRequestId).toBe("req-1");
 
-    let cancelRes: CancelTurnResult | null = null;
+    let cancelRes: ChatResult<CancelTurnResult> | null = null;
     await act(async () => {
       cancelRes = await result.current.cancelTurn();
     });
 
     expect(cancelTurn).toHaveBeenCalledTimes(1);
     expect(cancelTurn).toHaveBeenCalledWith("thr-1", "req-1");
-    expect(cancelRes).toEqual({ cancelled: true, status: "cancelling" });
+    expect(cancelRes).toEqual({ ok: true, value: { cancelled: true, status: "cancelling" } });
     expect(result.current.isStopping).toBe(true);
     expect(result.current.stopLabel).toBe("Stopping...");
 
@@ -212,8 +212,8 @@ describe("useStreamingTurn", () => {
       });
     });
 
-    let p1!: Promise<CancelTurnResult | null>;
-    let p2!: Promise<CancelTurnResult | null>;
+    let p1!: Promise<ChatResult<CancelTurnResult> | null>;
+    let p2!: Promise<ChatResult<CancelTurnResult> | null>;
     act(() => {
       p1 = result.current.cancelTurn();
       p2 = result.current.cancelTurn();

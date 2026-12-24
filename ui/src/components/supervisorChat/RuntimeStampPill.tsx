@@ -11,7 +11,7 @@ export type RuntimeStampPillProps = {
   readonly compact?: boolean;
 };
 
-const KIND_LABEL: Record<HarnessKind, string> = {
+export const KIND_LABEL: Record<HarnessKind, string> = {
   mhc: "mhc",
   claude_code: "Claude Code",
   codex: "Codex",

@@ -122,18 +122,30 @@ pub fn child_path() -> &'static OsStr {
 /// entries the daemon does not set ([`crate::hub_env::child_env`]). A bare program name is
 /// looked up in that PATH ([`spawn_program`]), not the daemon's.
 pub fn command(program: impl AsRef<OsStr>) -> tokio::process::Command {
-    let path = spawn_path();
-    let mut command = tokio::process::Command::new(spawn_program(program.as_ref(), &path));
+    std_command(program).into()
+}
+
+/// Gives `command` the environment of a child of the active bot: the daemon's, without the
+/// settings of another bot ([`crate::hub_env::withheld_from_children`]), and the bot's own hub env
+/// file entries ([`crate::hub_env::child_env`]).
+pub fn bot_env(command: &mut Command) {
+    withhold(command);
     command.envs(crate::hub_env::child_env());
-    command.env("PATH", &path);
-    command
+}
+
+/// Only the first half of [`bot_env`]: takes the settings of another bot out of the inherited
+/// environment, for a child that must not see this bot's either.
+pub fn withhold(command: &mut Command) {
+    for key in crate::hub_env::withheld_from_children() {
+        command.env_remove(key);
+    }
 }
 
 /// Blocking variant of [`command`].
 pub fn std_command(program: impl AsRef<OsStr>) -> Command {
     let path = spawn_path();
     let mut command = Command::new(spawn_program(program.as_ref(), &path));
-    command.envs(crate::hub_env::child_env());
+    bot_env(&mut command);
     command.env("PATH", &path);
     command
 }

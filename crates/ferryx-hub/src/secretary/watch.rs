@@ -78,11 +78,11 @@ impl SystemProbe {
 async fn run(argv: &[String], cwd: Option<&str>) -> Result<std::process::Output, String> {
     let (program, args) = argv.split_first().ok_or("empty command")?;
     let mut command = tokio::process::Command::new(program);
+    crate::child_env::bot_env(command.as_std_mut());
     command
         .args(args)
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .envs(crate::hub_env::child_env());
+        .kill_on_drop(true);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

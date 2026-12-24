@@ -837,7 +837,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, CheckpointError> + Send + 'static,
 ) -> Result<T, CheckpointError> {
-    tokio::task::spawn_blocking(work)
+    crate::running_bot::spawn_blocking(work)
         .await
         .map_err(|error| CheckpointError::Other(format!("blocking task: {error}")))?
 }

@@ -202,6 +202,56 @@ fn end_output(output_hub: &Arc<TerminalOutputHub>, session_id: &str) {
     });
 }
 
+/// Most bytes one publish carries. Two full PTY reads, half of the relay's 64 KiB stream chunk.
+const PUBLISH_BATCH_BYTES: usize = 32 * 1024;
+
+/// Publishes a session's PTY output until its reader ends. Reads already waiting in the channel are
+/// joined into one publish; it never waits for more, so output is not delayed.
+async fn pump_output(
+    service: &TerminalService,
+    session_id: &str,
+    pty_rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    publish_ack: Option<&super::session::OutputPublishAck>,
+) {
+    use crate::terminal::metrics::take_pty_read_timestamp;
+
+    let mut held: Option<Vec<u8>> = None;
+    loop {
+        let mut batch = match held.take() {
+            Some(chunk) => chunk,
+            None => match pty_rx.recv().await {
+                Some(chunk) => chunk,
+                None => break,
+            },
+        };
+        // The batch is as old as its first read.
+        let read_unix_micros = take_pty_read_timestamp(session_id, batch.len());
+        let mut reads = 1;
+        while let Ok(chunk) = pty_rx.try_recv() {
+            if batch.len() + chunk.len() > PUBLISH_BATCH_BYTES {
+                held = Some(chunk);
+                break;
+            }
+            take_pty_read_timestamp(session_id, chunk.len());
+            batch.extend_from_slice(&chunk);
+            reads += 1;
+        }
+        if let Some((_chunk, replies)) =
+            service
+                .output_hub
+                .publish_with_replies(session_id, batch, read_unix_micros)
+        {
+            spawn_program_status_replies(service, session_id, replies);
+        }
+        // The reader counts reads, not publishes.
+        if let Some(ack) = publish_ack {
+            for _ in 0..reads {
+                ack.published();
+            }
+        }
+    }
+}
+
 /// Writes OSC 7501 support query replies the session's screen mirror produced to its PTY, on a
 /// blocking worker so the output pump never waits for the PTY input queue.
 ///
@@ -1237,20 +1287,13 @@ impl TerminalService {
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
         tokio::spawn(async move {
             let _lifecycle_tx = lifecycle_tx;
-            while let Some(chunk) = pty_rx.recv().await {
-                let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
-                    &session_id_clone,
-                    chunk.len(),
-                );
-                if let Some((_chunk, replies)) =
-                    output_hub.publish_with_replies(&session_id_clone, chunk, read_unix_micros)
-                {
-                    spawn_program_status_replies(&reply_service, &session_id_clone, replies);
-                }
-                if let Some(ack) = &publish_ack {
-                    ack.published();
-                }
-            }
+            pump_output(
+                &reply_service,
+                &session_id_clone,
+                &mut pty_rx,
+                publish_ack.as_ref(),
+            )
+            .await;
             crate::terminal::metrics::clear_pty_read_timestamps(&session_id_clone);
             end_output(&output_hub, &session_id_clone);
             let mut registry = lifecycle.lock();
@@ -1285,18 +1328,13 @@ impl TerminalService {
         let lifecycle = Arc::clone(&self.lifecycle);
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
         tokio::spawn(async move {
-            while let Some(chunk) = pty_rx.recv().await {
-                let read_unix_micros =
-                    crate::terminal::metrics::take_pty_read_timestamp(&session_id, chunk.len());
-                if let Some((_chunk, replies)) =
-                    output_hub.publish_with_replies(&session_id, chunk, read_unix_micros)
-                {
-                    spawn_program_status_replies(&reply_service, &session_id, replies);
-                }
-                if let Some(ack) = &publish_ack {
-                    ack.published();
-                }
-            }
+            pump_output(
+                &reply_service,
+                &session_id,
+                &mut pty_rx,
+                publish_ack.as_ref(),
+            )
+            .await;
             crate::terminal::metrics::clear_pty_read_timestamps(&session_id);
             end_output(&output_hub, &session_id);
             let mut registry = lifecycle.lock();
@@ -2431,6 +2469,28 @@ mod live_session_tests {
         );
         assert_eq!(info.local_child_start_time, Some(1_700_000_000_000));
         assert_eq!(keeper_start_time_ms(None), None);
+    }
+
+    #[tokio::test]
+    async fn waiting_reads_are_published_together_in_order() {
+        let service = TerminalService::default();
+        let mut output = service.output_hub.register_session("batched");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        for byte in [b'a', b'b', b'c'] {
+            tx.try_send(vec![byte; 1024]).unwrap();
+        }
+        tx.try_send(vec![b'd'; PUBLISH_BATCH_BYTES]).unwrap();
+        drop(tx);
+        pump_output(&service, "batched", &mut rx, None).await;
+
+        let first = output.try_recv().unwrap();
+        assert_eq!(
+            first.bytes.to_vec(),
+            [[b'a'; 1024], [b'b'; 1024], [b'c'; 1024]].concat()
+        );
+        let second = output.try_recv().unwrap();
+        assert_eq!(second.bytes.to_vec(), vec![b'd'; PUBLISH_BATCH_BYTES]);
+        assert!(output.try_recv().is_err());
     }
 }
 

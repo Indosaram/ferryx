@@ -13,6 +13,8 @@ import { MemorySyncStatus } from "./MemorySyncStatus";
 
 export type SyncedMemoryDrawerProps = {
   readonly client: SupervisorChatClient;
+  /** The other computer whose memory this is; absent for this one. */
+  readonly computer?: string;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   /** Scopes the list and the remember form to a project. */
@@ -45,13 +47,14 @@ function memoryScopeName(memory: SyncedMemory): string {
 
 type LoadState = { readonly kind: "loading" } | { readonly kind: "ready"; readonly memories: readonly SyncedMemory[] } | { readonly kind: "error"; readonly message: string };
 
-export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding, threadId, variant }: SyncedMemoryDrawerProps) {
+export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding, threadId, variant, computer }: SyncedMemoryDrawerProps) {
   const mobile = variant === "mobile";
   const scopes = availableMemoryScopes(threadId, projectBinding);
   const [search, setSearch] = useState("");
   const [filterScope, setFilterScope] = useState<MemoryScope>("all_projects");
   const [load, setLoad] = useState<LoadState>({ kind: "loading" });
   const [sync, setSync] = useState<MemorySync | null>(null);
+  const [answeredOn, setAnsweredOn] = useState<string | undefined>(undefined);
   const [draft, setDraft] = useState("");
   const [draftScope, setDraftScope] = useState<MemoryScope>("all_projects");
   const [remembering, setRemembering] = useState(false);
@@ -73,6 +76,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
     if (result.ok) {
       setLoad({ kind: "ready", memories: result.value.memories });
       setSync(result.value.sync ?? null);
+      setAnsweredOn(result.value.answeredOn);
     } else {
       setLoad({ kind: "error", message: result.error.message });
     }
@@ -189,7 +193,7 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
         </div> : null}
       </div>
 
-      {sync ? <MemorySyncStatus sync={sync} mobile={mobile} /> : null}
+      {sync ? <MemorySyncStatus sync={sync} mobile={mobile} computer={answeredOn ?? computer ?? client.computer} /> : null}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {load.kind === "loading" ? (

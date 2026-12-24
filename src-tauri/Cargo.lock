@@ -3434,6 +3434,7 @@ dependencies = [
  "keyferryx-core",
  "libc",
  "md-5",
+ "memchr",
  "mime_guess",
  "minisign-verify",
  "notify",

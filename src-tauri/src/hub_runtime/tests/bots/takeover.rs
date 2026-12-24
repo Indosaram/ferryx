@@ -18,10 +18,6 @@ fn stop_takeover(at: &'static str) -> Arc<TakeoverStop> {
     stop
 }
 
-fn stop_no_takeover() {
-    TAKEOVER_STOP.with(|slot| *slot.borrow_mut() = None);
-}
-
 impl Leased {
     fn a_home(&self) -> std::path::PathBuf {
         self.machine.home.path().to_owned()
@@ -79,9 +75,8 @@ impl Leased {
         assert_eq!(hosted_state(), HostedBot::Bot(bot("work")));
         let bot_home = ferryx_hub::supervisor_home::supervisor_home_in(home, &bot("work"));
         let config = HubConfig::load_for(&bot_home, &bot("work")).unwrap();
-        bots::open(Arc::clone(&self.machine.server), config)
-            .await
-            .unwrap();
+        let open = bots::open(Arc::clone(&self.machine.server), config);
+        within("the hub opens after a restart", open).await.unwrap();
         let mut followed = lifecycle::lease_followed().subscribe();
         let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| *followed))
             .await
@@ -138,13 +133,36 @@ async fn a_bot_given_up_during_its_import_is_handed_on_as_it_was_received() {
             leased.host_until(&stop).await;
 
             leased.ask(next.clone()).await.unwrap();
-            stop_no_takeover();
             let release = leased.last_release_of_b();
             assert_eq!(release.checkpoint_id, Some(received), "{case}");
             let (ran, reason) = leased.next_machine_runs(b.path()).await;
             assert_eq!(ran.as_deref(), Some("machine A"), "{case}: {reason}");
             assert_eq!(reason, Value::Null, "{case}");
         }
+    }
+}
+
+/// The relay's grant arrives before the hub's start looks at the lease. The import still does not
+/// hold the switch up: another bot is hosted while it runs, and the bot goes on as it was received.
+#[tokio::test]
+async fn an_import_granted_before_the_hub_opened_does_not_block_the_next_switch() {
+    for at in ["import", "staged"] {
+        let leased = Leased::start().await;
+        let b = tempfile::tempdir().unwrap();
+        let received = leased.hand_over_to(b.path(), true).await;
+        GRANT_FIRST.set(true);
+        let stop = stop_takeover(at);
+        leased.host_until(&stop).await;
+        // The import never goes on: only a switch that does not wait for it is answered.
+        let hosted = leased.host("ops").await.unwrap();
+        assert_eq!(hosted["holder"]["machineId"], "second-machine", "{hosted}");
+        assert_eq!(
+            leased.last_release_of_b().checkpoint_id,
+            Some(received),
+            "{at}"
+        );
+        let (ran, reason) = leased.next_machine_runs(b.path()).await;
+        assert_eq!(ran.as_deref(), Some("machine A"), "{at}: {reason}");
     }
 }
 
@@ -159,7 +177,6 @@ async fn a_failed_import_never_turns_the_older_copy_into_the_newest_state() {
     leased.host_until(&stop).await;
     let staged = staged_database(&work_database(b.path())).unwrap();
     std::fs::write(&staged, "no database").unwrap();
-    stop_no_takeover();
     stop.go_on.notify_one();
     let mut followed = lease_followed().subscribe();
     let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| *followed))
@@ -195,20 +212,19 @@ async fn a_takeover_cut_short_by_a_kill_is_finished_after_the_restart() {
             .become_machine(&leased.relay, &leased.a_home(), Arc::new(from_b))
             .await;
         leased.host("work").await.unwrap();
-        control_reply(Ok(ferryx_hub::control::ControlOp::Stop)).await;
+        stop_hub().await;
         leased
             .become_machine(&leased.other, b.path(), leased.a_disk())
             .await;
         let stop = stop_takeover(at);
         leased.host_until(&stop).await;
-        die_for_test().await;
-        stop_no_takeover();
+        within("the daemon dies", die_for_test()).await;
 
         leased.start_again(b.path()).await;
         assert_eq!(ran_on(b.path()).as_deref(), Some("machine A"), "{at}");
         mark_as(&work_database(b.path()), "machine B, later");
         // A second restart does not import again over what B wrote since.
-        die_for_test().await;
+        within("the daemon dies", die_for_test()).await;
         leased.start_again(b.path()).await;
         assert_eq!(
             ran_on(b.path()).as_deref(),
@@ -240,7 +256,7 @@ async fn a_takeover_with_the_own_copy_on_purpose_hands_that_copy_on() {
     assert_eq!(hosted["reason"]["code"], refusal, "{hosted}");
     mark_as(&work_database(b.path()), "machine B");
 
-    die_for_test().await;
+    within("the daemon dies", die_for_test()).await;
     leased.start_again(b.path()).await;
     assert_eq!(leased.listed("work").await["warning"]["code"], refusal);
     let (ran, reason) = leased.next_machine_runs(b.path()).await;
@@ -280,12 +296,14 @@ async fn a_renewed_lease_drops_the_release_an_earlier_stop_kept() {
     })
     .await
     .unwrap();
+    let forgotten = final_release::FORGOTTEN.with(Arc::clone);
     // A new relay session renews at once.
     leased.relay.connect(false);
     leased.relay.connect(true);
+    // An earlier drop may have left its signal behind, so the file decides.
     let dropped = async {
         while final_release::kept(&bot("work")).await != Ok(None) {
-            handle.query().await;
+            forgotten.notified().await;
         }
     };
     tokio::time::timeout(LIMIT, dropped)
@@ -390,4 +408,62 @@ async fn an_unhost_that_could_not_keep_its_release_says_so() {
         .await;
     leased.host("work").await.unwrap();
     assert_eq!(ran_on(b.path()).as_deref(), Some("machine A"));
+}
+
+/// The record beside A's hub of the last takeover of `work`.
+fn record_of_work(leased: &Leased) -> std::path::PathBuf {
+    let path = crate::supervisor_takeover::path_for(&bot("work")).expect("a data directory");
+    assert!(path.starts_with(leased.a_home()), "{path:?}");
+    path
+}
+
+/// A cannot tell whether its copy is the newest one, so it names no state when it gives the bot
+/// up, and the answer says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn giving_up_a_bot_with_a_damaged_takeover_record_says_nothing_was_handed_over() {
+    let leased = Leased::start().await;
+    leased.run_work_on_a().await;
+    std::fs::write(record_of_work(&leased), "{").unwrap();
+    die_for_test().await;
+    leased.start_again(&leased.a_home()).await;
+
+    let left = leased.ask(json!({"action": "unhost"})).await.unwrap();
+
+    assert_eq!(left["handover"]["code"], "HANDOVER_FAILED", "{left}");
+    let released = leased.relay.released.lock();
+    assert_eq!(released.last().unwrap().checkpoint_id, None);
+}
+
+/// Once the takeover is known to be finished, a record that can no longer be written or read back
+/// does not keep the state from being handed on.
+#[tokio::test]
+async fn a_takeover_record_that_cannot_be_written_later_does_not_stop_the_handover() {
+    let leased = Leased::start().await;
+    leased.run_work_on_a().await;
+    let record = record_of_work(&leased);
+    std::fs::remove_file(&record).unwrap();
+    std::fs::create_dir(&record).unwrap();
+
+    let left = leased.ask(json!({"action": "unhost"})).await.unwrap();
+
+    assert_eq!(left["handover"], Value::Null, "{left}");
+    let released = leased.relay.released.lock();
+    assert!(released.last().unwrap().checkpoint_id.is_some());
+}
+
+/// A machine upgraded while it held the bot has no record, and hands its state on.
+#[tokio::test]
+async fn giving_up_a_bot_without_a_takeover_record_hands_its_state_on() {
+    let leased = Leased::start().await;
+    leased.run_work_on_a().await;
+    std::fs::remove_file(record_of_work(&leased)).unwrap();
+    die_for_test().await;
+    leased.start_again(&leased.a_home()).await;
+
+    let left = leased.ask(json!({"action": "unhost"})).await.unwrap();
+
+    assert_eq!(left["handover"], Value::Null, "{left}");
+    let released = leased.relay.released.lock();
+    assert!(released.last().unwrap().checkpoint_id.is_some());
 }

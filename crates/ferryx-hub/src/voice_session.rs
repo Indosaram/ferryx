@@ -8,7 +8,7 @@
 
 use crate::storage::WriteTx;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::Arc;
 
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -18,6 +18,7 @@ use crate::agent_control::{AgentControl, AgentOp};
 use crate::chat::router::{inbound_pane, route_inbound, Inbound, ProfileRouter};
 use crate::chat::session::SessionKey;
 use crate::error::{HubError, Result};
+use crate::running_bot::BotSlot;
 use crate::sessions::external::{screen_diff, snapshot_from_read, PaneSnapshot};
 use crate::storage::now_rfc3339;
 
@@ -30,34 +31,15 @@ pub struct VoiceTurnContext {
     pub control: Arc<dyn AgentControl>,
 }
 
-struct Installed {
-    context: StdMutex<Option<Arc<VoiceTurnContext>>>,
-}
-
-fn installed() -> &'static Installed {
-    static SLOT: OnceLock<Installed> = OnceLock::new();
-    SLOT.get_or_init(|| Installed {
-        context: StdMutex::new(None),
-    })
-}
-
-fn bindings() -> &'static StdMutex<HashMap<u64, SessionKey>> {
-    static BOUND: OnceLock<StdMutex<HashMap<u64, SessionKey>>> = OnceLock::new();
-    BOUND.get_or_init(|| StdMutex::new(HashMap::new()))
-}
+static CONTEXT: BotSlot<Arc<VoiceTurnContext>> = BotSlot::new();
+static BOUND: BotSlot<HashMap<u64, SessionKey>> = BotSlot::new();
 
 pub fn install(context: Arc<VoiceTurnContext>) {
-    if let Ok(mut slot) = installed().context.lock() {
-        *slot = Some(context);
-    }
+    CONTEXT.set(context);
 }
 
 fn context() -> Option<Arc<VoiceTurnContext>> {
-    installed()
-        .context
-        .lock()
-        .ok()
-        .and_then(|slot| slot.clone())
+    CONTEXT.get()
 }
 
 /// Guild text channel a typed Discord message uses. The sender is not part of the key.
@@ -72,16 +54,11 @@ pub fn discord_text_session(guild_id: u64, channel_id: &str) -> SessionKey {
 }
 
 pub fn bind(voice_channel: u64, session: SessionKey) {
-    if let Ok(mut map) = bindings().lock() {
-        map.insert(voice_channel, session);
-    }
+    BOUND.with(|bound| bound.insert(voice_channel, session));
 }
 
 pub fn bound(voice_channel: u64) -> Option<SessionKey> {
-    bindings()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&voice_channel).cloned())
+    BOUND.with(|bound| bound.get(&voice_channel).cloned())
 }
 
 /// Routes one transcript and returns the assistant text that turn produced.
@@ -759,7 +736,7 @@ mod tests {
     }
 
     struct ScriptedControl {
-        ops: StdMutex<Vec<AgentOp>>,
+        ops: std::sync::Mutex<Vec<AgentOp>>,
         reads: AtomicUsize,
         events: Value,
         wait: Value,
@@ -769,7 +746,7 @@ mod tests {
     impl Default for ScriptedControl {
         fn default() -> Self {
             Self {
-                ops: StdMutex::new(Vec::new()),
+                ops: std::sync::Mutex::new(Vec::new()),
                 reads: AtomicUsize::new(0),
                 events: json!({
                     "gap": true,

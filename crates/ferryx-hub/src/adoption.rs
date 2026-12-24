@@ -253,12 +253,12 @@ where
     Fut: Future<Output = Result<T, AdoptionError>>,
 {
     let dir = hub_dir.to_owned();
-    let (scratch, copy) = tokio::task::spawn_blocking(move || scratch_copy(&dir, &from))
+    let (scratch, copy) = crate::running_bot::spawn_blocking(move || scratch_copy(&dir, &from))
         .await
         .map_err(io::Error::other)??;
     let result = read(copy).await;
     let cleanup = scratch.clone();
-    if let Err(error) = tokio::task::spawn_blocking(move || fs::remove_dir_all(cleanup))
+    if let Err(error) = crate::running_bot::spawn_blocking(move || fs::remove_dir_all(cleanup))
         .await
         .map_err(io::Error::other)
         .and_then(|removed| removed)
@@ -329,7 +329,7 @@ pub async fn archive_for_holder(
     }
     let dir = hub_dir.to_owned();
     Ok(
-        tokio::task::spawn_blocking(move || archive_before_replace(&dir, now))
+        crate::running_bot::spawn_blocking(move || archive_before_replace(&dir, now))
             .await
             .map_err(io::Error::other)??,
     )
@@ -364,7 +364,7 @@ fn read_ledger(hub_dir: &Path) -> Result<Ledger, AdoptionError> {
 /// [`read_ledger`] off the async runtime's threads.
 async fn read_ledger_blocking(hub_dir: &Path) -> Result<Ledger, AdoptionError> {
     let dir = hub_dir.to_owned();
-    tokio::task::spawn_blocking(move || read_ledger(&dir))
+    crate::running_bot::spawn_blocking(move || read_ledger(&dir))
         .await
         .map_err(io::Error::other)?
 }
@@ -372,7 +372,7 @@ async fn read_ledger_blocking(hub_dir: &Path) -> Result<Ledger, AdoptionError> {
 /// [`record_adopted`] off the async runtime's threads.
 async fn record_adopted_blocking(hub_dir: &Path, entry: AdoptedEntry) -> Result<(), AdoptionError> {
     let dir = hub_dir.to_owned();
-    tokio::task::spawn_blocking(move || record_adopted(&dir, entry))
+    crate::running_bot::spawn_blocking(move || record_adopted(&dir, entry))
         .await
         .map_err(io::Error::other)?
 }
@@ -400,7 +400,7 @@ pub fn adopted(hub_dir: &Path) -> Result<Vec<AdoptedEntry>, AdoptionError> {
 /// scratch directory first and only the copy is opened, so the archive is never written.
 pub async fn archived_goals(hub_dir: &Path) -> Result<Vec<ArchivedGoal>, AdoptionError> {
     let dir = hub_dir.to_owned();
-    let Some(archive) = tokio::task::spawn_blocking(move || latest_archive(&dir))
+    let Some(archive) = crate::running_bot::spawn_blocking(move || latest_archive(&dir))
         .await
         .map_err(io::Error::other)??
     else {

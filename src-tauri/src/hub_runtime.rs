@@ -15,7 +15,11 @@ pub(crate) mod holder_refs;
 // Supervisor chat (plan `goat-supervisor-lease-chat-ui` rev 4). `chat_seams` is the frozen
 // contract; each other module is owned by the lane its doc comment names.
 mod agent_memory;
+mod agent_memory_claude;
+mod agent_memory_codex;
+mod agent_memory_files;
 mod agent_memory_mhc;
+mod agent_memory_project;
 pub mod chat_attachments;
 pub(crate) mod chat_dispatch;
 pub(crate) mod chat_events;
@@ -51,6 +55,7 @@ pub(crate) use holder_forward::{holder_response, on_standby};
 
 use async_trait::async_trait;
 use ferryx_hub::agent_control::{AgentControl, AgentOp, TaskLauncher};
+use ferryx_hub::running_bot::BotSlot;
 use ferryx_hub::sessions::watch::Observation;
 use ferryx_hub::{Hub, HubConfig, HubError};
 use serde_json::{json, Value};
@@ -427,6 +432,8 @@ struct Generation {
 struct Installed {
     paired: Option<Arc<dyn ferryx_hub::paired_lane::PairedLaneHost>>,
     fence_gate: Option<Arc<ferryx_hub::supervisor::fence_gate::FenceGate>>,
+    #[cfg(feature = "hub-slack")]
+    slack_turns: Option<Arc<ferryx_hub::chat::slack_turn::SlackTurnConfig>>,
 }
 
 hub_slot! {

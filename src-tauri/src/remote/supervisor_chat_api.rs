@@ -548,8 +548,8 @@ pub(crate) async fn http_outbox_discard(
 pub(crate) fn attachment_error_response(
     error: &crate::hub_runtime::chat_attachments::AttachmentStageError,
 ) -> Response {
-    let status = StatusCode::from_u16(error.http_status())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let status =
+        StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -576,11 +576,7 @@ pub(crate) async fn http_stage_attachment(
     }
     let (bot_id, parsed) = parse_bot_and_body::<
         crate::hub_runtime::chat_attachments::StageAttachmentRequest,
-    >(
-        bot,
-        body,
-        "the body must be {name, mediaType, data, ...}",
-    );
+    >(bot, body, "the body must be {name, mediaType, data, ...}");
     let supervisor_id = match bot_id {
         Ok(id) => id,
         Err(()) => return invalid("supervisorId must be a string"),

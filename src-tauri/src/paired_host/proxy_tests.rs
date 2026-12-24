@@ -341,32 +341,62 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
     let (attaches, created) = (relay_attaches.clone(), creates.clone());
     let relay_gateway = Router::new()
         .route("/api/v1/capabilities", get(caps))
-        .route("/api/v1/sessions", post(move || {
-            let created = created.clone();
-            async move { created.fetch_add(1, SeqCst); axum::http::StatusCode::INTERNAL_SERVER_ERROR }
-        }))
+        .route(
+            "/api/v1/sessions",
+            post(move || {
+                let created = created.clone();
+                async move {
+                    created.fetch_add(1, SeqCst);
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
         .route("/api/v1/sessions/s", get(session))
-        .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade, uri: axum::http::Uri| {
-            let attaches = attaches.clone();
-            let relay_inputs_tx = relay_inputs_tx.clone();
-            async move {
-                attaches.fetch_add(1, SeqCst);
-                assert_eq!(uri.query(), Some("daemonEpoch=1&afterSequence=11"));
-                ws.on_upgrade(move |mut socket| async move {
-                    socket.send(attached("8")).await.unwrap();
-                    socket.send(Message::Binary(encode_frame(Metadata::Replay { start: Some(12), end: Some(12), gap: None }, b"relay", false).unwrap().into())).await.unwrap();
-                    let mut inputs = Vec::new();
-                    while let Some(Ok(message)) = socket.recv().await {
-                        match message {
-                            Message::Close(_) => break,
-                            Message::Binary(_) => inputs.push(message),
-                            _ => {}
+        .route(
+            "/api/v1/terminal/s",
+            get(move |ws: WebSocketUpgrade, uri: axum::http::Uri| {
+                let attaches = attaches.clone();
+                let relay_inputs_tx = relay_inputs_tx.clone();
+                async move {
+                    attaches.fetch_add(1, SeqCst);
+                    assert_eq!(uri.query(), Some("daemonEpoch=1&afterSequence=11"));
+                    ws.on_upgrade(move |mut socket| async move {
+                        socket.send(attached("8")).await.unwrap();
+                        socket
+                            .send(Message::Binary(
+                                encode_frame(
+                                    Metadata::Replay {
+                                        start: Some(12),
+                                        end: Some(12),
+                                        gap: None,
+                                    },
+                                    b"relay",
+                                    false,
+                                )
+                                .unwrap()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        let mut inputs = Vec::new();
+                        while let Some(Ok(message)) = socket.recv().await {
+                            match message {
+                                Message::Close(_) => break,
+                                Message::Binary(_) => inputs.push(message),
+                                _ => {}
+                            }
                         }
-                    }
-                    relay_inputs_tx.lock().await.take().unwrap().send(inputs).unwrap();
-                })
-            }
-        }));
+                        relay_inputs_tx
+                            .lock()
+                            .await
+                            .take()
+                            .unwrap()
+                            .send(inputs)
+                            .unwrap();
+                    })
+                }
+            }),
+        );
     let relay = super::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
         "a",
         relay_gateway,
@@ -558,7 +588,9 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
 }
 
 #[tokio::test]
-async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output() {
+async fn deferred_history_waits_for_a_request_and_rebuilds_the_pane_after_live_output() {
+    use std::sync::atomic::Ordering::SeqCst;
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let root = tempfile::tempdir().unwrap();
     let gateway = Router::new()
         .route("/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
@@ -566,18 +598,23 @@ async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output()
         .route("/api/v1/terminal/s", get(|ws: WebSocketUpgrade| async move {
             ws.on_upgrade(|mut socket| async move {
                 socket.send(Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"10","replayGap":{"requestedAfterSequence":"0","availableFromSequence":"10"},"deferredHistory":true}).to_string().into())).await.unwrap();
-                let Some(Ok(Message::Text(request))) = socket.recv().await else {
-                    panic!("expected the history request");
-                };
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(&request).unwrap(),
-                    json!({"type":"historyBackfill","generation":"7"})
-                );
                 let gap = crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 0, available_from_sequence: 10 };
                 for (metadata, bytes) in [
                     (Metadata::Replay { start: Some(1), end: Some(10), gap: Some(gap) }, b"TAIL".as_slice()),
                     (Metadata::Output { sequence: 11, gap: None }, b"live\x1b[c"),
-                    (Metadata::History { start: Some(1), end: Some(10), last: false }, b"older-"),
+                ] {
+                    socket.send(Message::Binary(encode_frame(metadata, bytes, false).unwrap().into())).await.unwrap();
+                }
+                let Some(Ok(Message::Text(request))) = socket.recv().await else {
+                    panic!("expected the history request");
+                };
+                assert!(ASKED.load(SeqCst), "history was requested before anyone needed it");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&request).unwrap(),
+                    json!({"type":"historyBackfill","generation":"7"})
+                );
+                for (metadata, bytes) in [
+                    (Metadata::History { start: Some(1), end: Some(10), last: false }, b"older-".as_slice()),
                     (Metadata::History { start: Some(1), end: Some(10), last: true }, b"rest"),
                 ] {
                     socket.send(Message::Binary(encode_frame(metadata, bytes, false).unwrap().into())).await.unwrap();
@@ -618,7 +655,13 @@ async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output()
         .reattach(&MachineClient::new(), &service)
         .await
         .unwrap();
-    for _ in 0..4 {
+    for received in 0..4 {
+        if received == 2 {
+            ASKED.store(true, SeqCst);
+            proxy.load_history().await.unwrap();
+            // A second ask while the first is on its way sends nothing.
+            proxy.load_history().await.unwrap();
+        }
         tokio::time::timeout(Duration::from_secs(5), proxy.receive())
             .await
             .unwrap()
@@ -628,6 +671,9 @@ async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output()
     while let Ok(chunk) = output.try_recv() {
         published.extend_from_slice(&chunk.bytes);
     }
+    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    assert!(published.ends_with(marker));
+    published.truncate(published.len() - marker.len());
     let find = |needle: &[u8]| {
         published
             .windows(needle.len())

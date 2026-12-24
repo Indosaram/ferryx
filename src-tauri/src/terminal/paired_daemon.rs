@@ -35,6 +35,12 @@ const ACK_OP: &str = "acknowledgeAgentOutcome";
 const BACKFILL_MAX_BYTES: usize = 2 * super::preferences::MAX_SESSION_HISTORY_BYTES;
 /// Slice size for republishing a rebuilt history into the local hub.
 const BACKFILL_PUBLISH_BYTES: usize = 64 * 1024;
+/// Live output kept while nobody has asked for the older history. Past this the history is
+/// fetched anyway, because a later rebuild needs all the output that followed the attach.
+const UNREQUESTED_LIVE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Ends a rebuilt history: an OSC no terminal acts on, so a viewer knows the older rows are all
+/// in and can put its viewport back where the reader left it.
+pub(crate) const HISTORY_REBUILT: &[u8] = b"\x1b]6973;ferryx-history\x1b\\";
 /// The codes an owner without operation-tagged error frames answers a rejected
 /// acknowledgement with while its session lives. Such an owner admits its machine
 /// socket only for a local PTY (`machine_pty`), so its router takes the local
@@ -148,11 +154,13 @@ pub struct Proxy {
     backfill: Option<Backfill>,
 }
 
-/// A host sent only the newest tail of an over-budget replay and now sends the whole
-/// history in chunks. Live output keeps rendering meanwhile; once the last chunk lands the
+/// A host sent only the newest tail of an over-budget replay and holds the whole history back
+/// until this client asks for it ([`Proxy::load_history`]), then sends it in chunks.
+/// Live output keeps rendering meanwhile; once the last chunk lands the
 /// pane is rebuilt from the history plus the live output that followed it.
 #[derive(Default)]
 struct Backfill {
+    requested: bool,
     history: Vec<u8>,
     live: Vec<u8>,
     /// Over [`BACKFILL_MAX_BYTES`]: the remaining chunks are drained and dropped.
@@ -458,13 +466,6 @@ impl Proxy {
         // A rebuild from an earlier socket cannot continue on this one.
         self.backfill = None;
         if deferred_history {
-            transport
-                .send(Message::Text(
-                    serde_json::json!({"type":"historyBackfill","generation":generation})
-                        .to_string()
-                        .into(),
-                ))
-                .await?;
             self.backfill = Some(Backfill::default());
         }
         self.hub.record_initial_size(&self.id, cols, rows);
@@ -479,6 +480,28 @@ impl Proxy {
             self.remote_pid = transport.remote_pid;
         }
         self.transport = Some(transport);
+        Ok(())
+    }
+    /// Asks the host for the history it held back at attach. Does nothing when there is none or
+    /// it is already on its way.
+    pub(crate) async fn load_history(&mut self) -> Result<()> {
+        let (Some(generation), Some(transport), Some(backfill)) = (
+            self.controller,
+            self.transport.as_mut(),
+            self.backfill
+                .as_mut()
+                .filter(|backfill| !backfill.requested),
+        ) else {
+            return Ok(());
+        };
+        transport
+            .send(Message::Text(
+                serde_json::json!({"type":"historyBackfill","generation":generation})
+                    .to_string()
+                    .into(),
+            ))
+            .await?;
+        backfill.requested = true;
         Ok(())
     }
     pub(crate) fn recovery_delay(&self) -> Duration {
@@ -808,6 +831,7 @@ impl Proxy {
         for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
             self.hub.publish(&self.id, slice.to_vec());
         }
+        self.hub.publish(&self.id, HISTORY_REBUILT.to_vec());
     }
     /// One bounded message at a time; consumers subscribe to the native hub.
     /// Lifecycle JSON is returned to the owner and never rendered as PTY bytes.
@@ -878,6 +902,9 @@ impl Proxy {
                 if live {
                     if let Some(backfill) = self.backfill.as_mut() {
                         backfill.append(true, frame.terminal_bytes);
+                        if backfill.live.len() > UNREQUESTED_LIVE_MAX_BYTES {
+                            self.load_history().await?;
+                        }
                     }
                 }
                 if let Some(end) = end {

@@ -14,7 +14,7 @@ use ferryx_hub::HubConfig;
 use serde_json::{json, Value};
 
 use super::{HostedBot, HUB_SERVER};
-use crate::daemon::protocol::SupervisorBotsAction;
+use crate::daemon::protocol::{DaemonRequest, SupervisorBotsAction};
 use crate::daemon::server::DaemonServer;
 use crate::daemon::supervisor_lease_client::LeaseTransport;
 use crate::daemon::supervisor_lease_role::{
@@ -139,7 +139,7 @@ async fn run_action(
             claim_hosting(state, &bot).await?;
             let (hosted, reporting) = (bot.clone(), Arc::clone(state));
             let (changed, mut answer) = detached(async move {
-                let switched = super::switch_hosted_bot(server, Some(bot.clone())).await;
+                let switched = super::switch_hosted_bot(server, None, Some(bot.clone())).await;
                 if !matches!(switched, Ok(None))
                     && !crate::supervisor_checkpoint::shared().hub_stopped()
                 {
@@ -157,11 +157,13 @@ async fn run_action(
             answer["changed"] = json!(changed);
             Ok(answer)
         }
-        SupervisorBotsAction::Unhost => {
+        SupervisorBotsAction::Unhost { supervisor_id } => {
+            // The bot the owner confirmed: the switch refuses when another one is hosted by then.
+            let confirmed = supervisor_id.as_deref().map(parse).transpose()?;
             let server = switching_daemon()?;
             let reporting = Arc::clone(state);
             let (changed, handover) = detached(async move {
-                let switched = super::switch_hosted_bot(server, None).await;
+                let switched = super::switch_hosted_bot(server, confirmed, None).await;
                 // Unreachable now: [`follow_hosting`] reports it once the relay is back.
                 let _ = report_or_retry(&reporting).await;
                 let left = switched?;
@@ -187,6 +189,10 @@ async fn run_action(
             supervisor_id,
             operation,
         } => call(state, parse(&supervisor_id)?, *operation).await,
+        SupervisorBotsAction::Forward {
+            supervisor_id,
+            request,
+        } => forward(state, parse(&supervisor_id)?, *request).await,
     }
 }
 
@@ -281,8 +287,8 @@ async fn standing(state: &Arc<RemoteGatewayState>, bot: &SupervisorId) -> Value 
             "SUPERVISOR_HUB_STARTING".to_owned(),
             format!("this machine holds '{bot}' and is still taking over its state; `ferryx-cli supervisor bots list` shows when something is wrong with it"),
         ))
-    } else if let (false, Some(block)) = (runs_here, checkpoints.block_reason()) {
-        Some((block.code().to_owned(), block.to_string()))
+    } else if let (false, Some(block)) = (runs_here, checkpoints.explained_block()) {
+        Some((block.block.code().to_owned(), block.to_string()))
     } else if holder.is_some() {
         None
     } else if let Err(failure) = reported {
@@ -754,7 +760,7 @@ async fn host_and_take(
 ) -> Result<bool, RequestFailure> {
     let checkpoints = crate::supervisor_checkpoint::shared();
     let under_way = checkpoints.begin_move();
-    *left = super::switch_hosted_bot(Arc::clone(&server), Some(bot.clone())).await?;
+    *left = super::switch_hosted_bot(Arc::clone(&server), None, Some(bot.clone())).await?;
     // The bot is asked to run here (D14), so an earlier `hub stop` on this machine ends with the
     // move; it stands again when the move fails.
     let stopped = super::supervisor_launch().filter(|_| checkpoints.hub_stopped());
@@ -778,11 +784,12 @@ async fn host_and_take(
     drop(under_way);
     // Back to the bot this machine ran, unless another switch replaced this one meanwhile.
     if let (Err(failure), Some(previous)) = (&taken, left.as_ref()) {
-        if super::hosted_bot().as_ref() == Some(&bot) {
-            let back = super::switch_hosted_bot(server, previous.hosted.bot().cloned()).await;
-            if let Err(error) = back {
+        let before = previous.hosted.bot().cloned();
+        match super::switch_hosted_bot(server, Some(bot.clone()), before).await {
+            Err(error) if error.code != super::SUPERVISOR_NOT_HOSTED => {
                 tracing::warn!(code = %error.code, "the previous supervisor bot did not come back: {}", error.message);
             }
+            _ => {}
         }
         tracing::warn!(%bot, code = %failure.code, "supervisor bot move failed: {}", failure.message);
     }
@@ -879,6 +886,42 @@ async fn call(
             "a call to another machine's bot must be a supervisor operation naming that bot",
         ));
     }
+    let (relay, hosts) = foreign_channel(state)?;
+    super::foreign_bot::call_foreign_bot(relay.as_ref(), &hosts, &bot, operation).await
+}
+
+/// The desktop's own request for a bot another machine holds (D18), answered by that machine.
+async fn forward(
+    state: &Arc<RemoteGatewayState>,
+    bot: SupervisorId,
+    request: DaemonRequest,
+) -> Result<Value, RequestFailure> {
+    let (relay, hosts) = foreign_channel(state)?;
+    // Boxed: the daemon's request-dispatch stack.
+    let answer = Box::pin(super::foreign_bot::forward_over(
+        &super::HOLDER_LOOKUP,
+        &super::foreign_bot::foreign_link(&bot),
+        relay.as_ref(),
+        &hosts,
+        &super::holder_link::AccountService,
+        state,
+        &bot,
+        &request,
+    ))
+    .await?;
+    serde_json::to_value(answer).map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))
+}
+
+/// The relay and the paired machines another machine's bot is reached through.
+fn foreign_channel(
+    state: &Arc<RemoteGatewayState>,
+) -> Result<
+    (
+        Arc<dyn LeaseTransport>,
+        super::holder_link::ServicePairedHosts,
+    ),
+    RequestFailure,
+> {
     let relay = transport(state).ok_or_else(|| {
         RequestFailure::new(
             SUPERVISOR_RELAY_UNREACHABLE,
@@ -891,8 +934,7 @@ async fn call(
             "this daemon has no paired machines service",
         )
     })?;
-    let hosts = super::holder_link::ServicePairedHosts(hosts);
-    super::foreign_bot::call_foreign_bot(relay.as_ref(), &hosts, &bot, operation).await
+    Ok((relay, super::holder_link::ServicePairedHosts(hosts)))
 }
 
 /// The live relay control session.

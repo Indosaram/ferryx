@@ -38,7 +38,8 @@ vi.mock("./deviceIdentity", () => ({
   suggestDeviceName: () => "Test Device",
 }));
 
-vi.mock("../lib/storageKeys", () => ({
+vi.mock("../lib/storageKeys", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/storageKeys")>()),
   getOrCreateInstallationId: () => "test-install-id",
 }));
 

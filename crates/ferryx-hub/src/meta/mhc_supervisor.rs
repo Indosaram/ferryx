@@ -472,7 +472,7 @@ impl Inner {
             .clone();
         match pool {
             Some((pool, runtime)) => {
-                tokio::spawn(async move {
+                crate::running_bot::spawn(async move {
                     if let Err(error) =
                         crate::usage::record_call(&pool, runtime.roles(), &call).await
                     {
@@ -514,7 +514,7 @@ impl Inner {
             .to_owned();
         let now = chrono::Utc::now().timestamp_millis();
         let role = role.to_owned();
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             match crate::spend_guard::record_offer(
                 &pool,
                 &role,
@@ -547,7 +547,7 @@ impl Inner {
             .unwrap_or("overage");
         let role = role.to_owned();
         let reason = reason.to_owned();
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let now = chrono::Utc::now().timestamp_millis();
             if let Err(error) =
                 crate::spend_guard::fence_overage(&pool, &role, "overage", now).await
@@ -569,7 +569,7 @@ impl Inner {
             .unwrap_or("quota")
             .to_owned();
         let role = role.to_owned();
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let now = chrono::Utc::now().timestamp_millis();
             match crate::spend_guard::fence_overage(&pool, &role, "quota_blocked", now).await {
                 Ok(()) => {
@@ -592,7 +592,7 @@ impl Inner {
             .unwrap_or("quota")
             .to_owned();
         let lane = lane.to_owned();
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let now = chrono::Utc::now().timestamp_millis();
             match crate::spend_guard::mark_quota_blocked(&pool, &lane, &reason, now).await {
                 Ok(notice) => {

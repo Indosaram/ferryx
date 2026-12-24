@@ -6,6 +6,8 @@
 //       [--gha 6] [--hosts 1] [--host-shards 8] [--workflow-ref main]
 // --gha: hosted runners; --hosts: builds started through build-remote.sh, which picks and claims
 // each host; --host-shards: shards per host. REV has to be pushed. Exit 0 only on a full PASS.
+// A host job compiles ferryx_lib, so it only takes a host with 16 GB of free RAM.
+// FERRYX_BUILD_ONLY_HOST=<roster name> pins the host job to one host, for tests.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +16,10 @@ import { merge } from "./shard.mjs";
 
 const REPO = process.env.FERRYX_FARM_REPO ?? "Indosaram/ferryx";
 const RUNNER = { linux: "ubuntu-latest", darwin: "macos-15", windows: "windows-latest" };
+// What the picker must see free on a host before it compiles ferryx_lib there.
+const HOST_RAM_FLOOR_GB = "16";
+
+export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
 
 // Hosts take the last shards, runners share the rest evenly.
 export function plan({ shards, gha, hosts, hostShards }) {
@@ -55,28 +61,81 @@ async function onGha(groups, { sha, os, shards, dir, workflowRef, tag }) {
   return readResults(out);
 }
 
-async function onHost(index, { sha, os, shards, dir, tag }, n) {
-  const slug = `${tag}-h${n}`;
-  const script = `set -e
-for c in "$HOME/code/ferryx" "$HOME/code/project/ferryx" "$HOME/ferryx"; do [ -d "$c/.git" ] && break; done
+// The submodule checkout the batch gate uses too.
+const SUBMODULE_LIB = readFileSync(join(import.meta.dir, "../lib/batch-setup.sh"), "utf8");
+
+export function hostScript({ sha, shards, index, slug }) {
+  return `set -e
+${SUBMODULE_LIB}
+c=""
+for cand in "\${FERRYX_CANONICAL_ROOT:-}" "$HOME/code/ferryx" "$HOME/code/project/ferryx" "$HOME/ferryx"; do
+  [ -n "$cand" ] && [ -d "$cand/.git" ] && { c="$cand"; break; }
+done
+[ -n "$c" ] || { echo "fleet: no canonical ferryx clone found on $(uname -n)" >&2; exit 1; }
 w="$(dirname "$c")/ferryx-wt/${slug}"; export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
-git -C "$c" fetch -q origin ${sha}
-trap 'cd "$HOME"; git -C "$c" worktree remove --force "$w"; git -C "$c" worktree prune' EXIT
+git -C "$c" cat-file -e "${sha}^{commit}" 2>/dev/null || git -C "$c" fetch -q origin ${sha}
+trap 'cd "$HOME" || true; git -C "$c" worktree remove --force "$w" >/dev/null 2>&1 || rm -rf -- "$w"; git -C "$c" worktree prune >/dev/null 2>&1 || true' EXIT
 git -C "$c" worktree add -q --detach "$w" ${sha}
-cd "$w"; git submodule update -q --init --recursive --depth 1
+cd "$w"
+if [ -f .gitmodules ]; then
+  submods="$(git config -f .gitmodules --get-regexp '^submodule\\..*\\.path$' 2>/dev/null || true)"
+  while read -r key p; do
+    [ -n "$p" ] || continue
+    key="\${key%.path}"
+    cfg_url="$(git config --get "$key.url" 2>/dev/null || true)"
+    mod_url="$(git config -f .gitmodules --get "$key.url" 2>/dev/null || true)"
+    url="\${cfg_url:-$mod_url}"
+    [ -n "$url" ] || { echo "fleet: missing submodule URL for $p" >&2; exit 1; }
+    case "$url" in
+      /*|file://*)
+        src="\${url#file://}"
+        if [ ! -d "$src" ] || { [ ! -e "$src/.git" ] && { [ ! -f "$src/HEAD" ] || [ ! -d "$src/objects" ]; }; }; then
+          echo "fleet: missing submodule source for $p at $url" >&2
+          exit 1
+        fi
+        ;;
+    esac
+    fx_submodule_checkout "$c" "$p" || {
+      echo "fleet: failed to check out submodule $p from $url" >&2
+      exit 1
+    }
+    [ -e "$w/$p/.git" ] || {
+      echo "fleet: submodule $p was not checked out from $url" >&2
+      exit 1
+    }
+  done <<EOF_SUBMOD
+$submods
+EOF_SUBMOD
+fi
 bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile >/dev/null; bun run --cwd ui build >/dev/null
-[ "$(uname -s)" = Linux ] || bun scripts/fetch-ffmpeg.mjs
-sdk="$w/src-tauri/resources/ffmpeg/sdk"; export PATH="$sdk/bin:$PATH" DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib" CARGO_INCREMENTAL=0
+sdk="$w/src-tauri/resources/ffmpeg/sdk"
+if [ -z "\${FFMPEG_DIR:-}" ] && [ -f "$w/scripts/fetch-ffmpeg.mjs" ]; then
+  if [ -d "$c/src-tauri/resources/ffmpeg/sdk" ] && cmp -s "$c/src-tauri/resources/ffmpeg/pin.json" "$w/src-tauri/resources/ffmpeg/pin.json"; then
+    mkdir -p "$sdk" && cp -R "$c/src-tauri/resources/ffmpeg/sdk/." "$sdk/"
+  fi
+  bun scripts/fetch-ffmpeg.mjs >/dev/null
+fi
+export PATH="\${FFMPEG_DIR:-$sdk}/bin:$PATH" LD_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" DYLD_FALLBACK_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib" CARGO_INCREMENTAL=0
 bun scripts/test-fleet/shard.mjs build --out fleet-out
 rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fleet-out --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
-for f in fleet-results/shard-*.json; do echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
+for f in fleet-results/shard-*.json; do [ -e "$f" ] || continue; echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
 exit $rc`;
+}
+
+export async function onHost(index, { sha, os, shards, dir, tag }, n) {
+  const slug = `${tag}-h${n}`;
+  const script = hostScript({ sha, shards, index, slug });
   // Written as it runs, so a stuck host can be looked at.
+  mkdirSync(dir, { recursive: true });
   const log = join(dir, `host-${slug}.log`);
-  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, "bash", join(import.meta.dir, "../build-remote.sh"), "--os", os, "--no-preflight", slug, "--", "bash", "-c", script], { env: { ...process.env, FERRYX_BUILD_NO_CLOUD: "1" } });
+  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, "bash", join(import.meta.dir, "../build-remote.sh"), "--os", os, "--no-preflight", slug, "--", "bash", "-c", script], { env: hostEnv(process.env) });
   const code = await p.exited, text = readFileSync(log, "utf8");
   const got = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => JSON.parse(gunzipSync(Buffer.from(m[1], "base64")).toString()));
   console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${index.length} shards, log ${log}`);
+  if (code !== 0 && got.length === 0) {
+    const errLine = text.split(/\r?\n/).findLast(l => /^fleet: |^fatal: /.test(l));
+    if (errLine) console.error(errLine);
+  }
   return got;
 }
 

@@ -15,8 +15,6 @@ export const CHAT_ATTACHMENTS_NOT_QUEUEABLE = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
 export const CHAT_OFFLINE = "OFFLINE";
 /** The op has no route on this transport (harness writes on the phone). */
 export const CHAT_OP_UNAVAILABLE = "OP_UNAVAILABLE";
-/** Wave 0 stub returned until Wave 1 implements the owning handler. */
-export const CHAT_NOT_IMPLEMENTED = "NOT_IMPLEMENTED";
 
 export type PermissionMode = "supervised" | "auto" | "plan" | "full_access";
 export type HarnessKind = "mhc" | "claude_code" | "codex" | "opencode" | "cursor" | "acp" | "custom";
@@ -75,6 +73,8 @@ export type SupervisorTurn = {
   readonly durationMs: number | null;
   readonly error: string | null;
   readonly createdAt: string;
+  /** The send that made this turn, told by thread detail of a current holder. */
+  readonly requestId?: string;
 };
 
 export type FoldedChildSummary = {
@@ -229,14 +229,6 @@ export type CancelTurnResult = {
   readonly status: string;
 };
 
-/** Payload sent when staging an attachment before `sendTurn`. */
-export type StageAttachmentInput = {
-  readonly name: string;
-  readonly mediaType: string;
-  /** Standard base64 of the bytes, without a `data:` prefix. */
-  readonly data: string;
-};
-
 /** The hub's limits on a turn's images (supervisor_chat MAX_TURN_IMAGES / MAX_TURN_IMAGE_BYTES). */
 export const MAX_TURN_IMAGES = 8;
 export const MAX_TURN_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -384,7 +376,8 @@ export type ChatAnswers = {
   readonly deleteHarness: { readonly deleted: boolean; readonly harnessId: string };
   readonly runtimeStamps: { readonly stamps: readonly RuntimeStamp[] };
   /** `sync` is absent from an older daemon. */
-  readonly queryMemories: { readonly memories: readonly SyncedMemory[]; readonly sync?: MemorySync };
+  /** `answeredOn`: the label of the computer that answered, added by a client that asks more than one. */
+  readonly queryMemories: { readonly memories: readonly SyncedMemory[]; readonly sync?: MemorySync; readonly answeredOn?: string };
   readonly putMemory: { readonly memory: SyncedMemory };
   readonly forgetMemory: { readonly forgotten: true; readonly memoryId: string };
   readonly outboxList: OutboxList;
@@ -473,8 +466,6 @@ export interface SupervisorChatTransport {
    * on the phone a changed `threadEvents` read while no `supervisorChat` frame has arrived yet.
    */
   watchThread(threadId: string, onChange: () => void): () => void;
-  /** Stages an attachment before `sendTurn` (stubbed `NOT_IMPLEMENTED` until Wave 1). */
-  stageAttachment?(input: StageAttachmentInput): Promise<ChatResult<AttachmentRef>>;
 }
 
 const CHAT_EVENT_KINDS = new Set([

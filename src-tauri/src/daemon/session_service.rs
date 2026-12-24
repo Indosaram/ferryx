@@ -3238,15 +3238,36 @@ impl DaemonSessionService {
         })
     }
 
+    /// Detail for a session owned by the machine journal only (never falls back to
+    /// `desktop_gui_detail`). Agent-state ingress uses this to tell machine-owned panes from local
+    /// desktop GUI panes so local panes still walk their own PTY to prove `mhc` ownership.
+    pub(crate) fn machine_journal_detail(
+        &self,
+        id: &str,
+    ) -> Result<crate::remote::machine_protocol::SessionDetail, String> {
+        let Some(record) = self.workspace_service.journal.session(id)? else {
+            return Err("SESSION_NOT_FOUND".into());
+        };
+        self.resolve_machine_journal_detail(id, record)
+    }
+
     pub(crate) fn machine_detail(
         &self,
         id: &str,
         epoch: crate::scoped_contracts::Epoch,
     ) -> Result<crate::remote::machine_protocol::SessionDetail, String> {
-        use crate::remote::machine_protocol::SessionDetail;
-        let Some(mut record) = self.workspace_service.journal.session(id)? else {
+        let Some(record) = self.workspace_service.journal.session(id)? else {
             return self.desktop_gui_detail(id, epoch);
         };
+        self.resolve_machine_journal_detail(id, record)
+    }
+
+    fn resolve_machine_journal_detail(
+        &self,
+        id: &str,
+        mut record: crate::remote::machine_operation_journal::MachineSession,
+    ) -> Result<crate::remote::machine_protocol::SessionDetail, String> {
+        use crate::remote::machine_protocol::SessionDetail;
         let process = self.machine_process(id);
         if let Some(exit) = record.exit.take() {
             let handed_over_alive = matches!(&process, Some(MachineProcess::Pty(pty))

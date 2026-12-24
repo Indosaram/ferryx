@@ -235,9 +235,17 @@ pub struct HarnessDiscovery {
     pub machine_id: String,
 }
 
-/// Whether `var` holds a non-blank value on this machine. Only this bool ever leaves the hub.
+/// The active bot's own BYOK key named `var`: a bot other than `default` never gets the key the
+/// daemon's environment holds.
+fn byok_secret(var: &str) -> Option<String> {
+    crate::hub_env::var(var)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+}
+
+/// Whether `var` holds a non-blank value for the active bot. Only this bool ever leaves the hub.
 fn env_var_configured(var: &str) -> bool {
-    std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
+    byok_secret(var).is_some()
 }
 
 /// Immutable execution stamp persisted for every supervisor/worker turn.
@@ -336,7 +344,7 @@ impl TurnImageDir {
         }
         let name = format!("ferryx-turn-images-{}", uuid::Uuid::new_v4());
         let dir = std::env::temp_dir().join(name);
-        let written = tokio::task::spawn_blocking(move || {
+        let written = crate::running_bot::spawn_blocking(move || {
             // Owned from here on: a failed write below still removes the directory.
             let mut written = Self {
                 dir,
@@ -361,7 +369,7 @@ impl TurnImageDir {
     /// Removes the directory now, off the async workers.
     async fn remove(mut self) {
         let dir = std::mem::take(&mut self.dir);
-        let removed = tokio::task::spawn_blocking(move || remove_image_dir(&dir)).await;
+        let removed = crate::running_bot::spawn_blocking(move || remove_image_dir(&dir)).await;
         if let Err(error) = removed {
             tracing::warn!(%error, "turn image dir removal stopped");
         }
@@ -376,7 +384,9 @@ impl Drop for TurnImageDir {
         let dir = std::mem::take(&mut self.dir);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(move || remove_image_dir(&dir));
+                runtime.spawn_blocking(crate::running_bot::carry_blocking(move || {
+                    remove_image_dir(&dir)
+                }));
             }
             Err(_) => remove_image_dir(&dir),
         }
@@ -751,7 +761,7 @@ pub async fn execute_turn(
         )));
     }
     // `to_view` looks the command up on PATH: filesystem work, off the async workers.
-    let (profile, view) = tokio::task::spawn_blocking(move || {
+    let (profile, view) = crate::running_bot::spawn_blocking(move || {
         let view = profile.to_view();
         (profile, view)
     })
@@ -840,7 +850,7 @@ async fn execute_cli_subprocess(
     // The PATH/PATHEXT search and the workspace check touch the filesystem: off the async workers.
     let command = profile.command.clone();
     let workspace = req.workspace_path.clone();
-    let (program, workspace_dir) = tokio::task::spawn_blocking(move || {
+    let (program, workspace_dir) = crate::running_bot::spawn_blocking(move || {
         let workspace_dir = workspace.filter(|ws| Path::new(ws).is_dir());
         (discovery::spawn_program(&command), workspace_dir)
     })
@@ -877,6 +887,7 @@ async fn execute_cli_subprocess(
     ));
 
     let mut cmd = Command::new(&program);
+    crate::child_env::bot_env(cmd.as_std_mut());
     // A turn abandoned by its task (timeout, generation end) never leaves the CLI running: the
     // `ProcessTree` guard below kills its whole tree, `kill_on_drop` the direct child.
     #[cfg(unix)]
@@ -901,13 +912,13 @@ async fn execute_cli_subprocess(
     if let Some(ws) = workspace_dir {
         cmd.current_dir(ws);
     }
-    // Local-only BYOK pass-through: reads from the executing host's env and never persists/echoes.
+    // Local-only BYOK pass-through: reads on the executing host and never persists/echoes. A key
+    // the bot does not have is not inherited from the daemon either.
     if let Some(env_name) = byok_env_var {
-        if let Ok(secret) = std::env::var(env_name) {
-            if !secret.trim().is_empty() {
-                cmd.env(env_name, secret);
-            }
-        }
+        match byok_secret(env_name) {
+            Some(secret) => cmd.env(env_name, secret),
+            None => cmd.env_remove(env_name),
+        };
     }
 
     let mut child = cmd

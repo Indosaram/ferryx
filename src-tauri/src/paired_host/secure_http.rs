@@ -14,7 +14,7 @@ use super::{
     path_select::{AttachPath, CandidatePath},
     relay_mux::{self, MuxKey, OpenChannelOutcome},
 };
-use crate::remote::attach_crypto::MAX_ATTACH_FRAME;
+use crate::remote::attach_crypto::MAX_ATTACH_PLAINTEXT;
 use crate::remote::relay_mux::RelayMuxStream;
 use crate::remote::relay_server::SessionKind;
 use std::{
@@ -968,8 +968,7 @@ async fn establish_stream_with_path(
                     .await
                     .map_err(|cause| {
                         if path == AttachPath::Direct {
-                            if let (Some(hid), Some(epoch)) =
-                                (host_id_bg.as_deref(), direct_epoch)
+                            if let (Some(hid), Some(epoch)) = (host_id_bg.as_deref(), direct_epoch)
                             {
                                 super::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
                                     hid,
@@ -1030,6 +1029,11 @@ async fn establish_stream_with_path(
 }
 
 impl SecureHttpSession {
+    #[cfg(test)]
+    pub(crate) fn over(stream: RelayAttachedStream) -> Self {
+        Self { stream }
+    }
+
     /// Attaches through one origin that leads straight to the machine's gateway - an `ssh -W`
     /// forward - with no relay candidate. Only the machine holding `attach`'s static key under
     /// `machine_id` completes the Noise IK handshake, so whatever answers the forward is proven.
@@ -1107,7 +1111,7 @@ impl SecureHttpSession {
         let bytes = encode_request(method, path_and_query, headers, body)
             .map_err(|error| (error, false))?;
         let mut sent_any = false;
-        for chunk in bytes.chunks(MAX_ATTACH_FRAME) {
+        for chunk in bytes.chunks(MAX_ATTACH_PLAINTEXT) {
             if self.stream.send_frame(chunk).await.is_err() {
                 return Err((ClientError::local("HOST_UNAVAILABLE"), sent_any));
             }

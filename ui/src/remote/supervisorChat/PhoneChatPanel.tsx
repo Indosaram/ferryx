@@ -7,14 +7,13 @@
 import { Brain, Cpu, GitBranch } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
 
-import type { SupervisorBotSummary } from "../../components/supervisorChat/BotRosterRail";
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { SyncedMemoryDrawer } from "../../components/supervisorChat/SyncedMemoryDrawer";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { cn } from "../../lib/cn";
-import { encodeTurnAttachment, type SupervisorChatClient } from "../../lib/supervisorChat";
+import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { MobileSheet } from "../chat/MobileSheet";
@@ -32,6 +31,8 @@ export type PhoneChatInputs = {
   readonly holderMachineId: string | null;
   readonly fetchFor: (machineId: string) => SupervisorFetch | null;
   readonly bus: Pick<SupervisorFrameBus, "subscribe">;
+  /** The bot the requests of `fetchFor` name; null for the one the holder hosts. */
+  readonly botId?: string | null;
 };
 
 /** A chat client already routed to the holder (the QA harness), named by the holder's label. */
@@ -48,12 +49,6 @@ export type PhoneChatPanelProps = {
   readonly feed?: readonly ChatFeedEntry[];
   /** Extra composer controls beside Send (the voice button). */
   readonly composerActions?: ReactNode;
-  /** Multi-bot roster entries for switching between supervisor bots. */
-  readonly bots?: readonly SupervisorBotSummary[];
-  /** Currently active supervisor bot id. */
-  readonly activeBotId?: string | null;
-  /** Called when the user selects another supervisor bot in the roster rail. */
-  readonly onSelectBot?: (supervisorId: string) => void;
   /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
   readonly decisionItems?: readonly DecisionShelfItem[];
   /** True when device access is revoked; wipes persisted drafts immediately. */
@@ -109,9 +104,6 @@ function PhoneChatView({
   variant,
   feed,
   composerActions,
-  bots,
-  activeBotId,
-  onSelectBot,
   decisionItems,
   revoked = false,
   fill = false,
@@ -286,25 +278,10 @@ function PhoneChatView({
           </>
         ) : undefined}
         composerActions={composerActions}
-        bots={bots}
-        activeBotId={activeBotId}
-        onSelectBot={onSelectBot}
         decisionItems={decisionItems}
         hostId={routing.holder?.machineId ?? "direct"}
         offline={!routing.holderReachable}
         revoked={revoked}
-        onStageAttachment={async (file, signal) => {
-          if (signal.aborted) throw new Error("Attachment upload cancelled");
-          const encoded = await encodeTurnAttachment(file);
-          if (signal.aborted) throw new Error("Attachment upload cancelled");
-          const res = await client.stageAttachment({
-            name: encoded.name,
-            mediaType: file.type || encoded.mime,
-            data: encoded.data,
-          });
-          if (!res.ok) throw new Error(res.error.message);
-          return res.value;
-        }}
         nowMs={nowMs}
         className={fill ? "min-h-0 flex-1" : undefined}
       />
@@ -340,7 +317,7 @@ function PhoneChatView({
         </div>
       </MobileSheet>
 
-      <SyncedMemoryDrawer client={client} open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
+      <SyncedMemoryDrawer client={client} computer="the computer that answered" open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
 
       <MobileSheet open={sheet === "children"} onOpenChange={closeSheet} title="Sub-threads" ariaLabel="Sub-threads" testId="phone-chat-children-sheet">
         <FoldedChildrenSection

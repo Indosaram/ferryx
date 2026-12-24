@@ -68,8 +68,8 @@ export function parseTranscriptPage(value: unknown): TranscriptPage | null {
 }
 
 /** The desktop's page loader: the daemon's `transcript` read over the Tauri command. */
-export async function loadDesktopTranscriptPage(cursor: number): Promise<TranscriptPage> {
-  const page = parseTranscriptPage(await readSupervisorTranscriptPage(cursor));
+export async function loadDesktopTranscriptPage(cursor: number, supervisorId?: string): Promise<TranscriptPage> {
+  const page = parseTranscriptPage(await readSupervisorTranscriptPage(cursor, supervisorId));
   if (!page) throw new Error("The supervisor transcript reply was not a transcript page");
   return page;
 }

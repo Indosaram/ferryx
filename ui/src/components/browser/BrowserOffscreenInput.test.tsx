@@ -112,6 +112,9 @@ describe("BrowserOffscreenInput", () => {
     vi.useFakeTimers();
     try {
       render(<BrowserOffscreenInput browserId="b1" />);
+      // Only the pane on screen answers; a layer without an area is a hidden pane.
+      const layer = screen.getByTestId("browser-offscreen-input");
+      layer.getBoundingClientRect = () => ({ left: 100, top: 50, right: 900, bottom: 650, width: 800, height: 600, x: 100, y: 50, toJSON: () => ({}) });
       await vi.waitFor(() => expect(events.handlers.get("browser_osr_context_menu")?.length ?? 0).toBeGreaterThan(0));
 
       emit("browser_osr_context_menu", {

@@ -38,6 +38,23 @@ pub struct PairedSessionActorIdentity {
     pub generation: Option<u64>,
 }
 
+/// Fetches the older history a paired host held back at attach.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_paired_load_history(
+    daemon: State<'_, Arc<DaemonClient>>,
+    backend_session_id: String,
+) -> std::result::Result<(), crate::ipc::IpcError> {
+    use crate::daemon::protocol::DaemonResponse;
+
+    match daemon.paired_load_history(backend_session_id).await? {
+        DaemonResponse::PairedHistoryRequested => Ok(()),
+        other => Err(crate::ipc::IpcError::internal(format!(
+            "Unexpected daemon response: {other:?}"
+        ))),
+    }
+}
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_retry_paired_session<R: tauri::Runtime>(

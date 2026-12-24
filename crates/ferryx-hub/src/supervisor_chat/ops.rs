@@ -562,7 +562,7 @@ pub async fn run_op(
         ChatOp::ListHarnesses {} => {
             let harnesses = harness::list_harnesses(pool).await.map_err(hub_failure)?;
             // `to_view` looks each command up on PATH: filesystem work, off the async workers.
-            let views = tokio::task::spawn_blocking(move || {
+            let views = crate::running_bot::spawn_blocking(move || {
                 harnesses.iter().map(|h| h.to_view()).collect::<Vec<_>>()
             })
             .await
@@ -571,7 +571,7 @@ pub async fn run_op(
         }
         ChatOp::DiscoverHarnesses {} => {
             let machine_id = installed_machine_id();
-            let candidates = tokio::task::spawn_blocking(harness::discover_local_harnesses)
+            let candidates = crate::running_bot::spawn_blocking(harness::discover_local_harnesses)
                 .await
                 .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
             to_value(&harness::HarnessDiscovery {
@@ -584,7 +584,7 @@ pub async fn run_op(
                 .await
                 .map_err(hub_failure)?;
             // `to_view` looks the command up on PATH: filesystem work, off the async workers.
-            let view = tokio::task::spawn_blocking(move || profile.to_view())
+            let view = crate::running_bot::spawn_blocking(move || profile.to_view())
                 .await
                 .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
             Ok(json!({ "harness": view }))

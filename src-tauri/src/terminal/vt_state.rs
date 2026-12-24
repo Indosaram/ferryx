@@ -82,7 +82,10 @@ pub struct TerminalStateRecorder {
     params: Vec<u8>,
     csi_ignored: bool,
     private: bool,
-    sgr: Vec<Vec<u8>>,
+    /// Attributes in effect, each under the group a later one of its kind replaces.
+    sgr: Vec<(u8, Vec<u8>)>,
+    /// Buffers of attributes no longer in effect, reused by the next ones.
+    spare: Vec<Vec<u8>>,
     private_modes: Vec<(u16, bool)>,
     utf8_charset: bool,
 }
@@ -101,6 +104,7 @@ impl TerminalStateRecorder {
             csi_ignored: false,
             private: false,
             sgr: Vec::new(),
+            spare: Vec::new(),
             private_modes: Vec::new(),
             utf8_charset: false,
         }
@@ -108,7 +112,7 @@ impl TerminalStateRecorder {
 
     pub fn prelude(&self) -> TerminalStatePrelude {
         TerminalStatePrelude {
-            sgr: self.sgr.clone(),
+            sgr: self.sgr.iter().map(|(_, params)| params.clone()).collect(),
             private_modes: self.private_modes.clone(),
             utf8_charset: self.utf8_charset,
         }
@@ -126,49 +130,52 @@ impl TerminalStateRecorder {
         self.params.clear();
         self.csi_ignored = false;
         self.private = false;
-        self.sgr = prelude.sgr;
+        self.sgr = prelude
+            .sgr
+            .into_iter()
+            .filter_map(|params| Some((leading_code(&params).and_then(sgr_group)?, params)))
+            .collect();
         self.private_modes = prelude.private_modes;
         self.utf8_charset = prelude.utf8_charset;
     }
 
     pub fn observe(&mut self, bytes: &[u8]) {
-        let mut i = 0;
-        while i < bytes.len() {
+        let mut index = 0;
+        while index < bytes.len() {
+            // Text and string bodies cannot change the state, so skip to the next byte that can.
+            let skip = match self.scan {
+                Scan::Ground => memchr::memchr(ESC, &bytes[index..]),
+                Scan::String => memchr::memchr2(ESC, BEL, &bytes[index..]),
+                _ => Some(0),
+            };
+            let Some(skip) = skip else {
+                return;
+            };
+            let byte = bytes[index + skip];
+            index += skip + 1;
             match self.scan {
-                Scan::Ground => {
-                    if let Some(rel) = bytes[i..].iter().position(|&b| b == ESC) {
-                        i += rel + 1;
-                        self.scan = Scan::Escape;
-                    } else {
-                        break;
+                Scan::Ground => self.scan = Scan::Escape,
+                Scan::Escape => match byte {
+                    b'[' if self.observe_whole_csi(bytes, &mut index) => {}
+                    b'[' => {
+                        self.params.clear();
+                        self.csi_ignored = false;
+                        self.private = false;
+                        self.scan = Scan::Csi;
                     }
-                }
-                Scan::Escape => {
-                    let byte = bytes[i];
-                    i += 1;
-                    match byte {
-                        b'[' => {
-                            self.params.clear();
-                            self.csi_ignored = false;
-                            self.private = false;
-                            self.scan = Scan::Csi;
-                        }
-                        b'_' | b'P' | b']' | b'^' | b'X' => self.scan = Scan::String,
-                        b'%' => self.scan = Scan::Charset,
-                        b'c' => {
-                            let restart = Self::new();
-                            self.sgr = restart.sgr;
-                            self.private_modes = restart.private_modes;
-                            self.utf8_charset = restart.utf8_charset;
-                            self.scan = Scan::Ground;
-                        }
-                        ESC => {}
-                        _ => self.scan = Scan::Ground,
+                    b'_' | b'P' | b']' | b'^' | b'X' => self.scan = Scan::String,
+                    b'%' => self.scan = Scan::Charset,
+                    b'c' => {
+                        let restart = Self::new();
+                        self.sgr = restart.sgr;
+                        self.private_modes = restart.private_modes;
+                        self.utf8_charset = restart.utf8_charset;
+                        self.scan = Scan::Ground;
                     }
-                }
+                    ESC => {}
+                    _ => self.scan = Scan::Ground,
+                },
                 Scan::Csi => {
-                    let byte = bytes[i];
-                    i += 1;
                     if byte == b'?' && self.params.is_empty() && !self.private && !self.csi_ignored
                     {
                         self.private = true;
@@ -192,18 +199,12 @@ impl TerminalStateRecorder {
                         self.csi_ignored = true;
                     }
                 }
-                Scan::String => {
-                    let byte = bytes[i];
-                    i += 1;
-                    match byte {
-                        ESC => self.scan = Scan::StringEscape,
-                        BEL => self.scan = Scan::Ground,
-                        _ => {}
-                    }
-                }
+                Scan::String => match byte {
+                    ESC => self.scan = Scan::StringEscape,
+                    BEL => self.scan = Scan::Ground,
+                    _ => {}
+                },
                 Scan::StringEscape => {
-                    let byte = bytes[i];
-                    i += 1;
                     self.scan = if byte == b'\\' {
                         Scan::Ground
                     } else {
@@ -211,8 +212,6 @@ impl TerminalStateRecorder {
                     };
                 }
                 Scan::Charset => {
-                    let byte = bytes[i];
-                    i += 1;
                     if byte == b'G' {
                         self.utf8_charset = true;
                     }
@@ -220,6 +219,37 @@ impl TerminalStateRecorder {
                 }
             }
         }
+    }
+
+    /// Applies a CSI sequence that is complete in `bytes` from `index` on, just past its `[`.
+    /// Returns false, leaving everything untouched, when it is split across chunks or holds
+    /// anything but plain parameters; the byte-wise scan handles those.
+    fn observe_whole_csi(&mut self, bytes: &[u8], index: &mut usize) -> bool {
+        let private = bytes.get(*index) == Some(&b'?');
+        let start = *index + usize::from(private);
+        let window = &bytes[start..bytes.len().min(start + MAX_CSI_PARAMETER_BYTES + 1)];
+        let Some(len) = window
+            .iter()
+            .position(|byte| !matches!(byte, b'0'..=b'9' | b';' | b':'))
+        else {
+            return false;
+        };
+        let final_byte = window[len];
+        if !(0x40..=0x7e).contains(&final_byte) {
+            return false;
+        }
+        match (final_byte, private) {
+            (b'm', false) => self.apply_sgr_params(&window[..len]),
+            (b'h' | b'l', true) => {
+                self.params.clear();
+                self.params.extend_from_slice(&window[..len]);
+                self.apply_private_mode(final_byte == b'h');
+            }
+            _ => {}
+        }
+        *index = start + len + 1;
+        self.scan = Scan::Ground;
+        true
     }
 
     fn dispatch_csi(&mut self, final_byte: u8) {
@@ -231,60 +261,63 @@ impl TerminalStateRecorder {
     }
 
     fn apply_sgr(&mut self) {
-        let params = std::mem::take(&mut self.params);
+        let mut params = std::mem::take(&mut self.params);
+        self.apply_sgr_params(&params);
+        // Hand the buffer back so the next sequence does not allocate one.
+        params.clear();
+        self.params = params;
+    }
+
+    fn clear_sgr(&mut self) {
+        self.spare
+            .extend(self.sgr.drain(..).map(|(_, params)| params));
+    }
+
+    fn apply_sgr_params(&mut self, params: &[u8]) {
         // `\x1b[m` and `\x1b[0m` both reset, which makes every earlier attribute irrelevant.
-        if params.is_empty()
-            || params
-                .split(|b| *b == b';')
-                .all(|p| p == b"0" || p.is_empty())
-        {
-            self.sgr.clear();
+        if params.iter().all(|byte| matches!(byte, b'0' | b';')) {
+            self.clear_sgr();
             return;
         }
-        let fields: Vec<&[u8]> = params.split(|byte| *byte == b';').collect();
-        let mut index = 0;
-        while index < fields.len() {
-            let first = fields[index]
-                .split(|byte| *byte == b':')
-                .next()
-                .unwrap_or_default();
-            let code = std::str::from_utf8(first)
-                .ok()
-                .and_then(|value| value.parse::<u16>().ok())
-                .unwrap_or(0);
+        let field_end = |start: usize| {
+            memchr::memchr(b';', &params[start..]).map_or(params.len(), |offset| start + offset)
+        };
+        let mut start = 0;
+        while start <= params.len() {
+            let mut end = field_end(start);
+            let field = &params[start..end];
+            let code = leading_code(field).unwrap_or(0);
             if code == 0 {
-                self.sgr.clear();
-                index += 1;
+                self.clear_sgr();
+                start = end + 1;
                 continue;
             }
-            let group = sgr_group(code);
-            let count = if matches!(code, 38 | 48 | 58) && !fields[index].contains(&b':') {
-                match fields.get(index + 1).copied() {
-                    Some(b"5") => 3,
-                    Some(b"2") => 5,
-                    _ => 1,
+            if matches!(code, 38 | 48 | 58) && !field.contains(&b':') && end < params.len() {
+                let extra = match &params[end + 1..field_end(end + 1)] {
+                    b"5" => 2,
+                    b"2" => 4,
+                    _ => 0,
+                };
+                for _ in 0..extra {
+                    if end < params.len() {
+                        end = field_end(end + 1);
+                    }
                 }
-            } else {
-                1
-            };
-            let end = (index + count).min(fields.len());
-            if let Some(group) = group {
-                self.sgr.retain(|prior| {
-                    let first = prior
-                        .split(|byte| *byte == b';' || *byte == b':')
-                        .next()
-                        .unwrap_or_default();
-                    let prior_code = std::str::from_utf8(first)
-                        .ok()
-                        .and_then(|value| value.parse::<u16>().ok());
-                    prior_code.and_then(sgr_group) != Some(group)
-                });
-                if code == 22 {
-                    self.sgr.retain(|prior| prior != b"2");
-                }
-                self.sgr.push(fields[index..end].join(&b';'));
             }
-            index = end;
+            if let Some(group) = sgr_group(code) {
+                let prior = self.sgr.iter().position(|(prior, _)| *prior == group);
+                let mut entry = match prior {
+                    Some(prior) => self.sgr.remove(prior).1,
+                    None => self.spare.pop().unwrap_or_default(),
+                };
+                if code == 22 {
+                    self.sgr.retain(|(_, prior)| prior != b"2");
+                }
+                entry.clear();
+                entry.extend_from_slice(&params[start..end]);
+                self.sgr.push((group, entry));
+            }
+            start = end + 1;
         }
     }
 
@@ -311,6 +344,15 @@ impl TerminalStateRecorder {
             }
         }
     }
+}
+
+/// The number a parameter starts with, or `None` when it is empty or out of range.
+fn leading_code(field: &[u8]) -> Option<u16> {
+    let mut digits = field.iter().take_while(|byte| byte.is_ascii_digit());
+    let first = u16::from(digits.next()? - b'0');
+    digits.try_fold(first, |code, digit| {
+        code.checked_mul(10)?.checked_add(u16::from(digit - b'0'))
+    })
 }
 
 fn sgr_group(code: u16) -> Option<u8> {
@@ -431,6 +473,22 @@ mod tests {
         let mode = prelude.windows(3).position(|w| w == b"\x1b[?").unwrap();
         let sgr = prelude.windows(4).position(|w| w == b"\x1b[0m").unwrap();
         assert!(charset < mode && mode < sgr);
+    }
+
+    #[test]
+    fn state_does_not_depend_on_where_chunks_split() {
+        let bytes: &[u8] = b"text\x1b[1;38;5;12mred\x1b[?2004h\x1b[4:3;48;2;1;2;3m\x1b[?25;1006l\
+            \x1b[>4;2m\x1b[38;5m\x1b[22;2m\x1b[12;40H\x1b]0;title\x1b[0m\x07\x1b[ q\x1b[39mend";
+        let whole = prelude_of(bytes);
+        for split in 1..bytes.len() {
+            let mut recorder = TerminalStateRecorder::new();
+            recorder.observe(&bytes[..split]);
+            recorder.observe(&bytes[split..]);
+            assert_eq!(recorder.prelude().encode(), whole, "split at {split}");
+        }
+        let mut bytewise = TerminalStateRecorder::new();
+        bytes.chunks(1).for_each(|byte| bytewise.observe(byte));
+        assert_eq!(bytewise.prelude().encode(), whole);
     }
 
     #[test]
