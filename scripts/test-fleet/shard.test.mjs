@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hostScript, plan } from "./fleet.mjs";
+import { hostEnv, hostScript, plan } from "./fleet.mjs";
 import { chunk, lastStarted, merge, parseList, parseRun, shardOf } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
@@ -203,4 +203,66 @@ test("hostScript falls back to .gitmodules URL when local mirror lacks the pinne
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
+});
+
+test("hostScript fails when git reports success but leaves the submodule empty", () => {
+  const f = setupLocalMirrorFixture();
+  try {
+    gitCmd(f.canonical, ["config", "submodule.src-tauri/vendor/ghostty.update", "none"]);
+    const s = hostScript({ sha: f.sha, shards: 24, index: [0], slug: "fleet-test-empty" });
+    const r = Bun.spawnSync(["bash", "-c", s], {
+      env: { ...process.env, HOME: f.home, FERRYX_CANONICAL_ROOT: f.canonical, PATH: `${f.bin}:${process.env.PATH}`, BUN_CALLS: f.calls, CHECKED_OUT: f.checkedOut, FFMPEG_DIR: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r.exitCode).not.toBe(0);
+    expect(r.stderr.toString()).toContain("submodule src-tauri/vendor/ghostty was not checked out");
+    expect(existsSync(f.calls)).toBe(false);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+// Runs the real picker against a roster in a private HOME, with ssh answering the probe.
+// hosts: name -> [roster floors, load, free RAM in GB]
+function pick(hosts, env = {}) {
+  const root = mkdtempSync(join(tmpdir(), "fleet-pick-test-"));
+  try {
+    mkdirSync(join(root, ".config", "ferryx"), { recursive: true });
+    mkdirSync(join(root, "bin"));
+    writeFileSync(join(root, ".config", "ferryx", "build-hosts"), Object.entries(hosts).map(([h, [floors]]) => `${h} ssh-unix ${h} ${floors}\n`).join(""));
+    const answers = Object.entries(hosts).map(([h, [, load, ram]]) => `*" ${h} "*) echo "8 ${load} ${ram} 500 0 -" ;;`).join("\n");
+    writeFileSync(join(root, "bin", "ssh"), `#!/usr/bin/env bash\ncase " $* " in\n${answers}\nesac\n`);
+    chmodSync(join(root, "bin", "ssh"), 0o755);
+    const base = { ...process.env };
+    for (const k of Object.keys(base)) if (/^(FERRYX_BUILD_|MIN_|MAX_LOAD)/.test(k)) delete base[k];
+    const r = Bun.spawnSync(["bash", join(import.meta.dir, "../pick-build-host.sh")], {
+      env: { ...base, ...env, HOME: root, PATH: `${join(root, "bin")}:${process.env.PATH}`, FERRYX_BUILD_LOCKDIR: join(root, "locks"), FERRYX_BUILD_OWNER_PID: String(process.pid) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const host = r.stdout.toString().trim();
+    return { code: r.exitCode, host, err: r.stderr.toString(), claim: host ? readFileSync(join(root, "locks", host), "utf8").trim() : "" };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("a roster floor cannot lower the RAM a fleet host job needs", () => {
+  const small = { a: ["3 4", 0, 12] };
+  expect(pick(small).host).toBe("a");
+  const refused = pick(small, hostEnv({}));
+  expect(refused.code).toBe(3);
+  expect(refused.err).toContain("freeRAM=12G/min=16G");
+  expect(pick({ a: ["3 4", 0, 16] }, hostEnv({})).host).toBe("a");
+  expect(pick({ a: ["3 24", 0, 20] }, hostEnv({})).code).toBe(3);
+});
+
+test("a named test host is the only candidate and is still claimed", () => {
+  const two = { a: ["", 2, 32], b: ["", 0, 32] };
+  expect(pick(two).host).toBe("b");
+  const named = pick(two, { FERRYX_BUILD_ONLY_HOST: "a" });
+  expect(named).toMatchObject({ code: 0, host: "a", claim: `pid ${process.pid}` });
+  expect(pick({ ...two, a: ["", 8, 32] }, { FERRYX_BUILD_ONLY_HOST: "a" }).code).toBe(3);
+  expect(pick(two, { FERRYX_BUILD_ONLY_HOST: "nowhere" }).code).toBe(2);
 });

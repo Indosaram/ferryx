@@ -17,6 +17,10 @@
 #     relay line `uname -s` asked through `ferryx-cli exec`. A line whose OS stays unknown
 #     (unknown transport, failed probe) is skipped. Unset, every line is a candidate.
 #   FERRYX_BUILD_NO_CLOUD=1   cloud lines are skipped (boxes are small and Linux only).
+#   FERRYX_BUILD_RAM_FLOOR_GB=<n>   the least free RAM this job needs. A roster floor may raise
+#     it, never lower it; cloud lines are skipped because a box's RAM is not probed.
+#   FERRYX_BUILD_ONLY_HOST=<name>   for tests: consider only that roster line. It is still
+#     probed, filtered and claimed like any other.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "picker: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
@@ -65,6 +69,9 @@ fx_pid_alive "$OWNER" || {
   exit 2
 }
 NO_CLOUD=${FERRYX_BUILD_NO_CLOUD:-}
+RAM_FLOOR=${FERRYX_BUILD_RAM_FLOOR_GB:-0}
+case "$RAM_FLOOR" in *[!0-9]*) echo "picker: FERRYX_BUILD_RAM_FLOOR_GB must be a whole number of GB (got '$RAM_FLOOR')" >&2; exit 2 ;; esac
+ONLY_HOST=${FERRYX_BUILD_ONLY_HOST:-}; only_seen=0
 
 # relay_os <cli> <target>: the OS of a relay host, asked through the same `ferryx-cli exec`
 # channel build-remote.sh runs commands on, with the same ferryx-cli and host name it uses.
@@ -260,6 +267,10 @@ while read -r h transport target f4 f5 _rest; do
   case "$h" in ''|'#'*) continue ;; esac
   [ -n "${target:-}" ] || { echo "$h: malformed line in $HOSTS_FILE" >&2; continue; }
   fx_valid_host "$h" || { echo "$h: invalid host name in $HOSTS_FILE" >&2; continue; }
+  if [ -n "$ONLY_HOST" ]; then
+    [ "$h" = "$ONLY_HOST" ] || continue
+    only_seen=1
+  fi
 
   # A roster line may end with its own free-disk and free-RAM floors. instabox
   # has a 20 GB /data and 7 GB of RAM in total, so the fleet defaults would
@@ -274,8 +285,13 @@ while read -r h transport target f4 f5 _rest; do
   # for clarity. `_rest` is never re-split by read, so it stays one field.
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
   md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
+  [ "$mr" -ge "$RAM_FLOOR" ] || mr=$RAM_FLOOR
   if [ "$NO_CLOUD" = 1 ] && [ "$transport" = cloud ]; then
     echo "$h: cloud line skipped (FERRYX_BUILD_NO_CLOUD=1)" >&2
+    continue
+  fi
+  if [ "$RAM_FLOOR" -gt 0 ] && [ "$transport" = cloud ]; then
+    echo "$h: cloud line skipped (box RAM is not probed; FERRYX_BUILD_RAM_FLOOR_GB=$RAM_FLOOR)" >&2
     continue
   fi
   # The OS filter: the cheap answers (os= field, transport) here, a relay probe only
@@ -383,6 +399,11 @@ while read -r h transport target f4 f5 _rest; do
   fi
   unset cores load ram disk busy runs extra
 done < "$HOSTS_FILE"
+
+if [ -n "$ONLY_HOST" ] && [ "$only_seen" = 0 ]; then
+  echo "picker: FERRYX_BUILD_ONLY_HOST=$ONLY_HOST names no line in $HOSTS_FILE" >&2
+  exit 2
+fi
 
 # No idle machine: take the first cloud line (roster order) whose provider `ferryx-cli cloud`
 # reports as configured. build-remote.sh creates the box and deletes it after the run.

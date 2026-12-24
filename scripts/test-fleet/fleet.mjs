@@ -6,6 +6,8 @@
 //       [--gha 6] [--hosts 1] [--host-shards 8] [--workflow-ref main]
 // --gha: hosted runners; --hosts: builds started through build-remote.sh, which picks and claims
 // each host; --host-shards: shards per host. REV has to be pushed. Exit 0 only on a full PASS.
+// A host job compiles ferryx_lib, so it only takes a host with 16 GB of free RAM.
+// FERRYX_BUILD_ONLY_HOST=<roster name> pins the host job to one host, for tests.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +16,10 @@ import { merge } from "./shard.mjs";
 
 const REPO = process.env.FERRYX_FARM_REPO ?? "Indosaram/ferryx";
 const RUNNER = { linux: "ubuntu-latest", darwin: "macos-15", windows: "windows-latest" };
+// What the picker must see free on a host before it compiles ferryx_lib there.
+const HOST_RAM_FLOOR_GB = "16";
+
+export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
 
 // Hosts take the last shards, runners share the rest evenly.
 export function plan({ shards, gha, hosts, hostShards }) {
@@ -77,9 +83,8 @@ if [ -f .gitmodules ]; then
     url="\${cfg_url:-$mod_url}"
     [ -n "$url" ] || { echo "fleet: missing submodule URL for $p" >&2; exit 1; }
     case "$url" in
-      /*|./*|../*|file://*)
+      /*|file://*)
         src="\${url#file://}"
-        case "$src" in ./*|../*) src="$w/$src" ;; esac
         if [ ! -d "$src" ] || { [ ! -e "$src/.git" ] && { [ ! -f "$src/HEAD" ] || [ ! -d "$src/objects" ]; }; }; then
           echo "fleet: missing submodule source for $p at $url" >&2
           exit 1
@@ -108,7 +113,7 @@ if [ -f .gitmodules ]; then
         }
         ;;
     esac
-    git -C "$w/$p" rev-parse HEAD >/dev/null 2>&1 || {
+    [ -e "$w/$p/.git" ] || {
       echo "fleet: submodule $p was not checked out from $url" >&2
       exit 1
     }
@@ -137,7 +142,7 @@ export async function onHost(index, { sha, os, shards, dir, tag }, n) {
   // Written as it runs, so a stuck host can be looked at.
   mkdirSync(dir, { recursive: true });
   const log = join(dir, `host-${slug}.log`);
-  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, "bash", join(import.meta.dir, "../build-remote.sh"), "--os", os, "--no-preflight", slug, "--", "bash", "-c", script], { env: { ...process.env, FERRYX_BUILD_NO_CLOUD: "1" } });
+  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, "bash", join(import.meta.dir, "../build-remote.sh"), "--os", os, "--no-preflight", slug, "--", "bash", "-c", script], { env: hostEnv(process.env) });
   const code = await p.exited, text = readFileSync(log, "utf8");
   const got = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => JSON.parse(gunzipSync(Buffer.from(m[1], "base64")).toString()));
   console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${index.length} shards, log ${log}`);
