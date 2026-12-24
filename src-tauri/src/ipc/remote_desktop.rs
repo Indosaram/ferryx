@@ -6234,6 +6234,7 @@ mod transport {
     use crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES;
     use crate::paired_host::secure_http::PairedSocket;
     use crate::paired_host::service::PairedHostService;
+    use crate::remote::remote_desktop::LAST_MESSAGES_WAIT;
     use crate::scoped_contracts::Epoch;
 
     /// `RdSessionStats::transport_mode` vocabulary.
@@ -6818,6 +6819,7 @@ mod transport {
                     }
                 };
                 if sent.is_err() {
+                    tokio::time::sleep(LAST_MESSAGES_WAIT).await;
                     return;
                 }
             }
@@ -7118,6 +7120,7 @@ mod transport {
                         %error,
                         "remote desktop bridge: host stream send failed"
                     );
+                    tokio::time::sleep(LAST_MESSAGES_WAIT).await;
                     return PumpEnd::HostStream;
                 }
             }
@@ -7713,6 +7716,72 @@ mod transport {
                     ]
                 );
                 incoming.assert_unfinished();
+            });
+        }
+
+        /// The host's last control bytes, more than the pump moves in one turn.
+        const LAST_WORDS: usize = 2_000;
+
+        async fn expect_last_words(mut viewer: TcpStream) {
+            let mut received = Vec::new();
+            viewer
+                .read_to_end(&mut received)
+                .await
+                .expect("viewer tcp");
+            assert_eq!(received.len(), LAST_WORDS * 5 + 5);
+            assert!(received.ends_with(b"ended"));
+        }
+
+        /// The host said why it ends the session and went away; the viewer still had something to
+        /// send, which fails, and hears the reason all the same.
+        #[test]
+        fn the_last_words_of_the_host_outlive_a_failed_send() {
+            run_on_one_thread(async {
+                let (socket, mut host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let control = |bytes: &[u8]| {
+                    Message::Binary(wire::encode_bridge_frame(wire::BRIDGE_TCP, bytes).into())
+                };
+                for _ in 0..LAST_WORDS {
+                    host_ws.feed(control(b"video")).await.expect("host control");
+                }
+                host_ws.send(control(b"ended")).await.expect("host control");
+                drop(host_ws);
+                viewer.write_all(b"ping").await.expect("ping");
+                let pump_udp = udp.local_addr().expect("udp addr");
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-last-words");
+                expect_last_words(viewer).await;
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn the_last_words_of_the_host_outlive_a_failed_ssh_send() {
+            use crate::remote::remote_desktop::{write_stdio_frame, StreamChannel};
+            run_on_one_thread(async {
+                let (mut viewer, pump_tcp, udp, _viewer_udp, _stop_tx, mut stop) = parts().await;
+                viewer.write_all(b"ping").await.expect("ping");
+                let (mut host_out, input) = tokio::io::duplex(256 * 1024);
+                let (output, host_in) = tokio::io::duplex(256 * 1024);
+                for _ in 0..LAST_WORDS {
+                    write_stdio_frame(&mut host_out, StreamChannel::Tcp, b"video")
+                        .await
+                        .expect("host control");
+                }
+                write_stdio_frame(&mut host_out, StreamChannel::Tcp, b"ended")
+                    .await
+                    .expect("host control");
+                drop((host_out, host_in));
+                let mut udp_peer = None;
+                tokio::join!(
+                    pump_ssh_stdio(pump_tcp, &udp, &mut udp_peer, input, output, &mut stop),
+                    expect_last_words(viewer),
+                );
             });
         }
 

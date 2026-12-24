@@ -33,7 +33,7 @@ const WINDOWS_PERMISSION_DENIED_TEXT =
 /** Reasons only the host can clear: the switch does nothing while one of them holds. */
 const BLOCKING: readonly RdMicReason[] = ["peer_unsupported", "not_granted", "not_installed", "needs_update", "host_unsupported"];
 
-const NOT_REACHING_TEXT = "Microphone is on, but the host is not receiving it yet";
+const NOT_REACHING_TEXT = "Microphone is on, but the host has not confirmed any audio yet";
 const NOT_READY_TEXT = "The microphone is not ready yet.";
 /** Quietest input the level ring still shows. */
 const LEVEL_FLOOR_DB = -60;

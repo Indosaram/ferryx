@@ -1441,6 +1441,10 @@ pub fn read_stdio_frame_sync<R: std::io::Read>(
     Ok(Some((channel, payload.to_vec())))
 }
 
+/// How long a bridge whose sending failed still takes in what the other side sent before it went
+/// away: the reason the host ended the session is the last of it.
+pub(crate) const LAST_MESSAGES_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 async fn run_stdio_bridge_with_rx<W: tokio::io::AsyncWrite + Unpin>(
     tcp_port: u16,
     udp_port: u16,
@@ -1459,7 +1463,13 @@ async fn run_stdio_bridge_with_rx<W: tokio::io::AsyncWrite + Unpin>(
     let to_host = async {
         while let Some(frame) = in_rx.recv().await {
             match frame? {
-                (StreamChannel::Tcp, payload) => tcp_write.write_all(&payload).await?,
+                (StreamChannel::Tcp, payload) => {
+                    if let Err(error) = tcp_write.write_all(&payload).await {
+                        // The host ended the session; its last messages still go out.
+                        tokio::time::sleep(LAST_MESSAGES_WAIT).await;
+                        return Err(error);
+                    }
+                }
                 (StreamChannel::Udp, payload) => {
                     let _ = udp.send(&payload).await;
                 }

@@ -155,7 +155,7 @@ describe("RemoteDesktopToolbar microphone", () => {
     emit("on", { reachingHost: false });
     expect(mic()).toHaveAttribute("aria-pressed", "true");
     expect(mic()).toHaveAttribute("data-mic-live", "false");
-    expect(mic()).toHaveAccessibleDescription(/host is not receiving it/);
+    expect(mic()).toHaveAccessibleDescription(/host has not confirmed any audio/);
     expect(screen.queryByTestId("rd-mic-level")).toBeNull();
   });
 
