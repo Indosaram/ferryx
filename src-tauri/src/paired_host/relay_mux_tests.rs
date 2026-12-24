@@ -308,6 +308,7 @@ async fn relay_mux_promotes_after_cooldown_without_dropping_existing_streams() {
         stream: mut existing_stream,
         path: AttachPath::Relay,
         reused: false,
+        ..
     } = first
     else {
         panic!("expected initial Relay stream");
@@ -342,6 +343,7 @@ async fn relay_mux_promotes_after_cooldown_without_dropping_existing_streams() {
         stream: mut promoted_stream,
         path: AttachPath::SshForward,
         reused: true,
+        ..
     } = next
     else {
         panic!("expected reused SshForward stream after promotion");
@@ -409,6 +411,7 @@ async fn concurrent_calls_during_inflight_promotion_launch_only_one_dial_and_ser
             mut stream,
             path: AttachPath::Relay,
             reused: true,
+            ..
         } = outcome
         else {
             panic!("expected immediate reused Relay stream");
@@ -774,4 +777,68 @@ async fn evict_direct_for_host_only_drops_direct_mux_leaving_ssh_and_relay() {
     assert!(!registry.lock().unwrap().live.contains_key(&key_direct));
     assert!(ssh_ref.is_live());
     assert!(registry.lock().unwrap().live.contains_key(&key_ssh));
+}
+
+#[tokio::test]
+async fn evict_dead_slot_requires_exact_slot_id_and_returns_recorded_direct_epoch() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-slot-epoch".into(),
+        generation: 1,
+    };
+
+    let (mux1, _srv1) = make_mux_pair().await;
+    let mux1_ref = Arc::clone(&mux1);
+    let OpenChannelOutcome::Stream { slot_id: slot1, .. } =
+        open_channel_in_inner_epoch(&registry, key.clone(), true, None, || async move {
+            Ok((mux1, AttachPath::Direct, Some(10)))
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Stream outcome");
+    };
+
+    // Live slot is never evicted.
+    assert_eq!(
+        evict_dead_slot_in(&registry, &key.host_id, key.generation, slot1),
+        None
+    );
+
+    // Dead slot1 evicts once and yields its recorded epoch (10).
+    mux1_ref.mark_dead();
+    assert_eq!(
+        evict_dead_slot_in(&registry, &key.host_id, key.generation, slot1),
+        Some(Some(10))
+    );
+    assert_eq!(
+        evict_dead_slot_in(&registry, &key.host_id, key.generation, slot1),
+        None
+    );
+
+    // A replacement mux on a newer epoch gets a distinct slot_id; stale slot1 must not evict it
+    // even if slot2 also dies later.
+    let (mux2, _srv2) = make_mux_pair().await;
+    let mux2_ref = Arc::clone(&mux2);
+    let OpenChannelOutcome::Stream { slot_id: slot2, .. } =
+        open_channel_in_inner_epoch(&registry, key.clone(), true, None, || async move {
+            Ok((mux2, AttachPath::Direct, Some(20)))
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Stream outcome for replacement mux");
+    };
+    assert_ne!(slot1, slot2);
+
+    mux2_ref.mark_dead();
+    assert_eq!(
+        evict_dead_slot_in(&registry, &key.host_id, key.generation, slot1),
+        None,
+        "stale slot_id must never evict a newer mux slot"
+    );
+    assert_eq!(
+        evict_dead_slot_in(&registry, &key.host_id, key.generation, slot2),
+        Some(Some(20))
+    );
 }

@@ -231,9 +231,7 @@ function DemoWindow() {
         <DesktopActivityBar
           mode={activityMode}
           onModeChange={handleActivityModeChange}
-          supervisorBadge={1}
           worktreesBadge={1}
-          browserBadge={1}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((open) => !open)}
           onOpenResources={() => setNotice("System Resources monitor lives in the desktop app.")}

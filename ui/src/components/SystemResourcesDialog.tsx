@@ -101,7 +101,7 @@ const SSH_KEY_PREFIX = "ssh:";
 const PROCESS_INITIAL_VISIBLE_LIMIT = 150;
 
 type MachineOrigin = "local" | "paired" | "ssh";
-type MachineStatus = "sampled" | "loading" | "unreachable" | "update-required" | "error";
+type MachineStatus = "sampled" | "loading" | "unreachable" | "update-required" | "repair-required" | "error";
 
 type ProcessKillTarget = {
   readonly machineKey: string;
@@ -143,8 +143,10 @@ function errorMessage(error: unknown): string {
   return "The background service did not answer the resource query.";
 }
 
-function formatCpu(percent: number | null): string {
-  return percent === null ? "—" : `${percent.toFixed(1)}%`;
+function formatCpu(percent: number | null | undefined): string {
+  return percent === null || percent === undefined || !Number.isFinite(percent)
+    ? "—"
+    : `${percent.toFixed(1)}%`;
 }
 
 function hostLabel(host: HostEndpoint): string {
@@ -266,7 +268,7 @@ function MachineStatusDot({ status }: { status: MachineStatus }) {
   if (status === "sampled") {
     return <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-status-success" />;
   }
-  if (status === "update-required") {
+  if (status === "update-required" || status === "repair-required") {
     return <span aria-hidden="true" className="size-2 shrink-0 rounded-full bg-status-warning" />;
   }
   if (status === "loading") {
@@ -281,6 +283,13 @@ function MachineStatusPill({ status }: { status: MachineStatus }) {
     return (
       <span className="shrink-0 rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[10px] font-medium text-status-warning-on">
         Update needed
+      </span>
+    );
+  }
+  if (status === "repair-required") {
+    return (
+      <span className="shrink-0 rounded-xs bg-status-warning-container px-1.5 py-0.5 text-[10px] font-medium text-status-warning-on">
+        Re-pair needed
       </span>
     );
   }
@@ -554,6 +563,8 @@ function MachineRailItem({
     summary = "Reading…";
   } else if (entry.status === "update-required") {
     summary = "Update needed";
+  } else if (entry.status === "repair-required") {
+    summary = "Re-pair needed";
   } else {
     summary = "Offline";
   }
@@ -664,6 +675,7 @@ const MachineSection = memo(function MachineSection({
               ? (cause as { code?: unknown }).code
               : null;
           if (code === "DAEMON_UPGRADE_REQUIRED") return { status: "update-required" };
+          if (code === "UNSUPPORTED") return { status: "unsupported" };
           return { status: "unreachable" };
         }
       }
@@ -678,15 +690,67 @@ const MachineSection = memo(function MachineSection({
     [origin, pairedTarget?.hostId, pairedTarget?.generation, sshHostId],
   );
 
-  // Host-wide process polling runs only while Processes tab is open (or an SSH session is expanded).
+  // Drop stale expanded session state once a session exits so background pollers cannot linger.
+  const liveSessionIds = useMemo(
+    () => new Set((snapshot?.sessions ?? []).map((entry) => entry.sessionId)),
+    [snapshot],
+  );
+  useEffect(() => {
+    setExpandedSessions((prev) => {
+      let changed = false;
+      for (const sid of prev) {
+        if (!liveSessionIds.has(sid)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const sid of prev) {
+        if (liveSessionIds.has(sid)) next.add(sid);
+      }
+      return next;
+    });
+    setSessionProcesses((prev) => {
+      let changed = false;
+      for (const sid of Object.keys(prev)) {
+        if (!liveSessionIds.has(sid)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next: Record<string, PairedProcessListResult> = {};
+      for (const [sid, value] of Object.entries(prev)) {
+        if (liveSessionIds.has(sid)) next[sid] = value;
+      }
+      return next;
+    });
+  }, [liveSessionIds]);
+
+  const visibleExpandedSessionIds = useMemo(() => {
+    if (!snapshot || expandedSessions.size === 0) return [] as string[];
+    const ids: string[] = [];
+    for (const session of snapshot.sessions) {
+      if (!expandedSessions.has(session.sessionId)) continue;
+      const groupKey = `${machineKey}\u0000${session.worktreePath ?? ""}`;
+      if (collapsed.has(groupKey)) continue;
+      ids.push(session.sessionId);
+    }
+    ids.sort();
+    return ids;
+  }, [snapshot, expandedSessions, machineKey, collapsed]);
+
+  // Host-wide process polling runs only while Processes tab is open (or a visible SSH session is expanded).
   const needsHostProcessPoll =
     !isCollapsed &&
     hasSnapshot &&
-    (activeTab === "processes" || (origin === "ssh" && expandedSessions.size > 0));
+    (activeTab === "processes" || (origin === "ssh" && visibleExpandedSessionIds.length > 0));
 
   useEffect(() => {
     if (!needsHostProcessPoll) return;
     let cancelled = false;
+    let stopped = false;
     let inFlight = false;
     let timer: number | undefined;
     const intervalMs = origin === "ssh" ? SSH_RESOURCE_SAMPLE_INTERVAL_MS : RESOURCE_SAMPLE_INTERVAL_MS;
@@ -698,7 +762,7 @@ const MachineSection = memo(function MachineSection({
       }
     };
     const poll = async () => {
-      if (cancelled || inFlight || isHidden()) return;
+      if (cancelled || stopped || inFlight || isHidden()) return;
       inFlight = true;
       setHostProcessesLoading(true);
       let result: PairedProcessListResult | null = null;
@@ -710,7 +774,13 @@ const MachineSection = memo(function MachineSection({
         if (!cancelled) setHostProcessesLoading(false);
       }
       if (cancelled || isHidden()) return;
-      if (result && (result.status === "update-required" || result.status === "repair-required")) {
+      if (
+        result &&
+        (result.status === "update-required" ||
+          result.status === "repair-required" ||
+          result.status === "unsupported")
+      ) {
+        stopped = true;
         return;
       }
       clear();
@@ -720,7 +790,7 @@ const MachineSection = memo(function MachineSection({
       }, intervalMs);
     };
     const onVisibilityChange = () => {
-      if (cancelled) return;
+      if (cancelled || stopped) return;
       if (isHidden()) {
         clear();
         return;
@@ -732,12 +802,16 @@ const MachineSection = memo(function MachineSection({
     return () => {
       cancelled = true;
       clear();
+      setHostProcessesLoading(false);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [needsHostProcessPoll, origin, sampleProcessesOnce, processRefreshNonce]);
 
-  // On-demand per-session process polling for expanded local/paired sessions.
-  const expandedSessionKey = useMemo(() => [...expandedSessions].sort().join("\u0000"), [expandedSessions]);
+  // On-demand per-session process polling for visible expanded local/paired sessions.
+  const expandedSessionKey = useMemo(
+    () => visibleExpandedSessionIds.join("\u0000"),
+    [visibleExpandedSessionIds],
+  );
   const needsSessionProcessPoll =
     !isCollapsed &&
     hasSnapshot &&
@@ -748,6 +822,7 @@ const MachineSection = memo(function MachineSection({
   useEffect(() => {
     if (!needsSessionProcessPoll) return;
     let cancelled = false;
+    let stopped = false;
     let inFlight = false;
     let timer: number | undefined;
     const sessionIds = expandedSessionKey.split("\u0000");
@@ -759,7 +834,7 @@ const MachineSection = memo(function MachineSection({
       }
     };
     const poll = async () => {
-      if (cancelled || inFlight || isHidden()) return;
+      if (cancelled || stopped || inFlight || isHidden()) return;
       inFlight = true;
       let shouldStop = false;
       try {
@@ -774,7 +849,10 @@ const MachineSection = memo(function MachineSection({
         });
         if (
           entries.every(
-            ([, res]) => res.status === "update-required" || res.status === "repair-required",
+            ([, res]) =>
+              res.status === "update-required" ||
+              res.status === "repair-required" ||
+              res.status === "unsupported",
           )
         ) {
           shouldStop = true;
@@ -782,7 +860,11 @@ const MachineSection = memo(function MachineSection({
       } finally {
         inFlight = false;
       }
-      if (cancelled || isHidden() || shouldStop) return;
+      if (cancelled || isHidden()) return;
+      if (shouldStop) {
+        stopped = true;
+        return;
+      }
       clear();
       timer = window.setTimeout(() => {
         timer = undefined;
@@ -790,7 +872,7 @@ const MachineSection = memo(function MachineSection({
       }, RESOURCE_SAMPLE_INTERVAL_MS);
     };
     const onVisibilityChange = () => {
-      if (cancelled) return;
+      if (cancelled || stopped) return;
       if (isHidden()) {
         clear();
         return;
@@ -808,6 +890,7 @@ const MachineSection = memo(function MachineSection({
 
   const requestProcessKill = useCallback(
     (process: ProcessResourceInfo) => {
+      if (process.protected) return;
       onKillProcess({
         machineKey,
         machineTitle: title,
@@ -852,6 +935,14 @@ const MachineSection = memo(function MachineSection({
         <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
           <Shield aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
           <span>{title} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.</span>
+        </p>
+      );
+    }
+    if (result.status === "unsupported") {
+      return (
+        <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
+          <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+          <span>Process inspection is not supported on {title}.</span>
         </p>
       );
     }
@@ -996,6 +1087,8 @@ const MachineSection = memo(function MachineSection({
                 <LoaderCircle aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
               ) : status === "update-required" ? (
                 <ArrowUpCircle aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
+              ) : status === "repair-required" ? (
+                <Shield aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
               ) : (
                 <AlertCircle aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
               )}
@@ -1317,7 +1410,13 @@ const MachineSection = memo(function MachineSection({
                                                               ? "opacity-40"
                                                               : "opacity-0 hover:text-destructive group-hover/proc:opacity-100",
                                                           )}
-                                                          onClick={() => requestProcessKill(proc)}
+                                                          onClick={() =>
+                                                            requestProcessKill(
+                                                              proc.sessionId
+                                                                ? proc
+                                                                : { ...proc, sessionId: session.sessionId },
+                                                            )
+                                                          }
                                                         >
                                                           <X className="size-3" />
                                                         </IconButton>
@@ -1449,6 +1548,7 @@ const MachineSection = memo(function MachineSection({
                               event.preventDefault();
                               event.stopPropagation();
                               setProcessQuery("");
+                              setShowAllProcesses(false);
                             }
                           }}
                           placeholder="Filter processes by name or PID"
@@ -1457,9 +1557,13 @@ const MachineSection = memo(function MachineSection({
                       </div>
                       {hostProcesses?.status === "sampled" ? (
                         <span className="text-[11px] tabular-nums text-muted-foreground">
-                          {hostProcesses.snapshot.truncated
-                            ? `Showing top ${hostProcesses.snapshot.processes.length} of ${hostProcesses.snapshot.totalCount} processes`
-                            : `${filteredProcesses.length} ${filteredProcesses.length === 1 ? "process" : "processes"}`}
+                          {processQuery.trim() !== ""
+                            ? hostProcesses.snapshot.truncated
+                              ? `${filteredProcesses.length} matching (in top ${hostProcesses.snapshot.processes.length} of ${hostProcesses.snapshot.totalCount})`
+                              : `${filteredProcesses.length} of ${hostProcesses.snapshot.processes.length} matching`
+                            : hostProcesses.snapshot.truncated
+                              ? `Showing top ${hostProcesses.snapshot.processes.length} of ${hostProcesses.snapshot.totalCount} processes`
+                              : `${filteredProcesses.length} ${filteredProcesses.length === 1 ? "process" : "processes"}`}
                         </span>
                       ) : null}
                     </div>
@@ -1626,6 +1730,13 @@ export function SystemResourcesDialog({
   const [processKillError, setProcessKillError] = useState<string | null>(null);
   const [processRefreshNonce, setProcessRefreshNonce] = useState<Readonly<Record<string, number>>>({});
   const alive = useRef(true);
+  const killingRef = useRef(false);
+  const killingProcessRef = useRef(false);
+  const killCancelRef = useRef<HTMLButtonElement>(null);
+  const processKillCancelRef = useRef<HTMLButtonElement>(null);
+  const localReqIdRef = useRef(0);
+  const pairedReqIdRef = useRef<Map<string, number>>(new Map());
+  const sshReqIdRef = useRef<Map<string, number>>(new Map());
   const fleet = useFleetAccountToggles(toggleAccountOnHost);
   const fleetAccounts = toggleAccountOnHost && accounts && accounts.length > 0 ? accounts : null;
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -1737,17 +1848,18 @@ export function SystemResourcesDialog({
     .join("\n");
 
   const refresh = useCallback(async () => {
+    const reqId = ++localReqIdRef.current;
     try {
       const next = await fetchSystemResources();
-      if (!alive.current) return;
+      if (!alive.current || reqId < localReqIdRef.current) return;
       setSnapshot(next);
       setHistory((prev) => ({ ...prev, [LOCAL_KEY]: appendHistory(prev[LOCAL_KEY], next) }));
       setError(null);
     } catch (cause) {
-      if (!alive.current) return;
+      if (!alive.current || reqId < localReqIdRef.current) return;
       setError(errorMessage(cause));
     } finally {
-      if (alive.current) setLoading(false);
+      if (alive.current && reqId >= localReqIdRef.current) setLoading(false);
     }
   }, []);
 
@@ -1799,11 +1911,26 @@ export function SystemResourcesDialog({
     };
   }, [refresh]);
 
+  const nextPairedReqId = useCallback((hostId: string) => {
+    const next = (pairedReqIdRef.current.get(hostId) ?? 0) + 1;
+    pairedReqIdRef.current.set(hostId, next);
+    return next;
+  }, []);
+
+  const applyPairedResult = useCallback((hostId: string, reqId: number, result: PairedResourceResult) => {
+    if (!alive.current || reqId < (pairedReqIdRef.current.get(hostId) ?? 0)) return;
+    setPaired((prev) => ({ ...prev, [hostId]: result }));
+    if (result.status === "sampled") {
+      setHistory((prev) => ({ ...prev, [hostId]: appendHistory(prev[hostId], result.snapshot) }));
+    }
+  }, []);
+
   useEffect(() => {
     if (pairedSampleKey === "") return;
     let cancelled = false;
     const timers = new Map<string, number>();
     const inFlight = new Set<string>();
+    const stoppedHosts = new Set<string>();
     const isHidden = () => typeof document !== "undefined" && document.hidden;
     const targets = pairedSampleKey.split("\n").map((entry) => {
       const [hostId, generation] = entry.split("\u0000");
@@ -1814,19 +1941,22 @@ export function SystemResourcesDialog({
       timers.clear();
     };
     const sample = async (target: { hostId: string; generation: string }) => {
-      if (cancelled || inFlight.has(target.hostId) || isHidden()) return;
+      if (cancelled || stoppedHosts.has(target.hostId) || inFlight.has(target.hostId) || isHidden()) return;
       inFlight.add(target.hostId);
+      const reqId = nextPairedReqId(target.hostId);
+      let result: PairedResourceResult | null = null;
       try {
-        const result = await fetchPairedResources(target);
+        result = await fetchPairedResources(target);
         if (cancelled) return;
-        setPaired((prev) => ({ ...prev, [target.hostId]: result }));
-        if (result.status === "sampled") {
-          setHistory((prev) => ({ ...prev, [target.hostId]: appendHistory(prev[target.hostId], result.snapshot) }));
-        }
+        applyPairedResult(target.hostId, reqId, result);
       } finally {
         inFlight.delete(target.hostId);
       }
       if (cancelled || isHidden()) return;
+      if (result && (result.status === "update-required" || result.status === "repair-required")) {
+        stoppedHosts.add(target.hostId);
+        return;
+      }
       const existing = timers.get(target.hostId);
       if (existing !== undefined) window.clearTimeout(existing);
       timers.set(
@@ -1844,7 +1974,9 @@ export function SystemResourcesDialog({
         return;
       }
       targets.forEach((target) => {
-        if (!timers.has(target.hostId) && !inFlight.has(target.hostId)) void sample(target);
+        if (!stoppedHosts.has(target.hostId) && !timers.has(target.hostId) && !inFlight.has(target.hostId)) {
+          void sample(target);
+        }
       });
     };
     if (!isHidden()) targets.forEach((target) => void sample(target));
@@ -1861,7 +1993,7 @@ export function SystemResourcesDialog({
         return next;
       });
     };
-  }, [pairedSampleKey]);
+  }, [pairedSampleKey, nextPairedReqId, applyPairedResult]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1878,6 +2010,32 @@ export function SystemResourcesDialog({
   const sshPollersRef = useRef<
     Map<string, { cancel: () => void; pause: () => void; resume: () => void }>
   >(new Map());
+
+  const nextSshReqId = useCallback((aliasId: string) => {
+    const next = (sshReqIdRef.current.get(aliasId) ?? 0) + 1;
+    sshReqIdRef.current.set(aliasId, next);
+    return next;
+  }, []);
+
+  const applySshResult = useCallback((aliasId: string, reqId: number, result: PairedResourceResult) => {
+    if (
+      !alive.current ||
+      reqId < (sshReqIdRef.current.get(aliasId) ?? 0) ||
+      !sshPollersRef.current.has(aliasId)
+    ) {
+      return;
+    }
+    setSshResults((prev) => ({ ...prev, [aliasId]: result }));
+    if (result.status === "sampled") {
+      setHistory((prev) => ({
+        ...prev,
+        [`${SSH_KEY_PREFIX}${aliasId}`]: appendHistory(
+          prev[`${SSH_KEY_PREFIX}${aliasId}`],
+          result.snapshot,
+        ),
+      }));
+    }
+  }, []);
 
   useEffect(() => {
     const desiredIds = new Set(sshSampleKey ? sshSampleKey.split("\n") : []);
@@ -1918,19 +2076,11 @@ export function SystemResourcesDialog({
       const sample = async () => {
         if (cancelled || inFlight || isHidden()) return;
         inFlight = true;
+        const reqId = nextSshReqId(aliasId);
         try {
           const result = await fetchSshResources({ id: aliasId });
           if (cancelled) return;
-          setSshResults((prev) => ({ ...prev, [aliasId]: result }));
-          if (result.status === "sampled") {
-            setHistory((prev) => ({
-              ...prev,
-              [`${SSH_KEY_PREFIX}${aliasId}`]: appendHistory(
-                prev[`${SSH_KEY_PREFIX}${aliasId}`],
-                result.snapshot,
-              ),
-            }));
-          }
+          applySshResult(aliasId, reqId, result);
         } finally {
           inFlight = false;
         }
@@ -1953,7 +2103,7 @@ export function SystemResourcesDialog({
       });
       if (!isHidden()) void sample();
     }
-  }, [sshSampleKey]);
+  }, [sshSampleKey, nextSshReqId, applySshResult]);
 
   useEffect(() => {
     const pollers = sshPollersRef.current;
@@ -1980,20 +2130,30 @@ export function SystemResourcesDialog({
 
   const refreshAll = useCallback(() => {
     void refresh();
+    const bumpKeys = [LOCAL_KEY];
     for (const group of activeGroups) {
       const host = group.paired;
       if (host) {
+        bumpKeys.push(host.hostId);
+        const reqId = nextPairedReqId(host.hostId);
         void fetchPairedResources(host).then((result) => {
-          if (alive.current) setPaired((prev) => ({ ...prev, [host.hostId]: result }));
+          applyPairedResult(host.hostId, reqId, result);
         });
       }
     }
     sshSampleGroupByAliasId.forEach((_group, aliasId) => {
+      bumpKeys.push(`${SSH_KEY_PREFIX}${aliasId}`);
+      const reqId = nextSshReqId(aliasId);
       void fetchSshResources({ id: aliasId }).then((result) => {
-        if (alive.current) setSshResults((prev) => ({ ...prev, [aliasId]: result }));
+        applySshResult(aliasId, reqId, result);
       });
     });
-  }, [refresh, activeGroups, sshSampleGroupByAliasId]);
+    setProcessRefreshNonce((prev) => {
+      const next = { ...prev };
+      for (const key of bumpKeys) next[key] = (next[key] ?? 0) + 1;
+      return next;
+    });
+  }, [refresh, activeGroups, sshSampleGroupByAliasId, nextPairedReqId, applyPairedResult, nextSshReqId, applySshResult]);
 
   const toggle = useCallback((key: string) => {
     setCollapsed((prev) => {
@@ -2010,12 +2170,22 @@ export function SystemResourcesDialog({
   }, []);
 
   const handleRequestKillProcess = useCallback((target: ProcessKillTarget) => {
+    if (target.process.protected) return;
     setProcessKillError(null);
     setProcessKillTarget(target);
   }, []);
 
+  useEffect(() => {
+    if (killTarget) killCancelRef.current?.focus();
+  }, [killTarget]);
+
+  useEffect(() => {
+    if (processKillTarget) processKillCancelRef.current?.focus();
+  }, [processKillTarget]);
+
   const confirmProcessKill = useCallback(async () => {
-    if (!processKillTarget) return;
+    if (!processKillTarget || processKillTarget.process.protected || killingProcessRef.current) return;
+    killingProcessRef.current = true;
     setKillingProcess(true);
     setProcessKillError(null);
     const target = processKillTarget;
@@ -2039,24 +2209,28 @@ export function SystemResourcesDialog({
         void refresh();
       } else if (target.origin === "paired" && target.pairedTarget) {
         const pairedHost = target.pairedTarget;
+        const reqId = nextPairedReqId(pairedHost.hostId);
         void fetchPairedResources(pairedHost).then((result) => {
-          if (alive.current) setPaired((prev) => ({ ...prev, [pairedHost.hostId]: result }));
+          applyPairedResult(pairedHost.hostId, reqId, result);
         });
       } else if (target.origin === "ssh" && target.sshHostId) {
         const aliasId = target.sshHostId;
+        const reqId = nextSshReqId(aliasId);
         void fetchSshResources({ id: aliasId }).then((result) => {
-          if (alive.current) setSshResults((prev) => ({ ...prev, [aliasId]: result }));
+          applySshResult(aliasId, reqId, result);
         });
       }
     } catch (cause) {
       if (alive.current) setProcessKillError(formatProcessKillError(cause));
     } finally {
+      killingProcessRef.current = false;
       if (alive.current) setKillingProcess(false);
     }
-  }, [processKillTarget, refresh]);
+  }, [processKillTarget, refresh, nextPairedReqId, applyPairedResult, nextSshReqId, applySshResult]);
 
   const confirmKill = useCallback(async () => {
-    if (!killTarget) return;
+    if (!killTarget || killingRef.current) return;
+    killingRef.current = true;
     setKilling(true);
     setKillError(null);
     try {
@@ -2067,6 +2241,7 @@ export function SystemResourcesDialog({
     } catch (cause) {
       if (alive.current) setKillError(errorMessage(cause));
     } finally {
+      killingRef.current = false;
       if (alive.current) setKilling(false);
     }
   }, [killSession, killTarget, refresh]);
@@ -2074,6 +2249,18 @@ export function SystemResourcesDialog({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (processKillTarget) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!killingProcessRef.current) setProcessKillTarget(null);
+        return;
+      }
+      if (killTarget) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!killingRef.current) setKillTarget(null);
+        return;
+      }
       if (event.target instanceof HTMLInputElement && event.target.value !== "") {
         if (event.target.dataset.processSearch === "true") {
           return;
@@ -2083,19 +2270,11 @@ export function SystemResourcesDialog({
         return;
       }
       event.preventDefault();
-      if (processKillTarget) {
-        if (!killingProcess) setProcessKillTarget(null);
-        return;
-      }
-      if (killTarget) {
-        if (!killing) setKillTarget(null);
-        return;
-      }
       requestClose();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [requestClose, killTarget, killing, processKillTarget, killingProcess]);
+  }, [requestClose, killTarget, processKillTarget]);
 
   const nowMs = now();
   const placementOf = (machineKey: string, sample: HostResourceSnapshot | null): PlacementMetrics | null =>
@@ -2146,7 +2325,9 @@ export function SystemResourcesDialog({
           ? `Couldn't reach ${label}; its resources are unknown.`
           : result.status === "update-required"
             ? `Update Ferryx on ${label} to see its resources.`
-            : null;
+            : result.status === "repair-required"
+              ? `${label} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`
+              : null;
       const sample = result?.status === "sampled" ? result.snapshot : null;
       return {
         machineKey: host.hostId,
@@ -2270,7 +2451,18 @@ export function SystemResourcesDialog({
           ? "pointer-events-none animate-out fade-out-0 fill-mode-forwards duration-quick motion-reduce:animate-none"
           : "animate-in fade-in-0 duration-base ease-out-expo motion-reduce:animate-none",
       )}
-      onMouseDown={requestClose}
+      onMouseDown={() => {
+        if (killingProcessRef.current || killingRef.current) return;
+        if (processKillTarget) {
+          setProcessKillTarget(null);
+          return;
+        }
+        if (killTarget) {
+          setKillTarget(null);
+          return;
+        }
+        requestClose();
+      }}
     >
       <div
         ref={dialogRef}
@@ -2328,7 +2520,9 @@ export function SystemResourcesDialog({
                       ? "Reading…"
                       : entry.status === "update-required"
                         ? "Update needed"
-                        : "Offline";
+                        : entry.status === "repair-required"
+                          ? "Re-pair needed"
+                          : "Offline";
                   return (
                     <option key={entry.machineKey} value={entry.machineKey}>
                       {entry.title} — {statusText}
@@ -2425,8 +2619,8 @@ export function SystemResourcesDialog({
                 ) : null}
               </div>
 
-              <div className="flex items-center gap-2" role="group" aria-label="Sort sessions">
-                <span className="text-[11px] text-muted-foreground">Sort sessions</span>
+              <div className="flex items-center gap-2" role="group" aria-label="Sort">
+                <span className="text-[11px] text-muted-foreground">Sort</span>
                 <div className="inline-flex items-center gap-0.5 rounded-md bg-muted/60 p-0.5">
                   <SortButton value="memory" sort={sort} onSort={setSort}>Memory</SortButton>
                   <SortButton value="cpu" sort={sort} onSort={setSort}>CPU</SortButton>
@@ -2589,6 +2783,7 @@ export function SystemResourcesDialog({
               {killError ? <p role="alert" className="mt-2 text-xs text-destructive">{killError}</p> : null}
               <div className="mt-4 flex justify-end gap-2">
                 <button
+                  ref={killCancelRef}
                   type="button"
                   disabled={killing}
                   onClick={() => setKillTarget(null)}
@@ -2640,6 +2835,7 @@ export function SystemResourcesDialog({
               ) : null}
               <div className="mt-4 flex justify-end gap-2">
                 <button
+                  ref={processKillCancelRef}
                   type="button"
                   disabled={killingProcess}
                   onClick={() => setProcessKillTarget(null)}

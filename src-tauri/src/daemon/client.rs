@@ -8755,6 +8755,7 @@ impl DaemonClient {
     pub async fn kill_process(&self, pid: u32, started_at: Option<u64>) -> Result<(), IpcError> {
         let mut slot = self.connection.lock().await;
         let cached = slot.take();
+        let from_cache = cached.is_some();
         let mut conn = match cached {
             Some(conn) => conn,
             None => self.connect_and_handshake().await?,
@@ -8769,7 +8770,23 @@ impl DaemonClient {
         let request = DaemonRequest::KillProcess { pid, started_at };
         let response = match conn.request(&request).await {
             Ok(response) => response,
-            Err(error) => return Err(error.into_ipc_error(&request, false)),
+            Err(error) if from_cache && !error.may_have_been_delivered => {
+                // Connection broke before writing the request (e.g. idle socket closed after
+                // daemon restart); safe to reconnect and send once.
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Err(IpcError::new(
+                        IpcErrorCode::DaemonUpgradeRequired,
+                        "Running background service does not support process termination; restart Ferryx to upgrade.",
+                    ));
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, true))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, true)),
         };
         *slot = Some(conn);
         match response {

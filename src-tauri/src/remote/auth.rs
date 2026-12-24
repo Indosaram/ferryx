@@ -728,9 +728,8 @@ impl AuthManager {
     /// lock out another; a global ceiling still caps all sources together.
     /// `None` is an in-process caller without a peer.
     ///
-    /// `attach_public_key` is the client's attach key. It is kept only for a machine-scope code
-    /// that does not already carry one (an account grant binds its own), and only when it is a
-    /// well-formed 32-byte key.
+    /// `attach_public_key` is the client's attach key. It is kept for a grant that does not
+    /// already carry one, and only when it is a well-formed 32-byte key.
     pub fn exchange_pairing_code_from(
         &self,
         code: &str,

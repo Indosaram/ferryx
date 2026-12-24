@@ -27,7 +27,7 @@ import { HOME_HEADER_ICON, PhoneHomeHeader } from "./PhoneHomeHeader";
 
 export type PhoneFleetHost = Pick<HostEndpoint, "hostId" | "generation" | "name" | "displayName">;
 
-type HostState = "reading" | "online" | "stale" | "offline" | "update-required";
+type HostState = "reading" | "online" | "stale" | "offline" | "update-required" | "repair-required";
 
 const STATE_LABEL: Record<HostState, string> = {
   reading: "Reading",
@@ -35,6 +35,7 @@ const STATE_LABEL: Record<HostState, string> = {
   stale: "Stale",
   offline: "Offline",
   "update-required": "Update needed",
+  "repair-required": "Re-pair needed",
 };
 
 const STATE_TONE: Record<HostState, string> = {
@@ -43,6 +44,7 @@ const STATE_TONE: Record<HostState, string> = {
   stale: "bg-status-idle-container text-status-idle-on",
   offline: "bg-status-idle-container text-status-idle-on",
   "update-required": "bg-status-warning-container text-status-warning-on",
+  "repair-required": "bg-status-warning-container text-status-warning-on",
 };
 
 const PRESSURE_TONE: Record<MemoryPressureLevel | "Unavailable", string> = {
@@ -209,9 +211,11 @@ export function PhoneFleetView({
               ? "offline"
               : result.status === "update-required"
                 ? "update-required"
-                : placement?.stale
-                  ? "stale"
-                  : "online";
+                : result.status === "repair-required"
+                  ? "repair-required"
+                  : placement?.stale
+                    ? "stale"
+                    : "online";
           return (
             <section
               key={host.hostId}
@@ -252,7 +256,9 @@ export function PhoneFleetView({
                     ? "Reading…"
                     : state === "update-required"
                       ? `Update Ferryx on ${title} to see its resources.`
-                      : `Couldn't reach ${title}; its resources are unknown.`}
+                      : state === "repair-required"
+                        ? `${title} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`
+                        : `Couldn't reach ${title}; its resources are unknown.`}
                 </p>
               )}
               {fleetAccounts ? (
