@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
+import { resolve } from "node:path";
+import { featureFlag } from "../lib/crate-features.mjs";
 import { dispatch, jobList, select, splitCrates, verdict } from "./fleet.mjs";
+import { integrationTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
 const crates = ["crates/ferryx-browser/Cargo.toml", "crates/ferryx-new/Cargo.toml"];
-const list = (over = {}) => jobList({ os: "linux", shards: 6, crates, gha: true, ...over });
+const list = (over = {}) => jobList({ os: "linux", shards: 6, crates, gha: true, integration: 0, ...over });
 const ids = jobs => jobs.map(j => j.id);
 
 // A shard report as shard.mjs writes it, over a list of 6 tests split into 6 shards.
@@ -232,4 +235,39 @@ test("a shard that fails on one machine counts only where it ran again", async (
     if (!flaky) expect(v.problems[0]).toContain("FAILED t3");
     expect(v.moves.join("\n")).toContain("t3");
   }
+});
+
+// An integration slice as shard.mjs reports it, over 4 targets split into 2 slices.
+const slice = (index, over = {}) => ({ kind: "integration", index, shards: 2, commit: SHA, listSha: "targets", total: 4, machine: "m", tests: [`bin${index}`, `bin${index + 2}`], listed: 3, passed: 2, ignored: 1, failed: [], skipped: [], complete: true, seconds: 1, ...over });
+
+test("integration slices are gate commands, and the suite passes only with every target of it", async () => {
+  const jobs = list({ integration: 2 });
+  expect(ids(select(jobs, "itest-1"))).toEqual(["itest-0", "itest-1"]);
+  expect(jobs.filter(j => j.group === "integration").map(j => j.cmd)).toEqual([0, 1].map(i => `bun scripts/test-fleet/shard.mjs integration --index ${i} --of 2`));
+  const run = select(jobs, "integration"), { lanes } = fleet([["gha", "g1"], ["gha", "g2"]]);
+  await dispatch(run, lanes);
+  const judge = integration => verdict(run, { sha: SHA, shards: 6, results: [], integration });
+  const full = judge([slice(0), slice(1)]);
+  expect(full.problems).toEqual([]);
+  expect([full.itests.total, full.itests.passed, full.itests.ignored]).toEqual([4, 4, 2]);
+  const problems = integration => judge(integration).problems.join("\n");
+  expect(problems([slice(0)])).toContain("integration: shard 1 has no result");
+  expect(problems([slice(0), slice(1, { tests: ["bin1"] })])).toContain("integration: 3 tests assigned, 4 listed");
+  expect(problems([slice(0), slice(1, { tests: ["bin1", "bin2"] })])).toContain("more than one shard");
+  expect(problems([slice(0), slice(1, { complete: false })])).toContain("did not finish");
+  expect(problems([slice(0), slice(1, { failed: ["bin1::broken"] })])).toContain("FAILED bin1::broken");
+  expect(problems([])).toContain("integration: shard 0 has no result");
+});
+
+test("a split crate is tested with the features src-tauri enables for it", () => {
+  const cmd = list().find(j => j.id === "ferryx-new").cmd;
+  expect(cmd).toStartWith("f=$(bun scripts/lib/crate-features.mjs crates/ferryx-new/Cargo.toml) && cargo test");
+  const meta = { packages: [{ id: "p", manifest_path: resolve("crates/a/Cargo.toml") }], resolve: { nodes: [{ id: "p", features: ["test-support", "default", "desktop"] }] } };
+  expect(featureFlag(meta, "crates/a/Cargo.toml")).toBe("--features desktop,test-support");
+  expect(featureFlag(meta, "crates/other/Cargo.toml")).toBe("");
+});
+
+test("integration targets come from cargo, with required features and own harnesses", () => {
+  const meta = { packages: [{ id: "s", manifest_path: resolve("src-tauri/Cargo.toml"), targets: [{ name: "b", kind: ["test"], "required-features": ["desktop", "qa"] }, { name: "lib", kind: ["lib"] }, { name: "a", kind: ["test"] }] }], resolve: { nodes: [{ id: "s", features: ["desktop"] }] } };
+  expect(integrationTargets(meta, { test: [{ name: "a", harness: false }] })).toEqual([{ name: "a", missing: [], harness: false }, { name: "b", missing: ["qa"], harness: true }]);
 });

@@ -49,7 +49,7 @@ ensure_tauri_linux_deps
 ensure_ferryx_linux_deps
 # Only commands that build voice-processing (src-tauri's default features do) get the voice tools,
 # so every other farm run keeps its environment as it was.
-case "$BF_CMD" in *voice-processing* | *src-tauri*) ensure_voice_build_tools ;; esac
+case "$BF_CMD" in *voice-processing* | *src-tauri* | *test-fleet/shard.mjs*) ensure_voice_build_tools ;; esac
 # The vendored OpenSSL build runs perl ./Configure, and Git Bash's perl lacks Locale::Maketext::Simple;
 # the runner's Strawberry Perl has it (build-test.yml keeps its cargo steps on pwsh for the same reason).
 if [ "$(os)" = windows ] && [ -x /c/Strawberry/perl/bin/perl.exe ]; then
