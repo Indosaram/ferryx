@@ -475,7 +475,10 @@ mod tests {
         };
         // The route to a loopback peer always leaves from the loopback address.
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
-        assert!(!direct.replies_from_candidate(0, peer), "another local address");
+        assert!(
+            !direct.replies_from_candidate(0, peer),
+            "another local address"
+        );
         assert!(direct.replies_from_candidate(1, peer), "the probed address");
         assert!(direct.replies_from_candidate(2, peer), "mapped back by NAT");
         assert!(!direct.replies_from_candidate(3, peer), "never answered");
