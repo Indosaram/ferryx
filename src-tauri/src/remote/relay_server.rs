@@ -746,7 +746,7 @@ struct RelayInner {
     /// Overrides the periodic `last_seen_at` interval of control channels opened afterwards.
     #[cfg(test)]
     machine_touch_interval: Mutex<Option<Duration>>,
-    /// Counts finished periodic `last_seen_at` touches, so tests await one instead of sleeping.
+    /// Counts finished `last_seen_at` touches, so tests await one instead of sleeping.
     #[cfg(test)]
     machine_touches: watch::Sender<u64>,
     /// Counts finished control channel unregistrations.
@@ -1389,7 +1389,7 @@ impl RelayState {
         // Admission is a sighting, including a reconnect of an already-bound key. It runs after
         // `machine_public_keys` is released: it is a disk write.
         if account_enrolled {
-            self.touch_account_machine_async(&auth.machine_id).await;
+            self.touch_account_machine(&auth.machine_id);
             if let (Some(owner_user_id), Some(device_key)) = (
                 admission
                     .as_ref()
@@ -1506,22 +1506,27 @@ impl RelayState {
         Ok(())
     }
 
-    /// Records that an account-enrolled machine is connected now (`last_seen_at`).
+    /// Records that an account-enrolled machine is connected now (`last_seen_at`). In a task of its
+    /// own, because on a data node this asks control, which may take long or never answer.
     /// Never called on close: a fresh `last_seen_at` reads as online for
     /// `MACHINE_ONLINE_FRESHNESS_WINDOW_SECS`, so a close-time touch would show a gone machine
     /// as online.
-    async fn touch_account_machine_async(&self, machine_id: &str) {
+    fn touch_account_machine(&self, machine_id: &str) {
         let Some(gateway) = self.account_gateway() else {
             return;
         };
-        if let Err(error) = gateway
-            .touch_machine_last_seen(TouchMachineRequest {
-                machine_id: machine_id.to_string(),
-            })
-            .await
-        {
-            tracing::warn!(%error, "relay could not record machine last_seen_at");
-        }
+        let request = TouchMachineRequest {
+            machine_id: machine_id.to_string(),
+        };
+        #[cfg(test)]
+        let state = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = gateway.touch_machine_last_seen(request).await {
+                tracing::warn!(%error, "relay could not record machine last_seen_at");
+            }
+            #[cfg(test)]
+            state.inner.machine_touches.send_modify(|count| *count += 1);
+        });
     }
 
     /// Backfills `device_key` for an account-enrolled machine whose record predates device keys
@@ -4949,9 +4954,7 @@ async fn handle_control_socket(
     loop {
         tokio::select! {
             _ = touch_ticks.tick(), if key_authenticated => {
-                state.touch_account_machine_async(&machine_token).await;
-                #[cfg(test)]
-                state.inner.machine_touches.send_modify(|count| *count += 1);
+                state.touch_account_machine(&machine_token);
             }
             _ = HomeChannel::refresh_due(&mut home) => {
                 let Some(channel) = home.as_mut() else { continue };
@@ -16619,6 +16622,21 @@ pub(crate) mod tests {
         relay.abort();
     }
 
+    /// Waits for a touch that leaves `last_seen_at` at `since` or later.
+    async fn touched_since(
+        account: &crate::account::service::AccountState,
+        touches: &mut watch::Receiver<u64>,
+        since: u64,
+    ) {
+        timeout(TOUCH_WAIT, async {
+            while owned_last_seen(account) < since {
+                touches.changed().await.expect("relay state alive");
+            }
+        })
+        .await
+        .expect("the machine is touched");
+    }
+
     /// Plan todo 2 (14): admission and an open channel refresh `last_seen_at`.
     #[tokio::test]
     async fn control_channel_refreshes_last_seen_on_admission_and_while_open() {
@@ -16640,23 +16658,10 @@ pub(crate) mod tests {
         let connected_at = crate::account::store::now_secs();
 
         let _control = connect_control(&base, &ident).await;
-        assert!(
-            owned_last_seen(&account) >= connected_at,
-            "admission records a sighting"
-        );
-
+        touched_since(&account, &mut touches, connected_at).await;
+        // The admission has one touch, so at least one of these two is periodic.
         set_owned_last_seen(&account, 5);
-        // Touches run one after another, so the second one counted after the reset started
-        // after the reset committed.
-        let after_reset = *touches.borrow_and_update();
-        timeout(
-            TOUCH_WAIT,
-            touches.wait_for(|count| *count >= after_reset + 2),
-        )
-        .await
-        .expect("an open channel is touched periodically")
-        .expect("relay state alive");
-        assert!(owned_last_seen(&account) >= connected_at);
+        touched_since(&account, &mut touches, connected_at).await;
         relay.abort();
     }
 
@@ -16676,20 +16681,21 @@ pub(crate) mod tests {
         pin_owned_record(&account, &ident, None);
         // The default 120 s interval: no periodic touch fires during this test.
         let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let mut touches = state.inner.machine_touches.subscribe();
         let (base, relay) =
             spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let connected_at = crate::account::store::now_secs();
         let control = connect_control(&base, &ident).await;
+        touched_since(&account, &mut touches, connected_at).await;
         set_owned_last_seen(&account, 5);
 
         close_control(&state, control).await;
         assert_eq!(owned_last_seen(&account), 5, "a close is not a sighting");
 
+        // Re-admitting an already-bound key records a sighting.
         let reconnected_at = crate::account::store::now_secs();
         let _again = connect_control(&base, &ident).await;
-        assert!(
-            owned_last_seen(&account) >= reconnected_at,
-            "re-admitting an already-bound key records a sighting"
-        );
+        touched_since(&account, &mut touches, reconnected_at).await;
         relay.abort();
     }
 

@@ -766,6 +766,40 @@ async fn a_control_outage_of_two_minutes_keeps_sessions_and_cached_access() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_control_that_drops_packets_does_not_slow_down_cached_access() {
+    let mut world = World::start().await;
+    let home = world.node1.front.origin.clone();
+    let phone = &world.m1.phone;
+    let mut session = open(phone, &home, LOGIN, &world.numbers).await.unwrap();
+
+    world.node1.uplink.lose(Loss::Everything);
+    world.control.stop().await;
+    let lost = Instant::now();
+    // The node gives up a silent event stream after 45 s, and no answer is fresh after 60 s.
+    while lost.elapsed() < Duration::from_secs(70) {
+        session.advance(250).await.unwrap();
+    }
+    let mut slowest = Duration::ZERO;
+    while lost.elapsed() < Duration::from_secs(100) {
+        for bearer in [LOGIN, phone.token.as_str()] {
+            let asked = Instant::now();
+            let allocated = attach(&home, bearer, world.m1.id()).await;
+            allocated.expect("the node knows this caller");
+            slowest = slowest.max(asked.elapsed());
+        }
+        session.advance(250).await.unwrap();
+    }
+    println!("QA: the slowest allocation took {slowest:?}");
+    assert!(slowest < Duration::from_secs(3), "a desktop waits 3 s");
+
+    let asked = Instant::now();
+    let readmitted = sign_in(&home, &world.m1.identity, world.m1.route().route_epoch).await;
+    readmitted.expect("the node knows this machine");
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    session.advance(50).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_suspension_closes_access_on_every_relay() {
     let world = World::start().await;
     let relays = [
