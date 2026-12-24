@@ -7139,7 +7139,7 @@ mod transport {
     mod tests {
         use super::*;
         use crate::paired_host::direct::datagram::{
-            decode_datagram_frame, spawn_datagram_reader, DatagramMux,
+            decode_datagram_frame, spawn_datagram_reader, DatagramMux, DATAGRAM_CHANNEL_CAPACITY,
         };
         use crate::paired_host::direct::{create_quic_endpoint, generate_ephemeral_cert};
         use crate::paired_host::direct_route::DirectGuard;
@@ -7382,6 +7382,350 @@ mod transport {
             })
             .await
             .expect("test bounded");
+        }
+
+        /// Incoming frames the host still has ready while the viewer's own traffic waits.
+        const INCOMING_FRAMES: usize = 50_000;
+        /// Incoming frames sent before the viewer speaks: more than every buffer in between holds,
+        /// so the pump already has a backlog.
+        const INCOMING_BACKLOG: usize = 2_000;
+        const INCOMING_PAYLOAD: usize = 1000;
+
+        /// Runs the pump and the host that feeds it on one thread, looking at the sockets every
+        /// turn. Which direction is served is then up to the pump, not to the machine's speed.
+        fn run_on_one_thread(test: impl std::future::Future<Output = ()>) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .event_interval(1)
+                .build()
+                .expect("test runtime")
+                .block_on(async { tokio::time::timeout(BOUND, test).await })
+                .expect("the pump did not serve the viewer in time");
+        }
+
+        /// The incoming side of a test: how much the host has sent, and when that is a backlog.
+        #[derive(Default)]
+        struct Incoming {
+            sent: std::sync::atomic::AtomicUsize,
+            backlog: tokio::sync::Notify,
+        }
+
+        impl Incoming {
+            fn count(&self) {
+                let sent = self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if sent == INCOMING_BACKLOG {
+                    self.backlog.notify_one();
+                }
+            }
+
+            fn assert_unfinished(&self) {
+                let sent = self.sent.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    sent < INCOMING_FRAMES,
+                    "the viewer's traffic waited until all {sent} incoming frames were through"
+                );
+            }
+        }
+
+        fn spawn_pump(
+            tcp: TcpStream,
+            connection: RdStreamConnection,
+            udp: &Arc<UdpSocket>,
+            mut stop: watch::Receiver<bool>,
+            host_id: &str,
+        ) -> tokio::task::JoinHandle<bool> {
+            let udp = Arc::clone(udp);
+            let host_id = host_id.to_owned();
+            tokio::spawn(async move {
+                let mut udp_peer = None;
+                pump(
+                    tcp,
+                    connection,
+                    &udp,
+                    &mut udp_peer,
+                    &mut stop,
+                    &host_id,
+                    None,
+                )
+                .await
+            })
+        }
+
+        /// Runs the SSH pump; returns what the host writes to and reads from.
+        fn spawn_ssh_pump(
+            tcp: TcpStream,
+            udp: &Arc<UdpSocket>,
+            mut stop: watch::Receiver<bool>,
+        ) -> (
+            tokio::io::DuplexStream,
+            tokio::io::DuplexStream,
+            tokio::task::JoinHandle<bool>,
+        ) {
+            let udp = Arc::clone(udp);
+            let (host_out, input) = tokio::io::duplex(256 * 1024);
+            let (output, host_in) = tokio::io::duplex(256 * 1024);
+            let pump = tokio::spawn(async move {
+                let mut udp_peer = None;
+                pump_ssh_stdio(tcp, &udp, &mut udp_peer, input, output, &mut stop).await
+            });
+            (host_out, host_in, pump)
+        }
+
+        /// The next frames on both channels carry the viewer's `mic` datagram and `ping` bytes.
+        async fn expect_mic_and_ping(host_ws: &mut (impl StreamExt<Item = WsItem> + Unpin)) {
+            let mut seen = [false; 2];
+            while seen != [true; 2] {
+                let data = host_ws
+                    .next()
+                    .await
+                    .expect("open")
+                    .expect("frame")
+                    .into_data();
+                match wire::decode_bridge_frame(&data).expect("bridge frame") {
+                    (wire::BRIDGE_UDP, payload) => {
+                        assert_eq!(payload, b"mic");
+                        seen[0] = true;
+                    }
+                    (_, payload) => {
+                        assert_eq!(payload, b"ping");
+                        seen[1] = true;
+                    }
+                }
+            }
+        }
+
+        type WsItem = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        /// Microphone datagrams and the keepalive and input bytes of the control channel leave
+        /// while the relay stream always has another video frame ready.
+        #[test]
+        fn viewer_traffic_leaves_while_relayed_video_never_pauses() {
+            run_on_one_thread(async {
+                let (socket, host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-saturated");
+                let pump_udp = udp.local_addr().expect("udp addr");
+                let (mut host_tx, mut host_rx) = host_ws.split();
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                host_rx.next().await.expect("open").expect("hello frame");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let incoming = Arc::clone(&incoming);
+                    async move {
+                        let frame: Bytes =
+                            wire::encode_bridge_frame(wire::BRIDGE_UDP, &[0_u8; INCOMING_PAYLOAD]).into();
+                        for _ in 0..INCOMING_FRAMES {
+                            host_tx
+                                .feed(Message::Binary(frame.clone()))
+                                .await
+                                .expect("host video");
+                            incoming.count();
+                        }
+                        host_tx.flush().await.expect("host flush");
+                        host_tx
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                expect_mic_and_ping(&mut host_rx).await;
+                incoming.assert_unfinished();
+            });
+        }
+
+        /// The same with the video on the direct QUIC datagram path.
+        #[test]
+        fn viewer_traffic_leaves_while_direct_video_never_pauses() {
+            run_on_one_thread(async {
+                let host_id = unique_host_id("saturated");
+                let quic = quic_pair().await;
+                let mux = DatagramMux::new();
+                let (epoch, reader) = publish_direct(&host_id, &quic, &mux);
+                let channel_id = 0x79_u64;
+                let (socket, mut host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Direct {
+                        epoch,
+                        dgram_channel_id: Some(channel_id),
+                    },
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, &host_id);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                quic.host.read_datagram().await.expect("hello datagram");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let (incoming, mux) = (Arc::clone(&incoming), Arc::clone(&mux));
+                    async move {
+                        for sent in 0..INCOMING_FRAMES {
+                            mux.dispatch(channel_id, Bytes::from_static(&[0_u8; INCOMING_PAYLOAD]));
+                            incoming.count();
+                            // Refills the whole channel each turn, so it is never empty when the
+                            // pump looks.
+                            if sent % DATAGRAM_CHANNEL_CAPACITY == 0 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                let mic = quic.host.read_datagram().await.expect("mic datagram");
+                let (_, mic) = decode_datagram_frame(mic).expect("datagram frame");
+                assert_eq!(&mic[..], b"mic");
+                let ping = host_ws.next().await.expect("open").expect("frame");
+                assert_eq!(
+                    wire::decode_bridge_frame(&ping.into_data()),
+                    Some((wire::BRIDGE_TCP, &b"ping"[..]))
+                );
+                incoming.assert_unfinished();
+                GLOBAL_DIRECT_ROUTES.reset(&host_id);
+                reader.abort();
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn viewer_traffic_leaves_while_ssh_video_never_pauses() {
+            use crate::remote::remote_desktop::{
+                read_stdio_frame, write_stdio_frame, StreamChannel,
+            };
+            run_on_one_thread(async {
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let pump_udp = udp.local_addr().expect("udp addr");
+                let (mut ssh_out, mut ssh_in, _pump) = spawn_ssh_pump(pump_tcp, &udp, stop_rx);
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                read_stdio_frame(&mut ssh_in).await.expect("hello frame");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let incoming = Arc::clone(&incoming);
+                    async move {
+                        for _ in 0..INCOMING_FRAMES {
+                            write_stdio_frame(&mut ssh_out, StreamChannel::Udp, &[0_u8; INCOMING_PAYLOAD])
+                                .await
+                                .expect("host video");
+                            incoming.count();
+                        }
+                        ssh_out
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                let mut seen = Vec::new();
+                while seen.len() < 2 {
+                    seen.extend(read_stdio_frame(&mut ssh_in).await.expect("viewer frame"));
+                }
+                seen.sort_by_key(|(channel, _)| *channel == StreamChannel::Tcp);
+                assert_eq!(
+                    seen,
+                    [
+                        (StreamChannel::Udp, b"mic".to_vec()),
+                        (StreamChannel::Tcp, b"ping".to_vec())
+                    ]
+                );
+                incoming.assert_unfinished();
+            });
+        }
+
+        /// Sends one microphone datagram after another, each only once the last one is out, until
+        /// the host has long stopped getting control bytes in: the viewer reads none of them.
+        async fn mic_until_the_host_is_stuck<F>(
+            sent: &std::sync::atomic::AtomicUsize,
+            mic: &UdpSocket,
+            pump_udp: SocketAddr,
+            mut host_receives: impl FnMut() -> F,
+        ) where
+            F: std::future::Future<Output = Vec<u8>>,
+        {
+            let (mut last, mut unchanged, mut seq) = (0, 0, 0_u32);
+            while last == 0 || unchanged < 200 {
+                seq += 1;
+                mic.send_to(&seq.to_be_bytes(), pump_udp)
+                    .await
+                    .expect("mic");
+                assert_eq!(host_receives().await, seq.to_be_bytes());
+                let now = sent.load(std::sync::atomic::Ordering::SeqCst);
+                unchanged = if now == last { unchanged + 1 } else { 0 };
+                last = now;
+            }
+        }
+
+        /// The microphone keeps going out while the viewer is too busy to read its control
+        /// channel, so a blocked write in one direction does not stop the other.
+        #[test]
+        fn mic_leaves_while_the_viewer_reads_no_control_bytes() {
+            run_on_one_thread(async {
+                let (socket, host_ws) = ws_pair().await;
+                let (_viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-unread");
+                let (mut host_tx, host_rx) = host_ws.split();
+                let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _host = tokio::spawn({
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        let frame: Bytes =
+                            wire::encode_bridge_frame(wire::BRIDGE_TCP, &[0; 16 * 1024]).into();
+                        while host_tx.send(Message::Binary(frame.clone())).await.is_ok() {
+                            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+                let host_rx = tokio::sync::Mutex::new(host_rx);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                mic_until_the_host_is_stuck(&sent, &viewer_udp, pump_udp, || async {
+                    let frame = host_rx.lock().await.next().await;
+                    let data = frame.expect("open").expect("frame").into_data();
+                    data[1..].to_vec()
+                })
+                .await;
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn mic_leaves_over_ssh_while_the_viewer_reads_no_control_bytes() {
+            use crate::remote::remote_desktop::{
+                read_stdio_frame, write_stdio_frame, StreamChannel,
+            };
+            run_on_one_thread(async {
+                let (_viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let (mut ssh_out, ssh_in, _pump) = spawn_ssh_pump(pump_tcp, &udp, stop_rx);
+                let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _host = tokio::spawn({
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        let chunk = [0_u8; 16 * 1024];
+                        while write_stdio_frame(&mut ssh_out, StreamChannel::Tcp, &chunk)
+                            .await
+                            .is_ok()
+                        {
+                            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+                let ssh_in = tokio::sync::Mutex::new(ssh_in);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                mic_until_the_host_is_stuck(&sent, &viewer_udp, pump_udp, || async {
+                    let frame = read_stdio_frame(&mut *ssh_in.lock().await).await;
+                    frame.expect("frame").expect("open").1
+                })
+                .await;
+            });
         }
 
         /// Each `pump` invocation owns its registration: channel 1 is deregistered when the

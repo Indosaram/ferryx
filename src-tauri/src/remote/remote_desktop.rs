@@ -3104,6 +3104,56 @@ mod tests {
             assert_eq!(read_stdio_frame_sync(&mut cursor).expect("eof"), None);
         }
 
+        /// The viewer's input reaches the host while the link takes no more output, so a slow
+        /// link does not cut the host off from the viewer.
+        #[tokio::test]
+        async fn stdio_bridge_delivers_input_while_its_output_is_blocked() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            tokio::time::timeout(BOUND, async {
+                let host_tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("bind tcp");
+                let host_udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("bind udp");
+                let (mut link_in, bridge_in) = tokio::io::duplex(4096);
+                // Held and never read.
+                let (bridge_out, _link_out) = tokio::io::duplex(4096);
+                let _bridge = tokio::spawn(run_stdio_bridge_io(
+                    host_tcp.local_addr().expect("tcp addr").port(),
+                    host_udp.local_addr().expect("udp addr").port(),
+                    bridge_in,
+                    bridge_out,
+                ));
+                let (server, _) = host_tcp.accept().await.expect("accept bridge tcp");
+                let (mut from_viewer, mut to_viewer) = server.into_split();
+                let sent = Arc::new(AtomicUsize::new(0));
+                let _host = tokio::spawn({
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        while to_viewer.write_all(&[0; 16 * 1024]).await.is_ok() {
+                            sent.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+                // Until the host has long been unable to send anything more.
+                let (mut last, mut unchanged) = (0, 0);
+                while last == 0 || unchanged < 200 {
+                    write_stdio_frame(&mut link_in, StreamChannel::Tcp, b"input")
+                        .await
+                        .expect("viewer input");
+                    let mut input = [0; 5];
+                    from_viewer.read_exact(&mut input).await.expect("host tcp");
+                    assert_eq!(&input, b"input");
+                    let now = sent.load(Ordering::SeqCst);
+                    unchanged = if now == last { unchanged + 1 } else { 0 };
+                    last = now;
+                }
+            })
+            .await
+            .expect("the blocked output held up the viewer's input");
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn stdio_bridge_preserves_chunked_frames_under_concurrent_host_traffic() {
             tokio::time::timeout(BOUND, async {
