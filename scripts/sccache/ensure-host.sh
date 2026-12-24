@@ -46,8 +46,17 @@ if [ -n "$fx_scc_why" ]; then
   }
   [ "$fx_scc_newenv" = 0 ] || FERRYX_SCCACHE_MODE=s3 sh "$fx_scc_wrap" --stop-server >/dev/null 2>&1 || true
 fi
+# Every checkout on this host shares $fx_scc_wrap and any of them may replace it while this run
+# compiles (an older one puts back a /bin/sh wrapper, which drops CARGO_BIN_EXE_<name>). The run
+# compiles through its own copy, named by its content.
+fx_scc_pin=$fx_scc_dir/wrap-$(cksum <"$fx_scc_stage/sccache-wrap" | tr ' ' -)/sccache-wrap
+if [ ! -x "$fx_scc_pin" ]; then
+  mkdir -p "${fx_scc_pin%/*}" && cp "$fx_scc_stage/sccache-wrap" "$fx_scc_pin.$" \
+    && chmod +x "$fx_scc_pin.$" && mv -f "$fx_scc_pin.$" "$fx_scc_pin" \
+    || fx_scc_fail "could not copy the wrapper for this run"
+fi
 # The wrapper decides S3 or local disk itself; ask it, then make sure that server answers.
-fx_scc_env=$(sh "$fx_scc_wrap" --fx-env) || fx_scc_fail "sccache-wrap --fx-env failed"
+fx_scc_env=$(sh "$fx_scc_pin" --fx-env) || fx_scc_fail "sccache-wrap --fx-env failed"
 eval "$fx_scc_env"
 if command -v timeout >/dev/null 2>&1; then fx_scc_to="timeout 60"; else fx_scc_to=; fi
 fx_scc_stats=$($fx_scc_to sh "$fx_scc_wrap" --show-stats 2>&1) \
