@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 
 pub const MACHINE_JSON_MAX_BYTES: usize = 64 * 1024;
 pub const DIRECTORY_JSON_MAX_BYTES: usize = 256 * 1024;
+/// Response cap for `GET /api/v1/resources/processes`: up to `MAX_REPORTED_PROCESSES` rows.
+pub const PROCESS_LIST_JSON_MAX_BYTES: usize = 512 * 1024;
 pub const CONTROL_JSON_MAX_BYTES: usize = 16 * 1024;
 /// Response cap for one standby read of its holder's supervisor (`supervisor/peer/read`). The
 /// panel and snapshot views list every pane of the fleet: a real holder with 74 panes answered

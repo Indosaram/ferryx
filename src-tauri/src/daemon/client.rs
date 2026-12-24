@@ -1946,6 +1946,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::DirectPathStatus
             | DaemonRequest::SpawnOperationStatus { .. }
             | DaemonRequest::ResourceUsage
+            | DaemonRequest::ResourceProcesses { .. }
             | DaemonRequest::TurnSources { .. }
             | DaemonRequest::AgentPromptGet { .. }
             | DaemonRequest::DescribeSession { .. }
@@ -2116,6 +2117,8 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::VaultStatusV1 => "vaultStatusV1",
         DaemonRequest::VaultOwnerV1 { .. } => "vaultOwnerV1",
         DaemonRequest::ResourceUsage => "resourceUsage",
+        DaemonRequest::ResourceProcesses { .. } => "resourceProcesses",
+        DaemonRequest::KillProcess { .. } => "killProcess",
         DaemonRequest::TurnSources { .. } => "turnSources",
         DaemonRequest::AgentPromptGet { .. } => "agentPromptGet",
         DaemonRequest::AgentPromptAnswer { .. } => "agentPromptAnswer",
@@ -4968,6 +4971,8 @@ impl DaemonClient {
             // A layout write carries no journal id: its base revision makes a replay a no-op.
             | Operation::LayoutPut { .. }
             | Operation::Resources
+            | Operation::ResourceProcesses { .. }
+            | Operation::KillProcess { .. }
             | Operation::Operation { .. } => None,
             // A browser command carries no journal id: the host's driver lease, not a replay
             // token, is what keeps a repeated command from applying twice.
@@ -8639,6 +8644,108 @@ impl DaemonClient {
             DaemonResponse::ResourceUsageOk { snapshot } => Ok(snapshot),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    pub async fn resource_processes(
+        &self,
+        session_id: Option<String>,
+    ) -> Result<crate::daemon::resource_usage::ProcessListSnapshot, IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+            *slot = Some(conn);
+            return Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "Running background service does not support process inspection; restart Ferryx to upgrade.",
+            ));
+        }
+        let request = DaemonRequest::ResourceProcesses { session_id };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(_) if from_cache => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Err(IpcError::new(
+                        IpcErrorCode::DaemonUpgradeRequired,
+                        "Running background service does not support process inspection; restart Ferryx to upgrade.",
+                    ));
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, false))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::ResourceProcessesOk { snapshot } => Ok(snapshot),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let mut err = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                if let Some(details) = details {
+                    err = err.with_details(details);
+                }
+                Err(err)
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    pub async fn kill_process(&self, pid: u32, started_at: Option<u64>) -> Result<(), IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+            *slot = Some(conn);
+            return Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "Running background service does not support process termination; restart Ferryx to upgrade.",
+            ));
+        }
+        let request = DaemonRequest::KillProcess { pid, started_at };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::KillProcessOk => Ok(()),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let mut err = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                if let Some(details) = details {
+                    err = err.with_details(details);
+                }
+                Err(err)
             }
             _ => Err(IpcError::internal("Unexpected daemon response")),
         }

@@ -154,8 +154,6 @@ async fn restart(root: &Path) -> anyhow::Result<()> {
         root.join("relay-keys.json"),
     )
     .map_err(anyhow::Error::msg)?;
-    // PIN-paired fixture hosts still use the legacy plaintext relay proxy.
-    relay_state.set_require_e2e(false);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let origin = format!("http://{address}");
@@ -204,10 +202,10 @@ async fn restart(root: &Path) -> anyhow::Result<()> {
             ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))? == vec![restarted_host.clone()], "restart lost record");
             let read = client.paired_host_read(MigrationReceipt { host_id: host.host_id.clone(), generation: host.generation }).await.map_err(|e| anyhow::anyhow!(e.code))?;
             ensure!(read == restarted_host, "restart exact readback mismatch");
-            let receipt = client.paired_host_migrate_legacy(crate::paired_host::service::MigrationRequest {
+            let migrate_err = client.paired_host_migrate_legacy(crate::paired_host::service::MigrationRequest {
                 relay_origin: origin.clone(), machine_id: host.machine_id.clone(), display_label: host.display_label.clone(), device_token: Secret(token.clone()),
-            }).await.map_err(|e| anyhow::anyhow!(e.code))?;
-            ensure!(receipt.host_id == host.host_id && receipt.generation == host.generation, "restart credential failed real relay authentication");
+            }).await.unwrap_err();
+            ensure!(migrate_err.code == "REPAIR_REQUIRED", "legacy plaintext migration must be refused with REPAIR_REQUIRED");
             ensure!(client.paired_host_capabilities().await.map_err(|e| anyhow::anyhow!(e.code))?["pairedDaemonProxyV1"] == true, "proxy not advertised");
             Ok(())
         }).await?;

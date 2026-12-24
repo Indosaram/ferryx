@@ -224,6 +224,10 @@ struct PairExchangeResponse {
     device: DeviceInfo,
     machine_id: String,
     display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_attach_public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enrollment_epoch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -627,6 +631,18 @@ async fn pair_exchange(
                 .into_response(),
         })?;
 
+    let (machine_attach_public_key, enrollment_epoch) = crate::ipc::run_blocking(|| {
+        let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
+            .ok()
+            .map(|id| id.public_key);
+        let epoch = crate::account::enroll_client::load_enrollment_record()
+            .map(|record| record.enrollment_epoch)
+            .unwrap_or_default();
+        Ok((attach, Some(epoch)))
+    })
+    .await
+    .unwrap_or((None, None));
+
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(PairExchangeResponse {
@@ -634,6 +650,8 @@ async fn pair_exchange(
             device,
             machine_id: identity.machine_id,
             display_name: identity.display_name,
+            machine_attach_public_key,
+            enrollment_epoch,
         }),
     )
         .into_response())
@@ -6534,6 +6552,7 @@ fn gateway_capability_names(
         capabilities.push(super::machine_protocol::LAYOUT_SYNC_CAPABILITY);
         capabilities.push(super::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(super::resources_api::RESOURCE_USAGE_CAPABILITY);
+        capabilities.push(super::resources_api::RESOURCE_PROCESSES_CAPABILITY);
         capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
         capabilities.push(GIT_ROOT_CHECKOUT_CAPABILITY);
         if terminal_ready {
@@ -12913,6 +12932,12 @@ fn verify_remote_lease_device_binding(
     device: &crate::remote::auth::DeviceInfo,
     request: &crate::vault::remote_lease::VaultLeaseRequestV1,
 ) -> Result<(), Refusal> {
+    if device.access_scope != crate::remote::auth::DeviceAccessScope::Machine {
+        return Err(vault_remote_lease_machine_error(
+            axum::http::StatusCode::FORBIDDEN,
+            "MACHINE_ACCESS_REQUIRED",
+        ));
+    }
     let expected_machine_id = device
         .account_machine_id
         .as_deref()
@@ -13989,6 +14014,18 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(super::repo_discovery::repositories),
         )
         .route("/api/v1/resources", get(super::resources_api::read))
+        .route(
+            "/api/v1/resources/processes",
+            get(super::resources_api::read_processes),
+        )
+        .route(
+            "/api/v1/resources/processes/kill",
+            post(super::resources_api::kill_process).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+                ),
+            ),
+        )
         .route("/api/v1/themes", get(super::theme_api::list_themes))
         .route(
             "/api/v1/themes/{themeId}/background",

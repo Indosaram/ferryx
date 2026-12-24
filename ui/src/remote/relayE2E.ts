@@ -112,15 +112,6 @@ function headerRecord(headers: HeadersInit | undefined): Record<string, string> 
   return out;
 }
 
-function withClientBuild(headers: HeadersInit | undefined): HeadersInit {
-  if (headers instanceof Headers || Array.isArray(headers)) {
-    const copy = new Headers(headers);
-    copy.set(CLIENT_BUILD_HEADER, clientBuild());
-    return copy;
-  }
-  return { ...(headers ?? {}), [CLIENT_BUILD_HEADER]: clientBuild() };
-}
-
 async function bodyBytes(body: BodyInit | null | undefined): Promise<Uint8Array | string | undefined> {
   if (body === null || body === undefined) return undefined;
   if (typeof body === "string") return body;
@@ -208,17 +199,18 @@ async function remoteFetchOn(
     return tunnelResponse(raw);
   }
   const url = remoteApiUrl(baseUrl, path);
+  // Plaintext relay proxy routes are dropped: any `/host/...` request without a registered
+  // Noise IK E2E transport fails closed client-side instead of ever sending plaintext traffic.
+  if (isRelayHostUrl(url)) {
+    throw new RelayRepairRequiredError();
+  }
   const cookie = cookieCredentialForHeaders(init.headers);
   if (cookie) {
     const response = await fetchWithDeadline(url, authorizeRequestInit(cookie, init), timeoutMs);
     noteCookieSessionResponse(cookie, response.status);
     return response;
   }
-  const response = await fetchWithDeadline(
-    url,
-    isRelayHostUrl(url) ? { ...init, headers: withClientBuild(init.headers) } : init,
-    timeoutMs,
-  );
+  const response = await fetchWithDeadline(url, init, timeoutMs);
   await throwIfE2ERequired(response);
   return response;
 }
@@ -256,10 +248,13 @@ export async function remoteSocketTarget(
       credential.mode === "bearer" ? { Authorization: `Bearer ${credential.token}` } : {},
     );
   }
-  let url: string;
-  // Tickets bind the path; a query (terminal geometry) rides on the socket URL itself.
   const queryAt = target.indexOf("?");
   const path = queryAt === -1 ? target : target.slice(0, queryAt);
+  if (isRelayHostUrl(remoteApiUrl(baseUrl, path))) {
+    throw new RelayRepairRequiredError();
+  }
+  let url: string;
+  // Tickets bind the path; a query (terminal geometry) rides on the socket URL itself.
   try {
     url = await remoteSocketUrl(baseUrl, path, credential, signal);
   } catch (error) {

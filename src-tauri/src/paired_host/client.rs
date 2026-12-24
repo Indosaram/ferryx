@@ -140,6 +140,17 @@ pub enum Operation {
     },
     /// Host and per-session resource sample (`resourceUsageV1`); read-only.
     Resources,
+    /// Host or session process list (`resourceProcessesV1`, E2E-only); read-only.
+    ResourceProcesses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    /// Force-terminate one process by PID (`resourceProcessesV1`, E2E-only); non-idempotent mutation.
+    KillProcess {
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
+    },
     /// The browser tabs the paired host shares (`browserRemoteV1`); read-only.
     BrowserSessions,
     /// Opens a headless browser tab on the paired host (`browserHeadlessV1`).
@@ -290,6 +301,8 @@ pub enum OperationResult {
     /// The paired host's answer to a browser command, tab listing or tab open.
     Browser(serde_json::Value),
     Resources(crate::daemon::resource_usage::HostResourceSnapshot),
+    ResourceProcesses(crate::daemon::resource_usage::ProcessListSnapshot),
+    KillProcess(()),
     /// The holder's answer to a supervisor request or observation.
     Supervisor(serde_json::Value),
     /// Sealed lease grant returned by a vault-owning master (`vaultRemoteLeaseV1`).
@@ -463,6 +476,9 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "STALE_GENERATION"
         | "NOT_FOUND"
         | "METHOD_NOT_ALLOWED"
+        | "PROCESS_NOT_FOUND"
+        | "PROCESS_PROTECTED"
+        | "PROCESS_IDENTITY_MISMATCH"
         | "UNSUPPORTED"
         | "FORBIDDEN"
         | "NOT_DIRECTORY"
@@ -660,6 +676,7 @@ impl Operation {
                 | Self::DeleteWorktree { .. }
                 | Self::CreateSession { .. }
                 | Self::CloseSession { .. }
+                | Self::KillProcess { .. }
                 | Self::SupervisorRequest { .. }
                 | Self::SupervisorObserve { .. }
                 | Self::LaneLifecycle { .. }
@@ -736,6 +753,34 @@ impl Operation {
                 r.method = Method::DELETE;
                 r.capability =
                     Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
+            }
+            Self::ResourceProcesses { session_id } => {
+                path = "resources/processes";
+                r.capability = Some(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
+                r.e2e_only = true;
+                r.response_limit = m::PROCESS_LIST_JSON_MAX_BYTES;
+                if let Some(sid) = session_id {
+                    if sid.is_empty() || sid.len() > 128 || sid.chars().any(char::is_control) {
+                        return Err(ClientError::local("INVALID_REQUEST"));
+                    }
+                    r.query.push(("sessionId".into(), sid.clone()));
+                }
+            }
+            Self::KillProcess { pid, started_at } => {
+                if *pid == 0 || *pid > i32::MAX as u32 {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                path = "resources/processes/kill";
+                r.method = Method::POST;
+                r.capability = Some(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
+                r.e2e_only = true;
+                let mut body = serde_json::json!({ "pid": pid });
+                if let Some(ts) = started_at {
+                    body["startedAt"] = serde_json::json!(ts);
+                }
+                r.body = Some(
+                    serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
             }
             Self::Browser {
                 browser_id,
@@ -2850,16 +2895,14 @@ impl MachineClient {
         }
     }
 
-    /// A secure multiplexed socket: end-to-end encrypted when this generation was paired with the
-    /// machine's attach key (the bearer travels inside the tunnel, no ticket), else the
-    /// legacy plaintext relay path with a one-time `REPAIR_REQUIRED` warning. A relay that
-    /// cannot allocate an encrypted session (`E2E_UNSUPPORTED`) is a hard error.
+    /// A relay socket: end-to-end encrypted only (`lease.attach()` required). A pairing without
+    /// the machine's attach key is refused (`REPAIR_REQUIRED`) before anything is dialed.
     #[allow(clippy::too_many_arguments)]
     async fn open_relay_socket_with_path(
         &self,
         host: &HostView,
         lease: &CredentialLease,
-        relay: &Url,
+        _relay: &Url,
         segments: &[String],
         query: &[(String, String)],
         ticket_target: &str,
@@ -2870,11 +2913,7 @@ impl MachineClient {
         super::path_select::AttachPath,
     )> {
         let Some(attach) = lease.attach() else {
-            super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
-            return self
-                .open_socket_at(relay, lease, segments, query, ticket_target, max_frame)
-                .await
-                .map(|socket| (socket, super::path_select::AttachPath::Relay));
+            return Err(ClientError::local("REPAIR_REQUIRED"));
         };
         let path = gateway_path(segments, query)?;
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -3101,29 +3140,22 @@ impl MachineClient {
         }
     }
 
-    /// A relay request: through the host's shared end-to-end encrypted session when this
-    /// generation carries the machine attach key, else the legacy plaintext relay path, which an
-    /// end-to-end-only route (`Route::e2e_only`) never takes: it is refused (`REPAIR_REQUIRED`).
-    /// A relay that cannot allocate an encrypted session (`E2E_UNSUPPORTED`) is a hard error.
+    /// A relay request: end-to-end encrypted only through the host's shared Noise IK session.
+    /// Any generation without the machine attach key is refused (`REPAIR_REQUIRED`) before
+    /// anything is sent, never downgraded to plaintext relay HTTP.
     async fn http_relay(
         &self,
         host: &HostView,
-        relay: Url,
+        _relay: Url,
         lease: &CredentialLease,
         route: &Route,
         directory: bool,
     ) -> Result<(Vec<u8>, Option<String>)> {
-        match lease.attach() {
-            Some(attach) => {
-                self.http_secure(host, attach, lease, route, directory)
-                    .await
-            }
-            None if route.e2e_only => Err(ClientError::local("REPAIR_REQUIRED")),
-            None => {
-                super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
-                self.http_at(relay, lease, route, directory).await
-            }
-        }
+        let Some(attach) = lease.attach() else {
+            return Err(ClientError::local("REPAIR_REQUIRED"));
+        };
+        self.http_secure(host, attach, lease, route, directory)
+            .await
     }
 
     /// The same request, status, size, content-type, rotation and error handling as
@@ -4026,6 +4058,18 @@ fn map_result(
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),
+        Operation::ResourceProcesses { .. } => OperationResult::ResourceProcesses(decode(bytes)?),
+        Operation::KillProcess { .. } => {
+            #[derive(Deserialize)]
+            struct KillOk {
+                ok: bool,
+            }
+            let answer: KillOk = decode(bytes)?;
+            if !answer.ok {
+                return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
+            }
+            OperationResult::KillProcess(())
+        }
         Operation::Browser { .. }
         | Operation::BrowserSessions
         | Operation::BrowserOpen { .. }
@@ -4733,11 +4777,7 @@ mod websocket_upgrade_error_tests {
 
     #[tokio::test]
     async fn direct_socket_http_refusals_preserve_direct_route_while_drop_triggers_fallback() {
-        use axum::{
-            http::StatusCode,
-            routing::{get, post},
-            Json, Router,
-        };
+        use axum::{http::StatusCode, routing::get, Router};
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -4748,33 +4788,9 @@ mod websocket_upgrade_error_tests {
         let relay_fallback_hits = Arc::new(AtomicUsize::new(0));
         let relay_fallback_counter = Arc::clone(&relay_fallback_hits);
 
-        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let direct_origin = format!("http://{}", direct_listener.local_addr().unwrap());
-        let direct_router = Router::new()
-            .route(
-                "/api/v1/socket-ticket",
-                post(|| async { Json(serde_json::json!({ "ticket": "direct-ticket" })) }),
-            )
+        let relay_gateway = Router::new()
             .route(
                 "/api/v1/terminal/s-refuse",
-                get(|| async { (StatusCode::BAD_REQUEST, "CAPACITY_EXCEEDED") }),
-            )
-            .route(
-                "/api/v1/terminal/s-503",
-                get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "HOST_UNAVAILABLE") }),
-            );
-        let direct_server =
-            tokio::spawn(async move { axum::serve(direct_listener, direct_router).await.unwrap() });
-
-        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay_origin = format!("http://{}", relay_listener.local_addr().unwrap());
-        let relay_router = Router::new()
-            .route(
-                "/host/ws-direct-host/api/v1/socket-ticket",
-                post(|| async { Json(serde_json::json!({ "ticket": "relay-ticket" })) }),
-            )
-            .route(
-                "/host/ws-direct-host/api/v1/terminal/s-refuse",
                 get(move || {
                     let counter = Arc::clone(&relay_refuse_counter);
                     async move {
@@ -4784,7 +4800,7 @@ mod websocket_upgrade_error_tests {
                 }),
             )
             .route(
-                "/host/ws-direct-host/api/v1/terminal/s-drop",
+                "/api/v1/terminal/s-drop",
                 get(move || {
                     let counter = Arc::clone(&relay_fallback_counter);
                     async move {
@@ -4793,22 +4809,45 @@ mod websocket_upgrade_error_tests {
                     }
                 }),
             );
-        let relay_server =
-            tokio::spawn(async move { axum::serve(relay_listener, relay_router).await.unwrap() });
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
+            "ws-direct-host",
+            relay_gateway,
+            std::time::Duration::from_millis(25),
+        )
+        .await;
+        let direct_router = Router::new()
+            .route(
+                "/api/v1/terminal/s-refuse",
+                get(|| async { (StatusCode::BAD_REQUEST, "CAPACITY_EXCEEDED") }),
+            )
+            .route(
+                "/api/v1/terminal/s-503",
+                get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "HOST_UNAVAILABLE") }),
+            );
+        let direct = relay.spawn_direct(direct_router).await;
+        let direct_origin = direct.origin.clone();
 
-        let pair_relay_origin = relay_origin.clone();
+        let pair_relay_origin = relay.origin.clone();
+        let attach = crate::paired_host::inventory::HostAttach {
+            machine_attach_public_key: relay.attach_public_key.clone(),
+            enrollment_epoch: String::new(),
+        };
         let (root, host) = crate::ipc::run_blocking(move || {
             let root = tempfile::tempdir().unwrap();
             let mut inventory =
                 Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
             let host = inventory
-                .pair(&Pairing {
-                    relay_origin: pair_relay_origin,
-                    machine_id: "ws-direct-host".into(),
-                    display_label: "ws-direct-host".into(),
-                    grant_scope: GrantScope::Machine,
-                    device_token: "ws-bearer".into(),
-                })
+                .pair_attached(
+                    &Pairing {
+                        relay_origin: pair_relay_origin,
+                        machine_id: "ws-direct-host".into(),
+                        display_label: "ws-direct-host".into(),
+                        grant_scope: GrantScope::Machine,
+                        device_token: "ws-bearer".into(),
+                    },
+                    None,
+                    attach,
+                )
                 .unwrap();
             Ok((root, host))
         })
@@ -4886,8 +4925,7 @@ mod websocket_upgrade_error_tests {
         );
 
         // Shut down the direct loopback listener so the next attempt suffers a real transport drop.
-        direct_server.abort();
-        let _ = direct_server.await;
+        direct.shutdown().await;
 
         let drop_segments = ["api", "v1", "terminal", "s-drop"].map(str::to_owned);
         let Err(fallback_err) = client
@@ -4911,8 +4949,7 @@ mod websocket_upgrade_error_tests {
         assert_eq!(relay_fallback_hits.load(Ordering::SeqCst), 1);
 
         GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
-        relay_server.abort();
-        let _ = relay_server.await;
+        relay.shutdown().await;
         crate::ipc::run_blocking(move || {
             root.close().unwrap();
             Ok(())

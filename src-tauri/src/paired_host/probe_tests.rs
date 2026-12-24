@@ -3,11 +3,7 @@
 use super::super::reachability::{HostReachability, ReachabilityState};
 use super::super::service::{PairRequest, Secret};
 use super::*;
-use axum::{
-    response::IntoResponse,
-    routing::{get, post},
-    Json, Router,
-};
+use axum::{response::IntoResponse, routing::get, Json, Router};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::{
@@ -51,7 +47,7 @@ struct Fixture {
     /// Capabilities requests the relay answered.
     hits: Arc<AtomicUsize>,
     events: tokio::sync::mpsc::UnboundedReceiver<HostReachability>,
-    task: tokio::task::JoinHandle<()>,
+    relay: super::super::test_e2e_relay::MockE2eRelay,
 }
 
 /// A loopback relay whose Capabilities answer is the next entry of `script`, else `mode`.
@@ -61,19 +57,15 @@ async fn fixture() -> Fixture {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
     let mode = Arc::new(AtomicU8::new(OK));
     let served = Arc::clone(&mode);
     let script = Arc::new(Mutex::new(VecDeque::new()));
     let scripted = Arc::clone(&script);
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&hits);
-    let router = Router::new()
-        .route("/api/v1/pair/exchange", post(|| async {
-            Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))
-        }))
-        .route("/host/a/api/v1/capabilities", get(move || {
+    let gateway = Router::new().route(
+        "/api/v1/capabilities",
+        get(move || {
             counted.fetch_add(1, Ordering::SeqCst);
             let next = scripted.lock().unwrap().pop_front();
             let mode = next.unwrap_or_else(|| served.load(Ordering::SeqCst));
@@ -92,12 +84,13 @@ async fn fixture() -> Fixture {
                     _ => axum::http::StatusCode::UNAUTHORIZED.into_response(),
                 }
             }
-        }));
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        }),
+    );
+    let relay = super::super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
     let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
         .pair(PairRequest {
-            relay_origin: origin,
+            relay_origin: relay.origin.clone(),
             pin: Secret("fixture".into()),
             display_label: "fixture".into(),
         })
@@ -116,7 +109,7 @@ async fn fixture() -> Fixture {
         script,
         hits,
         events,
-        task,
+        relay,
     }
 }
 
@@ -155,8 +148,7 @@ impl Fixture {
         entries.remove(0)
     }
     async fn finish(self) {
-        self.task.abort();
-        let _ = self.task.await;
+        self.relay.shutdown().await;
         crate::ipc::run_blocking(move || {
             self.root.close().unwrap();
             Ok(())

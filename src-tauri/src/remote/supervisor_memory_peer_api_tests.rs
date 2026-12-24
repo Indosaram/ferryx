@@ -1,6 +1,5 @@
 use std::sync::Mutex;
 
-use axum::http::Method;
 use ferryx_hub::sync::MemoryExchangeResponse;
 use serde_json::{json, Value};
 
@@ -123,19 +122,24 @@ fn exchange(from: &str, pull_since: i64) -> Vec<u8> {
         .into_bytes()
 }
 
-#[test]
-fn the_route_is_end_to_end_only() {
-    let parts: Vec<&str> = ROUTE.split('/').collect();
-    assert!(
-        crate::remote::relay_server::E2E_ONLY_ROUTES
-            .iter()
-            .any(|&(method, route)| method == "POST" && route == parts.as_slice()),
-        "{ROUTE} is in E2E_ONLY_ROUTES"
-    );
-    assert!(
-        !crate::remote::relay_server::allowed_http_route(&Method::POST, ROUTE),
-        "the relay never proxies {ROUTE} in plaintext"
-    );
+#[tokio::test]
+async fn the_route_is_end_to_end_only() {
+    let state = crate::remote::relay_server::RelayState::new(vec![]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
+    });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{addr}/host/m1/api/v1/{ROUTE}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UPGRADE_REQUIRED);
+    server.abort();
 }
 
 #[tokio::test]

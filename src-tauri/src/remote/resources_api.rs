@@ -4,16 +4,21 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use serde::Deserialize;
 
-use crate::daemon::resource_usage::{HostResourceSnapshot, ResourceSampler, SessionProbe};
+use crate::daemon::resource_usage::{
+    HostResourceSnapshot, KillProcessError, ResourceSampler, SessionProbe,
+};
 use crate::remote::state::RemoteGatewayState;
 
 pub const RESOURCE_USAGE_CAPABILITY: &str = "resourceUsageV1";
+pub const RESOURCE_PROCESSES_CAPABILITY: &str =
+    crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY;
 
 /// Shared so CPU utilization is differenced against the previous remote read.
 static SAMPLER: LazyLock<Arc<ResourceSampler>> = LazyLock::new(|| Arc::new(ResourceSampler::new()));
@@ -40,6 +45,112 @@ pub(super) async fn read(
         Json(placement_value(snapshot)),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProcessListQuery {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KillProcessBody {
+    pid: u32,
+    #[serde(default)]
+    started_at: Option<u64>,
+}
+
+fn valid_session_id(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && !session_id.chars().any(char::is_control)
+}
+
+pub(super) async fn read_processes(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    Query(query): Query<ProcessListQuery>,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let _admission = match super::workspace_api::admit(state.clone(), headers, false, &id).await {
+        Ok(admission) => admission,
+        Err(refusal) => return refusal.into(),
+    };
+    if let Some(ref sid) = query.session_id {
+        if !valid_session_id(sid) {
+            return super::session_api::failure("INVALID_REQUEST", &id);
+        }
+    }
+    let probes = probes(&state);
+    let sampler = Arc::clone(&SAMPLER);
+    let session_id = query.session_id;
+    let Ok(snapshot) = crate::ipc::run_blocking(move || {
+        Ok(sampler.sample_processes(&probes, session_id.as_deref(), &[]))
+    })
+    .await
+    else {
+        return super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id);
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(snapshot),
+    )
+        .into_response()
+}
+
+pub(super) async fn kill_process(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    let _admission = match super::workspace_api::admit(state.clone(), headers, true, &id).await {
+        Ok(admission) => admission,
+        Err(refusal) => return refusal.into(),
+    };
+    let req: KillProcessBody = match crate::remote::machine_protocol::decode_json(
+        &body,
+        crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
+    ) {
+        Ok(req) => req,
+        Err(crate::remote::machine_protocol::DecodeError::PayloadTooLarge) => {
+            return super::session_api::failure("PAYLOAD_TOO_LARGE", &id);
+        }
+        Err(_) => {
+            return super::session_api::failure("INVALID_REQUEST", &id);
+        }
+    };
+    let result = crate::ipc::run_blocking(move || {
+        Ok(crate::daemon::resource_usage::kill_process(
+            req.pid,
+            req.started_at,
+            &[],
+        ))
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "ok": true })),
+        )
+            .into_response(),
+        Ok(Err(error)) => {
+            let code = match error {
+                KillProcessError::InvalidPid { .. } => "INVALID_REQUEST",
+                KillProcessError::Protected { .. } => "PROCESS_PROTECTED",
+                KillProcessError::NotFound { .. } => "PROCESS_NOT_FOUND",
+                KillProcessError::IdentityMismatch { .. } => "PROCESS_IDENTITY_MISMATCH",
+                KillProcessError::PermissionDenied { .. } => "PERMISSION_DENIED",
+                KillProcessError::Io { .. } => "MACHINE_SERVICE_UNAVAILABLE",
+            };
+            super::session_api::failure(code, &id)
+        }
+        Err(_) => super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id),
+    }
 }
 
 /// Field placed beside the snapshot: cores a held heavy workload window takes from placement.
@@ -298,6 +409,11 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|c| c == RESOURCE_USAGE_CAPABILITY));
+            assert!(capabilities["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == RESOURCE_PROCESSES_CAPABILITY));
 
             let url = format!("http://{addr}/api/v1/resources");
             let response = client.get(&url).bearer_auth(&machine).send().await.unwrap();
@@ -317,6 +433,283 @@ mod tests {
             }
             let anonymous = client.get(&url).send().await.unwrap();
             assert_eq!(anonymous.status().as_u16(), 401);
+        })
+        .catch_unwind()
+        .await;
+        stop_tx.send(()).unwrap();
+        server.await.unwrap();
+        drop(daemon);
+        crate::ipc::run_blocking(move || {
+            data.close().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_process_routes_enforce_auth_protection_and_identity_checks() {
+        use crate::daemon::resource_usage::ProcessListSnapshot;
+        use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+        use futures_util::FutureExt;
+        use std::time::Duration;
+
+        let (data, daemon) = crate::ipc::run_blocking(|| {
+            let data = tempfile::tempdir().unwrap();
+            let daemon = crate::daemon::server::DaemonServer::new_with_paths(
+                Some(data.path().join("config.json")),
+                Some(data.path().join("auth.json")),
+            );
+            Ok((data, daemon))
+        })
+        .await
+        .unwrap();
+        let state = Arc::clone(daemon.remote_state());
+        let auth = Arc::clone(&state.auth_manager);
+        let (machine, mirror_view, mirror) = crate::ipc::run_blocking(move || {
+            let pin = auth
+                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+                .unwrap();
+            let machine = auth.exchange_pairing_code(&pin, "resources").unwrap().0;
+            // Machine scope only permits Control permission; View is rejected at pairing time.
+            assert!(auth
+                .create_scoped_pairing_code(DevicePermission::View, DeviceAccessScope::Machine)
+                .is_err());
+            let pin = auth.create_pairing_code(DevicePermission::View);
+            let mirror_view = auth.exchange_pairing_code(&pin, "mirror-viewer").unwrap().0;
+            let pin = auth.create_pairing_code(DevicePermission::Control);
+            let mirror = auth.exchange_pairing_code(&pin, "mirror").unwrap().0;
+            Ok((machine, mirror_view, mirror))
+        })
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, crate::remote::server::create_remote_router(state))
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        let outcome = std::panic::AssertUnwindSafe(async {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .unwrap();
+
+            let list_url = format!("http://{addr}/api/v1/resources/processes");
+            let kill_url = format!("http://{addr}/api/v1/resources/processes/kill");
+
+            // Auth gates on list & kill
+            assert_eq!(client.get(&list_url).send().await.unwrap().status(), 401);
+            assert_eq!(
+                client
+                    .get(&list_url)
+                    .bearer_auth(&mirror)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+            assert_eq!(
+                client
+                    .get(&list_url)
+                    .bearer_auth(&mirror_view)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+            assert_eq!(
+                client
+                    .post(&kill_url)
+                    .json(&serde_json::json!({ "pid": 1 }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                401
+            );
+            assert_eq!(
+                client
+                    .post(&kill_url)
+                    .bearer_auth(&mirror)
+                    .json(&serde_json::json!({ "pid": 1 }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+            assert_eq!(
+                client
+                    .post(&kill_url)
+                    .bearer_auth(&mirror_view)
+                    .json(&serde_json::json!({ "pid": 1 }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+
+            // Process list returns own PID marked protected
+            let resp = client
+                .get(&list_url)
+                .bearer_auth(&machine)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            assert_eq!(resp.headers()["cache-control"], "no-store");
+            let snapshot: ProcessListSnapshot = resp.json().await.unwrap();
+            assert_eq!(snapshot.platform, std::env::consts::OS);
+            let self_pid = std::process::id();
+            let self_row = snapshot
+                .processes
+                .iter()
+                .find(|p| p.pid == self_pid)
+                .expect("current process should appear in list");
+            assert!(self_row.protected);
+
+            // Session filter query validation
+            let bad_query = client
+                .get(format!("{list_url}?sessionId="))
+                .bearer_auth(&machine)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_query.status(), 400);
+
+            let unknown_session: ProcessListSnapshot = client
+                .get(format!("{list_url}?sessionId=nonexistent"))
+                .bearer_auth(&machine)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(unknown_session.processes.is_empty());
+
+            // Invalid payloads & protected PIDs
+            let zero_pid = client
+                .post(&kill_url)
+                .bearer_auth(&machine)
+                .json(&serde_json::json!({ "pid": 0 }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(zero_pid.status(), 400);
+            let zero_body: serde_json::Value = zero_pid.json().await.unwrap();
+            assert_eq!(zero_body["error"]["code"], "INVALID_REQUEST");
+
+            let unknown_field = client
+                .post(&kill_url)
+                .bearer_auth(&machine)
+                .json(&serde_json::json!({ "pid": 1, "extra": true }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unknown_field.status(), 400);
+
+            for protected_pid in [1u32, self_pid] {
+                let res = client
+                    .post(&kill_url)
+                    .bearer_auth(&machine)
+                    .json(&serde_json::json!({ "pid": protected_pid }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), 403, "pid {protected_pid} must be protected");
+                let body: serde_json::Value = res.json().await.unwrap();
+                assert_eq!(body["error"]["code"], "PROCESS_PROTECTED");
+            }
+
+            // Spawn a real child process and test mismatch -> kill -> not found
+            #[cfg(unix)]
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn sleep");
+            #[cfg(windows)]
+            let mut child = std::process::Command::new("cmd")
+                .args(["/C", "ping -n 60 127.0.0.1 >nul"])
+                .spawn()
+                .expect("spawn child");
+            let child_pid = child.id();
+
+            let listed: ProcessListSnapshot = client
+                .get(&list_url)
+                .bearer_auth(&machine)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let child_row = listed
+                .processes
+                .iter()
+                .find(|p| p.pid == child_pid)
+                .expect("spawned child must appear in process list");
+            let started_at = child_row
+                .started_at
+                .expect("spawned child should report started_at");
+
+            let mismatch = client
+                .post(&kill_url)
+                .bearer_auth(&machine)
+                .json(&serde_json::json!({
+                    "pid": child_pid,
+                    "startedAt": started_at.wrapping_add(1),
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(mismatch.status(), 409);
+            let mismatch_body: serde_json::Value = mismatch.json().await.unwrap();
+            assert_eq!(mismatch_body["error"]["code"], "PROCESS_IDENTITY_MISMATCH");
+
+            let killed = client
+                .post(&kill_url)
+                .bearer_auth(&machine)
+                .json(&serde_json::json!({
+                    "pid": child_pid,
+                    "startedAt": started_at,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(killed.status(), 200);
+            assert_eq!(killed.headers()["cache-control"], "no-store");
+            let killed_body: serde_json::Value = killed.json().await.unwrap();
+            assert_eq!(killed_body["ok"], true);
+
+            let _ = child.wait();
+
+            let again = client
+                .post(&kill_url)
+                .bearer_auth(&machine)
+                .json(&serde_json::json!({
+                    "pid": child_pid,
+                    "startedAt": started_at,
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(again.status(), 404);
+            let again_body: serde_json::Value = again.json().await.unwrap();
+            assert_eq!(again_body["error"]["code"], "PROCESS_NOT_FOUND");
         })
         .catch_unwind()
         .await;

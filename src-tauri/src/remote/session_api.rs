@@ -18,8 +18,10 @@ use std::{
 pub(super) fn failure(code: &str, request: &str) -> Response {
     let status = match code {
         "UNAUTHORIZED" => 401,
-        "MACHINE_ACCESS_REQUIRED" => 403,
-        "SESSION_NOT_FOUND" | "PROJECT_NOT_FOUND" | "WORKTREE_NOT_FOUND" => 404,
+        "MACHINE_ACCESS_REQUIRED" | "PROCESS_PROTECTED" | "PERMISSION_DENIED" => 403,
+        "SESSION_NOT_FOUND" | "PROJECT_NOT_FOUND" | "WORKTREE_NOT_FOUND" | "PROCESS_NOT_FOUND" => {
+            404
+        }
         "REQUEST_CONFLICT"
         | "OPERATION_OUTCOME_UNKNOWN"
         | "OPERATION_RESULT_EXPIRED"
@@ -29,7 +31,8 @@ pub(super) fn failure(code: &str, request: &str) -> Response {
         | "CONTROL_CONFLICT"
         | "PARENT_SESSION_MISMATCH"
         | "AGENT_SESSION_CONFLICT"
-        | "AGENT_CONTINUE_CONFLICT" => 409,
+        | "AGENT_CONTINUE_CONFLICT"
+        | "PROCESS_IDENTITY_MISMATCH" => 409,
         "AGENT_RESUME_UNSUPPORTED"
         | "AGENT_CONTINUE_UNSUPPORTED"
         | "AGENT_LAUNCH_UNSUPPORTED"

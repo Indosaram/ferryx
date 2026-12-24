@@ -152,6 +152,9 @@ pub enum IpcErrorCode {
     AuthExpired,
     NotFound,
     MethodNotAllowed,
+    ProcessNotFound,
+    ProcessProtected,
+    ProcessIdentityMismatch,
     /// Installing, rolling back or removing the Chromium engine failed.
     /// details: the engine_install::InstallError, tagged by `reason`.
     BrowserEngineInstallFailed,
@@ -228,6 +231,9 @@ impl IpcErrorCode {
             "AUTH_EXPIRED" => Self::AuthExpired,
             "NOT_FOUND" => Self::NotFound,
             "METHOD_NOT_ALLOWED" => Self::MethodNotAllowed,
+            "PROCESS_NOT_FOUND" => Self::ProcessNotFound,
+            "PROCESS_PROTECTED" => Self::ProcessProtected,
+            "PROCESS_IDENTITY_MISMATCH" => Self::ProcessIdentityMismatch,
             "BROWSER_IMPORT_FAILED" => Self::BrowserImportFailed,
             "INTERNAL_ERROR" => Self::InternalError,
             "UNSUPPORTED" => Self::Unsupported,

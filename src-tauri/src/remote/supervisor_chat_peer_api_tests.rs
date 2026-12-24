@@ -123,16 +123,26 @@ async fn serve_test_hub() {
     crate::hub_runtime::chat_dispatch::use_test_stores(Some((pool, memory)));
 }
 
-#[test]
-fn the_peer_chat_route_is_end_to_end_only() {
-    use crate::remote::relay_server::{allowed_http_route, E2E_ONLY_ROUTES};
-    assert!(E2E_ONLY_ROUTES
-        .iter()
-        .any(|(method, parts)| *method == "POST" && parts.join("/") == "supervisor/peer/chat"));
-    assert!(!allowed_http_route(
-        &axum::http::Method::POST,
-        "supervisor/peer/chat"
-    ));
+#[tokio::test]
+async fn the_peer_chat_route_is_end_to_end_only() {
+    let state = crate::remote::relay_server::RelayState::new(vec![]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
+    });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!(
+            "http://{addr}/host/m1/api/v1/supervisor/peer/chat"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UPGRADE_REQUIRED);
+    server.abort();
 }
 
 #[tokio::test]
