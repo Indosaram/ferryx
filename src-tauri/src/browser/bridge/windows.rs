@@ -29,8 +29,8 @@ use super::cdp_order::{
     CdpBridgeLifecycle, ProbeOutcome, DISARM_BROKER_SCRIPT,
 };
 use super::keys::{chord_to_action, Chord, KeyId, KeyPlatform};
-pub use super::worlds::{ContextTracker, WORLD_NAME};
 use super::worlds::{with_world, WorldState, WORLDS};
+pub use super::worlds::{ContextTracker, WORLD_NAME};
 // `BrowserManager::remove_session` and `ipc::browser` drop a world through this path.
 pub(crate) use super::worlds::forget_webview;
 use super::{
