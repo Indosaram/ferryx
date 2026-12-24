@@ -15,8 +15,8 @@ use super::direct_metrics::{DirectFailureReason, DirectSide, GLOBAL_DIRECT_METRI
 use super::path_select::AttachPath;
 use super::resume_link::{self, OpenError, Redial};
 use crate::remote::relay_mux::{
-    MuxHandshakeError, RelayMuxClient, RelayMuxStream, RELAY_MUX_PING_INTERVAL,
-    RELAY_MUX_SILENCE_LIMIT,
+    MuxHandshakeError, RelayMuxClient, RelayMuxStream, ResumeDenial, ResumeReply,
+    RELAY_MUX_PING_INTERVAL, RELAY_MUX_SILENCE_LIMIT,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -1288,7 +1288,7 @@ pub(crate) fn skip_resume(key: &MuxKey) {
 
 /// A host's mux on a session from `dialer`. With `resume` it is resumable (`FXMUX2`) and
 /// kept attached by `dialer`; a host that refuses that costs one more session, is dialed with
-/// `FXMUX1`, and is not offered `FXMUX2` again for [`RESUME_SKIP`] (D10).
+/// `FXMUX1`, and is not offered `FXMUX2` again for [`RESUME_SKIP`] (D10), unless it was only at its stream limit.
 pub(crate) async fn dial_mux<D: Redial>(
     key: &MuxKey,
     dialer: Arc<D>,
@@ -1312,7 +1312,10 @@ pub(crate) async fn dial_mux<D: Redial>(
                     ?reply,
                     "paired host refused a resumable mux; using a plain one"
                 );
-                skip_resume(key);
+                // A host at its stream limit has room again as soon as one ends.
+                if reply != ResumeReply::Denied(ResumeDenial::Limit) {
+                    skip_resume(key);
+                }
                 (secure, path) = dialer.establish(deadline).await.map_err(Err)?;
             }
         }

@@ -39,7 +39,7 @@ UDP through, so the same traffic runs on the direct QUIC path.
 
 Per-run values: [perf/relay-quic-decision-2026-12-24.json](perf/relay-quic-decision-2026-12-24.json).
 All rows come from revision `6d5163d72` on one Arch Linux host. Later commits on the branch
-change reconnection only; these workloads inject no disconnect.
+change reconnection, route liveness and an error text; these workloads inject no disconnect.
 
 ```bash
 cargo build --release --manifest-path src-tauri/Cargo.toml --no-default-features \
@@ -50,8 +50,8 @@ scripts/relay-perf/netem.sh --bin-dir <dir> --workload <echo|echo+bulk|media|dir
 
 ## Reading the numbers
 
-- Typing now has its own connection, so a download no longer holds it up. That is why terminals
-  do not need QUIC. Reopen the question when the relay's `echo+bulk` p95 at 2 percent loss rises
+- Terminals: at 2 percent loss typing next to a download is faster on the relay than typing on the
+  direct path, though the download itself barely moves (below). Reopen the question when the relay's `echo+bulk` p95 at 2 percent loss rises
   above 1.5 times the direct p95, 470 ms on this setup.
 - Media falls seconds behind on the direct QUIC path too (8606 ms at 2 percent), because the
   bench sends its datagrams down one reliable stream on both paths. Moving that stream to QUIC
@@ -60,7 +60,7 @@ scripts/relay-perf/netem.sh --bin-dir <dir> --workload <echo|echo+bulk|media|dir
 - Bulk transfers nearly stop at 2 percent loss. QUIC was not measured for bulk, so this page
   decides nothing about it.
 
-## Shape of the separate plan
+## Shape of the separate plan, `relay-quic-datagrams`
 
 - Desktop and host only; browsers stay on WebSocket.
 - QUIC datagrams for media.

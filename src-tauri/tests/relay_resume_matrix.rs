@@ -54,7 +54,8 @@ const SHORT_SESSION_SECS: u64 = 5;
 const STREAM_LINES: u64 = 1_000_000;
 const EXIT_TRANSPORT: i32 = 255;
 const DEVICES: usize = 4;
-const STREAMS_PER_DEVICE: usize = 8;
+/// A pairing also holds a stream for bulk transfers, and the host keeps 64 in all.
+const STREAMS_PER_DEVICE: usize = 7;
 /// The relay's limit on one host's pairing codes.
 const PAIRINGS_PER_RELAY: usize = 5;
 /// Age of the detached streams when the host is measured, below its 45 s detach limit.

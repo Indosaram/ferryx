@@ -448,6 +448,22 @@ async fn a_host_without_resume_costs_one_more_session_once_in_ten_minutes() {
     assert_eq!(sessions_for_a_plain_mux(&key, &host).await, 5);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_host_at_its_stream_limit_is_asked_again() {
+    let host = FakeHost::new();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(mux_over(&host).await);
+    }
+    let key = MuxKey {
+        host_id: "resume-link-full-host".to_owned(),
+        generation: 1,
+    };
+    let before = host.established.load(Ordering::SeqCst);
+    assert_eq!(sessions_for_a_plain_mux(&key, &host).await, before + 2);
+    assert_eq!(sessions_for_a_plain_mux(&key, &host).await, before + 4);
+}
+
 /// Dials a mux that must come out as FXMUX1 and counts the sessions the host has served so far.
 async fn sessions_for_a_plain_mux(key: &MuxKey, host: &Arc<FakeHost>) -> usize {
     let (mux, _) = relay_mux::dial_mux(key, Arc::clone(host), true, deadline())

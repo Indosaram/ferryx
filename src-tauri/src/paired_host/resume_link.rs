@@ -229,6 +229,8 @@ struct Attempt {
     move_back: bool,
     /// Set once the host may have moved the stream to this session, which then has to be finished.
     taking_over: Arc<AtomicBool>,
+    /// The replaced session ended meanwhile, which is a loss only if this attempt fails.
+    link_lost: bool,
 }
 
 struct Dialed {
@@ -431,7 +433,7 @@ impl<D: Redial> Keeper<D> {
         if self
             .attempt
             .as_ref()
-            .is_some_and(|attempt| attempt.move_back)
+            .is_some_and(|a| a.move_back && !a.taking_over.load(Ordering::Acquire))
         {
             self.attempt = None;
         }
@@ -451,7 +453,9 @@ impl<D: Redial> Keeper<D> {
     /// The network changed: dial at once, abandoning a dial that may be bound to the old one.
     fn replace_now(&mut self) {
         let now = Instant::now();
-        self.attempt = None;
+        if self.attempt.take().is_some_and(|attempt| attempt.link_lost) {
+            self.forget_direct();
+        }
         match self.outage.as_mut() {
             Some(outage) => {
                 outage.next_dial_at = now;
@@ -473,11 +477,27 @@ impl<D: Redial> Keeper<D> {
             ?exit,
             "paired host mux detached"
         );
-        if self.path == AttachPath::Direct {
-            self.dialer.direct_lost();
+        // The host may have closed this session because the replacement took over; only the
+        // attempt's result tells that from a loss.
+        if let Some(attempt) = self.attempt.as_mut() {
+            if attempt.taking_over.load(Ordering::Acquire) {
+                attempt.link_lost = true;
+                return;
+            }
         }
+        self.on_link_lost();
+    }
+
+    fn on_link_lost(&mut self) {
+        self.forget_direct();
         if self.outage.is_none() {
             self.start_outage(Instant::now(), false);
+        }
+    }
+
+    fn forget_direct(&self) {
+        if self.path == AttachPath::Direct {
+            self.dialer.direct_lost();
         }
     }
 
@@ -524,6 +544,7 @@ impl<D: Redial> Keeper<D> {
             by_change,
             move_back,
             taking_over,
+            link_lost: false,
         });
     }
 
@@ -554,6 +575,9 @@ impl<D: Redial> Keeper<D> {
                         %cause,
                         "paired host mux replacement dial failed"
                     ),
+                }
+                if attempt.link_lost {
+                    self.on_link_lost();
                 }
                 if attempt.move_back {
                     self.defer_move_back();
