@@ -654,7 +654,7 @@ struct Route {
     saw_conflict: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Carried only inside the host's end-to-end encrypted session: a lease without the machine
     /// attach key is refused (`REPAIR_REQUIRED`) before anything is sent, never downgraded to
-    /// the relay's plaintext proxy or a direct origin.
+    /// plaintext or a direct origin.
     e2e_only: bool,
 }
 impl Route {

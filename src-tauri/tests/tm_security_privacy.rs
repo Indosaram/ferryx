@@ -35,6 +35,7 @@ use ferryx_lib::ipc::github_pr_write::{
 };
 use ferryx_lib::ipc::{IpcError, IpcErrorCode};
 use ferryx_lib::notification::capture_guard::{desktop_capture_state, CaptureGuard, CaptureState};
+use ferryx_lib::remote::api_catalog;
 use ferryx_lib::remote::apns::ApnsPayload;
 use ferryx_lib::remote::companion_state::CompanionStateStore;
 use ferryx_lib::remote::device_logs::{
@@ -44,7 +45,7 @@ use ferryx_lib::remote::device_logs::{
 use ferryx_lib::remote::push::{
     format_agent_push_payload_with_loudness, scrub_push_text, AgentStateNotification, AlertLoudness,
 };
-use ferryx_lib::remote::relay_server::{relay_router, RelayState, E2E_ONLY_ROUTES};
+use ferryx_lib::remote::relay_server::{relay_router, RelayState};
 use ferryx_lib::remote::tcp_forward::{validate_preview_target, PREVIEW_FORWARD_TARGET};
 use ferryx_lib::remote::web_login::{
     assert_strict_loopback_peer_and_host, csrf_cookie_name, session_cookie_name,
@@ -107,7 +108,7 @@ fn canary_scanner_trips_on_planted_canary_in_every_encoding() {
     assert!(pin.is_err(), "the PIN scanner must fail on a six-digit run");
 }
 
-async fn relay_status(addr: SocketAddr, method: &str, target: &str) -> u16 {
+async fn relay_answer(addr: SocketAddr, method: &str, target: &str) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr)
         .await
@@ -125,27 +126,42 @@ async fn relay_status(addr: SocketAddr, method: &str, target: &str) -> u16 {
         .expect("relay answered within the bound")
         .expect("read response");
     let text = String::from_utf8_lossy(&response);
-    text.split_whitespace()
+    let status = text
+        .split_whitespace()
         .nth(1)
         .and_then(|status| status.parse().ok())
-        .unwrap_or_else(|| panic!("no status line for {method} {target}: {text}"))
+        .unwrap_or_else(|| panic!("no status line for {method} {target}: {text}"));
+    (status, text.into_owned())
+}
+
+async fn assert_refused_in_plaintext(addr: SocketAddr, method: &str, target: &str) {
+    let (status, answer) = relay_answer(addr, method, target).await;
+    assert_eq!(status, 426, "{method} {target}: {answer}");
+    assert!(
+        answer.contains("E2E_REQUIRED"),
+        "{method} {target}: {answer}"
+    );
 }
 
 #[tokio::test]
-async fn plaintext_relay_refuses_every_e2e_only_route() {
-    assert_eq!(E2E_ONLY_ROUTES.len(), 27);
+async fn plaintext_relay_reaches_no_gateway_route() {
+    // The catalog is every route the gateway mounts (`api_catalog_tests.rs` holds the two equal),
+    // so a team-machine or supervisor route added later is swept without editing this test.
+    let routes: Vec<_> = api_catalog::routes().collect();
     for required in [
-        ("GET", &["agent-history", "search"][..]),
-        ("GET", &["tunnel", "tcp", "preview"][..]),
-        ("POST", &["supervisor", "peer", "read"][..]),
-        ("POST", &["supervisor", "peer", "converse"][..]),
-        ("POST", &["supervisor", "peer", "control"][..]),
+        ("GET", "/api/v1/agent-history/search"),
+        ("POST", "/api/v1/agent-control/team/{opName}"),
+        ("POST", "/api/v1/agent-control/inbox/secret"),
+        ("GET", "/api/v1/tunnel/tcp"),
+        ("POST", "/api/v1/supervisor/peer/read"),
+        ("POST", "/api/v1/supervisor/peer/converse"),
+        ("POST", "/api/v1/supervisor/peer/control"),
     ] {
         assert!(
-            E2E_ONLY_ROUTES
+            routes
                 .iter()
-                .any(|(method, parts)| *method == required.0 && *parts == required.1),
-            "{required:?} must stay E2E-only"
+                .any(|route| (route.method, route.path) == required),
+            "{required:?} must be part of the sweep"
         );
     }
     assert_eq!(PREVIEW_FORWARD_TARGET, "/api/v1/tunnel/tcp/preview");
@@ -153,36 +169,38 @@ async fn plaintext_relay_refuses_every_e2e_only_route() {
     let dir = tempfile::tempdir().expect("relay dir");
     let state = RelayState::new_with_key_store(Vec::new(), dir.path().join("machine_keys.json"))
         .expect("relay state");
+    // A connected machine: anything the relay forwarded would be announced on this channel.
+    let (generation, mut notices, _grants) = state.register_control_channel("m1".into());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind relay");
     let addr = listener.local_addr().expect("relay addr");
+    let router = relay_router(state.clone());
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            relay_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+            router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await
     });
 
-    // Positive control: an allowlisted route passes the route gate and is refused later, by
-    // its query validator (400), so a 403 below is the allowlist and nothing else.
-    assert_eq!(
-        relay_status(addr, "GET", "/host/m1/api/v1/fs/directories?evil=1").await,
-        400
-    );
+    // Positive control: the relay is serving, so a refusal below is the route's.
+    assert_eq!(relay_answer(addr, "GET", "/healthz").await.0, 200);
 
-    for &(method, parts) in E2E_ONLY_ROUTES {
-        let path = parts
-            .iter()
-            .map(|part| if *part == "id" { "item-1" } else { *part })
+    for route in routes {
+        let path = route
+            .path
+            .split('/')
+            .map(|part| if part.starts_with('{') { "item-1" } else { part })
             .collect::<Vec<_>>()
             .join("/");
-        let status = relay_status(addr, method, &format!("/host/m1/api/v1/{path}")).await;
-        assert_eq!(
-            status, 403,
-            "{method} {path} must be refused on the plaintext relay"
-        );
+        let target = format!("/host/m1{path}");
+        if path.starts_with("/api/v1/") {
+            assert_refused_in_plaintext(addr, route.method, &target).await;
+        } else {
+            // Outside the gateway API the relay only serves its own static client.
+            relay_answer(addr, route.method, &target).await;
+        }
     }
     for (method, target) in [
         (
@@ -202,13 +220,19 @@ async fn plaintext_relay_refuses_every_e2e_only_route() {
             "/host/m1/api/v1/agent-control/inbox/../inbox/secret",
         ),
     ] {
-        let status = relay_status(addr, method, target).await;
-        assert!(
-            status == 403 || status == 404 || status == 400,
-            "{method} {target} answered {status}"
-        );
-        assert_ne!(status / 100, 2, "{method} {target} must never succeed");
+        assert_refused_in_plaintext(addr, method, target).await;
     }
+
+    assert!(
+        notices.try_recv().is_err(),
+        "a plaintext request reached the machine"
+    );
+    // Positive control: the same channel does announce a session the relay issues.
+    assert!(state.issue_session("m1", "tm-control", Some(generation), true));
+    assert_eq!(
+        notices.try_recv().expect("session notice").session_id,
+        "tm-control"
+    );
     server.abort();
 }
 
