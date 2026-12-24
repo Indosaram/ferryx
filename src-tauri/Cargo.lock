@@ -3829,6 +3829,7 @@ dependencies = [
  "objc2-core-text",
  "parking_lot",
  "png 0.18.1",
+ "png",
  "pollster",
  "serde",
  "serde_json",

@@ -129,10 +129,7 @@ fn natural_text_editing_bytes(event: &KeyEvent, macos: bool) -> Option<&'static 
 }
 
 impl NativeTerminalInput {
-    pub fn encoded(
-        &self,
-        terminal: &NativeTerminal,
-    ) -> Result<Vec<u8>, NativeTerminalError> {
+    pub fn encoded(&self, terminal: &NativeTerminal) -> Result<Vec<u8>, NativeTerminalError> {
         match self {
             Self::KeyEvent { key_event } => {
                 let event = key_event.to_key_event()?;
@@ -289,9 +286,7 @@ pub fn cursor_style_for_focus(focused: bool) -> CursorVisualStyle {
 #[cfg(test)]
 mod tests {
     use super::{NativeTerminalInput, NativeTerminalInputState};
-    use crate::composition::{
-        CellMetrics, LogicalBounds, SurfaceCompositionLayout,
-    };
+    use crate::composition::{CellMetrics, LogicalBounds, SurfaceCompositionLayout};
     use crate::key::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
     use crate::{CellWide, CursorVisualStyle};
 

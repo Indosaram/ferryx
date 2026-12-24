@@ -2,8 +2,8 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use super::composition::{LogicalBounds, SurfaceCompositionLayout};
 use super::composition::CellMetrics;
+use super::composition::{LogicalBounds, SurfaceCompositionLayout};
 use super::renderer::SelectionSnapshot;
 use super::scroll::ScrollbarOverlayState;
 use ferryx_native_vt::snapshot::RenderSnapshot;
@@ -312,9 +312,7 @@ impl SnapshotSlot {
         true
     }
 
-    pub fn subscribe_presentations(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<PresentedFrame>> {
+    pub fn subscribe_presentations(&self) -> tokio::sync::watch::Receiver<Option<PresentedFrame>> {
         self.presented.subscribe()
     }
 

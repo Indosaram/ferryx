@@ -15,6 +15,7 @@ mod tests {
                 "ferryx-foundation/local-split-qa",
                 "ferryx-terminal/local-split-qa",
                 "ferryx-daemon-client/local-split-qa",
+                "ferryx-native-terminal?/local-split-qa",
             ])
         );
         let foundation: toml::Value =

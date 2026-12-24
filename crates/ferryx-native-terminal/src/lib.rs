@@ -20,6 +20,8 @@ pub use composition::{
     CellMetrics, CompositorTargetKind, LogicalBounds, PhysicalBounds, PlatformCompositorDescriptor,
     SurfaceCompositionLayout,
 };
+#[cfg(feature = "test-support")]
+pub use ferryx_native_vt::instances_created_on_this_thread;
 pub use ferryx_native_vt::{
     classify_paste, decode_terminal_snapshot, encode_non_bracketed_multiline,
     encode_terminal_snapshot, encode_terminal_snapshot_buf, encode_terminal_snapshot_to_writer,
@@ -46,5 +48,3 @@ pub use scroll::{
     ATTENTION_FRAME_THICKNESS_LOGICAL_PX, ATTENTION_HALO_COLOR,
 };
 pub use wheel::{compute_wheel_outcome, TerminalWheelOutcome};
-#[cfg(feature = "test-support")]
-pub use ferryx_native_vt::instances_created_on_this_thread;

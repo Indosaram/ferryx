@@ -189,7 +189,10 @@ pub mod macos {
             ) -> bool;
         }
         const K_CT_FONT_MANAGER_SCOPE_PROCESS: u32 = 1;
-        const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../src-tauri/tests/fixtures/fonts");
+        const FIXTURE_DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src-tauri/tests/fixtures/fonts"
+        );
         static REGISTERED: std::sync::Once = std::sync::Once::new();
         REGISTERED.call_once(|| {
             let entries = std::fs::read_dir(FIXTURE_DIR)

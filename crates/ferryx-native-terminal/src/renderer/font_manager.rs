@@ -244,14 +244,12 @@ impl FontManager {
 
         // Step 1: Primary emoji color candidate path
         if is_color_glyph_candidate(text) {
-            if let Some(color_bytes) =
-                crate::renderer::color_glyph::rasterize_color_glyph(
-                    text,
-                    width,
-                    height,
-                    effective_font_size,
-                )
-            {
+            if let Some(color_bytes) = crate::renderer::color_glyph::rasterize_color_glyph(
+                text,
+                width,
+                height,
+                effective_font_size,
+            ) {
                 return RasterizedGlyph::Color(color_bytes);
             }
         }
@@ -274,38 +272,38 @@ impl FontManager {
                 // If text has combining marks and all chars are in first_font, draw as cluster
                 let char_count = text.chars().count();
                 let all_in_first = char_count > 1
-                    && text.chars().all(|c| {
-                        crate::renderer::coretext_font::macos::font_has_glyph(
-                            font, c,
-                        )
-                    });
+                    && text
+                        .chars()
+                        .all(|c| crate::renderer::coretext_font::macos::font_has_glyph(font, c));
 
                 if all_in_first {
-                    rendered_base = crate::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
-                        font,
-                        text,
-                        &mut subpixel_buffer,
-                        width,
-                        height,
-                        effective_font_size,
-                        false,
-                        false,
-                        false,
-                    );
+                    rendered_base =
+                        crate::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
+                            font,
+                            text,
+                            &mut subpixel_buffer,
+                            width,
+                            height,
+                            effective_font_size,
+                            false,
+                            false,
+                            false,
+                        );
                 } else {
                     let mut first_buf = [0u8; 4];
                     let first_str = first_ch.encode_utf8(&mut first_buf);
-                    rendered_base = crate::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
-                        font,
-                        first_str,
-                        &mut subpixel_buffer,
-                        width,
-                        height,
-                        effective_font_size,
-                        false,
-                        false,
-                        false,
-                    );
+                    rendered_base =
+                        crate::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
+                            font,
+                            first_str,
+                            &mut subpixel_buffer,
+                            width,
+                            height,
+                            effective_font_size,
+                            false,
+                            false,
+                            false,
+                        );
 
                     for comb_ch in chars {
                         if !comb_ch.is_whitespace() {
@@ -334,14 +332,12 @@ impl FontManager {
 
             // Step 3: Secondary candidate fallback if alpha path produced no ink
             if !rendered_base && is_secondary_color_candidate(first_ch) {
-                if let Some(color_bytes) =
-                    crate::renderer::color_glyph::rasterize_color_glyph(
-                        text,
-                        width,
-                        height,
-                        effective_font_size,
-                    )
-                {
+                if let Some(color_bytes) = crate::renderer::color_glyph::rasterize_color_glyph(
+                    text,
+                    width,
+                    height,
+                    effective_font_size,
+                ) {
                     return RasterizedGlyph::Color(color_bytes);
                 }
             }
@@ -623,9 +619,8 @@ mod tests {
             let font = sys
                 .resolve_font_for_char('실', false, false, 1.0)
                 .expect("must resolve '실'");
-            let var_dict = unsafe {
-                crate::renderer::coretext_font::macos::CTFontCopyVariation(&font)
-            };
+            let var_dict =
+                unsafe { crate::renderer::coretext_font::macos::CTFontCopyVariation(&font) };
             if !var_dict.is_null() {
                 unsafe {
                     crate::renderer::coretext_font::macos::CFRelease(var_dict);
@@ -758,8 +753,7 @@ mod tests {
         assert_eq!(pua_mask.len(), (8 * 16 * pua_bpp as u32) as usize);
 
         #[cfg(target_os = "windows")]
-        let has_pua =
-            crate::renderer::directwrite_raster::family_installed("MesloLGS NF");
+        let has_pua = crate::renderer::directwrite_raster::family_installed("MesloLGS NF");
         #[cfg(not(target_os = "windows"))]
         let has_pua = true;
 
@@ -855,9 +849,7 @@ mod resolution_tests {
             // glyph must render from the Windows system fallback stack.
             #[cfg(target_os = "windows")]
             if matches!(ch, "\u{e0b0}" | "\u{f418}")
-                && !crate::renderer::directwrite_raster::family_installed(
-                    "MesloLGS NF",
-                )
+                && !crate::renderer::directwrite_raster::family_installed("MesloLGS NF")
             {
                 eprintln!("skip {ch:?}: MesloLGS NF is not installed");
                 continue;

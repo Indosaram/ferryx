@@ -76,9 +76,7 @@ impl NativeTerminalRenderer {
         Self::with_gpu(config, gpu)
     }
 
-    pub fn with_shared_surface_gpu(
-        config: RendererConfig,
-    ) -> Result<Self, NativeTerminalError> {
+    pub fn with_shared_surface_gpu(config: RendererConfig) -> Result<Self, NativeTerminalError> {
         config.validate()?;
         Self::with_gpu(config, GpuContext::shared_surface_context()?)
     }
