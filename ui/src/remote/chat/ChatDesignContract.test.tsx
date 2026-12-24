@@ -259,7 +259,7 @@ describe("chat design contract", () => {
     );
     expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-7", "text-xs");
     expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-7");
-    expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("h-7");
+    expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("min-h-7", "text-xs");
     fireEvent.click(screen.getByTestId("work-row"));
     expect(screen.getByTestId("reference-tool-output").parentElement).toHaveClass("border-l-2", "border-chat-border", "pl-3");
     cleanup();
@@ -274,9 +274,9 @@ describe("chat design contract", () => {
         />
       </ChatDensityProvider>,
     );
-    expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("min-h-11", "text-sm");
-    expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-10");
-    expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("min-h-11");
+    expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-11", "text-sm");
+    expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-11");
+    expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("min-h-11", "text-sm");
   });
 
   it("exports single-source density classes with desktop parity and mobile guard values", () => {
