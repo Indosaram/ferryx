@@ -2,10 +2,10 @@
 //
 // Machine API traffic crosses the relay only end to end encrypted.
 // All peers use loopback sockets, synthetic identities/capabilities and temporary stores.
-#[path = "support/hermetic_home.rs"]
-mod hermetic_home;
 #[path = "support/e2e_device.rs"]
 mod e2e_device;
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 
 use axum::{http::StatusCode, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};

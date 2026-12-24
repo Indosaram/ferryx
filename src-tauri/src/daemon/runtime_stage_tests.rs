@@ -14,6 +14,7 @@ fn write_exe(path: &Path, bytes: &[u8]) {
 fn copy_executable(source: &Path, destination: &Path) {
     #[cfg(unix)]
     assert!(std::process::Command::new("cp")
+        .arg("-p")
         .arg(source)
         .arg(destination)
         .status()

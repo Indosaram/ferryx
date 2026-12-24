@@ -14,11 +14,11 @@ extern "C" fn isolate_home() {
     if std::env::var_os(ISOLATED_HOME_ENV).is_some() {
         return;
     }
-    let started = std::time::UNIX_EPOCH.elapsed().map_or(0, |elapsed| elapsed.as_nanos());
-    let home = std::env::temp_dir().join(format!(
-        "ferryx-test-home-{}-{started}",
-        std::process::id()
-    ));
+    let started = std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let home =
+        std::env::temp_dir().join(format!("ferryx-test-home-{}-{started}", std::process::id()));
     std::fs::create_dir(&home).expect("create the test home");
     // Tests that run cargo keep the real toolchain.
     let real = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -27,7 +27,12 @@ extern "C" fn isolate_home() {
             std::env::set_var(key, PathBuf::from(real).join(dir));
         }
     }
-    for key in ["FERRYX_DATA_DIR", "FERRYX_SESSION_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
+    for key in [
+        "FERRYX_DATA_DIR",
+        "FERRYX_SESSION_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ] {
         std::env::remove_var(key);
     }
     let value = OsString::from(&home);
