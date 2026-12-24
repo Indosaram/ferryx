@@ -8,6 +8,9 @@
 //! FERRYX_BASE_BIN_DIR=<base target>/debug cargo test --manifest-path src-tauri/Cargo.toml \
 //!   --features server --test relay_resume_matrix -- --ignored --nocapture
 //!
+//! `detached_streams_are_held_until_their_limit_and_then_freed` needs no base set; run it alone
+//! by giving its name as the test filter.
+//!
 //! The host daemon listens on the fixed gateway port, so no other Ferryx daemon may run.
 
 #![cfg(unix)]
@@ -32,7 +35,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout, Instant};
 
@@ -50,6 +53,19 @@ const ITERATIONS: usize = 20;
 const SHORT_SESSION_SECS: u64 = 5;
 const STREAM_LINES: u64 = 1_000_000;
 const EXIT_TRANSPORT: i32 = 255;
+const DEVICES: usize = 4;
+const STREAMS_PER_DEVICE: usize = 8;
+/// Age of the detached streams when the host is measured, below its 45 s detach limit.
+const DETACHED_FOR: Duration = Duration::from_secs(40);
+/// Bound on the host having dropped every detached stream: it notices a lost attachment within
+/// 45 s at the latest and keeps the stream for 45 s more.
+const EXPIRY: Duration = Duration::from_secs(120);
+/// How far the host's resident memory may stay above its starting value after expiry.
+const SLACK_KIB: u64 = 16 * 1024;
+/// Prints about 640 KiB/s for as long as it runs; a trailing argument identifies the process.
+const PACED_OUTPUT: &str = "while :; do head -c 65536 /dev/zero; sleep 0.1; done";
+/// Held by each test while its host daemon owns the fixed gateway port.
+static GATEWAY_PORT: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {
@@ -327,11 +343,93 @@ async fn ask(daemon: &DaemonClient, request: DaemonRequest) -> DaemonResponse {
         .expect("daemon request")
 }
 
+/// A daemon with its own `home`, ready to serve its socket.
+async fn start_daemon(
+    binary: &Path,
+    home: &Path,
+    machine_token: Option<&str>,
+    log: &Path,
+) -> Child {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home.join("run"))
+        .expect("create a home");
+    let mut command = Command::new(binary);
+    command.arg("--daemon");
+    isolate(&mut command, home);
+    if let Some(token) = machine_token {
+        command.env("FERRYX_MACHINE_TOKEN", token);
+    }
+    start(command, "FERRYX_DAEMON_READY", log).await
+}
+
+fn daemon_client(home: &Path) -> DaemonClient {
+    DaemonClient::existing_only_at(home.join("run/daemon.sock"), Duration::from_secs(10))
+}
+
+/// Pairs `client` with `host` through the relay at `relay_origin`.
+async fn pair(host: &DaemonClient, client: &DaemonClient, relay_origin: String) -> HostView {
+    // The daemon exposes no event for the relay accepting it: ask until a PIN registers.
+    let code = timeout(LIMIT, async {
+        let mut retry = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            retry.tick().await;
+            if let DaemonResponse::RemotePairingCodeOk { code, .. } =
+                ask(host, DaemonRequest::RemoteCreateMachinePairingCode).await
+            {
+                return code;
+            }
+        }
+    })
+    .await
+    .expect("the host registered a pairing code");
+    let request = PairRequest {
+        relay_origin,
+        pin: Secret(code),
+        display_label: "matrix-host".into(),
+    };
+    match ask(client, DaemonRequest::PairedHostPair { request }).await {
+        DaemonResponse::PairedHostPairOk { host } => host,
+        other => panic!("pairing failed: {other:?}"),
+    }
+}
+
+/// `ferryx-cli exec` from the client daemon at `home`, with stdin piped or closed.
+fn spawn_exec(cli: &Path, home: &Path, host_id: &str, stdin: bool, command: &[&str]) -> Exec {
+    let mut cli = Command::new(cli);
+    cli.args(["exec", "--host", host_id]);
+    if !stdin {
+        cli.arg("-n");
+    }
+    cli.arg("--").args(command);
+    isolate(&mut cli, home);
+    cli.stdin(if stdin { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cli.spawn().expect("start ferryx-cli exec");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    Exec {
+        stdin: child.stdin.take(),
+        stdout: BufReader::new(child.stdout.take().expect("piped stdout")),
+        stderr: tokio::spawn(async move {
+            let mut text = String::new();
+            if let Err(error) = stderr.read_to_string(&mut text).await {
+                text.push_str(&format!("stderr read failed: {error}"));
+            }
+            text
+        }),
+        child,
+        next: 0,
+    }
+}
+
 /// A paired client and host around one relay.
 struct Rig {
     relay_process: RelayProcess,
     relay: Child,
-    _host_daemon: Child,
+    host_daemon: Child,
     _client_daemon: Child,
     _host_proxy: Proxy,
     client_proxy: Proxy,
@@ -358,13 +456,10 @@ impl Rig {
             .prefix("rpq")
             .tempdir_in("/tmp")
             .expect("temporary directory");
-        for dir in ["relay", "host/run", "client/run"] {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(root.path().join(dir))
-                .expect("create a home");
-        }
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.path().join("relay"))
+            .expect("create a home");
         let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| listener.local_addr())
             .expect("a free port")
@@ -384,21 +479,18 @@ impl Rig {
         let client_proxy = Proxy::start(upstream).await;
 
         let host_home = root.path().join("host");
-        let mut command = Command::new(&host.daemon);
-        command.arg("--daemon");
-        isolate(&mut command, &host_home);
-        command.env("FERRYX_MACHINE_TOKEN", &relay_process.token);
-        let host_daemon = start(command, "FERRYX_DAEMON_READY", &logs.join("host.log")).await;
+        let host_daemon = start_daemon(
+            &host.daemon,
+            &host_home,
+            Some(&relay_process.token),
+            &logs.join("host.log"),
+        )
+        .await;
         let client_home = root.path().join("client");
-        let mut command = Command::new(&client.daemon);
-        command.arg("--daemon");
-        isolate(&mut command, &client_home);
-        let client_daemon = start(command, "FERRYX_DAEMON_READY", &logs.join("client.log")).await;
-        let daemon = |home: &Path| {
-            DaemonClient::existing_only_at(home.join("run/daemon.sock"), Duration::from_secs(10))
-        };
-        let host = daemon(&host_home);
-        let client_side = daemon(&client_home);
+        let client_daemon =
+            start_daemon(&client.daemon, &client_home, None, &logs.join("client.log")).await;
+        let host = daemon_client(&host_home);
+        let client_side = daemon_client(&client_home);
 
         let configured = ask(
             &host,
@@ -416,39 +508,11 @@ impl Rig {
             matches!(configured, DaemonResponse::RemoteConfigureOk),
             "{configured:?}"
         );
-        // The daemon exposes no event for the relay accepting it: ask until a PIN registers.
-        let code = timeout(LIMIT, async {
-            let mut retry = tokio::time::interval(Duration::from_millis(200));
-            loop {
-                retry.tick().await;
-                if let DaemonResponse::RemotePairingCodeOk { code, .. } =
-                    ask(&host, DaemonRequest::RemoteCreateMachinePairingCode).await
-                {
-                    return code;
-                }
-            }
-        })
-        .await
-        .expect("the host registered a pairing code");
-        let paired = match ask(
-            &client_side,
-            DaemonRequest::PairedHostPair {
-                request: PairRequest {
-                    relay_origin: client_proxy.origin(),
-                    pin: Secret(code),
-                    display_label: "matrix-host".into(),
-                },
-            },
-        )
-        .await
-        {
-            DaemonResponse::PairedHostPairOk { host } => host,
-            other => panic!("pairing failed: {other:?}"),
-        };
+        let paired = pair(&host, &client_side, client_proxy.origin()).await;
         Self {
             relay_process,
             relay,
-            _host_daemon: host_daemon,
+            host_daemon,
             _client_daemon: client_daemon,
             _host_proxy: host_proxy,
             client_proxy,
@@ -464,32 +528,8 @@ impl Rig {
 
     /// `ferryx-cli exec` on the paired host, with stdin piped or closed.
     fn exec(&self, stdin: bool, command: &[&str]) -> Exec {
-        let mut cli = Command::new(&self.cli);
-        cli.args(["exec", "--host", &self.paired.host_id]);
-        if !stdin {
-            cli.arg("-n");
-        }
-        cli.arg("--").args(command);
-        isolate(&mut cli, &self.client_home);
-        cli.stdin(if stdin { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cli.spawn().expect("start ferryx-cli exec");
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        Exec {
-            stdin: child.stdin.take(),
-            stdout: BufReader::new(child.stdout.take().expect("piped stdout")),
-            stderr: tokio::spawn(async move {
-                let mut text = String::new();
-                if let Err(error) = stderr.read_to_string(&mut text).await {
-                    text.push_str(&format!("stderr read failed: {error}"));
-                }
-                text
-            }),
-            child,
-            next: 0,
-        }
+        let host_id = &self.paired.host_id;
+        spawn_exec(&self.cli, &self.client_home, host_id, stdin, command)
     }
 
     /// Injects `fault` and returns when the path was usable again.
@@ -939,13 +979,145 @@ async fn check_session_limit(current: &Set, logs: &Path) {
     assert_eq!(done.stdout, "", "output was repeated");
 }
 
+async fn ps(args: &[&str]) -> String {
+    let output = Command::new("ps")
+        .args(args)
+        .output()
+        .await
+        .expect("run ps");
+    assert!(output.status.success(), "ps {args:?} failed");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+async fn resident_kib(pid: u32) -> u64 {
+    ps(&["-o", "rss=", "-p", &pid.to_string()])
+        .await
+        .trim()
+        .parse()
+        .expect("a resident size")
+}
+
+/// The commands carrying `marker` that `parent` started and that still run.
+async fn running(parent: u32, marker: &str) -> usize {
+    let parent = parent.to_string();
+    ps(&["-A", "-ww", "-o", "ppid=,args="])
+        .await
+        .lines()
+        .filter_map(|line| line.trim().split_once(' '))
+        .filter(|(ppid, args)| *ppid == parent && args.ends_with(marker))
+        .count()
+}
+
+/// Streams of several devices whose clients vanish: the host holds them until its detach limit,
+/// then ends their commands and gives the memory back.
+async fn check_detached_resources(current: &Set, logs: &Path) {
+    const STREAMS: usize = DEVICES * STREAMS_PER_DEVICE;
+    let rig = Rig::start(current, current, current, logs, None).await;
+    // One relay origin is one paired host, so this many origins give a device as many streams.
+    let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, rig.relay_process.port));
+    let mut proxies = Vec::new();
+    for _ in 0..STREAMS_PER_DEVICE {
+        proxies.push(Proxy::start(upstream).await);
+    }
+    let mut daemons = Vec::new();
+    let mut paired = Vec::new();
+    for device in 0..DEVICES {
+        let home = rig.root.path().join(format!("device{device}"));
+        let log = logs.join(format!("device{device}.log"));
+        daemons.push(start_daemon(&current.daemon, &home, None, &log).await);
+        let client = daemon_client(&home);
+        for proxy in &proxies {
+            let host = pair(&rig.host, &client, proxy.origin()).await;
+            paired.push((home.clone(), host.host_id));
+        }
+    }
+    let pid = rig.host_daemon.id().expect("the host daemon is running");
+    let start_kib = resident_kib(pid).await;
+
+    let marker = format!("rpq-{}", uuid::Uuid::new_v4());
+    let mut commands = Vec::new();
+    for (home, host_id) in &paired {
+        let command = ["sh", "-c", PACED_OUTPUT, &marker];
+        let mut exec = spawn_exec(&current.cli, home, host_id, false, &command);
+        let mut first = [0u8; 1];
+        timeout(LIMIT, exec.stdout.read_exact(&mut first))
+            .await
+            .expect("output in time")
+            .expect("read exec stdout");
+        let mut stdout = exec.stdout;
+        // An unread pipe would stall the stream and leave the host nothing to hold.
+        tokio::spawn(async move {
+            if let Err(error) = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await {
+                eprintln!("exec drain failed: {error}");
+            }
+        });
+        commands.push(exec.child);
+    }
+    assert_eq!(running(pid, &marker).await, STREAMS, "not every stream started");
+
+    // A killed client sends no Close, so its streams are detached rather than ended.
+    for daemon in &mut daemons {
+        daemon.kill().await.expect("stop a client daemon");
+    }
+    let detached = Instant::now();
+    // The age of the detached streams is what is under test.
+    tokio::time::sleep_until(detached + DETACHED_FOR).await;
+    let held_kib = resident_kib(pid).await;
+    assert_eq!(
+        running(pid, &marker).await,
+        STREAMS,
+        "a detached stream was dropped before its limit"
+    );
+
+    // Neither expiry nor the memory it returns has an event: look until both are true.
+    let mut look = tokio::time::interval(Duration::from_secs(1));
+    let (left, after_kib) = loop {
+        look.tick().await;
+        let (left, after_kib) = (running(pid, &marker).await, resident_kib(pid).await);
+        let freed = left == 0 && after_kib <= start_kib + SLACK_KIB;
+        if freed || detached.elapsed() >= EXPIRY {
+            break (left, after_kib);
+        }
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "check": "detached-resources",
+            "streams": STREAMS,
+            "devices": DEVICES,
+            "startKib": start_kib,
+            "detached40sKib": held_kib,
+            "afterExpiryKib": after_kib,
+        })
+    );
+    assert_eq!(left, 0, "detached streams never expired");
+    assert!(
+        after_kib <= start_kib + SLACK_KIB,
+        "the host holds {after_kib} KiB after expiry and held {start_kib} KiB at the start"
+    );
+}
+
+fn assert_gateway_port_free() {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, REMOTE_GATEWAY_PORT))
+        .expect("the gateway port is taken: stop the Ferryx daemon on this machine");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "starts real daemons and a relay and waits out the 45 s detach limit"]
+async fn detached_streams_are_held_until_their_limit_and_then_freed() {
+    let _port = GATEWAY_PORT.lock().await;
+    assert_gateway_port_free();
+    let logs = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("relay-resume-resources");
+    check_detached_resources(&Set::current(), &logs).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts real daemons and relays for tens of minutes and needs FERRYX_BASE_BIN_DIR"]
 async fn connections_resume_across_versions_and_faults() {
     let base = Set::base();
     let current = Set::current();
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, REMOTE_GATEWAY_PORT))
-        .expect("the gateway port is taken: stop the Ferryx daemon on this machine");
+    let _port = GATEWAY_PORT.lock().await;
+    assert_gateway_port_free();
     let logs = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("relay-resume-matrix");
 
     for combo in 0..8u8 {
