@@ -122,6 +122,8 @@ test("the shipped wrangler config lists the control hosts and never the retired 
   const setting = (name) => JSON.parse(text.match(new RegExp(`"${name}":\\s*("(?:[^"\\\\]|\\\\.)*")`))[1]);
   const env = { HOSTS: setting("HOSTS"), NODES: setting("NODES") };
   const hosts = parseHosts(env).slice(0, JSON.parse(env.HOSTS).length);
+  // The checks are stored by name.
+  expect(hosts.map((h) => h.name)).toEqual(["relay.ferryx.dev", "primary", "standby"]);
   expect(hosts.map((h) => new URL(h.url).hostname)).toEqual(["relay.ferryx.dev", "relay-1.ferryx.dev", "relay-2.ferryx.dev"]);
   expect(text).toContain('"crons": ["* * * * *"]');
   expect(() => parseHosts({ HOSTS: JSON.stringify([{ name: "x", url: "https://relay.checka.cc" }]) })).toThrow();

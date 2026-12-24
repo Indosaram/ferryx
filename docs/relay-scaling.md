@@ -240,29 +240,36 @@ samples. In Prometheus, set `authorization: {credentials_file: ...}` for the scr
 ## Drain a node
 
 Drain a node before you stop, upgrade or remove it. Set `TARGET` to the node that takes the machines.
-Without a target they go to `node-0`.
+Leave it unset and they go to `node-0`.
 
 ```bash
 # control: drain the node
-relay node drain "$NODE" "$TARGET"
+relay node drain "$NODE" ${TARGET:+"$TARGET"}
 ```
 
-From then on the node takes no new machine. Control moves its machines one after the other and waits up to
-30 s for each to leave. A new session for a moved machine is refused on the old node with
+From then on the node takes no new machine. Control moves its machines one after the other, those that are
+offline too. A new session for a moved machine is refused on the old node with
 `HOME_RELAY_MOVED`, which also names the new one, and the client goes there. Sessions that are open
 continue on the old node. If the target is drained, goes `down` or is revoked meanwhile, the remaining
 machines go to `node-0`.
 
 Repeat `relay node list`:
 
-- `assignedMachines`, `machines` and `sessions` are all 0: the node is empty. Stop it.
-- After 10 minutes something remains: `drainOverdue` is `true`, the numbers show what is left, and control
-  logs `relay node is still draining` once, with the ids of the machines that are still connected.
+- `assignedMachines` is above 0: **do not stop the node.** These machines have no new route yet. Stopping
+  the node now cuts them off as if it had failed, and they end up on `node-0` instead of the target. The
+  number falls to 0 by itself; how long that takes depends on how many machines there are.
+- `assignedMachines` is 0, but `machines` or `sessions` is not: every machine has its new route. What is left
+  are sessions that were open before.
+- All three are 0: the node is empty. Stop it.
+
+When something remains after 10 minutes, `drainOverdue` becomes `true` and control logs
+`relay node is still draining` once, with the ids of the machines that are still connected. That is a report
+and not a deadline: the drain goes on, and the rules above stay the same.
 
 **The drain never closes a session and never stops the node.** A session that never ends, for example
-an open terminal, stays there until it reaches its own limit: 1 hour, or 24 hours for remote desktop. You decide
-whether to wait longer or to stop the node now. Stopping it cuts what is left; those clients reconnect
-through the new node. Ordering the drain again starts the 10 minutes again, and can name another target.
+an open terminal, stays there until it reaches its own limit: 1 hour, or 24 hours for remote desktop. It can
+take that long until the node is empty. Once `assignedMachines` is 0, you decide whether to wait for the
+sessions or to stop the node now. Stopping it cuts what is left; those clients reconnect through the new node. Ordering the drain again starts the 10 minutes again, and can name another target.
 
 ```bash
 # node: stop the process
@@ -276,8 +283,11 @@ After 45 s the node is `down`. To use it again, start it:
 sudo systemctl enable --now ferryx-relay-node.service
 ```
 
-It becomes `active` with its first heartbeat and has no machines. To cancel a drain while the node is
-still running, activate it. Machines that have moved stay where they are:
+Then look at its `state` in `relay node list`. If it is `active`, the node takes machines again; it has none
+yet. If it is `draining`, the drain is still in force, for example because the node was stopped for less than
+45 s. Then activate it.
+
+Activating also cancels a drain while the node is still running. Machines that have moved stay where they are:
 
 ```bash
 # control: cancel the drain
@@ -305,7 +315,7 @@ sudo systemctl daemon-reload
 ```
 
 Delete the DNS record, take the node out of `NODES` of the status page and deploy that. A revoked id stays
-in the list and cannot be registered again (`NODE_ALREADY_EXISTS`). To replace a leaked token, add a node
+in the list and cannot be registered again (`NODE_REVOKED`). To replace a leaked token, add a node
 with a new id, drain to it, and revoke the old one. The host can be the same after the old relay is
 removed from it.
 
@@ -401,22 +411,33 @@ nodes. A promoted standby has its own token.
 
 ## When to add a node
 
-Look at the control host when it is busiest. Machines on nodes take their traffic off it completely,
-except for clients that do not know nodes yet: their traffic passes control on its way to the node. So add a
-node when the CPU or the network of control stays near its limit, and drain one when two nodes would
-fit into one.
+Look at control and at each node when they are busiest, and compare their CPU, memory, sockets and bandwidth
+with the measured safe values of one relay. These are in [relay-performance.md, "Data nodes and the threshold
+for adding one"](relay-performance.md#data-nodes-and-the-threshold-for-adding-one), together with the CPU and
+the size of the relay they hold for. While that block has no numbers there is no threshold; measure first.
+
+- **Add a node as soon as one relay reaches 60% of any one safe value.**
+- `node-0` takes over the machines of a node that fails. So its own load plus that of the largest other node
+  must stay within the safe values. If it does not, move machines from `node-0` or from that node to another.
+- Drain a node when the others stay within both rules without it.
+
+Machines on nodes take their traffic off control completely, except for clients that do not know nodes yet:
+their traffic passes control on its way to the node.
 
 ## Error codes
 
 | Code | Cause | What to do |
 |---|---|---|
 | `UNAUTHORIZED` | Wrong admin token, or a rotated file without a restart | Check `$DATA_DIR/relay-admin-token`, restart |
-| `INVALID_NODE_ID`, `INVALID_NODE_ORIGIN` | Not a valid id; not an `https` origin of its own; a drain to the node itself | Correct the argument |
-| `NODE_ALREADY_EXISTS`, `NODE_ORIGIN_IN_USE` | The id was used before, even if revoked; another node has the origin | Use a new id |
-| `NODE_UNKNOWN`, `NODE_REVOKED` | No such node; it was revoked for good | `relay node list` |
+| `ADMIN_TOKEN_MISSING` | The command found no admin token: the file cannot be read or is empty | Check `DATA_DIR` and `RELAY_USER`, and that control has started once |
+| `CONTROL_UNREACHABLE` | Control did not answer the command | Check `CONTROL_ORIGIN` and that control runs. The change may have been made, so look at `relay node list` before you repeat it |
+| `INVALID_NODE_ID`, `INVALID_NODE_ORIGIN`, `INVALID_MACHINE_ID` | Not a valid id; not an `https` origin of its own; a drain to the node itself | Correct the argument |
+| `NODE_ALREADY_EXISTS`, `NODE_ORIGIN_IN_USE` | A node with this id, or with this origin, is registered | Use another id or origin |
+| `NODE_UNKNOWN` | No such node | `relay node list` |
+| `NODE_REVOKED` | The node was revoked for good; its id cannot be added again either | Use a new id |
 | `NODE_DRAINING`, `NODE_DOWN` | The node takes no machines now | Activate or start it, or use another |
 | `MACHINE_OFFLINE` | The machine has no channel to control | Retry when it is online |
-| `HOME_RELAY_UNSUPPORTED` | Its Ferryx is too old for nodes | Update it; until then it stays on `node-0` |
+| `HOME_RELAY_UNSUPPORTED` | Home routing is switched off on control, or the machine's Ferryx is too old for nodes | Switch home routing on again ("Roll back"), or update the machine; until then it stays on `node-0` |
 | `ACCOUNT_STORE_READ_ONLY` | This control relay is a warm standby | Use the primary |
 | `ACCOUNT_STORE_SCHEMA_TOO_NEW` | The binary is older than the database | "Roll back the relay binary" |
 | `HOME_RELAY_MOVED` | A client or daemon came to the wrong node | None; it follows the new route |

@@ -623,8 +623,14 @@ until_ok 70 "node-1 down" node_where node-1 'n.state === "down" && n.machines ==
 say "start node-1 again and cancel a drain"
 run_block node-1 node-1 "node: start the process"
 until_ok 30 "node-1 active and empty" node_where node-1 'n.state === "active" && n.assignedMachines === 0'
-run_block control node-1 "control: drain the node to node-0"
+# Without a TARGET, as the document says.
+run_block control node-1 "control: drain the node"
 node_where node-1 'n.state === "draining" && n.drain.targetNodeId === "node-0"' || die "node-1 is not draining to node-0"
+# A short stop does not end the drain.
+run_block node-1 node-1 "node: stop the process"
+stopped_at="$(date +%s)"
+run_block node-1 node-1 "node: start the process"
+until_ok 30 "node-1 still draining after a short stop" node_where node-1 "n.state === \"draining\" && n.lastHeartbeat > $stopped_at"
 run_block control node-1 "control: cancel the drain"
 node_where node-1 'n.state === "active" && !n.drain' || die "the drain was not cancelled"
 
@@ -645,6 +651,7 @@ until_ok 20 "control without home routing" healthy control primary
 until_ok 60 "drill-machine-b on control" serves drill-machine-b node-0
 until_ok 60 "both nodes empty" node_where node-2 'n.assignedMachines === 0 && n.machines === 0'
 client carries drill-machine-b "$CONTROL_ORIGIN"
+refuses HOME_RELAY_UNSUPPORTED relay route assign drill-machine-b node-2
 run_block control node-1 "control: switch home routing on again"
 until_ok 20 "control with home routing" healthy control primary
 
@@ -658,7 +665,7 @@ for node in node-2 node-1; do
   run_block control "$node" "control: revoke the node"
   until_ok 60 "drill-machine-b on control" serves drill-machine-b node-0
   refuses NODE_REVOKED relay node activate "$node"
-  refuses NODE_ALREADY_EXISTS relay node add "$node" "$(origin_of "$node")"
+  refuses NODE_REVOKED relay node add "$node" "$(origin_of "$node")"
   run_block "$node" "$node" "node: remove the relay"
   if healthy "$node" node; then die "$node still answers"; fi
   [[ -z "$(ls -A "$DRILL/$node/etc/ferryx")" ]] || die "$node keeps its settings or its token"
@@ -672,6 +679,9 @@ run_block control node-1 "control: rotate the admin token"
 until_ok 20 "control after the rotation" healthy control primary
 relay node list > /dev/null
 refuses UNAUTHORIZED env FERRYX_RELAY_CONTROL_ORIGIN="$CONTROL_ORIGIN" FERRYX_RELAY_ADMIN_TOKEN_FILE="$DRILL/old-admin-token" "$RELAY_BIN" node list
+refuses ADMIN_TOKEN_MISSING env FERRYX_RELAY_CONTROL_ORIGIN="$CONTROL_ORIGIN" FERRYX_RELAY_ADMIN_TOKEN_FILE="$DRILL/no-such-token" "$RELAY_BIN" node list
+# Nothing listens there since node-1 was removed.
+refuses CONTROL_UNREACHABLE env FERRYX_RELAY_CONTROL_ORIGIN="$(origin_of node-1)" FERRYX_RELAY_ADMIN_TOKEN_FILE="$DATA_DIR/relay-admin-token" "$RELAY_BIN" node list
 
 # ---- roll the binary back ----
 
