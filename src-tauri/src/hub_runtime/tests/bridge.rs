@@ -302,16 +302,12 @@ fn a_lane_agent_prefers_the_configured_one_when_it_is_installed() {
 }
 
 #[test]
-fn a_lane_agent_falls_back_to_the_first_installed_candidate() {
-    let agent = lane_agent(None, installed_on(&["mhc", "claude"])).expect("claude");
+fn the_preference_order_lists_claude_before_codex() {
+    let preferred = lane_agent(None, installed_on(&["mhc", "claude"])).expect("claude");
     assert_eq!(
-        agent.id, "claude",
+        preferred.id, "claude",
         "the preference order decides, not the install order"
     );
-}
-
-#[test]
-fn the_preference_order_lists_claude_before_codex() {
     let claude = lane_agent(None, installed_on(&["codex", "claude"])).expect("claude");
     assert_eq!(claude.id, "claude");
     assert_eq!(claude.command_names, &["claude"]);
