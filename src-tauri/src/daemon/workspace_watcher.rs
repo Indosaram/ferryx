@@ -134,12 +134,18 @@ impl WorkspaceWatch {
             }
             for (path, recursive) in &self.paths {
                 if paths.get(path) != Some(recursive) {
-                    self.watcher.unwatch(path).map_err(|error| {
-                        tracing::warn!(%error, ?path, "Workspace unwatch failed");
-                        ferryx_foundation::ipc_error::IpcError::internal(
-                            "MACHINE_SERVICE_UNAVAILABLE",
-                        )
-                    })?;
+                    match self.watcher.unwatch(path) {
+                        Ok(()) => {}
+                        // The backend already dropped the watch of a directory that was
+                        // moved or removed, which is what this refresh is reacting to.
+                        Err(error) if matches!(error.kind, notify::ErrorKind::WatchNotFound) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, ?path, "Workspace unwatch failed");
+                            return Err(ferryx_foundation::ipc_error::IpcError::internal(
+                                "MACHINE_SERVICE_UNAVAILABLE",
+                            ));
+                        }
+                    }
                 }
             }
             for (path, recursive) in &paths {
