@@ -912,10 +912,11 @@ impl DaemonSessionService {
                 Some(serde_json::json!({ "pid": pid, "peerPid": served_by })),
             )));
         }
-        let executable = ferryx_foundation::blocking::run_blocking(move || Ok(executable_path(pid)))
-            .await
-            .ok()
-            .flatten();
+        let executable =
+            ferryx_foundation::blocking::run_blocking(move || Ok(executable_path(pid)))
+                .await
+                .ok()
+                .flatten();
         let existing = match executable.as_deref() {
             Some(executable) => pids_running_blocking(signal, executable).await,
             None => HashSet::new(),

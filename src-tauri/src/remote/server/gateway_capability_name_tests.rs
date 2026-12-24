@@ -66,15 +66,9 @@ fn machine_control_advertises_exec_and_tcp_forward() {
 #[test]
 fn only_machine_control_is_told_the_event_socket_carries_panel_sessions() {
     let capability = crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY;
-    assert!(
-        gateway_capability_names(true, true, true, true, false, false).contains(&capability)
-    );
-    assert!(
-        !gateway_capability_names(true, true, false, true, false, false).contains(&capability)
-    );
-    assert!(
-        !gateway_capability_names(true, false, true, true, true, true).contains(&capability)
-    );
+    assert!(gateway_capability_names(true, true, true, true, false, false).contains(&capability));
+    assert!(!gateway_capability_names(true, true, false, true, false, false).contains(&capability));
+    assert!(!gateway_capability_names(true, false, true, true, true, true).contains(&capability));
 }
 
 #[test]

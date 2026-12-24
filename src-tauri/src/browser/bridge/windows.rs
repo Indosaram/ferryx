@@ -26,11 +26,11 @@
 
 use super::cdp_order::{
     leak_probe_outcome, parse_script_identifier, CdpBridgeCommand, CdpBridgeEvent,
-    CdpBridgeLifecycle, ProbeOutcome, DISARM_BROKER_SCRIPT,
+    ProbeOutcome, DISARM_BROKER_SCRIPT,
 };
 use super::keys::{chord_to_action, Chord, KeyId, KeyPlatform};
-pub use super::worlds::{ContextTracker, WORLD_NAME};
 use super::worlds::{with_world, WorldState, WORLDS};
+pub use super::worlds::{ContextTracker, WORLD_NAME};
 // `BrowserManager::remove_session` and `ipc::browser` drop a world through this path.
 pub(crate) use super::worlds::forget_webview;
 use super::{
@@ -47,12 +47,11 @@ use crate::browser::model::{
 };
 use crate::browser::security::BrowserError;
 use crate::browser::{BrowserShortcutRequestedPayload, BROWSER_SHORTCUT_REQUESTED_EVENT};
-use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Instant;
 use tauri::{Emitter, Manager};
 use webview2_com::Microsoft::Web::WebView2::Win32::{

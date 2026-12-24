@@ -90,10 +90,7 @@ pub fn list_logins(owner: &dyn OwnerTransport) -> Result<Vec<OwnerLogin>, VaultE
 }
 
 /// The login's password, after the broker's presence confirmation.
-pub fn reveal(
-    owner: &dyn OwnerTransport,
-    id: &str,
-) -> Result<Zeroizing<String>, VaultError> {
+pub fn reveal(owner: &dyn OwnerTransport, id: &str) -> Result<Zeroizing<String>, VaultError> {
     let mut reply = owner.call("reveal", json!({ "id": id }))?;
     match reply.get_mut("secret").map(Value::take) {
         Some(Value::String(secret)) => Ok(Zeroizing::new(secret)),
@@ -161,10 +158,7 @@ fn login_params(id: Option<&str>, login: NewLogin<'_>) -> Value {
 }
 
 /// Adds one login and returns its new item id.
-pub fn add_login(
-    owner: &dyn OwnerTransport,
-    login: NewLogin<'_>,
-) -> Result<String, VaultError> {
+pub fn add_login(owner: &dyn OwnerTransport, login: NewLogin<'_>) -> Result<String, VaultError> {
     let reply = owner.call("item.add", login_params(None, login))?;
     reply
         .get("id")

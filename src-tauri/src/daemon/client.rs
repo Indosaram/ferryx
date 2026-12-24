@@ -11,8 +11,6 @@ use crate::daemon::protocol::{
     LOCAL_SPLIT_LIFECYCLE_CAPABILITY, LOCAL_SPLIT_VALIDITY_MS,
 };
 use crate::daemon::runtime_fs::validate_runtime_socket_path;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use ferryx_foundation::runtime_paths::get_socket_path;
 use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::RemoteGatewayConfig;
@@ -20,6 +18,8 @@ use crate::session::PersistedWorkspaceSession;
 use crate::terminal::output_hub::ReplayGap;
 use crate::terminal::TerminalSignal;
 use bytes::Bytes;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use ferryx_foundation::runtime_paths::get_socket_path;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -634,7 +634,9 @@ mod paired_host_compatibility_tests {
                 let err = work_res.unwrap_err();
                 assert_eq!(
                     err.code,
-                    ferryx_foundation::ipc_error::IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into())
+                    ferryx_foundation::ipc_error::IpcErrorCode::Custom(
+                        "SUPERVISOR_DAEMON_TOO_OLD".into()
+                    )
                 );
                 let wires = seen_wires.lock().clone();
                 assert_eq!(wires.len(), 1, "work request never hit the wire");
@@ -4705,10 +4707,11 @@ impl DaemonClient {
     ) -> crate::paired_host::service::Result<ActiveConnection> {
         use crate::paired_host::service::ServiceError;
         let socket_path = self.socket_path.clone();
-        let reachable =
-            ferryx_foundation::blocking::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
-                .await
-                .is_ok();
+        let reachable = ferryx_foundation::blocking::run_blocking(move || {
+            Self::validate_existing_socket_path(&socket_path)
+        })
+        .await
+        .is_ok();
         let stream = if reachable {
             Self::connect_socket(&self.socket_path).await.ok()
         } else {
@@ -11316,8 +11319,8 @@ mod tests {
             .truncate(false)
             .open(dir.path().join("daemon.lock"))
             .unwrap();
-        let _held =
-            crate::daemon::instance_lock::DaemonLockFile::try_lock(lock).expect("take the daemon lock");
+        let _held = crate::daemon::instance_lock::DaemonLockFile::try_lock(lock)
+            .expect("take the daemon lock");
         let pid = std::process::id();
         let start_time = owner_admission::process_start_time(pid).expect("own start time");
         owner_admission::write_record_atomic(
@@ -14338,13 +14341,15 @@ mod turn_connection_tests {
                             binary_mtime_ms: None,
                             daemon_version: None,
                             capabilities: vec![
-                                ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
+                                ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY
+                                    .into(),
                             ],
                             admission_time_unix_ms: None,
                         }),
                         "getCapabilities" => serde_json::to_value(DaemonResponse::CapabilitiesOk {
                             capabilities: vec![
-                                ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
+                                ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY
+                                    .into(),
                             ],
                         }),
                         _ if elsewhere && !forwarded && line.contains("\"work\"") => {

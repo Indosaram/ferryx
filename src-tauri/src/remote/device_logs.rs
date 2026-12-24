@@ -448,9 +448,11 @@ pub async fn ingest_device_logs(
     let (events, dropped) = sanitize_upload(&body)?;
     let accepted = events.len();
     let store = DeviceLogStore::new(&data_dir);
-    ferryx_foundation::blocking::run_blocking(move || Ok(store.append(&device_id, &events, SystemTime::now())))
-        .await
-        .map_err(|_| DeviceLogsError::Storage("blocking task failed".into()))??;
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(store.append(&device_id, &events, SystemTime::now()))
+    })
+    .await
+    .map_err(|_| DeviceLogsError::Storage("blocking task failed".into()))??;
     Ok(DeviceLogsReceipt { accepted, dropped })
 }
 

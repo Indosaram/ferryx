@@ -172,9 +172,9 @@ describe("pairedRemoteWatcher", () => {
     let reachabilityState: ReachabilityState = "offline";
     const reachListeners = new Set<() => void>();
     const onHostOnline = vi.fn();
-    let onRefreshResult: ((result: LocalRecoveryAdmissionResult) => void) | null = null;
+    const attempt: { settle: ((result: LocalRecoveryAdmissionResult) => void) | null } = { settle: null };
     const refreshPaired = vi.fn((_wsId: string, _sessId: string, onResult: (result: LocalRecoveryAdmissionResult) => void) => {
-      onRefreshResult = onResult;
+      attempt.settle = onResult;
       onResult({ kind: "pending" });
       return () => undefined;
     });
@@ -215,12 +215,12 @@ describe("pairedRemoteWatcher", () => {
     expect(refreshPaired).toHaveBeenCalledTimes(1);
 
     // Suppose that attempt times out ("cancelled"); next 30s safety tick retries automatically.
-    onRefreshResult?.({ kind: "cancelled" });
+    attempt.settle?.({ kind: "cancelled" });
     await vi.advanceTimersByTimeAsync(30_000);
     expect(refreshPaired).toHaveBeenCalledTimes(2);
 
     // When the retry resolves ready, the session returns to connected and subsequent ticks stop dialing.
-    onRefreshResult?.({
+    attempt.settle?.({
       kind: "ready",
       session: { ...state.sessions["pane-1"], remoteConnectionState: "connected", remoteGeneration: 3 },
     });

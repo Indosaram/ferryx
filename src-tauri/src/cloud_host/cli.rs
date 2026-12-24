@@ -874,7 +874,8 @@ async fn run(command: CloudCliCommand) -> i32 {
     if let Err(error) = hydrate_vault_secrets().await {
         return fail(EXIT_FAILURE, &error);
     }
-    let registry = match ferryx_foundation::blocking::run_blocking(|| Ok(registry_from_env())).await {
+    let registry = match ferryx_foundation::blocking::run_blocking(|| Ok(registry_from_env())).await
+    {
         Ok(registry) => registry,
         Err(error) => return fail(EXIT_FAILURE, &error.message),
     };
@@ -1352,10 +1353,14 @@ async fn hydrate_vault_secrets() -> Result<(), String> {
 async fn list_providers(json: bool) -> i32 {
     let statuses = match vault_provider_statuses().await {
         Ok(Some(statuses)) => statuses,
-        Ok(None) => match ferryx_foundation::blocking::run_blocking(|| Ok(secrets::provider_statuses())).await {
-            Ok(statuses) => statuses,
-            Err(error) => return fail(EXIT_FAILURE, &error.message),
-        },
+        Ok(None) => {
+            match ferryx_foundation::blocking::run_blocking(|| Ok(secrets::provider_statuses()))
+                .await
+            {
+                Ok(statuses) => statuses,
+                Err(error) => return fail(EXIT_FAILURE, &error.message),
+            }
+        }
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
     if json {

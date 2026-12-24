@@ -102,14 +102,11 @@ use super::prompt_omo::{
 };
 use super::prompt_omp::{detect_omp_prompt_card, remember_omp_prompt, OmpPromptCard};
 use super::prompt_pi::{
-    parse_pi_prompt, parse_pi_prompt_after_moves, pi_answer_error_code, pi_prompt_content_id,
-    pi_prompt_cursor, plan_pi_answer, PI_AGENT,
+    parse_pi_prompt, pi_answer_error_code, pi_prompt_cursor, plan_pi_answer, PI_AGENT,
 };
 use super::types::{
-    reference_draft_key, ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer,
-    ReferencePromptAnswerPayload, ReferencePromptDetector, ReferencePromptKind,
-    ReferencePromptOption, ReferenceScreenSnapshot, ReferenceTargetRef,
-    REFERENCE_OUTCOME_UNKNOWN_CODE,
+    ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer, ReferencePromptDetector,
+    ReferencePromptKind, ReferencePromptOption,
 };
 
 // ---------------------------------------------------------------------------------------------

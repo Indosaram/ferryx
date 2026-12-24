@@ -17,7 +17,10 @@ pub(super) fn reset_pending_bytes(buf: &mut Vec<u8>) {
     }
 }
 
-pub(super) async fn send_bounded_grid_message(outbound_tx: &mpsc::Sender<Message>, message: Message) -> bool {
+pub(super) async fn send_bounded_grid_message(
+    outbound_tx: &mpsc::Sender<Message>,
+    message: Message,
+) -> bool {
     match outbound_tx.try_send(message) {
         Ok(()) => true,
         Err(mpsc::error::TrySendError::Closed(_)) => false,

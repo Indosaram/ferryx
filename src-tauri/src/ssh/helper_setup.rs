@@ -3,11 +3,11 @@
 //! name, and the drain that retires helpers owning no session. Remove this module in the release
 //! after.
 
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::ssh::direct;
 use crate::ssh::helper_runtime::hygiene::drain;
 use crate::ssh::runtime::{self, RemoteEnvironment, RemoteExecutor, RemotePlatform};
 use crate::ssh::SshHost;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 

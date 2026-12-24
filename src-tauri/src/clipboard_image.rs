@@ -432,8 +432,9 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
     #[cfg(target_os = "macos")]
     {
         // Any app window only serves as the main-thread hop; the paste comes from the focused one.
-        let window = crate::window_registry::focused_window(app)
-            .ok_or_else(|| ferryx_foundation::ipc_error::IpcError::internal("No Ferryx window is available"))?;
+        let window = crate::window_registry::focused_window(app).ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::internal("No Ferryx window is available")
+        })?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
         window
             .run_on_main_thread(move || {
@@ -456,7 +457,9 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
         tokio::task::spawn_blocking(read_clipboard_image)
             .await
             .map_err(|error| {
-                ferryx_foundation::ipc_error::IpcError::internal(format!("blocking clipboard read failed: {error}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "blocking clipboard read failed: {error}"
+                ))
             })
     }
 }
@@ -621,8 +624,9 @@ pub async fn write_clipboard_image_png_for_app<R: tauri::Runtime>(
 ) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
     #[cfg(target_os = "macos")]
     {
-        let window = crate::window_registry::focused_window(app)
-            .ok_or_else(|| ferryx_foundation::ipc_error::IpcError::internal("No Ferryx window is available"))?;
+        let window = crate::window_registry::focused_window(app).ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::internal("No Ferryx window is available")
+        })?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
         window
             .run_on_main_thread(move || {
@@ -755,7 +759,10 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 const MAX_PASTE_FILE_NAME_LEN: usize = 128;
 
 fn invalid_arg(msg: impl Into<String>) -> IpcError {
-    IpcError::new(ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument, msg)
+    IpcError::new(
+        ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
+        msg,
+    )
 }
 
 pub fn validate_paste_file_name(file_name: &str) -> Result<(), IpcError> {
@@ -1349,8 +1356,10 @@ where
         None => None,
     };
     let Some(before) = before else {
-        let path =
-            ferryx_foundation::blocking::run_blocking(move || save_paste_file(&file_name, &image.bytes)).await?;
+        let path = ferryx_foundation::blocking::run_blocking(move || {
+            save_paste_file(&file_name, &image.bytes)
+        })
+        .await?;
         // An ssh started while the file was written would receive a path its host cannot read.
         if let Some(id) = session_id {
             if detect(id).await?.is_some() {
@@ -1513,7 +1522,10 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(io.code, ferryx_foundation::ipc_error::IpcErrorCode::IoError));
+        assert!(matches!(
+            io.code,
+            ferryx_foundation::ipc_error::IpcErrorCode::IoError
+        ));
     }
 
     fn bitmap_info_header(width: i32, height: i32, bit_count: u16, compression: u32) -> Vec<u8> {

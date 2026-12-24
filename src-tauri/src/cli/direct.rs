@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::paired_host::direct_connect::{connect_once, diagnose_nat, DirectAttempt};
 use crate::paired_host::direct_metrics::percentiles;
 use crate::paired_host::inventory::{CredentialLease, HostView};
 use crate::paired_host::secure_http::{SecureHttpSession, CLIENT_BUILD, CLIENT_BUILD_HEADER};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 pub const DIRECT_USAGE: &str = "expected `ferryx-cli direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>`";
 

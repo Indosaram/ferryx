@@ -468,9 +468,10 @@ where
     D: FnOnce(Option<u64>, Option<u64>, Option<&str>, u64) -> Option<NoticeKind> + Send + 'static,
 {
     let data_dir = state.data_dir.clone();
-    let lock_guard = ferryx_foundation::blocking::run_blocking(move || Ok(NoticeFileLock::acquire(&data_dir)))
-        .await
-        .map_err(|error| format!("billing notices lock thread panicked: {error}"))??;
+    let lock_guard =
+        ferryx_foundation::blocking::run_blocking(move || Ok(NoticeFileLock::acquire(&data_dir)))
+            .await
+            .map_err(|error| format!("billing notices lock thread panicked: {error}"))??;
 
     let state_for_read = Arc::clone(state);
     let owner_key_for_read = owner_key.to_string();

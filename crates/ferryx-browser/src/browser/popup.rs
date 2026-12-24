@@ -145,7 +145,7 @@ pub fn forget_opener(opener_browser_id: &str) {
 }
 
 /// Drops every link and pending close. Tests only: the registry is process-wide.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn clear_all() {
     links().lock().clear();
     pending_closes().lock().clear();

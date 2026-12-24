@@ -67,9 +67,7 @@ mod pane_liveness_adopted_ownership_tests;
 #[cfg(unix)]
 pub use ferryx_foundation::runtime_paths::clear_cloexec;
 #[cfg(feature = "local-split-qa")]
-pub(crate) use ferryx_foundation::runtime_paths::{
-    active_transport_qa_profile, transport_qa_isolated_profile,
-};
+pub(crate) use ferryx_foundation::runtime_paths::active_transport_qa_profile;
 pub use ferryx_foundation::runtime_paths::{
     agent_state_socket_path, get_agent_state_socket_path, get_default_session_path,
     get_file_mtime_ms, get_legacy_runtime_dir, get_legacy_socket_path, get_lock_path,
@@ -81,42 +79,42 @@ pub(crate) use ferryx_foundation::runtime_paths::{
     session_dir_override, QA_GATEWAY_PORT_ENV,
 };
 
+mod agent_ingress;
+mod background_tasks;
+mod binary_upgrade;
 mod capabilities;
-mod transferred_ownership;
+mod client_connections;
+mod construction;
+mod foreground_observer;
+mod handover_authority;
+mod paired_sessions;
 mod panel_events;
 mod remote_gateway;
-mod client_connections;
 mod request_dispatch;
-mod transport_endpoints;
-mod agent_ingress;
-mod foreground_observer;
-mod ssh_store;
-mod construction;
-mod background_tasks;
 mod serve_loop;
-mod handover_authority;
-mod binary_upgrade;
-mod paired_sessions;
-mod subscription_streams;
+mod ssh_store;
 mod stream_pump;
+mod subscription_streams;
+mod transferred_ownership;
+mod transport_endpoints;
 
-pub use super::runtime_fs::*;
 pub(crate) use super::instance_lock::*;
+pub use super::runtime_fs::*;
+pub use agent_ingress::*;
+use background_tasks::*;
+pub use binary_upgrade::*;
 pub(crate) use capabilities::*;
-use transferred_ownership::*;
+use client_connections::*;
+use foreground_observer::*;
+pub(crate) use handover_authority::*;
+use paired_sessions::*;
 pub(crate) use panel_events::*;
 pub(crate) use remote_gateway::*;
-use client_connections::*;
 use request_dispatch::*;
-pub(crate) use transport_endpoints::*;
-pub use agent_ingress::*;
-use foreground_observer::*;
 pub use ssh_store::*;
-use background_tasks::*;
-pub(crate) use handover_authority::*;
-pub use binary_upgrade::*;
-use paired_sessions::*;
 pub(crate) use stream_pump::*;
+use transferred_ownership::*;
+pub(crate) use transport_endpoints::*;
 
 #[cfg(test)]
 #[test]

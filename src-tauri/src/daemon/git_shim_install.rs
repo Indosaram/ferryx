@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use ferryx_foundation::ipc_error::IpcError;
 use crate::ssh::helper_runtime::git_shim_stage;
 use crate::terminal::spawn_env::{compose_pane_env, PaneEnvInputs};
+use ferryx_foundation::ipc_error::IpcError;
 
 /// Upper bound for the login-shell PATH self-check.
 pub const PATH_CHECK_TIMEOUT: Duration = Duration::from_secs(3);

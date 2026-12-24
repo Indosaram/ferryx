@@ -603,7 +603,9 @@ impl DaemonServer {
     }
 
     /// Rejects states the UI cannot render and drops a provider session the agent cannot resume.
-    pub(super) fn admit_agent_state_report(report: AgentStateReport) -> Option<AgentStateIngressReport> {
+    pub(super) fn admit_agent_state_report(
+        report: AgentStateReport,
+    ) -> Option<AgentStateIngressReport> {
         ferryx_core::protocol_kernels::AgentStateWord::admit(&report.state)?;
         let provider_session = report.provider_session.filter(|provider| {
             report.agent.as_deref().is_some_and(|agent| {

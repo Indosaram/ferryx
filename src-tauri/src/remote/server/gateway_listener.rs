@@ -16,7 +16,6 @@ pub fn is_insecure_direct_allowed() -> bool {
         || crate::remote::security_settings::insecure_direct_env_enabled()
 }
 
-
 /// The origins this host can honestly offer a paired client, derived from what it actually
 /// bound. Only listeners a remote machine could dial appear here: the loopback listener is
 /// always private, so `LoopbackOnly` publishes nothing at all. A gated LAN listener is

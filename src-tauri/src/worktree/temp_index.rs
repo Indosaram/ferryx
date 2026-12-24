@@ -32,7 +32,11 @@ impl TempIndex {
         Ok(Self { path })
     }
 
-    pub(crate) fn run(&self, cwd: &Path, args: &[&str]) -> Result<String, ferryx_foundation::ipc_error::IpcError> {
+    pub(crate) fn run(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+    ) -> Result<String, ferryx_foundation::ipc_error::IpcError> {
         let output = std::process::Command::new("git")
             .arg("-C")
             .arg(cwd)

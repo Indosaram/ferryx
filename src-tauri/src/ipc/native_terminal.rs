@@ -6550,7 +6550,6 @@ mod tests {
         use crate::ipc::qa_barrier::{
             active_channel, deactivate, install, QaBarrierChannel, PRODUCER_ID, WRITE_BARRIER,
         };
-        use serde_json::Value;
 
         const RUN_ID: &str = "qa-run-writer";
         const OPERATION_ID: &str = "qa-op-writer";

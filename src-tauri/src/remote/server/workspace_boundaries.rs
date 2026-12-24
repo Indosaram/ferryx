@@ -77,7 +77,9 @@ pub(super) async fn worktree_mutation_boundary(
         return Ok(crate::remote::workspace_api::ADMISSION
             .scope(
                 admission,
-                crate::remote::workspace_api::worktrees::mutate_worktree(state, headers, body, delete),
+                crate::remote::workspace_api::worktrees::mutate_worktree(
+                    state, headers, body, delete,
+                ),
             )
             .await);
     }
@@ -90,9 +92,10 @@ pub(super) async fn worktree_mutation_boundary(
         .await
         .map_err(|_| machine_error(StatusCode::GATEWAY_TIMEOUT, "TIMEOUT"))?
         .map_err(IntoResponse::into_response)?;
-        return Ok(
-            crate::remote::workspace_api::worktrees::legacy(state, headers, body, delete, deadline).await,
-        );
+        return Ok(crate::remote::workspace_api::worktrees::legacy(
+            state, headers, body, delete, deadline,
+        )
+        .await);
     }
     let revoked = state
         .auth_manager
@@ -338,8 +341,13 @@ pub(super) async fn worktree_status_boundary(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    crate::remote::workspace_api::worktrees::read(state, headers, uri.query().map(str::to_owned), true)
-        .await
+    crate::remote::workspace_api::worktrees::read(
+        state,
+        headers,
+        uri.query().map(str::to_owned),
+        true,
+    )
+    .await
 }
 
 pub(super) async fn register_project_boundary(
@@ -458,7 +466,8 @@ pub(super) async fn operation_boundary(
         .map(|p| p.0.clone())
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let admission = crate::remote::workspace_api::admit(state.clone(), headers.clone(), false, &id).await?;
+    let admission =
+        crate::remote::workspace_api::admit(state.clone(), headers.clone(), false, &id).await?;
     let path = path.map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
     Ok(crate::remote::workspace_api::ADMISSION
         .scope(

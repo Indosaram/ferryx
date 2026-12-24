@@ -29,11 +29,8 @@ fn ctx(command: &str) -> BrowserCommandContext {
 #[test]
 fn a_view_device_cannot_make_driver_lease_calls() {
     for command in ["driverClaim", "driverRelease", "driverHeartbeat"] {
-        let refused = admit_paired_browser_command(
-            &device(DevicePermission::View),
-            true,
-            &mut ctx(command),
-        );
+        let refused =
+            admit_paired_browser_command(&device(DevicePermission::View), true, &mut ctx(command));
         assert_eq!(refused.unwrap_err().0, StatusCode::FORBIDDEN, "{command}");
     }
 }
@@ -71,8 +68,7 @@ fn a_busy_or_rate_limited_lease_is_a_typed_retryable_status() {
     let (status, body) = browser_http_error(RemoteBrowserError::RateLimited("slow".into()));
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(body.starts_with("RATE_LIMITED:"), "{body}");
-    let (status, body) =
-        browser_http_error(RemoteBrowserError::StaleIdentity("recreated".into()));
+    let (status, body) = browser_http_error(RemoteBrowserError::StaleIdentity("recreated".into()));
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(body.starts_with("BROWSER_STALE_IDENTITY:"), "{body}");
     let (status, body) =

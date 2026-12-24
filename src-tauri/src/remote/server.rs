@@ -56,63 +56,67 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-mod terminal_frames;
-mod device_pairing;
-mod workspace_state;
+mod agent_account_routes;
 mod agent_history_routes;
-mod workspace_selection;
-mod events_socket;
-mod terminal_socket;
-mod machine_socket;
-mod input_writes;
-mod grid_socket;
-mod static_assets;
-mod push_routes;
-mod machine_http;
-mod capability_routes;
-mod workspace_boundaries;
-mod file_routes;
 mod browser_routes;
+mod capability_routes;
+mod cors_origins;
+mod desktop_reference_chat;
+mod device_pairing;
+mod events_socket;
+mod file_routes;
+mod gateway_listener;
+mod git_routes;
+mod grid_socket;
+mod input_writes;
+mod machine_http;
+mod machine_socket;
+mod push_routes;
 mod reference_chat_context;
 mod reference_chat_routes;
-mod desktop_reference_chat;
-mod cors_origins;
+mod static_assets;
+mod team_routes;
+mod terminal_frames;
+mod terminal_socket;
+mod token_lifetime;
 mod vault_routes;
 mod web_login_service;
-mod team_routes;
-mod git_routes;
-mod agent_account_routes;
-mod token_lifetime;
-mod gateway_listener;
+mod workspace_boundaries;
+mod workspace_selection;
+mod workspace_state;
 
-pub(crate) use terminal_frames::*;
-pub use device_pairing::*;
-pub(crate) use workspace_state::*;
+use agent_account_routes::*;
 pub use agent_history_routes::*;
-pub use workspace_selection::*;
-use events_socket::*;
-pub(super) use terminal_socket::*;
-pub(crate) use machine_socket::*;
-pub(crate) use input_writes::*;
-pub(crate) use grid_socket::*;
-pub(crate) use static_assets::*;
-use push_routes::*;
-pub(crate) use machine_http::*;
-pub(super) use capability_routes::*;
-pub(super) use workspace_boundaries::*;
-use file_routes::*;
 pub use browser_routes::*;
+pub(super) use capability_routes::*;
+pub(crate) use cors_origins::*;
+pub(crate) use desktop_reference_chat::*;
+pub use device_pairing::*;
+use events_socket::*;
+use file_routes::*;
+pub use gateway_listener::*;
+pub(crate) use git_routes::*;
+pub(crate) use grid_socket::*;
+pub(crate) use input_writes::*;
+pub(crate) use machine_http::*;
+pub(crate) use machine_socket::*;
+use push_routes::*;
 pub(crate) use reference_chat_context::*;
 pub(crate) use reference_chat_routes::*;
-pub(crate) use desktop_reference_chat::*;
-pub(crate) use cors_origins::*;
-use vault_routes::*;
-pub(crate) use web_login_service::*;
+pub(crate) use static_assets::*;
 pub(super) use team_routes::*;
-pub(crate) use git_routes::*;
-use agent_account_routes::*;
+pub(crate) use terminal_frames::*;
+pub(super) use terminal_socket::*;
 pub use token_lifetime::*;
-pub use gateway_listener::*;
+use vault_routes::*;
+use web_login_service::{ensure_web_login_service, WEB_LOGIN_SERVICE};
+#[cfg(test)]
+pub(crate) use web_login_service::install_test_web_login_service;
+#[cfg(feature = "desktop")]
+pub(crate) use web_login_service::shared_web_login_service;
+pub(super) use workspace_boundaries::*;
+pub use workspace_selection::*;
+pub(crate) use workspace_state::*;
 
 #[cfg(test)]
 mod attention_inventory_tests;
@@ -123,6 +127,9 @@ mod attention_inventory_tests;
 #[cfg(test)]
 mod same_device_reconnect_tests;
 
+#[cfg(feature = "local-split-qa")]
+#[path = "machine_delivery_observer.rs"]
+pub(crate) mod machine_delivery_observer;
 #[cfg(all(test, unix))]
 #[path = "../../tests/support/machine_input_cancellation.rs"]
 pub(crate) mod machine_input_cancellation_tests;
@@ -134,9 +141,6 @@ pub(crate) mod machine_input_fixture;
 pub(crate) mod machine_input_probe;
 #[cfg(test)]
 pub(crate) mod machine_teardown_probe;
-#[cfg(feature = "local-split-qa")]
-#[path = "machine_delivery_observer.rs"]
-pub(crate) mod machine_delivery_observer;
 
 #[path = "machine_output_writer.rs"]
 mod machine_output_writer;
@@ -506,8 +510,8 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             )),
         )
         // A standby desktop of the same account. End-to-end transport is enforced by the
-        // standby's client (`e2e_only`) and the relay's plaintext allowlist
-        // (`relay_server::E2E_ONLY_ROUTES`); this gateway does not check the transport.
+        // standby's client (`e2e_only`) and by the relay, which refuses every plaintext
+        // `/host/*` request (`E2E_REQUIRED`); this gateway does not check the transport.
         .route(
             "/api/v1/supervisor/peer/read",
             post(supervisor_api::peer::http_peer_read).layer(axum::extract::DefaultBodyLimit::max(
@@ -530,9 +534,9 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 ),
             ),
         )
-        // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are
-        // end-to-end only (`relay_server::E2E_ONLY_ROUTES`); the device routes below them are the
-        // phone's and CarPlay's.
+        // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are another
+        // machine's (the relay carries them only end to end); the device routes below them are
+        // the phone's and CarPlay's.
         .route(
             "/api/v1/supervisor/peer/chat",
             post(supervisor_chat_peer_api::http_peer_chat).layer(
@@ -812,9 +816,8 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(super::tcp_forward::ws_tcp_forward_handler),
         )
         .route("/api/v1/tunnel/ssh", get(super::ssh_server::ws_ssh_handler))
-        // Team-machine routes. Each is listed in `relay_server::E2E_ONLY_ROUTES`, so the relay's
-        // plaintext proxy never forwards it and it is reachable only inside a paired E2E channel
-        // or on this host's own listeners.
+        // Team-machine routes. The relay has no plaintext proxy, so they are reachable only
+        // inside a paired E2E channel or on this host's own listeners.
         .route(
             "/api/v1/agent-control/team/{opName}",
             post(agent_control_service::http_team)

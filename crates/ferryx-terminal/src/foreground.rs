@@ -2969,9 +2969,10 @@ mod tests {
             .write_input(format!("/bin/sh '{}'\n", script.display()).as_bytes())
             .unwrap();
         output_until(&mut agent_output, "AGENT_READY>").await;
-        let snapshot = ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
-            .await
-            .unwrap();
+        let snapshot =
+            ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
+                .await
+                .unwrap();
         let classify = |session: &Arc<crate::PtySession>| {
             inspect_with_snapshot(session, &snapshot).unwrap()
         };
@@ -3033,9 +3034,11 @@ mod tests {
         // which listing is used.
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let snapshot = ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
-                    .await
-                    .unwrap();
+                let snapshot = ferryx_foundation::blocking::run_blocking(|| {
+                    Ok(capture_process_snapshot().unwrap())
+                })
+                .await
+                .unwrap();
                 let execed = snapshot
                     .processes
                     .iter()
@@ -3060,9 +3063,9 @@ mod tests {
         assert_eq!(leader.command(), "sleep 30");
         let observed = {
             let session = Arc::clone(&session);
-            ferryx_foundation::blocking::run_blocking(
-                move || Ok(inspect_with_snapshot(&session, &snapshot).unwrap()),
-            )
+            ferryx_foundation::blocking::run_blocking(move || {
+                Ok(inspect_with_snapshot(&session, &snapshot).unwrap())
+            })
             .await
             .unwrap()
         };

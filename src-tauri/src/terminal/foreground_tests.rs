@@ -68,9 +68,10 @@ async fn real_pty_agent_exit_releases_without_further_agent_output() {
     let mut transition = ProcessTransition::default();
     for _ in 0..2 {
         let session = Arc::clone(&session);
-        let observed = ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&session).unwrap()))
-            .await
-            .unwrap();
+        let observed =
+            ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&session).unwrap()))
+                .await
+                .unwrap();
         assert!(
             matches!(observed, Some(Foreground::Agent { .. })),
             "{observed:?}"
@@ -87,9 +88,11 @@ async fn real_pty_agent_exit_releases_without_further_agent_output() {
     session.write_input(b"done\n").unwrap();
     output_until(&mut output, "SHELL_READY>").await;
     let inspect_session = Arc::clone(&session);
-    let observed = ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&inspect_session).unwrap()))
-        .await
-        .unwrap();
+    let observed = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(inspect(&inspect_session).unwrap())
+    })
+    .await
+    .unwrap();
     assert_eq!(observed, Some(Foreground::Shell));
     assert_eq!(
         transition.observe(observed),

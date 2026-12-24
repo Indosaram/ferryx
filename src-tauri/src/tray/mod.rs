@@ -422,8 +422,10 @@ pub async fn cmd_global_hotkey_set<R: Runtime>(
     app: AppHandle<R>,
     accelerator: Option<String>,
 ) -> Result<hotkey::HotkeyRegistrationStatus, IpcError> {
-    ferryx_foundation::blocking::run_blocking(move || Ok(hotkey::apply_summon_hotkey(&app, accelerator.as_deref())))
-        .await
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(hotkey::apply_summon_hotkey(&app, accelerator.as_deref()))
+    })
+    .await
 }
 
 #[cfg(test)]

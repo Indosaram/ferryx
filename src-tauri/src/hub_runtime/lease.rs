@@ -557,7 +557,9 @@ pub(crate) async fn read_hosted_bot() -> HostedBot {
 }
 
 pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -> HostedBot {
-    let read = ferryx_foundation::blocking::run_blocking(move || Ok(read_hosted_bot_in(home.as_deref()))).await;
+    let read =
+        ferryx_foundation::blocking::run_blocking(move || Ok(read_hosted_bot_in(home.as_deref())))
+            .await;
     let hosted = match read {
         Ok(hosted) => hosted,
         Err(error) => {
@@ -1397,11 +1399,12 @@ pub(super) async fn spawn_lease_client(
     carried: Option<crate::daemon::supervisor_lease_client::LiveGrant>,
     supervisor: ferryx_hub::supervisor_home::SupervisorId,
 ) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
-    let enrollment =
-        ferryx_foundation::blocking::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
-            .await
-            .ok()
-            .flatten();
+    let enrollment = ferryx_foundation::blocking::run_blocking(|| {
+        Ok(crate::account::enroll_client::load_enrollment_record())
+    })
+    .await
+    .ok()
+    .flatten();
     let account = enrollment.map(|record| record.account_id);
     let machine_id = lease_machine_id().await;
     // A handover successor renews the lease its predecessor handed over at commit (same

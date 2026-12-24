@@ -110,9 +110,7 @@ fn pane_liveness_adoption_refuses_a_worktree_domain_mismatch() {
             Some(worktree("main")),
             Some("incarnation-a"),
         ),
-        Some(
-            serde_json::to_value(owner_record("ws-declared", Some(worktree("other")))).unwrap(),
-        ),
+        Some(serde_json::to_value(owner_record("ws-declared", Some(worktree("other")))).unwrap()),
     );
     assert!(
         result.is_err(),

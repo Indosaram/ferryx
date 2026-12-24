@@ -555,8 +555,9 @@ impl PairedFleetWatcher {
             };
             let target = path.clone();
             let written = ferryx_foundation::blocking::run_blocking(move || {
-                crate::remote::auth::write_private_json(&target, &persisted)
-                    .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+                crate::remote::auth::write_private_json(&target, &persisted).map_err(|error| {
+                    ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+                })
             });
             if let Err(error) = written.await {
                 tracing::warn!(%error, "the paired fleet was not persisted");

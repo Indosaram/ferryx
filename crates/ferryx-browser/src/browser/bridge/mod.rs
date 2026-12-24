@@ -9,7 +9,6 @@ pub mod menu_table;
 pub mod worlds;
 
 use crate::browser::manager::BrowserManager;
-use crate::browser::security::BrowserError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};

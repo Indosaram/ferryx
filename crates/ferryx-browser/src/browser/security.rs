@@ -70,26 +70,16 @@ impl From<BrowserError> for IpcError {
             BrowserError::InvalidBounds => IpcErrorCode::BrowserBoundsInvalid,
             BrowserError::UnsupportedProfile(_) => IpcErrorCode::InvalidArgument,
             BrowserError::CreateFailed(_) => IpcErrorCode::BrowserCreateFailed,
-            BrowserError::NavigationFailed(_) => {
-                IpcErrorCode::BrowserNavigationFailed
-            }
+            BrowserError::NavigationFailed(_) => IpcErrorCode::BrowserNavigationFailed,
             BrowserError::HistoryFailed(_) => IpcErrorCode::BrowserHistoryFailed,
             BrowserError::FindFailed(_) => IpcErrorCode::BrowserFindFailed,
-            BrowserError::DownloadCancelled => {
-                IpcErrorCode::BrowserDownloadCancelled
-            }
+            BrowserError::DownloadCancelled => IpcErrorCode::BrowserDownloadCancelled,
             BrowserError::DownloadFailed(_) => IpcErrorCode::BrowserDownloadFailed,
-            BrowserError::CookieImport(_) => {
-                IpcErrorCode::BrowserCookieImportFailed
-            }
+            BrowserError::CookieImport(_) => IpcErrorCode::BrowserCookieImportFailed,
             BrowserError::CloseFailed(_) => IpcErrorCode::BrowserCloseFailed,
             BrowserError::AutomationSnapshotStale => IpcErrorCode::BrowserStaleRef,
-            BrowserError::AutomationTargetNotFound(_) => {
-                IpcErrorCode::BrowserInvalidReference
-            }
-            BrowserError::AutomationFailed(_) => {
-                IpcErrorCode::BrowserAutomationFailed
-            }
+            BrowserError::AutomationTargetNotFound(_) => IpcErrorCode::BrowserInvalidReference,
+            BrowserError::AutomationFailed(_) => IpcErrorCode::BrowserAutomationFailed,
             BrowserError::CliUnavailable(_) => IpcErrorCode::BrowserCliUnavailable,
             // The dialog's type and text, so the caller can answer it or set a policy.
             BrowserError::DialogBlocking {

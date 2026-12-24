@@ -297,7 +297,10 @@ pub(super) async fn http_download_attachment(
     let resolved = match ferryx_foundation::blocking::run_blocking(move || {
         let file = crate::daemon::mail_service::cached_attachment(&token)?;
         let meta = std::fs::metadata(&file).map_err(|error| {
-            ferryx_foundation::ipc_error::IpcError::new(ferryx_foundation::ipc_error::IpcErrorCode::IoError, error.to_string())
+            ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::IoError,
+                error.to_string(),
+            )
         })?;
         if meta.len() > MAX_DOWNLOAD_ATTACHMENT_BYTES {
             return Err(ferryx_foundation::ipc_error::IpcError::new(
@@ -310,7 +313,10 @@ pub(super) async fn http_download_attachment(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "attachment".into());
         let bytes = std::fs::read(&file).map_err(|error| {
-            ferryx_foundation::ipc_error::IpcError::new(ferryx_foundation::ipc_error::IpcErrorCode::IoError, error.to_string())
+            ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::IoError,
+                error.to_string(),
+            )
         })?;
         Ok((bytes, fallback_name))
     })

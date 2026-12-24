@@ -3,8 +3,9 @@
 use super::*;
 
 /// This process's web login service, set once by [`ensure_web_login_service`].
-pub(super) static WEB_LOGIN_SERVICE: std::sync::OnceLock<Arc<crate::remote::web_login::WebLoginService>> =
-    std::sync::OnceLock::new();
+pub(super) static WEB_LOGIN_SERVICE: std::sync::OnceLock<
+    Arc<crate::remote::web_login::WebLoginService>,
+> = std::sync::OnceLock::new();
 
 /// The web login service whose tickets and cookies this process's gateway honours, once the
 /// gateway has loaded it. A ticket is redeemable only if it was minted here.
@@ -33,7 +34,8 @@ pub(crate) fn install_test_web_login_service(
 /// Loads the web login service once from the signing key in the Ferryx data directory, the same
 /// file the desktop's `Open in browser` reads, so a session cookie signed by either process
 /// verifies at the other. The key file is read on a blocking worker.
-pub(super) async fn ensure_web_login_service() -> Option<Arc<crate::remote::web_login::WebLoginService>> {
+pub(super) async fn ensure_web_login_service(
+) -> Option<Arc<crate::remote::web_login::WebLoginService>> {
     if let Some(service) = WEB_LOGIN_SERVICE.get() {
         return Some(Arc::clone(service));
     }

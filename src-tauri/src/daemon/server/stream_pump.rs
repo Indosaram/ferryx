@@ -20,7 +20,10 @@ pub(super) struct StreamMode {
 
 /// Whether `ranges` cover `[0, len)` end to end, so the segments sliced from them carry every byte
 /// of the flat history they were cut from.
-pub(super) fn ranges_tile(ranges: &[crate::terminal::output_hub::HistoryRange], len: usize) -> bool {
+pub(super) fn ranges_tile(
+    ranges: &[crate::terminal::output_hub::HistoryRange],
+    len: usize,
+) -> bool {
     let mut next = 0;
     for range in ranges {
         if range.start != next || range.end < range.start {
@@ -63,7 +66,9 @@ pub(super) struct ScreenReadings {
 }
 
 impl ScreenReadings {
-    pub(super) fn new(readings: broadcast::Receiver<crate::agent_control::events::AgentObservation>) -> Self {
+    pub(super) fn new(
+        readings: broadcast::Receiver<crate::agent_control::events::AgentObservation>,
+    ) -> Self {
         Self {
             readings,
             last: None,
@@ -161,7 +166,11 @@ impl StreamAttachmentRegistry {
         }
     }
 
-    pub(super) fn track_grid<'a>(&'a self, server: &'a DaemonServer, session_id: &str) -> GridViewerGuard<'a> {
+    pub(super) fn track_grid<'a>(
+        &'a self,
+        server: &'a DaemonServer,
+        session_id: &str,
+    ) -> GridViewerGuard<'a> {
         {
             let mut state = self.0.lock();
             *state.grid_viewers.entry(session_id.to_owned()).or_insert(0) += 1;
@@ -186,7 +195,11 @@ impl StreamAttachmentRegistry {
         self.0.lock().desktop_hidden.remove(session_id);
     }
 
-    pub(super) fn has_active_viewer(&self, session_id: &str, active_selection: Option<&str>) -> bool {
+    pub(super) fn has_active_viewer(
+        &self,
+        session_id: &str,
+        active_selection: Option<&str>,
+    ) -> bool {
         if active_selection == Some(session_id) {
             return true;
         }
@@ -202,7 +215,10 @@ impl StreamAttachmentRegistry {
         }
     }
 
-    pub(super) fn counts(&self, session_id: &str) -> crate::daemon::protocol::StreamAttachmentCounts {
+    pub(super) fn counts(
+        &self,
+        session_id: &str,
+    ) -> crate::daemon::protocol::StreamAttachmentCounts {
         self.0
             .lock()
             .counts
@@ -289,7 +305,12 @@ impl StreamStatusSource {
 
     /// Encodes the current status into `buf`. False ends the stream; true with an empty `buf`
     /// means the status matches the last frame written (output cursor aside) and nothing is sent.
-    pub(super) fn write_current_frame(&mut self, session_id: &str, binary: bool, buf: &mut Vec<u8>) -> bool {
+    pub(super) fn write_current_frame(
+        &mut self,
+        session_id: &str,
+        binary: bool,
+        buf: &mut Vec<u8>,
+    ) -> bool {
         buf.clear();
         match self {
             Self::Paired {

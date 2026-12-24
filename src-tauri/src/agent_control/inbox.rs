@@ -5,11 +5,11 @@
 //! No secret plaintext is accepted and no payload-bearing type implements Debug.
 use super::pending_input::same_attempt;
 pub use super::pending_input::RecordClaim as Claim;
-pub use ferryx_agent_control_proto::inbox::SealedSecretEnvelope;
 use crate::remote::companion_state::{
     CompanionState, CompanionStateError, CompanionStateStore, InboxRecord,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use ferryx_agent_control_proto::inbox::SealedSecretEnvelope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};

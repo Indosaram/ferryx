@@ -15684,7 +15684,6 @@ mod liveness_tests {
             active_channel, deactivate, install, QaBarrierChannel, PRESENTATION_BARRIER,
             PRODUCER_ID,
         };
-        use serde_json::Value;
 
         const RUN_ID: &str = "qa-run-presentation";
         const OPERATION_ID: &str = "qa-op-presentation";

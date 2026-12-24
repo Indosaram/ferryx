@@ -1467,7 +1467,8 @@ impl DaemonSessionService {
         origin_epoch: u64,
         current_epoch: u64,
         expires_at_unix_ms: u64,
-    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError> {
+    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError>
+    {
         let root = self.split_root();
         let key = Self::split_key(request_id, origin_epoch);
         let now = self.admission_time_unix_ms();
@@ -1484,7 +1485,9 @@ impl DaemonSessionService {
             }
             let mut reserved = false;
             if root.exists() {
-                for scope in fs::read_dir(&root).map_err(ferryx_foundation::ipc_error::IpcError::internal)? {
+                for scope in
+                    fs::read_dir(&root).map_err(ferryx_foundation::ipc_error::IpcError::internal)?
+                {
                     let scope = scope.map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                     if !scope
                         .file_type()
@@ -1495,8 +1498,9 @@ impl DaemonSessionService {
                     }
                     let journal = super::split_journal::SplitJournal::open(&scope.path())
                         .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
-                    if let Some(record) =
-                        journal.load(&key).map_err(ferryx_foundation::ipc_error::IpcError::internal)?
+                    if let Some(record) = journal
+                        .load(&key)
+                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                     {
                         reserved = true;
                         if let Some(outcome) = record.outcome {
@@ -1554,8 +1558,11 @@ impl DaemonSessionService {
                         {
                             return Ok(true);
                         }
-                        for scope in fs::read_dir(root).map_err(ferryx_foundation::ipc_error::IpcError::internal)? {
-                            let scope = scope.map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                        for scope in fs::read_dir(root)
+                            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
+                        {
+                            let scope =
+                                scope.map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                             if !scope
                                 .file_type()
                                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
@@ -1563,10 +1570,12 @@ impl DaemonSessionService {
                             {
                                 continue;
                             }
-                            let journal = super::split_journal::SplitJournal::open(&scope.path())
-                                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
-                            if let Some(mut record) =
-                                journal.load(&key).map_err(ferryx_foundation::ipc_error::IpcError::internal)?
+                            let journal =
+                                super::split_journal::SplitJournal::open(&scope.path())
+                                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                            if let Some(mut record) = journal
+                                .load(&key)
+                                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                             {
                                 record.outcome = Some(outcome.clone());
                                 journal
@@ -1615,7 +1624,8 @@ impl DaemonSessionService {
         options: SpawnOptions,
         envelope: crate::daemon::protocol::LocalSplitEnvelope,
         current_epoch: u64,
-    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError> {
+    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError>
+    {
         let SpawnOptions {
             worktree,
             cwd,
@@ -1644,7 +1654,9 @@ impl DaemonSessionService {
         let _guard = tokio::time::timeout_at(deadline, gate.lock())
             .await
             .map_err(|_| {
-                ferryx_foundation::ipc_error::IpcError::internal("Local split admission budget exhausted")
+                ferryx_foundation::ipc_error::IpcError::internal(
+                    "Local split admission budget exhausted",
+                )
             })?;
         let fingerprint = serde_json::to_string(&(workspace, &worktree, &cwd, cols, rows, &shell))
             .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
@@ -1659,9 +1671,11 @@ impl DaemonSessionService {
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
             {
                 if previous.fingerprint != expected_fingerprint {
-                    return Err(ferryx_foundation::ipc_error::IpcError::spawn_request_conflict(
-                        "Split request identity was reused with different parameters",
-                    ));
+                    return Err(
+                        ferryx_foundation::ipc_error::IpcError::spawn_request_conflict(
+                            "Split request identity was reused with different parameters",
+                        ),
+                    );
                 }
             }
             Ok(())
@@ -1784,9 +1798,9 @@ impl DaemonSessionService {
                 .cancel_split(request_id, current_epoch, current_epoch)
                 .await;
         }
-        entry
-            .outcome
-            .ok_or_else(|| ferryx_foundation::ipc_error::IpcError::internal("Split outcome missing"))
+        entry.outcome.ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::internal("Split outcome missing")
+        })
     }
 
     pub(crate) async fn cancel_split(
@@ -1794,7 +1808,8 @@ impl DaemonSessionService {
         request_id: &str,
         origin_epoch: u64,
         current_epoch: u64,
-    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError> {
+    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError>
+    {
         if origin_epoch != current_epoch {
             let status = self
                 .split_status(request_id, origin_epoch, current_epoch, 0)
@@ -1818,7 +1833,9 @@ impl DaemonSessionService {
                 .tombstone(&key, "")
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             let mut owned = Vec::new();
-            for scope in fs::read_dir(root).map_err(ferryx_foundation::ipc_error::IpcError::internal)? {
+            for scope in
+                fs::read_dir(root).map_err(ferryx_foundation::ipc_error::IpcError::internal)?
+            {
                 let scope = scope.map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                 if !scope
                     .file_type()
@@ -1829,7 +1846,10 @@ impl DaemonSessionService {
                 }
                 let journal = super::split_journal::SplitJournal::open(&scope.path())
                     .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
-                if let Some(record) = journal.load(&key).map_err(ferryx_foundation::ipc_error::IpcError::internal)? {
+                if let Some(record) = journal
+                    .load(&key)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
+                {
                     if let Some(session) = record.session_id {
                         owned.push(session);
                     }
@@ -3609,14 +3629,18 @@ impl DaemonSessionService {
         let _guard = lock.lock().await;
         ferryx_foundation::blocking::run_blocking(move || {
             let _file_lock = RemoteSnapshotFileLock::acquire(&path.with_extension("lock"))
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
+                .map_err(|error| {
+                    ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+                })?;
             let mut persisted = load_session_from_path(&path)?.unwrap_or_default();
             let value = persisted
                 .extra
                 .remove("remoteSessions")
                 .unwrap_or_else(|| serde_json::json!([]));
-            let mut records: Vec<DurableRemoteSession> = serde_json::from_value(value)
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
+            let mut records: Vec<DurableRemoteSession> =
+                serde_json::from_value(value).map_err(|error| {
+                    ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+                })?;
             if let Some(record) = records.iter_mut().find(|record| {
                 record.descriptor.backend_session_id == descriptor.backend_session_id
             }) {
@@ -3630,8 +3654,9 @@ impl DaemonSessionService {
             }
             persisted.extra.insert(
                 "remoteSessions".into(),
-                serde_json::to_value(records)
-                    .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?,
+                serde_json::to_value(records).map_err(|error| {
+                    ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+                })?,
             );
             save_session_to_path(&path, &persisted)
         })
@@ -3706,14 +3731,16 @@ impl DaemonSessionService {
         let paired_path = path.with_file_name("paired_descriptors.json");
         self.terminal_service.paired().set_store_path(paired_path);
         let read_path = path.clone();
-        let records: Vec<DurableRemoteSession> = ferryx_foundation::blocking::run_blocking(move || {
-            let value = load_session_from_path(&read_path)?
-                .and_then(|mut s| s.extra.remove("remoteSessions"))
-                .unwrap_or_else(|| serde_json::json!([]));
-            serde_json::from_value(value).map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let records: Vec<DurableRemoteSession> =
+            ferryx_foundation::blocking::run_blocking(move || {
+                let value = load_session_from_path(&read_path)?
+                    .and_then(|mut s| s.extra.remove("remoteSessions"))
+                    .unwrap_or_else(|| serde_json::json!([]));
+                serde_json::from_value(value)
+                    .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         for mut record in records {
             if self
                 .terminal_service
@@ -4390,7 +4417,8 @@ impl DaemonSessionService {
         }
         let (panes, pane) = (self.paired_ssh_panes_path(), session_id.to_owned());
         if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
-            super::paired_ssh_panes::remove(&panes, &pane).map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            super::paired_ssh_panes::remove(&panes, &pane)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         {
@@ -4460,7 +4488,8 @@ impl DaemonSessionService {
             // After a restart only the durable record still ties an SSH pane to its project.
             let panes = self.paired_ssh_panes_path();
             match ferryx_foundation::blocking::run_blocking(move || {
-                super::paired_ssh_panes::load(&panes).map_err(ferryx_foundation::ipc_error::IpcError::internal)
+                super::paired_ssh_panes::load(&panes)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
             {
@@ -4510,10 +4539,12 @@ impl DaemonSessionService {
                 .ok()
                 .is_none_or(|parsed| parsed.to_string() != *id)
             {
-                return Err(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
-                    ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
-                    "sessionId must be a canonical lowercase UUID",
-                )));
+                return Err(SpawnError::Structured(
+                    ferryx_foundation::ipc_error::IpcError::new(
+                        ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
+                        "sessionId must be a canonical lowercase UUID",
+                    ),
+                ));
             }
         }
         REQUESTED_SESSION_ID
@@ -4608,9 +4639,11 @@ impl DaemonSessionService {
                 let path = self.ssh_store_path.clone();
                 let id = workspace_id.to_string();
                 Some(
-                    ferryx_foundation::blocking::run_blocking(move || crate::ssh::projects::resolve(&path, &id))
-                        .await
-                        .map_err(|e| SpawnError::Other(e.to_string()))?,
+                    ferryx_foundation::blocking::run_blocking(move || {
+                        crate::ssh::projects::resolve(&path, &id)
+                    })
+                    .await
+                    .map_err(|e| SpawnError::Other(e.to_string()))?,
                 )
             }
             (true, _) | (false, Some(TerminalStartup::RemoteSsh { .. })) => {
@@ -4753,10 +4786,12 @@ impl DaemonSessionService {
                             || self.owns_machine_session(id)
                             || self.terminal_service.keeper_holds(id)
                         {
-                            return Err(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
-                                ferryx_foundation::ipc_error::IpcErrorCode::SessionIdConflict,
-                                "Requested session ID is already owned",
-                            )));
+                            return Err(SpawnError::Structured(
+                                ferryx_foundation::ipc_error::IpcError::new(
+                                    ferryx_foundation::ipc_error::IpcErrorCode::SessionIdConflict,
+                                    "Requested session ID is already owned",
+                                ),
+                            ));
                         }
                     }
                     if let Some(claim) = &provider_claim {
@@ -5851,7 +5886,8 @@ impl DaemonSessionService {
         }
         let panes = self.paired_ssh_panes_path();
         let recorded = ferryx_foundation::blocking::run_blocking(move || {
-            super::paired_ssh_panes::load(&panes).map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            super::paired_ssh_panes::load(&panes)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .is_ok_and(|panes| panes.contains_key(session_id));
@@ -6715,10 +6751,12 @@ mod tests {
             wire(SpawnError::Other("REQUEST_CONFLICT".into())).wire,
             "REQUEST_CONFLICT"
         );
-        let retiring = wire(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
-            ferryx_foundation::ipc_error::IpcErrorCode::DaemonRetiring,
-            "retiring",
-        )));
+        let retiring = wire(SpawnError::Structured(
+            ferryx_foundation::ipc_error::IpcError::new(
+                ferryx_foundation::ipc_error::IpcErrorCode::DaemonRetiring,
+                "retiring",
+            ),
+        ));
         assert_eq!(retiring.wire, "DAEMON_RETIRING");
         assert_eq!(
             wire(SpawnError::Other("TIMEOUT".into())).code,
