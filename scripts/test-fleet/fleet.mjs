@@ -2,7 +2,7 @@
 // Runs the whole merge gate for a pushed revision on GitHub-hosted runners, our own build hosts and
 // disposable sandboxes at once, and gives one verdict.
 //   bun scripts/test-fleet/fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...]
-//       [--gha 4] [--hosts 1] [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0]
+//       [--gha 8] [--hosts 1] [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0]
 //       [--shards 24] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
 //   bun scripts/test-fleet/fleet.mjs verdict RUN_DIR      the verdict of a finished run, again
 // Every job lives in one table (jobs.json in the run directory). A machine claims jobs when it is
@@ -400,7 +400,7 @@ async function main() {
     if (!res.ok) throw new Error(`R2 get ${args[0]} -> ${res.status}`);
     return Bun.write(args[1], res);
   }
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 4, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
