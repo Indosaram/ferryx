@@ -4,7 +4,6 @@ pub use ferryx_daemon_protocol::RemotePid;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashMap;
-use base64::prelude::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
