@@ -1156,11 +1156,15 @@ pub(super) async fn handle_machine_terminal_socket(
                                         && rows <= REMOTE_GRID_MAX_ROWS)) =>
                             {
                                 *requested_size.lock() = Some((cols, rows));
-                                let _ = services.sessions.claim_remote_size(
+                                // A viewer that is not driving keeps the driver's size instead
+                                // of flipping the PTY (and the other screen) to its own.
+                                if !services.sessions.remote_drives_size(
                                     &target.session_id,
                                     &device.id,
                                     generation,
-                                );
+                                ) {
+                                    return Ok(());
+                                }
                                 resized.store(true, std::sync::atomic::Ordering::Release);
                                 services
                                     .sessions
