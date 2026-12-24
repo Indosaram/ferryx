@@ -292,7 +292,11 @@ fn isolate(command: &mut Command, home: &Path) {
         .env("SHELL", "/bin/sh")
         .env("FERRYX_DATA_DIR", home.join("data"))
         .env("FERRYX_RUNTIME_DIR", home.join("run"))
-        .env("FERRYX_ALLOW_INSECURE_RELAY", "1");
+        .env("FERRYX_ALLOW_INSECURE_RELAY", "1")
+        // glibc then returns freed memory at once, so a process's size follows what it holds.
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("MALLOC_MMAP_THRESHOLD_", "65536")
+        .env("MALLOC_TRIM_THRESHOLD_", "65536");
     for name in [
         "FERRYX_MACHINE_TOKEN",
         "FERRYX_RELAY_URL",
@@ -1070,8 +1074,8 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
     }
     let pid = rig.host_daemon.id().expect("the host daemon is running");
     let start_kib = resident_kib(pid).await;
-    // The first round also grows what the host and its allocator keep for good, so memory a
-    // stream leaves behind shows as growth over the second.
+    // The first round also loads code and caches the host keeps for good, so memory a stream
+    // leaves behind shows as growth over the second.
     let warm_kib = check_expiry(current, pid, &paired, daemons).await;
     let mut daemons = Vec::new();
     for device in 0..DEVICES {
