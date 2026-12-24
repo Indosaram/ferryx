@@ -2,6 +2,8 @@
 use super::output_hub::TerminalOutputHub;
 use crate::scoped_contracts::TargetRef;
 use crate::ssh::{bridge::*};
+#[cfg(test)]
+use crate::ssh::{helper_setup::HelperLocation, runtime::RemoteEnvironment, SshHost};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{

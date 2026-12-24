@@ -105,7 +105,7 @@ impl DatagramMux {
     }
 
     /// Never blocks: a full channel drops this datagram, a closed one is unregistered.
-    pub(crate) fn dispatch(&self, channel_id: u64, payload: Bytes) {
+    pub fn dispatch(&self, channel_id: u64, payload: Bytes) {
         let mut channels = self.channels.lock();
         let Some(sender) = channels.get(&channel_id) else {
             return;
