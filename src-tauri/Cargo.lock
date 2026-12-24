@@ -1977,6 +1977,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd121741cf3eb82c08dd3023eb55bf2665e5f60ec20f89760cf836ae4562e6a0"
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3386,6 +3395,7 @@ dependencies = [
  "cookie",
  "dirs",
  "dispatch2",
+ "dpi",
  "ece",
  "ed25519-dalek 2.2.0",
  "ferryx-attach-core",
@@ -3407,6 +3417,7 @@ dependencies = [
  "ferryx-rd-render",
  "ferryx-remote-chat",
  "ferryx-vault",
+ "ferryx-vt",
  "flate2",
  "futures-util",
  "gdk",
@@ -3646,6 +3657,14 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ferryx-fxsh"
+version = "0.1.0"
+dependencies = [
+ "crc32c",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3905,6 +3924,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferryx-session-core"
+version = "0.1.0"
+dependencies = [
+ "ferryx-fxsh",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "ferryx-vault"
 version = "0.1.0"
 dependencies = [
@@ -3929,6 +3956,15 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "ferryx-vt"
+version = "0.1.0"
+dependencies = [
+ "ferryx-fxsh",
+ "ferryx-session-core",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -14762,6 +14798,12 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yasna"

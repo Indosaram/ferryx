@@ -570,8 +570,7 @@ pub fn build_ghostty_vt(manifest_dir: &Path) -> Result<GhosttyBuildConfig, Strin
     let cargo_target =
         env::var("TARGET").map_err(|e| format!("TARGET environment variable is not set: {e}"))?;
 
-    let config =
-        build_ghostty_vt_with_target_and_env(manifest_dir, &out_dir, &cargo_target, None)?;
+    let config = build_ghostty_vt_with_target_and_env(manifest_dir, &out_dir, &cargo_target, None)?;
 
     // Export link search path and library
     println!(

@@ -24,6 +24,9 @@ fn main() {
         println!("cargo:rustc-link-arg-cdylib={arg}");
     }
     println!("cargo::rustc-check-cfg=cfg(a10_wire_red)");
+    // Without any rerun directive Cargo re-runs this script for every file in the package, which
+    // is what a build with neither `desktop` nor `remote-desktop` would otherwise do.
+    println!("cargo:rerun-if-changed=build.rs");
     remote_desktop_rpath();
     // Windows test binaries do not receive tauri-build's embedded application
     // manifest, so the loader binds comctl32 v5 from System32 and fails to

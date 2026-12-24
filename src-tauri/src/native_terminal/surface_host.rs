@@ -1,9 +1,9 @@
+use dpi::PhysicalSize;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use dpi::PhysicalSize;
 
 use super::composition::{
     CellMetrics, LogicalBounds, PhysicalBounds, PlatformCompositorDescriptor,
@@ -19,8 +19,8 @@ use super::renderer::{NativeTerminalRenderer, RendererConfig, RendererTheme, Sel
 use super::scroll::ScrollbarOverlayState;
 use super::snapshot::{CellSnapshot, CellWide, RenderSnapshot};
 use super::snapshot_slot::SnapshotSlot;
-use super::surface_error::{classify_surface_error, SurfaceFrameAction};
 pub use super::surface_adapter::dispatch_main_thread_receipt;
+use super::surface_error::{classify_surface_error, SurfaceFrameAction};
 use super::surface_shell::{SurfaceApp, SurfaceWindow};
 pub use super::surface_snapshot::snapshot_for_layout;
 use super::terminal::NativeTerminal;
@@ -4556,16 +4556,12 @@ fn emit_native_terminal_event<A: SurfaceApp>(
 ) {
     if let Some(app) = app {
         let result = match &event {
-            NativeTerminalEvent::Title(payload) => app.emit_to_session_owner(
-                &payload.session_id,
-                NATIVE_TERMINAL_TITLE_EVENT,
-                payload,
-            ),
-            NativeTerminalEvent::Bell(payload) => app.emit_to_session_owner(
-                &payload.session_id,
-                NATIVE_TERMINAL_BELL_EVENT,
-                payload,
-            ),
+            NativeTerminalEvent::Title(payload) => {
+                app.emit_to_session_owner(&payload.session_id, NATIVE_TERMINAL_TITLE_EVENT, payload)
+            }
+            NativeTerminalEvent::Bell(payload) => {
+                app.emit_to_session_owner(&payload.session_id, NATIVE_TERMINAL_BELL_EVENT, payload)
+            }
             NativeTerminalEvent::AgentState(payload) => app.emit_to_session_owner(
                 &payload.session_id,
                 NATIVE_TERMINAL_AGENT_STATE_EVENT,
@@ -4588,11 +4584,7 @@ fn emit_native_terminal_event<A: SurfaceApp>(
 }
 
 impl NativeTerminalSurfaceHostState {
-    pub fn reset_agent_state<A: SurfaceApp>(
-        &self,
-        session_id: &str,
-        app: Option<&A>,
-    ) {
+    pub fn reset_agent_state<A: SurfaceApp>(&self, session_id: &str, app: Option<&A>) {
         let changed = {
             if let Some(handle) = self.session(session_id) {
                 let mut sess = handle.lock();
@@ -4855,11 +4847,7 @@ impl NativeTerminalSurfaceHostState {
         Ok(hosts)
     }
 
-    pub fn emit_scrollbar_if_changed<A: SurfaceApp>(
-        &self,
-        app: Option<&A>,
-        session_id: &str,
-    ) {
+    pub fn emit_scrollbar_if_changed<A: SurfaceApp>(&self, app: Option<&A>, session_id: &str) {
         let event = {
             let Some(handle) = self.session(session_id) else {
                 return;
@@ -7019,10 +7007,7 @@ impl NativeTerminalSurfaceHostState {
         window: &W,
         session_id: &str,
         bounds: Option<LogicalBounds>,
-        create_host: impl FnOnce(
-            &W,
-            f64,
-        ) -> Result<NativeTerminalSurfaceHost, NativeTerminalError>,
+        create_host: impl FnOnce(&W, f64) -> Result<NativeTerminalSurfaceHost, NativeTerminalError>,
     ) -> Result<Option<Option<crate::daemon::protocol::PaneAttachTuple>>, NativeTerminalError> {
         validate_session_id(session_id)?;
         if !self.session_is_shareable(session_id) {
@@ -9414,27 +9399,28 @@ mod tests {
 
         let (_stale_tx, stale_messages) = tokio::sync::mpsc::channel(1);
         let stale_stream = tokio::spawn(std::future::pending());
-        let result = state.attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::Wry>>(
-            session_id,
-            DaemonAttachment {
-                session_id: session_id.to_string(),
-                epoch: 1,
-                start_sequence: Some(5),
-                end_sequence: Some(6),
-                gap: None,
-                history: bytes::Bytes::from_static(b"stale-token-line\r\n"),
-                history_segments: Vec::new(),
-                pty_cols: None,
-                pty_rows: None,
-                remote_generation: None,
-                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
-                messages: stale_messages,
-                stream_task: stale_stream,
-            },
-            None,
-            None,
-            Some(stale_token),
-        );
+        let result = state
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::Wry>>(
+                session_id,
+                DaemonAttachment {
+                    session_id: session_id.to_string(),
+                    epoch: 1,
+                    start_sequence: Some(5),
+                    end_sequence: Some(6),
+                    gap: None,
+                    history: bytes::Bytes::from_static(b"stale-token-line\r\n"),
+                    history_segments: Vec::new(),
+                    pty_cols: None,
+                    pty_rows: None,
+                    remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                    messages: stale_messages,
+                    stream_task: stale_stream,
+                },
+                None,
+                None,
+                Some(stale_token),
+            );
 
         assert!(
             matches!(result, Err(NativeTerminalError::SessionDetached(_))),
@@ -9461,27 +9447,28 @@ mod tests {
             .expect("session still exists");
         state.close_session(session_id);
         let (_orphan_tx, orphan_messages) = tokio::sync::mpsc::channel(1);
-        let orphan_result = state.attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::Wry>>(
-            session_id,
-            DaemonAttachment {
-                session_id: session_id.to_string(),
-                epoch: 1,
-                start_sequence: Some(5),
-                end_sequence: Some(6),
-                gap: None,
-                history: bytes::Bytes::from_static(b"orphan-line\r\n"),
-                history_segments: Vec::new(),
-                pty_cols: None,
-                pty_rows: None,
-                remote_generation: None,
-                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
-                messages: orphan_messages,
-                stream_task: tokio::spawn(std::future::pending()),
-            },
-            None,
-            None,
-            Some(orphan_token),
-        );
+        let orphan_result = state
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::Wry>>(
+                session_id,
+                DaemonAttachment {
+                    session_id: session_id.to_string(),
+                    epoch: 1,
+                    start_sequence: Some(5),
+                    end_sequence: Some(6),
+                    gap: None,
+                    history: bytes::Bytes::from_static(b"orphan-line\r\n"),
+                    history_segments: Vec::new(),
+                    pty_cols: None,
+                    pty_rows: None,
+                    remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                    messages: orphan_messages,
+                    stream_task: tokio::spawn(std::future::pending()),
+                },
+                None,
+                None,
+                Some(orphan_token),
+            );
         assert!(
             matches!(orphan_result, Err(NativeTerminalError::SessionDetached(_))),
             "a token attach against a closed session must be refused, not resurrect it"
@@ -12109,7 +12096,11 @@ mod tests {
 
         // Window restart: no resident grid, history replayed into a new one.
         state
-            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>("cold", redraw_test_attachment("cold", 1), None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
+                "cold",
+                redraw_test_attachment("cold", 1),
+                None,
+            )
             .expect("cold attach");
         assert_eq!(*redraws.lock(), vec![("cold".to_string(), 80, 24)]);
 
@@ -12117,7 +12108,11 @@ mod tests {
         redraws.lock().clear();
         state.detach_session("cold");
         state
-            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>("cold", redraw_test_attachment("cold", 2), None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
+                "cold",
+                redraw_test_attachment("cold", 2),
+                None,
+            )
             .expect("rebuild attach");
         assert_eq!(*redraws.lock(), vec![("cold".to_string(), 80, 24)]);
         state.teardown();
@@ -12298,7 +12293,9 @@ mod tests {
             };
 
             state
-                .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
+                .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
+                    session_id, attachment, None,
+                )
                 .expect("attach replayed daemon history");
         }
 
