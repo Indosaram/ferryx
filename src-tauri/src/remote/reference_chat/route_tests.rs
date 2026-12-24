@@ -2464,11 +2464,7 @@ async fn the_relay_refuses_plaintext_reference_chat_routes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            crate::remote::relay_server::relay_router(state),
-        )
-        .await;
+        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
     });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let session = "11111111-1111-1111-1111-111111111111";

@@ -316,15 +316,15 @@ impl From<crate::daemon::resource_usage::KillProcessError> for IpcError {
         let message = error.to_string();
         match error {
             KillProcessError::InvalidPid { pid } => {
-                Self::new(IpcErrorCode::InvalidArgument, message).with_details(json!({ "pid": pid }))
+                Self::new(IpcErrorCode::InvalidArgument, message)
+                    .with_details(json!({ "pid": pid }))
             }
             KillProcessError::Protected { pid, reason } => {
                 Self::new(IpcErrorCode::ProcessProtected, message)
                     .with_details(json!({ "pid": pid, "reason": reason }))
             }
-            KillProcessError::NotFound { pid } => {
-                Self::new(IpcErrorCode::ProcessNotFound, message).with_details(json!({ "pid": pid }))
-            }
+            KillProcessError::NotFound { pid } => Self::new(IpcErrorCode::ProcessNotFound, message)
+                .with_details(json!({ "pid": pid })),
             KillProcessError::IdentityMismatch { pid } => {
                 Self::new(IpcErrorCode::ProcessIdentityMismatch, message)
                     .with_details(json!({ "pid": pid }))

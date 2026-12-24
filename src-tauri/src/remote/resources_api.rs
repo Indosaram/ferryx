@@ -63,9 +63,7 @@ struct KillProcessBody {
 }
 
 fn valid_session_id(session_id: &str) -> bool {
-    !session_id.is_empty()
-        && session_id.len() <= 128
-        && !session_id.chars().any(char::is_control)
+    !session_id.is_empty() && session_id.len() <= 128 && !session_id.chars().any(char::is_control)
 }
 
 pub(super) async fn read_processes(

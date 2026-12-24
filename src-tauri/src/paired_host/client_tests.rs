@@ -10,14 +10,7 @@ use serde_json::json;
 fn caps(machine: &str) -> serde_json::Value {
     json!({"apiVersion":1,"machineId":machine,"daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["directoryBrowseV1","machineWorkspaceV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})
 }
-async fn fixture(
-    extra: Router,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    MockE2eRelay,
-) {
+async fn fixture(extra: Router) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     fixture_identity(
         extra,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -27,24 +20,14 @@ async fn fixture(
 async fn fixture_identity(
     extra: Router,
     wrong: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    MockE2eRelay,
-) {
+) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     fixture_identity_capabilities(extra, wrong, Vec::new()).await
 }
 async fn fixture_identity_capabilities(
     extra: Router,
     wrong: std::sync::Arc<std::sync::atomic::AtomicBool>,
     capabilities: Vec<&'static str>,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    MockE2eRelay,
-) {
+) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
@@ -1071,12 +1054,7 @@ async fn response_provenance_is_fenced_over_http() {
 }
 async fn provenance_fixture(
     extra: Router,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    MockE2eRelay,
-) {
+) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
@@ -2106,8 +2084,7 @@ fn http_504_relay_stage_allowlist_and_forgery_rejection() {
         ),
     ] {
         let sanitized = stage_header.and_then(sanitize_relay_stage);
-        let error =
-            map_operation_http_error(status_code, None, sanitized, b"gateway error");
+        let error = map_operation_http_error(status_code, None, sanitized, b"gateway error");
         let machine_err = error.machine_error.expect("machine error present");
         let stage = machine_err
             .details
@@ -2147,24 +2124,16 @@ async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
 
 async fn fixture_direct_race(
     extra: Router,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    MockE2eRelay,
-) {
+) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let gateway = Router::new()
         .route("/api/v1/capabilities", get(|| async { Json(caps("a")) }))
         .merge(extra);
-    let relay = MockE2eRelay::spawn_with_relay_delay(
-        "a",
-        gateway,
-        std::time::Duration::from_millis(25),
-    )
-    .await;
+    let relay =
+        MockE2eRelay::spawn_with_relay_delay("a", gateway, std::time::Duration::from_millis(25))
+            .await;
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
         .pair(PairRequest {

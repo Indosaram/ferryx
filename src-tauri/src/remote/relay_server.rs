@@ -10610,7 +10610,9 @@ pub(crate) mod tests {
 
     async fn allocate(socket: &mut TestSocket) -> IncomingSessionNotice {
         socket
-            .send(TMessage::Text(r#"{"type":"AllocateSession","opaque":true}"#.into()))
+            .send(TMessage::Text(
+                r#"{"type":"AllocateSession","opaque":true}"#.into(),
+            ))
             .await
             .unwrap();
         receive_json(socket).await
@@ -11155,8 +11157,7 @@ pub(crate) mod tests {
         let first = state.inner.control_channels.lock()["browser-machine"].generation;
         assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         // The machine reconnects under a new generation that advertises nothing.
-        let (second, _notices, _grants) =
-            state.register_control_channel("browser-machine".into());
+        let (second, _notices, _grants) = state.register_control_channel("browser-machine".into());
         assert_ne!(second, first);
         assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         server.abort();

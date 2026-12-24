@@ -6,10 +6,7 @@ use crate::paired_host::direct::bridge::bridge_quic_connection_to_tcp;
 use crate::paired_host::direct::quic::LIVENESS_DEADLINE;
 use crate::paired_host::direct_route::{RouteState, GLOBAL_DIRECT_ROUTES};
 use crate::paired_host::service::{PairRequest, PairedHostService, Secret};
-use axum::{
-    routing::get,
-    Json, Router,
-};
+use axum::{routing::get, Json, Router};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -268,10 +265,7 @@ async fn blackholed_direct_route_falls_back_to_relay_within_3s() {
         .await
         .expect("route holder sees the connection end")
         .unwrap();
-    assert_eq!(
-        GLOBAL_DIRECT_ROUTES.state(&host.host_id),
-        RouteState::Relay
-    );
+    assert_eq!(GLOBAL_DIRECT_ROUTES.state(&host.host_id), RouteState::Relay);
     assert_eq!(GLOBAL_DIRECT_ROUTES.origin_for(&host.host_id), None);
 
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
