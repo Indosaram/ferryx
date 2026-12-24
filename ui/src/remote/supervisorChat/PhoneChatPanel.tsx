@@ -5,7 +5,7 @@
 // runtime stamp; the phone screen is only the chat, so there that news is a supervisor message.
 // There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
 import { Brain, Cpu, GitBranch } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
@@ -15,6 +15,7 @@ import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEven
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { MobileSheet } from "../chat/MobileSheet";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
@@ -44,15 +45,23 @@ export type PhoneChatPanelProps = {
   readonly chat: PhoneChatSource;
   /** A chat deep link's thread: opened when set. */
   readonly threadId?: string | null;
+  /** Reports active thread switches so host chrome (e.g. phone top header) can coordinate cleanly. */
+  readonly onThreadChange?: (threadId: string | null) => void;
   readonly variant: "phone" | "wide";
   /** Supervisor events drawn in the conversation (questions, live handling, automatic actions). */
   readonly feed?: readonly ChatFeedEntry[];
   /** Extra composer controls beside Send (the voice button). */
   readonly composerActions?: ReactNode;
+  /** Voice port for Live conversation routed directly through `SupervisorChatClient.sendTurn`. */
+  readonly voicePort?: VoiceCallPort | null;
   /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
   readonly decisionItems?: readonly DecisionShelfItem[];
   /** True when device access is revoked; wipes persisted drafts immediately. */
   readonly revoked?: boolean;
+  /** Whether this chat surface is visible/active for Find hotkey scoping. */
+  readonly active?: boolean;
+  /** Mobile: hide the empty "New chat" workspace header when the host already renders a top header. */
+  readonly hideEmptyThreadHeader?: boolean;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
   readonly nowMs?: number;
@@ -62,6 +71,8 @@ type Sheet = "harnesses" | "memory" | "children";
 
 const SHEET_BUTTON =
   "inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg bg-chat-surface-raised px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
+const WIDE_HEADER_BUTTON =
+  "inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
 
 /** The pill's sentence: where chat runs, or where sends wait while the holder is unreachable. */
 export function chatRouteText(route: PhoneChatRoute): string {
@@ -101,17 +112,29 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
 
 function PhoneChatView({
   threadId,
+  onThreadChange,
   variant,
   feed,
   composerActions,
+  voicePort = null,
   decisionItems,
   revoked = false,
+  active = true,
+  hideEmptyThreadHeader = false,
   fill = false,
   nowMs,
   routing,
 }: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
   const { client } = routing;
+  const wide = variant === "wide";
+  const surfaceVariant = wide ? "desktop" : "mobile";
   const [activeThreadId, setActiveThreadId] = useState<string | null>(threadId ?? null);
+  const onThreadChangeRef = useRef(onThreadChange);
+  onThreadChangeRef.current = onThreadChange;
+  const handleThreadChange = useCallback((nextId: string | null) => {
+    setActiveThreadId(nextId);
+    onThreadChangeRef.current?.(nextId);
+  }, []);
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [stamp, setStamp] = useState<{ stamp: RuntimeStamp; durationMs: number | null } | null>(null);
   const [children, setChildren] = useState<readonly FoldedChildSummary[]>([]);
@@ -119,7 +142,10 @@ function PhoneChatView({
   const [harnesses, setHarnesses] = useState<{ list: readonly HarnessView[]; error: string | null } | null>(null);
 
   useEffect(() => {
-    if (threadId) setActiveThreadId(threadId);
+    if (threadId) {
+      setActiveThreadId(threadId);
+      onThreadChangeRef.current?.(threadId);
+    }
   }, [threadId]);
 
   // The thread's latest stamp and folded children, re-read whenever the thread may have changed.
@@ -173,8 +199,9 @@ function PhoneChatView({
     if (!open) setSheet(null);
   };
   const holderLabel = routing.holder?.label ?? "your supervisor's computer";
+  const buttonClass = wide ? WIDE_HEADER_BUTTON : cn(SHEET_BUTTON, fill && "bg-transparent px-2 text-chat-foreground-secondary");
   const harnessButton = (
-    <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={cn(SHEET_BUTTON, fill && "bg-transparent px-2 text-chat-foreground-secondary")}>
+    <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={buttonClass}>
       <Cpu aria-hidden className="size-4" />
     </button>
   );
@@ -184,17 +211,17 @@ function PhoneChatView({
     ? `I can't reach ${holderLabel} right now. Messages you send wait on ${routing.queueMachine.label}${routing.queued > 0 ? ` (${routing.queued} queued)` : ""} and reach me when it's back.`
     : `I can't reach ${holderLabel} right now. New chats wait until it's back.`;
   const [routeSeen, setRouteSeen] = useState<{ text: string; atMs: number } | null>(() =>
-    fill && !routing.holderReachable ? { text: routeMessage, atMs: nowMs ?? Date.now() } : null,
+    !wide && fill && !routing.holderReachable ? { text: routeMessage, atMs: nowMs ?? Date.now() } : null,
   );
   useEffect(() => {
-    if (!fill || routing.holderReachable) return;
+    if (wide || !fill || routing.holderReachable) return;
     setRouteSeen((current) =>
       current?.text === routeMessage ? current : { text: routeMessage, atMs: nowMs ?? Date.now() },
     );
-  }, [fill, nowMs, routeMessage, routing.holderReachable]);
+  }, [fill, nowMs, routeMessage, routing.holderReachable, wide]);
   const routeNoticeAtMs = routeSeen?.text === routeMessage ? routeSeen.atMs : (nowMs ?? Date.now());
   const routeNotice: ChatFeedEntry | null =
-    fill && !routing.holderReachable
+    !wide && fill && !routing.holderReachable
       ? {
           key: "route",
           atMs: routeNoticeAtMs,
@@ -209,24 +236,26 @@ function PhoneChatView({
         }
       : null;
 
-  const memoryButton = (
-    <button
-      type="button"
-      data-testid="phone-chat-open-memory"
-      aria-label="Memory"
-      onClick={() => setSheet("memory")}
-      className={cn(SHEET_BUTTON, fill && "min-w-11 bg-transparent px-2 text-chat-foreground-secondary")}
-    >
-      <Brain aria-hidden className="size-4" />
-    </button>
-  );
+  // Wide mode uses SupervisorChatSurface's built-in desktop Memory button (`chat-memory-button`).
+  const memoryButton =
+    wide || fill ? null : (
+      <button
+        type="button"
+        data-testid="phone-chat-open-memory"
+        aria-label="Memory"
+        onClick={() => setSheet("memory")}
+        className={SHEET_BUTTON}
+      >
+        <Brain aria-hidden className="size-4" />
+      </button>
+    );
   const childrenButton = activeThreadId && children.length > 0 ? (
     <button
       type="button"
       data-testid="phone-chat-open-children"
       aria-label={`Sub-threads (${children.length})`}
       onClick={() => setSheet("children")}
-      className={cn(SHEET_BUTTON, fill && "min-w-11 bg-transparent px-2 text-chat-foreground-secondary")}
+      className={cn(buttonClass, !wide && fill && "min-w-11")}
     >
       <GitBranch aria-hidden className="size-4" />
       <span className="tabular-nums">{children.length}</span>
@@ -238,21 +267,31 @@ function PhoneChatView({
       aria-label="Supervisor chat"
       data-testid="phone-chat-panel"
       data-variant={variant}
-      className={cn("flex min-w-0 flex-col gap-2", variant === "wide" ? "mt-3" : null, fill && "min-h-0 flex-1 gap-0")}
+      className={cn("flex min-w-0 flex-col gap-2", wide && !fill ? "mt-3" : null, fill && "min-h-0 flex-1 gap-0")}
     >
-      <div className={cn("flex min-w-0 flex-wrap items-center gap-2", fill && "hidden")}>
-        <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">Chat</h2>
-        {fill ? null : harnessButton}
-        {fill ? null : memoryButton}
-        {fill ? null : childrenButton}
-      </div>
       {fill ? null : (
-        <div className="flex min-w-0 flex-wrap items-center gap-2 px-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <h2 className="min-w-0 flex-1 truncate px-1 text-phone-title font-semibold text-chat-foreground">Chat</h2>
+          {harnessButton}
+          {memoryButton}
+          {childrenButton}
+        </div>
+      )}
+      {!fill || wide ? (
+        <div
+          className={cn(
+            "flex min-w-0 flex-wrap items-center gap-2",
+            wide && fill ? "shrink-0 border-b border-chat-border bg-chat-screen px-3 py-1.5" : "px-1",
+          )}
+        >
           <span
             role="status"
             data-testid="phone-chat-route"
             data-reachable={routing.holderReachable ? "true" : "false"}
-            className="inline-flex min-h-7 max-w-full items-center truncate rounded-full bg-chat-surface-raised px-2.5 text-phone-label text-chat-foreground-secondary"
+            className={cn(
+              "inline-flex max-w-full items-center truncate rounded-full bg-chat-surface-raised px-2.5 text-chat-foreground-secondary",
+              wide ? "min-h-6 text-xs" : "min-h-7 text-phone-label",
+            )}
           >
             {routeText}
           </span>
@@ -262,12 +301,12 @@ function PhoneChatView({
             </span>
           ) : null}
         </div>
-      )}
+      ) : null}
       <SupervisorChatSurface
         client={client}
-        variant="mobile"
+        variant={surfaceVariant}
         threadId={activeThreadId ?? undefined}
-        onThreadChange={setActiveThreadId}
+        onThreadChange={handleThreadChange}
         holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
         queueMachineLabel={routing.queueMachine?.label ?? null}
         feed={routeNotice ? [...(feed ?? []), routeNotice] : feed}
@@ -278,10 +317,13 @@ function PhoneChatView({
           </>
         ) : undefined}
         composerActions={composerActions}
+        voicePort={voicePort}
         decisionItems={decisionItems}
         hostId={routing.holder?.machineId ?? "direct"}
         offline={!routing.holderReachable}
         revoked={revoked}
+        active={active}
+        hideEmptyThreadHeader={!wide && hideEmptyThreadHeader}
         nowMs={nowMs}
         className={fill ? "min-h-0 flex-1" : undefined}
       />
@@ -317,16 +359,23 @@ function PhoneChatView({
         </div>
       </MobileSheet>
 
-      <SyncedMemoryDrawer client={client} computer="the computer that answered" open={sheet === "memory"} onOpenChange={closeSheet} threadId={activeThreadId} variant="mobile" />
+      <SyncedMemoryDrawer
+        client={client}
+        computer="the computer that answered"
+        open={sheet === "memory"}
+        onOpenChange={closeSheet}
+        threadId={activeThreadId}
+        variant={surfaceVariant}
+      />
 
       <MobileSheet open={sheet === "children"} onOpenChange={closeSheet} title="Sub-threads" ariaLabel="Sub-threads" testId="phone-chat-children-sheet">
         <FoldedChildrenSection
           items={children}
           defaultOpen
-          variant="mobile"
+          variant={surfaceVariant}
           onOpenChild={(childThreadId) => {
             setSheet(null);
-            setActiveThreadId(childThreadId);
+            handleThreadChange(childThreadId);
           }}
         />
       </MobileSheet>

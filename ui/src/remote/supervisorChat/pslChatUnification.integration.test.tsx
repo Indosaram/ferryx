@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SupervisorChatSurface } from "../../components/supervisorChat/SupervisorChatSurface";
@@ -195,8 +195,10 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("chat-streaming-turn")).toBeInTheDocument();
-      expect(screen.getByTestId("chat-streaming-markdown")).toHaveTextContent("Hello live world!");
+      const streaming = screen.getByTestId("chat-streaming-turn");
+      expect(streaming).toHaveAttribute("data-message-role", "assistant");
+      expect(streaming).toHaveAttribute("data-status", "running");
+      expect(within(streaming).getByTestId("assistant-message-body")).toHaveTextContent("Hello live world!");
     });
 
     // 4. Answer sticky DockedDecisionShelf approval / Goal Contract while scrolled.

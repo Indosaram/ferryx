@@ -24,8 +24,9 @@ import {
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../supervisorChat/SupervisorChatSurface";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
+import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
-import { VoiceConversationButton, type VoiceConversationProps } from "../supervisor/VoiceConversationButton";
+import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
 import { Button } from "../ui/button";
 import { ActionLog, LogLine } from "./ActionLog";
 import { BlockerSummary } from "./BlockerSummary";
@@ -115,7 +116,7 @@ function prefersReducedMotion(): boolean {
  * place, then a 150ms fade and scale out (never a height change). Reduced motion removes it
  * without a transition.
  */
-function ConfirmedDecision({ entry, onDone }: { entry: AnsweredDecision; onDone: () => void }) {
+function ConfirmedDecision({ entry, onDone, inChat = false }: { entry: AnsweredDecision; onDone: () => void; inChat?: boolean }) {
   const [leaving, setLeaving] = useState(false);
   const done = useRef(onDone);
   done.current = onDone;
@@ -136,13 +137,14 @@ function ConfirmedDecision({ entry, onDone }: { entry: AnsweredDecision; onDone:
       role="status"
       data-testid="decision-confirmed"
       className={cn(
-        "flex items-center gap-2.5 rounded-xl border border-border bg-card px-3.5 py-3 transition-[opacity,transform] duration-150 ease-in motion-reduce:transition-none",
+        "flex items-center gap-2.5 rounded-xl border px-3.5 py-3 transition-[opacity,transform] duration-150 ease-in motion-reduce:transition-none",
+        inChat ? "border-chat-border bg-chat-surface-raised" : "border-border bg-card",
         leaving && "scale-[0.97] opacity-0",
       )}
     >
       <StatusGlyph state="done" />
-      <p className={cn("min-w-0 flex-1 truncate text-muted-foreground", PRIMARY)}>
-        <span className="font-medium text-foreground">{`Answered ${entry.sessionTitle}`}</span>
+      <p className={cn("min-w-0 flex-1 truncate", inChat ? "text-chat-foreground-secondary" : "text-muted-foreground", PRIMARY)}>
+        <span className={cn("font-medium", inChat ? "text-chat-foreground" : "text-foreground")}>{`Answered ${entry.sessionTitle}`}</span>
         {entry.label ? ` · ${entry.label}` : ""}
       </p>
     </div>
@@ -180,6 +182,8 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly transcript?: Pick<TranscriptSource, "messages" | "exportFile">;
   /** Free-form voice inside the composer; absent hides the talk button. */
   readonly voiceConversation?: VoiceConversationProps;
+  /** Voice port for Live voice inside supervisor chat (routed directly to `client.sendTurn`). */
+  readonly voicePort?: VoiceCallPort | null;
   readonly connection?: SupervisorConnection;
   readonly trafficLightClearancePx?: number;
   /** Done / Snooze / Undo on waiting sessions and the selected one; omitted, none is offered. */
@@ -207,6 +211,8 @@ export interface DesktopSupervisorWorkspaceProps {
     readonly client: SupervisorChatClient;
     /** Set while the holder is unreachable: new threads are disabled with this reason. */
     readonly holderUnavailableReason?: string | null;
+    /** Host scope for persisted drafts; defaults to the bot's computer or computerLabel. */
+    readonly hostId?: string | null;
   } | null;
 }
 
@@ -247,6 +253,7 @@ export function DesktopSupervisorWorkspace({
   call,
   transcript,
   voiceConversation,
+  voicePort,
   connection,
   trafficLightClearancePx = 0,
   triage,
@@ -530,29 +537,32 @@ export function DesktopSupervisorWorkspace({
       const heldDraft = heldDraftControlsFor(sessionRef, chipsFor(sessionRef));
       return heldDraft ? <HeldDraftIndicator heldDraft={heldDraft} /> : null;
     };
+    const decisionItems: DecisionShelfItem[] = view.decisions.map((decision) => ({
+      id: `decision:${decision.promptId}`,
+      label: decision.sessionTitle
+        ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ""}`
+        : "Needs your answer",
+      tone: decision.blocking ? "danger" : "warning",
+      kind: decision.origin === "inboxAsk" || decision.origin === "inboxSecret" ? "question" : "approval",
+      content: (
+        <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0">
+          <LiveDecision
+            decision={decision}
+            actions={confirmingActions(decision)}
+            showShortcuts
+            renderSecretRequest={secretRequestFor(decision)}
+          />
+        </fieldset>
+      ),
+    }));
     const feed: ChatFeedEntry[] = [
-      ...view.decisions.map((decision) => ({
-        key: "decision:" + decision.promptId,
-        atMs: decision.createdAtMs,
-        open: true,
-        node: (
-          <SupervisorEvent label="needs you" tone="warning" atMs={decision.createdAtMs} disabled={readOnly}>
-            <LiveDecision
-              decision={decision}
-              actions={confirmingActions(decision)}
-              showShortcuts
-              renderSecretRequest={secretRequestFor(decision)}
-            />
-          </SupervisorEvent>
-        ),
-      })),
       ...confirmed.map((entry) => ({
         key: "confirmed:" + entry.promptId,
         atMs: nowMs,
         open: true,
         node: (
           <SupervisorEvent compact disabled={readOnly}>
-            <ConfirmedDecision entry={entry} onDone={() => dismissAnswered(entry.promptId)} />
+            <ConfirmedDecision entry={entry} inChat onDone={() => dismissAnswered(entry.promptId)} />
           </SupervisorEvent>
         ),
       })),
@@ -567,19 +577,19 @@ export function DesktopSupervisorWorkspace({
               <article
                 data-testid="waiting-row"
                 aria-label={row.title + " is waiting"}
-                className="flex flex-col gap-2 rounded-xl border border-border bg-card p-3.5"
+                className="flex flex-col gap-2 rounded-xl border border-chat-border bg-chat-surface-raised p-3.5"
               >
                 <div className="flex items-center gap-1.5">
                   <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} />
-                  <p className={cn("min-w-0 flex-1 truncate font-medium text-foreground", PRIMARY)}>
+                  <p className={cn("min-w-0 flex-1 truncate font-medium text-chat-foreground", PRIMARY)}>
                     {row.title}
-                    {row.hostLabel ? <span className="font-normal text-muted-foreground">{" · " + row.hostLabel}</span> : null}
+                    {row.hostLabel ? <span className="font-normal text-chat-foreground-secondary">{" · " + row.hostLabel}</span> : null}
                   </p>
-                  {row.age ? <span className={cn("shrink-0 tabular-nums text-muted-foreground", SECONDARY)}>{row.age}</span> : null}
+                  {row.age ? <span className={cn("shrink-0 tabular-nums text-chat-foreground-secondary", SECONDARY)}>{row.age}</span> : null}
                 </div>
                 {chipLine(chipsFor(row.sessionRef))}
                 {heldDraftFor(row.sessionRef)}
-                {(row.reason ?? row.why) ? <p className={cn("leading-snug text-foreground", PRIMARY)}>{row.reason ?? row.why}</p> : null}
+                {(row.reason ?? row.why) ? <p className={cn("leading-snug text-chat-foreground", PRIMARY)}>{row.reason ?? row.why}</p> : null}
                 <div className="flex items-center gap-2">
                   <Button
                     type="button"
@@ -611,9 +621,9 @@ export function DesktopSupervisorWorkspace({
           open: true,
           node: (
             <SupervisorEvent label="working on it" atMs={entry.createdAtMs} disabled={readOnly}>
-              <div data-testid="handling-row" className="flex items-center gap-2.5 rounded-xl border border-border bg-card px-3.5 py-2.5">
+              <div data-testid="handling-row" className="flex items-center gap-2.5 rounded-xl border border-chat-border bg-chat-surface-raised px-3.5 py-2.5">
                 <StatusGlyph state="working" />
-                <span className={cn("min-w-0 flex-1 text-foreground", PRIMARY)}>{entry.summary}</span>
+                <span className={cn("min-w-0 flex-1 text-chat-foreground", PRIMARY)}>{entry.summary}</span>
                 {ref ? <StopControl title={session?.title ?? entry.summary} onStop={() => actions.stop(ref)} feedback={feedback} /> : null}
               </div>
             </SupervisorEvent>
@@ -640,11 +650,11 @@ export function DesktopSupervisorWorkspace({
           {lease}
           <FeedbackLine feedback={feedback} />
           {view.paused ? (
-            <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
-              <Pause aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+            <div className="flex items-center gap-3 rounded-xl border border-chat-border bg-chat-surface-raised px-3.5 py-2.5">
+              <Pause aria-hidden className="size-4 shrink-0 text-chat-foreground-secondary" />
               <div className="min-w-0 flex-1">
-                <p className={cn("font-semibold text-foreground", PRIMARY)}>{SUPERVISOR_COPY.paused}</p>
-                <p className={cn("text-muted-foreground", SECONDARY)}>{SUPERVISOR_COPY.pausedDetail}</p>
+                <p className={cn("font-semibold text-chat-foreground", PRIMARY)}>{SUPERVISOR_COPY.paused}</p>
+                <p className={cn("text-chat-foreground-secondary", SECONDARY)}>{SUPERVISOR_COPY.pausedDetail}</p>
               </div>
               <Button type="button" size="sm" disabled={controls.pausing || readOnly} onClick={() => void controls.togglePause()} className="h-7">
                 Resume
@@ -732,6 +742,10 @@ export function DesktopSupervisorWorkspace({
       </>
     );
 
+    const chatHostId =
+      chat.hostId ?? chat.client.computer ?? (computerLabel && computerLabel !== "this computer" ? computerLabel : "local");
+    const chatVoicePort = readOnly ? null : (voicePort ?? voiceConversation?.port ?? null);
+
     return (
       <div
         ref={rootRef}
@@ -749,7 +763,12 @@ export function DesktopSupervisorWorkspace({
             headerActions={headerActions}
             banner={banner}
             feed={feed}
-            composerActions={voiceConversation && !readOnly ? <VoiceConversationButton {...voiceConversation} /> : null}
+            decisionItems={decisionItems}
+            voicePort={chatVoicePort}
+            hostId={chatHostId}
+            offline={readOnly}
+            revoked={false}
+            active={visible}
             readOnly={false}
             holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? CHAT_HOLDER_AWAY : null)}
           />
@@ -760,7 +779,7 @@ export function DesktopSupervisorWorkspace({
               aria-label="Supervisor details"
               className="flex w-[360px] shrink-0 flex-col border-l border-border bg-worktree-sidebar"
             >
-              <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+              <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-4">
                 <h2 className="text-sm font-semibold text-foreground">Details</h2>
                 <button
                   type="button"
