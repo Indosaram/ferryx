@@ -143,6 +143,9 @@ export function inside(path) {
   return !to.startsWith("..") && !isAbsolute(to);
 }
 
+// What `cargo test` would set for a test binary and running it directly does not.
+export const cargoStack = () => ({ RUST_MIN_STACK: Bun.TOML.parse(readFileSync(".cargo/config.toml", "utf8")).env.RUST_MIN_STACK });
+
 async function build(out, bundle) {
   // Library tests spawn both helper programs.
   const src = ["--manifest-path", "src-tauri/Cargo.toml"];
@@ -168,7 +171,7 @@ async function build(out, bundle) {
     libs = libs.map(copy);
   }
   // What a run elsewhere is checked against.
-  const origin = { commit: await head(), listSha: listHash(await listTests(bins.exe)) };
+  const origin = { commit: await head(), listSha: listHash(await listTests(bins.exe)), env: cargoStack() };
   writeFileSync(join(out, "bins.json"), JSON.stringify({ ...bins, ...origin }));
   console.log(`fleet: test binary ${bins.exe}`);
   if (!bundle) return;
@@ -214,7 +217,7 @@ async function integration({ index, of }) {
   // stopped answering, so a small machine builds two things at a time.
   const jobs = totalmem() < 32 * 2 ** 30 ? ["--jobs", "2"] : [];
   const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...runnable.flatMap(t => ["--test", t.name]));
-  const env = { ...process.env, CARGO_MANIFEST_DIR: resolve("src-tauri") };
+  const env = { ...cargoStack(), ...process.env, CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
   const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
@@ -257,7 +260,7 @@ async function run({ from, shards, index, out }) {
   const { exe: bin, cli, keeper, ...built } = JSON.parse(readFileSync(join(from, "bins.json"), "utf8"));
   const commit = await head();
   if (built.commit !== commit) throw new Error(`the binaries were built from ${built.commit ?? "an unrecorded revision"}, not the checked out ${commit}`);
-  const env = { ...process.env, "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
+  const env = { ...built.env, ...process.env, "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
   const all = await listTests(bin);
   const listSha = listHash(all);
   if (built.listSha !== listSha) throw new Error(`the binary lists other tests than at build time: ${listSha}, not ${built.listSha}`);
