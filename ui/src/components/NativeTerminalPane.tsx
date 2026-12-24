@@ -1474,7 +1474,7 @@ export function NativeTerminalPane({
         if (previousOwner.active && previousOwner.targetSessionId === targetSessionId &&
             document.activeElement && document.activeElement !== document.body &&
             document.activeElement !== inputRef.current) return;
-        inputRef.current?.focus();
+        inputRef.current?.focus({ preventScroll: true });
       };
       focusInput();
       const frame = requestAnimationFrame(focusInput);
@@ -1489,7 +1489,7 @@ export function NativeTerminalPane({
         // owned it before the window blurred; focusInput applies the same rule.
         const focused = document.activeElement;
         if (focused && focused !== inputRef.current && isEditableElement(focused)) return;
-        inputRef.current?.focus();
+        inputRef.current?.focus({ preventScroll: true });
         if (targetSessionId && isTauri()) {
           acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
         }
@@ -3739,7 +3739,7 @@ export function NativeTerminalPane({
             }
           }
         } catch (error: unknown) {
-          if (!isSubscribed) return;
+          if (!isSubscribed || recoveryController.signal.aborted) return;
           isAttached = false;
           if (
             !currentOwner ||
@@ -3846,7 +3846,11 @@ export function NativeTerminalPane({
             error: String(error),
             retryCount,
           });
-          reportNativeTerminalIpcFailure("cmd_native_terminal_attach", error);
+          const isCancelledRecovery =
+            error instanceof Error && error.message === "Native recovery cancelled";
+          if (!isCancelledRecovery) {
+            reportNativeTerminalIpcFailure("cmd_native_terminal_attach", error);
+          }
           if (retryCount >= bannerRetryThreshold) {
             setError("Failed to attach native terminal");
           }

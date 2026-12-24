@@ -37,7 +37,7 @@
     --demo-wash: linear-gradient(
       to bottom,
       rgb(var(--page-rgb)) 0%,
-      rgb(var(--page-rgb) / 0.12) 22%,
+      rgb(var(--page-rgb) / 0.12) 12%,
       rgb(var(--page-rgb) / 0.12) 58%,
       rgb(var(--page-rgb)) 96%
     );
@@ -54,7 +54,7 @@
     --secondary: 240 3.7% 15.9%;
     --secondary-foreground: 0 0% 98%;
     --muted: 240 3.7% 15.9%;
-    --muted-foreground: 240 5% 64.9%;
+    --muted-foreground: 240 5% 74%;
     --accent: 240 3.7% 15.9%;
     --accent-foreground: 0 0% 98%;
     --destructive: 0 62.8% 30.6%;

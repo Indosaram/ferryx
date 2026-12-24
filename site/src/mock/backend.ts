@@ -11,15 +11,18 @@ export function on(event: string, handler: Listener) { if (!listeners.has(event)
 export function emitEvent(event: string, payload: unknown) { listeners.get(event)?.forEach((handler) => handler(payload)); }
 
 const worktrees: Worktree[] = [
-  { path: '.', head: 'a1b2c3d', branch: 'main', bare: false, detached: false, locked: null, prunable: null },
-  { path: '../ferryx-feature-live-demo', head: 'd4e5f6a', branch: 'feature/live-demo', bare: false, detached: false, locked: null, prunable: null },
+  { path: '.', head: '6794d53', branch: 'main', bare: false, detached: false, locked: null, prunable: null },
+  { path: '../ferryx-wt-supervisor', head: 'a4e91c2', branch: 'feat/supervisor-fleet', bare: false, detached: false, locked: null, prunable: null },
+  { path: '../ferryx-wt-ime', head: 'f31c08b', branch: 'fix/native-ime-preedit', bare: false, detached: false, locked: null, prunable: null },
+  { path: '../ferryx-wt-relay', head: '8d2b7a1', branch: 'feat/remote-relay-e2e', bare: false, detached: false, locked: null, prunable: null },
 ];
 const sessions = new Map<string, { cwd: string; line: string }>();
 const browsers = new Map<string, BrowserState>();
 let nextId = 1;
 const id = (prefix: string) => `${prefix}-${nextId++}`;
 const argsOf = (args: unknown) => (args && typeof args === 'object' ? args as Record<string, any> : {});
-const prompt = (s: { cwd: string }) => `ferryx on git:${s.cwd === '.' ? 'main' : 'feature/live-demo'} % `;
+const branchOf = (cwd: string) => worktrees.find((w) => w.path === cwd)?.branch ?? 'main';
+const prompt = (s: { cwd: string }) => `ferryx on git:${branchOf(s.cwd)} % `;
 
 // Real PTY output reaches the UI as v1 binary frames on the channel registered by
 // cmd_terminal_output_channel: a 20-byte header, the session id, then the bytes.
@@ -41,8 +44,8 @@ function shell(session: { cwd: string; line: string }, command: string) {
   if (name === 'ls') return 'README.md  package.json  src  ui  site';
   if (name === 'pwd') return `/workspace/ferryx/${session.cwd === '.' ? '' : session.cwd}`;
   if (name === 'git' && rest[0] === 'status') return 'On branch main\nnothing to commit, working tree clean';
-  if (name === 'git' && rest[0] === 'branch') return '* main\n  feature/live-demo';
-  if (name === 'git' && rest[0] === 'log') return 'a1b2c3d (HEAD -> main) Live demo\n98f7e6d Initial commit';
+  if (name === 'git' && rest[0] === 'branch') return '* main\n  feat/supervisor-fleet\n  fix/native-ime-preedit\n  feat/remote-relay-e2e';
+  if (name === 'git' && rest[0] === 'log') return '6794d53 (HEAD -> main) polish(site): enforce 12px dropdown floor\na4e91c2 feat(supervisor): multi-worktree fleet status';
   if (name === 'cargo' && rest[0] === 'test' || name === 'bun' && rest[0] === 'test') return 'running 8 tests\ntest result: ok. 8 passed; 0 failed';
   if (name === 'echo') return arg;
   if (name === 'help') return 'Commands: ls, pwd, git status, git branch, git log --oneline, cargo test, bun test, echo, clear';
@@ -54,9 +57,21 @@ export async function invoke(command: string, rawArgs?: unknown): Promise<unknow
   const a = argsOf(rawArgs); const request = argsOf(a.request);
   switch (command) {
     case 'cmd_project_register': return { workspaceId: request.workspaceId, repoRoot: request.repoPath };
-    case 'cmd_project_refs': return { branches: [{ name: 'main', isCurrent: true }, { name: 'feature/live-demo', isCurrent: false }], tags: [] };
+    case 'cmd_project_refs': return { branches: worktrees.map((w, i) => ({ name: w.branch ?? 'main', isCurrent: i === 0 })), tags: [] };
     case 'cmd_worktree_list': return worktrees;
-    case 'cmd_worktree_status': { const result: DirtyState = { isDirty: false, files: [] }; return result; }
+    case 'cmd_worktree_status': {
+      const target = String(request.worktreePath ?? a.worktreePath ?? '.');
+      if (target === '../ferryx-wt-supervisor') {
+        const result: DirtyState = { isDirty: true, files: [{ path: 'src-tauri/src/supervisor/fleet.rs', status: 'M' }, { path: 'ui/src/components/Sidebar.tsx', status: 'M' }, { path: 'ui/src/lib/supervisorModel.ts', status: 'M' }] };
+        return result;
+      }
+      if (target === '../ferryx-wt-ime') {
+        const result: DirtyState = { isDirty: true, files: [{ path: 'ui/src/components/NativeTerminalPane.tsx', status: 'M' }, { path: 'src-tauri/src/native_terminal/mod.rs', status: 'M' }] };
+        return result;
+      }
+      const result: DirtyState = { isDirty: false, files: [] };
+      return result;
+    }
     case 'cmd_worktree_create': return { ...worktrees[1], path: `../${request.worktree?.slug ?? 'new-worktree'}` };
     case 'cmd_worktree_delete': case 'cmd_worktree_delete_destructive': case 'cmd_worktree_resize': return undefined;
     case 'cmd_worktree_delete_preview': return { branch: request.worktree?.slug ?? 'feature/live-demo', head: 'd4e5f6a', upstream: null, merged: false, ahead: 0, behind: 0 };
@@ -100,7 +115,7 @@ export async function invoke(command: string, rawArgs?: unknown): Promise<unknow
         presented: true,
       };
     case 'cmd_native_terminal_set_focus': case 'cmd_native_terminal_set_bounds': return { cursorCol: 0, cursorRow: 0, cellWidthPx: 8, cellHeightPx: 17 };
-    case 'cmd_native_terminal_detach': case 'cmd_native_terminal_send_input': case 'cmd_native_terminal_scroll': case 'cmd_native_terminal_set_scrollbar_overlay': case 'cmd_native_terminal_set_attention_frame': return undefined;
+    case 'cmd_native_terminal_detach': case 'cmd_native_terminal_send_input': case 'cmd_native_terminal_scroll': case 'cmd_native_terminal_set_preedit': case 'cmd_native_terminal_set_scrollbar_overlay': case 'cmd_native_terminal_set_attention_frame': return undefined;
     case 'cmd_native_terminal_scrollbar': return { total: 0, offset: 0, len: 0 };
     case 'cmd_native_qa_enabled': return false;
     case 'cmd_native_terminal_copy_selection': return null;

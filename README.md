@@ -2,23 +2,19 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-<img src="site/public/ferryx-icon.png" alt="Ferryx" width="120" height="120" />
+<img src="site/public/ferryx-icon.png" alt="Ferryx" width="88" height="88" />
 
 # Ferryx
 
-### A native terminal for coding agents on macOS, Windows and Linux.
+<p><strong>A native terminal for coding agents on macOS, Windows, and Linux.</strong></p>
 
-Claude Code, Codex and any CLI agent keep running when you close the app, remote Linux boxes
-connect without SSH, and every tab shows which agent is waiting on you. Native Rust on Tauri v2
-with a libghostty terminal core; no Electron. The release ships a supervisor that runs agent work
-from Slack or Discord and checks it before reporting.
+Claude Code, Codex, and any CLI agent keep running after you close the app. Connect remote
+Linux machines without SSH and see which tab needs you. Native Rust and libghostty; no Electron.
 
 [**Download**](https://github.com/Indosaram/ferryx/releases/latest) &nbsp;·&nbsp;
 [**Website**](https://ferryx.dev/) &nbsp;·&nbsp;
 [**Docs**](https://ferryx.dev/docs/introduction/) &nbsp;·&nbsp;
 [**Discord**](https://discord.gg/Z2hBkQEHUG)
-
-<br />
 
 <img src="site/public/demo.png" alt="Ferryx running an agent in a split terminal next to an embedded browser tab" width="960" />
 
@@ -33,13 +29,12 @@ from Slack or Discord and checks it before reporting.
 | Platform | Package | Link |
 | :--- | :--- | :--- |
 | **macOS** | Apple Silicon (arm64) DMG, signed and notarized | [`.dmg`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_aarch64.dmg) |
-| **Windows** | Microsoft Store, or the x64 installer | [Store](https://apps.microsoft.com/detail/9NLHQL5JNLM4) · [`.exe`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_x64-setup.exe) |
+| **Windows** | Microsoft Store (signed; or `winget install --source msstore 9NLHQL5JNLM4`), or x64 installer | [Store](https://apps.microsoft.com/detail/9NLHQL5JNLM4) · [`.exe`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_x64-setup.exe) |
 | **Linux** | Portable AppImage (x64) | [`.AppImage`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.AppImage) |
 | **Linux** | Debian / Ubuntu package (x64) | [`.deb`](https://github.com/Indosaram/ferryx/releases/latest/download/Ferryx_amd64.deb) |
-| **Linux server** | Headless daemon and CLI (x64; arm64 [builds from source](CONTRIBUTING.md#build-prerequisites)) | [`install.sh`](https://relay.ferryx.dev/install.sh), see [Connect a remote machine](#connect-a-remote-machine-no-ssh) |
+| **Headless CLI** | Headless daemon and CLI (Linux x64/arm64, macOS, Windows x64; other targets [build from source](CONTRIBUTING.md#build-prerequisites)) | [`install.sh`](https://relay.ferryx.dev/install.sh), see [Connect a remote machine](#connect-a-remote-machine-no-ssh) |
 
-Every link resolves to the latest release. Verify a download against the checksums published
-with it:
+Every link resolves to the latest release. The GitHub `.exe` installer (may trigger SmartScreen), `.AppImage`, and `.deb` are unsigned; verify any download against the release's `SHA256SUMS.txt`:
 
 ```bash
 sha256sum -c SHA256SUMS.txt
@@ -55,52 +50,53 @@ and `ferryx-cli-windows-amd64.exe`, built without remote desktop.
 The installer resolves a current artifact when the release publishes one and otherwise fails
 closed. Other architectures have no prebuilt `ferryx-cli`; the installer exits with code 2 there
 and points to the source build. It checks the downloaded `ferryx-cli` against the release's
-`SHA256SUMS` and refuses a mismatch.
+`SHA256SUMS.txt` and refuses a mismatch.
 
 </details>
 
 ## What you get
 
-- **Agents in parallel.** Run OmO, Claude Code, Codex, Antigravity, OpenCode, pi, omp, GJC, GitHub Copilot CLI, Cursor CLI, Grok, Kimi, Cline, Aider, Crush, Droid or any CLI in split panes, each in its own Git worktree, launched from the tab bar.
+- **Agents in parallel.** Run Claude Code, Codex, OpenCode, OmO, or any CLI agent in split panes, each in its own Git worktree, launched from the tab bar.
 - **Who is waiting on you.** Live per-pane status (working, waiting, idle) drives the tab indicator and desktop notifications.
-- **Sessions that outlive the window.** A headless Rust PTY daemon owns every terminal. Closing the GUI leaves agents running; reopening it reattaches and replays missed output.
-- **Remote machines without SSH.** Pair Linux servers, VPSs and cloud boxes over an outbound-only relay tunnel: no inbound SSH, open ports or public IP.
+- **Sessions that outlive the window.** A headless Rust PTY daemon owns every terminal and snapshots workspace state automatically. Closing the GUI leaves agents running; reopening it reattaches and replays missed output (stopping the daemon or rebooting the host can still end live PTYs). Session survival, memory footprint, throughput, and upgrade behavior are on the [reliability page](https://ferryx.dev/docs/reliability/).
+- **Channel supervisor (Slack & Discord).** The release ships a supervisor that runs agent work from Slack or Discord and checks it before reporting.
+- **Remote machines without SSH.** Pair Linux servers, VPSs, and cloud boxes over an outbound-only relay tunnel: no inbound SSH, open ports, or public IP.
 - **Your phone as a remote.** Sign in on the mobile app to stream a terminal and steer agents.
 - **Native rendering.** libghostty-vt parses output and Ferryx's own wgpu pipeline renders it. Tauri v2 on the platform WebView; no Electron.
 - **Splits that fit the work.** Vertical and horizontal splits, pointer-drag resizing, and tabs you can drag into any pane.
 
-The core runs on macOS, Windows and Linux. Some OS integrations, such as Dock badges and the
+<details>
+<summary>Supported built-in agent profiles (16)</summary>
+
+Aider, Antigravity, Claude Code, Cline, Codex, Crush, Cursor CLI, Droid, GitHub Copilot CLI, GJC, Grok, Kimi, OmO, omp, OpenCode, pi.
+
+</details>
+
+The core runs on macOS, Windows, and Linux. Some OS integrations, such as Dock badges and the
 transparent native-surface window, remain macOS-first, and Windows renders emoji without color.
 The offscreen render benchmark is under [Performance](#performance).
 
-### Sessions that outlive the window
-
-Workspace state snapshots automatically and the GUI can reattach to a running daemon. Closing
-the GUI leaves daemon-owned processes running; stopping the daemon or rebooting the host can
-still end live PTYs. Session survival, memory footprint and throughput measured for each
-release, and which upgrades keep live sessions, are on the
-[reliability page](https://ferryx.dev/docs/reliability/).
-
 ### Connect a remote machine (no SSH)
 
-Ferryx pairs headless Linux servers, VPSs and cloud instances as machines that own projects.
+Ferryx pairs headless Linux servers, VPSs, and cloud instances as machines that own projects.
 The relay tunnel is outbound-only, so machines behind NAT or a firewall connect without a public
 IP. When both machines can reach each other over UDP, a paired session also moves onto a direct,
 end-to-end encrypted QUIC path without dropping the terminal, and falls back to the relay if
 that path breaks. The relay stays the baseline; the direct path is opportunistic.
 
-The headless `ferryx-cli` needs no display server and links no GTK, WebKitGTK or
+The headless `ferryx-cli` needs no display server and links no GTK, WebKitGTK, or
 JavaScriptCore; on Linux it needs only glibc (`libc`, `libm`, `libgcc_s`). Native split panes
 and remote Git worktrees run directly on the machine.
 
 ```bash
-# One-line install on the remote machine (Linux x64, macOS). It then runs `ferryx-cli up`,
+# One-line install on the remote machine (Linux x64/arm64, macOS). It then runs `ferryx-cli up`,
 # which prints an approval link for your account and installs a service that keeps the
-# daemon running. Add `-s -- --no-up` after `sh` to install the binary only.
+# daemon running. Add `-s -- --no-up` after `bash` to install the binary only.
 curl -fsSL https://relay.ferryx.dev/install.sh | bash
 ```
 
-Manual path, after `--no-up` or when no terminal was attached during install:
+<details>
+<summary>Manual remote setup (after <code>--no-up</code> or non-interactive install)</summary>
 
 ```bash
 # 1. Start the headless PTY daemon in a service or its own terminal.
@@ -112,6 +108,8 @@ ferryx-cli --daemon
 ferryx-cli account login --email you@example.com --origin https://your-account-service.example
 # Open the link in the email; the command waits for approval.
 ```
+
+</details>
 
 To run your own relay instead of the default service, follow the
 [self-hosted relay guide](https://ferryx.dev/docs/self-hosted-relay/) for TLS, mail delivery,
@@ -131,7 +129,7 @@ Ferryx is probably not for you yet if you:
 
 - use a single agent vendor. `claude --worktree` or Codex's built-in worktrees already isolate that vendor's sessions, with less to install;
 - need SSO, centrally managed accounts, or a cloud-hosted service. Ferryx does not offer them today;
-- need prebuilt Linux or Windows ARM64 binaries. Those are not supported yet. (Hosts without a GPU adapter fall back to a slower DOM terminal renderer starting with the next release.)
+- need prebuilt Linux or Windows ARM64 desktop binaries. Those are not supported yet (the headless `ferryx-cli` already ships for Linux arm64). Hosts without a GPU adapter fall back to a slower DOM terminal renderer.
 
 ## Performance
 
@@ -157,19 +155,19 @@ bun run bench/terminal/runner.ts
 
 Numbers depend on hardware; run both on your own machine before relying on them.
 
-## Built different
+## Architecture at a glance
 
-An architecture inventory of Ferryx's native Ghostty and Rust components. This is not a
-performance benchmark against Electron-based AI IDEs or terminal emulators.
+An inventory of Ferryx's native Ghostty and Rust components. This is not a performance
+benchmark against Electron-based AI IDEs or terminal emulators.
 
 | Architecture component | Ferryx implementation |
 | :--- | :--- |
 | Terminal parser | libghostty-vt |
 | Desktop rendering | WGPU native child surfaces |
-| PTY lifecycle | Headless Rust daemon with output replay |
+| PTY lifecycle | Headless Rust daemon with ring-buffer output replay |
 | Embedded browser | Native WebView split-tabs |
 | Mobile pairing | Account sign-in gateway with a custom DOM terminal grid |
-| Agent supervision | Manifest-driven status detection and notifications |
+| Agent supervision | Manifest-driven status detection, notifications, and Slack/Discord supervisor |
 
 ## Guides and comparisons
 
@@ -210,9 +208,13 @@ unmeasured performance claims:
 - [Tauri CLI v2](https://v2.tauri.app/start/prerequisites/)
 - On Windows, LLVM (`libclang`, for the FFmpeg bindings; set `LIBCLANG_PATH` if it is not found)
 
-On Linux, install the GTK 3, WebKitGTK 4.1, and other system libraries required by
-[Tauri](https://v2.tauri.app/start/prerequisites/) before compiling the desktop app, plus the
-headers the built-in remote desktop links (Debian/Ubuntu package names):
+The headless CLI and relay build without any desktop system libraries:
+`cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli`.
+
+<details>
+<summary>Linux desktop system libraries (Debian/Ubuntu)</summary>
+
+Before compiling the desktop app on Linux, install the GTK 3, WebKitGTK 4.1, and other system libraries required by [Tauri](https://v2.tauri.app/start/prerequisites/), plus the headers the built-in remote desktop links:
 
 ```bash
 sudo apt-get install clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
@@ -221,10 +223,9 @@ sudo apt-get install clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdb
   libxtst-dev libxi-dev libevdev-dev libudev-dev
 ```
 
-The headless CLI and relay build without any of them:
-`cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --bin ferryx-cli`.
+</details>
 
-### Clone and install
+### Clone, fetch FFmpeg, and run
 
 ```bash
 git clone https://github.com/Indosaram/ferryx.git
@@ -233,11 +234,32 @@ git submodule update --init --recursive
 bun install
 bun install --cwd ui
 bun install --cwd site
+bun scripts/fetch-ffmpeg.mjs   # needed before plain cargo commands in a fresh clone
+cd src-tauri && cargo tauri dev
 ```
 
-### The agent runtime (mhc + bun)
+<details>
+<summary>FFmpeg SDK details &amp; custom builds</summary>
 
-The hub runs its Slack, cron and judge turns through [mhc](https://github.com/Indosaram/mhc),
+Remote desktop is part of every desktop build and links FFmpeg 9. You do not install FFmpeg
+yourself: `bun scripts/fetch-ffmpeg.mjs` downloads the pinned LGPL FFmpeg 9 SDK (headers and
+shared libraries, no GPL, nonfree, or OpenH264 code) for your machine from a prerelease of this
+repository, checks its sha256 and build receipt, and places it in the gitignored
+`src-tauri/resources/ffmpeg/sdk/`.
+
+`.cargo/config.toml` points `FFMPEG_DIR` there, so `cargo build`, `cargo test`, and
+`cargo tauri dev` link it, and dev binaries load it from there at run time. `cargo tauri dev`
+and `cargo tauri build` run the fetch automatically; run it yourself before a plain `cargo`
+command in a fresh clone. Prebuilt SDKs exist for Linux x86_64, macOS (arm64 and x86_64), and
+Windows x64. On other targets, or to use your own FFmpeg 9 build, set `FFMPEG_DIR` to its prefix
+(`include/` and `lib/`); `scripts/build-ffmpeg-lgpl.sh` builds one from the pinned source.
+
+</details>
+
+<details>
+<summary>Agent runtime (mhc + bun) &amp; offline/Windows bundling</summary>
+
+The hub runs its Slack, cron, and judge turns through [mhc](https://github.com/Indosaram/mhc),
 and mhc's eval and bash tools need [bun](https://github.com/oven-sh/bun). The versions and their
 sha256 values are pinned in `src-tauri/resources/mhc/pin.json`. macOS and Linux packages do not
 ship them: `ferryx hub setup` downloads and verifies the pinned releases and installs them under
@@ -245,7 +267,7 @@ ship them: `ferryx hub setup` downloads and verifies the pinned releases and ins
 app from downloading executables.
 
 To bundle them (Windows releases, offline packages), one command downloads both from their public
-GitHub releases. It verifies the mhc minisign signature and the sha256 of both files, then places
+GitHub releases, verifies the mhc minisign signature and the sha256 of both files, and places
 them in the gitignored `src-tauri/resources/mhc/payload/<target triple>/`:
 
 ```bash
@@ -263,43 +285,15 @@ pinned minisign key (`--check` reports whether the pin is behind). A release `pr
 commit whose pin is behind the latest mhc release; see the
 [local release runbook](docs/releases/LOCAL_RELEASE_RUNBOOK.md).
 
-### Fetch FFmpeg (remote desktop)
-
-Remote desktop is part of every desktop build and links FFmpeg 9. You do not install FFmpeg
-yourself: one command downloads the pinned LGPL FFmpeg 9 SDK (headers and shared libraries, no
-GPL, nonfree or OpenH264 code) for your machine from a prerelease of this repository, checks its
-sha256 and build receipt, and places it in the gitignored `src-tauri/resources/ffmpeg/sdk/`:
-
-```bash
-bun scripts/fetch-ffmpeg.mjs
-```
-
-`.cargo/config.toml` points `FFMPEG_DIR` there, so `cargo build`, `cargo test` and
-`cargo tauri dev` link it, and dev binaries load it from there at run time. `cargo tauri dev`
-and `cargo tauri build` run the fetch automatically; run it yourself before a plain `cargo`
-command in a fresh clone. Prebuilt SDKs exist for Linux x86_64, macOS (arm64 and x86_64) and
-Windows x64. On other targets, or to use your own FFmpeg 9 build, set `FFMPEG_DIR` to its prefix
-(`include/` and `lib/`); `scripts/build-ffmpeg-lgpl.sh` builds one from the pinned source.
-
-### Run the desktop app
-
-The Tauri shell starts the UI dev server defined in `src-tauri/tauri.conf.json`:
-
-```bash
-cd src-tauri && cargo tauri dev
-```
+</details>
 
 ### Run the site and docs
 
-Astro + Starlight on port 14173:
+Astro + Starlight on port 14173 (`http://localhost:14173/`, `/docs/introduction/`, `/docs/shortcuts/`):
 
 ```bash
 bun run --cwd site dev
 ```
-
-- Landing page: <http://localhost:14173/>
-- Documentation: <http://localhost:14173/docs/introduction/>
-- Shortcut reference: <http://localhost:14173/docs/shortcuts/>
 
 ### Validate changes
 
@@ -310,27 +304,15 @@ BASE_URL=/ bun run --cwd site build
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
 
-## Architecture
+## Repository layout
 
 ```text
 ferryx/
-├── src-tauri/   # Rust Tauri v2 core: PTY daemon, IPC, notifications, remote gateway
-├── ui/          # React frontend: native terminal surface, layout, remote pairing
-├── site/        # Astro + Starlight landing page and docs, deployed to Cloudflare Workers
+├── src-tauri/   # Rust Tauri v2 core: PTY daemon, worktree leases, IPC, notifications, Axum relay gateway
+├── ui/          # React frontend inside WebKit/WebView2: pane tiling, agent detection, shortcuts, search
+├── site/        # Astro + Starlight landing page, docs, and embedded product demo (Cloudflare Workers)
 └── docs/        # Specifications, audit logs, and reference material
 ```
-
-**Rust native core (`src-tauri`)** owns pseudoterminal lifecycles, manages Git worktree
-leases, hosts native child webviews, and runs an authenticated Axum WebSocket gateway
-for mobile pairing. Terminal sessions live in a headless daemon rather than the GUI, so
-closing the window never touches a PTY. Output lands in a ring buffer with monotonic
-sequence numbers, and reattaching replays from the last sequence.
-
-**Frontend (`ui`)** is the React shell rendered inside WebKit or WebView2. It drives pane
-tiling, agent title detection, keyboard shortcuts, and terminal search overlays.
-
-**Site (`site`)** is the static Astro and Starlight build that hosts the landing page,
-guides, and an embedded demo running the real product components.
 
 ## Contributing
 
@@ -341,7 +323,11 @@ Questions and ideas are welcome in [Discord](https://discord.gg/Z2hBkQEHUG).
 
 ## License
 
-This project is source-available under the [Ferryx License](LICENSE). It is free for personal use, education at an accredited school or university, open-source work that a larger company does not pay for, non-profits, and companies that, counted together with their affiliates, have fewer than 50 employees and contractors and less than USD 5M in annual revenue. Larger companies need a Team (or higher) subscription for each person who uses Ferryx for work, after a transition period that ends 90 days after the Team plan opens. Anyone may run a self-hosted relay (`ferryx-relay`) free of charge; the desktop app, CLI, and mobile app still follow the company-size rule. Releases published before the move to the Ferryx License remain under the Sustainable Use License (SUL-1.0) they shipped with. The [license FAQ](https://ferryx.dev/docs/license/) lists common allowed and disallowed cases with the clauses that govern them. Contributions require signing the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+Source-available under the [Ferryx License](LICENSE). See the [license FAQ](https://ferryx.dev/docs/license/) for allowed and disallowed cases with governing clauses.
+
+- **Free for:** personal use, education at an accredited school or university, open-source work not paid for by a larger company, non-profits, and companies (with affiliates) having fewer than 50 employees/contractors and less than USD 5M in annual revenue.
+- **Team plan required for:** larger companies using Ferryx for work (per seat, after a 90-day transition period once the Team plan opens).
+- **Self-hosted relay, earlier releases & CLA:** anyone may run `ferryx-relay` free of charge (desktop app, CLI, and mobile app still follow the company-size rule). Releases before the Ferryx License remain under SUL-1.0. Contributions require signing the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Code Signing Policy
 

@@ -7,7 +7,8 @@ import { useWorkspaceStore } from "@ui/state/workspaceStore";
 import { registerProject } from "@ui/lib/tauri";
 import type { RegisteredProject } from "@ui/lib/tauri";
 import { DemoOmoAgent } from "@/components/DemoOmoAgent";
-import type { BrowserTab } from "@ui/lib/types";
+import type { ActiveAgent, BrowserTab, DirtyState } from "@ui/lib/types";
+import type { ActivitySummary } from "@ui/lib/activity";
 
 const project: RegisteredProject = { workspaceId: "ferryx-demo", repoRoot: ".", gitRoot: null };
 // Third-party pages refuse framing via X-Frame-Options, so preview our own docs route.
@@ -16,7 +17,89 @@ const DEMO_BROWSER_URL = `${import.meta.env.BASE_URL.replace(/\/$/, "")}/docs/in
 const DEMO_AGENTS = [
   { name: "claude", available: true, enabled: true, command: "claude", args: "" },
   { name: "codex", available: true, enabled: true, command: "codex", args: "" },
+  { name: "omo", available: true, enabled: true, command: "omo", args: "" },
+  { name: "opencode", available: true, enabled: true, command: "opencode", args: "" },
+  { name: "cursor", available: true, enabled: true, command: "cursor-agent", args: "" },
+  { name: "copilot", available: true, enabled: true, command: "copilot", args: "" },
   { name: "antigravity", available: true, enabled: true, command: "agy", args: "" },
+];
+
+const DEMO_WORKTREE_STATUSES: Record<string, DirtyState> = {
+  ".": { isDirty: false, files: [] },
+  "../ferryx-wt-supervisor": {
+    isDirty: true,
+    files: [
+      { path: "src-tauri/src/supervisor/fleet.rs", status: "M" },
+      { path: "ui/src/components/Sidebar.tsx", status: "M" },
+      { path: "ui/src/lib/supervisorModel.ts", status: "M" },
+    ],
+  },
+  "../ferryx-wt-ime": {
+    isDirty: true,
+    files: [
+      { path: "ui/src/components/NativeTerminalPane.tsx", status: "M" },
+      { path: "src-tauri/src/native_terminal/mod.rs", status: "M" },
+    ],
+  },
+  "../ferryx-wt-relay": { isDirty: false, files: [] },
+};
+
+const DEMO_WORKTREE_ACTIVITY: Record<string, ActivitySummary> = {
+  ".": {
+    workingCount: 1,
+    waitingCount: 0,
+    doneCount: 0,
+    runningCount: 1,
+    hasWorking: true,
+    hasWaiting: false,
+    hasDone: false,
+    hasUnread: false,
+    agentType: "claude",
+  },
+  "../ferryx-wt-supervisor": {
+    workingCount: 1,
+    waitingCount: 0,
+    doneCount: 0,
+    runningCount: 1,
+    hasWorking: true,
+    hasWaiting: false,
+    hasDone: false,
+    hasUnread: false,
+    agentType: "omo",
+  },
+  "../ferryx-wt-ime": {
+    workingCount: 0,
+    waitingCount: 1,
+    doneCount: 0,
+    runningCount: 1,
+    hasWorking: false,
+    hasWaiting: true,
+    hasDone: false,
+    hasUnread: true,
+    agentType: "codex",
+  },
+  "../ferryx-wt-relay": {
+    workingCount: 0,
+    waitingCount: 0,
+    doneCount: 1,
+    runningCount: 0,
+    hasWorking: false,
+    hasWaiting: false,
+    hasDone: true,
+    hasUnread: false,
+    agentType: "claude",
+    outcome: "done",
+  },
+};
+
+const DEMO_UNREAD_WORKTREES: Record<string, boolean> = {
+  "../ferryx-wt-ime": true,
+};
+
+const DEMO_ACTIVE_AGENTS: ActiveAgent[] = [
+  { id: "demo-agent-main", name: "claude", task: "Verify PTY replay", state: "working", worktree: null, worktreePath: ".", sessionId: "demo-s1" },
+  { id: "demo-agent-sup", name: "omo", task: "Supervisor fleet sync", state: "working", worktree: null, worktreePath: "../ferryx-wt-supervisor", sessionId: "demo-s2" },
+  { id: "demo-agent-ime", name: "codex", task: "Approve IME preedit patch", state: "waiting", worktree: null, worktreePath: "../ferryx-wt-ime", sessionId: "demo-s3" },
 ];
 
 export default function LiveFerryxDemo() {
@@ -114,9 +197,10 @@ function DemoWindow() {
     return () => observer.disconnect();
   }, [isNarrow, browser?.url, state.layout]);
   const action = (fn: (...args: any[]) => any) => (...args: any[]) => void Promise.resolve(fn(...args)).catch(reportRuntimeError);
-  return <div className="demo-locked-split relative h-[560px] overflow-hidden rounded-[20px] ring-1 ring-black/10 shadow-window bg-background">
-    <div className="flex h-full min-h-0 select-none font-sans text-foreground"><Sidebar open={!isNarrow} projects={projects} activeProjectId={project.workspaceId} worktrees={state.worktrees} agents={store.agents} activePath={state.activeWorktreePath ?? ""} onSelectWorktree={(w) => void store.ensureTabForWorktree(w)} onCreateWorktree={() => undefined} onOpenCommandPalette={() => undefined} />
-      <main className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background"><TerminalSplitView layout={state.layout} sessions={state.sessions} unreadTabIds={state.unreadTabIds} activityByTabId={store.tabActivity} agents={DEMO_AGENTS} defaultAgentId="claude" leadingSpacer={isNarrow ? 72 : 0} onOpenSettings={() => setSettingsOpen(true)} onLaunchAgent={() => { const w = state.worktrees[0]; if (w) void store.openTab(w); }} onActivateTab={store.activateTab} onCloseTab={action(store.closeTab)} onMoveTabToGroup={store.moveTabToGroup} onRenameTab={store.renameTab} onToggleTabPin={store.setTabPinned} onCloseOtherTabs={store.closeOtherTabs} onCloseTabsToRight={store.closeTabsToRight} onCloseTabsToLeft={store.closeTabsToLeft} onSplitPane={() => undefined} onClosePane={() => undefined} onMoveTabToSplit={() => undefined} onSetRatio={store.setPaneRatio} onSetGroupRatio={store.setTabGroupRatio} onSwapPanes={store.swapPanes} onFocusPane={store.focusPane} onAddTab={() => { const w = state.worktrees[0]; if (w) void store.openTab(w); }} onAddBrowserTab={(url) => void store.createBrowserTab(url ?? DEMO_BROWSER_URL)} onNavigateBrowserTab={(id, url) => void store.navigateBrowserTab(id, url)} onReloadBrowserTab={(id) => void store.reloadBrowserTab(id)} /></main>
+  const mergedAgents = useMemo(() => [...DEMO_ACTIVE_AGENTS, ...store.agents], [store.agents]);
+  return <div className="demo-locked-split relative h-[560px] overflow-hidden rounded-[20px] ring-1 ring-line-strong/80 shadow-window bg-background">
+    <div className="flex h-full min-h-0 select-none font-sans text-foreground"><Sidebar open={!isNarrow} projects={projects} activeProjectId={project.workspaceId} worktrees={state.worktrees} statuses={DEMO_WORKTREE_STATUSES} activityByWorktreePath={DEMO_WORKTREE_ACTIVITY} unreadWorktreePaths={DEMO_UNREAD_WORKTREES} agents={mergedAgents} inboxCount={1} activePath={state.activeWorktreePath ?? ""} onSelectWorktree={(w) => void store.ensureTabForWorktree(w)} onCreateWorktree={() => undefined} onOpenCommandPalette={() => undefined} />
+      <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background"><TerminalSplitView layout={state.layout} sessions={state.sessions} unreadTabIds={state.unreadTabIds} activityByTabId={store.tabActivity} agents={DEMO_AGENTS} defaultAgentId="claude" leadingSpacer={isNarrow ? 72 : 0} onOpenSettings={() => setSettingsOpen(true)} onLaunchAgent={() => { const w = state.worktrees[0]; if (w) void store.openTab(w); }} onActivateTab={store.activateTab} onCloseTab={action(store.closeTab)} onMoveTabToGroup={store.moveTabToGroup} onRenameTab={store.renameTab} onToggleTabPin={store.setTabPinned} onCloseOtherTabs={store.closeOtherTabs} onCloseTabsToRight={store.closeTabsToRight} onCloseTabsToLeft={store.closeTabsToLeft} onSplitPane={() => undefined} onClosePane={() => undefined} onMoveTabToSplit={() => undefined} onSetRatio={store.setPaneRatio} onSetGroupRatio={store.setTabGroupRatio} onSwapPanes={store.swapPanes} onFocusPane={store.focusPane} onAddTab={() => { const w = state.worktrees[0]; if (w) void store.openTab(w); }} onAddBrowserTab={(url) => void store.createBrowserTab(url ?? DEMO_BROWSER_URL)} onNavigateBrowserTab={(id, url) => void store.navigateBrowserTab(id, url)} onReloadBrowserTab={(id) => void store.reloadBrowserTab(id)} /></div>
     </div>
     {/* The desktop window gets native macOS controls; the sidebar (mobile: the tab strip's
        leading spacer) reserves a 72px pad, and the demo draws the lights into it. */}
@@ -128,7 +212,7 @@ function DemoWindow() {
     {settingsOpen ? (
       <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-3 border-t border-border bg-card px-4 py-2 text-xs text-muted-foreground">
         <span>Settings live in the desktop app.</span>
-        <button type="button" onClick={() => setSettingsOpen(false)} className="rounded px-2 py-1 text-foreground hover:bg-accent">Dismiss</button>
+        <button type="button" onClick={() => setSettingsOpen(false)} className="inline-flex min-h-11 items-center rounded px-3 text-foreground hover:bg-accent">Dismiss</button>
       </div>
     ) : null}
     {terminalHost ? createPortal(<DemoOmoAgent />, terminalHost) : null}
