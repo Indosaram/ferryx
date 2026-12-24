@@ -210,8 +210,8 @@ impl EchoPathCheck {
             };
             let played = newer.min(older);
             let weak_echo = played * WEAK_ECHO_PATH_GAIN * WEAK_ECHO_PATH_GAIN;
-            // Digital silence is quiet whatever the noise between the gaps.
-            if played <= ACTIVE_REFERENCE || (!silenced && weak_echo < 2.0 * self.floor) {
+            // The quietest sound a gate lets through is also what an echo in a gap may reach.
+            if played <= ACTIVE_REFERENCE || weak_echo < 2.0 * self.floor {
                 continue;
             }
             if silenced {
