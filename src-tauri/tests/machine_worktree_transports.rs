@@ -283,7 +283,8 @@ async fn scenario(root: &Path) {
     assert!(
         matches!(handshake, DaemonResponse::HandshakeOk {pid, ..} if pid == std::process::id())
     );
-    for (slug, delete_branch) in [("relay-keep", false), ("relay-delete", true)] {
+    // Deleting the branch too is the gateway's own work; `machine_worktrees.rs` covers it.
+    let slug = "relay-keep";
         let request = json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"baseRef":"HEAD"});
         let (status, row) = http(&client, POST, &endpoint, token, request.clone()).await;
         assert_eq!(status, 201);
@@ -339,23 +340,19 @@ async fn scenario(root: &Path) {
         .await;
         assert_eq!(status, 200);
         assert_eq!(preview["dirtyCount"], 0);
-        let (status, _) = http(&client, DELETE, &endpoint, token, json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"deleteBranch":delete_branch,"expectedRevision":preview["revision"]})).await;
+        let (status, _) = http(&client, DELETE, &endpoint, token, json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"deleteBranch":false,"expectedRevision":preview["revision"]})).await;
         assert_eq!(status, 204);
         assert!(!tokio::fs::try_exists(&path).await.unwrap());
-        assert_eq!(
-            git(
-                &repo,
-                &[
-                    "show-ref",
-                    "--verify",
-                    &format!("refs/heads/ferryx/{ws}/{slug}")
-                ]
-            )
-            .await
-            .is_ok(),
-            !delete_branch
-        );
-    }
+    git(
+        &repo,
+        &[
+            "show-ref",
+            "--verify",
+            &format!("refs/heads/ferryx/{ws}/{slug}"),
+        ],
+    )
+    .await
+    .expect("the branch stays");
     // Real lost reply: downstream sends to relay; intermediary consumes complete relay response and returns zero bytes.
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_address = proxy.local_addr().unwrap();

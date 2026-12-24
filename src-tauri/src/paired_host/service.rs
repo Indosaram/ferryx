@@ -606,7 +606,7 @@ impl PairedHostService {
         service.loopback_http = true;
         service
     }
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) async fn test_capture(
         &self,
         host: String,
