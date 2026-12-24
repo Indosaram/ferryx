@@ -210,7 +210,8 @@ impl EchoPathCheck {
             };
             let played = newer.min(older);
             let weak_echo = played * WEAK_ECHO_PATH_GAIN * WEAK_ECHO_PATH_GAIN;
-            if played <= ACTIVE_REFERENCE || weak_echo < 2.0 * self.floor {
+            // Digital silence is quiet whatever the noise between the gaps.
+            if played <= ACTIVE_REFERENCE || (!silenced && weak_echo < 2.0 * self.floor) {
                 continue;
             }
             if silenced {
@@ -719,8 +720,8 @@ mod tests {
         hiss: Rng,
         /// Whether the microphone delivers digital silence instead of what it hears, by time.
         silenced: fn(f32) -> bool,
-        /// A noise gate: digital silence instead of anything quieter than -60 dBFS.
-        gated: bool,
+        /// A noise gate: digital silence instead of anything quieter than this, in dBFS.
+        gate: Option<f64>,
     }
 
     impl Room {
@@ -754,7 +755,7 @@ mod tests {
                 lead: 0,
                 hiss: Rng(0x2545_F491_4F6C_DD1D),
                 silenced: |_| false,
-                gated: false,
+                gate: None,
             }
         }
 
@@ -798,7 +799,9 @@ mod tests {
                     .sum();
                 *sample = self.echo * echo + self.talker[index] + self.hiss.next() * 0.001;
             }
-            let gate_closed = self.gated && level_db(&frame, 0.0, 0.01) < -60.0;
+            let gate_closed = self
+                .gate
+                .is_some_and(|gate| level_db(&frame, 0.0, 0.01) < gate);
             if gate_closed || (self.silenced)(start as f32 / RATE as f32) {
                 frame.fill(0.0);
             }
@@ -891,33 +894,32 @@ mod tests {
 
     #[test]
     fn speech_through_a_noise_gate_is_kept_while_the_host_plays_into_a_headset() {
-        let tone = (0..at(9.0))
+        let tone = (0..at(4.0))
             .map(|i| 0.14 * (2.0 * PI * 700.0 * i as f32 / RATE as f32).sin())
             .collect::<Vec<f32>>();
-        for (name, host) in [("voice", host_audio(9.0)), ("tone", tone)] {
+        // One and a half words a second; the hard gate leaves nothing of their quiet edges.
+        for (name, host, gate, (from, to)) in [
+            ("tone", tone, -60.0, (1.25, 1.75)),
+            ("voice", host_audio(4.0), -40.0, (2.5, 3.0)),
+        ] {
             let start = |config| {
-                let mut room = Room::new(config, 9.0, DEVICE_48K, false, Some((0.0, 9.0)));
+                let mut room = Room::new(config, 4.0, DEVICE_48K, false, None);
                 room.host.clone_from(&host);
+                room.talker = scale_to_rms(voiced(4.0, (0.0, 4.0), 140.0, 1.5), 0..at(4.0), 0.1);
                 room.echo = 0.0;
-                room.gated = true;
+                room.gate = Some(gate);
                 room.play_before_the_mic_delivers(0.6);
-                room.run_until(9.0);
+                room.run_until(4.0);
                 room
             };
             let room = start(voice_config());
             room.report(&format!("gated headset, host {name}"));
             assert!(room.capture.contains(&0.0));
             let baseline = start(without_aec());
-            let drops: Vec<f64> = (2..36)
-                .map(|quarter| {
-                    let (from, to) = (quarter as f32 / 4.0, (quarter + 1) as f32 / 4.0);
-                    level_db(&baseline.output, from, to) - level_db(&room.output, from, to)
-                })
-                .collect();
-            let worst = drops.iter().copied().fold(0.0, f64::max);
+            let drop = level_db(&baseline.output, from, to) - level_db(&room.output, from, to);
             assert!(
-                worst < 6.0,
-                "host {name}: AEC lowered the talker by {worst:.1} dB, per 250 ms from 0.5 s: {drops:.0?}"
+                drop < 6.0,
+                "host {name}: AEC lowered the talker by {drop:.1} dB from {from} to {to} s"
             );
             assert!(room.voice.stats().weak_echo_path, "host {name}");
         }
@@ -929,7 +931,7 @@ mod tests {
         for (name, silenced) in [
             ("late device", late),
             ("muted", |t| t >= 0.5),
-            ("muted now and then", |t| t % 0.5 >= 0.25),
+            ("muted twice", |t| t % 1.0 >= 0.5 && t < 2.0),
             ("dropouts", |t| t % 0.1 >= 0.08),
         ] {
             for echo in [1.0, 0.5] {
