@@ -48,6 +48,8 @@ ensure_zig 0.17.0
 ensure_tauri_linux_deps
 ensure_ferryx_linux_deps
 [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
+# zig's own package fetch fails some of the time on hosted runners; curl with retries does not.
+bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
 if [ "$(os)" = linux ]; then
   # Multi-GB staticlib/cdylib outputs overflow the runner disk; tests need only the rlib.
   [ -f src-tauri/Cargo.toml ] && sed -i 's/^crate-type = .*/crate-type = ["rlib"]/' src-tauri/Cargo.toml

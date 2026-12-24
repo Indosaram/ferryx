@@ -286,6 +286,7 @@ if [ -f .gitmodules ]; then
 $submods
 EOF_SUBMOD
 fi
+bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty >&2 || echo 'fleet: zig package prefetch failed; the ghostty build fetches them itself' >&2
 bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile >/dev/null; bun run --cwd ui build >/dev/null
 sdk="$w/src-tauri/resources/ffmpeg/sdk"
 if [ -z "\${FFMPEG_DIR:-}" ] && [ -f "$w/scripts/fetch-ffmpeg.mjs" ]; then
