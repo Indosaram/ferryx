@@ -16549,6 +16549,10 @@ mod idle_cost_tests {
 }
 
 #[cfg(test)]
+#[path = "gateway_switch_tests.rs"]
+mod gateway_switch_tests;
+
+#[cfg(test)]
 mod live_relay_apply_tests {
     use super::*;
     use crate::remote::auth::DevicePermission;
