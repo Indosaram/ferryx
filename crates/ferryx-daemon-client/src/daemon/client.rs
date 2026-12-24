@@ -1592,7 +1592,7 @@ impl ActiveConnection {
         }
     }
 
-    async fn request(
+    pub async fn request(
         &mut self,
         req: &DaemonRequest,
     ) -> Result<DaemonResponse, RequestAttemptError> {
@@ -1895,7 +1895,7 @@ impl SpawnConnectionPool {
         }
     }
 
-    fn current_generation(&self) -> u64 {
+    pub fn current_generation(&self) -> u64 {
         let _guard = self.idle.lock();
         self.generation.load(Ordering::Acquire)
     }
@@ -1906,7 +1906,7 @@ impl SpawnConnectionPool {
         (idle.pop(), generation)
     }
 
-    fn put_idle(&self, conn: ActiveConnection, checkout_generation: u64) {
+    pub fn put_idle(&self, conn: ActiveConnection, checkout_generation: u64) {
         let mut idle = self.idle.lock();
         if self.generation.load(Ordering::Acquire) == checkout_generation
             && idle.len() < SPAWN_CONNECTION_POOL_SIZE
@@ -1921,8 +1921,8 @@ impl SpawnConnectionPool {
         idle.clear();
     }
 
-    #[cfg(test)]
-    fn idle_len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn idle_len(&self) -> usize {
         self.idle.lock().len()
     }
 }

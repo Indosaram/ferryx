@@ -33,10 +33,6 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 #[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-#[cfg(not(unix))]
-use tokio::net::TcpStream as DaemonStream;
-#[cfg(unix)]
-use tokio::net::UnixStream as DaemonStream;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 use crate::daemon::protocol::{

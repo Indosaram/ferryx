@@ -3942,6 +3942,7 @@ mod qa_split_producers {
                 continue;
             }
             triggered = true;
+            use crate::daemon::client::DaemonUpdateControl as _;
             if let Err(error) = daemon_client.upgrade_binary().await {
                 eprintln!("FERRYX_QA_HANDOVER_TRIGGER_FAILED: {}", error.message);
             }
