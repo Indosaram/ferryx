@@ -7,11 +7,12 @@ import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import { createSupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remoteSupervisor";
-import { botScopedFetch, usePhoneBots } from "./phoneBots";
+import { BOT_LIST_PATIENCE_MS, botScopedFetch, usePhoneBots } from "./phoneBots";
 import { usePhonePanel } from "./usePhonePanel";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   resetSelectedBotForTest();
   localStorage.clear();
 });
@@ -223,4 +224,51 @@ it("keeps a just-created bot chosen until a list asked for afterwards answers", 
   await act(async () => phone.reload());
   await waitFor(() => expect(phone.bot?.id).toBe("default"));
   expect(phone.view?.deletedBot).toBe("ops");
+});
+
+it("asks the only connected computer again after its list read failed", async () => {
+  vi.useFakeTimers();
+  let up = false;
+  const fetchLike = vi.fn<SupervisorFetch>(async () => {
+    if (!up) throw new Error("STREAM_CLOSED");
+    return ok({ machineId: "mac", hostedBot: "default", bots: [bot("default", "mac", ["mac"]), bot("work", null, ["box"])] });
+  });
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac")];
+  const fetchFor = () => fetchLike;
+  const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: null, fetchFor, bus }));
+  await act(async () => vi.advanceTimersByTimeAsync(0));
+  expect(result.current.view).toBeNull();
+  expect(result.current.unsettled?.kind).toBe("error");
+  up = true;
+  await act(async () => vi.advanceTimersByTimeAsync(1_000));
+  expect(result.current.view?.bots.map((item) => item.id)).toEqual(["default", "work"]);
+});
+
+it("moves on from a computer that never answers the list, and never says the supervisor is off meanwhile", async () => {
+  vi.useFakeTimers();
+  const silent: SupervisorFetch = () => new Promise(() => {});
+  const answering = listing([bot("default", "away", ["away"])]);
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac"), machine("box")];
+  const fetchFor = (id: string) => (id === "mac" ? silent : id === "box" ? answering : null);
+  const { result } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: null, fetchFor, bus }));
+  expect(result.current.unsettled).toEqual({ kind: "loading" });
+  await act(async () => vi.advanceTimersByTimeAsync(BOT_LIST_PATIENCE_MS));
+  expect(result.current.here).toBe("box");
+  // The only bot runs on a computer this browser cannot reach.
+  expect(result.current.unsettled).toMatchObject({ kind: "error", message: expect.stringContaining("away") });
+});
+
+it("leaves the setup card to a computer without bots and to a list that names no holder", async () => {
+  const bus = createSupervisorFrameBus();
+  const machines = [machine("mac")];
+  for (const fetchLike of [listing([bot("default", null, [])]), vi.fn<SupervisorFetch>(async () => ({ status: 404, body: "" }))]) {
+    const fetchFor = () => fetchLike;
+    const { result, unmount } = renderHook(() => usePhoneBots({ enabled: true, machines, holderId: null, fetchFor, bus }));
+    expect(result.current.unsettled).toEqual({ kind: "loading" });
+    await waitFor(() => expect(result.current.unsettled).toBeNull());
+    expect(result.current.panelOverride).toBeNull();
+    unmount();
+  }
 });

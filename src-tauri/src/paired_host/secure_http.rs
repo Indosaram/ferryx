@@ -18,7 +18,7 @@ use crate::remote::attach_crypto::MAX_ATTACH_PLAINTEXT;
 use crate::remote::relay_mux::RelayMuxStream;
 use crate::remote::relay_server::SessionKind;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, LazyLock, Mutex},
@@ -796,6 +796,11 @@ async fn establish_stream_with_path(
     }
     let relay_origin = crate::remote::relay_client::live_relay_url(relay_origin).into_owned();
     let dir = client_attach_dir()?;
+    let direct_epoch = host_id.and_then(|id| {
+        super::direct_route::GLOBAL_DIRECT_ROUTES
+            .direct_for(id)
+            .map(|(_, epoch)| epoch)
+    });
     tokio::time::timeout_at(deadline, async {
         let mut candidates = attach_candidates_for_scope(
             host_id,
@@ -871,6 +876,7 @@ async fn establish_stream_with_path(
         let pub_key_arc = Arc::new(attach.machine_attach_public_key.clone());
         let epoch_arc = Arc::new(attach.enrollment_epoch.clone());
         let relay_origin_arc = Arc::new(relay_origin.clone());
+        let host_id_arc = host_id.map(|id| Arc::new(id.to_owned()));
         let relay_error_bg = Arc::clone(&relay_error);
 
         let selected = super::path_select::select_and_reuse_channel(
@@ -884,6 +890,7 @@ async fn establish_stream_with_path(
                 let pub_key = Arc::clone(&pub_key_arc);
                 let epoch = Arc::clone(&epoch_arc);
                 let relay_origin = Arc::clone(&relay_origin_arc);
+                let host_id_bg = host_id_arc.clone();
                 let relay_error = Arc::clone(&relay_error_bg);
                 let failures = Arc::clone(&candidate_failures_bg);
                 let path = candidate.path;
@@ -959,7 +966,19 @@ async fn establish_stream_with_path(
                         &epoch,
                     )
                     .await
-                    .map_err(|cause| record_candidate_failure(failures.as_ref(), path, cause))?;
+                    .map_err(|cause| {
+                        if path == AttachPath::Direct {
+                            if let (Some(hid), Some(epoch)) = (host_id_bg.as_deref(), direct_epoch)
+                            {
+                                super::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
+                                    hid,
+                                    epoch,
+                                    std::time::Instant::now(),
+                                );
+                            }
+                        }
+                        record_candidate_failure(failures.as_ref(), path, cause)
+                    })?;
                     Ok((attached, start.elapsed()))
                 }
             },
@@ -1186,6 +1205,22 @@ fn transport_failure(mut error: ClientError, reached: bool, idempotent: bool) ->
 /// 502/503 and transport drops remain `HOST_UNAVAILABLE`.
 fn websocket_upgrade_error(error: tungstenite::Error) -> ClientError {
     super::client::map_websocket_upgrade_error(error, true)
+}
+
+fn websocket_upgrade_error_for_path(error: tungstenite::Error, path: AttachPath) -> ClientError {
+    super::client::map_websocket_upgrade_error(error, path == AttachPath::Relay)
+}
+
+fn mark_direct_disconnected_if_evicted(host_id: &str, path: AttachPath, evicted: bool) {
+    if path == AttachPath::Direct && evicted {
+        if let Some((_, epoch)) = super::direct_route::GLOBAL_DIRECT_ROUTES.direct_for(host_id) {
+            super::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
+                host_id,
+                epoch,
+                std::time::Instant::now(),
+            );
+        }
+    }
 }
 
 fn has_non_relay_candidates(target: &SecureTarget<'_>) -> bool {
@@ -1562,20 +1597,26 @@ pub async fn shared_request(
     let mut mux_error: Option<ClientError> = None;
     match open_mux_channel(target, deadline).await {
         Ok(OpenChannelOutcome::Stream {
-            mut stream, reused, ..
+            mut stream,
+            path,
+            reused,
         }) => {
             match mux_http_request(&mut stream, method, path_and_query, headers, body, limit).await
             {
                 Ok(response) => return Ok(response),
                 Err((error, reached)) if error.code == "HOST_UNAVAILABLE" => {
-                    relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    let evicted =
+                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     if may_replay(idempotent, reached) {
                         // One fresh mux dial (or fresh channel when the mux stayed alive and only
                         // this single channel hit EOF) before falling back to a legacy session.
                         if reused {
                             match open_mux_channel(target, deadline).await {
                                 Ok(OpenChannelOutcome::Stream {
-                                    stream: mut fresh, ..
+                                    stream: mut fresh,
+                                    path: fresh_path,
+                                    ..
                                 }) => {
                                     match mux_http_request(
                                         &mut fresh,
@@ -1589,9 +1630,14 @@ pub async fn shared_request(
                                     {
                                         Ok(response) => return Ok(response),
                                         Err((error, sent)) if error.code == "HOST_UNAVAILABLE" => {
-                                            relay_mux::evict_generation_if_dead(
+                                            let evicted = relay_mux::evict_generation_if_dead(
                                                 target.host_id,
                                                 target.generation,
+                                            );
+                                            mark_direct_disconnected_if_evicted(
+                                                target.host_id,
+                                                fresh_path,
+                                                evicted,
                                             );
                                             // The fresh channel may have carried the request
                                             // to the host: never resend a mutation then.
@@ -1748,10 +1794,12 @@ pub async fn open_secure_websocket_with_path(
             match first {
                 Ok(Ok((socket, _))) => return Ok((socket, path)),
                 Ok(Err(error @ tungstenite::Error::Http(_))) => {
-                    return Err(websocket_upgrade_error(error));
+                    return Err(websocket_upgrade_error_for_path(error, path));
                 }
                 _ if reused => {
-                    relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    let evicted =
+                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     if let OpenChannelOutcome::Stream { stream, path, .. } =
                         open_mux_channel(target, deadline).await?
                     {
@@ -1766,12 +1814,22 @@ pub async fn open_secure_websocket_with_path(
                         )
                         .await
                         .map_err(|_| ClientError::local("TIMEOUT"))?
-                        .map_err(websocket_upgrade_error)?;
+                        .map_err(|error| websocket_upgrade_error_for_path(error, path))?;
                         return Ok((socket, path));
                     }
                 }
-                Err(_) => return Err(ClientError::local("TIMEOUT")),
-                Ok(Err(error)) => return Err(websocket_upgrade_error(error)),
+                Err(_) => {
+                    let evicted =
+                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
+                    return Err(ClientError::local("TIMEOUT"));
+                }
+                Ok(Err(error)) => {
+                    let evicted =
+                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
+                    return Err(websocket_upgrade_error_for_path(error, path));
+                }
             }
         }
     }
@@ -1818,28 +1876,8 @@ pub async fn open_secure_websocket_with_path(
     )
     .await
     .map_err(|_| ClientError::local("TIMEOUT"))?
-    .map_err(websocket_upgrade_error)?;
+    .map_err(|error| websocket_upgrade_error_for_path(error, path))?;
     Ok((socket, path))
-}
-
-static REPAIR_WARNED: LazyLock<Mutex<HashSet<(String, u64)>>> = LazyLock::new(Default::default);
-
-/// A relay-connected host this client cannot encrypt to keeps working in plaintext; say so
-/// once per host generation so the re-pair prompt has a trail.
-pub fn warn_repair_required(host_id: &str, generation: u64) {
-    let first = REPAIR_WARNED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert((host_id.to_owned(), generation));
-    if first {
-        tracing::warn!(
-            target: "ferryx::paired_host::e2e",
-            code = "REPAIR_REQUIRED",
-            host = %host_id,
-            generation,
-            "paired host has no attach key; relay traffic stays plaintext until it is re-paired through the account"
-        );
-    }
 }
 
 #[cfg(test)]

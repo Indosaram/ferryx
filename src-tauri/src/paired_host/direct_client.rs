@@ -375,20 +375,33 @@ mod tests {
         service: crate::paired_host::service::PairedHostService,
         host: HostView,
         origin: String,
-        server: tokio::task::JoinHandle<()>,
+        direct: crate::paired_host::test_e2e_relay::MockE2eDirect,
+        relay: crate::paired_host::test_e2e_relay::MockE2eRelay,
     }
 
     impl DesktopFixture {
         async fn new(pin: Option<super::super::direct_trust::PinSource>) -> Self {
-            use crate::paired_host::inventory::{Inventory, Pairing};
+            use crate::paired_host::inventory::{HostAttach, Inventory, Pairing};
             use axum::{
                 routing::{get, post},
                 Json, Router,
             };
 
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let origin = format!("http://{}", listener.local_addr().unwrap());
-            let relay_origin = origin.clone();
+            let relay_gateway = Router::new().route(
+                "/api/v1/remote-desktop/pair",
+                post(|| async { Json(serde_json::json!({ "transport": "relay" })) }),
+            );
+            let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
+                "rd-host",
+                relay_gateway,
+                Duration::from_millis(25),
+            )
+            .await;
+            let relay_origin = relay.origin.clone();
+            let attach = HostAttach {
+                machine_attach_public_key: relay.attach_public_key.clone(),
+                enrollment_epoch: String::new(),
+            };
             let (root, host) = crate::ipc::run_blocking(move || {
                 let root = tempfile::tempdir().unwrap();
                 let dir = root.path().join("remote");
@@ -408,24 +421,23 @@ mod tests {
                 let mut inventory =
                     Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
                 let host = inventory
-                    .pair(&Pairing {
-                        relay_origin,
-                        machine_id: "rd-host".into(),
-                        display_label: "rd-host".into(),
-                        grant_scope: GrantScope::Machine,
-                        device_token: "rd-bearer".into(),
-                    })
+                    .pair_attached(
+                        &Pairing {
+                            relay_origin,
+                            machine_id: "rd-host".into(),
+                            display_label: "rd-host".into(),
+                            grant_scope: GrantScope::Machine,
+                            device_token: "rd-bearer".into(),
+                        },
+                        None,
+                        attach,
+                    )
                     .unwrap();
                 Ok((root, host))
             })
             .await
             .unwrap();
-            let relay_path = "/host/rd-host/api/v1/remote-desktop/pair";
             let router = Router::new()
-                .route(
-                    relay_path,
-                    post(|| async { Json(serde_json::json!({ "transport": "relay" })) }),
-                )
                 .route(
                     "/api/v1/remote-desktop/pair",
                     post(|headers: axum::http::HeaderMap| async move {
@@ -448,7 +460,8 @@ mod tests {
                         },
                     ),
                 );
-            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let direct = relay.spawn_direct(router).await;
+            let origin = direct.origin.clone();
             let service = crate::paired_host::service::PairedHostService::open_test_loopback(
                 root.path().join("inventory"),
             );
@@ -458,7 +471,8 @@ mod tests {
                 service,
                 host,
                 origin,
-                server,
+                direct,
+                relay,
             }
         }
 
@@ -486,8 +500,8 @@ mod tests {
 
         async fn close(self) {
             GLOBAL_DIRECT_ROUTES.reset(&self.host.host_id);
-            self.server.abort();
-            assert!(self.server.await.unwrap_err().is_cancelled());
+            self.direct.shutdown().await;
+            self.relay.shutdown().await;
             crate::ipc::run_blocking(move || {
                 self.root.close().unwrap();
                 Ok(())

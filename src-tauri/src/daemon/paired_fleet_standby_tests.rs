@@ -145,8 +145,6 @@ impl Machines {
         })
         .await
         .unwrap();
-        // The PIN-paired fixture host still uses the legacy plaintext relay proxy.
-        relay_state.set_require_e2e(false);
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_address = relay_listener.local_addr().unwrap();
         let relay = tokio::spawn(async move {

@@ -885,8 +885,7 @@ impl AuthManager {
     ) -> Result<(String, DeviceInfo), AuthError> {
         let _transaction = self.begin_transaction()?;
         let mut pairing = self.take_pairing_code(code, source, now)?;
-        if pairing.attach_public_key.is_none() && pairing.access_scope == DeviceAccessScope::Machine
-        {
+        if pairing.attach_public_key.is_none() {
             pairing.attach_public_key = attach_public_key
                 .map(str::trim)
                 .filter(|key| STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 32))
@@ -2051,20 +2050,17 @@ mod tests {
         assert_eq!(device.attach_public_key.as_deref(), Some(key.as_str()));
         assert!(manager.authorizes_attach_key(&key));
 
+        let mirror_key = STANDARD.encode([8_u8; 32]);
         let mirror = manager.create_pairing_code(DevicePermission::Control);
         let (_, phone) = manager
-            .exchange_pairing_code_from(
-                &mirror,
-                "phone",
-                None,
-                Some(&STANDARD.encode([8_u8; 32])),
-                None,
-            )
+            .exchange_pairing_code_from(&mirror, "phone", None, Some(&mirror_key), None)
             .expect("mirror exchange");
         assert_eq!(
-            phone.attach_public_key, None,
-            "a mirror device is never addressable for leases"
+            phone.attach_public_key.as_deref(),
+            Some(mirror_key.as_str()),
+            "every PIN-paired client binds its attach key for E2E relay tunnels"
         );
+        assert!(manager.authorizes_attach_key(&mirror_key));
 
         let malformed = manager
             .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)

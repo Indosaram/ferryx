@@ -664,7 +664,13 @@ mod tests {
     fn names_in(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .expect("list")
-            .map(|entry| entry.expect("entry").file_name().into_string().expect("name"))
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
             .collect()
     }
 

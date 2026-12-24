@@ -4865,7 +4865,9 @@ export const RemoteHostConnection: React.FC<{
   // The panel lives on the computer serving the chosen bot. With only the default bot it is the
   // one live machine whose snapshot names a supervisor. Several claimants or none pin nothing
   // (the setup card shows): no first-live-host guess.
-  const panelHostId = phoneBots.routed ? phoneBots.servingId : pinPanelHost(phoneSupervisor.unified);
+  const panelHostId = phoneBots.routed
+    ? phoneBots.servingId
+    : (pinPanelHost(phoneSupervisor.unified) ?? (phoneHome ? null : phoneBots.listedHolderId));
   const panelFetch = panelHostId ? phoneBots.fetchFor(panelHostId) : null;
   // A panel sessionRef's host part is that machine's own reference host id (`referenceHostId`
   // from /api/v1/capabilities), never its account machineId; until it answers, no ref resolves.
@@ -4921,9 +4923,10 @@ export const RemoteHostConnection: React.FC<{
       }))),
     [accountDiscovery.sessionInventories],
   );
+  const panelUnsettled = !phoneHome && panelHostId === null ? phoneBots.unsettled : null;
   const panelState = useMemo(
-    () => phoneBots.panelOverride ?? effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles),
-    [phoneBots.panelOverride, panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
+    () => phoneBots.panelOverride ?? panelUnsettled ?? effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles),
+    [phoneBots.panelOverride, panelUnsettled, panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
   );
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
   const onlineAccountMachines = accountDiscovery.machines.filter((m) => m.online);

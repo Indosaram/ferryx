@@ -2,40 +2,45 @@
 //! generation, and a stale (already superseded) failure must leave the new route.
 use super::*;
 use crate::paired_host::direct_route::DirectGuard;
-use axum::{
-    routing::{get, post},
-    Json,
-};
+use axum::{routing::get, Json};
 use serde_json::json;
 
 struct Fixture {
     root: tempfile::TempDir,
     service: PairedHostService,
     origin: String,
-    tasks: tokio::task::JoinSet<std::io::Result<()>>,
+    relay: crate::paired_host::test_e2e_relay::MockE2eRelay,
 }
 
 impl Fixture {
     async fn start() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let router = axum::Router::new()
-            .route("/api/v1/pair/exchange", post(|Json(input): Json<serde_json::Value>| async move {
-                Json(json!({"token": input["pin"].as_str().unwrap(), "machineId": "a",
-                    "device": {"id":"fixture", "name":"fixture", "permission":"control", "accessScope":"machine", "createdAt":1, "lastSeenAt":1}}))
-            }))
-            .route("/host/{machine}/api/v1/capabilities", get(|axum::extract::Path(machine): axum::extract::Path<String>| async move {
-                Json(json!({"apiVersion":1,"machineId":machine,"daemonEpoch":"1","platform":"macos","accessScope":"machine","permission":"control","capabilities":[],"limits":{"directoryEntries":10,"terminalSessions":10}}))
-            }));
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(async move { axum::serve(listener, router).await });
+        let gateway = axum::Router::new().route(
+            "/api/v1/capabilities",
+            get(|| async move {
+                Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"macos","accessScope":"machine","permission":"control","capabilities":[],"limits":{"directoryEntries":10,"terminalSessions":10}}))
+            }),
+        );
+        let exchange: crate::paired_host::test_e2e_relay::ExchangeHook = std::sync::Arc::new(
+            |input| {
+                (
+                    input["pin"].as_str().unwrap().to_owned(),
+                    "a".to_owned(),
+                    json!({"id":"fixture", "name":"fixture", "permission":"control", "accessScope":"machine", "createdAt":1, "lastSeenAt":1}),
+                )
+            },
+        );
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_exchange(
+            "a", exchange, gateway,
+        )
+        .await;
+        let origin = relay.origin.clone();
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
         Self {
             root,
             service,
             origin,
-            tasks,
+            relay,
         }
     }
 
@@ -50,8 +55,8 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn finish(mut self) {
-        self.tasks.shutdown().await;
+    async fn finish(self) {
+        self.relay.shutdown().await;
         self.root.close().unwrap();
     }
 }

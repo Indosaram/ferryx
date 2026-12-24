@@ -1,4 +1,5 @@
 use super::super::service::{PairRequest, Secret};
+use super::super::test_e2e_relay::MockE2eRelay;
 use super::*;
 use axum::{
     response::IntoResponse,
@@ -9,14 +10,7 @@ use serde_json::json;
 fn caps(machine: &str) -> serde_json::Value {
     json!({"apiVersion":1,"machineId":machine,"daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["directoryBrowseV1","machineWorkspaceV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})
 }
-async fn fixture(
-    extra: Router,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    tokio::task::JoinHandle<()>,
-) {
+async fn fixture(extra: Router) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     fixture_identity(
         extra,
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -26,41 +20,49 @@ async fn fixture(
 async fn fixture_identity(
     extra: Router,
     wrong: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     fixture_identity_capabilities(extra, wrong, Vec::new()).await
 }
 async fn fixture_identity_capabilities(
     extra: Router,
     wrong: std::sync::Arc<std::sync::atomic::AtomicBool>,
     capabilities: Vec<&'static str>,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let router=Router::new().route("/api/v1/pair/exchange",post(||async {Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))})).route("/host/a/api/v1/capabilities",get(move ||{let wrong=wrong.clone();let capabilities=capabilities.clone();async move {let mut value=caps(if wrong.load(std::sync::atomic::Ordering::SeqCst) {"b"} else {"a"});value["capabilities"].as_array_mut().unwrap().extend(capabilities.into_iter().map(|capability| json!(capability)));Json(value)}})).merge(extra);
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let gateway = Router::new()
+        .route(
+            "/api/v1/capabilities",
+            get(move || {
+                let wrong = wrong.clone();
+                let capabilities = capabilities.clone();
+                async move {
+                    let mut value = caps(if wrong.load(std::sync::atomic::Ordering::SeqCst) {
+                        "b"
+                    } else {
+                        "a"
+                    });
+                    value["capabilities"]
+                        .as_array_mut()
+                        .unwrap()
+                        .extend(capabilities.into_iter().map(|capability| json!(capability)));
+                    Json(value)
+                }
+            }),
+        )
+        .merge(extra);
+    let relay = MockE2eRelay::spawn("a", gateway).await;
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
         .pair(PairRequest {
-            relay_origin: origin,
+            relay_origin: relay.origin.clone(),
             pin: Secret("fixture".into()),
             display_label: "fixture".into(),
         })
         .await
         .unwrap();
-    (root, service, host, task)
+    (root, service, host, relay)
 }
 fn request(host: &HostView, operation: Operation) -> OperationRequest {
     OperationRequest {
@@ -69,9 +71,8 @@ fn request(host: &HostView, operation: Operation) -> OperationRequest {
         operation,
     }
 }
-async fn cleanup(root: tempfile::TempDir, task: tokio::task::JoinHandle<()>) {
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+async fn cleanup(root: tempfile::TempDir, relay: MockE2eRelay) {
+    relay.shutdown().await;
     crate::ipc::run_blocking(move || {
         root.close().unwrap();
         Ok(())
@@ -88,7 +89,7 @@ async fn real_http_non_json_redirect_and_body_limit() {
         (3, "PAIRED_HOST_INVALID_RESPONSE"),
     ] {
         let route = Router::new().route(
-            "/host/a/api/v1/fs/directories",
+            "/api/v1/fs/directories",
             get(move |headers: axum::http::HeaderMap| async move {
                 assert_eq!(headers["authorization"], "Bearer fixture-secret");
                 match mode {
@@ -130,7 +131,7 @@ async fn paired_client_treats_aborted_body_as_transport_error() {
     // A streaming relay answers 200 before the body is complete; when the host is lost mid-body
     // the body aborts, which must be a transport failure and never a decoded partial payload.
     let route = Router::new().route(
-        "/host/a/api/v1/fs/directories",
+        "/api/v1/fs/directories",
         get(|| async {
             let partial = futures_util::stream::iter([
                 Ok(axum::body::Bytes::from_static(br#"{"entries":[{"name":"#)),
@@ -197,7 +198,7 @@ async fn http_non_2xx_preserves_status_for_non_json_and_malformed_json() {
         ),
     ] {
         let route = Router::new().route(
-            "/host/a/api/v1/fs/directories",
+            "/api/v1/fs/directories",
             get(move |headers: axum::http::HeaderMap| async move {
                 assert_eq!(headers["authorization"], "Bearer fixture-secret");
                 let mut resp = (status_code, body).into_response();
@@ -258,7 +259,7 @@ async fn http_non_2xx_preserves_status_for_non_json_and_malformed_json() {
         r#"{{"error":{{"code":"DIRECTORY_NOT_FOUND","message":"Not found.","retryable":false,"requestId":"{req_id}","details":{{}}}}}}"#
     );
     let route = Router::new().route(
-        "/host/a/api/v1/fs/directories",
+        "/api/v1/fs/directories",
         get(move |headers: axum::http::HeaderMap| {
             let body = valid_envelope_body.clone();
             async move {
@@ -294,7 +295,7 @@ async fn http_non_2xx_preserves_status_for_non_json_and_malformed_json() {
 async fn generation_cancels_blocked_http_without_release() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let route = Router::new().route(
-        "/host/a/api/v1/fs/directories",
+        "/api/v1/fs/directories",
         get(move || {
             let tx = tx.clone();
             async move {
@@ -337,11 +338,11 @@ async fn ambiguous_journal_never_repeats_mutation() {
     let observed = sent.clone();
     let route = Router::new()
         .route(
-            "/host/a/api/v1/workspace/operations/{id}",
+            "/api/v1/workspace/operations/{id}",
             get(move || async move { Json(json!({"state":"pending","requestId":id})) }),
         )
         .route(
-            "/host/a/api/v1/workspace/projects",
+            "/api/v1/workspace/projects",
             post(move || {
                 let sent = sent.clone();
                 async move {
@@ -374,7 +375,7 @@ async fn ambiguous_journal_never_repeats_mutation() {
 #[tokio::test]
 async fn pending_mutation_response_retains_request_and_ambiguity() {
     let id = "3941b9de-b16d-4d9a-ae0a-118f90fd91f4";
-    let route=Router::new().route("/host/a/api/v1/workspace/operations/{id}",get(move ||async move {(axum::http::StatusCode::NOT_FOUND,Json(json!({"error":{"code":"OPERATION_NOT_FOUND","message":"missing","retryable":false,"requestId":id,"details":{}}})))})).route("/host/a/api/v1/workspace/projects",post(move ||async move {(axum::http::StatusCode::ACCEPTED,Json(json!({"state":"pending","requestId":id})))}));
+    let route=Router::new().route("/api/v1/workspace/operations/{id}",get(move ||async move {(axum::http::StatusCode::NOT_FOUND,Json(json!({"error":{"code":"OPERATION_NOT_FOUND","message":"missing","retryable":false,"requestId":id,"details":{}}})))})).route("/api/v1/workspace/projects",post(move ||async move {(axum::http::StatusCode::ACCEPTED,Json(json!({"state":"pending","requestId":id})))}));
     let (root, service, host, task) = fixture(route).await;
     let error = MachineClient::new()
         .execute(
@@ -505,13 +506,36 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
     .unwrap();
     assert_eq!(work_route.bots_capability, Some("supervisorBotsV1"));
 
-    // Unattached pairing refuses before probing capabilities (E2E-only invariant).
-    let (root, service, host, task) = fixture(Router::new()).await;
+    // Unattached legacy pairing refuses before probing capabilities (E2E-only invariant).
+    let unattached_root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let unattached_dir = unattached_root.path().join("data");
+    let unattached_host = {
+        let data_dir = unattached_dir.clone();
+        crate::ipc::run_blocking(move || {
+            let mut store =
+                super::super::inventory::Inventory::open_test_loopback(&data_dir).unwrap();
+            let view = store
+                .pair(&super::super::inventory::Pairing {
+                    relay_origin: "https://relay.example".into(),
+                    machine_id: "a".into(),
+                    display_label: "legacy".into(),
+                    grant_scope: GrantScope::Machine,
+                    device_token: "fixture-secret".into(),
+                })
+                .unwrap();
+            Ok(view)
+        })
+        .await
+        .unwrap()
+    };
+    let unattached_service = PairedHostService::open_test_loopback(unattached_dir);
     let error = MachineClient::new()
         .execute(
-            &service,
+            &unattached_service,
             request(
-                &host,
+                &unattached_host,
                 Operation::SupervisorPeerMemorySync {
                     exchange: json!({
                         "fromMachineId": "mach-a",
@@ -525,7 +549,12 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
         .await
         .unwrap_err();
     assert_eq!(error.code, "REPAIR_REQUIRED");
-    cleanup(root, task).await;
+    crate::ipc::run_blocking(move || {
+        unattached_root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
 
     // E2E-attached pairing without `supervisorBotsV1` refuses with `SUPERVISOR_PEER_TOO_OLD`.
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
@@ -774,7 +803,14 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
     }
 
     evict_capabilities_for_host(&host.host_id, host.generation);
-    cleanup(root, server_task).await;
+    server_task.abort();
+    let _ = server_task.await;
+    crate::ipc::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 /// A peer that does not advertise vaultRemoteLeaseV1 (an older build) is refused with the plan's
@@ -856,37 +892,28 @@ async fn real_machine_catalog_replay_checks_digest_and_preserves_metadata() {
     })
     .await
     .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    // Real shared service handlers; the fixture explicitly advertises the catalog
-    // capability still withheld by the production gateway pending downstream gates.
-    let router = Router::new()
+    let gateway = Router::new()
         .route(
-            "/host/a/api/v1/workspace/projects",
+            "/api/v1/workspace/projects",
             get(workspace_api::list).post(workspace_api::register),
         )
         .route(
-            "/host/a/api/v1/workspace/operations/{id}",
+            "/api/v1/workspace/operations/{id}",
             get(workspace_api::operation),
         )
         .with_state(state.clone())
-        .route(
-            "/host/a/api/v1/capabilities",
-            get(|| async { Json(caps("a")) }),
-        )
-        .route(
-            "/api/v1/pair/exchange",
-            post(move || {
-                let token = token.clone();
-                let device = device.clone();
-                async move { Json(json!({"token":token,"machineId":"a","device":device})) }
-            }),
-        );
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        .route("/api/v1/capabilities", get(|| async { Json(caps("a")) }));
+    let relay = MockE2eRelay::spawn_with_token(
+        "a",
+        &token,
+        serde_json::to_value(&device).unwrap(),
+        gateway,
+    )
+    .await;
     let service = PairedHostService::open_test_loopback(root.path().join("native"));
     let host = service
         .pair(PairRequest {
-            relay_origin: origin,
+            relay_origin: relay.origin.clone(),
             pin: Secret("fixture".into()),
             display_label: "fixture".into(),
         })
@@ -944,7 +971,7 @@ async fn real_machine_catalog_replay_checks_digest_and_preserves_metadata() {
     drop(state);
     drop(server);
     drop(service);
-    cleanup(root, task).await;
+    cleanup(root, relay).await;
 }
 
 #[tokio::test]
@@ -1001,7 +1028,7 @@ async fn response_provenance_is_fenced_over_http() {
     for (op, body, path) in cases {
         let operation: Operation = serde_json::from_value(op.clone()).unwrap();
         let route = Router::new().route(
-            &format!("/host/a/api/v1{path}"),
+            &format!("/api/v1{path}"),
             get({
                 let body = body.clone();
                 move || {
@@ -1027,38 +1054,30 @@ async fn response_provenance_is_fenced_over_http() {
 }
 async fn provenance_fixture(
     extra: Router,
-) -> (
-    tempfile::TempDir,
-    PairedHostService,
-    HostView,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let router = Router::new()
-        .route("/api/v1/pair/exchange",post(|| async {Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))}))
-        .route("/host/a/api/v1/capabilities",get(|| async { let mut c=caps("a"); c["capabilities"]=json!(["machineWorkspaceV1","managedWorktreesV1","terminalCreateV1","futureAdditiveV2"]);Json(c)}))
+    let gateway = Router::new()
+        .route("/api/v1/capabilities",get(|| async { let mut c=caps("a"); c["capabilities"]=json!(["machineWorkspaceV1","managedWorktreesV1","terminalCreateV1","futureAdditiveV2"]);Json(c)}))
         .merge(extra).fallback(|| async { (axum::http::StatusCode::NOT_FOUND, Json(json!({"error":{"code":"OPERATION_NOT_FOUND","message":"missing","retryable":false,"requestId":"3941b9de-b16d-4d9a-ae0a-118f90fd91f4","details":{}}}))) });
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let relay = MockE2eRelay::spawn("a", gateway).await;
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
         .pair(PairRequest {
-            relay_origin: origin,
+            relay_origin: relay.origin.clone(),
             pin: Secret("fixture".into()),
             display_label: "fixture".into(),
         })
         .await
         .unwrap();
-    (root, service, host, task)
+    (root, service, host, relay)
 }
 
 #[tokio::test]
 async fn predecessor_epoch_and_additive_capabilities_are_preserved() {
     let row = json!({"target":{"machineId":"a","daemonEpoch":"7","sessionId":"s"},"workspaceId":"wanted","worktree":null,"cwd":"/repo","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"0","endSequence":"0"});
-    let route=Router::new().route("/host/a/api/v1/sessions",get(move || {let row=row.clone();async move {Json(json!({"revision":"1","completeness":"complete","sessions":[row],"unavailableWorkspaceIds":[]}))}}));
+    let route=Router::new().route("/api/v1/sessions",get(move || {let row=row.clone();async move {Json(json!({"revision":"1","completeness":"complete","sessions":[row],"unavailableWorkspaceIds":[]}))}}));
     let (root, service, host, task) = provenance_fixture(route).await;
     let result = MachineClient::new()
         .execute(
@@ -1080,7 +1099,7 @@ async fn predecessor_epoch_and_additive_capabilities_are_preserved() {
 #[tokio::test]
 async fn gatefix_remote_error_never_projects_bearer_text() {
     for code in ["WORKTREE_REMOVED_BRANCH_RETAINED", "fixture-secret"] {
-        let route = Router::new().route("/host/a/api/v1/fs/directories", get(move |headers: axum::http::HeaderMap| async move {
+        let route = Router::new().route("/api/v1/fs/directories", get(move |headers: axum::http::HeaderMap| async move {
             assert_eq!(headers["authorization"], "Bearer fixture-secret");
             (axum::http::StatusCode::CONFLICT, Json(json!({"error": {
                 "code": code, "message": "Bearer fixture-secret", "retryable": false,
@@ -1216,7 +1235,7 @@ fn supervisor_refusal_codes_survive_the_projection() {
 #[tokio::test]
 async fn gatefix_journal_error_uses_the_same_safe_projection() {
     let id = "3941b9de-b16d-4d9a-ae0a-118f90fd91f4";
-    let route = Router::new().route("/host/a/api/v1/workspace/operations/{id}", get(move || async move {
+    let route = Router::new().route("/api/v1/workspace/operations/{id}", get(move || async move {
         Json(json!({"state":"completed", "requestId":id, "outcome":{"kind":"error", "error":{
             "code":"WORKTREE_REMOVED_PRUNE_FAILED", "message":"fixture-secret", "retryable":false,
             "requestId":id, "details":{"branch":"fixture-secret", "pruned":false, "worktreeRemoved":true}
@@ -1260,8 +1279,8 @@ async fn gatefix_create_only_peer_receives_zero_socket_requests() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed = attempts.clone();
     let route = Router::new()
-        .route("/host/a/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"0","endSequence":"0"}})) }))
-        .route("/host/a/api/v1/terminal/s", get(move || { let attempts = attempts.clone(); async move {
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"0","endSequence":"0"}})) }))
+        .route("/api/v1/terminal/s", get(move || { let attempts = attempts.clone(); async move {
             attempts.fetch_add(1, Ordering::SeqCst);
             axum::http::StatusCode::FORBIDDEN
         }}));
@@ -1504,7 +1523,7 @@ async fn paste_upload_chunk_executes_and_returns_result() {
     let journal_id = req_id.clone();
     let route = Router::new()
         .route(
-            "/host/a/api/v1/workspace/operations/{id}",
+            "/api/v1/workspace/operations/{id}",
             get(move || async move {
                 (
                     axum::http::StatusCode::NOT_FOUND,
@@ -1521,7 +1540,7 @@ async fn paste_upload_chunk_executes_and_returns_result() {
             }),
         )
         .route(
-            "/host/a/api/v1/workspace/paste-upload",
+            "/api/v1/workspace/paste-upload",
             post(|body: axum::body::Bytes| async move {
                 let req: m::PasteUploadChunkRequest =
                     m::decode_json(&body, m::MACHINE_JSON_MAX_BYTES).unwrap();
@@ -1558,7 +1577,7 @@ async fn paste_upload_chunk_executes_and_returns_result() {
 }
 
 #[tokio::test]
-async fn gatefix_p06_relay_ticket_failure_surfaces_typed_error_without_ws_retry() {
+async fn gatefix_p06_relay_allocation_failure_surfaces_typed_error_without_ws_retry() {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -1569,74 +1588,79 @@ async fn gatefix_p06_relay_ticket_failure_surfaces_typed_error_without_ws_retry(
             axum::http::StatusCode::UNAUTHORIZED,
             "UNAUTHORIZED",
             Some(json!({
-                "error": {
-                    "code": "UNAUTHORIZED",
-                    "message": "Revoked credential",
-                    "retryable": false,
-                    "requestId": "3941b9de-b16d-4d9a-ae0a-118f90fd91f4",
-                    "details": { "status": 401 }
-                }
+                "code": "TOKEN_REVOKED",
+                "message": "Revoked credential"
             })),
         ),
         (
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMITED",
             Some(json!({
-                "error": {
-                    "code": "RATE_LIMITED",
-                    "message": "Rate limit exceeded",
-                    "retryable": true,
-                    "requestId": "3941b9de-b16d-4d9a-ae0a-118f90fd91f4",
-                    "details": { "status": 429 }
-                }
+                "code": "RATE_LIMITED",
+                "message": "Rate limit exceeded"
             })),
         ),
         (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "MACHINE_SERVICE_UNAVAILABLE",
+            "HOST_UNAVAILABLE",
             None,
         ),
-        (axum::http::StatusCode::NOT_FOUND, "NOT_FOUND", None),
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            "PAIRED_HOST_WRONG_MACHINE",
+            Some(json!({
+                "code": "MACHINE_NOT_FOUND",
+                "message": "missing"
+            })),
+        ),
     ] {
         let ws_attempts = Arc::new(AtomicUsize::new(0));
         let ws_attempts_clone = ws_attempts.clone();
-        let body_clone = json_body.clone();
-        let route = Router::new()
+        let fail_next_alloc = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let arm_fail = fail_next_alloc.clone();
+        let evict_host_id = Arc::new(std::sync::Mutex::new(None::<String>));
+        let evict_host_id_cb = evict_host_id.clone();
+        let gateway = Router::new()
             .route(
-                "/host/a/api/v1/sessions/s",
+                "/api/v1/capabilities",
                 get(|| async {
-                    Json(json!({
-                        "status": "running",
-                        "session": {
-                            "target": { "machineId": "a", "daemonEpoch": "1", "sessionId": "s" },
-                            "workspaceId": "w",
-                            "worktree": null,
-                            "cwd": "/fixture",
-                            "cols": 80,
-                            "rows": 24,
-                            "running": true,
-                            "providerSession": null,
-                            "startSequence": "0",
-                            "endSequence": "0"
-                        }
-                    }))
+                    let mut c = caps("a");
+                    c["capabilities"] =
+                        json!(["machineWorkspaceV1", "terminalCreateV1", "terminalStreamV1"]);
+                    Json(c)
                 }),
             )
             .route(
-                "/host/a/api/v1/socket-ticket",
-                post(move || {
-                    let body = body_clone.clone();
+                "/api/v1/sessions/s",
+                get(move || {
+                    let arm_fail = arm_fail.clone();
+                    let evict_host_id_cb = evict_host_id_cb.clone();
                     async move {
-                        if let Some(b) = body {
-                            (status_code, Json(b)).into_response()
-                        } else {
-                            status_code.into_response()
+                        arm_fail.store(true, Ordering::SeqCst);
+                        if let Some(id) = evict_host_id_cb.lock().unwrap().as_deref() {
+                            super::super::secure_http::evict_sessions(id, None);
+                            super::super::relay_mux::evict_host(id);
                         }
+                        Json(json!({
+                            "status": "running",
+                            "session": {
+                                "target": { "machineId": "a", "daemonEpoch": "1", "sessionId": "s" },
+                                "workspaceId": "w",
+                                "worktree": null,
+                                "cwd": "/fixture",
+                                "cols": 80,
+                                "rows": 24,
+                                "running": true,
+                                "providerSession": null,
+                                "startSequence": "0",
+                                "endSequence": "0"
+                            }
+                        }))
                     }
                 }),
             )
             .route(
-                "/host/a/api/v1/terminal/s",
+                "/api/v1/terminal/s",
                 get(move || {
                     let attempts = ws_attempts_clone.clone();
                     async move {
@@ -1646,50 +1670,28 @@ async fn gatefix_p06_relay_ticket_failure_surfaces_typed_error_without_ws_retry(
                 }),
             );
 
+        let hook_body = json_body.clone();
+        let hook: super::super::test_e2e_relay::AllocationHook = Arc::new(move |_req| {
+            if fail_next_alloc.load(Ordering::SeqCst) {
+                Some((status_code, hook_body.clone()))
+            } else {
+                None
+            }
+        });
         let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let router = Router::new()
-            .route(
-                "/api/v1/pair/exchange",
-                post(|| async {
-                    Json(json!({
-                        "token": "fixture-secret",
-                        "machineId": "a",
-                        "device": {
-                            "id": "d",
-                            "name": "d",
-                            "permission": "control",
-                            "accessScope": "machine",
-                            "createdAt": 1,
-                            "lastSeenAt": 1
-                        }
-                    }))
-                }),
-            )
-            .route(
-                "/host/a/api/v1/capabilities",
-                get(|| async {
-                    let mut c = caps("a");
-                    c["capabilities"] =
-                        json!(["machineWorkspaceV1", "terminalCreateV1", "terminalStreamV1"]);
-                    Json(c)
-                }),
-            )
-            .merge(route);
-
-        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let relay = MockE2eRelay::spawn_with_allocation_hook("a", gateway, hook).await;
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
         let host = service
             .pair(PairRequest {
-                relay_origin: origin,
+                relay_origin: relay.origin.clone(),
                 pin: Secret("fixture".into()),
                 display_label: "fixture".into(),
             })
             .await
             .unwrap();
+        *evict_host_id.lock().unwrap() = Some(host.host_id.clone());
 
         let descriptor = crate::terminal::paired_daemon::Descriptor {
             host_id: host.host_id,
@@ -1705,35 +1707,19 @@ async fn gatefix_p06_relay_ticket_failure_surfaces_typed_error_without_ws_retry(
         let result = MachineClient::new()
             .attach_terminal(&service, &descriptor)
             .await;
-        cleanup(root, task).await;
+        cleanup(root, relay).await;
 
         assert_eq!(
             ws_attempts.load(Ordering::SeqCst),
             0,
-            "No WebSocket retry must be attempted when ticket minting fails on relay transport ({})",
-            expected_code
+            "No WebSocket dial must be attempted when E2E session allocation fails ({expected_code})"
         );
 
         let err = match result {
             Err(e) => e,
-            Ok(_) => panic!("ticket mint failure must be returned as an error"),
+            Ok(_) => panic!("allocation failure must be returned as an error"),
         };
         assert_eq!(err.code, expected_code);
-        let machine_err = err
-            .machine_error
-            .expect("structured machine error must be preserved");
-        assert_eq!(machine_err.code, expected_code);
-        assert_eq!(
-            machine_err.details.get("status").and_then(|v| v.as_u64()),
-            Some(status_code.as_u16() as u64)
-        );
-        assert_eq!(
-            machine_err
-                .details
-                .get("httpStatus")
-                .and_then(|v| v.as_u64()),
-            Some(status_code.as_u16() as u64)
-        );
     }
 }
 
@@ -1937,31 +1923,8 @@ async fn test_p14_inventory_mutation_emits_inventory_changed_event() {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let router = Router::new()
-        .route(
-            "/api/v1/pair/exchange",
-            post(|| async {
-                Json(json!({
-                    "token": "fixture-secret",
-                    "machineId": "a",
-                    "device": {
-                        "id": "d",
-                        "name": "d",
-                        "permission": "control",
-                        "accessScope": "machine",
-                        "createdAt": 1,
-                        "lastSeenAt": 1
-                    }
-                }))
-            }),
-        )
-        .route(
-            "/host/a/api/v1/capabilities",
-            get(|| async { Json(caps("a")) }),
-        );
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let gateway = Router::new().route("/api/v1/capabilities", get(|| async { Json(caps("a")) }));
+    let relay = MockE2eRelay::spawn("a", gateway).await;
     let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1972,7 +1935,7 @@ async fn test_p14_inventory_mutation_emits_inventory_changed_event() {
     // 1. Pair mutation
     let host = service
         .pair(PairRequest {
-            relay_origin: origin,
+            relay_origin: relay.origin.clone(),
             pin: Secret("fixture".into()),
             display_label: "fixture".into(),
         })
@@ -2023,39 +1986,14 @@ async fn test_p14_inventory_mutation_emits_inventory_changed_event() {
         Some(host.generation.0.to_string().as_str())
     );
 
-    task.abort();
+    cleanup(root, relay).await;
 }
 
 #[tokio::test]
-async fn test_r4_n1_migrate_event_carries_correlated_host_view() {
+async fn test_r4_n1_migrate_legacy_refuses_with_repair_required_and_emits_no_event() {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let router = Router::new()
-        .route(
-            "/api/v1/pair/exchange",
-            post(|| async {
-                Json(json!({
-                    "token": "fixture-secret",
-                    "machineId": "a",
-                    "device": {
-                        "id": "d",
-                        "name": "d",
-                        "permission": "control",
-                        "accessScope": "machine",
-                        "createdAt": 1,
-                        "lastSeenAt": 1
-                    }
-                }))
-            }),
-        )
-        .route(
-            "/host/a/api/v1/capabilities",
-            get(|| async { Json(caps("a")) }),
-        );
-    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2063,43 +2001,27 @@ async fn test_r4_n1_migrate_event_carries_correlated_host_view() {
         let _ = tx.send(event);
     }));
 
-    let receipt = service
+    let err = service
         .migrate_legacy(super::super::service::MigrationRequest {
-            relay_origin: origin,
+            relay_origin: "http://127.0.0.1:1".into(),
             machine_id: "a".into(),
             display_label: "fixture".into(),
             device_token: Secret("fixture-secret".into()),
         })
         .await
-        .unwrap();
+        .unwrap_err();
 
-    let event = rx
-        .try_recv()
-        .expect("migrate must emit the inventory changed event");
-    assert_eq!(event.r#type, "migrate");
-    assert_eq!(event.host_id.as_deref(), Some(receipt.host_id.as_str()));
-    assert_eq!(
-        event.generation.as_deref(),
-        Some(receipt.generation.0.to_string().as_str())
+    assert_eq!(err.code, "REPAIR_REQUIRED");
+    assert!(
+        rx.try_recv().is_err(),
+        "rejected legacy migration must not emit an inventory event"
     );
-    let event_host = event
-        .host
-        .as_ref()
-        .expect("R4-N1: migrate event must carry the correlated host view");
-    assert_eq!(event_host.host_id, receipt.host_id);
-    assert_eq!(event_host.generation, receipt.generation);
-
-    // The GUI fence keys on the serialized hostId/generation pair — assert the
-    // exact wire shape the IPC layer delivers to pairedHostInventory.ts.
-    let json_val = serde_json::to_value(&event).unwrap();
-    assert_eq!(json_val["type"], "migrate");
-    assert_eq!(json_val["host"]["hostId"], receipt.host_id);
-    assert_eq!(
-        json_val["host"]["generation"],
-        receipt.generation.0.to_string()
-    );
-
-    cleanup(root, task).await;
+    crate::ipc::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
 }
 
 #[test]
@@ -2137,64 +2059,38 @@ fn test_r5_n3_machine_rejection_stays_definitive_and_transport_uncertainty_relab
     );
 }
 
-#[tokio::test]
-async fn http_504_relay_stage_allowlist_and_forgery_rejection() {
+#[test]
+fn http_504_relay_stage_allowlist_and_forgery_rejection() {
     for (status_code, stage_header, expected_stage) in [
         (
-            axum::http::StatusCode::GATEWAY_TIMEOUT,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
             Some(crate::remote::relay_server::RELAY_STAGE_DATA_PAIRING_TIMEOUT),
             Some(crate::remote::relay_server::RELAY_STAGE_DATA_PAIRING_TIMEOUT),
         ),
         (
-            axum::http::StatusCode::GATEWAY_TIMEOUT,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
             Some(crate::remote::relay_server::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
             Some(crate::remote::relay_server::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
         ),
         (
-            axum::http::StatusCode::GATEWAY_TIMEOUT,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
             Some("unknown_forged_stage"),
             None,
         ),
         (
-            axum::http::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::BAD_GATEWAY,
             Some(crate::remote::relay_server::RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT),
             None,
         ),
     ] {
-        let route = Router::new().route(
-            "/host/a/api/v1/fs/directories",
-            get(move || async move {
-                let mut response = (status_code, "gateway error").into_response();
-                if let Some(stage) = stage_header {
-                    response.headers_mut().insert(
-                        crate::remote::relay_server::RELAY_STAGE_HEADER,
-                        axum::http::HeaderValue::from_static(stage),
-                    );
-                }
-                response
-            }),
-        );
-        let (root, service, host, task) = fixture(route).await;
-        let error = MachineClient::new()
-            .execute(
-                &service,
-                request(
-                    &host,
-                    Operation::Directories {
-                        path: None,
-                        include_hidden: false,
-                    },
-                ),
-            )
-            .await
-            .unwrap_err();
+        let sanitized = stage_header.and_then(sanitize_relay_stage);
+        let error = map_operation_http_error(status_code, None, sanitized, b"gateway error");
         let machine_err = error.machine_error.expect("machine error present");
         let stage = machine_err
             .details
             .get("relayStage")
             .and_then(|v| v.as_str());
         assert_eq!(stage, expected_stage);
-        cleanup(root, task).await;
     }
 }
 
@@ -2226,22 +2122,48 @@ async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     )
 }
 
+async fn fixture_direct_race(
+    extra: Router,
+) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
+    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let gateway = Router::new()
+        .route("/api/v1/capabilities", get(|| async { Json(caps("a")) }))
+        .merge(extra);
+    let relay =
+        MockE2eRelay::spawn_with_relay_delay("a", gateway, std::time::Duration::from_millis(25))
+            .await;
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = service
+        .pair(PairRequest {
+            relay_origin: relay.origin.clone(),
+            pin: Secret("fixture".into()),
+            display_label: "fixture".into(),
+        })
+        .await
+        .unwrap();
+    (root, service, host, relay)
+}
+
 #[tokio::test]
 async fn published_direct_route_carries_machine_requests() {
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
-    let (origin, direct) = serve(Router::new().route(
-        "/api/v1/capabilities",
-        get(move || {
-            let hits = counted.clone();
-            async move {
-                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Json(caps("a"))
-            }
-        }),
-    ))
-    .await;
-    let (root, service, host, task) = fixture(Router::new()).await;
+    let (root, service, host, task) = fixture_direct_race(Router::new()).await;
+    let direct = task
+        .spawn_direct(Router::new().route(
+            "/api/v1/capabilities",
+            get(move || {
+                let hits = counted.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(caps("a"))
+                }
+            }),
+        ))
+        .await;
+    let origin = direct.origin.clone();
     let epoch = publish_direct(&host, origin.clone());
     MachineClient::new()
         .execute(&service, request(&host, Operation::Capabilities))
@@ -2253,7 +2175,7 @@ async fn published_direct_route_carries_machine_requests() {
         Some((origin, epoch))
     );
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
-    direct.abort();
+    direct.shutdown().await;
     cleanup(root, task).await;
 }
 
@@ -2282,28 +2204,12 @@ async fn mutation_over_lost_direct_is_not_resent_over_relay() {
             ),
         )
     };
-    // The direct adapter answers reads, then drops the connection mid-mutation
-    // (a panicking handler aborts its connection task).
-    let (origin, direct) = serve(
-        Router::new()
-            .route("/api/v1/capabilities", get(|| async { Json(caps("a")) }))
-            .route("/api/v1/workspace/operations/{id}", get(not_found))
-            .route(
-                "/api/v1/workspace/projects",
-                post(|| async {
-                    panic!("direct adapter drops the mutation connection");
-                    #[allow(unreachable_code)]
-                    ""
-                }),
-            ),
-    )
-    .await;
     let relay_posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = relay_posts.clone();
     let relay = Router::new()
-        .route("/host/a/api/v1/workspace/operations/{id}", get(not_found))
+        .route("/api/v1/workspace/operations/{id}", get(not_found))
         .route(
-            "/host/a/api/v1/workspace/projects",
+            "/api/v1/workspace/projects",
             post(move || {
                 let seen = seen.clone();
                 async move {
@@ -2312,8 +2218,32 @@ async fn mutation_over_lost_direct_is_not_resent_over_relay() {
                 }
             }),
         );
-    let (root, service, host, task) = fixture(relay).await;
-    publish_direct(&host, origin);
+    let (root, service, host, task) = fixture_direct_race(relay).await;
+    // The direct adapter answers reads, then drops the direct link mid-mutation.
+    let drop_slot: std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let drop_for_route = std::sync::Arc::clone(&drop_slot);
+    let direct = task
+        .spawn_direct(
+            Router::new()
+                .route("/api/v1/capabilities", get(|| async { Json(caps("a")) }))
+                .route("/api/v1/workspace/operations/{id}", get(not_found))
+                .route(
+                    "/api/v1/workspace/projects",
+                    post(move || {
+                        let drop_for_route = std::sync::Arc::clone(&drop_for_route);
+                        async move {
+                            if let Some(tx) = drop_for_route.lock().unwrap().as_ref() {
+                                let _ = tx.send(true);
+                            }
+                            std::future::pending::<&'static str>().await
+                        }
+                    }),
+                ),
+        )
+        .await;
+    *drop_slot.lock().unwrap() = Some(direct.shutdown.clone());
+    publish_direct(&host, direct.origin.clone());
     let error = MachineClient::new()
         .execute(
             &service,
@@ -2334,7 +2264,7 @@ async fn mutation_over_lost_direct_is_not_resent_over_relay() {
     assert_eq!(relay_posts.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id), None);
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
-    direct.abort();
+    direct.shutdown().await;
     cleanup(root, task).await;
 }
 
@@ -2346,30 +2276,10 @@ async fn file_read_over_lost_direct_retries_once_over_relay() {
         "machineWorkspaceV1",
         "pairedFileReadV1"
     ]);
-    // The direct adapter answers the capability probe, then drops the file-read connection.
-    let (origin, direct) = serve(
-        Router::new()
-            .route(
-                "/api/v1/capabilities",
-                get(move || {
-                    let c = direct_caps.clone();
-                    async move { Json(c) }
-                }),
-            )
-            .route(
-                "/api/v1/workspace/file-read",
-                post(|| async {
-                    panic!("direct adapter drops the file-read connection");
-                    #[allow(unreachable_code)]
-                    ""
-                }),
-            ),
-    )
-    .await;
     let relay_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = relay_reads.clone();
     let relay = Router::new().route(
-        "/host/a/api/v1/workspace/file-read",
+        "/api/v1/workspace/file-read",
         post(move || {
             let seen = seen.clone();
             async move {
@@ -2378,8 +2288,37 @@ async fn file_read_over_lost_direct_retries_once_over_relay() {
             }
         }),
     );
-    let (root, service, host, task) = fixture(relay).await;
-    publish_direct(&host, origin);
+    let (root, service, host, task) = fixture_direct_race(relay).await;
+    // The direct adapter answers the capability probe, then drops the direct link mid-file-read.
+    let drop_slot: std::sync::Arc<std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let drop_for_route = std::sync::Arc::clone(&drop_slot);
+    let direct = task
+        .spawn_direct(
+            Router::new()
+                .route(
+                    "/api/v1/capabilities",
+                    get(move || {
+                        let c = direct_caps.clone();
+                        async move { Json(c) }
+                    }),
+                )
+                .route(
+                    "/api/v1/workspace/file-read",
+                    post(move || {
+                        let drop_for_route = std::sync::Arc::clone(&drop_for_route);
+                        async move {
+                            if let Some(tx) = drop_for_route.lock().unwrap().as_ref() {
+                                let _ = tx.send(true);
+                            }
+                            std::future::pending::<&'static str>().await
+                        }
+                    }),
+                ),
+        )
+        .await;
+    *drop_slot.lock().unwrap() = Some(direct.shutdown.clone());
+    publish_direct(&host, direct.origin.clone());
     let response = MachineClient::new()
         .execute(
             &service,
@@ -2405,7 +2344,7 @@ async fn file_read_over_lost_direct_retries_once_over_relay() {
         other => panic!("unexpected result {other:?}"),
     }
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
-    direct.abort();
+    direct.shutdown().await;
     cleanup(root, task).await;
 }
 
@@ -2628,7 +2567,7 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
     let send_route = Router::new().route(
-        "/host/a/api/v1/agent-control/sessions/s-1/send",
+        "/api/v1/agent-control/sessions/s-1/send",
         post(move || {
             let counted = counted.clone();
             async move {
@@ -2693,7 +2632,7 @@ async fn an_old_paired_host_without_ack_capability_refuses_unsupported() {
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
     let ack_route = Router::new().route(
-        "/host/a/api/v1/agent-control/sessions/s-1/ack",
+        "/api/v1/agent-control/sessions/s-1/ack",
         post(move || {
             let counted = counted.clone();
             async move {
@@ -2755,7 +2694,7 @@ async fn episode_ack_never_posts_to_a_v1_only_peer() {
     let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = hits.clone();
     let extra = Router::new().route(
-        "/host/a/api/v1/agent-control/sessions/s-1/ack",
+        "/api/v1/agent-control/sessions/s-1/ack",
         post(move || {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async { Json(json!({"session": {"sessionId": "s-1", "read": true}})) }
@@ -2816,7 +2755,7 @@ async fn delayed_paired_http_ack_does_not_read_a_newer_episode() {
     bus.publish(draft(crate::agent_control::AgentControlState::Idle, None));
     let peer_bus = bus.clone();
     let extra = Router::new().route(
-        "/host/a/api/v1/agent-control/sessions/s-1/ack",
+        "/api/v1/agent-control/sessions/s-1/ack",
         post(move |Json(body): Json<serde_json::Value>| {
             let peer_bus = peer_bus.clone();
             async move {
@@ -3260,80 +3199,153 @@ fn a_chat_turn_is_sent_up_to_the_holders_limit() {
     );
 }
 
-/// A pairing without the host's end-to-end attach key refuses a peer operation with
-/// `REPAIR_REQUIRED` before the capability probe: the holder receives no request at all.
+/// A legacy pairing without the host's end-to-end attach key is refused with
+/// `REPAIR_REQUIRED` for every operation (regular HTTP and supervisor peer) before any
+/// network request is sent.
 #[tokio::test]
-async fn a_peer_operation_without_an_attach_key_is_refused_before_anything_is_sent() {
+async fn a_legacy_pairing_without_an_attach_key_is_refused_before_anything_is_sent() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
-    let peer_route = Router::new().route(
-        "/host/a/api/v1/supervisor/peer/read",
-        post(move || {
-            let counted = counted.clone();
-            async move {
-                counted.fetch_add(1, Ordering::SeqCst);
-                Json(json!({"lanes": []}))
-            }
-        }),
-    );
-    let (root, service, host, task) = fixture_identity_capabilities(
-        peer_route,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        vec![crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY],
-    )
+    let (origin, server) = serve(Router::new().fallback(move || {
+        let counted = counted.clone();
+        async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"ok": true}))
+        }
+    }))
     .await;
-    let operation = Operation::SupervisorRead {
-        request: crate::daemon::protocol::SupervisorReadAction::Snapshot,
-        supervisor_id: None,
-    };
-    let error = MachineClient::new()
-        .execute(&service, request(&host, operation))
+    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
-        .unwrap_err();
-    cleanup(root, task).await;
-    assert_eq!(error.code, "REPAIR_REQUIRED");
+        .unwrap();
+    let data_dir = root.path().join("data");
+    let host = {
+        let data_dir = data_dir.clone();
+        let origin = origin.clone();
+        crate::ipc::run_blocking(move || {
+            let mut store =
+                super::super::inventory::Inventory::open_test_loopback(&data_dir).unwrap();
+            let view = store
+                .pair(&super::super::inventory::Pairing {
+                    relay_origin: origin,
+                    machine_id: "a".into(),
+                    display_label: "legacy".into(),
+                    device_token: "fixture-secret".into(),
+                    grant_scope: super::super::inventory::GrantScope::Machine,
+                })
+                .unwrap();
+            Ok(view)
+        })
+        .await
+        .unwrap()
+    };
+    let service = PairedHostService::open_test_loopback(data_dir);
+    for operation in [
+        Operation::Capabilities,
+        Operation::Directories {
+            path: None,
+            include_hidden: false,
+        },
+        Operation::SupervisorRead {
+            request: crate::daemon::protocol::SupervisorReadAction::Snapshot,
+            supervisor_id: None,
+        },
+    ] {
+        let error = MachineClient::new()
+            .execute(&service, request(&host, operation))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "REPAIR_REQUIRED");
+    }
+    server.abort();
+    crate::ipc::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
-        "a peer read must not reach the plaintext relay"
+        "no HTTP request may reach the plaintext relay without an attach key"
     );
 }
 
-/// A holder events socket for the standby supervisor relay is refused with `REPAIR_REQUIRED`
-/// when the pairing has no end-to-end attach key: no ticket is minted and no socket opened, so
-/// the panel frames never ride the plaintext relay.
+/// Every relay WebSocket (supervisor events and terminal attach) is refused with
+/// `REPAIR_REQUIRED` when the pairing has no end-to-end attach key: nothing hits the network.
 #[tokio::test]
-async fn supervisor_events_without_an_attach_key_open_no_socket() {
+async fn sockets_without_an_attach_key_open_no_socket() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let hits = std::sync::Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
-    let any_route = Router::new().fallback(move || {
+    let (origin, server) = serve(Router::new().fallback(move || {
         let counted = counted.clone();
         async move {
             counted.fetch_add(1, Ordering::SeqCst);
             Json(json!({"ticket": "t"}))
         }
-    });
-    let (root, service, host, task) = fixture_identity_capabilities(
-        any_route,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        vec![],
-    )
+    }))
     .await;
-    hits.store(0, Ordering::SeqCst);
+    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        .await
+        .unwrap();
+    let data_dir = root.path().join("data");
+    let host = {
+        let data_dir = data_dir.clone();
+        let origin = origin.clone();
+        crate::ipc::run_blocking(move || {
+            let mut store =
+                super::super::inventory::Inventory::open_test_loopback(&data_dir).unwrap();
+            let view = store
+                .pair(&super::super::inventory::Pairing {
+                    relay_origin: origin,
+                    machine_id: "a".into(),
+                    display_label: "legacy".into(),
+                    device_token: "fixture-secret".into(),
+                    grant_scope: super::super::inventory::GrantScope::Machine,
+                })
+                .unwrap();
+            Ok(view)
+        })
+        .await
+        .unwrap()
+    };
+    let service = PairedHostService::open_test_loopback(data_dir);
     let opened = MachineClient::new()
         .open_supervisor_events(&service, host.host_id.clone(), host.generation)
         .await;
-    cleanup(root, task).await;
     assert_eq!(
         opened.err().map(|error| error.code),
         Some("REPAIR_REQUIRED".to_owned())
     );
+    let descriptor = crate::terminal::paired_daemon::Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let terminal = MachineClient::new()
+        .attach_terminal(&service, &descriptor)
+        .await;
+    assert_eq!(
+        terminal.err().map(|error| error.code),
+        Some("REPAIR_REQUIRED".to_owned())
+    );
+    server.abort();
+    crate::ipc::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
-        "the events socket must not reach the plaintext relay"
+        "no socket request may reach the plaintext relay without an attach key"
     );
 }
 
@@ -3410,4 +3422,70 @@ fn a_fence_push_refuses_a_supervisor_id_that_is_not_a_bot_id() {
         push(Some(json!("work"))),
         Ok(Operation::SupervisorFence { supervisor_id: Some(id), .. }) if id == "work"
     ));
+}
+
+#[test]
+fn resource_processes_and_kill_process_routes_are_e2e_only_and_preserve_error_codes() {
+    let list_all: Operation =
+        serde_json::from_value(json!({ "kind": "resourceProcesses" })).unwrap();
+    assert!(!list_all.is_mutation());
+    let route = list_all.route().expect("list route");
+    assert_eq!(route.method, Method::GET);
+    assert_eq!(route.segments, vec!["resources", "processes"]);
+    assert_eq!(route.capability, Some("resourceProcessesV1"));
+    assert!(route.e2e_only);
+    assert!(route.idempotent);
+    assert_eq!(route.response_limit, m::PROCESS_LIST_JSON_MAX_BYTES);
+    assert!(route.query.is_empty());
+
+    let list_session = Operation::ResourceProcesses {
+        session_id: Some("sess-1".into()),
+    };
+    let route = list_session.route().expect("session list route");
+    assert_eq!(route.query, vec![("sessionId".into(), "sess-1".into())]);
+
+    let bad_session = Operation::ResourceProcesses {
+        session_id: Some("".into()),
+    };
+    assert_eq!(bad_session.route().err().unwrap().code, "INVALID_REQUEST");
+
+    let kill: Operation = serde_json::from_value(json!({
+        "kind": "killProcess",
+        "pid": 4321,
+        "startedAt": 99_000u64,
+    }))
+    .unwrap();
+    assert!(kill.is_mutation());
+    let route = kill.route().expect("kill route");
+    assert_eq!(route.method, Method::POST);
+    assert_eq!(route.segments, vec!["resources", "processes", "kill"]);
+    assert_eq!(route.capability, Some("resourceProcessesV1"));
+    assert!(route.e2e_only);
+    assert!(!route.idempotent);
+    assert_eq!(route.request_id, None);
+    let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body, json!({ "pid": 4321, "startedAt": 99_000u64 }));
+
+    let zero_kill = Operation::KillProcess {
+        pid: 0,
+        started_at: None,
+    };
+    assert_eq!(zero_kill.route().err().unwrap().code, "INVALID_REQUEST");
+
+    for code in [
+        "PROCESS_NOT_FOUND",
+        "PROCESS_PROTECTED",
+        "PROCESS_IDENTITY_MISMATCH",
+        "PERMISSION_DENIED",
+    ] {
+        let projected = project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "remote prose".into(),
+            retryable: false,
+            request_id: "00000000-0000-0000-0000-000000000000".into(),
+            details: Default::default(),
+        });
+        assert_eq!(projected.code, code);
+        assert!(!projected.message.contains("remote prose"));
+    }
 }

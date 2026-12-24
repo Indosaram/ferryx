@@ -18,6 +18,8 @@ pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
 pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
 /// Batched terminal identities for listing without per-session requests.
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
+/// On-demand process listing and force-termination in the Resource Viewer.
+pub const RESOURCE_PROCESSES_CAPABILITY: &str = "resourceProcessesV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.
@@ -2040,6 +2042,19 @@ pub enum DaemonRequest {
     },
     /// Host load and per-session process cost, sampled by the daemon on demand.
     ResourceUsage,
+    /// On-demand process table sample (whole host or one session's subtree). Gated by `resourceProcessesV1`.
+    #[serde(rename_all = "camelCase")]
+    ResourceProcesses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    /// Force-terminate one process by PID with optional start-time identity check. Gated by `resourceProcessesV1`.
+    #[serde(rename_all = "camelCase")]
+    KillProcess {
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
+    },
     /// Compat for GUIs before mobile-standalone-diff-removal: terminal turns are no longer
     /// snapshotted, so the daemon always answers an empty `TurnSourcesOk`. Remove at the next
     /// DAEMON_PROTOCOL_VERSION bump.
@@ -3074,6 +3089,11 @@ pub enum DaemonResponse {
     ResourceUsageOk {
         snapshot: crate::daemon::resource_usage::HostResourceSnapshot,
     },
+    #[serde(rename_all = "camelCase")]
+    ResourceProcessesOk {
+        snapshot: crate::daemon::resource_usage::ProcessListSnapshot,
+    },
+    KillProcessOk,
     #[serde(rename_all = "camelCase")]
     /// Always empty; see `DaemonRequest::TurnSources`.
     TurnSourcesOk {

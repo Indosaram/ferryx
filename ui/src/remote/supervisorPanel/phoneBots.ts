@@ -2,7 +2,7 @@
 // which computer serves the chosen bot. The phone talks to that computer over the connection it
 // already has and names the bot on every supervisor call, so a computer that stopped hosting it
 // refuses instead of answering with another bot's data.
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   botOutcomeOf,
@@ -128,6 +128,12 @@ export function servingMachine(bot: SupervisorBot, listedBy: string, connected: 
   return bot.hostedBy.find(connected) ?? null;
 }
 
+/** How long one computer may take over its first list while another connected one could answer. */
+export const BOT_LIST_PATIENCE_MS = 8_000;
+const BOT_LIST_RETRY_MS = 1_000;
+const BOT_LIST_RETRY_MAX_MS = 30_000;
+const NONE_FAILED: ReadonlySet<string> = new Set();
+
 export type PhoneBots = {
   /** Null while there is no list: an older computer, or none connected. */
   readonly view: BotsView | null;
@@ -151,6 +157,14 @@ export type PhoneBots = {
   readonly unreadable: string | null;
   /** What the panel shows instead of a computer's answer: still listing, or the bot unreadable. */
   readonly panelOverride: PanelState | null;
+  /**
+   * What the desktop-width panel shows while no computer is known to run the supervisor, instead
+   * of offering to turn one on: the list is not read yet, or its holder is out of reach. Null once
+   * the list says that nobody holds the bot, and for computers without the bot list.
+   */
+  readonly unsettled: PanelState | null;
+  /** The connected holder the list names for the only bot, for a panel no snapshot pinned. */
+  readonly listedHolderId: string | null;
   /** Where the chat sends: the bot's lease holder, which may be out of reach (sends then queue). */
   readonly chatHolderId: string | null;
   /** Computers the chat may queue on: only those hosting the same bot. */
@@ -166,14 +180,18 @@ export function usePhoneBots(input: {
 }): PhoneBots {
   const { enabled, machines, holderId, fetchFor, bus } = input;
   // One listing computer for as long as it stays connected: "here" must not wander.
+  // One that did not answer gives way to the next, until every connected one failed.
   const listedRef = useRef<string | null>(null);
-  const listedBy = !enabled
-    ? null
-    : listedRef.current && fetchFor(listedRef.current)
-      ? listedRef.current
-      : holderId && fetchFor(holderId)
-        ? holderId
-        : (machines.find((machine) => machine.state === "ok" && fetchFor(machine.machineId))?.machineId ?? null);
+  const [failedLists, setFailedLists] = useState(NONE_FAILED);
+  const linked = enabled ? machines.filter((machine) => fetchFor(machine.machineId)) : [];
+  const candidates = [
+    ...linked.filter((machine) => machine.machineId === listedRef.current),
+    ...linked.filter((machine) => machine.machineId === holderId),
+    ...linked.filter((machine) => machine.state === "ok"),
+    ...linked.filter((machine) => machine.state === "error" || machine.state === "offline"),
+  ].map((machine) => machine.machineId);
+  const listedBy = candidates.find((machineId) => !failedLists.has(machineId)) ?? candidates[0] ?? null;
+  const another = candidates.some((machineId) => machineId !== listedBy && !failedLists.has(machineId));
   listedRef.current = listedBy;
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
@@ -198,8 +216,31 @@ export function usePhoneBots(input: {
         : null,
     [listedBy],
   );
-  const { view, loading, reload } = useSupervisorBots(directory);
+  const { view, loading, read, failures, reload } = useSupervisorBots(directory);
   const selected = useSelectedBot();
+
+  // A first list that fails, or takes too long, is asked of the next connected computer; with
+  // none left, and for a list that was read before, the same one is asked again.
+  const rounds = useRef(0);
+  useEffect(() => {
+    if (read && failures === 0) rounds.current = 0;
+    if (!listedBy || (failures === 0 && !(loading && another))) return;
+    const giveUp = () => setFailedLists((failed) => new Set(failed).add(listedBy));
+    if (failures > 0 && !read && another) {
+      giveUp();
+      return;
+    }
+    const again = () => {
+      rounds.current += 1;
+      setFailedLists(NONE_FAILED);
+      reload();
+    };
+    const timer =
+      failures > 0
+        ? setTimeout(again, Math.min(BOT_LIST_RETRY_MS * 2 ** rounds.current, BOT_LIST_RETRY_MAX_MS))
+        : setTimeout(giveUp, BOT_LIST_PATIENCE_MS);
+    return () => clearTimeout(timer);
+  }, [listedBy, another, read, loading, failures, reload]);
 
   // Any computer may host or move a bot: the list is read again on each one's change frames.
   const machineIds = machines.map((machine) => machine.machineId).join("\n");
@@ -230,6 +271,23 @@ export function usePhoneBots(input: {
   const here = machines.find((machine) => machine.machineId === listedBy)?.label ?? "that computer";
   const servingId = routed && bot && listedBy ? servingMachine(bot, listedBy, (id) => fetchFor(id) !== null) : null;
   const botId = routed ? (bot?.id ?? selected) : null;
+  const holder = !routed ? (bot?.holder ?? null) : null;
+  const listedHolderId = holder && fetchFor(holder.machineId) ? holder.machineId : null;
+  // A computer that answered without a list is an older one: it has no bots to wait for.
+  const listless = (listedBy !== null && !loading && !read && failures === 0) || machines.some((machine) => machine.state === "unsupported");
+  const linking = loading || machines.some((machine) => machine.state === "loading" || machine.state === "not-connected");
+  const unsettledKind = !enabled || machines.length === 0 ? null : holder ? "held" : read || listless ? null : linking ? "linking" : "unread";
+  const holderName = holder && bot ? holderLabel(bot) : null;
+  const unsettled = useMemo<PanelState | null>(() => {
+    if (unsettledKind === null) return null;
+    if (unsettledKind === "linking") return { kind: "loading" };
+    return {
+      kind: "error",
+      message: unsettledKind === "held"
+        ? `The supervisor runs on ${holderName}, which can't be reached right now. This page keeps trying.`
+        : "The supervisor list can't be read right now. This page keeps trying.",
+    };
+  }, [unsettledKind, holderName]);
 
   const scopedFetchFor = useCallback(
     (machineId: string) => {
@@ -274,6 +332,8 @@ export function usePhoneBots(input: {
     fetchFor: routed ? scopedFetchFor : fetchFor,
     unreadable,
     panelOverride,
+    unsettled,
+    listedHolderId,
     chatHolderId: routed ? (bot?.holder?.machineId ?? servingId) : holderId,
     chatMachines,
   };

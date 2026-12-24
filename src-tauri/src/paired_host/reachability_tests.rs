@@ -173,28 +173,21 @@ async fn c_stale_generation_is_ignored_and_not_emitted() {
 
 #[tokio::test]
 async fn d_service_pair_yields_online() {
-    use axum::{
-        routing::{get, post},
-        Json,
-    };
+    use axum::{routing::get, Json};
     let root = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let router = axum::Router::new()
-        .route("/api/v1/pair/exchange", post(|| async {
-            Json(serde_json::json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))
-        }))
-        .route("/host/a/api/v1/capabilities", get(|| async {
+    let gateway = axum::Router::new().route(
+        "/api/v1/capabilities",
+        get(|| async {
             Json(serde_json::json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":[],"limits":{"directoryEntries":10,"terminalSessions":10}}))
-        }));
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(async move { axum::serve(listener, router).await });
+        }),
+    );
+    let relay = super::super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
     let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
     let mut events = counting_sink(&mut service);
     let host = tokio::time::timeout(
         Duration::from_secs(20),
         service.pair(PairRequest {
-            relay_origin: origin,
+            relay_origin: relay.origin.clone(),
             pin: Secret("fixture".into()),
             display_label: "fixture".into(),
         }),
@@ -202,7 +195,7 @@ async fn d_service_pair_yields_online() {
     .await
     .expect("pair bounded")
     .unwrap();
-    tasks.shutdown().await;
+    relay.shutdown().await;
     assert!(
         host.online,
         "the authenticate round-trip proves the host reachable"

@@ -230,6 +230,8 @@ export interface MachineDiscoveryStatus {
 
 /** How often links to the account's computers are checked while the app is on screen. */
 const LINK_CHECK_MS = 60_000;
+/** The first wait before a computer whose link failed is tried again; it doubles up to the check. */
+const LINK_RETRY_MS = 5_000;
 const LINK_CHECK_TIMEOUT_MS = 5_000;
 
 /** A computer the relay no longer knows (removed, or a stale name) is offline, never an error. */
@@ -351,7 +353,8 @@ export function useAccountWorktrees(
   const tunnelsRef = useRef<Map<string, StoredTunnelState>>(new Map());
   /** The last connection a caller took over per computer: while it is open, that computer is linked. */
   const handedOutRef = useRef<Map<string, TunnelTransport>>(new Map());
-  const relinkingRef = useRef(false);
+  /** Computers being linked again: one that takes long does not hold up the others. */
+  const relinkingRef = useRef(new Set<string>());
   /**
    * Device tokens paired in this account session, keyed by machine id and enrollment
    * epoch. Reused across probes, retries and acquisitions; replaced only on auth failure.
@@ -900,15 +903,15 @@ export function useAccountWorktrees(
   // any, and the home lists them all. A computer that was off when the list loaded, or whose link
   // the relay dropped, is linked again here.
   const relink = useCallback(async () => {
-    if (!enabled || !accountSessionToken || document.hidden || relinkingRef.current) return;
+    if (!enabled || !accountSessionToken || document.hidden) return;
     const isOpen = (transport: TunnelTransport | undefined) => transport !== undefined && transport.isClosed !== true;
     const needsLink = (machineId: string) => {
+      if (relinkingRef.current.has(machineId)) return false;
       const status = machineStatusesRef.current[machineId]?.status;
       if (status === "offline" || status === "error") return true;
       return status === "ready" && !isOpen(tunnelsRef.current.get(machineId)?.transport) && !isOpen(handedOutRef.current.get(machineId));
     };
     if (!machinesRef.current.some((machine) => needsLink(machine.machineId))) return;
-    relinkingRef.current = true;
     const generation = activeGenerationRef.current;
     const isAlive = () => activeGenerationRef.current === generation;
     try {
@@ -919,13 +922,37 @@ export function useAccountWorktrees(
       if (reachable.length === 0) return;
       const byId = new Map(reachable.map((machine) => [machine.machineId, machine]));
       setMachines((prev) => prev.map((machine) => byId.get(machine.machineId) ?? machine));
-      await Promise.allSettled(reachable.map((machine) => probeMachine(machine, attachKey, isAlive, true)));
+      await Promise.allSettled(reachable.map(async (machine) => {
+        relinkingRef.current.add(machine.machineId);
+        try {
+          await probeMachine(machine, attachKey, isAlive, true);
+        } finally {
+          relinkingRef.current.delete(machine.machineId);
+        }
+      }));
     } catch (err) {
       console.warn("Could not link the account's computers again", err);
-    } finally {
-      relinkingRef.current = false;
     }
   }, [accountSessionToken, enabled, probeMachine, relayUrl]);
+
+  // A link that failed is tried again soon, not only at the next check a minute away.
+  const failedLinks = machines
+    .filter((machine) => machineStatuses[machine.machineId]?.status === "error")
+    .map((machine) => machine.machineId)
+    .join("\n");
+  useEffect(() => {
+    if (!failedLinks) return;
+    let timer: number;
+    const wait = (delay: number) => {
+      if (delay >= LINK_CHECK_MS) return;
+      timer = window.setTimeout(() => {
+        void relink();
+        wait(delay * 2);
+      }, delay);
+    };
+    wait(LINK_RETRY_MS);
+    return () => window.clearTimeout(timer);
+  }, [failedLinks, relink]);
 
   useEffect(() => {
     if (!enabled || !accountSessionToken) return;
