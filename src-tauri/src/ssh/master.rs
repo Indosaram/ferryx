@@ -365,7 +365,7 @@ fn remove_entry(
 }
 
 fn reap_when_idle(key: ConnectionKey, entry: Arc<MasterEntry>, grace: std::time::Duration) {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         tokio::time::sleep(grace).await;
         if entry.busy() || entry.is_closed() {
             return;
@@ -558,7 +558,7 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
 
     // `wait()` both reaps the supervisor and keeps this task as the only owner of its status;
     // dropping the child without waiting would leave a zombie for the daemon's whole lifetime.
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let _ = child.wait().await;
     });
 

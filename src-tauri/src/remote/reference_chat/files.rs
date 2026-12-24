@@ -101,7 +101,7 @@ impl ReferencePreviewLease {
             deadline,
         });
         let weak = std::sync::Arc::downgrade(&lease);
-        let task = tokio::spawn(async move {
+        let task = ferryx_foundation::task::spawn(async move {
             tokio::time::sleep_until(deadline).await;
             let _ = ferryx_foundation::blocking::run_blocking(move || {
                 if let Some(lease) = weak.upgrade() {

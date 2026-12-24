@@ -1,0 +1,6 @@
+# Cargo profile overrides for CI and fleet builds only, installed by ci-profile.sh. The developer
+# profile in src-tauri/Cargo.toml keeps line tables for `ferryx`; CI does not read them, and
+# emitting them costs compile time and peak memory. Every machine that shares the sccache bucket
+# has to compile with the same settings, or `ferryx_lib` is cached once per variant.
+[profile.dev.package.ferryx]
+debug = 0

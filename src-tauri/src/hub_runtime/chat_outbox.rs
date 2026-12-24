@@ -574,7 +574,7 @@ pub(crate) async fn drain(
 /// The gateway is held weakly and upgraded for one pass at a time, so the driver never keeps a
 /// dropped daemon's gateway alive; it ends once the gateway is gone.
 pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let Some(default_outbox) =
             daemon_outbox_for(&ferryx_hub::supervisor_home::SupervisorId::default())
         else {

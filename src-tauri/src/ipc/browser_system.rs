@@ -636,7 +636,7 @@ pub fn handle_cef_event<R: Runtime>(
                 .insert((profile.to_string(), download), id.clone());
             let app = app.clone();
             let profile = profile.to_string();
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                 let chooser = app.clone();
                 let suggested = name.clone();
                 let path = run_blocking(move || Ok(choose_download_path(&chooser, &suggested)))
@@ -663,7 +663,7 @@ pub fn handle_cef_event<R: Runtime>(
                     Some((control, true)),
                 );
                 system::download_path(&profile, download, &path);
-            });
+            }));
         }
         Event::DownloadUpdate {
             download,
@@ -695,13 +695,13 @@ pub fn handle_cef_event<R: Runtime>(
         } => {
             let app = app.clone();
             let profile = profile.to_string();
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                 let paths =
                     run_blocking(move || Ok(pick_files(&app, mode, &accept, &default_path)))
                         .await
                         .unwrap_or_default();
                 system::file_chosen(&profile, request, paths);
-            });
+            }));
         }
         Event::PageMessage { tab, url, message } => {
             handle_page_notification(app, manager, &tab, &url, &message);
@@ -889,7 +889,7 @@ pub fn on_webview_page_loaded<R: Runtime>(
     let app = app.clone();
     let manager = Arc::clone(manager);
     let browser_id = browser_id.to_string();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         if let Some(script) = policy {
             if let Err(error) =
                 crate::ipc::browser::eval_browser_session(&app, &manager, &browser_id, &script)
@@ -901,7 +901,7 @@ pub fn on_webview_page_loaded<R: Runtime>(
         if let Err(error) = apply_site_zoom(&app, &manager, &browser_id).await {
             tracing::debug!(%error, "could not apply the site zoom");
         }
-    });
+    }));
 }
 
 /// Sends the page's Notification shim a permission state.
@@ -942,9 +942,9 @@ pub fn push_page_permission<R: Runtime>(
     let app = app.clone();
     let manager = Arc::clone(manager);
     let browser_id = browser_id.to_string();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         answer_page_permission(&app, &manager, &browser_id, state).await;
-    });
+    }));
 }
 
 /// The state a page load pushes into the page's Notification shim, if any. A new document's
@@ -998,9 +998,9 @@ pub fn handle_page_notification<R: Runtime>(
                 } else {
                     PagePermission::Denied
                 };
-                tauri::async_runtime::spawn(async move {
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                     answer_page_permission(&app, &manager, &target, state).await;
-                });
+                }));
             }));
             site_permissions::request_for_browser(
                 browser_id,
@@ -1014,13 +1014,13 @@ pub fn handle_page_notification<R: Runtime>(
             let app = app.clone();
             let manager = Arc::clone(manager);
             let browser_id = browser_id.to_string();
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                 answer_page_permission(&app, &manager, &browser_id, state).await;
-            });
+            }));
         }
         PageNotificationAction::Show { title, body } => {
             let backend = crate::ipc::notifications::TauriNotificationBackend::new(app.clone());
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                 let result = run_blocking(move || {
                     use crate::notification::NativeNotificationBackend;
                     backend
@@ -1036,7 +1036,7 @@ pub fn handle_page_notification<R: Runtime>(
                 if let Err(error) = result {
                     tracing::warn!(%error, "a page notification could not be shown");
                 }
-            });
+            }));
         }
     }
 }

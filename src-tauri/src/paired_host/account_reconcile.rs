@@ -189,7 +189,7 @@ impl Drop for InFlight<'_> {
         let parked = Arc::clone(&self.state.in_flight);
         // Drop cannot await. A leaked claim would block this machine for the daemon's life, so
         // the release is scheduled instead of skipped.
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             parked.lock().await.remove(&machine);
         });
     }

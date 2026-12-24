@@ -756,7 +756,7 @@ pub(super) async fn run_browser_ws_session(
     let (server_msg_tx, mut server_msg_rx) = mpsc::channel::<ServerMessage>(128);
     let (raw_msg_tx, mut raw_msg_rx) = mpsc::channel::<Message>(32);
 
-    let mut writer_task = tokio::spawn(async move {
+    let mut writer_task = ferryx_foundation::task::spawn(async move {
         const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         loop {
             tokio::select! {

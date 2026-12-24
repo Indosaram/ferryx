@@ -125,7 +125,7 @@ impl AgentObserverHub {
         let workspace_of = self.workspace_of.lock().clone();
         let timing = self.timing;
         let slots = Arc::clone(&self.slots);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             observe_session(
                 session_id.clone(),
                 terminals,

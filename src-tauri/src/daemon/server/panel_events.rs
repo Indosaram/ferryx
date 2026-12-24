@@ -27,7 +27,7 @@ pub(super) fn prompt_moved(
 pub(super) fn publish_failed_session(server: &Arc<DaemonServer>, session_id: &str) {
     let state = Arc::clone(&server.remote_state);
     let session_id = session_id.to_string();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         if let Some(session) = crate::hub_runtime::local_fleet_session(&state, &session_id).await {
             crate::hub_runtime::publish_panel_session(&session);
         }

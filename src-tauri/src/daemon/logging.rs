@@ -91,7 +91,7 @@ impl Sink {
             tx: tx.clone(),
             dropped: dropped.clone(),
         };
-        let task = tokio::spawn(async move {
+        let task = ferryx_foundation::task::spawn(async move {
             let mut target = opened;
             // A failed write (a full disk) drops its record and is reported once; the next
             // record tries again, so the log resumes once space is back instead of ending.

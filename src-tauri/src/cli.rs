@@ -7300,7 +7300,7 @@ pub fn run_daemon_headless(
         let lifecycle_fixture = false;
         let mut hub_server: Option<Arc<crate::daemon::server::DaemonServer>> = None;
         let server_task = if lifecycle_fixture {
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 let _ = ready_tx.send(());
                 crate::daemon::agent_state::AgentStateHub::default()
                     .release_manual("failure-fixture");
@@ -7319,14 +7319,14 @@ pub fn run_daemon_headless(
             // Every spawn needs the login-shell PATH; resolve it now, off the runtime.
             crate::ipc::agents::prewarm_search_paths();
             let server_clone = Arc::clone(&server);
-            let server_task = tokio::spawn(async move {
+            let server_task = ferryx_foundation::task::spawn(async move {
                 server_clone
                     .run_server_with_handover_and_readiness(handover_from, Some(ready_tx))
                     .await
             });
 
             let registry = server.workspace_registry().clone();
-            tokio::task::spawn_blocking(move || {
+            ferryx_foundation::task::spawn_blocking(move || {
                 if let Ok(initial) = crate::ipc::project::initial_project(&registry) {
                     tracing::info!(
                         workspace_id = %initial.workspace_id,
@@ -7342,7 +7342,7 @@ pub fn run_daemon_headless(
             #[cfg(unix)]
             {
                 let signal_server = Arc::clone(&server);
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     let Some(signal) = crate::daemon::logging::next_shutdown_signal().await else {
                         return;
                     };
@@ -7372,7 +7372,7 @@ pub fn run_daemon_headless(
                 // persisted hub_stopped flag decides whether Slack opens again. A hub failure is
                 // logged and the daemon keeps serving panes.
                 if let Some(server) = hub_server {
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         if let Err(error) = crate::hub_runtime::start(server).await {
                             tracing::warn!(%error, "ferryx hub did not start");
                         }
@@ -7381,7 +7381,7 @@ pub fn run_daemon_headless(
                 // Auto-open an already-configured mail store after readiness so background IMAP
                 // IDLE, scheduled sends/reminders/snoozes, and live unread/OTP events stay active
                 // from daemon boot without touching the OS keystore on non-mail machines.
-                tokio::spawn(async {
+                ferryx_foundation::task::spawn(async {
                     let opened = crate::daemon::mail_service::open_if_configured().await;
                     tracing::debug!(opened, "daemon boot mail auto-open completed");
                 });

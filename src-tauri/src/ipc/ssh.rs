@@ -1925,7 +1925,7 @@ where
     });
     for _ in 0..4 {
         if let Some((host, os)) = pending.next() {
-            set.spawn(provision(host, os));
+            set.spawn(ferryx_foundation::task::boxed(provision(host, os)));
         }
     }
     while let Some(result) = set.join_next().await {
@@ -1940,7 +1940,7 @@ where
             }
         }
         if let Some((host, os)) = pending.next() {
-            set.spawn(provision(host, os));
+            set.spawn(ferryx_foundation::task::boxed(provision(host, os)));
         }
     }
     let (hosts, targets) = run_blocking(move || {

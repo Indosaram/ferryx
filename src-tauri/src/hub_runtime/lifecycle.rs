@@ -577,7 +577,7 @@ pub(super) fn staged_database(database: &std::path::Path) -> Option<std::path::P
 /// so the one file the staged swap moves into place carries every committed row (a `-wal`
 /// beside `.incoming` would not follow the rename).
 pub(super) async fn seal_staged_database(incoming: std::path::PathBuf) -> Result<(), HubError> {
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    ferryx_foundation::task::spawn_blocking(move || -> Result<(), String> {
         let conn = rusqlite::Connection::open(&incoming).map_err(|error| error.to_string())?;
         conn.busy_timeout(ferryx_hub::storage::BUSY_TIMEOUT)
             .map_err(|error| error.to_string())?;
@@ -1279,7 +1279,7 @@ async fn seed_local_checkpoint(remote_dir: Option<&std::path::Path>) {
     let dir = crate::supervisor_checkpoint::checkpoint_dir_with(remote_dir);
     let newest = if let Some(dir) = dir {
         let store = crate::supervisor_checkpoint::CheckpointStore::new(dir);
-        tokio::task::spawn_blocking(move || store.newest())
+        ferryx_foundation::task::spawn_blocking(move || store.newest())
             .await
             .ok()
             .flatten()
@@ -1391,9 +1391,9 @@ pub async fn start(server: Arc<DaemonServer>) -> Result<(), String> {
 /// which bot it hosts.
 fn own_hub(server: &Arc<DaemonServer>) {
     slot_set(&HUB_SERVER, Some(Arc::clone(server)));
-    HUB_TASKS.track(&tokio::spawn(super::bots::follow_hosting(Arc::clone(
-        server.remote_state(),
-    ))));
+    HUB_TASKS.track(&ferryx_foundation::task::spawn(
+        super::bots::follow_hosting(Arc::clone(server.remote_state())),
+    ));
 }
 
 /// The boot decision of [`start`]: park the hub (only the control listener) or open it through
@@ -1434,7 +1434,7 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     };
     // launchd gives the daemon a minimal PATH; resolve the login-shell PATH once so inbox
     // watchers, cron scripts, and every other hub child find imsg, zele, bun, and friends.
-    if let Err(error) = tokio::task::spawn_blocking(ferryx_hub::child_env::init).await {
+    if let Err(error) = ferryx_foundation::task::spawn_blocking(ferryx_hub::child_env::init).await {
         tracing::warn!(%error, "hub child PATH was not resolved at start");
     }
     #[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
@@ -1464,9 +1464,9 @@ pub(super) async fn open_hub(server: Arc<DaemonServer>, config: HubConfig) -> Re
     crate::supervisor_move::install_hosts(server.paired_hosts().clone());
     // Host ids an earlier import could not map (this machine's own relay URL among them) hold
     // their goals; map what this machine can map now.
-    BOOT_TASKS.track(&tokio::spawn(crate::supervisor_move::remap_unmapped_hosts(
-        hub.pool.clone(),
-    )));
+    BOOT_TASKS.track(&ferryx_foundation::task::spawn(
+        crate::supervisor_move::remap_unmapped_hosts(hub.pool.clone()),
+    ));
     BOOT_TASKS.track(&spawn_checkpoint_publisher());
     let remote = Arc::clone(server.remote_state());
     let handover = Arc::clone(&server.handover_manager);
@@ -1650,7 +1650,7 @@ where
             let gate: Arc<dyn LeaseGate> = pending.clone();
             install_holder_gate(Some(Arc::clone(&gate)));
             let boot_wait = provisional_after_boot_wait(pending, wanted.clone());
-            let wait = tokio::spawn(async move {
+            let wait = ferryx_foundation::task::spawn(async move {
                 tokio::join!(boot_wait, retry_unsent_lines_without_client());
             });
             BOOT_TASKS.track(&wait);
@@ -1676,13 +1676,13 @@ where
     // Cron runs on every lease role; only the generation below waits for the lease.
     launch.effects.start_cron(&launch).await;
     let running = boot_hub(&launch, stopped, lease.as_deref()).await;
-    let follower = tokio::spawn(follow_lease(
+    let follower = ferryx_foundation::task::spawn(follow_lease(
         lease_decisions,
         Arc::clone(&running),
         promote_generation,
     ));
     let bind_wanted = wanted.clone();
-    let relays = tokio::spawn(follow_relay(
+    let relays = ferryx_foundation::task::spawn(follow_relay(
         relay_published,
         relay,
         move |client: C, carried| bind(client, bind_wanted.clone(), carried),

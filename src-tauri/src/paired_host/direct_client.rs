@@ -209,7 +209,7 @@ pub(crate) fn kick(http: &reqwest::Client, host: &HostView, lease: &CredentialLe
     };
     let http = http.clone();
     let host = host.clone();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let mut claim = claim;
         let attempt = load_attempt(dir, &host, bearer).await;
         if *cancelled.borrow_and_update() {

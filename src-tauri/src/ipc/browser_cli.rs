@@ -2238,7 +2238,7 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
         tracing::warn!(%error, "browser CLI could not publish its identity beside the endpoint");
     }
 
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         // Held for as long as this listener serves: releasing it is what allows a later
         // start to replace the endpoint.
         let _endpoint_lock = endpoint_lock;
@@ -2256,16 +2256,16 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
                 let app = app.clone();
                 let manager = Arc::clone(&manager);
                 let token = Arc::clone(&token);
-                tauri::async_runtime::spawn(async move {
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                     let daemon_peer = daemon_peer_verified(&stream).await;
                     log_connection_result(
                         handle_connection(stream, app, manager, token, daemon_peer).await,
                     );
-                });
+                }));
             },
         )
         .await;
-    });
+    }));
     Ok(BrowserCliServerStart::Serving)
 }
 
@@ -2326,7 +2326,7 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
 
     #[cfg(windows)]
     let record_path = port_path.to_path_buf();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         #[cfg(windows)]
         if let Err(error) = crate::ipc::run_blocking(move || {
             crate::vault::browser_fill_proxy::peer::publish_endpoint_record(&record_path)
@@ -2353,16 +2353,16 @@ fn start_browser_cli_server_at_path<R: tauri::Runtime>(
                 let app = app.clone();
                 let manager = Arc::clone(&manager);
                 let token = Arc::clone(&token);
-                tauri::async_runtime::spawn(async move {
+                tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                     let daemon_peer = daemon_peer_verified(&stream).await;
                     log_connection_result(
                         handle_connection(stream, app, manager, token, daemon_peer).await,
                     );
-                });
+                }));
             },
         )
         .await;
-    });
+    }));
     Ok(BrowserCliServerStart::Serving)
 }
 

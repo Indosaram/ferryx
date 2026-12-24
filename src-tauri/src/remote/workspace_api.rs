@@ -208,7 +208,7 @@ where
     });
     // run_blocking is lazy: spawn its async wrapper so authentication readiness
     // and the worker are polled concurrently, retaining the shared IO boundary.
-    let task = tokio::spawn(task);
+    let task = ferryx_foundation::task::spawn(task);
     let waiting = async {
         if let Ok(mut revoked) = auth_rx.await {
             tokio::select! {

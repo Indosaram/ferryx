@@ -1344,7 +1344,7 @@ pub(crate) fn record_owned_pty_creation(session: &Arc<PtySession>) {
     let session_id = session_id.to_string();
     let owned = session.qa_owned_child();
     let session = Arc::clone(session);
-    handle.spawn(async move {
+    handle.spawn(ferryx_foundation::task::boxed(async move {
         let result = ferryx_foundation::blocking::run_blocking(move || {
             let capture = owned.as_ref().map_err(Clone::clone).and_then(|owned| {
                 if session.incarnation() != Some(owned.incarnation.as_str()) {
@@ -1375,7 +1375,7 @@ pub(crate) fn record_owned_pty_creation(session: &Arc<PtySession>) {
         if let Err(error) = result {
             eprintln!("FERRYX_QA_PTY_OWNERSHIP_RECEIPT_FAILED: {error}");
         }
-    });
+    }));
 }
 
 pub fn run_exact_pid_probe(pid: u32) -> i32 {
@@ -1575,12 +1575,17 @@ pub(crate) fn start(service: TerminalService) {
         return;
     }
     start_local_owner_control(Arc::clone(&channel));
-    handle.spawn(observer_loop(Arc::clone(&channel), receiver));
-    handle.spawn(suspension_check_watch(
+    handle.spawn(ferryx_foundation::task::boxed(observer_loop(
+        Arc::clone(&channel),
+        receiver,
+    )));
+    handle.spawn(ferryx_foundation::task::boxed(suspension_check_watch(
         service.clone(),
         Arc::clone(&channel),
-    ));
-    handle.spawn(exercise_eof_watch(service, channel));
+    )));
+    handle.spawn(ferryx_foundation::task::boxed(exercise_eof_watch(
+        service, channel,
+    )));
 }
 
 /// Real output published to the session hub. Non-blocking by construction: the
@@ -1649,9 +1654,11 @@ async fn append_receipt(channel: &Arc<QaBarrierChannel>, name: &str, payload: Va
     let name = name.to_string();
     // The channel's append is synchronous file I/O, so it stays off the
     // runtime thread exactly like the native presentation producer does.
-    tokio::task::spawn_blocking(move || channel.append_receipt(&name, &operation_id, payload))
-        .await
-        .is_ok()
+    ferryx_foundation::task::spawn_blocking(move || {
+        channel.append_receipt(&name, &operation_id, payload)
+    })
+    .await
+    .is_ok()
 }
 
 async fn observer_loop(

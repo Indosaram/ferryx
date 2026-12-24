@@ -192,7 +192,9 @@ impl RemoteServerHandle {
         *state.relay_client.write() = Some(client.clone());
         self.published_pairing = Some((state, epoch));
         crate::hub_runtime::note_relay_published();
-        self.relay_task = Some(tokio::spawn(async move { client.run().await }));
+        self.relay_task = Some(ferryx_foundation::task::spawn(
+            async move { client.run().await },
+        ));
         prev_task
     }
 
@@ -279,7 +281,7 @@ pub(super) async fn bind_and_serve(
     });
 
     let state_clone = Arc::clone(&state);
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         // The peer address keys the per-source pairing failure budget.
         axum::serve(
             listener,
@@ -442,7 +444,7 @@ pub(super) async fn start_remote_server_inner(
     // re-seeded as soon as the gateway is back after a daemon restart.
     if state.machine_services.is_some() {
         let team_state = Arc::clone(&state);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             if let Err(error) = agent_control_service::team_machine(&team_state).await {
                 tracing::warn!(error = %error.message, "team machine did not open at gateway startup");
             }
@@ -622,7 +624,7 @@ pub(super) async fn start_remote_server_inner(
             // The hub's lease client binds to this relay (it may have started without one).
             crate::hub_runtime::note_relay_published();
             // run invokes connect_control and keeps servicing reverse tunnels/reconnects.
-            tokio::spawn(async move { client.run().await })
+            ferryx_foundation::task::spawn(async move { client.run().await })
         });
 
     // The classification above is final for this start: advertise exactly what a remote client

@@ -274,7 +274,7 @@ impl DaemonServer {
                 )
                 .map_err(|e| format!("Failed to bind handover socket: {e}"))?;
 
-                let accept_handle = tokio::task::spawn_blocking(move || {
+                let accept_handle = ferryx_foundation::task::spawn_blocking(move || {
                     let (stream, _creds) = listener.accept().map_err(|error| (error, 0usize))?;
                     let mut exports = Vec::new();
                     // Stopping at the first error silently strands every session behind it: the
@@ -574,7 +574,7 @@ impl DaemonServer {
                         }),
                     };
                     let authority_transfer_id = transfer_id.clone();
-                    received_authority = tokio::task::spawn_blocking(move || {
+                    received_authority = ferryx_foundation::task::spawn_blocking(move || {
                         use crate::daemon::handover_socket::{
                             predecessor_closed_without_authority, request_authority, validate_authority,
                         };
@@ -1089,7 +1089,7 @@ impl DaemonServer {
                 }
                 #[cfg(not(unix))]
                 let _ = &terminal_service;
-                tokio::spawn(crate::vault::mcp_register::auto_register_on_ready());
+                ferryx_foundation::task::spawn(crate::vault::mcp_register::auto_register_on_ready());
             }));
             // Install the GUI-forwarding browser fill handler before the broker publishes
             // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI
@@ -1161,10 +1161,12 @@ impl DaemonServer {
             let keeper_attached = keeper_attached.take();
             #[cfg(not(target_os = "macos"))]
             let keeper_attached = Some(std::collections::HashSet::new());
-            tokio::spawn(crate::daemon::handover_request::record_session_accounting(
-                pending,
-                keeper_attached,
-            ));
+            ferryx_foundation::task::spawn(
+                crate::daemon::handover_request::record_session_accounting(
+                    pending,
+                    keeper_attached,
+                ),
+            );
         }
 
         // Sessions this boot inherited are already running, so charging them must not consult the
@@ -1395,7 +1397,9 @@ impl DaemonServer {
         #[cfg(feature = "remote-desktop")]
         {
             let host = Arc::clone(&self.remote_state.remote_desktop);
-            drop(tokio::task::spawn_blocking(move || host.restore()));
+            drop(ferryx_foundation::task::spawn_blocking(move || {
+                host.restore()
+            }));
         }
         crate::daemon::agent_extension::install_agent_state_extension_if_enabled(
             &self.agent_integration,
@@ -1438,7 +1442,7 @@ impl DaemonServer {
             }
         });
 
-        tokio::spawn(async {
+        ferryx_foundation::task::spawn(async {
             let mut ticks = tokio::time::interval(Duration::from_secs(30));
             ticks.tick().await;
             loop {
@@ -1465,11 +1469,13 @@ impl DaemonServer {
             match effective_gateway_port() {
                 Ok(port) => {
                     if let Some(error) = self.restore_remote_gateway_once(port).await {
-                        tokio::spawn(Arc::clone(&self).retry_remote_gateway_restore(
-                            port,
-                            error,
-                            crate::daemon::gateway_restore::FIRST_DELAY,
-                        ));
+                        ferryx_foundation::task::spawn(
+                            Arc::clone(&self).retry_remote_gateway_restore(
+                                port,
+                                error,
+                                crate::daemon::gateway_restore::FIRST_DELAY,
+                            ),
+                        );
                     }
                 }
                 Err(error) => {
@@ -1499,7 +1505,7 @@ impl DaemonServer {
                     self.handover_manager
                         .note_accept(crate::daemon::handover::AuthorityListenerRole::Canonical);
                     let server = Arc::clone(&self);
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         #[cfg(unix)]
                         server.handle_unix_client(stream).await;
                         #[cfg(windows)]
@@ -1545,7 +1551,7 @@ impl DaemonServer {
             OWNER_PUBLISH_RETRY,
         };
         let epoch = self.epoch;
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let generation_key = crate::ipc::run_blocking(|| Ok(current_generation_key()))
                 .await
                 .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());

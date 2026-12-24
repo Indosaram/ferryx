@@ -577,7 +577,7 @@ where
             }
         },
         Role::Run(tx) => {
-            let task = tokio::spawn(async move {
+            let task = ferryx_foundation::task::spawn(async move {
                 let result = send.await;
                 {
                     let mut slots = sends();

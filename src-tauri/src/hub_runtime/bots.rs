@@ -341,7 +341,7 @@ fn switching_daemon() -> Result<Arc<DaemonServer>, RequestFailure> {
 async fn detached<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, RequestFailure>> + Send + 'static,
 ) -> Result<T, RequestFailure> {
-    match tokio::spawn(work).await {
+    match ferryx_foundation::task::spawn(work).await {
         Ok(done) => done,
         Err(error) => Err(RequestFailure::new(
             "INTERNAL",

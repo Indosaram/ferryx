@@ -90,7 +90,7 @@ impl DaemonServer {
     ///    with zero retained routes) to exit, then re-runs login generation registration so
     ///    `retire_older_generations()` prunes now-idle old LaunchAgent plists.
     pub(super) fn spawn_post_handover_drain(self: Arc<Self>, legacy_socket: Option<PathBuf>) {
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let peers = self.session_router.legacy_peers();
             if peers.iter().any(|peer| !peer.session_ids().is_empty()) {
                 let drained = self
@@ -166,7 +166,7 @@ impl DaemonServer {
     #[cfg(unix)]
     pub(super) fn spawn_predecessor_retirement(self: Arc<Self>) {
         use crate::daemon::session_service::predecessor_retire::{FIRST_PASS_DELAY, PASS_INTERVAL};
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             tokio::time::sleep(FIRST_PASS_DELAY).await;
             loop {
                 if self.handover_manager.status() != crate::daemon::handover::HandoverStatus::Active
@@ -199,7 +199,7 @@ impl DaemonServer {
             legacy_socket = %legacy_path.display(),
             "Spawning successor daemon for handover"
         );
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             // The successor's stdout goes to its handover log as well, so anything printed there is
             // kept next to its handover records rather than lost in `Stdio::null()`.
             let successor_log =
@@ -245,7 +245,7 @@ impl DaemonServer {
 
             while let Ok((stream, _)) = listener.accept().await {
                 let s = Arc::clone(&self);
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     s.handle_unix_client(stream).await;
                 });
             }
@@ -272,7 +272,7 @@ impl DaemonServer {
         // If no explicit new binary path was provided by the GUI, check if upgrade is needed
         if new_binary_path.is_none() {
             let booted_mtime = self.binary_mtime_ms;
-            let target_mtime = tokio::task::spawn_blocking({
+            let target_mtime = ferryx_foundation::task::spawn_blocking({
                 let exe = target_exe.clone();
                 move || get_file_mtime_ms(&exe)
             })
@@ -300,7 +300,7 @@ impl DaemonServer {
         );
         if active_sessions.is_empty() {
             let exe = target_exe.clone();
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 if let Err(e) = perform_daemon_exec_with_path(&exe) {
                     tracing::error!("Failed to re-exec daemon during upgrade: {e}");
@@ -365,7 +365,7 @@ impl DaemonServer {
                             live_sessions,
                             "Restarting idle daemon: successor spawned, releasing locks and exiting"
                         );
-                        tokio::spawn(async move {
+                        ferryx_foundation::task::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(500)).await;
                             std::process::exit(0);
                         });

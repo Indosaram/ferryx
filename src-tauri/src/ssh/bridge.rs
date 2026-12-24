@@ -997,7 +997,7 @@ impl BridgeConnection {
                 .collect();
         let program = plan.program.clone();
         let args = plan.args.clone();
-        let handle = tokio::task::spawn_blocking(move || {
+        let handle = ferryx_foundation::task::spawn_blocking(move || {
             transport_unix::default_mux_pool().spawn_transport(&program, &args, &envs, None)
         })
         .await
@@ -1169,7 +1169,7 @@ impl BridgeConnection {
         #[cfg(test)]
         let stderr_notify_clone = Arc::clone(&stderr_capture_notify);
 
-        let stderr_task = tokio::spawn(async move {
+        let stderr_task = ferryx_foundation::task::spawn(async move {
             let mut buf = [0u8; 4096];
             while let Ok(n) = stderr.read(&mut buf).await {
                 if n == 0 {
@@ -1818,7 +1818,7 @@ impl BridgeConnection {
             let stderr_capture_notify = Arc::new(tokio::sync::Notify::new());
             #[cfg(test)]
             let stderr_notify_clone = Arc::clone(&stderr_capture_notify);
-            let stderr_task = tokio::spawn(async move {
+            let stderr_task = ferryx_foundation::task::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let mut stderr = tokio_stderr;
                 while let Ok(n) = stderr.read(&mut buf).await {
@@ -1965,7 +1965,7 @@ impl SshBridgeClient {
             return;
         };
         let connections = [Arc::downgrade(&self.control), Arc::downgrade(&self.reader)];
-        runtime.spawn(async move {
+        runtime.spawn(ferryx_foundation::task::boxed(async move {
             let mut ticker = tokio::time::interval_at(
                 tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
                 KEEPALIVE_INTERVAL,
@@ -1985,7 +1985,7 @@ impl SshBridgeClient {
                     }
                 }
             }
-        });
+        }));
     }
 
     /// Connects to an already running remote helper over SSH, establishing dual independent

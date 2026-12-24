@@ -145,7 +145,7 @@ impl SharingRegistry {
         F: Fn(crate::browser::remote_bridge_protocol::BrowserSharingState) + Send + Sync + 'static,
     {
         let mut rx = self.subscribe();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(state) => {
@@ -1935,7 +1935,7 @@ impl BrowserWsSession {
                 let sub_id_str = sub_id.to_string();
                 let browser_id_str = self.browser_id.clone();
 
-                let handle = tokio::spawn(async move {
+                let handle = ferryx_foundation::task::spawn(async move {
                     let _held_cmd_permit = cmd_permit;
                     let _in_flight = InFlightGuard {
                         dedup: Arc::clone(&dedup),

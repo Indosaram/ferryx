@@ -289,7 +289,7 @@ fn active_grant_mut(
 async fn hash_program_off_executor(
     program_path: std::path::PathBuf,
 ) -> Result<(std::path::PathBuf, [u8; 32]), RemoteLeaseError> {
-    tokio::task::spawn_blocking(move || {
+    ferryx_foundation::task::spawn_blocking(move || {
         let canonical =
             std::fs::canonicalize(&program_path).map_err(|_| RemoteLeaseError::ProgramChanged)?;
         let sha256 = hash_executable(&canonical).map_err(|_| RemoteLeaseError::ProgramChanged)?;

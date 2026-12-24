@@ -177,7 +177,7 @@ pub fn start(
         client: MachineClient::new(),
     });
     let running = Arc::clone(&watcher);
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         let persist = service
             .data_directory()
             .await
@@ -460,7 +460,9 @@ impl PairedFleetWatcher {
         let mut tasks = JoinSet::new();
         if let Some(path) = persist {
             self.restore(path.clone()).await;
-            tasks.spawn(Arc::clone(&self).persist_loop(path));
+            tasks.spawn(ferryx_foundation::task::boxed(
+                Arc::clone(&self).persist_loop(path),
+            ));
         }
         let mut watched: HashMap<String, (watch::Sender<WatchedHost>, tokio::task::AbortHandle)> =
             HashMap::new();
@@ -495,9 +497,9 @@ impl PairedFleetWatcher {
                     let host_id = host.host_id.clone();
                     self.followed.lock().insert(host_id.clone(), false);
                     let (sender, receiver) = watch::channel(host);
-                    let task = tasks.spawn(
+                    let task = tasks.spawn(ferryx_foundation::task::boxed(
                         HostTask::new(Arc::clone(&self), Arc::clone(&transport), receiver).run(),
-                    );
+                    ));
                     watched.insert(host_id, (sender, task));
                 }
             }
@@ -1159,12 +1161,12 @@ impl HostTask {
         let transport = Arc::clone(&self.transport);
         let host_id = self.host().host_id;
         let id = id.to_owned();
-        self.reads.spawn(async move {
+        self.reads.spawn(ferryx_foundation::task::boxed(async move {
             let read = tokio::time::timeout(AGENT_CALL_TIMEOUT, transport.read(&host_id, &id))
                 .await
                 .unwrap_or_else(|_| Err("TIMEOUT".to_owned()));
             (id, read)
-        });
+        }));
     }
 
     fn finished_read(&mut self, done: Result<ReadDone, tokio::task::JoinError>) {

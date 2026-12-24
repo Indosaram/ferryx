@@ -1520,7 +1520,7 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     let (in_tx, in_rx) = tokio::sync::mpsc::channel(64);
-    let reader_task = tokio::spawn(async move {
+    let reader_task = ferryx_foundation::task::spawn(async move {
         loop {
             match read_stdio_frame(&mut input).await {
                 Ok(Some(frame)) => {
@@ -1894,7 +1894,8 @@ async fn pair_handler(
         Err(response) => return *response,
     };
     let host = Arc::clone(&state.remote_desktop);
-    match tokio::task::spawn_blocking(move || host.pair(&device.id, &device.name)).await {
+    match ferryx_foundation::task::spawn_blocking(move || host.pair(&device.id, &device.name)).await
+    {
         Ok(Ok(grant)) => Json(grant).into_response(),
         Ok(Err(error)) => rd_error_response(&error),
         Err(_) => error_response(
@@ -1917,7 +1918,7 @@ async fn stream_handler(
         Err(response) => return *response,
     };
     let host = Arc::clone(&state.remote_desktop);
-    let (tcp, udp) = match tokio::task::spawn_blocking(move || host.endpoints()).await {
+    let (tcp, udp) = match ferryx_foundation::task::spawn_blocking(move || host.endpoints()).await {
         Ok(Ok(endpoints)) => endpoints,
         Ok(Err(error)) => return rd_error_response(&error),
         Err(_) => {

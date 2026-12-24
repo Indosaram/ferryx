@@ -9,7 +9,7 @@ use tokio::sync::broadcast;
 pub fn register_download_event_forwarder<R: tauri::Runtime>(app: &AppHandle<R>) {
     let app_handle = app.clone();
     let mut rx = subscribe_download_updates();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         loop {
             match rx.recv().await {
                 Ok(record) => {
@@ -32,5 +32,5 @@ pub fn register_download_event_forwarder<R: tauri::Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
-    });
+    }));
 }

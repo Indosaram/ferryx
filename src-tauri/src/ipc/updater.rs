@@ -460,7 +460,7 @@ pub async fn cmd_updater_download<R: Runtime>(
     let (tx, rx) = mpsc::unbounded_channel();
     let download = {
         let update = update.clone();
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
             let chunk_tx = tx.clone();
             let finish_tx = tx.clone();
             let result = update
@@ -478,7 +478,7 @@ pub async fn cmd_updater_download<R: Runtime>(
                 .await
                 .map_err(|error| error.to_string());
             let _ = tx.send(DownloadSignal::Done(result));
-        })
+        }))
     };
 
     let outcome = supervise_download(rx, ticket.token.clone(), stall_window(), |event| {
