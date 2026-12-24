@@ -18,7 +18,7 @@ use super::*;
 use crate::account::store::token_hash;
 use crate::remote::account_gateway::*;
 use crate::remote::protocol::{SupervisorBotAck, SupervisorLeaseAck};
-use crate::remote::relay_server::{RelayState, SUSPENSION_REASON};
+use crate::remote::relay_server::{ForwardKey, RelayState, SUSPENSION_REASON};
 
 pub const HOME_RELAY_MOVED: &str = "HOME_RELAY_MOVED";
 pub const MACHINE_REVOKED: &str = "MACHINE_REVOKED";
@@ -737,6 +737,11 @@ impl AccountGateway for RemoteAccountGateway {
 
     fn is_data_node(&self) -> bool {
         true
+    }
+
+    fn forward_key(&self) -> Option<ForwardKey> {
+        let NodeSettings { node_id, token, .. } = &self.settings;
+        Some(ForwardKey::new(node_id.clone(), token_hash(token)))
     }
 
     async fn authorize_caller_for_machine(

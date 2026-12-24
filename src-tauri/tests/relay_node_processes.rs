@@ -82,8 +82,8 @@ struct World {
     control: String,
     node: String,
     _control: Child,
-    _node: Child,
-    _directory: Socket,
+    node_process: Child,
+    directory: Socket,
     route_epoch: u64,
 }
 
@@ -194,8 +194,8 @@ impl World {
             control,
             node,
             _control: control_process,
-            _node: node_process,
-            _directory: directory,
+            node_process,
+            directory,
             route_epoch,
         }
     }
@@ -404,6 +404,206 @@ async fn the_node_serves_no_account_surface_and_control_wants_a_token() {
     check("GET", &world.control, "/install.ps1", 200).await;
     check("GET", &world.control, "/api/account/v1/me", 401).await;
     check("GET", &world.node, "/healthz", 200).await;
+}
+
+/// The daemon's channel sees no session notice before the relay answers a ping.
+async fn hears_nothing(channel: &mut Socket) {
+    channel
+        .send(Message::Ping(b"mark".to_vec().into()))
+        .await
+        .unwrap();
+    loop {
+        match next(channel, WAIT).await {
+            Message::Pong(mark) if mark.as_ref() == b"mark" => return,
+            Message::Ping(_) | Message::Pong(_) => {}
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+}
+
+/// Asks the canonical relay for a session, as a client does that knows no other relay.
+async fn attach_at_control(world: &World) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/attach/session", world.control))
+        .bearer_auth(LOGIN)
+        .json(&json!({ "machineId": "m1" }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap())
+}
+
+/// QA of todo 7: a client that uses only the canonical origin, over the encrypted attach protocol,
+/// drives a shell on a machine whose home is the node.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_of_the_canonical_origin_opens_a_terminal_on_the_node() {
+    use ferryx_lib::paired_host::attach::attach_relay_session;
+    use ferryx_lib::remote::attach_client::load_or_generate_client_attach_identity;
+    use ferryx_lib::remote::attach_crypto::WebSocketByteStream;
+    use ferryx_lib::remote::attach_identity::AttachIdentity;
+    use ferryx_lib::remote::session_transport::{establish_session, SessionTransport};
+    use std::io::{Read as _, Write as _};
+
+    let mut world = World::start().await;
+    let mut node_channel = daemon(&world.node, Some(world.route_epoch))
+        .await
+        .expect("the node admits m1");
+    let (status, session) = attach_at_control(&world).await;
+    assert_eq!(status, 200, "{session}");
+    let id = session["sessionId"].as_str().unwrap().to_string();
+    let notice: Value = read(&mut node_channel).await;
+    assert_eq!(notice["session_id"], id.as_str());
+    hears_nothing(&mut world.directory).await;
+    println!("QA: control's session was issued by the node");
+
+    let secret = x25519_dalek::StaticSecret::from([5; 32]);
+    let machine = AttachIdentity {
+        public_key: STANDARD.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()),
+        private_key: STANDARD.encode(secret.to_bytes()),
+    };
+    let client_dir = tempfile::tempdir().unwrap();
+    let device = load_or_generate_client_attach_identity(client_dir.path()).unwrap();
+    let device_key = STANDARD.decode(device.public_key).unwrap();
+
+    let data = dial(format!("{}/tunnel/data/{id}", world.node)).await;
+    let (machine_key, session_id) = (machine.public_key.clone(), id.clone());
+    let shell = tokio::spawn(async move {
+        let transport = establish_session(
+            WebSocketByteStream::new(data),
+            true,
+            Some(&machine),
+            "m1",
+            &session_id,
+            "1",
+            move |key: &[u8; 32]| key.as_slice() == device_key.as_slice(),
+        )
+        .await
+        .expect("the client's attach handshake");
+        let SessionTransport::Attached { mut secure, .. } = transport else {
+            panic!("expected an encrypted session");
+        };
+        let typed = secure.recv_frame().await.expect("what the client typed");
+        let (screen, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let terminal = tokio::task::spawn_blocking(move || {
+            let pair = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .unwrap();
+            let mut child = pair
+                .slave
+                .spawn_command(portable_pty::CommandBuilder::new("/bin/sh"))
+                .unwrap();
+            drop(pair.slave);
+            let mut reader = pair.master.try_clone_reader().unwrap();
+            let mut writer = pair.master.take_writer().unwrap();
+            writer.write_all(&typed).unwrap();
+            let mut buffer = [0; 4096];
+            // A closed terminal ends the read with 0 bytes on macOS and with an error on Linux.
+            while let Ok(count @ 1..) = reader.read(&mut buffer) {
+                if screen.send(buffer[..count].to_vec()).is_err() {
+                    break;
+                }
+            }
+            child.wait().unwrap()
+        });
+        while let Some(shown) = output.recv().await {
+            if secure.send_frame(&shown).await.is_err() {
+                break;
+            }
+        }
+        assert!(terminal.await.unwrap().success());
+    });
+
+    let mut client = attach_relay_session(
+        &world.control,
+        &id,
+        "m1",
+        &machine_key,
+        "1",
+        client_dir.path(),
+    )
+    .await
+    .expect("the session opens at the canonical origin");
+    // The marker is computed, so the terminal's echo of the input does not count.
+    client
+        .send_frame(b"printf 'home-%s\\n' $((6 * 7)); exit\n")
+        .await
+        .unwrap();
+    let mut screen = String::new();
+    while !screen.contains("home-42") {
+        let shown = timeout(WAIT, client.recv_frame()).await;
+        let shown = shown.expect("the shell must answer").unwrap();
+        screen.push_str(&String::from_utf8_lossy(&shown));
+    }
+    println!("QA: the terminal on the node showed {screen:?}");
+    timeout(WAIT, shell).await.expect("the shell ends").unwrap();
+}
+
+/// QA of todo 7: the node is killed under an open session and under a request it is working on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_killed_midway_aborts_the_response_and_no_request_is_repeated() {
+    let mut world = World::start().await;
+    let mut node_channel = daemon(&world.node, Some(world.route_epoch))
+        .await
+        .expect("the node admits m1");
+    let (status, session) = attach_at_control(&world).await;
+    assert_eq!(status, 200, "{session}");
+    let id = session["sessionId"].as_str().unwrap();
+    let _: Value = read(&mut node_channel).await;
+    let mut client = dial(format!("{}/tunnel/opaque/{id}", world.control)).await;
+    let mut data = dial(format!("{}/tunnel/data/{id}", world.node)).await;
+    data.send(Message::Binary(b"the first part".to_vec().into()))
+        .await
+        .unwrap();
+    let first = next(&mut client, WAIT).await;
+    assert_eq!(first.into_data().as_ref(), b"the first part");
+    println!("QA: the client has the first part of a response");
+
+    // A paired device's allocation, which makes the node ask the machine about the token.
+    let url = format!("{}/api/v1/attach/session?e2e=1", world.control);
+    let post = tokio::spawn(
+        reqwest::Client::new()
+            .post(url)
+            .bearer_auth("a-device-token")
+            .json(&json!({ "machineId": "m1" }))
+            .send(),
+    );
+    let asked: Value = read(&mut node_channel).await;
+    let asked = asked["session_id"].as_str().unwrap();
+    let mut asked = dial(format!("{}/tunnel/data/{asked}", world.node)).await;
+    let request = next(&mut asked, WAIT).await.into_data();
+    assert!(request.starts_with(b"GET /api/v1/devices "));
+    println!("QA: the node is working on a POST");
+
+    world.node_process.kill().await.unwrap();
+    println!("QA: the node was killed");
+    let rest = timeout(WAIT, client.next()).await.expect("no hanging client");
+    println!("QA: the client's response ended with {rest:?}");
+    assert!(
+        matches!(rest, None | Some(Err(_))),
+        "an aborted response must not look complete"
+    );
+    let response = timeout(WAIT, post).await.expect("an answer to the POST");
+    let response = response.unwrap().unwrap();
+    let status = response.status().as_u16();
+    let refused: Value = response.json().await.unwrap();
+    println!("QA: the POST got {status} {}", refused["code"]);
+    assert_eq!((status, &refused["code"]), (502, &json!("HOST_UNAVAILABLE")));
+    hears_nothing(&mut world.directory).await;
+    println!("QA: the machine did not get the POST a second time");
+
+    // The next allocation cannot reach the node, so control serves the machine itself.
+    let (status, session) = attach_at_control(&world).await;
+    assert_eq!(status, 200, "{session}");
+    let notice: Value = read(&mut world.directory).await;
+    assert_eq!(notice["session_id"], session["sessionId"]);
+    println!("QA: a new session is served over the directory channel");
 }
 
 #[tokio::test]

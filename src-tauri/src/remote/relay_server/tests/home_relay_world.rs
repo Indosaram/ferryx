@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(super) const WAIT: Duration = Duration::from_secs(20);
 const SESSION: &str = "session-1";
 
 pub(super) struct World {
@@ -66,8 +66,54 @@ pub(super) async fn quiet_barrier(socket: &mut TestSocket) {
     }
 }
 
+/// Opens a control channel to the relay at `origin`; a data node also gets `route_epoch`.
+pub(super) async fn connect_at(
+    origin: &str,
+    machine_id: &str,
+    seed: u8,
+    capabilities: &str,
+    route_epoch: Option<u64>,
+) -> (TestSocket, String) {
+    let url = format!("{}/tunnel/control", origin.replace("http", "ws"));
+    let mut request = url.into_client_request().unwrap();
+    let headers = request.headers_mut();
+    headers.insert(DAEMON_CAPABILITIES_HEADER, capabilities.parse().unwrap());
+    if let Some(route_epoch) = route_epoch {
+        headers.insert(ROUTE_EPOCH_HEADER, route_epoch.into());
+    }
+    let mut socket = tokio_tungstenite::connect_async(request).await.unwrap().0;
+    let raw = next_text(&mut socket).await;
+    let challenge: ControlChallenge = serde_json::from_str(&raw).unwrap();
+    let identity = identity(seed, machine_id);
+    let auth = ControlAuth {
+        enrollment_token: None,
+        machine_id: machine_id.into(),
+        display_name: machine_id.into(),
+        public_key: identity.public_key.clone(),
+        signature: crate::remote::auth::sign_control_challenge(
+            &identity,
+            challenge.audience.as_deref().unwrap(),
+            &challenge.nonce,
+            challenge.timestamp,
+        )
+        .unwrap(),
+        timestamp: challenge.timestamp,
+        device_key: None,
+    };
+    send_text(&mut socket, serde_json::to_string(&auth).unwrap()).await;
+    let answer: ControlAuthResponse = serde_json::from_str(&next_text(&mut socket).await).unwrap();
+    assert!(answer.success, "{answer:?}");
+    // The channel is registered and its opening work done once it answers.
+    quiet_barrier(&mut socket).await;
+    (socket, raw)
+}
+
 impl World {
     pub(super) async fn start() -> Self {
+        Self::start_in(DeploymentMode::SelfHost).await
+    }
+
+    pub(super) async fn start_in(mode: DeploymentMode) -> Self {
         crate::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -76,7 +122,7 @@ impl World {
         let account = Arc::new(
             AccountState::new(dir.path().join("account"), &origin, mailer)
                 .with_relay_origin(&origin)
-                .with_deployment_mode(DeploymentMode::SelfHost),
+                .with_deployment_mode(mode),
         );
         let relay =
             RelayState::new_with_key_store(vec![], dir.path().join("machine_keys.json")).unwrap();
@@ -158,37 +204,15 @@ impl World {
         seed: u8,
         capabilities: &str,
     ) -> (TestSocket, String) {
-        let url = format!("{}/tunnel/control", self.origin.replace("http", "ws"));
-        let mut request = url.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert(DAEMON_CAPABILITIES_HEADER, capabilities.parse().unwrap());
-        let mut socket = tokio_tungstenite::connect_async(request).await.unwrap().0;
-        let raw = next_text(&mut socket).await;
-        let challenge: ControlChallenge = serde_json::from_str(&raw).unwrap();
-        let identity = identity(seed, machine_id);
-        let auth = ControlAuth {
-            enrollment_token: None,
-            machine_id: machine_id.into(),
-            display_name: machine_id.into(),
-            public_key: identity.public_key.clone(),
-            signature: crate::remote::auth::sign_control_challenge(
-                &identity,
-                challenge.audience.as_deref().unwrap(),
-                &challenge.nonce,
-                challenge.timestamp,
-            )
-            .unwrap(),
-            timestamp: challenge.timestamp,
-            device_key: None,
-        };
-        send_text(&mut socket, serde_json::to_string(&auth).unwrap()).await;
-        let answer: ControlAuthResponse =
-            serde_json::from_str(&next_text(&mut socket).await).unwrap();
-        assert!(answer.success, "{answer:?}");
-        // The channel is registered and its opening work done once it answers.
-        quiet_barrier(&mut socket).await;
-        (socket, raw)
+        connect_at(&self.origin, machine_id, seed, capabilities, None).await
+    }
+
+    /// An attach allocation by the owner's account session.
+    pub(super) fn attach_request(&self) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/api/v1/attach/session", self.origin))
+            .bearer_auth(SESSION)
+            .json(&json!({ "machineId": "m1" }))
     }
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> String {

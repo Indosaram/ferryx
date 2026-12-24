@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 const NODE_ORIGIN: &str = "https://node-1.relay.test";
 const OTHER_ORIGIN: &str = "https://node-2.relay.test";
-const CAPABLE: &str = "wsBridgeV1, wsBridgeV2, homeRelayV1";
+pub(super) const CAPABLE: &str = "wsBridgeV1, wsBridgeV2, homeRelayV1";
 
 /// A data node of a [`World`], as control sees it.
 pub(super) struct Node<'a> {
@@ -94,7 +94,7 @@ pub(super) async fn announced(control: &mut TestSocket) -> HomeRoute {
     }
 }
 
-fn saved(node_id: &str, route_epoch: u64) -> HomeRelayFrame {
+pub(super) fn saved(node_id: &str, route_epoch: u64) -> HomeRelayFrame {
     HomeRelayFrame::SavedRoute {
         route: Some(HomeRoute {
             node_id: node_id.into(),

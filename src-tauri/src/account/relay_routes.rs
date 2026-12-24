@@ -23,6 +23,7 @@ use crate::account::store::store_sqlite::{lease_read, lease_transaction};
 use crate::account::store::{now_secs, random_token, token_hash};
 use crate::mcp::config::constant_time_eq;
 use crate::remote::relay_client::is_loopback_host;
+use crate::remote::relay_server::ForwardKey;
 
 pub mod admin;
 
@@ -860,6 +861,13 @@ pub(crate) struct HomeNode {
     pub(crate) node_id: String,
     pub(crate) origin: String,
     pub(crate) route_epoch: u64,
+    token_hash: String,
+}
+
+impl HomeNode {
+    pub(crate) fn forward_key(&self) -> ForwardKey {
+        ForwardKey::new(self.node_id.clone(), self.token_hash.clone())
+    }
 }
 
 /// The data node `machine_id` is routed to, unless that is control itself or a node that is down
@@ -873,10 +881,11 @@ fn home_node(conn: &Connection, machine_id: &str) -> Result<Option<HomeNode>, Ro
     let node = fetch_node_with_hash(conn, &route.node_id)?;
     Ok(node
         .filter(|(node, _)| !node.revoked && node.state != NodeState::Down)
-        .map(|(node, _)| HomeNode {
+        .map(|(node, token_hash)| HomeNode {
             node_id: node.node_id,
             origin: node.origin,
             route_epoch: route.route_epoch,
+            token_hash,
         }))
 }
 
