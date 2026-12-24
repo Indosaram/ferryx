@@ -398,7 +398,7 @@ async fn test_authenticated_event_clients_receive_selection_changes_after_the_sn
 }
 
 #[tokio::test]
-async fn test_remote_server_serves_spa_index_html() {
+async fn remote_server_serves_no_web_page() {
     let terminal_service = Arc::new(TerminalService::default());
     let state = Arc::new(RemoteGatewayState::new(
         terminal_service,
@@ -416,97 +416,13 @@ async fn test_remote_server_serves_spa_index_html() {
         .await
         .expect("start server");
 
-    let (status, body) = http_request(addr, "GET", "/", None, None).await;
-    assert_eq!(status, 200);
-    assert!(
-        body.contains(r#"<div id="root"></div>"#) || body.contains("/assets/"),
-        "Remote server must serve compiled SPA index HTML, got:\n{body}"
-    );
-    assert!(
-        !body.contains("Ferryx Remote Server Active"),
-        "Remote server must not fall back to placeholder when compiled UI is available"
-    );
-
-    // SPA navigation fallback: non-asset path returns index.html
-    let (spa_status, spa_body) = http_request(addr, "GET", "/workspaces/active", None, None).await;
-    assert_eq!(spa_status, 200);
-    assert!(
-        spa_body.contains(r#"<div id="root"></div>"#) || spa_body.contains("/assets/"),
-        "SPA fallback route must serve compiled index.html"
-    );
+    for path in ["/", "/login", "/pair", "/index.html", "/assets/index.js"] {
+        let (status, body) = http_request(addr, "GET", path, None, None).await;
+        assert_eq!(status, 404, "{path} answered {body}");
+        assert!(body.contains("NOT_FOUND"), "{path} answered {body}");
+    }
 
     handle.stop();
-}
-
-#[test]
-fn test_resolve_dist_dir_packaged_macos_bundle_layout() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let macos_dir = dir.path().join("Ferryx.app/Contents/MacOS");
-    let resources_ui_dist = dir.path().join("Ferryx.app/Contents/Resources/ui/dist");
-    std::fs::create_dir_all(&macos_dir).unwrap();
-    std::fs::create_dir_all(&resources_ui_dist).unwrap();
-    std::fs::write(
-        resources_ui_dist.join("index.html"),
-        "<!doctype html><html><body><div id=\"root\"></div></body></html>",
-    )
-    .unwrap();
-
-    let exe_path = macos_dir.join("ferryx");
-    let isolated_cwd = dir.path().join("isolated_cwd");
-    std::fs::create_dir_all(&isolated_cwd).unwrap();
-
-    let resolved =
-        crate::remote::server::resolve_dist_dir_from(Some(&isolated_cwd), Some(&exe_path), None);
-    let expected = resources_ui_dist.canonicalize().unwrap();
-    assert_eq!(resolved.as_deref(), Some(expected.as_path()));
-}
-
-#[test]
-fn test_resolve_dist_dir_packaged_windows_or_linux_bundle_layout() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let bin_dir = dir.path().join("usr/bin");
-    let resources_ui_dist = dir.path().join("usr/lib/Ferryx/ui/dist");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    std::fs::create_dir_all(&resources_ui_dist).unwrap();
-    std::fs::write(
-        resources_ui_dist.join("index.html"),
-        "<!doctype html><html><body><div id=\"root\"></div></body></html>",
-    )
-    .unwrap();
-
-    let exe_path = bin_dir.join("ferryx");
-
-    let resolved = crate::remote::server::resolve_dist_dir_from(None, Some(&exe_path), None)
-        .expect("linux deb layout must resolve ui/dist");
-    assert!(
-        resolved.ends_with("usr/lib/Ferryx/ui/dist"),
-        "expected usr/lib/Ferryx/ui/dist, got {}",
-        resolved.display()
-    );
-    let expected = resources_ui_dist.canonicalize().unwrap();
-    assert_eq!(resolved, expected);
-}
-
-#[test]
-fn test_resolve_dist_dir_isolated_runtime_debug_fallback() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let isolated_cwd = dir.path().join("isolated_cwd");
-    let fake_exe = dir.path().join("somewhere/else/ferryx");
-    std::fs::create_dir_all(&isolated_cwd).unwrap();
-    std::fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let expected_dist = manifest_dir.join("../ui/dist");
-
-    if expected_dist.join("index.html").exists() {
-        let resolved = crate::remote::server::resolve_dist_dir_from(
-            Some(&isolated_cwd),
-            Some(&fake_exe),
-            Some(&manifest_dir),
-        );
-        let expected = expected_dist.canonicalize().unwrap();
-        assert_eq!(resolved.as_deref(), Some(expected.as_path()));
-    }
 }
 
 #[test]

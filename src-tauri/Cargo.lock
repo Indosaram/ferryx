@@ -3423,7 +3423,6 @@ dependencies = [
  "libc",
  "md-5",
  "memchr",
- "mime_guess",
  "minisign-verify",
  "notify",
  "notify-rust",
