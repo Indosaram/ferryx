@@ -36,6 +36,7 @@ impl RdMicState {
         available: false,
         reason: None,
         enabled: false,
+        reaching_host: false,
         level_db: None,
         latency_ms: None,
         stats: None,
@@ -574,13 +575,14 @@ mod tests {
             "../../../../ui/src/devtools/fixtures/rd-mic-states.json"
         ))
         .unwrap();
-        let event = |available, reason, enabled, level_db, latency_ms| {
+        let event = |available, reason, enabled, reaching_host, level_db, latency_ms| {
             serde_json::to_value(RdMicStateEvent {
                 rd_session_id: "rd-qa-1".to_owned(),
                 state: RdMicState {
                     available,
                     reason,
                     enabled,
+                    reaching_host,
                     level_db,
                     latency_ms,
                     stats: None,
@@ -595,6 +597,7 @@ mod tests {
                 state.available,
                 state.reason,
                 state.enabled,
+                state.reaching_host,
                 state.level_db,
                 state.latency_ms,
             )
@@ -612,10 +615,10 @@ mod tests {
         opening.with(|uplink| uplink.poll(Instant::now()));
         let failed_state = state(&board, &opening);
         let mut expected = serde_json::Map::new();
-        expected.insert("off".into(), event(true, None, false, None, None));
+        expected.insert("off".into(), event(true, None, false, false, None, None));
         expected.insert(
             "on".into(),
-            event(true, None, true, Some(-18.0), Some(35.0)),
+            event(true, None, true, true, Some(-18.0), Some(35.0)),
         );
         expected.insert("opening".into(), payload(opening_state));
         expected.insert("device_error".into(), payload(failed_state));
@@ -628,7 +631,7 @@ mod tests {
             HostUnsupported,
             PermissionDenied,
         ] {
-            let refused = event(false, Some(reason), false, None, None);
+            let refused = event(false, Some(reason), false, false, None, None);
             let name = refused["reason"].as_str().unwrap().to_owned();
             expected.insert(name, refused);
         }

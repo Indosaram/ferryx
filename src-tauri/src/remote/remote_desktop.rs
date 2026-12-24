@@ -1454,35 +1454,46 @@ async fn run_stdio_bridge_with_rx<W: tokio::io::AsyncWrite + Unpin>(
     let udp = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
     udp.connect(udp_addr).await?;
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
-    let mut tcp_buf = vec![0_u8; MAX_TCP_CHUNK];
-    let mut udp_buf = vec![0_u8; 64 * 1024];
-    loop {
-        tokio::select! {
-            incoming = in_rx.recv() => match incoming {
-                Some(Ok((StreamChannel::Tcp, payload))) => tcp_write.write_all(&payload).await?,
-                Some(Ok((StreamChannel::Udp, payload))) => {
+    // Each direction is a future of its own: a link that takes no more video must not hold up the
+    // viewer's input, microphone and keepalive.
+    let to_host = async {
+        while let Some(frame) = in_rx.recv().await {
+            match frame? {
+                (StreamChannel::Tcp, payload) => tcp_write.write_all(&payload).await?,
+                (StreamChannel::Udp, payload) => {
                     let _ = udp.send(&payload).await;
                 }
-                Some(Err(error)) => return Err(error),
-                None => return Ok(()),
-            },
-            read = tcp_read.read(&mut tcp_buf) => {
-                let n = read?;
-                if n == 0 {
-                    return Ok(());
-                }
-                write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await?;
-            }
-            received = udp.recv(&mut udp_buf) => match received {
-                Ok(n) => {
-                    write_stdio_frame(&mut output, StreamChannel::Udp, &udp_buf[..n]).await?;
-                }
-                // Connected UDP sockets on Windows surface ICMP Port Unreachable as
-                // ConnectionReset; keep the session alive across transient datagram drops.
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                Err(error) => return Err(error),
             }
         }
+        Ok::<(), std::io::Error>(())
+    };
+    let to_viewer = async {
+        let mut tcp_buf = vec![0_u8; MAX_TCP_CHUNK];
+        let mut udp_buf = vec![0_u8; 64 * 1024];
+        loop {
+            tokio::select! {
+                read = tcp_read.read(&mut tcp_buf) => {
+                    let n = read?;
+                    if n == 0 {
+                        return Ok::<(), std::io::Error>(());
+                    }
+                    write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await?;
+                }
+                received = udp.recv(&mut udp_buf) => match received {
+                    Ok(n) => {
+                        write_stdio_frame(&mut output, StreamChannel::Udp, &udp_buf[..n]).await?;
+                    }
+                    // Connected UDP sockets on Windows surface ICMP Port Unreachable as
+                    // ConnectionReset; keep the session alive across transient datagram drops.
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    };
+    tokio::select! {
+        ended = to_host => ended,
+        ended = to_viewer => ended,
     }
 }
 

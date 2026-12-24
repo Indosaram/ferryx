@@ -38,6 +38,9 @@ const CAPTURE_STALL: Duration = Duration::from_secs(3);
 /// Polls further apart than this mean nobody was watching (system sleep, a stalled session loop),
 /// so that time does not count as a stall.
 const STALL_WATCH_GAP: Duration = Duration::from_secs(1);
+/// The host reports what it received once a second. Frames it has not confirmed for this long are
+/// not reaching it.
+const DELIVERY_STALL: Duration = Duration::from_secs(3);
 /// Frames per level reading: 50 ms, so the meter updates at 20 Hz.
 const LEVEL_FRAMES: u32 = 5;
 const LEVEL_FLOOR_DB: f32 = -100.0;
@@ -78,6 +81,8 @@ pub struct RdMicState {
     pub available: bool,
     pub reason: Option<MicUnavailable>,
     pub enabled: bool,
+    /// The host confirms that it receives this microphone's audio.
+    pub reaching_host: bool,
     /// Input level in dBFS, updated at 20 Hz while the microphone is capturing.
     pub level_db: Option<f32>,
     /// Capture-to-host-playout latency from the host's latest `MicStats`.
@@ -234,6 +239,8 @@ struct MicChain {
     gate: Arc<MicGate>,
     /// Frames this capture has delivered; what the stall watchdog reads.
     delivered: Arc<AtomicU64>,
+    /// `frame_seq` after the last frame handed to the transport.
+    sent: Arc<AtomicU64>,
 }
 
 impl MicChain {
@@ -279,6 +286,8 @@ impl MicChain {
                 .as_micros() as u64,
             opus,
         };
+        self.sent
+            .store(u64::from(frame.frame_seq) + 1, Ordering::Relaxed);
         if let Err(error) = self.transport.send_mic_frame(&frame) {
             tracing::debug!(%error, "microphone frame not sent");
         }
@@ -334,6 +343,46 @@ impl StallWatch {
     }
 }
 
+/// Whether the frames of the current capture arrive at the host, from the last one sent and the
+/// last one the host reports.
+struct Delivery {
+    /// `frame_seq` after the last frame sent, by any capture.
+    sent: Arc<AtomicU64>,
+    /// `sent` when the last capture closed: the host must report more than that.
+    sent_before: u64,
+    /// `frame_seq` after the last frame the host reported.
+    received: u64,
+    watch: StallWatch,
+    confirmed: bool,
+}
+
+impl Delivery {
+    fn new(now: Instant) -> Self {
+        Self {
+            sent: Arc::new(AtomicU64::new(0)),
+            sent_before: 0,
+            received: 0,
+            watch: StallWatch::new(now),
+            confirmed: false,
+        }
+    }
+
+    fn poll(&mut self, now: Instant) {
+        if self.sent.load(Ordering::Relaxed) <= self.received {
+            // Nothing is on its way: a quiet room sends nothing, which is no loss.
+            self.watch = StallWatch::new(now);
+        }
+        let quiet = self.watch.poll(self.received, now);
+        self.confirmed = self.received > self.sent_before
+            && quiet.is_none_or(|quiet| quiet < DELIVERY_STALL);
+    }
+
+    fn capture_closed(&mut self) {
+        self.sent_before = self.sent.load(Ordering::Relaxed);
+        self.confirmed = false;
+    }
+}
+
 struct Capture {
     input: Box<dyn MicInput>,
     events: Receiver<AudioInputEvent>,
@@ -369,6 +418,7 @@ struct OpenJob {
     capture_latency_us: Arc<AtomicU32>,
     level: Arc<AtomicU32>,
     gate: Arc<MicGate>,
+    sent: Arc<AtomicU64>,
 }
 
 impl OpenJob {
@@ -401,6 +451,7 @@ impl OpenJob {
             level_frames: 0,
             gate: self.gate,
             delivered: Arc::clone(&delivered),
+            sent: self.sent,
         };
         let (events_tx, events) = mpsc::sync_channel(INPUT_EVENT_CAPACITY);
         let input = self.source.open(
@@ -483,6 +534,7 @@ pub struct RdMicUplink {
     level: Arc<AtomicU32>,
     latency_us: Option<u64>,
     stats: Option<RdMicStats>,
+    delivery: Delivery,
 }
 
 impl RdMicUplink {
@@ -514,6 +566,7 @@ impl RdMicUplink {
             level: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
             latency_us: None,
             stats: None,
+            delivery: Delivery::new(Instant::now()),
         })
     }
 
@@ -561,6 +614,10 @@ impl RdMicUplink {
 
     pub fn on_stats(&mut self, stats: &MicStats, latency_us: Option<u64>) {
         self.latency_us = latency_us;
+        // Before the host has played a frame it reports zeros.
+        if stats.last_capture_us > 0 {
+            self.delivery.received = u64::from(stats.last_frame_seq) + 1;
+        }
         self.stats = Some(RdMicStats {
             loss_permille: stats.loss_permille,
             fec_frames: stats.fec_frames,
@@ -635,6 +692,7 @@ impl RdMicUplink {
                 }
                 Some(_) => {}
             }
+            self.delivery.poll(now);
         }
         if let Some((reason, message)) = lost {
             tracing::warn!(%message, "remote desktop microphone disconnected");
@@ -657,6 +715,7 @@ impl RdMicUplink {
             available: reason.is_none(),
             reason,
             enabled: self.enabled,
+            reaching_host: self.capture.is_some() && self.delivery.confirmed,
             level_db: (self.capture.is_some() && !level.is_nan()).then_some(level),
             latency_ms: self
                 .latency_us
@@ -739,6 +798,7 @@ impl RdMicUplink {
             capture_latency_us: Arc::clone(&self.capture_latency_us),
             level: Arc::clone(&self.level),
             gate: Arc::clone(&gate),
+            sent: Arc::clone(&self.delivery.sent),
         };
         let (done, opening) = mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
@@ -803,6 +863,7 @@ impl RdMicUplink {
         self.level.store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.latency_us = None;
         self.stats = None;
+        self.delivery.capture_closed();
     }
 
     /// Stopping a stream joins its capture thread, which can take a while, so it never runs on
@@ -1294,6 +1355,7 @@ pub(crate) mod tests {
             level_frames: 0,
             gate: MicGate::new(),
             delivered: Arc::new(AtomicU64::new(0)),
+            sent: Arc::new(AtomicU64::new(0)),
         };
         for tick in 0..12 {
             chain.frame(&tone(tick));
@@ -1347,6 +1409,7 @@ pub(crate) mod tests {
             level_frames: 0,
             gate: Arc::clone(&gate),
             delivered: Arc::new(AtomicU64::new(0)),
+            sent: Arc::new(AtomicU64::new(0)),
         };
         let (finished_tx, finished) = mpsc::sync_channel(1);
         let capture = std::thread::spawn(move || {
@@ -1557,6 +1620,62 @@ pub(crate) mod tests {
         });
         assert_eq!(uplink.state().reason, None);
         assert_eq!(mic.opens(), 1);
+    }
+
+    fn host_received(frame: &MicFrame) -> MicStats {
+        MicStats {
+            last_frame_seq: frame.frame_seq,
+            last_capture_us: frame.capture_us.max(1),
+            host_playout_us: 0,
+            loss_permille: 0,
+            fec_frames: 0,
+            plc_frames: 0,
+            buffered_ms: 20,
+        }
+    }
+
+    #[test]
+    fn remote_desktop_mic_reaches_the_host_only_while_the_host_confirms_it() {
+        let (mut uplink, host, mic, start) = running();
+        assert!(mic.push(0, 30, speech));
+        uplink.poll(start);
+        assert!(!uplink.state().reaching_host, "sent, but not confirmed");
+        uplink.on_stats(
+            &MicStats {
+                last_frame_seq: 0,
+                last_capture_us: 0,
+                ..host_received(&host.frames()[0])
+            },
+            None,
+        );
+        uplink.poll(start);
+        assert!(!uplink.state().reaching_host, "the host played nothing yet");
+
+        uplink.on_stats(&host_received(host.frames().last().unwrap()), None);
+        uplink.poll(start);
+        assert!(uplink.state().reaching_host);
+
+        // Nothing sent, nothing missing: a quiet room stays live.
+        let quiet = start + DELIVERY_STALL * 2;
+        let mut at = start;
+        while at < quiet {
+            at += STALL_WATCH_GAP / 2;
+            uplink.delivery.poll(at);
+        }
+        assert!(uplink.state().reaching_host);
+
+        // Frames leave the encoder, and the host hears none of them.
+        let mut frame = 100;
+        watch(&mut uplink, quiet, quiet + DELIVERY_STALL * 2, || {
+            assert!(mic.push(frame, 20, speech));
+            frame += 20;
+        });
+        assert!(!uplink.state().reaching_host);
+        assert_eq!(uplink.state().reason, None, "the microphone itself works");
+
+        uplink.on_stats(&host_received(host.frames().last().unwrap()), None);
+        uplink.poll(quiet + DELIVERY_STALL * 2);
+        assert!(uplink.state().reaching_host, "the audio arrives again");
     }
 
     #[test]
