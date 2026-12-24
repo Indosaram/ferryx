@@ -105,6 +105,7 @@ impl Control {
         let relay = RelayState::new_with_key_store(vec!["operator".into()], &key_store).unwrap();
         let gateway = Arc::new(LocalAccountGateway::new(account.clone()));
         relay.set_account_gateway(gateway.clone());
+        relay.set_home_route_store(store_dir.clone(), account.relay_origin.clone());
         let router = router(relay.clone(), gateway.clone(), store_dir, timing);
         let (base, server) = serve(router).await;
         let mut control = Self {
@@ -567,19 +568,24 @@ async fn a_node_acts_only_for_machines_routed_to_it() {
         let refusal = control.refusal(path, body).await;
         assert_eq!(
             (refusal.status, refusal.code.as_str()),
-            (409, "ROUTE_WRONG_NODE")
+            (409, "HOME_RELAY_MOVED")
         );
         let details = refusal.details.unwrap();
         assert_eq!(details["expectedNodeId"], "node-2");
+        assert_eq!(details["presentedNodeId"], "node-1");
         assert_eq!(details["route"]["nodeOrigin"], "https://node-2.relay.test");
+        assert_eq!(details["homeOrigin"], "https://node-2.relay.test");
+        assert_eq!(details["routeEpoch"], details["route"]["routeEpoch"]);
     }
     // A machine without a route is on control's own relay.
     for (path, body) in bodies("m-home") {
         let refusal = control.refusal(path, body).await;
-        assert_eq!(refusal.code, "ROUTE_WRONG_NODE");
+        assert_eq!(refusal.code, "HOME_RELAY_MOVED");
         let details = refusal.details.unwrap();
         assert_eq!(details["expectedNodeId"], "node-0");
         assert_eq!(details["route"], Value::Null);
+        assert_eq!(details["homeOrigin"], control.account.relay_origin);
+        assert!(details.get("routeEpoch").is_none());
     }
     for (path, body) in bodies("../etc") {
         assert_eq!(control.refusal(path, body).await.code, "INVALID_MACHINE_ID");

@@ -148,6 +148,8 @@ pub struct AccountGrantResponse {
     pub expires_at: u64,
     #[serde(default)]
     pub sealed_offer: Option<AccountGrantOfferEnvelope>,
+    #[serde(flatten)]
+    pub home: Option<super::protocol::HomeRelay>,
 }
 
 #[cfg(test)]

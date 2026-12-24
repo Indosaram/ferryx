@@ -109,7 +109,17 @@ export interface LoginConsumeResponse {
   email: string;
 }
 
-export interface AccountMachineView {
+/**
+ * The relay node that serves a machine now. Both fields are absent while it is on its canonical
+ * relay (`relayOrigin`), and in a canonical answer their absence clears a saved route.
+ */
+export interface HomeRelayFields {
+  homeOrigin?: string;
+  /** Up to 2^53 - 1, so never treat it as a 32-bit integer. */
+  routeEpoch?: number;
+}
+
+export interface AccountMachineView extends HomeRelayFields {
   machineRecordId: string;
   machineId: string;
   displayName: string;
@@ -131,7 +141,7 @@ export interface AccountGrantRequest {
   attachPublicKey: string;
 }
 
-export interface AccountGrantResponse {
+export interface AccountGrantResponse extends HomeRelayFields {
   grantId: string;
   machineId: string;
   relayOrigin: string;
@@ -141,11 +151,11 @@ export interface AccountGrantResponse {
   expiresAt: number;
 }
 
-export interface AllocateSessionResponse {
+export interface AllocateSessionResponse extends HomeRelayFields {
   sessionId: string;
 }
 
-export interface PairExchangeResponse {
+export interface PairExchangeResponse extends HomeRelayFields {
   token: string;
   device: {
     id: string;
@@ -188,6 +198,31 @@ export function normalizeAccountOrigin(value: unknown): string | null {
   } catch {
     return null;
   }
+}
+
+function isLoopbackOrigin(origin: string): boolean {
+  return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(origin).hostname);
+}
+
+/**
+ * The home relay in a canonical answer, or null when there is none to dial. `homeOrigin` must be an
+ * https origin other than the canonical relay, or http when both are loopback.
+ */
+export function homeRelayOf(value: unknown, relayOrigin: string): Required<HomeRelayFields> | null {
+  if (!value || typeof value !== "object") return null;
+  const { homeOrigin: rawOrigin, routeEpoch } = value as Record<string, unknown>;
+  const homeOrigin = normalizeAccountOrigin(rawOrigin);
+  const canonical = normalizeAccountOrigin(relayOrigin);
+  if (!homeOrigin || !canonical || homeOrigin === canonical) return null;
+  if (homeOrigin.startsWith("http:") && !isLoopbackOrigin(canonical)) return null;
+  if (typeof routeEpoch !== "number" || !Number.isSafeInteger(routeEpoch) || routeEpoch < 1) return null;
+  return { homeOrigin, routeEpoch };
+}
+
+/** Replaces the raw home fields of a canonical answer with the checked pair, or with neither. */
+function withHomeRelay<T extends object>(data: T, relayOrigin: string): T & HomeRelayFields {
+  const { homeOrigin: _homeOrigin, routeEpoch: _routeEpoch, ...rest } = data as T & HomeRelayFields;
+  return { ...rest, ...homeRelayOf(data, relayOrigin) } as T & HomeRelayFields;
 }
 
 /** An invalid origin falls back to the default account origin so it never receives a token. */
@@ -979,7 +1014,7 @@ export async function listMachines(
     }
     requireStrings(item as Record<string, unknown>, ["machineId", "machineRecordId"], "Machine list", res.status);
   }
-  return data as AccountMachineView[];
+  return (data as AccountMachineView[]).map((machine) => withHomeRelay(machine, machine.relayOrigin || cleanOrigin(origin)));
 }
 
 export async function requestGrant(
@@ -1044,7 +1079,8 @@ export async function requestGrant(
     }
     data.relayOrigin = relayOrigin;
   }
-  return data as unknown as AccountGrantResponse;
+  const grant = data as unknown as AccountGrantResponse;
+  return withHomeRelay(grant, grant.relayOrigin || cleanOrigin(origin));
 }
 
 export async function allocateSession(
@@ -1088,7 +1124,7 @@ export async function allocateSession(
 
   const data = await readJsonObject(res, "Attach session allocation");
   requireStrings(data, ["sessionId"], "Attach session allocation", res.status);
-  return data as unknown as AllocateSessionResponse;
+  return withHomeRelay(data as unknown as AllocateSessionResponse, cleanOrigin(origin));
 }
 
 const MACHINE_ATTACH_KEY_PIN_PREFIX = "ferryx.account.machine_attach_key_pin.";

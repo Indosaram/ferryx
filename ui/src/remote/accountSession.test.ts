@@ -6,6 +6,7 @@ import {
   listMachines,
   requestGrant,
   allocateSession,
+  homeRelayOf,
   openTunnel,
   redeemInTunnel,
   openAccountWebSocket,
@@ -326,6 +327,79 @@ describe("accountSession client module", () => {
     expect(call.url).toBe("https://relay.example.com/api/account/v1/machines");
     expect(call.init?.headers).toEqual({ Authorization: `Bearer ${sessionToken}` });
     expect(call.url).not.toContain(sessionToken);
+  });
+
+  describe("home relay fields", () => {
+    const homeOrigin = "https://node-1.relay.example.com";
+    // The second relay epoch: far above 2^32, where a 32-bit read would lose the relay epoch.
+    const routeEpoch = 2 * 2 ** 32 + 7;
+    const machine = {
+      machineRecordId: "rec-mach-1",
+      machineId: "mach-uuid-1",
+      displayName: "Test Laptop",
+      publicKey: "pub",
+      attachPublicKey: "attach-pub",
+      relayOrigin: origin,
+      platform: "macos",
+      online: true,
+      enrollmentEpoch: "2",
+      lastSeenAt: 1700000000,
+    };
+    const grant = { relayOrigin: origin, pairingToken, machineAttachPublicKey: "machine-key" };
+    const answerWith = (body: unknown, status = 200) => {
+      globalThis.fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response(JSON.stringify(body), { status })));
+    };
+
+    it("are read from machine lists, grants and session allocations", async () => {
+      const home = { homeOrigin, routeEpoch };
+      answerWith([{ ...machine, ...home }]);
+      expect(await listMachines(origin, sessionToken)).toEqual([{ ...machine, ...home }]);
+      answerWith({ ...grant, ...home });
+      expect(await requestGrant(origin, sessionToken, machine, "key")).toEqual({ ...grant, ...home });
+      answerWith({ sessionId: "s1", ...home });
+      expect(await allocateSession(origin, sessionToken, "mach-uuid-1")).toEqual({ sessionId: "s1", ...home });
+    });
+
+    it("are absent for a machine on its canonical relay and dropped together when invalid", async () => {
+      answerWith([machine, { ...machine, homeOrigin, routeEpoch: 0 }]);
+      const machines = await listMachines(origin, sessionToken);
+      expect(machines).toEqual([machine, machine]);
+      expect(machines.some((listed) => "homeOrigin" in listed || "routeEpoch" in listed)).toBe(false);
+      answerWith({ ...grant, homeOrigin: "http://node-1.relay.example.com", routeEpoch });
+      expect(await requestGrant(origin, sessionToken, machine, "key")).toEqual(grant);
+      answerWith({ sessionId: "s1", homeOrigin });
+      expect(await allocateSession(origin, sessionToken, "mach-uuid-1")).toEqual({ sessionId: "s1" });
+    });
+
+    it.each([
+      ["a path", `${homeOrigin}/tunnel`, routeEpoch],
+      ["a query", `${homeOrigin}?x=1`, routeEpoch],
+      ["user info", "https://user:pw@node-1.relay.example.com", routeEpoch],
+      ["loopback http behind a public relay", "http://127.0.0.1:8788", routeEpoch],
+      ["the canonical relay itself", `${origin}/`, routeEpoch],
+      ["an epoch above 2^53 - 1", homeOrigin, 2 ** 53],
+      ["a fractional epoch", homeOrigin, 1.5],
+      ["a text epoch", homeOrigin, "7"],
+    ])("refuse %s", (_case, badOrigin, epoch) => {
+      expect(homeRelayOf({ homeOrigin: badOrigin, routeEpoch: epoch }, origin)).toBeNull();
+    });
+
+    it("accept the largest epoch, and http when both relays are loopback", () => {
+      const largest = Number.MAX_SAFE_INTEGER;
+      expect(homeRelayOf({ homeOrigin: `${homeOrigin}/`, routeEpoch: largest }, origin)).toEqual({ homeOrigin, routeEpoch: largest });
+      const local = { homeOrigin: "http://127.0.0.1:8788", routeEpoch: 1 };
+      expect(homeRelayOf(local, "http://localhost:8787")).toEqual(local);
+    });
+
+    it("come with HOME_RELAY_MOVED as error details", async () => {
+      const details = { homeOrigin, routeEpoch };
+      answerWith({ code: "HOME_RELAY_MOVED", message: "moved", details }, 409);
+      await expect(allocateSession(origin, sessionToken, "mach-uuid-1")).rejects.toMatchObject({
+        code: "HOME_RELAY_MOVED",
+        status: 409,
+        details,
+      });
+    });
   });
 
   it("listMachines throws typed AccountSessionError on 401 unauthorized", async () => {

@@ -13,14 +13,19 @@
 //! daemon process; if it drops (relay restart, network blip, ...) the
 //! client reconnects automatically with exponential backoff.
 
+use crate::account::relay_routes::{
+    check_origin_against_control, is_valid_node_id, validate_node_origin, CONTROL_NODE_ID,
+    MAX_SAFE_JS_INTEGER,
+};
 use crate::remote::auth::{
     canonical_auth_path, sign_control_challenge, AuthManager, DevicePermission, MachineIdentity,
 };
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, PairingPinClaimed, PairingState, RegisterPairingPin, RegisterPairingPinAck,
-    SupervisorBotAck, SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest,
-    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES,
+    ControlChallenge, HomeRelay, HomeRelayFrame, HomeRelayState, HomeRoute, PairingPinClaimed,
+    PairingState, RegisterPairingPin, RegisterPairingPinAck, SupervisorBotAck,
+    SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady,
+    DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES, HOME_RELAY_CAPABILITY,
     SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -72,6 +77,29 @@ where
             "relay control write timed out after {}s",
             CONTROL_WRITE_TIMEOUT.as_secs()
         )),
+    }
+}
+
+async fn send_home_frame<S>(write: &mut S, frame: HomeRelayFrame) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let frame = serde_json::to_string(&frame)?;
+    send_control(write, Message::Text(frame.into()))
+        .await
+        .map_err(|error| error.context("relay home route report failed"))
+}
+
+/// The next home state to report; never resolves on a channel without `homeRelayV1`.
+async fn next_home_state(
+    reports: &mut Option<watch::Receiver<Option<(u64, HomeRelayState)>>>,
+) -> Option<(u64, HomeRelayState)> {
+    match reports {
+        Some(reports) => {
+            reports.changed().await.ok()?;
+            *reports.borrow_and_update()
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -154,6 +182,52 @@ impl LeaseCalls {
             bot_rx: Arc::new(Mutex::new(bot_rx)),
         }
     }
+}
+
+/// Why a home relay from the canonical relay is not used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HomeRouteRefusal {
+    #[error("HOME_RELAY_UNSUPPORTED: this client does not follow a home relay")]
+    Unsupported,
+    #[error("HOME_RELAY_NODE_INVALID: {0:?}")]
+    Node(String),
+    #[error("HOME_RELAY_ORIGIN_INVALID: {0}")]
+    Origin(String),
+    #[error("HOME_RELAY_EPOCH_INVALID: {0}")]
+    Epoch(u64),
+    #[error("HOME_RELAY_EPOCH_STALE: {presented} is not above {current}")]
+    StaleEpoch { current: u64, presented: u64 },
+}
+
+/// Checks a published home before anything dials it, and returns it with a normalized origin.
+/// The origin is https, or http when both it and the canonical relay are loopback, and it is
+/// never the canonical relay itself.
+pub fn check_home_relay(
+    canonical_relay: &str,
+    home: &HomeRelay,
+) -> Result<HomeRelay, HomeRouteRefusal> {
+    if !(1..=MAX_SAFE_JS_INTEGER).contains(&home.route_epoch) {
+        return Err(HomeRouteRefusal::Epoch(home.route_epoch));
+    }
+    let canonical = live_relay_url(canonical_relay).into_owned();
+    let home_origin = validate_node_origin(&home.home_origin)
+        .and_then(|origin| {
+            check_origin_against_control(&origin, &[canonical.clone(), canonical])?;
+            Ok(origin)
+        })
+        .map_err(|error| HomeRouteRefusal::Origin(error.to_string()))?;
+    Ok(HomeRelay {
+        home_origin,
+        route_epoch: home.route_epoch,
+    })
+}
+
+/// The machine's home route, shared by every clone of one [`RelayClient`].
+#[derive(Clone)]
+struct HomeLink {
+    route: Arc<watch::Sender<Option<HomeRoute>>>,
+    /// The last reported state and the epoch it belongs to.
+    state: Arc<watch::Sender<Option<(u64, HomeRelayState)>>>,
 }
 
 /// Publishes the live session's lease capability and resets it to `None` on every exit.
@@ -643,6 +717,8 @@ pub struct RelayClient {
     control_health: Arc<parking_lot::Mutex<RelayControlHealth>>,
     /// Supervisor lease request queue and the live session's lease capability.
     lease: LeaseCalls,
+    /// Set by [`Self::with_home_relay`]; without it the client never offers `homeRelayV1`.
+    home: Option<HomeLink>,
     /// Why the last control session ended or was refused (the relay's close reason, or the
     /// authentication rejection text). Cleared once a session is accepted again.
     last_close_reason: Arc<parking_lot::Mutex<Option<String>>>,
@@ -718,6 +794,7 @@ impl RelayClient {
             attach_rx: Arc::new(Mutex::new(attach_rx)),
             control_accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lease: LeaseCalls::new(),
+            home: None,
             last_close_reason: Arc::new(parking_lot::Mutex::new(None)),
         }
         .link_pairing()
@@ -772,6 +849,7 @@ impl RelayClient {
             attach_rx: Arc::new(Mutex::new(attach_rx)),
             control_accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lease: LeaseCalls::new(),
+            home: None,
             last_close_reason: Arc::new(parking_lot::Mutex::new(None)),
         }
         .link_pairing()
@@ -791,6 +869,64 @@ impl RelayClient {
     pub fn with_enrollment_token(mut self, token: impl Into<String>) -> Self {
         self.machine_token = token.into();
         self
+    }
+
+    /// Lets this client follow a home relay, starting from the route it `saved` earlier. It then
+    /// offers `homeRelayV1`, so control may assign its machine to a data node.
+    pub fn with_home_relay(mut self, saved: Option<HomeRoute>) -> Self {
+        self.home = Some(HomeLink {
+            route: Arc::new(watch::channel(saved).0),
+            state: Arc::new(watch::channel(None).0),
+        });
+        self
+    }
+
+    /// The accepted home route; `None` without [`Self::with_home_relay`].
+    pub fn home_route(&self) -> Option<watch::Receiver<Option<HomeRoute>>> {
+        self.home.as_ref().map(|home| home.route.subscribe())
+    }
+
+    /// Takes a route from the canonical relay if it is valid and newer than the current one.
+    /// `node-0` is always the configured relay URL, whatever origin was announced for it.
+    pub fn offer_home_route(&self, mut route: HomeRoute) -> Result<(), HomeRouteRefusal> {
+        let home = self.home.as_ref().ok_or(HomeRouteRefusal::Unsupported)?;
+        if !is_valid_node_id(&route.node_id) {
+            return Err(HomeRouteRefusal::Node(route.node_id));
+        }
+        if route.node_id == CONTROL_NODE_ID {
+            if !(1..=MAX_SAFE_JS_INTEGER).contains(&route.route_epoch) {
+                return Err(HomeRouteRefusal::Epoch(route.route_epoch));
+            }
+            route.origin = self.relay_url.clone();
+        } else {
+            let checked = HomeRelay {
+                home_origin: route.origin,
+                route_epoch: route.route_epoch,
+            };
+            route.origin = check_home_relay(&self.relay_url, &checked)?.home_origin;
+        }
+        let mut refusal = None;
+        home.route.send_if_modified(|current| {
+            let current_epoch = current.as_ref().map_or(0, |current| current.route_epoch);
+            if route.route_epoch <= current_epoch {
+                refusal = Some(HomeRouteRefusal::StaleEpoch {
+                    current: current_epoch,
+                    presented: route.route_epoch,
+                });
+                return false;
+            }
+            *current = Some(route);
+            true
+        });
+        refusal.map_or(Ok(()), Err)
+    }
+
+    /// Tells control whether the home serves this machine under `route_epoch`, now and after
+    /// every reconnect.
+    pub fn report_home_relay_state(&self, route_epoch: u64, state: HomeRelayState) {
+        if let Some(home) = &self.home {
+            home.state.send_replace(Some((route_epoch, state)));
+        }
     }
 
     /// Adds relay origins to fail over to when the primary refuses or drops the control
@@ -1095,13 +1231,18 @@ impl RelayClient {
                 request.headers_mut().insert("x-ferryx-machine-id", val);
             }
         }
+        let mut capabilities = Vec::new();
         if ws_bridge {
-            request.headers_mut().insert(
-                DAEMON_CAPABILITIES_HEADER,
-                tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
-                    DAEMON_WS_BRIDGE_CAPABILITIES,
-                ),
-            );
+            capabilities.push(DAEMON_WS_BRIDGE_CAPABILITIES);
+        }
+        // Only a key-authenticated client learns from the challenge what the relay offers.
+        if self.home.is_some() && self.identity.is_some() {
+            capabilities.push(HOME_RELAY_CAPABILITY);
+        }
+        if !capabilities.is_empty() {
+            request
+                .headers_mut()
+                .insert(DAEMON_CAPABILITIES_HEADER, capabilities.join(", ").parse()?);
         }
         Ok(request)
     }
@@ -1245,6 +1386,27 @@ impl RelayClient {
         result
     }
 
+    fn receive_home_frame(&self, offered: bool, frame: Result<HomeRelayFrame, serde_json::Error>) {
+        let refused = match frame {
+            Ok(HomeRelayFrame::Announce(route)) if offered => {
+                match self.offer_home_route(route.clone()) {
+                    Ok(()) => {
+                        tracing::info!(
+                            node_id = %route.node_id,
+                            route_epoch = route.route_epoch,
+                            "home relay route accepted"
+                        );
+                        return;
+                    }
+                    Err(refusal) => refusal.to_string(),
+                }
+            }
+            Ok(_) => "unexpected frame on this channel".to_string(),
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!("ignored a home relay announcement: {refused}");
+    }
+
     /// Services an authenticated control socket until it closes or errors.
     /// `capabilities` are the ones the relay advertised in its challenge; the data channels it
     /// announces are spawned onto `sessions`, which the caller keeps across reconnects.
@@ -1299,9 +1461,27 @@ impl RelayClient {
         let mut ping_interval = tokio::time::interval(CONTROL_PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_inbound = tokio::time::Instant::now();
+        let home = self.home.as_ref().filter(|_| {
+            capabilities
+                .iter()
+                .any(|item| item == HOME_RELAY_CAPABILITY)
+        });
+        let mut home_state = home.map(|home| home.state.subscribe());
+        if let Some(home) = home {
+            let route = home.route.borrow().clone();
+            send_home_frame(&mut write, HomeRelayFrame::SavedRoute { route }).await?;
+        }
+        if let Some(reported) = home_state.as_mut() {
+            reported.mark_changed();
+        }
 
         loop {
             let message = tokio::select! {
+                Some(reported) = next_home_state(&mut home_state) => {
+                    let (route_epoch, state) = reported;
+                    send_home_frame(&mut write, HomeRelayFrame::State { route_epoch, state }).await?;
+                    continue;
+                }
                 _ = ping_interval.tick() => {
                     if last_inbound.elapsed() >= CONTROL_IDLE_TIMEOUT {
                         return Err(anyhow::anyhow!(
@@ -1387,6 +1567,10 @@ impl RelayClient {
             };
             match message {
                 Some(Ok(Message::Text(text))) => {
+                    if let Some(frame) = HomeRelayFrame::parse(&text) {
+                        self.receive_home_frame(home.is_some(), frame);
+                        continue;
+                    }
                     if let Some(ack) = parse_supervisor_lease_ack(&text) {
                         if pending_lease
                             .as_ref()
@@ -2092,6 +2276,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod home_relay_contract;
 
     #[test]
     fn control_health_survives_reconnection_and_is_shared_across_clones() {

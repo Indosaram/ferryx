@@ -75,6 +75,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
+mod home_routes;
+
+pub(crate) use home_routes::home_relay_moved;
+use home_routes::{send_home_frame, with_home_relay, HomeChannel, HomeRoutes};
+
 fn relay_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     AccountRefusal::new(status, code, message).into_response()
 }
@@ -767,6 +772,7 @@ struct RelayInner {
     account_gateway: Mutex<Option<Arc<dyn AccountGateway>>>,
     /// The data nodes behind this relay and the machines they hold.
     nodes: NodeHub,
+    home_routes: HomeRoutes,
     machine_public_keys: Mutex<HashMap<String, String>>,
     key_store_path: Option<std::path::PathBuf>,
     admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
@@ -943,6 +949,7 @@ impl RelayState {
                 grant_channels: Mutex::new(HashMap::new()),
                 account_gateway: Mutex::new(None),
                 nodes: NodeHub::new(),
+                home_routes: HomeRoutes::new(),
                 machine_public_keys: Mutex::new(keys),
                 key_store_path: state.inner.key_store_path.clone(),
                 admission: Mutex::new(HashMap::new()),
@@ -1014,6 +1021,7 @@ impl RelayState {
                 grant_channels: Mutex::new(HashMap::new()),
                 account_gateway: Mutex::new(None),
                 nodes: NodeHub::new(),
+                home_routes: HomeRoutes::new(),
                 machine_public_keys: Mutex::new(keys),
                 key_store_path,
                 admission: Mutex::new(HashMap::new()),
@@ -3169,6 +3177,8 @@ pub struct AttachSessionResponse {
     /// (which omits the field and cuts every session at the default lifetime).
     #[serde(default)]
     pub session_kind: SessionKind,
+    #[serde(flatten)]
+    pub home: Option<crate::remote::protocol::HomeRelay>,
 }
 
 /// Reads the allocation query: absent or empty means the account-only allocation, `e2e=1`
@@ -3364,11 +3374,13 @@ async fn attach_session(
         }
     }
 
+    let home = state.home_relay(&request.machine_id).await;
     Json(AttachSessionResponse {
         session_id,
         machine_id: request.machine_id,
         opaque: true,
         session_kind: request.session_kind,
+        home,
     })
     .into_response()
 }
@@ -4135,8 +4147,8 @@ async fn exchange_http(
         // whatever happens to the answer: rolling it back would offer a code the host already
         // refuses.
         claim.commit();
-        let (parts, body) = response.into_parts();
-        let body = to_bytes(body, MAX_HTTP_SIZE)
+        let (mut parts, body) = response.into_parts();
+        let mut body = to_bytes(body, MAX_HTTP_SIZE)
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let issued: IssuedDeviceToken =
@@ -4145,6 +4157,10 @@ async fn exchange_http(
             return Err(StatusCode::BAD_GATEWAY);
         }
         state.register_device_token(&claim.machine_id, &issued.token);
+        if let Some(home) = state.home_relay(&claim.machine_id).await {
+            body = with_home_relay(body, home);
+            parts.headers.remove(header::CONTENT_LENGTH);
+        }
         return Ok(Response::from_parts(parts, Body::from(body)));
     }
     claim.rollback();
@@ -5200,6 +5216,8 @@ pub fn relay_router_with_account(
         return relay_router_with_gateway(state, account_public_key, None, None);
     };
     let gateway = Arc::new(LocalAccountGateway::new(account.clone()));
+    state.set_home_route_store(account.data_dir.clone(), account.relay_origin.clone());
+    account.set_home_relay_probe(state.home_relay_probe());
     let node_router = relay_node::router(
         state.clone(),
         gateway.clone(),
@@ -6065,19 +6083,27 @@ async fn authenticate_control_socket(
         handle_control_socket(socket, state, token, machine_id, capabilities, false).await;
         return;
     }
+    // Only an account-enabled relay can answer lease requests; without account state a
+    // daemon keeps today's single-machine behavior.
+    let mut offered = match state.account_gateway() {
+        Some(gateway) => gateway
+            .supervisor_lease_capabilities()
+            .await
+            .unwrap_or_else(|_| vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]),
+        None => Vec::new(),
+    };
+    if state.inner.home_routes.enabled()
+        && capabilities
+            .iter()
+            .any(|item| item == HOME_RELAY_CAPABILITY)
+    {
+        offered.push(HOME_RELAY_CAPABILITY.to_string());
+    }
     let challenge = ControlChallenge {
         nonce: uuid::Uuid::new_v4().to_string(),
         timestamp: current_time_secs(),
         audience: Some(state.inner.control_audience.clone()),
-        // Only an account-enabled relay can answer lease requests; without account state a
-        // daemon keeps today's single-machine behavior.
-        capabilities: match state.account_gateway() {
-            Some(gateway) => gateway
-                .supervisor_lease_capabilities()
-                .await
-                .unwrap_or_else(|_| vec![SUPERVISOR_LEASE_CAPABILITY.to_string()]),
-            None => Vec::new(),
-        },
+        capabilities: offered,
     };
     // Set false when a refusal is not the caller's credential (billing, suspension, disk).
     let mut credential_failure = true;
@@ -6253,6 +6279,11 @@ async fn handle_control_socket(
         }
     }
     let mut suspension = state.control_suspension_receiver(generation);
+    let mut home = if key_authenticated {
+        state.open_home_channel(&machine_token, &own_channel).await
+    } else {
+        None
+    };
     // The daemon pings every 15 s. A socket that sends nothing at all for this long is
     // half-open, and must stop being offered sessions it will never answer.
     let mut read_deadline = tokio::time::Instant::now() + CONTROL_READ_IDLE;
@@ -6267,6 +6298,15 @@ async fn handle_control_socket(
                 state.touch_account_machine_async(&machine_token).await;
                 #[cfg(test)]
                 state.inner.machine_touches.send_modify(|count| *count += 1);
+            }
+            _ = HomeChannel::refresh_due(&mut home) => {
+                let Some(channel) = home.as_mut() else { continue };
+                if let Some(frame) = channel.changed_route().await {
+                    if !send_home_frame(&mut socket, &frame).await {
+                        tracing::warn!("relay home route announcement failed or timed out");
+                        break;
+                    }
+                }
             }
             _ = tokio::time::sleep_until(read_deadline) => {
                 tracing::warn!("relay control socket idle; closing");
@@ -6343,6 +6383,15 @@ async fn handle_control_socket(
                     }
                     None => break,
                     Some(Ok(Message::Text(text))) => {
+                        if let Some(answer) = state.receive_home_frame(&mut home, &text).await {
+                            if let Some(frame) = answer {
+                                if !send_home_frame(&mut socket, &frame).await {
+                                    tracing::warn!("relay home route announcement failed or timed out");
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         // The daemon answers a grant delivery with `AccountGrantOfferDelivered`;
                         // that frame fills the slot the caller of `deliver_grant_offer` waits on.
                         if pending_grant.is_some() {
@@ -6497,6 +6546,7 @@ async fn handle_control_socket(
             }
         }
     }
+    state.close_home_channel(home);
     state.unregister_control_channel(&machine_token, generation);
 }
 
@@ -9369,6 +9419,9 @@ pub(crate) mod tests {
     };
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
+
+    mod home_relay_contract;
+    mod home_relay_world;
 
     /// Starts an in-process relay server bound to an ephemeral loopback
     /// port and returns its base `ws://` URL along with a handle that

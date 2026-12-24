@@ -40,7 +40,7 @@ use crate::remote::account_gateway::{
     ControlAdmissionRequest, Enrollment, LocalAccountGateway, OwnerAccess, TouchMachineRequest,
     ACCOUNT_ENTITLEMENT_UNAVAILABLE_CODE, ACCOUNT_UNAVAILABLE_CODE,
 };
-use crate::remote::relay_server::RelayState;
+use crate::remote::relay_server::{home_relay_moved, RelayState};
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// A node that made no request for this long holds nothing any more.
@@ -682,6 +682,7 @@ impl NodeApi {
     ) -> Result<MachineRouteRecord, NodeError> {
         let data_dir = self.data_dir.clone();
         let (node_id, machine_id) = (node.node_id.clone(), machine_id.to_string());
+        let control_origin = self.relay.control_origin();
         blocking(move || {
             let (route, checked) = lease_read(&data_dir, |conn| {
                 let read = read_transaction(conn)?;
@@ -692,10 +693,15 @@ impl NodeApi {
             })?;
             let refused = match (checked, route) {
                 (Ok(()), Some(route)) => return Ok(route),
-                (Err(error @ RouteError::WrongNode { .. }), route) => {
-                    let mut refusal = AccountRefusal::from(error.into_api_error());
+                (
+                    Err(RouteError::WrongNode {
+                        presented_node_id, ..
+                    }),
+                    route,
+                ) => {
+                    let mut refusal = home_relay_moved(route.as_ref(), control_origin.as_deref());
                     if let Some(details) = refusal.details.as_mut() {
-                        details["route"] = serde_json::json!(route);
+                        details["presentedNodeId"] = presented_node_id.into();
                     }
                     refusal
                 }

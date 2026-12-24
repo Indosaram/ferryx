@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::service::{PairedHostService, RedeemGrantRequest, Secret};
+use crate::remote::protocol::HomeRelay;
 
 const RECONCILE_CONCURRENCY: usize = 4;
 
@@ -41,9 +42,23 @@ pub struct AccountMachine {
     /// an account service that predates the field, where every listed machine is tried.
     #[serde(default)]
     pub owned_by_caller: Option<bool>,
+    /// The published home as sent; [`AccountMachine::home_relay`] checks it. A pair that does not
+    /// decode is no route and never drops the machine from the list.
+    #[serde(flatten)]
+    pub home: Option<HomeRelay>,
 }
 
 impl AccountMachine {
+    /// The machine's home relay, once its origin passed the check against the enrolled relay.
+    pub fn home_relay(&self) -> Option<HomeRelay> {
+        let relay_origin = self.relay_origin.as_deref()?;
+        crate::remote::relay_client::check_home_relay(relay_origin, self.home.as_ref()?)
+            .inspect_err(|refusal| {
+                tracing::warn!(machine_id = %self.machine_id, "ignored a listed home relay: {refusal}");
+            })
+            .ok()
+    }
+
     pub(crate) fn parsed_platform(&self) -> Option<crate::remote::machine_protocol::Platform> {
         use crate::remote::machine_protocol::Platform;
         match self.platform.as_deref()? {
@@ -1231,6 +1246,41 @@ mod tests {
         crate::paired_host::inventory::HostAttach {
             machine_attach_public_key: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             enrollment_epoch: "1".into(),
+        }
+    }
+
+    #[test]
+    fn home_relay_contract_reads_a_listed_home_and_drops_only_a_bad_one() {
+        let row = |home: serde_json::Value| {
+            let mut row = serde_json::json!({
+                "machineId": "m1", "relayOrigin": "https://relay.test", "enrollmentEpoch": 1,
+            });
+            for (name, value) in home.as_object().unwrap() {
+                row[name] = value.clone();
+            }
+            let machines = machines_of(&serde_json::json!([row]));
+            assert_eq!(machines.len(), 1, "{row}");
+            machines[0].home_relay()
+        };
+        let epoch = (3u64 << 32) | 5;
+        assert_eq!(
+            row(serde_json::json!({
+                "homeOrigin": "https://node-1.relay.test", "routeEpoch": epoch,
+            })),
+            Some(HomeRelay {
+                home_origin: "https://node-1.relay.test".into(),
+                route_epoch: epoch,
+            })
+        );
+        for none in [
+            serde_json::json!({}),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test" }),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test", "routeEpoch": "7" }),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test", "routeEpoch": 0 }),
+            serde_json::json!({ "homeOrigin": "http://127.0.0.1:9", "routeEpoch": 7 }),
+            serde_json::json!({ "homeOrigin": "https://relay.test", "routeEpoch": 7 }),
+        ] {
+            assert_eq!(row(none.clone()), None, "{none}");
         }
     }
 

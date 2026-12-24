@@ -27,6 +27,7 @@ use crate::remote::account_protocol::{
     AccountGrantOffer, AccountGrantOfferEnvelope, AccountGrantRequest, AccountGrantResponse,
     AccountGrantScope,
 };
+use crate::remote::protocol::HomeRelay;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -55,6 +56,10 @@ pub const MACHINE_ONLINE_FRESHNESS_WINDOW_SECS: u64 = 300;
 
 pub type MachineLivenessProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Asks the relay beside this account service for a machine's published home. It may read the
+/// store, so it runs on a blocking thread and outside [`AccountState::read`].
+pub type HomeRelayProbe = Arc<dyn Fn(&str) -> Option<HomeRelay> + Send + Sync>;
+
 pub struct AccountState {
     pub data_dir: PathBuf,
     pub origin: String,
@@ -73,6 +78,7 @@ pub struct AccountState {
     challenges: Mutex<HashMap<String, EnrollChallenge>>,
     signing_key: Mutex<Option<Arc<SigningKey>>>,
     liveness_probe: Mutex<Option<MachineLivenessProbe>>,
+    home_relay_probe: Mutex<Option<HomeRelayProbe>>,
     sidebar_watches: Mutex<HashMap<String, tokio::sync::watch::Sender<i64>>>,
 }
 
@@ -174,6 +180,7 @@ impl AccountState {
             challenges: Mutex::new(HashMap::new()),
             signing_key: Mutex::new(None),
             liveness_probe: Mutex::new(None),
+            home_relay_probe: Mutex::new(None),
             sidebar_watches: Mutex::new(HashMap::new()),
         }
     }
@@ -196,6 +203,17 @@ impl AccountState {
 
     pub fn set_liveness_probe(&self, probe: Option<MachineLivenessProbe>) {
         *self.liveness_probe.lock() = probe;
+    }
+
+    pub fn set_home_relay_probe(&self, probe: HomeRelayProbe) {
+        *self.home_relay_probe.lock() = Some(probe);
+    }
+
+    /// The home to publish for `machine_id`; `None` on the canonical relay, and always `None`
+    /// in a standalone account service.
+    fn home_relay(&self, machine_id: &str) -> Option<HomeRelay> {
+        let probe = self.home_relay_probe.lock().clone()?;
+        probe(machine_id)
     }
 
     pub fn is_machine_online(&self, machine: &MachineRecord, now: u64) -> bool {
@@ -653,6 +671,9 @@ pub struct MachineViewResponse {
     /// a client that pairs from the list skips rows marked `false`. Set only by the list route.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owned_by_caller: Option<bool>,
+    /// Set only by the list route.
+    #[serde(flatten)]
+    pub home: Option<HomeRelay>,
 }
 
 impl MachineViewResponse {
@@ -671,6 +692,7 @@ impl MachineViewResponse {
             enrolled_at: record.enrolled_at,
             device_key: record.device_key.clone(),
             owned_by_caller: None,
+            home: None,
         }
     }
 }
@@ -1845,7 +1867,7 @@ pub async fn list_machines(
     // One store load serves both the authentication and the listing, on a blocking thread.
     run_account_blocking(move || {
         let now = now_secs();
-        state.read(|store| {
+        let mut views: Vec<MachineViewResponse> = state.read(|store| {
             let user = account_reader_in_store(store, &headers, "GET", "/api/account/v1/machines")?;
             let owners = manageable_owner_ids(store, &user.user_id);
             Ok(store
@@ -1858,7 +1880,11 @@ pub async fn list_machines(
                     view
                 })
                 .collect())
-        })
+        })?;
+        for view in &mut views {
+            view.home = state.home_relay(&view.machine_id);
+        }
+        Ok(views)
     })
     .await
     .map(Json)
@@ -2722,6 +2748,15 @@ pub async fn issue_grant(
         }
     }
 
+    let machine_id = machine.machine_id.clone();
+    // The machine already holds the grant, so a lost route answer must not fail it.
+    let home = run_account_blocking(move || Ok(state.home_relay(&machine_id)))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!("home relay lookup failed: {}", error.message);
+            None
+        });
+
     Ok(Json(AccountGrantResponse {
         grant_id: grant.grant_id,
         machine_id: machine.machine_id,
@@ -2731,6 +2766,7 @@ pub async fn issue_grant(
         grant_scope: request.grant_scope,
         expires_at: grant.expires_at,
         sealed_offer: Some(sealed_offer),
+        home,
     }))
 }
 
