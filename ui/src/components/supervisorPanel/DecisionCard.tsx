@@ -3,6 +3,7 @@ import { useState, type FormEvent, type KeyboardEvent, type ReactNode } from "re
 
 import { cn } from "../../lib/cn";
 import type { PromptOrigin } from "../../lib/supervisorPanel/contract";
+import { useDecisionCardChrome } from "../../remote/chat/DockedDecisionShelf";
 import { SUPERVISOR_COPY } from "./copy";
 import { StatusGlyph } from "./StatusGlyph";
 import type { DecisionCardProps } from "./types";
@@ -138,6 +139,8 @@ function InboxAskCard({
   onReply,
   guard,
 }: DecisionCardProps & DecisionCardExtraProps) {
+  const shelfChrome = useDecisionCardChrome();
+  const inShelf = shelfChrome !== null;
   const [answered, setAnswered] = useState(false);
   const [reply, setReply] = useState("");
   const locked = answered || pending === true || guard?.kind === "blocked";
@@ -156,6 +159,7 @@ function InboxAskCard({
       className={cn(
         "flex flex-col",
         touch ? "gap-3 rounded-[20px] bg-chat-surface-raised p-[18px]" : "gap-2.5 rounded-xl border border-border bg-card p-3.5",
+        shelfChrome,
       )}
     >
       <button
@@ -163,12 +167,16 @@ function InboxAskCard({
         onClick={onOpenTerminal}
         aria-label={`Open ${sessionName} terminal`}
         className={cn(
-          "flex w-full items-center gap-1.5 rounded-md text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          touch ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-phone-body text-chat-foreground-secondary" : "text-xs",
+          "flex w-full items-center gap-1.5 rounded-md text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          touch
+            ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-phone-body text-chat-foreground-secondary hover:text-chat-foreground"
+            : inShelf
+              ? "text-xs text-chat-foreground-secondary hover:text-chat-foreground"
+              : "text-xs text-muted-foreground hover:text-foreground",
         )}
       >
         <StatusGlyph state="needs" />
-        <span className={cn("truncate", touch ? "text-chat-foreground-secondary" : "font-medium text-foreground")}>{sessionName}</span>
+        <span className={cn("truncate", touch ? "text-chat-foreground-secondary" : inShelf ? "font-medium text-chat-foreground" : "font-medium text-foreground")}>{sessionName}</span>
         {computer ? <span className="shrink-0">· {computer}</span> : null}
         {repeatCount !== undefined && repeatCount > 1 ? <RepeatBadge count={repeatCount} touch={touch} /> : null}
         <span className="flex-1" />
@@ -176,8 +184,8 @@ function InboxAskCard({
       </button>
       <p
         className={cn(
-          "leading-snug text-foreground",
-          touch ? "text-xl font-bold tracking-[-0.01em] text-chat-foreground" : "text-[15px] font-semibold",
+          "leading-snug",
+          touch ? "text-xl font-bold tracking-[-0.01em] text-chat-foreground" : inShelf ? "text-[15px] font-semibold text-chat-foreground" : "text-[15px] font-semibold text-foreground",
         )}
       >
         {question}
@@ -273,6 +281,8 @@ export function DecisionCard({
   onSendQueuedNow,
   ...extra
 }: DecisionCardProps & DecisionCardExtraProps) {
+  const shelfChrome = useDecisionCardChrome();
+  const inShelf = shelfChrome !== null;
   const { origin, guard, repeatCount, renderSecretRequest } = extra;
   if (origin === "inboxSecret") return renderSecretRequest ? <>{renderSecretRequest()}</> : null;
   if (origin === "inboxAsk") {
@@ -330,6 +340,7 @@ export function DecisionCard({
         touch
           ? "gap-3 rounded-[20px] bg-chat-surface-raised p-[18px]"
           : "gap-2.5 rounded-xl border border-border bg-card p-3.5 focus-within:border-ring focus-within:ring-1 focus-within:ring-ring",
+        shelfChrome,
       )}
     >
       <button
@@ -337,12 +348,16 @@ export function DecisionCard({
         onClick={onOpenTerminal}
         aria-label={`Open ${sessionName} terminal`}
         className={cn(
-          "flex w-full items-center gap-1.5 rounded-md text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          touch ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-phone-body text-chat-foreground-secondary" : "text-xs",
+          "flex w-full items-center gap-1.5 rounded-md text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          touch
+            ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-phone-body text-chat-foreground-secondary hover:text-chat-foreground"
+            : inShelf
+              ? "text-xs text-chat-foreground-secondary hover:text-chat-foreground"
+              : "text-xs text-muted-foreground hover:text-foreground",
         )}
       >
         <StatusGlyph state="needs" />
-        <span className={cn("truncate", touch ? "text-chat-foreground-secondary" : "font-medium text-foreground")}>{sessionName}</span>
+        <span className={cn("truncate", touch ? "text-chat-foreground-secondary" : inShelf ? "font-medium text-chat-foreground" : "font-medium text-foreground")}>{sessionName}</span>
         {computer ? <span className="shrink-0">· {computer}</span> : null}
         {repeatCount !== undefined && repeatCount > 1 ? <RepeatBadge count={repeatCount} touch={touch} /> : null}
         <span className="flex-1" />
@@ -350,16 +365,16 @@ export function DecisionCard({
       </button>
       <p
         className={cn(
-          "leading-snug text-foreground",
-          touch ? "text-xl font-bold tracking-[-0.01em] text-chat-foreground" : "text-[15px] font-semibold",
+          "leading-snug",
+          touch ? "text-xl font-bold tracking-[-0.01em] text-chat-foreground" : inShelf ? "text-[15px] font-semibold text-chat-foreground" : "text-[15px] font-semibold text-foreground",
         )}
       >
         {question}
       </p>
       {command ? <CommandBlock command={command} touch={touch} /> : null}
       {guard ? <GuardBanner guard={guard} touch={touch} /> : null}
-      <p className={cn("leading-snug", touch ? "text-phone-body text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
-        <span className={cn("font-medium", touch ? "text-chat-foreground" : "text-foreground")}>
+      <p className={cn("leading-snug", touch ? "text-phone-body text-chat-foreground-secondary" : inShelf ? "text-xs text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
+        <span className={cn("font-medium", touch || inShelf ? "text-chat-foreground" : "text-foreground")}>
           {`Recommended: ${recommendation.index + 1}. `}
         </span>
         {recommendation.reason}
