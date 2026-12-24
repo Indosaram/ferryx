@@ -1444,7 +1444,10 @@ pub async fn approve_guide_page(
     let shown = if code.is_empty() {
         String::new()
     } else {
-        format!(r#"<p><span class="code">{}</span></p>"#, code.to_ascii_uppercase())
+        format!(
+            r#"<p><span class="code">{}</span></p>"#,
+            code.to_ascii_uppercase()
+        )
     };
     let key = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"#;
     let body = format!(
@@ -3481,11 +3484,8 @@ mod tests {
         }
         assert_eq!(poll().await.unwrap().0.status, "pending");
 
-        let submitted = login_link_submit(
-            State(state.clone()),
-            Ok(axum::extract::Form(query(&code))),
-        )
-        .await;
+        let submitted =
+            login_link_submit(State(state.clone()), Ok(axum::extract::Form(query(&code)))).await;
         assert_eq!(submitted.status(), StatusCode::OK);
         assert_eq!(
             state.read(|store| Ok(store.sessions.len())).unwrap(),
@@ -3502,12 +3502,11 @@ mod tests {
             let html = axum::body::to_bytes(page.into_body(), 64 * 1024)
                 .await
                 .unwrap();
-            assert!(!String::from_utf8(html.to_vec()).unwrap().contains("<script>"));
-            let submitted = login_link_submit(
-                State(state.clone()),
-                Ok(axum::extract::Form(query(dead))),
-            )
-            .await;
+            assert!(!String::from_utf8(html.to_vec())
+                .unwrap()
+                .contains("<script>"));
+            let submitted =
+                login_link_submit(State(state.clone()), Ok(axum::extract::Form(query(dead)))).await;
             assert_eq!(submitted.status(), StatusCode::UNAUTHORIZED);
         }
     }
