@@ -15,7 +15,7 @@ a hub small-lane model) degrade to typed "unavailable" states when they are miss
 | Layer | State at `b1eed85b5` |
 |---|---|
 | Modules, wire shapes, storage formats, defaults in this guide | Landed in Waves 1–6 and covered by the receipts in §14 |
-| Entry-point wiring: `ferryx ask` / `why` / `_commit-owner` / `run` dispatch in `main.rs` and `bin/cli.rs`; daemon boot staging of the hook wrappers, `git` shim, initial guard snapshot and login-shell self-check; `lib.rs` command registration (agent accounts, checkpoints and custody, PR create/merge, Land, summary dry run and opt-in, tray and hotkey); tray install; gateway route mounting (web login, phone Land/PR writes, approval receipts); pane custody start-up reconcile and spawn/exit hooks; phone screen-capture reporting, approval-receipt issuance and `inputAck=1` | Wave 7 integration, **wired in this revision**; its consolidated remote gate is **pending final gate** |
+| Entry-point wiring: `ferryx ask` / `why` / `_commit-owner` / `run` dispatch in `main.rs` and `bin/cli.rs`; daemon boot staging of the hook wrappers, `git` shim, initial guard snapshot and login-shell self-check; `lib.rs` command registration (agent accounts, checkpoints and custody, PR create/merge, Land, summary dry run and opt-in, tray and hotkey); tray install; gateway route mounting (phone Land/PR writes, approval receipts); pane custody start-up reconcile and spawn/exit hooks; phone screen-capture reporting, approval-receipt issuance and `inputAck=1` | Wave 7 integration, **wired in this revision**; its consolidated remote gate is **pending final gate** |
 | Consolidated cross-platform gates (fault injection, security/privacy, three-OS host and SSH helper, mobile/PWA matrix), macOS arm64 Codemagic gate, Windows host runtime checks | Wave 8 and final verification, **pending final gate** |
 
 Where a section depends on Wave 7 wiring, it says what is wired and what is not. Treat anything
@@ -238,9 +238,9 @@ attached console and prints nothing to the invoking shell. Run interactive CLI c
 
 ## 4. Notifications, alert discipline and capture privacy
 
-### 4.1 Web Push and APNs
+### 4.1 APNs
 
-Web Push (VAPID) needs no third-party credentials. APNs is optional and is configured only
+Phone push goes through APNs only. It is optional and is configured only
 through the environment of the process that sends pushes:
 
 | Variable | Meaning |
@@ -252,8 +252,8 @@ through the environment of the process that sends pushes:
 | `FERRYX_APNS_SANDBOX` | Read by the mobile shell to pick the sandbox APNs environment |
 
 All three of key file, key ID and team ID must be set together; a partial set is an error,
-because silently sending nothing is worse than refusing. With none set APNs is off and Web
-Push keeps working wherever it is configured. The private key never reaches a log line.
+because silently sending nothing is worse than refusing. With none set APNs is off and no phone
+push is sent. The private key never reaches a log line.
 Generate the `.p8` in your own Apple Developer account; Ferryx ships none.
 
 Live APNs delivery to a physical device needs your credentials and hardware and is recorded as
@@ -536,8 +536,7 @@ Approval receipts: `POST /api/v1/approvals/issue` with `{ op, targetDigest, work
 is bound to the calling device, the op and exactly that confirmation digest, expires after
 5 minutes and is consumed by the first write that presents it; `worktreePath` is recorded for
 audit only and never resolved. Receipts are kept in `approval-receipts.v1.json` beside the
-gateway's auth store. Issuing needs a `Control` device; a loopback browser session also needs
-the CSRF header (§12.1). A missing, forged, expired, replayed or mismatched receipt, or a
+gateway's auth store. Issuing needs a `Control` device. A missing, forged, expired, replayed or mismatched receipt, or a
 ledger that cannot be read, is refused with `APPROVAL_RECEIPT_INVALID`.
 
 On the phone, `RemoteGitConfirmSheet` reads the worktree's HEAD, branch and checkout path from
@@ -563,31 +562,9 @@ and never released, and releases nothing when a predecessor that kept sessions c
 
 ---
 
-## 12. Local browser login and tunnels
+## 12. Tunnels
 
-### 12.1 Loopback cookie login
-
-The desktop can open the local web client in a browser on the same machine without a PIN:
-
-* A trusted local caller mints a single-use ticket (`POST /api/v1/web-login/ticket`, 60 s, at
-  most 256 pending). The ticket travels only in the URL fragment
-  (`http://127.0.0.1:<port>/__ferryx/web#ticket=...`); the bootstrap page scrubs it and trades it
-  via `POST /__ferryx/web/exchange` for an `HttpOnly; SameSite=Strict` cookie named
-  `ferryx_web_session_<port>`, signed with HMAC-SHA256 under a key in
-  `<data>/web-login-hmac.json`.
-* Sessions expire after **1 hour idle** (sliding, at most 12 h total). Every request must come
-  from a loopback peer with a literal loopback `Host`; state-changing requests also need a
-  loopback `Origin` and the double-submit `X-Ferryx-Csrf` header (`ferryx_csrf_<port>`).
-* **RFC 6265 caveat:** browser cookies are not isolated by port. Any page served from another
-  port on `127.0.0.1` shares the cookie jar and can read or overwrite these cookies. The port
-  suffix only stops two Ferryx listeners clobbering each other; it is not a security boundary.
-* **Instant revocation:** `POST /api/v1/web-login/rotate` (loopback, Bearer token) rotates the
-  key and invalidates every browser session at once, without restarting the daemon and without
-  touching paired devices.
-
-The gateway mounts these routes (`web_login::web_login_router`).
-
-### 12.2 Preview tickets vs machine forwards
+### 12.1 Preview tickets vs machine forwards
 
 | Target | Constant | Used by | Reaches |
 |---|---|---|---|

@@ -133,7 +133,6 @@ pub mod vault_mcp;
 #[cfg(feature = "desktop")]
 pub mod vault_owner;
 pub mod voice_call;
-pub mod web_login;
 #[cfg(feature = "desktop")]
 pub mod window;
 pub mod worktree;
