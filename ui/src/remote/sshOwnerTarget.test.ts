@@ -1,11 +1,26 @@
 import { describe, expect, it } from "vitest";
 
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
-import { sidebarRowOption, sshOwnerTarget, type RemoteWorkspaceModel } from "./RemoteSessionList";
+import { sidebarRowOption, sidebarSessionOption, sshOwnerTarget, type RemoteWorkspaceModel } from "./RemoteSessionList";
+import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 
-function section(machineId: string, state: RemoteSidebarSection["state"], model: unknown): RemoteSidebarSection {
-  return { machineId, platform: "macos", label: machineId, state, model: model as SidebarModel, signals: null, error: null };
+function section(
+  machineId: string,
+  state: RemoteSidebarSection["state"],
+  model: unknown,
+  sessions?: readonly RemoteSessionInventoryEntry[],
+): RemoteSidebarSection {
+  return {
+    machineId,
+    platform: "macos",
+    label: machineId,
+    state,
+    model: model as SidebarModel,
+    signals: null,
+    ...(sessions ? { sessions } : {}),
+    error: null,
+  };
 }
 
 const airModel = {
@@ -38,5 +53,96 @@ describe("sshOwnerTarget (D8)", () => {
     expect(sshOwnerTarget([section("m-air", "ok", airModel)], "m-air", "ssh:pro-ferryx", null, null)).toBeNull();
     const elsewhere = { projects: [{ ...proModel.projects[0], worktrees: [{ workspaceId: "ws-pro", worktreeSlug: null, path: "/other", label: "main" }] }] };
     expect(sshOwnerTarget([section("m-air", "ok", airModel), section("m-pro", "ok", elsewhere)], "m-air", "ssh:pro-ferryx", null, null)).toBeNull();
+  });
+
+  it("sidebarSessionOption matches the owner machine session instead of carrying over a foreign SSH proxy sessionId/daemonEpoch", () => {
+    const ownerSession: RemoteSessionInventoryEntry = {
+      machineId: "m-pro",
+      workspaceId: "ws-pro",
+      worktreeSlug: null,
+      worktreeLabel: "main",
+      cwd: "/Users/indo/ferryx",
+      sessionId: "owner-real-sess-1",
+      daemonEpoch: "900",
+      title: "claude",
+      running: true,
+      agentType: "claude",
+      providerSessionId: "prov-abc",
+      activityState: "working",
+    };
+    const proxySession: RemoteSessionInventoryEntry = {
+      machineId: "m-air",
+      workspaceId: "ssh:pro-ferryx",
+      worktreeSlug: null,
+      worktreeLabel: "main",
+      cwd: "/Users/indo/ferryx",
+      sessionId: "daemon-session:proxy-deadbeef",
+      daemonEpoch: "12",
+      title: "claude",
+      running: true,
+      agentType: "claude",
+      providerSessionId: "prov-abc",
+      activityState: "working",
+    };
+    const sections = [
+      section("m-air", "ok", airModel, [proxySession]),
+      section("m-pro", "ok", proModel, [ownerSession]),
+    ];
+    const model = {
+      options: [{ workspaceId: "ws-pro", worktreeSlug: null, worktreeLabel: "main", machineId: "m-pro" }],
+      context: {},
+    } as unknown as RemoteWorkspaceModel;
+    const picked = sidebarSessionOption(model, sections, {
+      machineId: "m-air",
+      project: airModel.projects[0] as unknown as SidebarModel["projects"][number],
+      node: airModel.projects[0].worktrees[0] as unknown as SidebarModel["projects"][number]["worktrees"][number],
+      session: proxySession,
+    });
+    expect(picked).toMatchObject({
+      machineId: "m-pro",
+      workspaceId: "ws-pro",
+      sessionId: "owner-real-sess-1",
+      daemonEpoch: "900",
+      agentType: "claude",
+    });
+    expect(picked.sessionId).not.toContain("daemon-session:");
+  });
+
+  it("sidebarSessionOption omits foreign proxy sessionId/daemonEpoch when no owner session matches", () => {
+    const proxySession: RemoteSessionInventoryEntry = {
+      machineId: "m-air",
+      workspaceId: "ssh:pro-ferryx",
+      worktreeSlug: null,
+      worktreeLabel: "main",
+      cwd: "/Users/indo/ferryx",
+      sessionId: "daemon-session:proxy-unmatched",
+      daemonEpoch: "12",
+      title: "zsh",
+      running: true,
+      agentType: null,
+      providerSessionId: null,
+      activityState: null,
+    };
+    const sections = [
+      section("m-air", "ok", airModel, [proxySession]),
+      section("m-pro", "ok", proModel, []),
+    ];
+    const model = {
+      options: [{ workspaceId: "ws-pro", worktreeSlug: null, worktreeLabel: "main", machineId: "m-pro" }],
+      context: {},
+    } as unknown as RemoteWorkspaceModel;
+    const picked = sidebarSessionOption(model, sections, {
+      machineId: "m-air",
+      project: airModel.projects[0] as unknown as SidebarModel["projects"][number],
+      node: airModel.projects[0].worktrees[0] as unknown as SidebarModel["projects"][number]["worktrees"][number],
+      session: proxySession,
+    });
+    expect(picked).toMatchObject({
+      machineId: "m-pro",
+      workspaceId: "ws-pro",
+      preferTerminal: true,
+    });
+    expect(picked.sessionId).toBeUndefined();
+    expect(picked.daemonEpoch).toBeUndefined();
   });
 });
