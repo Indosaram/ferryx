@@ -340,9 +340,12 @@ export async function allocateE2ESession(
   bearer: string,
   machineId: string,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<{ sessionId: string } & HomeRelayFields> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), E2E_ALLOCATION_TIMEOUT_MS);
+  const abort = () => controller.abort();
+  const timer = setTimeout(abort, E2E_ALLOCATION_TIMEOUT_MS);
+  signal?.addEventListener("abort", abort, { once: true });
   const timedOut = () =>
     new RelayE2EError("RELAY_TIMEOUT", `Encrypted session allocation timed out after ${E2E_ALLOCATION_TIMEOUT_MS}ms`);
   let response: Response;
@@ -376,6 +379,7 @@ export async function allocateE2ESession(
     }
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
   if (!response.ok) {
     const code = errorCode(data);
@@ -445,12 +449,13 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
     try {
       return await dialRelay({
         relayOrigin: params.relayOrigin,
+        machineId: params.machineId,
         route: params.route ?? NO_HOME_ROUTE,
-        allocate: async (origin) => {
+        allocate: async (origin, signal) => {
           assertOpen();
-          return allocateE2ESession(origin, params.bearer, params.machineId, fetchImpl);
+          return allocateE2ESession(origin, params.bearer, params.machineId, fetchImpl, signal);
         },
-        open: (origin, sessionId) => {
+        open: (origin, sessionId, signal, onSilent) => {
           allocationBackoffMs = 0;
           allocationFailure = null;
           assertOpen();
@@ -461,6 +466,8 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
             machineAttachPublicKey: params.machineAttachPublicKey,
             localKeyPair,
             sessionId,
+            signal,
+            onSilent,
           });
         },
       });

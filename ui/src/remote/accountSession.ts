@@ -175,6 +175,10 @@ export interface OpenTunnelParams {
   machineAttachPublicKey: string;
   localKeyPair: AttachKeyPair;
   sessionId: string;
+  /** Gives up the handshake; an open tunnel is not affected. */
+  signal?: AbortSignal;
+  /** Called when a WebSocket of the open tunnel is closed because nothing answers any more. */
+  onSilent?: () => void;
 }
 
 /** Replaces the raw home fields of a canonical answer with the checked pair, or with neither. */
@@ -1051,6 +1055,7 @@ export async function allocateSession(
   origin: string,
   sessionToken: string,
   machineId: string,
+  signal?: AbortSignal,
 ): Promise<AllocateSessionResponse> {
   const url = `${cleanOrigin(origin)}/api/v1/attach/session`;
   const res = await fetchWithTimeout(url, {
@@ -1060,6 +1065,7 @@ export async function allocateSession(
       Authorization: `Bearer ${sessionToken}`,
     },
     body: JSON.stringify({ machineId }),
+    signal,
   });
 
   if (!res.ok) {
@@ -1177,6 +1183,8 @@ export function openTunnel(
     machineAttachPublicKey: params.machineAttachPublicKey,
     localKeyPair: params.localKeyPair,
     sessionId: params.sessionId,
+    signal: params.signal,
+    onSilent: params.onSilent,
   });
 }
 
@@ -1536,12 +1544,13 @@ function openMachineTunnel<T>(
   const { relayUrl, accountSessionToken, machine } = params;
   return dialRelay({
     relayOrigin: relayUrl,
+    machineId: machine.machineId,
     route: accountHomeRelayRoute(relayUrl, machine.machineId),
-    allocate: async (origin) => {
+    allocate: async (origin, signal) => {
       if (!alive()) throw connectionClosed();
-      return allocateSession(origin, accountSessionToken, machine.machineId);
+      return allocateSession(origin, accountSessionToken, machine.machineId, signal);
     },
-    open: async (origin, sessionId) => {
+    open: async (origin, sessionId, signal, onSilent) => {
       if (!alive()) throw connectionClosed();
       return onOpen(await openTunnel({
         relayOrigin: origin === relayUrl ? machine.relayOrigin || relayUrl : origin,
@@ -1550,6 +1559,8 @@ function openMachineTunnel<T>(
         machineAttachPublicKey: machine.attachPublicKey,
         localKeyPair: attachKey,
         sessionId,
+        signal,
+        onSilent,
       }));
     },
   });

@@ -15,7 +15,6 @@ export type HomeRelay = Required<HomeRelayFields>;
 /**
  * Returns the canonical origin when it may receive account credentials: https, or http
  * only for loopback hosts, with no userinfo, path, query or hash. Otherwise null.
- * Mirrors normalizeRelayOrigin in ./pairedHostInventory.
  */
 export function normalizeAccountOrigin(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -23,8 +22,7 @@ export function normalizeAccountOrigin(value: unknown): string | null {
   if (!trimmed) return null;
   try {
     const url = new URL(trimmed);
-    const isLoopback = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1" || url.hostname === "[::1]";
-    const validProtocol = url.protocol === "https:" || (url.protocol === "http:" && isLoopback);
+    const validProtocol = url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname));
     if (!validProtocol || url.username || url.password || (url.pathname !== "/" && url.pathname !== "") || url.search || url.hash) {
       return null;
     }
@@ -34,21 +32,46 @@ export function normalizeAccountOrigin(value: unknown): string | null {
   }
 }
 
-function isLoopbackOrigin(origin: string): boolean {
-  return ["localhost", "127.0.0.1", "[::1]"].includes(new URL(origin).hostname);
+/** Whether a URL's `hostname`, which the parser has normalized, is loopback. */
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "[::1]" || /^127(\.\d+){3}$/.test(hostname);
+}
+
+/** A node's origin in its one spelling, where a fully qualified `host.` is `host`; otherwise null. */
+function normalizeNodeOrigin(value: unknown): string | null {
+  if (typeof value !== "string" || value !== value.trim() || !URL.canParse(value)) return null;
+  const url = new URL(value);
+  if (url.hostname.endsWith(".")) {
+    url.hostname = url.hostname.replace(/\.+$/, "");
+    // The setter ignores an empty name, so a host of dots only keeps its dot.
+    if (url.hostname.endsWith(".")) return null;
+  }
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopbackHost(url.hostname))) return null;
+  // `href` still shows user info, a path, a query or a fragment, an empty query included.
+  return url.href === `${url.origin}/` ? url.origin : null;
+}
+
+/** Where an origin leads: every loopback host is one place, and a trailing dot changes nothing. */
+function endpointOf(origin: string): { loopback: boolean; address: string } {
+  const url = new URL(origin);
+  const hostname = url.hostname.replace(/\.+$/, "");
+  const loopback = isLoopbackHost(hostname);
+  return { loopback, address: `${loopback ? "loopback" : hostname}:${url.port || (url.protocol === "https:" ? 443 : 80)}` };
 }
 
 /**
  * The home relay in a canonical answer, or null when there is none to dial. `homeOrigin` must be an
- * https origin other than the canonical relay, or http when both are loopback.
+ * https origin other than the canonical relay, or http when both are loopback. The rules are those
+ * of `check_home_relay` in Rust; __fixtures__/homeRelay.cases.json is the table both must pass.
  */
 export function homeRelayOf(value: unknown, relayOrigin: string): HomeRelay | null {
   if (!value || typeof value !== "object") return null;
   const { homeOrigin: rawOrigin, routeEpoch } = value as Record<string, unknown>;
-  const homeOrigin = normalizeAccountOrigin(rawOrigin);
-  const canonical = normalizeAccountOrigin(relayOrigin);
-  if (!homeOrigin || !canonical || homeOrigin === canonical) return null;
-  if (homeOrigin.startsWith("http:") && !isLoopbackOrigin(canonical)) return null;
+  const homeOrigin = normalizeNodeOrigin(rawOrigin);
+  if (!homeOrigin || !URL.canParse(relayOrigin)) return null;
+  const canonical = endpointOf(relayOrigin);
+  if (endpointOf(homeOrigin).address === canonical.address) return null;
+  if (homeOrigin.startsWith("http:") && !canonical.loopback) return null;
   if (typeof routeEpoch !== "number" || !Number.isSafeInteger(routeEpoch) || routeEpoch < 1) return null;
   return { homeOrigin, routeEpoch };
 }
@@ -66,9 +89,8 @@ export function isRelayOrigin(host: HomeRelayFields & { relayOrigin?: string }, 
 
 /**
  * Failures of a home node that its canonical relay may answer better: the node could not be
- * reached or is no relay (any more), or it does not have the machine. A refused bearer is asked
- * again too, because only the canonical relay may sign a client out. Nothing of a request was sent
- * when one of these stops a dial.
+ * reached in time or is no relay (any more), it does not have the machine, or it gave no session.
+ * Nothing of a request was sent when one of these stops a dial.
  */
 const RESOLVE_CODES: ReadonlySet<unknown> = new Set([
   "HOME_RELAY_MOVED",
@@ -78,15 +100,23 @@ const RESOLVE_CODES: ReadonlySet<unknown> = new Set([
   "REQUEST_TIMEOUT",
   "E2E_UNSUPPORTED",
   "ALLOCATE_SESSION_NOT_FOUND",
-  "UNAUTHORIZED",
+  "INVALID_RESPONSE",
   "WEBSOCKET_ERROR",
   "PREMATURE_CLOSE",
   "HANDSHAKE_TIMEOUT",
+  "HOME_RELAY_TIMEOUT",
 ]);
+
+/** A node's decision about this client, whatever its code: another relay is not asked to overrule it. */
+const FINAL_STATUSES: ReadonlySet<unknown> = new Set([401, 402, 403, 429]);
 
 function resolvesAtCanonicalRelay(error: unknown): boolean {
   // fetch rejects with a TypeError when the relay cannot be reached.
-  return error instanceof TypeError || RESOLVE_CODES.has((error as { code?: unknown } | null)?.code);
+  if (error instanceof TypeError) return true;
+  const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown };
+  if (FINAL_STATUSES.has(status)) return false;
+  // A node that lost its control relay answers 5xx while the canonical relay still serves.
+  return RESOLVE_CODES.has(code) || (typeof status === "number" && status >= 500);
 }
 
 /** A transport origin that is neither a relay of the host nor its verified direct route. */
@@ -134,27 +164,77 @@ export function accountHomeRelayRoute(relayUrl: string, machineId: string): Home
 }
 
 /**
+ * The time a home node gets for the allocation and the handshake together. A terminal gives up on
+ * a dial after 10 s, and the canonical relay needs its share of that.
+ */
+export const HOME_ATTEMPT_MS = 4_000;
+/** How long a home that failed is passed over, so that later dials do not wait for it again. */
+export const HOME_HOLD_MS = 60_000;
+
+/** The home that failed last for each machine, shared by every connection of this page. */
+const failedHomes = new Map<string, { home: HomeRelay; until: number }>();
+
+function isSameHome(a: HomeRelay, b: HomeRelay | null): boolean {
+  return a.homeOrigin === b?.homeOrigin && a.routeEpoch === b.routeEpoch;
+}
+
+interface RelayDial<T> {
+  relayOrigin: string;
+  machineId: string;
+  route: HomeRelayRoute;
+  /** `signal` aborts when the time of a home attempt is over; a canonical dial has none. */
+  allocate(origin: string, signal?: AbortSignal): Promise<{ sessionId: string } & HomeRelayFields>;
+  /**
+   * `onSilent` is for the opened connection, and only a home has it: call it when nothing answers
+   * there any more and the connection is closed for that, so that the next dial avoids the home.
+   */
+  open(origin: string, sessionId: string, signal?: AbortSignal, onSilent?: () => void): T | Promise<T>;
+}
+
+async function dialHome<T>(dial: RelayDial<T>, origin: string, onSilent: () => void): Promise<T> {
+  const attempt = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error(`The home relay gave no session in ${HOME_ATTEMPT_MS}ms`), { code: "HOME_RELAY_TIMEOUT" }));
+      attempt.abort();
+    }, HOME_ATTEMPT_MS);
+  });
+  const opened = async () => {
+    const { sessionId } = await dial.allocate(origin, attempt.signal);
+    attempt.signal.throwIfAborted();
+    return dial.open(origin, sessionId, attempt.signal, onSilent);
+  };
+  try {
+    return await Promise.race([opened(), timedOut]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Allocates an attach session and opens it, on the home node when the machine has one. When that
  * node fails to give a session, the canonical relay is asked once: its answer replaces or clears
- * the route, and its session is used, because it belongs to the relay that was asked. Only the
- * dial is repeated. A request that ran on an opened session never is.
+ * the route, and its session is used, because it belongs to the relay that was asked. The failed
+ * home is then passed over until the route changes or, once HOME_HOLD_MS are over, a canonical
+ * answer names it again. Only the dial is repeated. A request that ran on an opened session never is.
  */
-export async function dialRelay<T>(dial: {
-  relayOrigin: string;
-  route: HomeRelayRoute;
-  allocate(origin: string): Promise<{ sessionId: string } & HomeRelayFields>;
-  open(origin: string, sessionId: string): T | Promise<T>;
-}): Promise<T> {
+export async function dialRelay<T>(dial: RelayDial<T>): Promise<T> {
+  const key = `${dial.relayOrigin}\u0000${dial.machineId}`;
   const home = dial.route.current();
-  if (home) {
+  const passedOver = failedHomes.get(key);
+  if (home && !(passedOver && isSameHome(passedOver.home, home))) {
+    const passOver = () => void failedHomes.set(key, { home, until: Date.now() + HOME_HOLD_MS });
     try {
-      const { sessionId } = await dial.allocate(home.homeOrigin);
-      return await dial.open(home.homeOrigin, sessionId);
+      return await dialHome(dial, home.homeOrigin, passOver);
     } catch (error) {
       if (!resolvesAtCanonicalRelay(error)) throw error;
+      passOver();
     }
   }
   const session = await dial.allocate(dial.relayOrigin);
   dial.route.answered(homeRelayOf(session, dial.relayOrigin));
+  const failed = failedHomes.get(key);
+  if (failed && (Date.now() >= failed.until || !isSameHome(failed.home, dial.route.current()))) failedHomes.delete(key);
   return dial.open(dial.relayOrigin, session.sessionId);
 }
