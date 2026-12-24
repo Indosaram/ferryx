@@ -194,7 +194,7 @@ impl ControlWireError {
     }
 }
 
-pub(crate) fn parse_object(line: &str) -> Result<Map<String, Value>, ControlWireError> {
+pub fn parse_object(line: &str) -> Result<Map<String, Value>, ControlWireError> {
     match serde_json::from_str::<Value>(line.trim_end()) {
         Ok(Value::Object(map)) => Ok(map),
         _ => Err(ControlWireError::NotAnObject),
@@ -545,7 +545,7 @@ impl ControlClient {
 mod tests {
     use super::*;
 
-    const FIXTURE: &str = include_str!("../../tests/fixtures/control-v1.json");
+    const FIXTURE: &str = include_str!("../../../src-tauri/tests/fixtures/control-v1.json");
 
     fn fixture() -> Value {
         serde_json::from_str(FIXTURE).expect("control-v1 fixture is valid JSON")

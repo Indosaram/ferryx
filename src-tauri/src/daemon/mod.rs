@@ -5,7 +5,7 @@ pub(crate) mod agent_state;
 pub mod browser_command;
 pub mod client;
 // Frozen, version-stable control channel ("control-v1"), separate from the data protocol.
-pub mod control;
+pub use ferryx_daemon_protocol::control;
 // Abnormal-exit supervision: the restart decision, its crash log, and the gate that keeps
 // supervised restart off unless a PTY keeper an older release left running is still registered
 // (`crash_supervisor::KeeperPresence`).
@@ -52,7 +52,7 @@ pub mod launchd;
 // The daemon-owned mail backend behind `DaemonRequest::Mail` / `SubscribeMail`.
 pub(crate) mod logging;
 pub mod mail_service;
-pub mod manifest;
+pub use ferryx_daemon_protocol::manifest;
 pub(crate) mod owner_admission;
 pub(crate) mod paired_ssh_panes;
 pub mod parent_notice;
