@@ -2957,8 +2957,8 @@ pub mod viewer {
             let mut meta_dirty = false;
             while let Ok(event) = tcp_runtime.events().try_recv() {
                 match event {
-                    Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(end))) => {
-                        ended = Some(format!("The host ended the session ({:?})", end.reason));
+                    Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(_))) => {
+                        ended = Some("The host ended the session".to_owned());
                     }
                     Ok(SessionEvent::StreamConfig(ControlMessage::StreamOptionsActive(active))) => {
                         if should_reset_decoder(last_active.as_ref(), &active) {
