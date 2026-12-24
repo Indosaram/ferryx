@@ -406,31 +406,22 @@ mod tests {
             ReferenceNativeHistoryKind::Omo,
             ReferenceNativeHistoryKind::Omp,
         ] {
-            let flat = resolve_reference_transcript_image(
-                kind,
-                transcript.as_bytes(),
-                "pi:call_flat:0",
-            )
-            .expect("flat toolResult image");
+            let flat =
+                resolve_reference_transcript_image(kind, transcript.as_bytes(), "pi:call_flat:0")
+                    .expect("flat toolResult image");
             assert_eq!(flat.media_type, "image/png");
             assert_eq!(flat.bytes, PNG_BYTES);
 
-            let first_nested = resolve_reference_transcript_image(
-                kind,
-                transcript.as_bytes(),
-                "pi:call_nested:0",
-            )
-            .expect("first nested toolResult image");
+            let first_nested =
+                resolve_reference_transcript_image(kind, transcript.as_bytes(), "pi:call_nested:0")
+                    .expect("first nested toolResult image");
             assert_eq!(first_nested.media_type, "image/jpeg");
             assert_eq!(first_nested.bytes, PNG_BYTES);
 
             // Disallowed SVG is skipped so index 1 addresses the webp image, matching the parser.
-            let second_nested = resolve_reference_transcript_image(
-                kind,
-                transcript.as_bytes(),
-                "pi:call_nested:1",
-            )
-            .expect("second nested toolResult image");
+            let second_nested =
+                resolve_reference_transcript_image(kind, transcript.as_bytes(), "pi:call_nested:1")
+                    .expect("second nested toolResult image");
             assert_eq!(second_nested.media_type, "image/webp");
             assert_eq!(second_nested.bytes, PNG_BYTES);
         }
