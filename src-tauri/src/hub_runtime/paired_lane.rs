@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::lane_launch::{self, LanePane, PaneView};
 use super::DaemonBridge;
-use crate::agent_control::AgentControlOp;
+use ferryx_agent_control_proto::AgentControlOp;
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 use crate::paired_host::client::{ClientError, Operation, OperationRequest, OperationResult};
 use crate::paired_host::inventory::{AuthStatus, GrantScope, HostView};
@@ -133,7 +133,7 @@ impl PairedLanes {
         request: AgentControlOp,
     ) -> Result<Value, HostRefusal> {
         let (supervisor_fence, supervisor_account, supervisor_id) =
-            crate::agent_control::fence::wire(
+            ferryx_agent_control_proto::fence::wire(
                 crate::agent_control::fence::stamp_for(&request)
                     .map_err(|fence| refusal(fence.code(), fence.message()))?,
             );
@@ -482,13 +482,13 @@ impl PairedLaneHost for PairedLanes {
         let capabilities = self.capabilities(&host).await?;
         if !capabilities
             .iter()
-            .any(|capability| capability == crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY)
+            .any(|capability| capability == ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY)
         {
             return Err(refusal(
                 PAIRED_HOST_CAPABILITY_UNAVAILABLE,
                 format!(
                     "{host_id} cannot open an agent pane ({})",
-                    crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY
+                    ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY
                 ),
             ));
         }
@@ -545,7 +545,7 @@ impl PairedLaneHost for PairedLanes {
                 Ok(result) => result,
                 Err(refused)
                     if configured.is_none()
-                        && refused.code == crate::agent_control::AGENT_NOT_INSTALLED_CODE =>
+                        && refused.code == ferryx_agent_control_proto::AGENT_NOT_INSTALLED_CODE =>
                 {
                     last = Some(refused);
                     continue;

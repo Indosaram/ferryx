@@ -439,7 +439,7 @@ pub(super) struct StoredSessionMeta {
     pub(super) spawn_fingerprint: SpawnRequestFingerprint,
     /// Set when agent control spawned this pane as another pane's child. Older records have none.
     #[serde(default)]
-    pub(super) lineage: Option<crate::agent_control::Lineage>,
+    pub(super) lineage: Option<ferryx_agent_control_proto::Lineage>,
     /// The registry agent agent control spawned in this pane, so a retried request id can be
     /// checked against what it first asked for. Older records and other panes have none.
     #[serde(default)]
@@ -738,7 +738,7 @@ pub(crate) struct AgentPaneRequest<'a> {
     pub cwd: String,
     pub command: String,
     pub args: Vec<String>,
-    pub lineage: Option<crate::agent_control::Lineage>,
+    pub lineage: Option<ferryx_agent_control_proto::Lineage>,
 }
 
 /// What an earlier agent-control spawn with one request id asked for, read back for a retry.
@@ -2107,7 +2107,7 @@ impl DaemonSessionService {
 
     /// Where a spawned pane came from: its parent pane and depth. `None` for a pane agent
     /// control did not spawn as a child (depth 0, owned by the person).
-    pub fn lineage_for(&self, session_id: &str) -> Option<crate::agent_control::Lineage> {
+    pub fn lineage_for(&self, session_id: &str) -> Option<ferryx_agent_control_proto::Lineage> {
         self.session_metadata
             .read()
             .get(session_id)?

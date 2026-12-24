@@ -23,6 +23,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+pub use ferryx_agent_control_proto::events::{until_is_known, PromptAction};
+
 use super::{
     derive_status, AgentControlState, AgentStateSource, AgentTier, ProviderReport, TriageState,
 };
@@ -360,31 +362,6 @@ struct Log {
     /// Last episode per session that already received a prompt-action response.
     settled_prompt_episodes: HashMap<String, String>,
     capacity: usize,
-}
-
-/// Structured interactive prompt metadata attached optionally to an attention episode.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum PromptAction {
-    ToolApproval {
-        #[serde(rename = "toolName")]
-        tool_name: String,
-        summary: String,
-    },
-    PermissionOverlay {
-        scope: String,
-    },
-    AskOverlay {
-        question: String,
-        options: Vec<String>,
-    },
-    Questions {
-        count: u32,
-    },
-    PlanReview {
-        #[serde(rename = "planTitle")]
-        plan_title: String,
-    },
 }
 
 /// Request to respond to a structured [`PromptAction`] on a specific attention episode.
@@ -1827,10 +1804,6 @@ pub fn matches_until(observation: &AgentObservation, until: &str) -> bool {
         "idle" => observation.state == AgentControlState::Idle,
         _ => false,
     }
-}
-
-pub fn until_is_known(until: &str) -> bool {
-    matches!(until, "any" | "prompt" | "working" | "blocked" | "idle")
 }
 
 /// A wait either sees the reading it asked for, or learns its cursor fell out of the log.

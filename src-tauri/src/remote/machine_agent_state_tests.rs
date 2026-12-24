@@ -585,7 +585,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                     host_id: host_view.host_id.clone(),
                     generation: host_view.generation,
                     operation: Operation::AgentControl {
-                        op: crate::agent_control::AgentControlOp::List,
+                        op: ferryx_agent_control_proto::AgentControlOp::List,
                         fence: None,
                     },
                 },
@@ -611,7 +611,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                     host_id: host_view.host_id.clone(),
                     generation: host_view.generation,
                     operation: Operation::AgentControl {
-                        op: crate::agent_control::AgentControlOp::Send {
+                        op: ferryx_agent_control_proto::AgentControlOp::Send {
                             session_id: session.target.session_id.clone(),
                             text: "echo ferryx-agent-control".into(),
                             request_id: Some("relay-agent-send-1".into()),
@@ -636,7 +636,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                     host_id: host_view.host_id.clone(),
                     generation: host_view.generation,
                     operation: Operation::AgentControl {
-                        op: crate::agent_control::AgentControlOp::Read {
+                        op: ferryx_agent_control_proto::AgentControlOp::Read {
                             session_id: session.target.session_id.clone(),
                         },
                         fence: None,

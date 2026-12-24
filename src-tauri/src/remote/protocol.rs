@@ -194,7 +194,7 @@ pub struct SupervisorLeaseAcquire {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     pub supervisor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,7 +211,7 @@ pub struct SupervisorLeaseRenew {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     pub supervisor_id: Option<String>,
     pub fence: u64,
@@ -229,7 +229,7 @@ pub struct SupervisorLeaseRelease {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     pub supervisor_id: Option<String>,
     pub fence: u64,
@@ -247,7 +247,7 @@ pub struct SupervisorLeaseQuery {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     pub supervisor_id: Option<String>,
     /// The asking machine told the owner that no machine holds the lease, for the free span
@@ -314,7 +314,7 @@ pub struct SupervisorBotCreate {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotRename {
     pub request_id: String,
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
 }
@@ -324,7 +324,7 @@ pub struct SupervisorBotRename {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotDelete {
     pub request_id: String,
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
 }
 
@@ -333,7 +333,7 @@ pub struct SupervisorBotDelete {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorHolderLookup {
     pub request_id: String,
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
 }
 
@@ -352,7 +352,7 @@ pub struct SupervisorTokenFingerprint {
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorTokenClaim {
     pub request_id: String,
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     #[serde(default)]
     pub fingerprints: Vec<SupervisorTokenFingerprint>,
@@ -408,7 +408,7 @@ pub struct SupervisorBotHolder {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorBotEntry {
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
     /// `None` for [`DEFAULT_SUPERVISOR_ID`] until it is renamed.
@@ -425,7 +425,7 @@ pub struct SupervisorBotEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SupervisorTokenConflict {
-    #[serde(deserialize_with = "crate::agent_control::fence::deserialize_supervisor_id")]
+    #[serde(deserialize_with = "ferryx_agent_control_proto::fence::deserialize_supervisor_id")]
     pub supervisor_id: String,
     pub name: String,
     pub platform: String,

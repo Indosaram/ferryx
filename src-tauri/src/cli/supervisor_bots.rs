@@ -9,7 +9,7 @@ use ferryx_hub::supervisor_home::SupervisorId;
 use serde_json::Value;
 
 use super::supervisor_goal::{exchange_once, GOAL_CLI_TIMEOUT};
-use crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+use ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
 use crate::agent_control::{failure, UsageError, EXIT_INVALID, EXIT_OK};
 use crate::daemon::protocol::{
     DaemonRequest, DaemonResponse, SupervisorBotsAction, SupervisorDispatchAction,

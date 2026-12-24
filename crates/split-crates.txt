@@ -3,3 +3,4 @@ crates/ferryx-foundation/Cargo.toml
 crates/ferryx-remote-chat/Cargo.toml
 crates/ferryx-cloud-host/Cargo.toml
 crates/ferryx-vault/Cargo.toml
+crates/ferryx-agent-control-proto/Cargo.toml

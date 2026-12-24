@@ -16,7 +16,7 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 
-use crate::agent_control::inbox::SealedSecretEnvelope;
+use ferryx_agent_control_proto::inbox::SealedSecretEnvelope;
 use crate::agent_control::secret_seal::{self, RecipientKey};
 use crate::agent_control::{
     exit_code_for, AgentControlOp, AskHold, AskPayload, AskSecretRequest, TeamMachineOp,

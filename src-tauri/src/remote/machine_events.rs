@@ -218,7 +218,7 @@ pub(crate) struct PanelTransitions {
     seen: std::collections::HashMap<
         String,
         (
-            crate::agent_control::AgentControlState,
+            ferryx_agent_control_proto::AgentControlState,
             Option<String>,
             bool,
             Option<i64>,

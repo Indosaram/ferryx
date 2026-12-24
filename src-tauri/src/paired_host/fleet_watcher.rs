@@ -1226,7 +1226,7 @@ impl DaemonTransport {
     async fn agent(
         &self,
         host_id: &str,
-        op: crate::agent_control::AgentControlOp,
+        op: ferryx_agent_control_proto::AgentControlOp,
     ) -> Result<Value, String> {
         let host = self.host(host_id).await?;
         let response = self
@@ -1274,14 +1274,14 @@ impl FleetTransport for DaemonTransport {
     }
 
     async fn list(&self, host_id: &str) -> Result<Value, String> {
-        self.agent(host_id, crate::agent_control::AgentControlOp::List)
+        self.agent(host_id, ferryx_agent_control_proto::AgentControlOp::List)
             .await
     }
 
     async fn read(&self, host_id: &str, session_id: &str) -> Result<Value, String> {
         self.agent(
             host_id,
-            crate::agent_control::AgentControlOp::Read {
+            ferryx_agent_control_proto::AgentControlOp::Read {
                 session_id: session_id.to_owned(),
             },
         )

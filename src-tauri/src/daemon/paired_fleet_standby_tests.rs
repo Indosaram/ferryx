@@ -275,7 +275,7 @@ impl Machines {
 
     /// A's agent reports `state` (its extension's word) and A's observer records the transition
     /// the event socket carries. The report is what A's own read of the session answers with.
-    fn report(&self, state: &str, observed: crate::agent_control::AgentControlState) {
+    fn report(&self, state: &str, observed: ferryx_agent_control_proto::AgentControlState) {
         self.a
             .session_service()
             .publish_agent_state_for_test(AgentState {
@@ -292,8 +292,8 @@ impl Machines {
             crate::agent_control::events::ObservationDraft {
                 session_id: self.session.clone(),
                 state: observed,
-                state_source: crate::agent_control::AgentStateSource::Provider,
-                tier: crate::agent_control::AgentTier::Native,
+                state_source: ferryx_agent_control_proto::AgentStateSource::Provider,
+                tier: ferryx_agent_control_proto::AgentTier::Native,
                 prompt_id: None,
                 kind: None,
                 screen_revision: None,
@@ -424,17 +424,17 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
     for (word, observed, shown) in [
         (
             "working",
-            crate::agent_control::AgentControlState::Working,
+            ferryx_agent_control_proto::AgentControlState::Working,
             "working",
         ),
         (
             "waiting",
-            crate::agent_control::AgentControlState::Blocked,
+            ferryx_agent_control_proto::AgentControlState::Blocked,
             "blocked",
         ),
         (
             "idle",
-            crate::agent_control::AgentControlState::Idle,
+            ferryx_agent_control_proto::AgentControlState::Idle,
             "idle",
         ),
     ] {
@@ -452,7 +452,7 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
     let before = machines.link.accepted();
     let since = Instant::now();
     machines.link.cut();
-    machines.report("working", crate::agent_control::AgentControlState::Working);
+    machines.report("working", ferryx_agent_control_proto::AgentControlState::Working);
     let (session, took) = row_frame(
         &mut desktop,
         &reference,

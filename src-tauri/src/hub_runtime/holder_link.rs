@@ -355,13 +355,13 @@ pub(crate) const NEEDS_LOGIN_REASON: &str =
     "no account session on this machine: run `ferryx account login` once";
 
 /// The holder refused this machine's device with the agent-control access refusal (403
-/// FORBIDDEN marked by [`crate::agent_control::policy::is_agent_control_refusal`]): its grant
+/// FORBIDDEN marked by [`ferryx_agent_control_proto::policy::is_agent_control_refusal`]): its grant
 /// lacks the account's same-machine mark. Any other FORBIDDEN, such as a goal of another owner,
 /// is the supervisor's answer and is reported as it is.
 fn is_forbidden(error: &ClientError) -> bool {
     error.machine_error.as_ref().is_some_and(|machine| {
         machine.code == "FORBIDDEN"
-            && crate::agent_control::policy::is_agent_control_refusal(&machine.details)
+            && ferryx_agent_control_proto::policy::is_agent_control_refusal(&machine.details)
     })
 }
 
@@ -687,8 +687,8 @@ pub(crate) mod tests {
     pub(crate) fn forbidden_error() -> ClientError {
         let mut details = serde_json::Map::new();
         details.insert(
-            crate::agent_control::policy::REFUSAL_DETAIL.into(),
-            crate::agent_control::policy::AGENT_CONTROL_REFUSAL.into(),
+            ferryx_agent_control_proto::policy::REFUSAL_DETAIL.into(),
+            ferryx_agent_control_proto::policy::AGENT_CONTROL_REFUSAL.into(),
         );
         service_forbidden(details)
     }

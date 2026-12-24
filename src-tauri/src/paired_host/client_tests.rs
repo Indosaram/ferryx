@@ -436,14 +436,14 @@ async fn capability_absence_fails_closed() {
 #[tokio::test]
 async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
     let (root, service, host, task) = fixture(Router::new()).await;
-    let work = || crate::agent_control::fence::SupervisorFence::new("user-1", 2).for_bot("work");
+    let work = || ferryx_agent_control_proto::fence::SupervisorFence::new("user-1", 2).for_bot("work");
     let error = MachineClient::new()
         .execute(
             &service,
             request(
                 &host,
                 Operation::AgentControl {
-                    op: crate::agent_control::AgentControlOp::Send {
+                    op: ferryx_agent_control_proto::AgentControlOp::Send {
                         session_id: "s-1".into(),
                         text: "hi".into(),
                         request_id: Some("work-send".into()),
@@ -456,7 +456,7 @@ async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
         .unwrap_err();
     assert_eq!(
         error.code,
-        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+        ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
     );
     let error = MachineClient::new()
         .execute(
@@ -474,7 +474,7 @@ async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
         .unwrap_err();
     assert_eq!(
         error.code,
-        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+        ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
     );
     cleanup(root, task).await;
 }
@@ -620,7 +620,7 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
     evict_capabilities_for_host(&host.host_id, host.generation);
     assert_eq!(
         error.code,
-        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+        ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
     );
     ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
@@ -747,7 +747,7 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
         .unwrap_err();
     assert_eq!(
         work_err.code,
-        crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+        ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
     );
     assert_eq!(alloc_hits.load(Ordering::SeqCst), 0);
 
@@ -1163,7 +1163,7 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
         serde_json::to_value(&marked.details).unwrap(),
         json!({"refusal": "agentControl"})
     );
-    assert!(crate::agent_control::policy::is_agent_control_refusal(
+    assert!(ferryx_agent_control_proto::policy::is_agent_control_refusal(
         &marked.details
     ));
     let plain = project_remote_error(error("FORBIDDEN", json!({})));
@@ -1431,8 +1431,8 @@ fn resources_routes_allow_multi_session_process_snapshots_past_default_json_cap(
     assert!(direct.response_limit > m::MACHINE_JSON_MAX_BYTES);
 
     let via_agent_control = Operation::AgentControl {
-        op: crate::agent_control::AgentControlOp::HostResources(
-            crate::agent_control::HostResourcesPayload {
+        op: ferryx_agent_control_proto::AgentControlOp::HostResources(
+            ferryx_agent_control_proto::HostResourcesPayload {
                 request_id: "req-resources".into(),
             },
         ),
@@ -2350,7 +2350,7 @@ async fn file_read_over_lost_direct_retries_once_over_relay() {
 
 #[test]
 fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
-    use crate::agent_control::AgentControlOp;
+    use ferryx_agent_control_proto::AgentControlOp;
     let send = Operation::AgentControl {
         op: AgentControlOp::Send {
             session_id: "s-1".into(),
@@ -2386,7 +2386,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("fenced-id".into()),
         },
-        fence: Some(crate::agent_control::fence::SupervisorFence::new(
+        fence: Some(ferryx_agent_control_proto::fence::SupervisorFence::new(
             "user-1", 7,
         )),
     };
@@ -2406,7 +2406,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("work-id".into()),
         },
-        fence: Some(crate::agent_control::fence::SupervisorFence::new("user-1", 2).for_bot("work")),
+        fence: Some(ferryx_agent_control_proto::fence::SupervisorFence::new("user-1", 2).for_bot("work")),
     };
     let route = work.route().expect("work send route");
     let body: serde_json::Value = serde_json::from_slice(route.body.as_ref().unwrap()).unwrap();
@@ -2460,7 +2460,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
     assert_eq!(route.method, Method::GET);
     assert_eq!(
         route.capability,
-        Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY)
+        Some(ferryx_agent_control_proto::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY)
     );
     assert!(route
         .query
@@ -2479,7 +2479,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
 
 #[test]
 fn agent_control_spawn_rides_its_own_route_only_to_a_host_that_can_spawn() {
-    use crate::agent_control::AgentControlOp;
+    use ferryx_agent_control_proto::AgentControlOp;
     let spawn = Operation::AgentControl {
         op: AgentControlOp::Spawn {
             agent: "claude".into(),
@@ -2527,7 +2527,7 @@ fn agent_control_spawn_rides_its_own_route_only_to_a_host_that_can_spawn() {
 
 #[test]
 fn a_delivery_rides_the_send_route_only_to_a_host_with_receipts() {
-    use crate::agent_control::AgentControlOp;
+    use ferryx_agent_control_proto::AgentControlOp;
     let deliver = Operation::AgentControl {
         op: AgentControlOp::Deliver {
             session_id: "s-1".into(),
@@ -2584,7 +2584,7 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
             request(
                 &host,
                 Operation::AgentControl {
-                    op: crate::agent_control::AgentControlOp::Deliver {
+                    op: ferryx_agent_control_proto::AgentControlOp::Deliver {
                         session_id: "s-1".into(),
                         text: "next step".into(),
                         request_id: "sv-goal-r1-d1".into(),
@@ -2616,7 +2616,7 @@ async fn a_delivery_to_a_host_without_receipts_reaches_nothing_and_is_a_capabili
 #[tokio::test]
 async fn an_old_paired_host_without_ack_capability_refuses_unsupported() {
     let ack = Operation::AgentControl {
-        op: crate::agent_control::AgentControlOp::Acknowledge {
+        op: ferryx_agent_control_proto::AgentControlOp::Acknowledge {
             session_id: "s-1".into(),
             expected_episode: None,
         },
@@ -2663,7 +2663,7 @@ async fn an_old_paired_host_without_ack_capability_refuses_unsupported() {
 #[test]
 fn episode_ack_body_is_optional_and_requires_the_episode_capability() {
     let route = Operation::AgentControl {
-        op: crate::agent_control::AgentControlOp::Acknowledge {
+        op: ferryx_agent_control_proto::AgentControlOp::Acknowledge {
             session_id: "s-1".into(),
             expected_episode: Some("prompt:a".into()),
         },
@@ -2677,7 +2677,7 @@ fn episode_ack_body_is_optional_and_requires_the_episode_capability() {
         json!({ "expectedEpisode": "prompt:a" })
     );
     let legacy = Operation::AgentControl {
-        op: crate::agent_control::AgentControlOp::Acknowledge {
+        op: ferryx_agent_control_proto::AgentControlOp::Acknowledge {
             session_id: "s-1".into(),
             expected_episode: None,
         },
@@ -2712,7 +2712,7 @@ async fn episode_ack_never_posts_to_a_v1_only_peer() {
             request(
                 &host,
                 Operation::AgentControl {
-                    op: crate::agent_control::AgentControlOp::Acknowledge {
+                    op: ferryx_agent_control_proto::AgentControlOp::Acknowledge {
                         session_id: "s-1".into(),
                         expected_episode: Some("prompt:a".into()),
                     },
@@ -2733,8 +2733,8 @@ async fn delayed_paired_http_ack_does_not_read_a_newer_episode() {
     let draft = |state, prompt_id| crate::agent_control::events::ObservationDraft {
         session_id: "s-1".into(),
         state,
-        state_source: crate::agent_control::AgentStateSource::Provider,
-        tier: crate::agent_control::AgentTier::Native,
+        state_source: ferryx_agent_control_proto::AgentStateSource::Provider,
+        tier: ferryx_agent_control_proto::AgentTier::Native,
         prompt_id,
         kind: None,
         screen_revision: None,
@@ -2744,15 +2744,15 @@ async fn delayed_paired_http_ack_does_not_read_a_newer_episode() {
         interrupted: false,
     };
     bus.publish(draft(
-        crate::agent_control::AgentControlState::Blocked,
+        ferryx_agent_control_proto::AgentControlState::Blocked,
         Some("a".into()),
     ));
     let expected = bus.episode_id("s-1").unwrap();
     bus.publish(draft(
-        crate::agent_control::AgentControlState::Working,
+        ferryx_agent_control_proto::AgentControlState::Working,
         None,
     ));
-    bus.publish(draft(crate::agent_control::AgentControlState::Idle, None));
+    bus.publish(draft(ferryx_agent_control_proto::AgentControlState::Idle, None));
     let peer_bus = bus.clone();
     let extra = Router::new().route(
         "/api/v1/agent-control/sessions/s-1/ack",
@@ -2776,7 +2776,7 @@ async fn delayed_paired_http_ack_does_not_read_a_newer_episode() {
             request(
                 &host,
                 Operation::AgentControl {
-                    op: crate::agent_control::AgentControlOp::Acknowledge {
+                    op: ferryx_agent_control_proto::AgentControlOp::Acknowledge {
                         session_id: "s-1".into(),
                         expected_episode: Some(expected),
                     },
@@ -3353,7 +3353,7 @@ async fn sockets_without_an_attach_key_open_no_socket() {
 #[test]
 fn supervisor_peer_operations_serialize_supervisor_id_by_peer_capability() {
     use crate::daemon::protocol::SupervisorReadAction;
-    let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+    let bots = ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
     let sent = |supervisor_id: Option<&str>, peer_tells_bots_apart: bool| {
         let mut route = Operation::SupervisorRead {
             request: SupervisorReadAction::Snapshot,

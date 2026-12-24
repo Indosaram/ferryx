@@ -320,7 +320,7 @@ fn agent_control_wait_budget(path: &str) -> Option<Duration> {
             .then(|| value.parse::<u64>().ok())
             .flatten()
     })?;
-    let clamped = timeout_ms.min(crate::agent_control::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
+    let clamped = timeout_ms.min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
     Some(Duration::from_millis(clamped) + Duration::from_secs(15))
 }
 

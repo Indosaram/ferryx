@@ -147,6 +147,7 @@ ferryx-vault = { path = "../crates/ferryx-vault" }
 ferryx-hub = { path = "../crates/ferryx-hub" }
 # Portable Noise IK attach transport shared with the mobile companion (mobile/src-tauri).
 ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
+ferryx-agent-control-proto = { path = "../crates/ferryx-agent-control-proto" }
 ferryx-calendar = { path = "../crates/ferryx-calendar" }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
@@ -516,6 +517,9 @@ debug = 0
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-browser]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-agent-control-proto]
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-foundation]

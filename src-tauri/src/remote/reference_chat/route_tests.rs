@@ -5819,7 +5819,7 @@ async fn a_generic_answer_replays_the_phones_receipt_and_types_nothing() {
     // When: the desktop's generic answer op answers the same card, under its own request id.
     let replayed = crate::remote::server::agent_control_service::handle(
         &state,
-        crate::agent_control::AgentControlOp::Answer {
+        ferryx_agent_control_proto::AgentControlOp::Answer {
             session_id: session_id.to_string(),
             prompt_id: prompt_id.clone(),
             screen_revision: revision.clone(),

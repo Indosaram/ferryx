@@ -93,8 +93,8 @@ fn inbox_ask_of(request: &DaemonRequest) -> Option<&str> {
     match request {
         DaemonRequest::AgentControl {
             request:
-                AgentControlOp::InboxAnswer(crate::agent_control::InboxAnswerPayload { ask_id, .. })
-                | AgentControlOp::InboxCancel(crate::agent_control::InboxCancelPayload { ask_id, .. }),
+                AgentControlOp::InboxAnswer(ferryx_agent_control_proto::InboxAnswerPayload { ask_id, .. })
+                | AgentControlOp::InboxCancel(ferryx_agent_control_proto::InboxCancelPayload { ask_id, .. }),
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,

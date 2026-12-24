@@ -98,6 +98,9 @@ pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
+pub use ferryx_agent_control_proto::{
+    INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1,
+};
 pub use ferryx_foundation::agent_session::{
     uses_omo_store, AgentLauncher, AgentProviderSession, AgentProviderSessionKey,
     TERMINAL_CONTINUE_CAPABILITY,
@@ -123,12 +126,6 @@ pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
 pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
 /// Agent guard rules (`AgentGuardRules{Get,Set}`) and the [`AgentGuardEvent`] stream.
 pub const AGENT_GUARD_V1: &str = "agentGuardV1";
-/// Inbox asks and answers (`agent_control::AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
-pub const INBOX_ASK_V1: &str = "inboxAskV1";
-/// Session triage state (`agent_control::TriagePayload`).
-pub const SESSION_TRIAGE_V1: &str = "sessionTriageV1";
-/// Scheduled and after-turn sends (`agent_control::ScheduledSendPayload`).
-pub const SCHEDULED_SEND_V1: &str = "scheduledSendV1";
 /// Sequenced terminal input with `InputAck` / `InputReset` control frames.
 pub const INPUT_ACK_V1: &str = "inputAckV1";
 /// Replay-safe input: a retried write with the same identity is applied at most once.
@@ -143,8 +140,6 @@ pub const HISTORY_SEARCH_V1: &str = "historySearchV1";
 pub const COMMIT_ATTRIBUTION_V1: &str = "commitAttributionV1";
 /// Provider account profiles and their fallback chain.
 pub const ACCOUNT_PROFILES_V1: &str = "accountProfilesV1";
-/// Resource-pressure workload windows ([`WorkloadWindowAcquireReq`]).
-pub const RESOURCE_PRESSURE_V1: &str = "resourcePressureV1";
 /// Worktree custody: who holds a managed worktree.
 pub const WORKTREE_CUSTODY_V1: &str = "worktreeCustodyV1";
 /// Worktree landing (merge back into the base branch).
@@ -1859,7 +1854,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1871,7 +1866,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1883,7 +1878,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1898,7 +1893,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1909,7 +1904,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1920,7 +1915,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1933,7 +1928,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1950,7 +1945,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1971,7 +1966,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1983,7 +1978,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1995,7 +1990,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2012,7 +2007,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2025,7 +2020,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2036,7 +2031,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2437,7 +2432,7 @@ pub enum DaemonRequest {
     /// the bot whose lease issued the fence; absent = `default` (fences are per bot).
     #[serde(rename_all = "camelCase")]
     AgentControl {
-        request: crate::agent_control::AgentControlOp,
+        request: ferryx_agent_control_proto::AgentControlOp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2447,7 +2442,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2503,7 +2498,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2516,7 +2511,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2527,7 +2522,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2546,7 +2541,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -5533,7 +5528,7 @@ mod tests {
         assert_eq!(token.supervisor_bot_scope(), Some(None));
         let pane = |fence: Option<u64>| DaemonRequest::AgentControl {
             host_id: None,
-            request: crate::agent_control::AgentControlOp::List,
+            request: ferryx_agent_control_proto::AgentControlOp::List,
             supervisor_fence: fence,
             supervisor_account: fence.map(|_| "user-1".into()),
             supervisor_id: Some("work".into()),
