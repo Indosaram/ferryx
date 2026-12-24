@@ -509,6 +509,7 @@ function ArchivePanel({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: (
         <div
           role="dialog"
           aria-label="Archived tab actions"
+          data-slot="menu-popup"
           className="maho-library-context"
           style={{ left: menu.x, top: menu.y }}
         >

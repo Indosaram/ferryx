@@ -281,6 +281,7 @@ export function MahoTabSwitcher({
         role="dialog"
         aria-modal="true"
         aria-label="Tab switcher"
+        data-slot="dialog-popup"
         data-maho-tab-switcher="true"
         // A tab-chord surface: Ctrl+Tab keeps stepping it, so it never blocks the Maho tab routes.
         data-maho-tab-chords=""

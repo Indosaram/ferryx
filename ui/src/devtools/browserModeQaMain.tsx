@@ -17,18 +17,27 @@ import { BROWSER_MODE_SHORTCUT_EVENT, useMahoBrowserShell } from "../components/
 import type { BrowserAgentActivity } from "../components/browser/maho/MahoAgentControl";
 import { MahoLibraryMode, type MahoLibraryCategory } from "../components/browser/maho/MahoLibraryMode";
 import { spacePaletteStyle } from "../components/browser/maho/mahoSpacePalette";
+import { useMahoThemeBase } from "../components/browser/maho/mahoThemeBase";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../lib/storageKeys";
 import { browserStore } from "../state/browserStore";
 import type { DownloadRecord } from "../lib/browserTauri";
 import type { BookmarksView, HostHistoryEntry } from "../lib/browserLibrary";
 
 const params = new URLSearchParams(window.location.search);
+const t3Theme = params.get("t3theme")?.trim() || null;
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const view = params.get("view") ?? "";
 const now = Date.now();
 
+const storedAppearance =
+  t3Theme === "charcoal" || t3Theme === "dark" || t3Theme === "light"
+    ? { theme: t3Theme, customThemes: [], activeCustomThemeId: null }
+    : t3Theme
+      ? { theme, customThemes: [], activeCustomThemeId: t3Theme }
+      : { theme, customThemes: [], activeCustomThemeId: null };
+
 document.documentElement.dataset.theme = theme;
-window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ theme }));
+window.localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify(storedAppearance));
 applyAppearanceSettings(loadAppearanceSettings());
 
 const MOCK_DOWNLOADS: DownloadRecord[] = [
@@ -506,6 +515,7 @@ function Harness() {
     };
   }, []);
 
+  const themeBase = useMahoThemeBase(theme);
   const libCat = libraryCategoryForView(view);
   if (libCat) {
     return (
@@ -515,7 +525,7 @@ function Harness() {
           className="relative flex h-full w-[472px] shrink-0 border-r border-border"
           data-maho-space="space-default"
           data-maho-scheme={theme}
-          style={spacePaletteStyle("#2e8de6", theme) as React.CSSProperties}
+          style={spacePaletteStyle("#2e8de6", theme, themeBase) as React.CSSProperties}
         >
           <MahoLibraryMode
             store={browserStore}

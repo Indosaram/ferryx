@@ -98,6 +98,7 @@ import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import { useBrowserAutoArchive } from "./mahoAutoArchive";
 import { useResolvedTheme } from "../../../lib/appearanceSettings";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import { useMahoThemeBase } from "./mahoThemeBase";
 import { tidyTodayTabs } from "./mahoTabTidy";
 
 import { BROWSER_MODE_SHORTCUT_EVENT, reportMahoActionFailure, type BrowserModeShortcutDetail } from "./browserModeShortcutEvent";
@@ -309,6 +310,7 @@ export function useMahoBrowserShell({
   );
   const miniBrowserId = state.miniBrowserId;
   const scheme: MahoScheme = useResolvedTheme();
+  const themeBase = useMahoThemeBase(scheme);
   const spaceColor = state.spaces[state.activeSpaceId]?.color;
 
   const [width, setWidth] = useState(() => loadSidebarWidthForMode("browser"));
@@ -723,11 +725,12 @@ export function useMahoBrowserShell({
   const drawer = active && drawerOpen ? (
     <aside
       data-testid="activity-drawer-browser"
+      data-slot="sidebar"
       data-maho-space={state.activeSpaceId}
       data-maho-scheme={scheme}
       className="maho-drawer relative flex h-full shrink-0 flex-col overflow-hidden"
       style={{
-        ...(spaceColor ? spacePaletteStyle(spaceColor, scheme) : {}),
+        ...(spaceColor ? spacePaletteStyle(spaceColor, scheme, themeBase) : {}),
         width: `${width}px`,
         minWidth: `${RANGE.min}px`,
         maxWidth: `${RANGE.max}px`,

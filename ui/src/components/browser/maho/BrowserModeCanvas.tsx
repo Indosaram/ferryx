@@ -47,6 +47,7 @@ import { BrowserPane } from "../../BrowserPane";
 import { MahoContentsHeader, MAHO_SEARCH_PLACEHOLDER } from "./MahoContentsHeader";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import { useMahoThemeBase } from "./mahoThemeBase";
 import "./maho.css";
 import "./surfaces/canvas.css";
 
@@ -182,11 +183,12 @@ export function BrowserModeCanvas({
     [state.tabs, targetSpaceId],
   );
   const mruTabs = useMemo(() => tabsInMruOrder(state, targetSpaceId), [state, targetSpaceId]);
+  const themeBase = useMahoThemeBase(scheme);
   const activeSpace = state.spaces[targetSpaceId];
   const spaceColor = activeSpace?.color;
   const paletteStyle = useMemo(
-    () => (spaceColor ? (spacePaletteStyle(spaceColor, scheme) as CSSProperties) : undefined),
-    [scheme, spaceColor],
+    () => (spaceColor ? (spacePaletteStyle(spaceColor, scheme, themeBase) as CSSProperties) : undefined),
+    [scheme, spaceColor, themeBase],
   );
   const isMac = isMacShortcutPlatform();
   const addressShortcutLabel = isMac ? "⌘L" : "Ctrl+L";

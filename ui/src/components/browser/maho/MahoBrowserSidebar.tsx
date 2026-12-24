@@ -32,6 +32,7 @@ import { MahoSidebarTopBar } from "./MahoSidebarTopBar";
 import { MahoTodayList } from "./MahoTodayList";
 import { applyMahoDrop, parseMahoDragId } from "./mahoBrowserTabActions";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import { useMahoThemeBase } from "./mahoThemeBase";
 import "./maho.css";
 import "./surfaces/sidebar.css";
 
@@ -123,14 +124,17 @@ export function MahoBrowserSidebar({
     [store],
   );
 
+  const themeBase = useMahoThemeBase(scheme);
+
   if (!space) return null;
 
-  const paletteStyle = spacePaletteStyle(space.color, scheme);
+  const paletteStyle = spacePaletteStyle(space.color, scheme, themeBase);
 
   return (
     <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
       <aside
         className="maho-sidebar"
+        data-slot="sidebar-inner"
         aria-label={`Browser sidebar, ${space.name} Space`}
         data-collapsed={collapsed ? "true" : undefined}
         data-maho-space={space.id}

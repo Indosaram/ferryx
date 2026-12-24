@@ -118,7 +118,7 @@ export function MahoSpaceHeader({ store = browserStore, space }: { store?: Brows
         <Palette aria-hidden="true" />
       </button>
       {editing ? (
-        <div className="maho-space-popover" role="dialog" aria-label={`Edit Space ${space.name}`} data-maho-nonmodal="">
+        <div className="maho-space-popover" role="dialog" aria-label={`Edit Space ${space.name}`} data-slot="popover-popup" data-maho-nonmodal="">
           <span className="maho-space-popover__label">Color</span>
           <SpaceColorSwatches space={space} store={store} />
           <div className="maho-create-space-pane__icons" role="group" aria-label="Space identity icon">

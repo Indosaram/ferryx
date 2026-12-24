@@ -666,6 +666,7 @@ export function MahoCommandBar({
         role="dialog"
         aria-modal="true"
         aria-label="Maho command bar"
+        data-slot="dialog-popup"
         data-maho-command-bar="true"
         data-maho-tab-chords=""
         className="maho-command-panel"

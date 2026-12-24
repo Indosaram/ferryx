@@ -1057,7 +1057,7 @@ div[data-maho-library="true"] {
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-rail__item:hover {
-  background-color: color-mix(in srgb, rgb(255 255 255) 38%, var(--maho-space-surface-hover, var(--surface-hover)));
+  background-color: color-mix(in srgb, var(--card) 38%, var(--maho-space-surface-hover, var(--surface-hover)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent);
 }
 
@@ -1066,7 +1066,7 @@ div[data-maho-library="true"] {
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-rail__item[aria-selected="true"] {
-  background-color: color-mix(in srgb, rgb(255 255 255) 58%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 58%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
   box-shadow: 0 1px 2px rgb(15 23 42 / 9%), inset 0 1px 0 rgb(255 255 255 / 76%);
 }
@@ -1077,7 +1077,7 @@ div[data-maho-library="true"] {
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-close__button:hover {
-  background-color: color-mix(in srgb, rgb(255 255 255) 52%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 52%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 26%, transparent);
   box-shadow: 0 1px 2px rgb(15 23 42 / 6%);
 }
@@ -1094,20 +1094,20 @@ div[data-maho-library="true"] {
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-search,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-input {
-  background-color: color-mix(in srgb, rgb(255 255 255) 62%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 62%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 30%, transparent);
   box-shadow: inset 0 1px 1px rgb(15 23 42 / 4%);
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-search:hover,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-input:hover {
-  background-color: color-mix(in srgb, rgb(255 255 255) 74%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 74%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 42%, transparent);
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-search:focus-within,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-input:focus {
-  background-color: color-mix(in srgb, rgb(255 255 255) 84%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 84%, var(--maho-space-surface, var(--sidebar)));
   border-color: var(--maho-space-accent, var(--ring));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--maho-space-accent, var(--ring)) 42%, transparent);
 }
@@ -1120,7 +1120,7 @@ div[data-maho-library="true"] {
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-download-actions button,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-btn,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-btn-icon {
-  background-color: color-mix(in srgb, rgb(255 255 255) 56%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 56%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 30%, transparent);
   box-shadow: 0 1px 1px rgb(15 23 42 / 6%), inset 0 1px 0 rgb(255 255 255 / 72%);
 }
@@ -1135,7 +1135,7 @@ div[data-maho-library="true"] {
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-download-actions button:hover,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-btn:hover:not(:disabled),
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-btn-icon:hover:not(:disabled) {
-  background-color: color-mix(in srgb, rgb(255 255 255) 78%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 78%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 44%, transparent);
   box-shadow: 0 1px 2px rgb(15 23 42 / 8%), inset 0 1px 0 rgb(255 255 255 / 80%);
 }
@@ -1160,7 +1160,7 @@ div[data-maho-library="true"] {
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-btn:disabled,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-btn-icon:disabled {
-  background-color: color-mix(in srgb, rgb(255 255 255) 30%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 30%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent);
   color: var(--maho-space-muted-foreground, var(--muted-foreground));
   box-shadow: none;
@@ -1171,7 +1171,7 @@ div[data-maho-library="true"] {
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-bookmark-edit {
-  background-color: color-mix(in srgb, rgb(255 255 255) 48%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 48%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
   box-shadow: 0 1px 2px rgb(15 23 42 / 6%);
 }
@@ -1185,30 +1185,30 @@ div[data-maho-library="true"] {
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-download-row:hover,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-download-row:focus-within,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-space-title:hover {
-  background-color: color-mix(in srgb, rgb(255 255 255) 42%, var(--maho-space-surface-hover, var(--surface-hover)));
+  background-color: color-mix(in srgb, var(--card) 42%, var(--maho-space-surface-hover, var(--surface-hover)));
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-tile,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-manager-list .maho-library-row__open > .maho-library-tile {
-  background-color: color-mix(in srgb, rgb(255 255 255) 56%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 56%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 26%, transparent);
   box-shadow: 0 1px 1px rgb(15 23 42 / 5%), inset 0 1px 0 rgb(255 255 255 / 72%);
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-row__subtitle--error {
-  color: color-mix(in srgb, var(--destructive) 75%, #7f1d1d);
+  color: var(--destructive);
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-download-row[data-status="failed"] .maho-library-tile {
   background-color: color-mix(in srgb, var(--destructive) 12%, transparent);
   border-color: color-mix(in srgb, var(--destructive) 32%, transparent);
-  color: color-mix(in srgb, var(--destructive) 75%, #7f1d1d);
+  color: var(--destructive);
   box-shadow: none;
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-download-row[data-status="failed"] .maho-library-tile svg,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-download-row[data-status="failed"]:hover .maho-library-tile svg {
-  color: color-mix(in srgb, var(--destructive) 75%, #7f1d1d);
+  color: var(--destructive);
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-download-actions progress,
@@ -1218,19 +1218,19 @@ div[data-maho-library="true"] {
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-space-card,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-media__card {
-  background-color: color-mix(in srgb, rgb(255 255 255) 42%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 42%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent);
   box-shadow: 0 1px 2px rgb(15 23 42 / 5%), inset 0 1px 0 rgb(255 255 255 / 64%);
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-space-card[data-active="true"] {
-  background-color: color-mix(in srgb, rgb(255 255 255) 60%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 60%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 34%, transparent);
   box-shadow: 0 1px 3px rgb(15 23 42 / 8%), inset 0 1px 0 rgb(255 255 255 / 78%);
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-media__card:hover {
-  background-color: color-mix(in srgb, rgb(255 255 255) 64%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 64%, var(--maho-space-surface, var(--sidebar)));
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 36%, transparent);
 }
 
@@ -1242,12 +1242,12 @@ div[data-maho-library="true"] {
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-row__action:hover,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-row__delete:hover {
-  background-color: color-mix(in srgb, rgb(255 255 255) 66%, var(--maho-space-surface, var(--sidebar)));
+  background-color: color-mix(in srgb, var(--card) 66%, var(--maho-space-surface, var(--sidebar)));
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-row__delete:hover,
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-row__action--danger:hover {
-  color: color-mix(in srgb, var(--destructive) 75%, #7f1d1d);
+  color: var(--destructive);
 }
 
 [data-maho-scheme="light"] [data-maho-library="true"] .maho-library-context {

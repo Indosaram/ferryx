@@ -35,7 +35,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
   --maho-sidebar-hairline: color-mix(in srgb, var(--maho-space-outline) 26%, transparent);
   --maho-sidebar-hairline-subtle: color-mix(in srgb, var(--maho-space-outline) 16%, transparent);
   --maho-sidebar-hairline-strong: color-mix(in srgb, var(--maho-space-outline) 38%, transparent);
-  --maho-sidebar-field-bg: color-mix(in srgb, #ffffff 62%, var(--maho-space-surface));
+  --maho-sidebar-field-bg: color-mix(in srgb, var(--card) 62%, var(--maho-space-surface));
   --maho-sidebar-inner-highlight: rgb(255 255 255 / 68%);
   --maho-sidebar-row-shadow: 0 1px 2px rgb(15 23 42 / 7%);
   --maho-sidebar-elevated-shadow: 0 12px 28px rgb(15 23 42 / 14%), 0 2px 6px rgb(15 23 42 / 8%);
@@ -185,7 +185,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile {
-  background-color: color-mix(in srgb, #ffffff 28%, var(--maho-space-surface-hover));
+  background-color: color-mix(in srgb, var(--card) 28%, var(--maho-space-surface-hover));
   border-color: color-mix(in srgb, var(--maho-space-outline) 16%, transparent);
 }
 
@@ -197,7 +197,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile:hover {
-  background-color: color-mix(in srgb, #ffffff 52%, var(--maho-space-surface-hover));
+  background-color: color-mix(in srgb, var(--card) 52%, var(--maho-space-surface-hover));
   border-color: color-mix(in srgb, var(--maho-space-outline) 22%, transparent);
 }
 
@@ -211,7 +211,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile[data-selected="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 12%, color-mix(in srgb, #ffffff 68%, var(--maho-space-surface)));
+  background-color: color-mix(in srgb, var(--maho-space-accent) 12%, color-mix(in srgb, var(--card) 68%, var(--maho-space-surface)));
   border-color: color-mix(in srgb, var(--maho-space-accent) 52%, transparent);
 }
 
@@ -221,7 +221,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile[data-selected="true"]:hover {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, color-mix(in srgb, #ffffff 74%, var(--maho-space-surface)));
+  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, color-mix(in srgb, var(--card) 74%, var(--maho-space-surface)));
   border-color: color-mix(in srgb, var(--maho-space-accent) 64%, transparent);
 }
 
@@ -245,7 +245,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile__glyph[data-monogram="true"] {
-  background-color: color-mix(in srgb, #ffffff 76%, var(--maho-space-surface));
+  background-color: color-mix(in srgb, var(--card) 76%, var(--maho-space-surface));
   border-color: color-mix(in srgb, var(--maho-space-outline) 18%, transparent);
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 80%),
@@ -263,7 +263,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile[data-selected="true"] .maho-favorite-tile__glyph[data-monogram="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 14%, #ffffff);
+  background-color: color-mix(in srgb, var(--maho-space-accent) 14%, var(--card));
   border-color: color-mix(in srgb, var(--maho-space-accent) 42%, transparent);
 }
 
@@ -459,7 +459,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-space-header__input {
-  background-color: color-mix(in srgb, #ffffff 78%, var(--maho-space-surface));
+  background-color: color-mix(in srgb, var(--card) 78%, var(--maho-space-surface));
   border-color: color-mix(in srgb, var(--maho-space-outline) 24%, transparent);
 }
 
@@ -485,7 +485,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-space-popover {
-  background-color: color-mix(in srgb, #ffffff 74%, var(--maho-space-surface));
+  background-color: color-mix(in srgb, var(--card) 74%, var(--maho-space-surface));
   border-color: color-mix(in srgb, var(--maho-space-outline) 22%, transparent);
 }
 
@@ -539,7 +539,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-row[data-selected="true"] {
-  background-color: color-mix(in srgb, #ffffff 62%, var(--maho-space-row-active));
+  background-color: color-mix(in srgb, var(--card) 62%, var(--maho-space-row-active));
   border-color: color-mix(in srgb, var(--maho-space-outline) 14%, transparent);
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 72%),
@@ -552,7 +552,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-row[data-selected="true"]:hover {
-  background-color: color-mix(in srgb, #ffffff 72%, var(--maho-space-row-active));
+  background-color: color-mix(in srgb, var(--card) 72%, var(--maho-space-row-active));
   border-color: color-mix(in srgb, var(--maho-space-outline) 20%, transparent);
 }
 
@@ -629,7 +629,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-tab-row[data-error][data-selected="true"] {
-  background-color: color-mix(in srgb, var(--destructive) 8%, color-mix(in srgb, #ffffff 62%, var(--maho-space-row-active)));
+  background-color: color-mix(in srgb, var(--destructive) 8%, color-mix(in srgb, var(--card) 62%, var(--maho-space-row-active)));
   border-color: color-mix(in srgb, var(--destructive) 28%, transparent);
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 72%),
@@ -777,7 +777,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-action-row > button.maho-action-row__primary {
-  background-color: color-mix(in srgb, #ffffff 42%, var(--maho-space-surface));
+  background-color: color-mix(in srgb, var(--card) 42%, var(--maho-space-surface));
   border-color: color-mix(in srgb, var(--maho-space-outline) 14%, transparent);
 }
 
@@ -788,7 +788,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-action-row > button.maho-action-row__primary:hover:not(:disabled) {
-  background-color: color-mix(in srgb, #ffffff 66%, var(--maho-space-surface));
+  background-color: color-mix(in srgb, var(--card) 66%, var(--maho-space-surface));
   border-color: color-mix(in srgb, var(--maho-space-outline) 20%, transparent);
 }
 
@@ -849,14 +849,14 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar[data-maho-scheme="light"] .maho-footer__control[aria-pressed="true"],
 .maho-sidebar[data-maho-scheme="light"] .maho-footer__control[aria-expanded="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, #ffffff);
+  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, var(--card));
   border-color: color-mix(in srgb, var(--maho-space-accent) 44%, transparent);
   color: var(--maho-space-foreground);
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-footer__control[aria-pressed="true"]:hover,
 .maho-sidebar[data-maho-scheme="light"] .maho-footer__control[aria-expanded="true"]:hover {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 22%, #ffffff);
+  background-color: color-mix(in srgb, var(--maho-space-accent) 22%, var(--card));
   border-color: color-mix(in srgb, var(--maho-space-accent) 56%, transparent);
   color: var(--maho-space-foreground);
 }
@@ -940,7 +940,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar[data-maho-scheme="light"] .maho-space-colors__swatch[aria-pressed="true"] {
   box-shadow:
-    0 0 0 1.5px color-mix(in srgb, #ffffff 80%, var(--maho-space-surface)),
+    0 0 0 1.5px color-mix(in srgb, var(--card) 80%, var(--maho-space-surface)),
     0 0 0 3px var(--maho-space-foreground);
 }
 
@@ -1001,7 +1001,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__icons button:hover {
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 80%, #ffffff);
+  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 80%, var(--card));
   border-color: color-mix(in srgb, var(--maho-space-outline) 24%, transparent);
   color: var(--maho-space-foreground);
 }
@@ -1014,7 +1014,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__icons button[aria-pressed="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, #ffffff);
+  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, var(--card));
   border-color: color-mix(in srgb, var(--maho-space-accent) 72%, transparent);
   color: var(--maho-space-foreground);
 }
@@ -1129,7 +1129,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__name button:hover,
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__name button[aria-expanded="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 14%, #ffffff);
+  background-color: color-mix(in srgb, var(--maho-space-accent) 14%, var(--card));
   border-color: color-mix(in srgb, var(--maho-space-accent) 44%, transparent);
   color: var(--maho-space-foreground);
 }
@@ -1197,7 +1197,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane select {
-  background-color: color-mix(in srgb, #ffffff 82%, var(--maho-space-surface));
+  background-color: color-mix(in srgb, var(--card) 82%, var(--maho-space-surface));
   border-color: color-mix(in srgb, var(--maho-space-outline) 24%, transparent);
 }
 
@@ -1206,7 +1206,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane select:hover {
-  background-color: #ffffff;
+  background-color: var(--card);
   border-color: color-mix(in srgb, var(--maho-space-outline) 36%, transparent);
 }
 
@@ -1274,7 +1274,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__bottom > button[type="button"]:hover {
-  background-color: color-mix(in srgb, #ffffff 48%, var(--maho-space-surface-hover));
+  background-color: color-mix(in srgb, var(--card) 48%, var(--maho-space-surface-hover));
 }
 
 .maho-sidebar .maho-create-space-pane__bottom > button[type="submit"] {
@@ -1289,7 +1289,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__bottom > button[type="submit"] {
-  color: color-mix(in srgb, #ffffff 88%, var(--maho-space-surface));
+  color: color-mix(in srgb, var(--card) 88%, var(--maho-space-surface));
 }
 
 .maho-sidebar .maho-create-space-pane__bottom > button[type="submit"]:hover:not(:disabled) {
@@ -1309,7 +1309,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__bottom > button[type="submit"]:disabled {
-  background-color: color-mix(in srgb, #ffffff 42%, var(--maho-space-surface-hover));
+  background-color: color-mix(in srgb, var(--card) 42%, var(--maho-space-surface-hover));
   border-color: color-mix(in srgb, var(--maho-space-outline) 22%, transparent);
   color: var(--maho-space-muted-foreground);
 }
