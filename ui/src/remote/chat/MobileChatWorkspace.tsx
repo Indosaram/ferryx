@@ -53,6 +53,7 @@ import {
   type ThreadVisitState,
 } from "./workspace/timelineWatermark";
 import type { AttachmentRef } from "../../lib/supervisorChatTypes";
+import type { HostSttOption } from "./useMultiDictation";
 import { deriveTimelineMinimapItems, resolveTimelineMinimapCurrentIndex } from "./workspace/timelineMinimapItems";
 import {
   animatePageScroll,
@@ -179,9 +180,22 @@ export interface MobileChatWorkspaceProps {
 
   readonly headerTitle?: string;
   readonly headerSubtitle?: string;
+  readonly headerBranch?: string | null;
+  readonly headerPr?: {
+    readonly number: number;
+    readonly label?: string;
+    readonly url?: string | null;
+    readonly state?: string;
+  } | null;
   readonly showHeader?: boolean;
   readonly onBack?: () => void;
   readonly headerActions?: React.ReactNode;
+  /** Optional host-side speech-to-text backend for composer dictation fallback. */
+  readonly hostStt?: HostSttOption | null;
+  /** True when a mobile soft keyboard is open so the composer drops redundant bottom safe-area padding. */
+  readonly keyboardOpen?: boolean;
+  /** Incrementing signal to open the in-thread Find bar from a touch/toolbar trigger. */
+  readonly findOpenRequest?: number;
 
   // --- Frozen chat-parity seams (plan chat-t3-parity-20261125, shared interfaces) ---
   /**
