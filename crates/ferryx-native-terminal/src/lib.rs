@@ -2,7 +2,7 @@
 //! renderer. `ferryx` re-exports each module at its old `native_terminal` path; the platform
 //! views and the Tauri surface host stay there.
 
-use ferryx_native_vt::{bell, color, cursor, engine, error, key, mouse, snapshot, terminal, viewport};
+use ferryx_native_vt::{color, cursor, engine, error, key, mouse, snapshot, terminal, viewport};
 pub use ferryx_native_vt::{compression, paste, snapshot_codec, thread_ownership};
 
 pub mod child_surface;

@@ -7,7 +7,6 @@ use super::composition::CellMetrics;
 use super::renderer::SelectionSnapshot;
 use super::scroll::ScrollbarOverlayState;
 use ferryx_native_vt::snapshot::RenderSnapshot;
-use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativeTerminalSurfaceReceipt {
@@ -159,13 +158,13 @@ impl SnapshotSlot {
     }
 
     /// Records an idle wait the session pump armed (test hook).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn note_idle_wakeup(&self, wakeup: std::time::Duration) {
         self.idle_wakeups.lock().push(wakeup);
     }
 
     /// The idle waits the session pump armed so far (test hook).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn idle_wakeups(&self) -> Vec<std::time::Duration> {
         self.idle_wakeups.lock().clone()
     }
