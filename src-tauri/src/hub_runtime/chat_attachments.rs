@@ -2,7 +2,7 @@
 //!
 //! Stages attachment bytes in an owner-only directory outside `hub.sqlite`
 //! (`<data_dir>/supervisor-chat-attachments`), never storing binary blobs in
-//! SQLite or `chat_outbox`. All disk I/O runs through `crate::ipc::run_blocking`.
+//! SQLite or `chat_outbox`. All disk I/O runs through `ferryx_foundation::blocking::run_blocking`.
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +13,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::ipc::error::IpcError;
+use ferryx_foundation::ipc_error::IpcError;
 use crate::scoped_contracts::{
     ATTACHMENT_MAX_FILES_PER_TURN, ATTACHMENT_MAX_FILE_BYTES, ATTACHMENT_MAX_TURN_BYTES,
     ATTACHMENT_UNREFERENCED_TTL_MS,
@@ -312,7 +312,7 @@ pub async fn stage_attachment(
     stage_attachment_in(root, request).await
 }
 
-/// Stages an attachment into `root` using `crate::ipc::run_blocking` for decoding, hashing, and disk I/O.
+/// Stages an attachment into `root` using `ferryx_foundation::blocking::run_blocking` for decoding, hashing, and disk I/O.
 pub async fn stage_attachment_in(
     root: PathBuf,
     request: StageAttachmentRequest,
@@ -323,7 +323,7 @@ pub async fn stage_attachment_in(
     let existing_files = request.existing_files;
     let existing_turn_bytes = request.existing_turn_bytes;
 
-    let io_result = crate::ipc::run_blocking(
+    let io_result = ferryx_foundation::blocking::run_blocking(
         move || -> Result<Result<AttachmentRef, AttachmentStageError>, IpcError> {
             let bytes = match decode_payload_bytes(&data) {
                 Ok(bytes) => bytes,
@@ -416,7 +416,7 @@ pub async fn read_staged_attachment(
     validate_attachment_id(&attachment_id)?;
     let safe_name = validate_file_name(&name)?;
 
-    let result = crate::ipc::run_blocking(
+    let result = ferryx_foundation::blocking::run_blocking(
         move || -> Result<Result<Vec<u8>, AttachmentStageError>, IpcError> {
             let canonical_root = std::fs::canonicalize(&root)
                 .map_err(|e| IpcError::internal(format!("staging root unavailable: {e}")))?;
@@ -504,7 +504,7 @@ pub async fn cleanup_expired(
     root: PathBuf,
     max_age: Duration,
 ) -> Result<usize, AttachmentStageError> {
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         cleanup_expired_sync(&root, max_age)
             .map_err(|e| IpcError::internal(format!("cleanup failed: {e}")))
     })

@@ -5,7 +5,7 @@ use std::process::Stdio;
 #[test]
 fn ssh_reconnect_safety_setup_error_preserves_structured_fields() {
     // Given: setup failed with a machine-readable code and diagnostic details.
-    let expected = IpcError::new(crate::ipc::IpcErrorCode::IoError, "opaque diagnostic")
+    let expected = IpcError::new(ferryx_foundation::ipc_error::IpcErrorCode::IoError, "opaque diagnostic")
         .with_details(serde_json::json!({"stage": "transport", "exitCode": 255}));
     // When: the error crosses the bridge boundary.
     let converted = BridgeError::from(expected.clone());

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::native_terminal::cursor::CursorVisualStyle;
 use crate::native_terminal::error::NativeTerminalError;
-use crate::terminal::preferences::{TerminalPreferences, TerminalThemeColors};
+use ferryx_terminal_types::preferences::{TerminalPreferences, TerminalThemeColors};
 
 pub const DEFAULT_RENDERER_BACKGROUND: [f32; 4] = [0.07, 0.07, 0.09, 1.0];
 pub const DEFAULT_RENDERER_FOREGROUND: [f32; 4] = [0.90, 0.90, 0.90, 1.0];

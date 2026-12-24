@@ -1,5 +1,7 @@
 //! Error types and foreign result conversion for the native terminal adapter.
 
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use serde_json::json;
 use std::ffi::c_int;
 
 use super::sys::types::{
@@ -88,5 +90,26 @@ impl NativeTerminalError {
                 "Invalid foreign boolean byte {other:#x} in {context}"
             ))),
         }
+    }
+}
+
+impl From<NativeTerminalError> for IpcError {
+    fn from(error: NativeTerminalError) -> Self {
+        let message = error.to_string();
+        let code = match error {
+            // A pane whose surface was released races its own in-flight geometry updates during a
+            // tab switch. The frontend recognises this code and drops the update silently.
+            NativeTerminalError::SessionDetached(_) => {
+                IpcErrorCode::SessionNotFound
+            }
+            NativeTerminalError::GpuAdapterUnavailable(_)
+            | NativeTerminalError::GpuDeviceUnavailable(_)
+            | NativeTerminalError::GpuSurfaceUnsupported(_) => {
+                return Self::new(IpcErrorCode::NativeRendererUnavailable, message)
+                    .with_details(json!({ "source": "wgpu", "kind": "renderer_unavailable" }));
+            }
+            _ => IpcErrorCode::InternalError,
+        };
+        Self::new(code, message)
     }
 }

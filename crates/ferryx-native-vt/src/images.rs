@@ -300,7 +300,7 @@ impl ImageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::{NativeTerminal, TerminalEngine};
+    use crate::{NativeTerminal, TerminalEngine};
 
     #[test]
     fn kitty_snapshots_share_pixels_and_outlive_replacement_and_terminal() {

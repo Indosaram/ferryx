@@ -12,7 +12,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let repo = root.path().join("repo");
             fs::create_dir(&repo).unwrap();
@@ -48,7 +48,7 @@ impl Fixture {
         }
         assert!(self.owner.terminal_service.list_sessions().is_empty());
         drop(self.owner);
-        crate::ipc::run_blocking(move || { self.root.close().unwrap(); Ok(()) }).await.unwrap();
+        ferryx_foundation::blocking::run_blocking(move || { self.root.close().unwrap(); Ok(()) }).await.unwrap();
         eprintln!("LOCAL_SPLIT_CLEANUP {{\"ownedPtysClosed\":true,\"lifecycleJoined\":true,\"rootRemoved\":true}}");
     }
 }
@@ -192,7 +192,7 @@ async fn local_split_reliability_wire_delete_publication() {
     hold.release();
     let session = spawned(create.await.unwrap());
     let response = delete.await.unwrap();
-    assert!(matches!(response, DaemonResponse::WorktreeError { error } if error.code == crate::ipc::IpcErrorCode::WorktreeBusy));
+    assert!(matches!(response, DaemonResponse::WorktreeError { error } if error.code == ferryx_foundation::ipc_error::IpcErrorCode::WorktreeBusy));
     assert!(fixture.owner.terminal_service.get_session(&session).is_some());
     }).catch_unwind().await;
     fixture.clean().await;
@@ -252,7 +252,7 @@ async fn local_split_reliability_wire_unrelated_remote_progress() {
     let workspace = crate::ssh::projects::identity("private-ssh", "/private/project");
     let store = fixture.owner.ssh_store_path.clone();
     let stored_workspace = workspace.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         fs::write(&store, serde_json::to_vec(&serde_json::json!({"hosts":[{
             "id":"private-ssh","label":"Private fixture","hostname":"127.0.0.1",
             "port":address.port(),"source":"manual","authMethod":"agent"}]})).unwrap()).unwrap();
@@ -540,7 +540,7 @@ async fn preparation_registered_split_has_no_registration_or_list() {
         let managed = fixture.repo.join(".ferryx-worktrees/a/managed");
         let subdir = managed.join("sub");
         let path = subdir.clone();
-        crate::ipc::run_blocking(move || { fs::create_dir(path).unwrap(); Ok(()) }).await.unwrap();
+        ferryx_foundation::blocking::run_blocking(move || { fs::create_dir(path).unwrap(); Ok(()) }).await.unwrap();
         let registrations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = registrations.clone();
         *fixture.owner.workspace_service.transaction_probe.write() = Some(Arc::new(move |stage| {
@@ -612,7 +612,7 @@ async fn preparation_git_deadline_cleans_owned_child() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let repo = fixture.repo.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let hook = repo.join(".git/hooks/pre-commit");
         fs::write(&hook, format!("#!/usr/bin/env python3\nimport os,socket\npid=os.fork()\nif pid: os.waitpid(pid,0)\nelse:\n s=socket.create_connection(('127.0.0.1',{port}))\n s.sendall(b'ready\\n')\n s.recv(1)\n")).unwrap();
         fs::set_permissions(hook, fs::Permissions::from_mode(0o700)).unwrap();
@@ -623,7 +623,7 @@ async fn preparation_git_deadline_cleans_owned_child() {
     let cancellation = Arc::new(tokio::sync::Notify::new());
     let flag = cancelled.clone();
     let notification = cancellation.clone();
-    let worker = tokio::spawn(crate::ipc::run_blocking(move || {
+    let worker = tokio::spawn(ferryx_foundation::blocking::run_blocking(move || {
         Ok(crate::worktree::git::with_preparation_git_budget(Instant::now()+Duration::from_secs(4), flag,
             Some(notification), || crate::worktree::run_git(&repo, &["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","held"])))
     }));

@@ -35,7 +35,7 @@ fn disk_scan_cancellation_stops_at_the_next_entry() {
         Ok(())
     })
     .unwrap_err();
-    assert_eq!(error.code, crate::ipc::IpcErrorCode::ScanCancelled);
+    assert_eq!(error.code, ferryx_foundation::ipc_error::IpcErrorCode::ScanCancelled);
     assert_eq!(calls, 1);
     let complete = scan_path(dir.path(), &[], &AtomicBool::new(false), |_| Ok(())).unwrap();
     assert_eq!(complete.bytes, 80);
@@ -63,7 +63,7 @@ fn disk_scan_missing_root_is_an_error_not_a_zero_size() {
         |_| Ok(()),
     )
     .unwrap_err();
-    assert_eq!(error.code, crate::ipc::IpcErrorCode::IoError);
+    assert_eq!(error.code, ferryx_foundation::ipc_error::IpcErrorCode::IoError);
     assert!(error.details.is_some());
 }
 
@@ -156,7 +156,7 @@ fn disk_scan_merges_dirty_locked_prunable_and_detached_metadata() {
     assert_eq!(missing_row.is_dirty, None);
     assert_eq!(
         missing_row.error.as_ref().unwrap().code,
-        crate::ipc::IpcErrorCode::IoError
+        ferryx_foundation::ipc_error::IpcErrorCode::IoError
     );
     let detached_row = rows.iter().find(|row| row.worktree.detached).unwrap();
     assert_eq!(detached_row.is_dirty, Some(false));

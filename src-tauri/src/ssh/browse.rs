@@ -2,7 +2,8 @@
 
 use super::runtime::{self, RemoteEnvironment, RemotePlatform};
 use super::{direct, projects, SshHost};
-use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
+use ferryx_foundation::blocking::run_blocking;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;

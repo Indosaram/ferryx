@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { resolveAgentLogo } from "./agentIcon";
 
 const projectRoot = resolve(import.meta.dirname, "../../..");
-const manifestDir = resolve(projectRoot, "src-tauri/src/agent_detect/manifests");
+const manifestDir = resolve(projectRoot, "crates/ferryx-agent-detect/src/manifests");
 
 // Cross-language coupling that fails silently: Rust reports the winning manifest's `id`
 // verbatim, and an id that resolveAgentLogo (logo keys plus AGENT_LOGO_ALIASES) cannot map

@@ -69,7 +69,7 @@ output to decide whether that agent is working, waiting on you, or idle.
 
 Status-detection manifests ship for <!-- agents:count -->16<!-- /agents:count --> agents:
 <!-- agents:list -->Aider, Antigravity, Claude Code, Cline, Codex, Crush, Cursor CLI, Droid, GitHub Copilot CLI, GJC, Grok, Kimi, OmO, omp, OpenCode, and pi<!-- /agents:list -->
-(`src-tauri/src/agent_detect/manifests/`, registered in `src-tauri/src/agent_detect/engine.rs`; the list and count on this site are generated
+(`crates/ferryx-agent-detect/src/manifests/`, registered in `crates/ferryx-agent-detect/src/engine.rs`; the list and count on this site are generated
 from those manifests by `scripts/gen-site-agents.mjs`).
 Detection drives the pane status indicator, notifications, and the macOS Dock attention badge.
 

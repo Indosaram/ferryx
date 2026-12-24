@@ -430,7 +430,7 @@ pub fn write_persisted(path: &Path, lease: &PersistedLease) -> std::io::Result<(
 /// not run counts as unreadable.
 pub async fn load_persisted(path: Option<PathBuf>) -> Option<PersistedLease> {
     let path = path?;
-    match crate::ipc::run_blocking(move || Ok(read_persisted(&path))).await {
+    match ferryx_foundation::blocking::run_blocking(move || Ok(read_persisted(&path))).await {
         Ok(lease) => lease,
         Err(error) => {
             tracing::warn!(
@@ -2228,7 +2228,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
         let Some(path) = self.lease_file.clone() else {
             return;
         };
-        match crate::ipc::run_blocking(move || Ok(write_persisted(&path, &snapshot))).await {
+        match ferryx_foundation::blocking::run_blocking(move || Ok(write_persisted(&path, &snapshot))).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!("supervisor lease state not saved: {error}"),
             Err(error) => tracing::warn!("supervisor lease state not saved: {}", error.message),
@@ -2241,7 +2241,7 @@ impl<T: LeaseTransport + ?Sized, H: HubSwitch + ?Sized> Driver<T, H> {
             return false;
         };
         let marker = path.with_file_name(RESET_CAPABILITY_MARKER);
-        crate::ipc::run_blocking(move || Ok(std::fs::remove_file(marker).is_ok()))
+        ferryx_foundation::blocking::run_blocking(move || Ok(std::fs::remove_file(marker).is_ok()))
             .await
             .unwrap_or(false)
     }

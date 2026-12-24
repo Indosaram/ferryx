@@ -5,6 +5,7 @@
 //! No secret plaintext is accepted and no payload-bearing type implements Debug.
 use super::pending_input::same_attempt;
 pub use super::pending_input::RecordClaim as Claim;
+pub use ferryx_agent_control_proto::inbox::SealedSecretEnvelope;
 use crate::remote::companion_state::{
     CompanionState, CompanionStateError, CompanionStateStore, InboxRecord,
 };
@@ -22,16 +23,6 @@ pub enum InboxKind {
         ephemeral_pubkey_b64: String,
         machine_attach_pubkey_b64: String,
     },
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SealedSecretEnvelope {
-    pub version: u8,
-    pub sender_ephemeral_pubkey_b64: String,
-    pub nonce_b64: String,
-    pub ciphertext_b64: String,
-    pub aad_sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,7 +530,7 @@ impl InboxStore {
             loop {
                 let inbox = self.clone();
                 let id = item_id.to_owned();
-                let item = crate::ipc::run_blocking(move || Ok(inbox.get(&id)))
+                let item = ferryx_foundation::blocking::run_blocking(move || Ok(inbox.get(&id)))
                     .await
                     .map_err(|_| InboxError::WorkerFailed)??;
                 match item.status {

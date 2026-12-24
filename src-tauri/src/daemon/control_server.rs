@@ -64,7 +64,7 @@ impl DaemonServer {
         }
         daemon_start_time_ms();
         // Resolve (and cache) the generation key off the workers; Hello reads it synchronously.
-        crate::ipc::run_blocking(|| Ok(crate::daemon::owner_admission::current_generation_key()))
+        ferryx_foundation::blocking::run_blocking(|| Ok(crate::daemon::owner_admission::current_generation_key()))
             .await
             .map_err(|error| format!("Failed to resolve the generation key: {error}"))?;
         self.spawn_control_retirement_task_in(get_runtime_dir());
@@ -141,9 +141,9 @@ impl DaemonServer {
             let token_path = runtime_dir.join(control::CONTROL_TOKEN_FILE);
             let published_token = token.clone();
             // Same order as the data rendezvous: old token dropped, token written, port last.
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 publish_transport_rendezvous(&port_path, &token_path, port, &published_token)
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                    .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
             })
             .await
             .map_err(|e| format!("Failed to publish control port and token: {e}"))?;
@@ -198,7 +198,7 @@ impl DaemonServer {
     async fn finish_control_retirement(&self, runtime_dir: &Path, reason: &str) {
         let runtime_dir = runtime_dir.to_path_buf();
         let marker_reason = reason.to_string();
-        if let Err(error) = crate::ipc::run_blocking(move || {
+        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
             // The watchdog reads retired-<generation_key>.json and checks the pid in its body.
             let key = crate::daemon::owner_admission::current_generation_key();
             let marker = runtime_dir.join(format!("retired-{key}.json"));
@@ -208,7 +208,7 @@ impl DaemonServer {
                 "generation_key": key,
             })
             .to_string();
-            fs::write(&marker, body).map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+            fs::write(&marker, body).map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
         })
         .await
         {
@@ -402,9 +402,9 @@ impl DaemonServer {
         let pid = std::process::id();
         let checked = {
             let (root, executable, key) = (root.clone(), executable.clone(), key.clone());
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 request_file::validate_staged_executable(&root, &executable, &key)
-                    .map_err(crate::ipc::IpcError::internal)?;
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                 Ok((
                     request_file::own_generation_key(),
                     crate::daemon::owner_admission::process_start_time(pid),
@@ -450,7 +450,7 @@ impl DaemonServer {
             let (runtime_dir, request) = (runtime_dir.clone(), request.clone());
             #[cfg(test)]
             let test_starter = self.handover_manager.candidate_starter();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 let start = || -> Result<CandidateStart, String> {
                     // The before-list lands first, so a handover that dies anywhere after this
                     // point still leaves the predecessor's session ids on disk. It is evidence,
@@ -473,7 +473,7 @@ impl DaemonServer {
                     }
                     crate::daemon::supervisor::start_handover_candidate(&request)
                 };
-                start().map_err(crate::ipc::IpcError::internal)
+                start().map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
         };
@@ -504,7 +504,7 @@ impl DaemonServer {
                 // The request may never have been written, so its snapshot is removed by key here;
                 // abandon_prepared_handover removes it again from the request when there is one.
                 let (dir, key) = (runtime_dir.clone(), request.generation_key.clone());
-                let _ = crate::ipc::run_blocking(move || {
+                let _ = ferryx_foundation::blocking::run_blocking(move || {
                     request_file::remove_session_snapshot(&dir, &key);
                     Ok(())
                 })
@@ -597,7 +597,7 @@ impl DaemonServer {
     #[cfg(unix)]
     pub(crate) async fn abandon_prepared_handover(&self, runtime_dir: PathBuf) {
         let manager = Arc::clone(&self.handover_manager);
-        let result = crate::ipc::run_blocking(move || {
+        let result = ferryx_foundation::blocking::run_blocking(move || {
             // The snapshot of a handover that will not happen is removed with its request.
             if let Ok(Some(request)) =
                 crate::daemon::owner_admission::read_record::<
@@ -612,7 +612,7 @@ impl DaemonServer {
             crate::daemon::handover_request::remove_request(&runtime_dir);
             manager
                 .abort_handover()
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await;
         if let Err(error) = result {

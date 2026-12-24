@@ -717,7 +717,7 @@ impl PairedHostService {
             + 'static,
     ) -> Result<T> {
         let inventory = Arc::clone(&self.inventory);
-        let (result, external) = crate::ipc::run_blocking(move || {
+        let (result, external) = ferryx_foundation::blocking::run_blocking(move || {
             let mut external = ExternalChange::default();
             let result = (|| {
                 let mut owner = inventory.lock().map_err(|_| InventoryError::Unavailable)?;
@@ -809,7 +809,7 @@ impl PairedHostService {
     /// beside it. `None` when the inventory lock is poisoned.
     pub(crate) async fn data_directory(&self) -> Option<PathBuf> {
         let inventory = Arc::clone(&self.inventory);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             Ok(inventory.lock().ok().map(|owner| owner.directory.clone()))
         })
         .await

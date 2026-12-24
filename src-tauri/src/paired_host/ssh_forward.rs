@@ -13,7 +13,7 @@ use super::inventory::{
 use super::path_select::{AttachPath, CandidatePath};
 use super::secure_http::{HttpResponse, SecureHttpSession};
 use super::service::{read_capabilities, read_exchange, PairedHostService, Secret, ServiceError};
-use crate::ipc::IpcError;
+use ferryx_foundation::ipc_error::IpcError;
 use crate::ssh::runtime::RemoteExecutor;
 use crate::ssh::SshHost;
 use serde::Deserialize;
@@ -463,7 +463,7 @@ pub fn forward_args_reusing(
 
 async fn load_hosts_snapshot() -> Vec<SshHost> {
     let path: PathBuf = crate::daemon::server::daemon_ssh_store_path();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if let Some(cache) = STATE
             .lock()
@@ -933,7 +933,7 @@ where
     }
 
     let client_key =
-        crate::ipc::run_blocking(|| Ok(super::secure_http::client_attach_public_key()))
+        ferryx_foundation::blocking::run_blocking(|| Ok(super::secure_http::client_attach_public_key()))
             .await
             .map_err(|error| {
                 ServiceError::new(error.code.to_string(), error.message).with_details(error.details)

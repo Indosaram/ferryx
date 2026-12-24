@@ -299,7 +299,7 @@ pub async fn attach_paired_session_with_candidates_and_path(
     let candidates = candidates.as_slice();
     let identity_dir = identity_dir.to_owned();
     // Reload each time so a replaced or removed key is never hidden by a cache.
-    let identity = crate::ipc::run_blocking(move || {
+    let identity = ferryx_foundation::blocking::run_blocking(move || {
         Ok(load_or_generate_client_attach_identity(&identity_dir))
     })
     .await

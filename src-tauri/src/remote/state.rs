@@ -2238,24 +2238,24 @@ impl RemoteGatewayState {
         self: &Arc<Self>,
         session_ref: &str,
         muted: bool,
-    ) -> Result<(), crate::ipc::IpcError> {
+    ) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
         ferryx_hub::supervisor::panel_contract::SessionRef::parse(session_ref).map_err(
             |error| {
-                crate::ipc::IpcError::new(
-                    crate::ipc::IpcErrorCode::InvalidRequest,
+                ferryx_foundation::ipc_error::IpcError::new(
+                    ferryx_foundation::ipc_error::IpcErrorCode::InvalidRequest,
                     error.to_string(),
                 )
             },
         )?;
         let state = Arc::clone(self);
         let session_ref = session_ref.to_string();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             state
                 .push
                 .store
                 .set_session_muted(&session_ref, muted)
                 .map(|_| ())
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
     }

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use super::{SshAuthMethod, SshHost};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 const ESTABLISH_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
 /// Window during which a cached master whose socket still exists is reused without
@@ -413,14 +413,14 @@ pub async fn acquire(_host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
 /// Socket-directory work stays off the runtime threads, per the crate's blocking-I/O rule.
 async fn probe_socket(socket: &Path) -> bool {
     let socket = socket.to_path_buf();
-    crate::ipc::run_blocking(move || Ok(socket.exists()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(socket.exists()))
         .await
         .unwrap_or(false)
 }
 
 async fn unlink_socket(socket: &Path) {
     let socket = socket.to_path_buf();
-    let _ = crate::ipc::run_blocking(move || {
+    let _ = ferryx_foundation::blocking::run_blocking(move || {
         let _ = std::fs::remove_file(&socket);
         Ok::<(), IpcError>(())
     })
@@ -487,7 +487,7 @@ pub async fn acquire(host: &SshHost) -> Result<Option<MasterLease>, IpcError> {
         unlink_socket(&socket).await;
     }
     let dir_target = socket.clone();
-    let dir_ready = crate::ipc::run_blocking(move || {
+    let dir_ready = ferryx_foundation::blocking::run_blocking(move || {
         ensure_socket_dir(&dir_target).map_err(|error| {
             IpcError::new(
                 IpcErrorCode::IoError,

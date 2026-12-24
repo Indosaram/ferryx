@@ -424,7 +424,7 @@ pub(crate) async fn lease_machine_id() -> String {
 
 /// This machine's account machine id ([`lease_machine_id`]), `None` without an enrollment.
 pub(crate) async fn account_machine_id() -> Option<String> {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         if crate::account::enroll_client::load_enrollment_record().is_none() {
             return Ok(None);
         }

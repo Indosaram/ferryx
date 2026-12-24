@@ -264,7 +264,7 @@ pub struct CliIdentity {
 
 /// Resolve a verified provider CLI from an explicit launch path or `search_dirs`.
 ///
-/// Callers that run on a Tokio worker must invoke this through [`crate::ipc::run_blocking`].
+/// Callers that run on a Tokio worker must invoke this through [`ferryx_foundation::blocking::run_blocking`].
 /// A relative launch with a path separator, a wrapper basename, a missing file, or a
 /// basename that is not the provider CLI returns `None`. Nothing is guessed.
 pub fn verified_cli_identity(
@@ -340,7 +340,7 @@ pub trait CliIdentityLookup: Send + Sync {
     ) -> BoxFuture<'a, Option<CliIdentity>>;
 }
 
-/// Production lookup. Path search and `metadata` run in [`crate::ipc::run_blocking`].
+/// Production lookup. Path search and `metadata` run in [`ferryx_foundation::blocking::run_blocking`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCliIdentity;
 
@@ -366,7 +366,7 @@ impl CliIdentityLookup for SystemCliIdentity {
                     }
                 }
             }
-            let identity: Option<CliIdentity> = crate::ipc::run_blocking(move || {
+            let identity: Option<CliIdentity> = ferryx_foundation::blocking::run_blocking(move || {
                 Ok(verified_cli_identity(
                     &provider,
                     launch_program.as_deref(),

@@ -303,7 +303,7 @@ async fn relay_refuses_plaintext_discovery_requests_with_e2e_required() {
 
 #[tokio::test]
 async fn http_route_lists_repositories_and_capability_needs_machine_control() {
-    let (fixture, data, daemon) = crate::ipc::run_blocking(|| {
+    let (fixture, data, daemon) = ferryx_foundation::blocking::run_blocking(|| {
         let fixture = fixture();
         // Daemon state lives outside the walked tree.
         let data = tempfile::tempdir().unwrap();
@@ -318,7 +318,7 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
     .unwrap();
     let state = Arc::clone(daemon.remote_state());
     let auth = Arc::clone(&state.auth_manager);
-    let (machine, mirror) = crate::ipc::run_blocking(move || {
+    let (machine, mirror) = ferryx_foundation::blocking::run_blocking(move || {
         let pin = auth
             .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
@@ -429,7 +429,7 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
     stop_tx.send(()).unwrap();
     server.await.unwrap();
     drop(daemon);
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         fixture.close().unwrap();
         data.close().unwrap();
         Ok(())

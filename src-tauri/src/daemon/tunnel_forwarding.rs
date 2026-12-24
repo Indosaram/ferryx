@@ -9,7 +9,7 @@
 //! Readiness is always awaited through the registry's own state/exit watches under a
 //! bounded timeout. This module contains no sleep.
 
-use crate::ipc::IpcError;
+use ferryx_foundation::ipc_error::IpcError;
 use crate::ssh::tunnel::argv::{self, ConfigSource};
 use crate::ssh::tunnel::registry::{
     classify_ssh_stderr, ProbeSocketFactory, ProcessSpawner, Signal, SpawnedTunnel, TunnelChild,

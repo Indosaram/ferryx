@@ -5,7 +5,7 @@
 //! the first value it sees; ControlPath is never overridden so a live master is reused, and
 //! ControlMaster=no stops this probe from becoming a new master.
 use super::runtime::{parse_fields, RemoteEnvironment, RemoteExecutor, RemotePlatform};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::terminal::shell::ShellCommandPlan;
 use std::time::Duration;
 

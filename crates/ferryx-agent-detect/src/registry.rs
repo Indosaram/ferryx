@@ -501,7 +501,7 @@ mod tests {
                 spec.store_markers
                     .iter()
                     .any(|marker| marker.contains("/.omo")),
-                crate::daemon::protocol::uses_omo_store(spec.id),
+                ferryx_foundation::agent_session::uses_omo_store(spec.id),
                 "{}",
                 spec.id
             );

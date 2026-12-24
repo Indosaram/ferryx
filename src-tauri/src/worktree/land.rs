@@ -15,7 +15,7 @@
 //! re-fetched and replayed at most [`LAND_MAX_PUSH_RACE_RETRIES`] times; a push whose outcome is
 //! indeterminate is a terminal `OPERATION_OUTCOME_UNKNOWN` and is never retried.
 
-use crate::ipc::error::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::ipc::github_pr_write::{
     authorize_write, check_head_fence, claim_write, outcome_unknown, record_write, release_write,
     sha256_hex, ApprovalLedger, CallerOrigin, WriteAction, WriteConfirmation, WriteLedger,

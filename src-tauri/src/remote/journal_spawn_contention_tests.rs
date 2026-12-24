@@ -19,7 +19,7 @@ async fn journal_final_spawn_deadline() {
 }
 
 async fn spawn_contention(expire: bool) {
-    let (root, server, token, device, workspace) = crate::ipc::run_blocking(|| {
+    let (root, server, token, device, workspace) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("project")).unwrap();
         let server = DaemonServer::new_with_paths(
@@ -149,7 +149,7 @@ async fn spawn_contention(expire: bool) {
         assert!(spawn_lock.try_lock().is_err());
         if !expire {
             let auth = state.auth_manager.clone(); let device = device.clone();
-            crate::ipc::run_blocking(move || Ok(auth.revoke_device(&device).unwrap())).await.unwrap();
+            ferryx_foundation::blocking::run_blocking(move || Ok(auth.revoke_device(&device).unwrap())).await.unwrap();
         }
         eprintln!("A09_PHASE expire={expire} phase=observe ms={}", started.elapsed().as_millis());
         // This instant follows the gateway's own reconciliation of the spawn, so the request is
@@ -181,7 +181,7 @@ async fn spawn_contention(expire: bool) {
     // Revoke even on RED before releasing the writer: cleanup must never spawn a PTY.
     let auth = state.auth_manager.clone();
     let revoke_device = device.clone();
-    crate::ipc::run_blocking(move || Ok(auth.revoke_device(&revoke_device).unwrap()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(auth.revoke_device(&revoke_device).unwrap()))
         .await
         .unwrap();
     drop(gate.take());
@@ -205,7 +205,7 @@ async fn spawn_contention(expire: bool) {
             .unwrap();
     let no_pty = terminals.list_sessions().is_empty();
     let journal = service.clone();
-    let no_intent = crate::ipc::run_blocking(move || {
+    let no_intent = ferryx_foundation::blocking::run_blocking(move || {
         Ok(journal
             .journal
             .reconcile(&device, &request)
@@ -224,7 +224,7 @@ async fn spawn_contention(expire: bool) {
     gateway.join().unwrap();
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
     drop((drained, spawn_drained, sessions, service, state, server));
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -248,7 +248,7 @@ async fn spawn_contention(expire: bool) {
 #[tokio::test]
 async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_session() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let (root, server, token, workspace) = crate::ipc::run_blocking(|| {
+    let (root, server, token, workspace) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("project")).unwrap();
         let server = DaemonServer::new_with_paths(

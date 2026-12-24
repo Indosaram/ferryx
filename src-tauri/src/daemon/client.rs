@@ -11,7 +11,7 @@ use crate::daemon::protocol::{
     LOCAL_SPLIT_LIFECYCLE_CAPABILITY, LOCAL_SPLIT_VALIDITY_MS,
 };
 use crate::daemon::server::{get_socket_path, validate_runtime_socket_path};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::RemoteGatewayConfig;
@@ -573,7 +573,7 @@ mod paired_host_compatibility_tests {
                                     let mut caps = vec![HANDSHAKE_FULL_CAPABILITIES_V1];
                                     if has_bots_cap {
                                         caps.push(
-                                            crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY,
+                                            ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY,
                                         );
                                     }
                                     let resp = json!({
@@ -633,7 +633,7 @@ mod paired_host_compatibility_tests {
                 let err = work_res.unwrap_err();
                 assert_eq!(
                     err.code,
-                    crate::ipc::error::IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into())
+                    ferryx_foundation::ipc_error::IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into())
                 );
                 let wires = seen_wires.lock().clone();
                 assert_eq!(wires.len(), 1, "work request never hit the wire");
@@ -1315,7 +1315,7 @@ pub(crate) const DAEMON_CLIENT_BUSY_RECEIPT: &str = "daemon-client-busy";
 /// Alive or Unknown owner is busy, never replaced; only an Absent owner keeps the I/O error.
 async fn classify_silent_handshake(socket_path: &Path) -> IpcError {
     let paths = owner_admission::AdmissionPaths::for_endpoint(socket_path);
-    let state = crate::ipc::run_blocking(move || {
+    let state = ferryx_foundation::blocking::run_blocking(move || {
         Ok(owner_admission::classify_owner(
             &owner_admission::RuntimeProbe { paths: &paths },
         ))
@@ -1395,7 +1395,7 @@ async fn report_daemon_busy(error: &IpcError) {
     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
     if error.code == IpcErrorCode::DaemonBusy {
         let error = error.clone();
-        let _ = crate::ipc::run_blocking(move || {
+        let _ = ferryx_foundation::blocking::run_blocking(move || {
             match crate::ipc::qa_barrier::active_channel() {
                 Some(channel) => record_daemon_busy(&channel, &error),
                 None => {
@@ -1494,7 +1494,7 @@ pub async fn endpoint_owner_pid() -> Option<u32> {
 #[cfg(not(unix))]
 pub async fn endpoint_owner_pid_at(port_path: &Path) -> Option<u32> {
     let port_path = port_path.to_path_buf();
-    let (port, token) = crate::ipc::run_blocking(move || {
+    let (port, token) = ferryx_foundation::blocking::run_blocking(move || {
         let endpoint = (|| {
             let port: u16 = fs::read_to_string(&port_path).ok()?.trim().parse().ok()?;
             let token = read_transport_token_for(&port_path)?;
@@ -2797,16 +2797,16 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         DaemonRequest::AgentControl {
             host_id: Some(_),
             request:
-                crate::agent_control::AgentControlOp::Stop { .. }
-                | crate::agent_control::AgentControlOp::Answer { .. }
-                | crate::agent_control::AgentControlOp::Spawn { .. },
+                ferryx_agent_control_proto::AgentControlOp::Stop { .. }
+                | ferryx_agent_control_proto::AgentControlOp::Answer { .. }
+                | ferryx_agent_control_proto::AgentControlOp::Spawn { .. },
             ..
         } => DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT,
         // A delivery waits for the pane to be ready, the input queue's submit, then the turn
         // start; the flat 15 s would call a delivery still waiting on its pane outcome-unknown.
         // The same budget the paired path uses, so the daemon always answers first.
         DaemonRequest::AgentControl {
-            request: crate::agent_control::AgentControlOp::Deliver { .. },
+            request: ferryx_agent_control_proto::AgentControlOp::Deliver { .. },
             ..
         } => DaemonClient::outer_deadline_for_request(request),
         // A move waits for the holder's final checkpoint, its transfer and the import.
@@ -3263,7 +3263,7 @@ async fn take_handover_abort_code(
 ) -> Result<Option<String>, IpcError> {
     let dir = std::sync::Arc::clone(runtime_dir);
     let key = std::sync::Arc::clone(generation_key);
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         Ok(
             crate::daemon::handover_request::take_outcome(&dir, &key, requested_at_unix_ms)
                 .map(|outcome| outcome.code),
@@ -3954,7 +3954,7 @@ impl DaemonClient {
             "connect",
             SplitDelivery::NotSent,
             async {
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     Self::validate_existing_socket_path(&path)?;
                     let credential = read_transport_token_for(&path);
                     #[cfg(unix)]
@@ -4609,13 +4609,13 @@ impl DaemonClient {
         match request {
             DaemonRequest::PairedHostOperation { request: op } => {
                 if let crate::paired_host::client::Operation::AgentControl {
-                    op: crate::agent_control::AgentControlOp::Wait { timeout_ms, .. },
+                    op: ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. },
                     ..
                 } = &op.operation
                 {
                     std::time::Duration::from_millis(
                         (*timeout_ms)
-                            .min(crate::agent_control::policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
+                            .min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
                             .saturating_add(15_000),
                     )
                 } else if op.operation.is_mutation() {
@@ -4625,21 +4625,21 @@ impl DaemonClient {
                 }
             }
             DaemonRequest::AgentControl {
-                request: crate::agent_control::AgentControlOp::Wait { timeout_ms, .. },
+                request: ferryx_agent_control_proto::AgentControlOp::Wait { timeout_ms, .. },
                 ..
             } => std::time::Duration::from_millis(
                 (*timeout_ms)
-                    .min(crate::agent_control::policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
+                    .min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS)
                     .saturating_add(15_000),
             ),
             // A delivery waits for the pane to be ready, the target's submit, then its turn
             // start, on top of the paired host's own budget for all three.
             DaemonRequest::AgentControl {
-                request: crate::agent_control::AgentControlOp::Deliver { observe_ms, .. },
+                request: ferryx_agent_control_proto::AgentControlOp::Deliver { observe_ms, .. },
                 ..
             } => {
-                crate::agent_control::delivery::PANE_READY_WAIT
-                    + crate::agent_control::delivery::observe_deadline(*observe_ms)
+                ferryx_agent_control_proto::delivery::PANE_READY_WAIT
+                    + ferryx_agent_control_proto::delivery::observe_deadline(*observe_ms)
                     + std::time::Duration::from_millis(
                         crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS,
                     )
@@ -4705,7 +4705,7 @@ impl DaemonClient {
         use crate::paired_host::service::ServiceError;
         let socket_path = self.socket_path.clone();
         let reachable =
-            crate::ipc::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
+            ferryx_foundation::blocking::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
                 .await
                 .is_ok();
         let stream = if reachable {
@@ -5765,7 +5765,7 @@ impl DaemonClient {
         let paths = owner_admission::AdmissionPaths::for_endpoint(&self.socket_path);
         let admitted = {
             let paths = paths.clone();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 owner_admission::admit(
                     &paths,
                     &owner_admission::RuntimeProbe { paths: &paths },
@@ -5805,7 +5805,7 @@ impl DaemonClient {
         #[cfg(not(feature = "local-split-qa"))]
         let supervised = crate::daemon::supervisor::supported();
         if supervised {
-            let agent = crate::ipc::run_blocking(|| {
+            let agent = ferryx_foundation::blocking::run_blocking(|| {
                 crate::daemon::supervisor::ensure()
                     .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
             })
@@ -5842,7 +5842,7 @@ impl DaemonClient {
             // No start was issued, so this caller's pending-start marker is withdrawn and the
             // owner is classified again, immediately before the fallback spawn.
             let paths = paths.clone();
-            let state = crate::ipc::run_blocking(move || {
+            let state = ferryx_foundation::blocking::run_blocking(move || {
                 owner_admission::withdraw_pending_start(&paths)
                     .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))?;
                 let state = owner_admission::classify_owner(&owner_admission::RuntimeProbe {
@@ -5869,7 +5869,7 @@ impl DaemonClient {
         #[cfg(windows)]
         if crate::util::detach_keeps_child_in_job(crate::util::windows_detach_flags()) {
             let paths = paths.clone();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 owner_admission::withdraw_pending_start(&paths)
                     .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
             })
@@ -6171,7 +6171,7 @@ impl DaemonClient {
             return Ok(());
         };
         if !self
-            .supports_capability(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+            .supports_capability(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY)
             .await?
         {
             if bot_id != ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID {
@@ -6230,7 +6230,7 @@ impl DaemonClient {
             return Ok(None);
         }
         if let Some(bot_id) = request.supervisor_id().map(str::to_owned) {
-            let bots_cap = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+            let bots_cap = ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
             if conn.needs_capability_fallback(bots_cap) {
                 let query = DaemonRequest::GetCapabilities;
                 if let DaemonResponse::CapabilitiesOk { capabilities } = conn
@@ -10179,7 +10179,7 @@ mod tests {
         assert!(
             request_timeout(&approve)
                 > std::time::Duration::from_millis(
-                    crate::agent_control::delivery::TURN_START_MAX_MS
+                    ferryx_agent_control_proto::delivery::TURN_START_MAX_MS
                 )
         );
         let show = DaemonRequest::SupervisorGoal {
@@ -10243,7 +10243,7 @@ mod tests {
 
     #[test]
     fn a_paired_stop_or_answer_gets_the_paired_mutation_budget_and_a_local_one_does_not() {
-        use crate::agent_control::AgentControlOp;
+        use ferryx_agent_control_proto::AgentControlOp;
         let stop = |host_id: Option<&str>| DaemonRequest::AgentControl {
             request: AgentControlOp::Stop {
                 session_id: "s".into(),
@@ -14337,13 +14337,13 @@ mod turn_connection_tests {
                             binary_mtime_ms: None,
                             daemon_version: None,
                             capabilities: vec![
-                                crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
+                                ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
                             ],
                             admission_time_unix_ms: None,
                         }),
                         "getCapabilities" => serde_json::to_value(DaemonResponse::CapabilitiesOk {
                             capabilities: vec![
-                                crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
+                                ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
                             ],
                         }),
                         _ if elsewhere && !forwarded && line.contains("\"work\"") => {

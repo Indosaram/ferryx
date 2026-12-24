@@ -441,7 +441,7 @@ pub async fn stage_git_guard(
     }
     let exe = std::env::current_exe().ok();
     let hooks_data_dir = data_dir.clone();
-    let mut staged = match crate::ipc::run_blocking(move || {
+    let mut staged = match ferryx_foundation::blocking::run_blocking(move || {
         Ok(stage_git_hooks_and_snapshot(
             &hooks_data_dir,
             exe.as_deref(),
@@ -459,7 +459,7 @@ pub async fn stage_git_guard(
         Ok(shim_dir) => {
             let path_var = std::env::var_os("PATH").unwrap_or_default();
             let lookup_dir = shim_dir.clone();
-            staged.real_git_path = match crate::ipc::run_blocking(move || {
+            staged.real_git_path = match ferryx_foundation::blocking::run_blocking(move || {
                 Ok(crate::daemon::git_shim_install::resolve_real_git(
                     &path_var,
                     &lookup_dir,

@@ -1,7 +1,7 @@
 //! `<data>/agent-accounts.json` and the managed homes `<data>/account-homes/<id>`.
 //!
 //! Every function here is blocking (disk I/O); IPC and hub callers go through
-//! `crate::ipc::run_blocking`. A home path is only ever derived from a validated account id, never
+//! `ferryx_foundation::blocking::run_blocking`. A home path is only ever derived from a validated account id, never
 //! taken from a request.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

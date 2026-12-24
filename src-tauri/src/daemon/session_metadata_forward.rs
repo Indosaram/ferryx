@@ -81,9 +81,9 @@ impl DaemonSessionService {
             .find_legacy_peer_for_session(&target.session_id)
             .ok_or("SESSION_NOT_FOUND")?;
         let socket_path = peer.socket_path().to_owned();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             crate::daemon::server::validate_runtime_socket_path(&socket_path)
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|_| "HOST_UNAVAILABLE")?;

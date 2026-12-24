@@ -633,7 +633,7 @@ impl DesktopStreamGuard {
     /// cancellation fallback, retaining the service until its blocking cleanup completes.
     pub async fn close(mut self) {
         if let Some(service) = self.0.take() {
-            if let Err(error) = crate::ipc::run_blocking(move || {
+            if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
                 service.desktop_stream_closed();
                 Ok(())
             })
@@ -784,7 +784,7 @@ mod catalog_tests {
     /// post-bind scan, as the pre-change boot did.
     #[tokio::test]
     async fn verify12_mirror_workspace_is_listed_before_the_boot_scan() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let home = fs::canonicalize(root.path()).unwrap();
             let path = home.join("data/machine-workspaces.v1.json");
@@ -838,7 +838,7 @@ mod catalog_tests {
     /// is withdrawn from the mirror registry.
     #[tokio::test]
     async fn boot_load_defers_the_workspace_scan_until_resolved() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let home = fs::canonicalize(root.path()).unwrap();
             let path = home.join("data/machine-workspaces.v1.json");
@@ -934,7 +934,7 @@ mod catalog_tests {
 
     #[tokio::test]
     async fn unregister_removes_desktop_membership_and_revokes_worktree_access() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             for registered in [false, true] {
                 let root = tempfile::tempdir().unwrap();
                 let project = root.path().join("project");
@@ -1003,7 +1003,7 @@ mod catalog_tests {
 
     #[tokio::test]
     async fn unregister_persists_observation_only_and_ownership_only_removals() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             for observation_only in [true, false] {
                 let root = tempfile::tempdir().unwrap();
                 let path = root.path().join("data/catalog");
@@ -1042,7 +1042,7 @@ mod catalog_tests {
     }
     #[tokio::test]
     async fn r28_rust_one_unvalidatable_member_does_not_freeze_desktop_membership() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let home = fs::canonicalize(root.path()).unwrap();
             let scratch = home.join("scratch");
@@ -1092,7 +1092,7 @@ mod catalog_tests {
 
     #[tokio::test]
     async fn desktop_snapshot_is_idempotent_retains_rows_and_persists_empty() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let plain = root.path().join("plain");
             fs::create_dir(&plain).unwrap();
@@ -1126,7 +1126,7 @@ mod catalog_tests {
 
     #[tokio::test]
     async fn desktop_snapshot_rejects_remote_duplicate_and_placeholder_without_mutation() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let service = DaemonWorkspaceService::new(
                 WorkspaceRegistry::new(),
@@ -1159,7 +1159,7 @@ mod catalog_tests {
 
     #[tokio::test]
     async fn unrelated_workspace_registration_progresses_while_workspace_fenced() {
-        let (root, service) = crate::ipc::run_blocking(|| {
+        let (root, service) = ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let service = std::sync::Arc::new(DaemonWorkspaceService::new(
                 WorkspaceRegistry::new(),
@@ -1172,7 +1172,7 @@ mod catalog_tests {
         .unwrap();
         let other = root.path().join("other");
         let worker_service = service.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let fence = worker_service.worktree_gate("busy");
             let held = fence.lock();
             assert!(worker_service.worktree_gate("busy").try_lock().is_none());
@@ -1192,7 +1192,7 @@ mod catalog_tests {
         .await
         .unwrap();
         drop(service);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })

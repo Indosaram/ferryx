@@ -169,7 +169,7 @@ async fn fixture() -> Fixture {
 /// The same gateway with a daemon's machine services grafted in, so session ownership is real.
 async fn fixture_with_machine_services() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = crate::ipc::run_blocking(move || {
+    let daemon = ferryx_foundation::blocking::run_blocking(move || {
         let daemon = crate::daemon::server::DaemonServer::new_with_paths(
             Some(dir.path().join("config")),
             Some(dir.path().join("auth")),
@@ -184,7 +184,7 @@ async fn fixture_with_machine_services() -> Fixture {
 async fn fixture_with(
     daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>,
 ) -> Fixture {
-    let tree = crate::ipc::run_blocking(|| Ok(tree())).await.unwrap();
+    let tree = ferryx_foundation::blocking::run_blocking(|| Ok(tree())).await.unwrap();
     let machine_workspace = Arc::new(parking_lot::Mutex::new(None));
     let live_cwd = Arc::new(parking_lot::Mutex::new(None));
     let mut state = Arc::new(RemoteGatewayState::new_with_paths_backend(
@@ -303,7 +303,7 @@ impl Fixture {
             drop(daemon);
             dir
         });
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             if let Some(dir) = daemon_dir {
                 dir.close().unwrap();
             }
@@ -523,7 +523,7 @@ async fn a_machine_catalog_workspace_jails_its_session_reads() {
     // The session root becomes the machine workspace's own root.
     let root = host_path(&fixture.tree.root);
     let workspace_id =
-        crate::ipc::run_blocking(move || Ok(workspaces.register_machine(&root).unwrap()))
+        ferryx_foundation::blocking::run_blocking(move || Ok(workspaces.register_machine(&root).unwrap()))
             .await
             .unwrap();
     assert!(
@@ -677,12 +677,12 @@ async fn own_session(state: &Arc<RemoteGatewayState>, id: &str) {
     .unwrap();
     let journal = services.clone();
     let request = format!("req-{id}");
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         journal
             .workspaces
             .journal
             .begin("device", &request, "createSession", "digest", &resource)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .unwrap();
@@ -882,7 +882,7 @@ async fn headless_machine_catalog_worktree_reads_work_for_machine_devices_and_hi
     let fixture = fixture_with_machine_services().await;
     let workspaces = Arc::clone(&fixture.state.machine_services.as_ref().unwrap().workspaces);
     let repo = fixture.tree.dir.path().join("headless-repo");
-    crate::ipc::run_blocking({
+    ferryx_foundation::blocking::run_blocking({
         let repo = repo.clone();
         move || {
             std::fs::create_dir(&repo).unwrap();
@@ -900,13 +900,13 @@ async fn headless_machine_catalog_worktree_reads_work_for_machine_devices_and_hi
     .await
     .unwrap();
     let repo_str = host_path(&repo);
-    let ws_id = crate::ipc::run_blocking({
+    let ws_id = ferryx_foundation::blocking::run_blocking({
         let workspaces = Arc::clone(&workspaces);
         move || Ok(workspaces.register_machine(&repo_str).unwrap())
     })
     .await
     .unwrap();
-    crate::ipc::run_blocking({
+    ferryx_foundation::blocking::run_blocking({
         let workspaces = Arc::clone(&workspaces);
         let ws_id = ws_id.clone();
         move || {

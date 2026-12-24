@@ -669,7 +669,7 @@ pub fn is_protected_pid(pid: u32, daemon_pid: u32, extra_protected_pids: &[u32])
 
 /// Immediately force-terminates `pid` (`SIGKILL` on Unix, `TerminateProcess` on Windows) after
 /// verifying protection rules and optional `expected_started_at` process identity.
-/// Blocking: must be called via `crate::ipc::run_blocking`.
+/// Blocking: must be called via `ferryx_foundation::blocking::run_blocking`.
 pub fn kill_process(
     pid: u32,
     expected_started_at: Option<u64>,

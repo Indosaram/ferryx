@@ -1874,7 +1874,7 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
-        let (directory, script) = crate::ipc::run_blocking(|| {
+        let (directory, script) = ferryx_foundation::blocking::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("omo");
             std::fs::write(&script, "printf 'AGENT_READY>'\nread answer\n").unwrap();
@@ -1914,7 +1914,7 @@ mod tests {
         let mut transition = ProcessTransition::default();
         for _ in 0..2 {
             let session = Arc::clone(&session);
-            let observed = crate::ipc::run_blocking(move || Ok(inspect(&session).unwrap()))
+            let observed = ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&session).unwrap()))
                 .await
                 .unwrap();
             assert!(
@@ -1933,7 +1933,7 @@ mod tests {
         session.write_input(b"done\n").unwrap();
         output_until(&mut output, "SHELL_READY>").await;
         let inspect_session = Arc::clone(&session);
-        let observed = crate::ipc::run_blocking(move || Ok(inspect(&inspect_session).unwrap()))
+        let observed = ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&inspect_session).unwrap()))
             .await
             .unwrap();
         assert_eq!(observed, Some(Foreground::Shell));
@@ -2949,7 +2949,7 @@ mod tests {
         use portable_pty::CommandBuilder;
         use std::sync::Arc;
 
-        let (directory, script) = crate::ipc::run_blocking(|| {
+        let (directory, script) = ferryx_foundation::blocking::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("omo");
             std::fs::write(&script, "printf 'AGENT_READY>'\nread answer\n").unwrap();
@@ -2981,7 +2981,7 @@ mod tests {
             .write_input(format!("/bin/sh '{}'\n", script.display()).as_bytes())
             .unwrap();
         output_until(&mut agent_output, "AGENT_READY>").await;
-        let snapshot = crate::ipc::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
+        let snapshot = ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
             .await
             .unwrap();
         let classify = |session: &Arc<crate::terminal::PtySession>| {
@@ -3045,7 +3045,7 @@ mod tests {
         // which listing is used.
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let snapshot = crate::ipc::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
+                let snapshot = ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
                     .await
                     .unwrap();
                 let execed = snapshot
@@ -3072,7 +3072,7 @@ mod tests {
         assert_eq!(leader.command(), "sleep 30");
         let observed = {
             let session = Arc::clone(&session);
-            crate::ipc::run_blocking(
+            ferryx_foundation::blocking::run_blocking(
                 move || Ok(inspect_with_snapshot(&session, &snapshot).unwrap()),
             )
             .await
@@ -3085,7 +3085,7 @@ mod tests {
         output_until(&mut output, "SHELL_READY>").await;
         let observed = {
             let session = Arc::clone(&session);
-            crate::ipc::run_blocking(move || Ok(inspect(&session).unwrap()))
+            ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&session).unwrap()))
                 .await
                 .unwrap()
         };

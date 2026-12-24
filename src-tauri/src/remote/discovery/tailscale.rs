@@ -153,7 +153,7 @@ impl TailscaleDiscoveryProvider {
     pub async fn discover_ssh_status_async(
         &self,
     ) -> Result<TailscaleSshStatus, TailscaleDiscoveryError> {
-        let executable = crate::ipc::run_blocking(|| Ok(tailscale_executable()))
+        let executable = ferryx_foundation::blocking::run_blocking(|| Ok(tailscale_executable()))
             .await
             .map_err(|error| TailscaleDiscoveryError::Command(error.to_string()))?;
         let result = tokio::time::timeout(std::time::Duration::from_secs(6), async move {
@@ -466,7 +466,7 @@ pub async fn verify_tailscale_peer(
         return enforce_direct_policy(cached, require_direct);
     }
 
-    let executable = crate::ipc::run_blocking(|| Ok(tailscale_executable()))
+    let executable = ferryx_foundation::blocking::run_blocking(|| Ok(tailscale_executable()))
         .await
         .map_err(|e| TailscaleVerifyError::Command(e.to_string()))?;
 

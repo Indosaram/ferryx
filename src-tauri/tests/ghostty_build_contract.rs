@@ -192,7 +192,7 @@ fn test_static_link_spec_rejects_invalid_artifact() {
 fn test_ghostty_link_directives_are_owned_by_build_script() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source_paths = [
-        "src/native_terminal/sys/ffi.rs",
+        "../crates/ferryx-native-vt/src/sys/ffi.rs",
         "tests/ghostty_build_info_ffi.rs",
     ];
 

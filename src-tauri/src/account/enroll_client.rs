@@ -229,7 +229,7 @@ pub enum DeviceKeyPolicy {
 impl DeviceKeyPolicy {
     /// Computes the key to send for `account_origin`, or returns `None` for [`Self::Omit`] or
     /// when the environment opts out. Offloads the blocking machine-id read onto
-    /// `crate::ipc::run_blocking`, so async callers simply `.await` it.
+    /// `ferryx_foundation::blocking::run_blocking`, so async callers simply `.await` it.
     pub async fn compute(self, account_origin: &str) -> Option<String> {
         self.compute_with(account_origin, crate::remote::device_key::device_key)
             .await
@@ -244,7 +244,7 @@ impl DeviceKeyPolicy {
             DeviceKeyPolicy::Omit => None,
             DeviceKeyPolicy::Compute => {
                 let origin = account_origin.to_owned();
-                crate::ipc::run_blocking(move || Ok(device_key(&origin)))
+                ferryx_foundation::blocking::run_blocking(move || Ok(device_key(&origin)))
                     .await
                     .ok()
                     .flatten()

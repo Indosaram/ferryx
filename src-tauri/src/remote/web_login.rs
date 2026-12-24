@@ -649,7 +649,7 @@ impl WebLoginService {
     /// does not exist. A file that exists but cannot be parsed is an error rather than silently
     /// replaced.
     ///
-    /// Blocking disk I/O: call it from `crate::ipc::run_blocking` or `spawn_blocking`.
+    /// Blocking disk I/O: call it from `ferryx_foundation::blocking::run_blocking` or `spawn_blocking`.
     pub fn load_or_create(
         key_path: PathBuf,
         clock: Arc<dyn WebLoginClock>,
@@ -701,7 +701,7 @@ impl WebLoginService {
     ///
     /// The in-memory key is swapped before the write, so revocation holds even if persisting
     /// fails (the error is still returned; after a restart the old key would be reloaded).
-    /// Blocking disk I/O: call it from `crate::ipc::run_blocking` or `spawn_blocking`.
+    /// Blocking disk I/O: call it from `ferryx_foundation::blocking::run_blocking` or `spawn_blocking`.
     pub fn rotate_key(&self) -> std::io::Result<u64> {
         let _rotation = self.rotation.lock();
         let next_id = self.ring.read().key_id.saturating_add(1);

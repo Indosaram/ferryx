@@ -1,8 +1,8 @@
 //! DEC mode 2031 color scheme reporting through libghostty-vt.
 
-use crate::native_terminal::engine::TerminalEngine;
-use crate::native_terminal::NativeTerminal;
-use crate::terminal::{
+use crate::engine::TerminalEngine;
+use crate::NativeTerminal;
+use ferryx_terminal_types::preferences::{
     preference_cache_test_lock, set_terminal_appearance, terminal_appearance, TerminalAppearance,
 };
 

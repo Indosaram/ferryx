@@ -52,7 +52,7 @@ impl DaemonSessionService {
             // directory that exists, can prove a session has no record. A missing session
             // directory, or a corrupt file the loader quarantined, reads as no session at all and
             // proves nothing about this one, so the route is kept.
-            let records: Option<Vec<DurableRemoteSession>> = crate::ipc::run_blocking(move || {
+            let records: Option<Vec<DurableRemoteSession>> = ferryx_foundation::blocking::run_blocking(move || {
                 let (session, quarantined) =
                     crate::session::load_session_reporting_corruption(&path)?;
                 let Some(mut session) = session else {
@@ -70,7 +70,7 @@ impl DaemonSessionService {
                     .unwrap_or_else(|| serde_json::json!([]));
                 serde_json::from_value(value)
                     .map(Some)
-                    .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+                    .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
             })
             .await
             .map_err(|error| RetainedSourceError::Unavailable(error.to_string()))?;

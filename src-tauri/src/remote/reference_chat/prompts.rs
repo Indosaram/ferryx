@@ -131,14 +131,14 @@ async fn reference_prompt_occurrence_after_restart_in(
     let session = session_id.to_string();
     let revision = screen_revision.to_string();
     let lookup_content = content.clone();
-    let retained = crate::ipc::run_blocking(move || {
+    let retained = ferryx_foundation::blocking::run_blocking(move || {
         retained_reference_prompt_occurrence(
             &services.workspaces.journal,
             &session,
             &lookup_content,
             &revision,
         )
-        .map_err(crate::ipc::error::IpcError::internal)
+        .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await;
     let retained = match retained {
@@ -3505,7 +3505,7 @@ mod tests {
         sessions: Vec<NewPendingInput>,
     ) -> Arc<crate::daemon::MachineServices> {
         let root = root.to_path_buf();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let config = root.join("config");
             let auth = root.join("auth");
             let first = DaemonServer::new_with_paths(Some(config.clone()), Some(auth.clone()));
@@ -3521,7 +3521,7 @@ mod tests {
             drop(written);
             drop(first);
             let restarted = DaemonServer::new_with_paths(Some(config), Some(auth));
-            Ok::<_, crate::ipc::error::IpcError>(
+            Ok::<_, ferryx_foundation::ipc_error::IpcError>(
                 restarted
                     .remote_state()
                     .machine_services

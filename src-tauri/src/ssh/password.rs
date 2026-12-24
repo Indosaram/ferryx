@@ -1,7 +1,7 @@
 //! Transient OpenSSH askpass credentials. Only a random capability crosses into
 //! child environment; passwords never enter argv, environment, or files.
 use super::{SshAuthMethod, SshHost};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::{
     collections::HashMap,
     io::{Read, Write},

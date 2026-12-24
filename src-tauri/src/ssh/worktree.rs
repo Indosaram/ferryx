@@ -2,7 +2,7 @@ use super::runtime::{
     parse_fields, powershell_data, RemoteEnvironment, RemotePlatform, POWERSHELL_GIT,
 };
 use super::{direct, SshHost};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::worktree::{BranchDeletionPreview, DirtyFile, DirtyState, WorktreeIdentity};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};

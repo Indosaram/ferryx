@@ -949,7 +949,7 @@ async fn run_ok(
 async fn read_slot_file(path: PathBuf, action: &'static str) -> Result<Vec<u8>, EnrollError> {
     let message_path = path.display().to_string();
     let read =
-        crate::ipc::run_blocking(move || Ok::<_, crate::ipc::IpcError>(std::fs::read(&path)))
+        ferryx_foundation::blocking::run_blocking(move || Ok::<_, ferryx_foundation::ipc_error::IpcError>(std::fs::read(&path)))
             .await
             .map_err(|error| EnrollError::Io {
                 action,

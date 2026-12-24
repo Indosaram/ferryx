@@ -1365,7 +1365,7 @@ pub(crate) fn record_owned_pty_creation(session: &Arc<PtySession>) {
     let owned = session.qa_owned_child();
     let session = Arc::clone(session);
     handle.spawn(async move {
-        let result = crate::ipc::run_blocking(move || {
+        let result = ferryx_foundation::blocking::run_blocking(move || {
             let capture = owned.as_ref().map_err(Clone::clone).and_then(|owned| {
                 if session.incarnation() != Some(owned.incarnation.as_str()) {
                     return Err("session incarnation changed".into());
@@ -1412,8 +1412,8 @@ pub fn run_exact_pid_probe(pid: u32) -> i32 {
             return 2;
         }
     };
-    match runtime.block_on(crate::ipc::run_blocking(move || {
-        owned_process_identity::capture(pid).map_err(crate::ipc::IpcError::internal)
+    match runtime.block_on(ferryx_foundation::blocking::run_blocking(move || {
+        owned_process_identity::capture(pid).map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })) {
         Ok(identity) => {
             println!(
@@ -1735,7 +1735,7 @@ async fn await_frame_evidence(
         // 25 ms poll cadence never stalls a worker of the runtime that serves it.
         let polled_channel = Arc::clone(channel);
         let polled_session = observation.session_id.clone();
-        let submitted = match crate::ipc::run_blocking(move || {
+        let submitted = match ferryx_foundation::blocking::run_blocking(move || {
             Ok(read_frame_submission(&polled_channel, &polled_session))
         })
         .await
@@ -1987,10 +1987,10 @@ async fn run_suspension_ownership_check(
 
 async fn blocking_suspension_target(session: &Arc<PtySession>) -> Result<SuspensionTarget, String> {
     let session = Arc::clone(session);
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         session
             .suspension_target()
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.to_string())
@@ -1998,8 +1998,8 @@ async fn blocking_suspension_target(session: &Arc<PtySession>) -> Result<Suspens
 
 async fn blocking_classification(target: &SuspensionTarget) -> Result<SuspensionSource, String> {
     let target = target.clone();
-    crate::ipc::run_blocking(move || {
-        classify_stop_source(&target).map_err(crate::ipc::IpcError::internal)
+    ferryx_foundation::blocking::run_blocking(move || {
+        classify_stop_source(&target).map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.to_string())
@@ -2007,9 +2007,9 @@ async fn blocking_classification(target: &SuspensionTarget) -> Result<Suspension
 
 async fn blocking_auto_resume(target: &SuspensionTarget) -> Result<(), String> {
     let target = target.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         auto_resume_suspension(&target, classify_stop_source, resume_owned)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.to_string())
@@ -2173,7 +2173,7 @@ async fn exercise_eof_watch_in(
             // the 25 ms cadence, so the synchronous sidecar read goes to the blocking pool.
             let polled_dir = dir.clone();
             let polled_channel = Arc::clone(&channel);
-            match crate::ipc::run_blocking(move || {
+            match ferryx_foundation::blocking::run_blocking(move || {
                 Ok(read_correlated_command(
                     &polled_dir,
                     EXERCISE_EOF_COMMAND,

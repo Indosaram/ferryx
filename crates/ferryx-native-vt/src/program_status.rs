@@ -302,8 +302,8 @@ mod tests {
     use super::{
         ProgramStatusEvent, ProgramStatusKind, ProgramStatusReport, ProgramStatusState, PromptKind,
     };
-    use crate::native_terminal::engine::TerminalEngine;
-    use crate::native_terminal::NativeTerminal;
+    use crate::engine::TerminalEngine;
+    use crate::NativeTerminal;
 
     const QUERY: &[u8] = b"\x1b]7501;?\x1b\\";
     const QUERY_REPLY: &[u8] = b"\x1b]7501;?:states=idle,working,done,blocked,error\

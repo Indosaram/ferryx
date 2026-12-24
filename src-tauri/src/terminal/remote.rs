@@ -79,9 +79,9 @@ impl RemoteFailure {
                 let stage = details
                     .and_then(|d| d.get("stage"))
                     .and_then(|v| v.as_str());
-                if error.code == crate::ipc::IpcErrorCode::CliExecutableNotFound {
+                if error.code == ferryx_foundation::ipc_error::IpcErrorCode::CliExecutableNotFound {
                     RemoteFailureKind::Missing
-                } else if error.code != crate::ipc::IpcErrorCode::IoError {
+                } else if error.code != ferryx_foundation::ipc_error::IpcErrorCode::IoError {
                     RemoteFailureKind::Protocol
                 } else if stage == Some("transport") {
                     RemoteFailureKind::Transport

@@ -6,7 +6,7 @@ use crate::daemon::agent_extension::{
     extension_source_for, EXTENSION_AGENTS, EXTENSION_FILE_NAME, PLUGIN_AGENTS, PLUGIN_FILE_NAME,
     PLUGIN_SOURCE, SENPI_AGENT_DIR_ENV,
 };
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::terminal::shell::ShellCommandPlan;
 use std::time::Duration;
 

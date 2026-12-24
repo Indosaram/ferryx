@@ -388,14 +388,14 @@ struct AttachContext {
 /// read on a blocking worker as the relay client reads them.
 async fn load_attach_context(state: &RemoteGatewayState) -> Result<AttachContext, Refusal> {
     let dir = state.identity_dir.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let dir = match dir {
             Some(dir) => dir,
             None => crate::remote::auth::canonical_identity_dir()
-                .map_err(crate::ipc::IpcError::internal)?,
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?,
         };
         let identity = super::attach_identity::load_or_generate_attach_identity(&dir)
-            .map_err(crate::ipc::IpcError::internal)?;
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
         let enrollment_epoch = crate::account::enroll_client::load_enrollment_record_in(&dir)
             .map(|record| record.enrollment_epoch)
             .unwrap_or_default();

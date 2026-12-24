@@ -2,7 +2,8 @@
 //! remote-file cache. The peer already holds terminal control of the host, so this adds no
 //! authority beyond what the terminal grants; admission matches paste-upload.
 use crate::daemon::client::DaemonClient;
-use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
+use ferryx_foundation::blocking::run_blocking;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::paired_host::client::{ClientError, Operation, OperationRequest, OperationResult};
 use crate::remote::machine_protocol as m;
 use crate::scoped_contracts::Epoch;
