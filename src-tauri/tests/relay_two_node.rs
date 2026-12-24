@@ -12,6 +12,7 @@ mod suite;
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,7 @@ use ferryx_lib::worktree::WorkspaceRegistry;
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use tokio::io::{copy_bidirectional, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
@@ -67,7 +68,8 @@ const CLOSING: Duration = Duration::from_secs(60);
 type Head = [u8; 16];
 const CONTROL_CHANNEL: &Head = b"GET /tunnel/cont";
 const DATA_CHANNEL: &Head = b"GET /tunnel/data";
-const ALLOCATION: &Head = b"POST /api/v1/att";
+/// Only a request that control passes on to a node has this header.
+const FORWARDED: &[u8] = b"\r\nx-ferryx-relay-forward: ";
 
 /// Which connections of a [`Wire`] lose their traffic.
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +87,7 @@ struct Wire {
     origin: String,
     loss: watch::Sender<Loss>,
     heads: Arc<Mutex<Vec<Head>>>,
+    forwarded: Arc<AtomicUsize>,
     _connections: JoinSet<()>,
 }
 
@@ -95,6 +98,8 @@ impl Wire {
         let (loss, lost) = watch::channel(Loss::Nothing);
         let heads = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&heads);
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let passed = Arc::clone(&forwarded);
         let mut connections = JoinSet::new();
         connections.spawn(async move {
             let mut carried = JoinSet::new();
@@ -102,13 +107,15 @@ impl Wire {
                 if *lost.borrow() == Loss::Dials {
                     continue;
                 }
-                carried.spawn(carry(near, port, lost.clone(), Arc::clone(&seen)));
+                let (seen, passed) = (Arc::clone(&seen), Arc::clone(&passed));
+                carried.spawn(carry(near, port, lost.clone(), seen, passed));
             }
         });
         Self {
             origin,
             loss,
             heads,
+            forwarded,
             _connections: connections,
         }
     }
@@ -117,10 +124,15 @@ impl Wire {
         self.loss.send_replace(loss);
     }
 
-    /// How many requests that begin with `head` came this way.
+    /// How many connections whose first request begins with `head` came this way.
     fn count(&self, head: &Head) -> usize {
         let heads = self.heads.lock().unwrap();
         heads.iter().filter(|seen| *seen == head).count()
+    }
+
+    /// How many requests control passed on this way, on whichever connection.
+    fn forwarded(&self) -> usize {
+        self.forwarded.load(Ordering::SeqCst)
     }
 }
 
@@ -129,6 +141,7 @@ async fn carry(
     port: u16,
     mut loss: watch::Receiver<Loss>,
     heads: Arc<Mutex<Vec<Head>>>,
+    forwarded: Arc<AtomicUsize>,
 ) {
     let mut head = [0; 16];
     if near.read_exact(&mut head).await.is_err() {
@@ -146,7 +159,29 @@ async fn carry(
     };
     let carried = async {
         far.write_all(&head).await?;
-        copy_bidirectional(&mut near, &mut far).await
+        let (mut asks, mut answers) = near.split();
+        let (mut answered, mut asked) = far.split();
+        let there = async {
+            let mut buffer = vec![0; 16 * 1024];
+            // The end of what was passed on, because a header can come in two reads.
+            let mut recent = Vec::new();
+            loop {
+                let read = asks.read(&mut buffer).await?;
+                if read == 0 {
+                    return asked.shutdown().await;
+                }
+                recent.extend_from_slice(&buffer[..read]);
+                let found = recent.windows(FORWARDED.len()).filter(|w| *w == FORWARDED);
+                forwarded.fetch_add(found.count(), Ordering::SeqCst);
+                recent.drain(..recent.len().saturating_sub(FORWARDED.len() - 1));
+                asked.write_all(&buffer[..read]).await?;
+            }
+        };
+        let back = async {
+            tokio::io::copy(&mut answered, &mut answers).await?;
+            answers.shutdown().await
+        };
+        tokio::try_join!(there, back)
     };
     tokio::select! {
         biased;
@@ -561,13 +596,10 @@ async fn every_client_reaches_a_homed_machine() {
     let old_pin = pin(&m1.client).await;
     let old = base_client::pair(relay, &old_pin, &m1.phone.machine);
     let old = old.await.expect("an old client must pair");
-    let before = front.count(ALLOCATION);
+    let before = front.forwarded();
     let session = base_client::open(relay, &old, world.numbers.port).await;
     session.unwrap().advance(50).await.unwrap();
-    assert!(
-        front.count(ALLOCATION) > before,
-        "control forwards to the home"
-    );
+    assert!(front.forwarded() > before, "control forwards to the home");
     for refuser in [relay, front.origin.as_str()] {
         for (request, answer) in base_client::plaintext(refuser, &old).await {
             assert_eq!(answer, "426 E2E_REQUIRED", "{request} at {refuser}");
