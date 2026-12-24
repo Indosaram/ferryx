@@ -35,6 +35,10 @@ const ATTEMPT_LIMIT: Duration = Duration::from_secs(6);
 /// How long the relay is dialed alone when it was the relay that was lost.
 const RELAY_HEAD_START: Duration = Duration::from_secs(1);
 const OFFLINE_SPACING: Duration = Duration::from_secs(2);
+/// A restarted relay calls a host offline until its control link is back, usually within a
+/// second, so the first answers of an outage are followed up sooner.
+const EARLY_OFFLINE_SPACING: Duration = Duration::from_millis(500);
+const EARLY_OFFLINE_ANSWERS: u32 = 2;
 const OFFLINE_JITTER: Duration = Duration::from_millis(500);
 /// How long an ending stream's session gets to deliver its `Close`.
 const CLOSE_FLUSH: Duration = Duration::from_secs(5);
@@ -210,6 +214,7 @@ pub(crate) async fn open<D: Redial>(
 struct Outage {
     since: Instant,
     failures: u32,
+    offline_answers: u32,
     next_dial_at: Instant,
     /// The next dial answers a network change.
     changed: bool,
@@ -418,6 +423,7 @@ impl<D: Redial> Keeper<D> {
         self.outage = Some(Outage {
             since: now,
             failures: 0,
+            offline_answers: 0,
             next_dial_at: now,
             changed,
         });
@@ -562,7 +568,13 @@ impl<D: Redial> Keeper<D> {
                 if offline {
                     let spread = OFFLINE_JITTER.as_millis() as u64 + 1;
                     let jitter = Duration::from_millis(rand::random::<u64>() % spread);
-                    at = at.max(attempt.started + OFFLINE_SPACING + jitter);
+                    outage.offline_answers = outage.offline_answers.saturating_add(1);
+                    let spacing = if outage.offline_answers <= EARLY_OFFLINE_ANSWERS {
+                        EARLY_OFFLINE_SPACING
+                    } else {
+                        OFFLINE_SPACING
+                    };
+                    at = at.max(attempt.started + spacing + jitter);
                 }
                 outage.next_dial_at = at;
             }

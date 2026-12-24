@@ -411,8 +411,9 @@ async fn an_offline_answer_spaces_the_dials_without_stopping_them() {
 
     let dials = host.relay_dials();
     assert!(dials.len() >= 4, "dials went on: {}", dials.len());
-    for pair in dials.windows(2) {
-        assert!(pair[1] - pair[0] >= Duration::from_secs(2));
+    for (answers, pair) in dials.windows(2).enumerate() {
+        let spacing = if answers < 2 { 500 } else { 2000 };
+        assert!(pair[1] - pair[0] >= Duration::from_millis(spacing));
     }
 }
 
