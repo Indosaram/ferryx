@@ -250,7 +250,7 @@ the feature on. What turns it off differs:
 | `FERRYX_RELAY_STREAM_HTTP` | relay | `0` restores fully buffered proxied responses | per request |
 | `FERRYX_RELAY_WS_SPLICE` | relay | `0` keeps every browser bridge on the duplex path | per browser session |
 | `FERRYX_RELAY_WS_BRIDGE` | daemon | `0` stops advertising `wsBridgeV1` and `wsBridgeV2` | at each control connect |
-| `FERRYX_RELAY_MUX_RESUME` | client or daemon | `0` offers and serves `FXMUX1` only on that side | per connection |
+| `FERRYX_RELAY_MUX_RESUME` | client or daemon | `0` offers and serves `FXMUX1` only on that side | client: per connection; daemon: at its start |
 | `FERRYX_RELAY_MUX` | client | `0` opens one relay session per request, without a multiplexer | per request |
 | `FERRYX_DIRECT_OFFER_V2` | daemon (host) and desktop client | `0`: the host drops `directOfferV2`/`directNatClass` and refuses v2 offers; the client sends v1 | per offer / capabilities read |
 | `FERRYX_DIRECT_WEBRTC` | daemon (host) | `0` drops `directWebRtcV1`/`stunServers` and refuses `POST /api/v1/direct/webrtc/offer` with `404` | per request |

@@ -473,9 +473,16 @@ pub fn active_path(host_id: &str) -> Option<AttachPath> {
         .map(|(_, slot)| slot.entry.current_path())
 }
 
-/// True when `host_id` currently has a live mux client backed by `AttachPath::Direct`.
+/// True when `host_id` currently has a live mux client attached over `AttachPath::Direct`.
 pub fn is_direct_live(host_id: &str) -> bool {
-    active_path(host_id) == Some(AttachPath::Direct)
+    let reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
+    reg.live.iter().any(|(k, slot)| {
+        let client = &slot.entry.client;
+        k.host_id == host_id
+            && slot.entry.current_path() == AttachPath::Direct
+            && client.is_live()
+            && !client.is_detached()
+    })
 }
 
 pub enum DirectPromotionAction {
@@ -514,7 +521,12 @@ fn begin_or_wait_direct_promotion_at(
         return DirectPromotionAction::NotNeeded;
     }
     if slot.entry.current_path() == AttachPath::Direct {
-        return DirectPromotionAction::AlreadyDirect;
+        // Between attachments the stream picks its next route itself.
+        return if slot.entry.client.is_detached() {
+            DirectPromotionAction::NotNeeded
+        } else {
+            DirectPromotionAction::AlreadyDirect
+        };
     }
     let slot_id = slot.id;
     if let Some(in_flight) = reg.promoting.get(key) {
@@ -728,7 +740,10 @@ fn evict_dead_slot_in(
     };
     removed.map(|entry| {
         entry.client.mark_dead();
-        entry.direct_epoch
+        // A stream that moved off the direct route says nothing about that route.
+        entry
+            .direct_epoch
+            .filter(|_| entry.current_path() == AttachPath::Direct)
     })
 }
 

@@ -373,19 +373,19 @@ fn daemon_client(home: &Path) -> DaemonClient {
 /// Pairs `client` with `host` through the relay at `relay_origin`.
 async fn pair(host: &DaemonClient, client: &DaemonClient, relay_origin: String) -> HostView {
     // The daemon exposes no event for the relay accepting it: ask until a PIN registers.
+    let mut answer = None;
     let code = timeout(LIMIT, async {
         let mut retry = tokio::time::interval(Duration::from_millis(200));
         loop {
             retry.tick().await;
-            if let DaemonResponse::RemotePairingCodeOk { code, .. } =
-                ask(host, DaemonRequest::RemoteCreateMachinePairingCode).await
-            {
-                return code;
+            match ask(host, DaemonRequest::RemoteCreateMachinePairingCode).await {
+                DaemonResponse::RemotePairingCodeOk { code, .. } => return code,
+                refused => answer = Some(refused),
             }
         }
     })
-    .await
-    .expect("the host registered a pairing code");
+    .await;
+    let code = code.unwrap_or_else(|_| panic!("the host registered no pairing code: {answer:?}"));
     let request = PairRequest {
         relay_origin,
         pin: Secret(code),

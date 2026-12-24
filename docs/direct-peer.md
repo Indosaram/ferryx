@@ -274,17 +274,20 @@ Code: `crates/ferryx-rd/ferryx-rd-app/src/direct_path.rs`,
 Remote desktop starts on the tunnel and may then move its UDP media to a direct address. When
 both ends advertise `DIRECT_PATH_ECHO`, the client decides from measurements:
 
-- Every candidate address is echoed for 1.4 s, every 100 ms. One with fewer than 7 replies is out;
-  the lowest median round trip wins. A reply counts only when it comes from the address that was
+- Ten echoes go to every candidate address, 100 ms apart, and replies are awaited for up to 500 ms
+  after the last one (1.4 s in all). A candidate with fewer than 7 replies is out; the lowest median round trip wins. A reply counts only when it comes from the address that was
   asked.
 - The winner is used only when it is at most 1.25 times the tunnel's round trip, or at most 10 ms
   more. Without a tunnel sample it must be at most 150 ms.
 - On the direct path the client sends one echo a second. Media returns to the tunnel after 3
   missed echoes with nothing else received, after 6 missed echoes in any case, or after 10 s
   with the median reply above twice the tunnel's round trip plus 20 ms.
-- After a return the next offer waits 60 s, then 300 s, then 900 s.
+- After a return or a refused measurement the next offer waits 60 s, then 300 s, then 900 s, with
+  at most four offers in one session.
 
-With an older peer the previous rules apply: the path is verified by received media alone.
+With an older peer the previous rules apply: the path is verified by media received within 2 s
+(500 ms for `100.64.0.0/10` addresses), and a verified path returns to the tunnel after 3 s of
+silence only when the host is Windows, whose captures repeat frames.
 `FERRYX_RD_DIRECT_PATH=0` keeps the media on the tunnel.
 
 ## Account lease, session lifetime and suspension

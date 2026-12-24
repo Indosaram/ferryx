@@ -14,6 +14,7 @@ use crate::remote::resume_pipe::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -221,6 +222,8 @@ struct Attempt {
     by_change: bool,
     /// A move back to the relay while the current session works.
     move_back: bool,
+    /// Set once the host may have moved the stream to this session, which then has to be finished.
+    taking_over: Arc<AtomicBool>,
 }
 
 struct Dialed {
@@ -342,7 +345,7 @@ impl<D: Redial> Keeper<D> {
             if self
                 .attempt
                 .as_ref()
-                .is_some_and(|attempt| !attempt.by_change)
+                .is_some_and(|a| !a.by_change && !a.taking_over.load(Ordering::Acquire))
             {
                 self.attempt = None;
             }
@@ -487,23 +490,35 @@ impl<D: Redial> Keeper<D> {
         } else {
             Plan::Only(Routes::All)
         };
-        self.attempt = Some(Attempt {
-            work: self.resume(plan, now + limit),
-            started: now,
-            by_change,
-            move_back: false,
-        });
+        self.start_attempt(plan, now, now + limit, by_change, false);
     }
 
-    fn resume(&self, plan: Plan, deadline: Instant) -> Pending<Result<Dialed, DialFailure>> {
+    fn start_attempt(
+        &mut self,
+        plan: Plan,
+        started: Instant,
+        deadline: Instant,
+        by_change: bool,
+        move_back: bool,
+    ) {
         let dialer = Arc::clone(&self.dialer);
         let pipe = self.pipe.clone();
         let id = self.id.clone();
-        Box::pin(async move {
-            tokio::time::timeout_at(deadline, resume_once(dialer, &pipe, &id, plan, deadline))
+        let taking_over = Arc::new(AtomicBool::new(false));
+        let taken = Arc::clone(&taking_over);
+        let work = Box::pin(async move {
+            let resumed = resume_once(dialer, &pipe, &id, plan, deadline, &taken);
+            tokio::time::timeout_at(deadline, resumed)
                 .await
                 .unwrap_or_else(|_| Err(DialFailure::Failed("timed out".to_owned())))
-        })
+        });
+        self.attempt = Some(Attempt {
+            work,
+            started,
+            by_change,
+            move_back,
+            taking_over,
+        });
     }
 
     fn on_dialed(&mut self, dialed: Result<Dialed, DialFailure>) {
@@ -591,12 +606,8 @@ impl<D: Redial> Keeper<D> {
         }
         if slower && self.outage.is_none() && self.attempt.is_none() {
             let now = Instant::now();
-            self.attempt = Some(Attempt {
-                work: self.resume(Plan::Only(Routes::Relay), now + ATTEMPT_LIMIT),
-                started: now,
-                by_change: false,
-                move_back: true,
-            });
+            let plan = Plan::Only(Routes::Relay);
+            self.start_attempt(plan, now, now + ATTEMPT_LIMIT, false, true);
         } else {
             self.defer_move_back();
         }
@@ -618,6 +629,7 @@ async fn resume_once<D: Redial>(
     id: &str,
     plan: Plan,
     deadline: Instant,
+    taking_over: &AtomicBool,
 ) -> Result<Dialed, DialFailure> {
     let dialed = match plan {
         Plan::RelayFirst => relay_first(dialer.as_ref(), deadline).await,
@@ -634,6 +646,7 @@ async fn resume_once<D: Redial>(
         }
         Err(error) => return Err(DialFailure::Failed(error.to_string())),
     }
+    taking_over.store(true, Ordering::Release);
     // Only now may the old session retire: the attach takes over once the host's position arrives.
     let attachment = SecureAttachment::attach(secure, pipe)
         .await
