@@ -818,6 +818,9 @@ async fn a_control_that_drops_packets_does_not_slow_down_cached_access() {
     let home = world.node1.front.origin.clone();
     let phone = &world.m1.phone;
     let mut session = open(phone, &home, LOGIN, &world.numbers).await.unwrap();
+    // The phone's own token rests on another answer of control.
+    let mut paired = world.dial(&world.m1, &home).await.unwrap();
+    paired.advance(50).await.unwrap();
 
     world.node1.uplink.lose(Loss::Everything);
     world.control.stop().await;
