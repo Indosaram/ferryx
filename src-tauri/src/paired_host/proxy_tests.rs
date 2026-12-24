@@ -341,32 +341,62 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
     let (attaches, created) = (relay_attaches.clone(), creates.clone());
     let relay_gateway = Router::new()
         .route("/api/v1/capabilities", get(caps))
-        .route("/api/v1/sessions", post(move || {
-            let created = created.clone();
-            async move { created.fetch_add(1, SeqCst); axum::http::StatusCode::INTERNAL_SERVER_ERROR }
-        }))
+        .route(
+            "/api/v1/sessions",
+            post(move || {
+                let created = created.clone();
+                async move {
+                    created.fetch_add(1, SeqCst);
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        )
         .route("/api/v1/sessions/s", get(session))
-        .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade, uri: axum::http::Uri| {
-            let attaches = attaches.clone();
-            let relay_inputs_tx = relay_inputs_tx.clone();
-            async move {
-                attaches.fetch_add(1, SeqCst);
-                assert_eq!(uri.query(), Some("daemonEpoch=1&afterSequence=11"));
-                ws.on_upgrade(move |mut socket| async move {
-                    socket.send(attached("8")).await.unwrap();
-                    socket.send(Message::Binary(encode_frame(Metadata::Replay { start: Some(12), end: Some(12), gap: None }, b"relay", false).unwrap().into())).await.unwrap();
-                    let mut inputs = Vec::new();
-                    while let Some(Ok(message)) = socket.recv().await {
-                        match message {
-                            Message::Close(_) => break,
-                            Message::Binary(_) => inputs.push(message),
-                            _ => {}
+        .route(
+            "/api/v1/terminal/s",
+            get(move |ws: WebSocketUpgrade, uri: axum::http::Uri| {
+                let attaches = attaches.clone();
+                let relay_inputs_tx = relay_inputs_tx.clone();
+                async move {
+                    attaches.fetch_add(1, SeqCst);
+                    assert_eq!(uri.query(), Some("daemonEpoch=1&afterSequence=11"));
+                    ws.on_upgrade(move |mut socket| async move {
+                        socket.send(attached("8")).await.unwrap();
+                        socket
+                            .send(Message::Binary(
+                                encode_frame(
+                                    Metadata::Replay {
+                                        start: Some(12),
+                                        end: Some(12),
+                                        gap: None,
+                                    },
+                                    b"relay",
+                                    false,
+                                )
+                                .unwrap()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        let mut inputs = Vec::new();
+                        while let Some(Ok(message)) = socket.recv().await {
+                            match message {
+                                Message::Close(_) => break,
+                                Message::Binary(_) => inputs.push(message),
+                                _ => {}
+                            }
                         }
-                    }
-                    relay_inputs_tx.lock().await.take().unwrap().send(inputs).unwrap();
-                })
-            }
-        }));
+                        relay_inputs_tx
+                            .lock()
+                            .await
+                            .take()
+                            .unwrap()
+                            .send(inputs)
+                            .unwrap();
+                    })
+                }
+            }),
+        );
     let relay = super::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
         "a",
         relay_gateway,

@@ -50,7 +50,11 @@ pub async fn sample_processes(
             err
         })?;
     let fields = parse_fields(&output, &marker, PROCESS_FIELD_COUNT)?;
-    Ok(parse_process_list(environment.platform, fields[0], fields[1]))
+    Ok(parse_process_list(
+        environment.platform,
+        fields[0],
+        fields[1],
+    ))
 }
 
 pub async fn kill_process(
@@ -399,10 +403,16 @@ fn parse_windows_processes(raw: &str) -> Vec<ProcessResourceInfo> {
         }
         let mut cols = trimmed.splitn(5, '\t');
         let Some(pid_raw) = cols.next() else { continue };
-        let Some(ppid_raw) = cols.next() else { continue };
+        let Some(ppid_raw) = cols.next() else {
+            continue;
+        };
         let Some(rss_raw) = cols.next() else { continue };
-        let Some(started_raw) = cols.next() else { continue };
-        let Some(name_raw) = cols.next() else { continue };
+        let Some(started_raw) = cols.next() else {
+            continue;
+        };
+        let Some(name_raw) = cols.next() else {
+            continue;
+        };
         let Ok(pid) = pid_raw.trim().parse::<u32>() else {
             continue;
         };
@@ -980,7 +990,9 @@ mod tests {
         let snapshot = parse_process_list(RemotePlatform::Windows, "cim", raw);
         assert_eq!(snapshot.platform, "windows");
         assert_eq!(snapshot.total_count, 2);
-        assert!(snapshot.unavailable.contains(&"processCpuPercent".to_string()));
+        assert!(snapshot
+            .unavailable
+            .contains(&"processCpuPercent".to_string()));
         assert_eq!(snapshot.processes[0].pid, 1200);
         assert_eq!(snapshot.processes[0].name, "Code Helper.exe");
         assert_eq!(snapshot.processes[0].cpu_percent, None);

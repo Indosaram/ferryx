@@ -135,9 +135,7 @@ async fn the_peer_chat_route_is_end_to_end_only() {
         .no_proxy()
         .build()
         .unwrap()
-        .post(format!(
-            "http://{addr}/host/m1/api/v1/supervisor/peer/chat"
-        ))
+        .post(format!("http://{addr}/host/m1/api/v1/supervisor/peer/chat"))
         .send()
         .await
         .unwrap();

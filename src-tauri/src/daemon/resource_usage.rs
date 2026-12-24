@@ -2211,9 +2211,9 @@ mod platform {
         let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         // SAFETY: valid process handle and an out-pointer of `size` bytes.
-        let ws =
-            (unsafe { K32GetProcessMemoryInfo(handle.as_raw_handle(), &mut counters, size) } != 0)
-                .then_some(counters.WorkingSetSize as u64);
+        let ws = (unsafe { K32GetProcessMemoryInfo(handle.as_raw_handle(), &mut counters, size) }
+            != 0)
+            .then_some(counters.WorkingSetSize as u64);
         let zero = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
@@ -3048,9 +3048,27 @@ SReclaimable:     100000 kB
             vec![501, 500, 101, 100, 102, 1]
         );
         assert!(all.processes.iter().find(|p| p.pid == 1).unwrap().protected);
-        assert!(all.processes.iter().find(|p| p.pid == 100).unwrap().protected);
-        assert!(all.processes.iter().find(|p| p.pid == 500).unwrap().protected);
-        assert!(!all.processes.iter().find(|p| p.pid == 501).unwrap().protected);
+        assert!(
+            all.processes
+                .iter()
+                .find(|p| p.pid == 100)
+                .unwrap()
+                .protected
+        );
+        assert!(
+            all.processes
+                .iter()
+                .find(|p| p.pid == 500)
+                .unwrap()
+                .protected
+        );
+        assert!(
+            !all.processes
+                .iter()
+                .find(|p| p.pid == 501)
+                .unwrap()
+                .protected
+        );
         assert_eq!(
             all.processes
                 .iter()
@@ -3122,7 +3140,10 @@ SReclaimable:     100000 kB
         ));
         assert!(matches!(
             kill_process(424242, None, &[424242]),
-            Err(KillProcessError::Protected { pid: 424242, reason: "ferryx-client" })
+            Err(KillProcessError::Protected {
+                pid: 424242,
+                reason: "ferryx-client"
+            })
         ));
         assert_eq!(
             is_protected_pid_for_platform(4, 999, &[], true),
