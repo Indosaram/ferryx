@@ -1,6 +1,15 @@
 //! Daemon runtime directory setup; socket-path validation and endpoint discovery live in
 //! `ferryx-daemon-client` and are re-exported here.
 
+#[cfg(not(unix))]
+pub use ferryx_daemon_client::daemon::runtime_fs::get_transport_token_path;
+pub use ferryx_daemon_client::daemon::runtime_fs::legacy_owner_socket_path;
+pub(crate) use ferryx_daemon_client::daemon::runtime_fs::{
+    validate_runtime_socket_path, validate_runtime_socket_path_for_uid,
+};
+pub(super) use ferryx_daemon_client::daemon::runtime_fs::{
+    validate_safe_ownership_and_type, validate_safe_ownership_and_type_for_uid, RuntimeNodeKind,
+};
 #[cfg(not(target_os = "windows"))]
 use ferryx_foundation::runtime_paths::dirs_next;
 #[cfg(not(unix))]
@@ -12,13 +21,6 @@ use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-pub use ferryx_daemon_client::daemon::runtime_fs::legacy_owner_socket_path;
-#[cfg(not(unix))]
-pub use ferryx_daemon_client::daemon::runtime_fs::get_transport_token_path;
-pub(crate) use ferryx_daemon_client::daemon::runtime_fs::{validate_runtime_socket_path, validate_runtime_socket_path_for_uid};
-pub(super) use ferryx_daemon_client::daemon::runtime_fs::{
-    validate_safe_ownership_and_type, validate_safe_ownership_and_type_for_uid, RuntimeNodeKind,
-};
 
 /// Root of the immutable generation-keyed daemon runtime copies (`daemon::runtime_stage`).
 /// `FERRYX_DATA_DIR` isolates QA. Windows uses `%LOCALAPPDATA%` like `get_runtime_dir`, not

@@ -25,8 +25,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::browser::vault::keystore::{self, KeyStore};
+pub use ferryx_daemon_client::daemon::mail_service::{
+    send_dedupe_key, MailStatus, MAIL_CAPABILITY,
+};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-pub use ferryx_daemon_client::daemon::mail_service::{MAIL_CAPABILITY, MailStatus, send_dedupe_key};
 
 /// The keystore account of the mail store key.
 const KEY_ACCOUNT: &str = "ferryx-mail-store-key";

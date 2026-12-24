@@ -10,11 +10,11 @@ use crate::daemon::protocol::{
     LOCAL_SPLIT_LIFECYCLE_CAPABILITY, LOCAL_SPLIT_VALIDITY_MS,
 };
 use crate::daemon::runtime_fs::validate_runtime_socket_path;
-use crate::terminal::output_hub::ReplayGap;
 use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::RemoteGatewayConfig;
 use crate::session::PersistedWorkspaceSession;
+use crate::terminal::output_hub::ReplayGap;
 use crate::terminal::TerminalSignal;
 use bytes::Bytes;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
@@ -6913,4 +6913,3 @@ mod forwarded_timeout_tests {
         );
     }
 }
-

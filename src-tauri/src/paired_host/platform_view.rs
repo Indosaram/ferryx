@@ -1,8 +1,8 @@
 //! Generation-fenced platform observations, separate from the frozen HostView contract.
 use crate::scoped_contracts::Epoch;
 pub use ferryx_daemon_client::paired_host::platform_view::HostPlatformView;
-use std::{collections::HashMap, sync::Arc};
 pub use ferryx_daemon_client::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY;
+use std::{collections::HashMap, sync::Arc};
 
 pub const PAIRED_HOST_PLATFORM_CHANGED_EVENT: &str = "paired_host_platform_changed";
 pub type PlatformSink = Arc<dyn Fn(HostPlatformView) + Send + Sync>;

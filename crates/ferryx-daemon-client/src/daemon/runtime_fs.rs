@@ -16,8 +16,7 @@ use std::path::{Path, PathBuf};
 /// True when a daemon from before the rename still holds the legacy directory's `daemon.lock`.
 #[cfg(unix)]
 pub fn legacy_lock_held_elsewhere(legacy_dir: &Path) -> bool {
-    lock_is_held_elsewhere(&legacy_dir.join("daemon.lock"))
-        .unwrap_or(false)
+    lock_is_held_elsewhere(&legacy_dir.join("daemon.lock")).unwrap_or(false)
 }
 
 /// The legacy socket, when nothing serves the canonical socket and a daemon from before the
@@ -111,10 +110,7 @@ pub fn validate_safe_ownership_and_type_for_uid(
 }
 
 #[cfg(unix)]
-pub fn validate_safe_ownership_and_type(
-    path: &Path,
-    kind: RuntimeNodeKind,
-) -> Result<(), String> {
+pub fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKind) -> Result<(), String> {
     // SAFETY:
     // Category: Foreign Function Interface (FFI).
     // Invariant: `libc::getuid` is a stateless, side-effect-free POSIX syscall wrapper that
@@ -123,10 +119,7 @@ pub fn validate_safe_ownership_and_type(
 }
 
 #[cfg(not(unix))]
-pub fn validate_safe_ownership_and_type(
-    path: &Path,
-    kind: RuntimeNodeKind,
-) -> Result<(), String> {
+pub fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKind) -> Result<(), String> {
     validate_safe_ownership_and_type_for_uid(path, kind, 0)
 }
 
@@ -172,10 +165,7 @@ pub fn validate_runtime_socket_path_for_uid(
 }
 
 #[cfg(not(unix))]
-pub fn validate_runtime_socket_path_for_uid(
-    path: &Path,
-    _expected_uid: u32,
-) -> Result<(), String> {
+pub fn validate_runtime_socket_path_for_uid(path: &Path, _expected_uid: u32) -> Result<(), String> {
     if let Some(runtime_dir) = path.parent() {
         validate_safe_ownership_and_type_for_uid(runtime_dir, RuntimeNodeKind::Directory, 0)?;
     }

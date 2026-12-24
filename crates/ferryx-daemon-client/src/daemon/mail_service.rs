@@ -1,5 +1,3 @@
-
-
 /// Advertised in `GetCapabilities` by a daemon that serves `Mail` and `SubscribeMail`.
 pub const MAIL_CAPABILITY: &str = "mailV1";
 

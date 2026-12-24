@@ -6,7 +6,9 @@ use super::{
     service::PairedHostService,
 };
 use crate::{remote::machine_protocol as m, scoped_contracts::Epoch};
+pub(crate) use ferryx_daemon_client::paired_host::client::BROWSER_MAX_FRAME_BYTES;
 pub(crate) use ferryx_daemon_client::paired_host::client::CHAT_TURN_TOO_LARGE;
+pub use ferryx_daemon_client::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT;
 pub use ferryx_daemon_client::paired_host::client::{
     DiscoveredRepo, DiscoveredRepos, Operation, OperationRequest, OperationResponse,
     OperationResult,
@@ -15,8 +17,6 @@ use ferryx_daemon_client::paired_host::client::{Result, Route};
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use std::time::Duration;
-pub use ferryx_daemon_client::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT;
-pub(crate) use ferryx_daemon_client::paired_host::client::BROWSER_MAX_FRAME_BYTES;
 
 /// Rewrites host workspace ids into desktop ids. Rows are bounded by the host's caps.
 #[allow(clippy::result_large_err)]

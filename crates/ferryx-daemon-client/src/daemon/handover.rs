@@ -1,4 +1,3 @@
-
 /// Stable prefix of every refusal produced by the spawn/handover gate: the token
 /// `retain_spawn_owner` returns to a spawn that arrives while a handover is prepared, and
 /// the token `prepare_handover`, `commit_handover_v4` and `commit_handover_v5` return

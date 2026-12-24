@@ -1,4 +1,3 @@
-
 use crate::worktree::model::WorktreeIdentity;
 
 pub struct SpawnOptions {

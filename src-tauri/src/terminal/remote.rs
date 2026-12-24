@@ -6,6 +6,7 @@ use crate::ssh::bridge::*;
 use crate::ssh::{helper_setup::HelperLocation, runtime::RemoteEnvironment, SshHost};
 #[cfg(feature = "local-split-qa")]
 pub(crate) use ferryx_daemon_client::terminal::remote::TransportQaOwnerEvent;
+pub(crate) use ferryx_daemon_client::terminal::remote::INPUT_QUEUE_TIMEOUT;
 pub use ferryx_daemon_client::terminal::remote::{
     RemoteConnectionState, RemoteReplayGap, RemoteSessionConfig, RemoteSessionDescriptor,
     RemoteSessionDetails,
@@ -20,7 +21,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
-pub(crate) use ferryx_daemon_client::terminal::remote::INPUT_QUEUE_TIMEOUT;
 
 type Rpc<'a, T> = Pin<Box<dyn Future<Output = Result<T, BridgeError>> + Send + 'a>>;
 pub type RemoteOperation = Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send>>;

@@ -1,4 +1,3 @@
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AttachSession {
     pub session_id: String,

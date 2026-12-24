@@ -6,10 +6,12 @@
 //! never used. Agent detection (`foreground.rs`) is intentionally untouched.
 
 pub use ferryx_daemon_client::terminal::manual_ssh::ManualSshProcess;
+pub use ferryx_daemon_client::terminal::manual_ssh::{
+    CODE_AMBIGUOUS, CODE_CHANGED, CODE_IO, CODE_UNSUPPORTED,
+};
 pub use ferryx_terminal::foreground::parse_procargs2;
 #[cfg(target_os = "macos")]
 use ferryx_terminal::foreground::procargs;
-pub use ferryx_daemon_client::terminal::manual_ssh::{CODE_AMBIGUOUS, CODE_UNSUPPORTED, CODE_CHANGED, CODE_IO};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectError {

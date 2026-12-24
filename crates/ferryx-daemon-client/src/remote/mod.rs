@@ -1,3 +1,4 @@
+pub mod attach_client;
 pub mod auth;
 pub mod cloud_socket;
 pub mod dag_api;
@@ -16,4 +17,3 @@ pub mod ssh_server;
 pub mod state;
 pub mod tcp_forward;
 pub mod workspace_catalog;
-pub mod attach_client;

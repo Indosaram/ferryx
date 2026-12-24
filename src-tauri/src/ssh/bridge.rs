@@ -14,6 +14,7 @@ use crate::terminal::shell::ShellCommandPlan;
 use base64::prelude::*;
 pub use ferryx_daemon_client::ssh::bridge::RemoteCursor;
 pub use ferryx_daemon_client::ssh::bridge::SpawnParams;
+pub(crate) use ferryx_daemon_client::ssh::bridge::DEFAULT_RPC_TIMEOUT;
 use ferryx_foundation::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,7 +28,6 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-pub(crate) use ferryx_daemon_client::ssh::bridge::DEFAULT_RPC_TIMEOUT;
 #[cfg(not(unix))]
 pub type RawFd = i32;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};

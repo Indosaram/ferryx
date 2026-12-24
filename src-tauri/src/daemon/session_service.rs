@@ -37,8 +37,8 @@ mod session_metadata_events;
 mod session_metadata_forward;
 #[path = "session_metadata_provider.rs"]
 mod session_metadata_provider;
-pub(crate) use session_metadata_provider::AgentReportObservation;
 pub(crate) use ferryx_daemon_client::daemon::session_service::SpawnOptions;
+pub(crate) use session_metadata_provider::AgentReportObservation;
 
 const SPAWN_REQUEST_TTL: Duration = Duration::from_secs(30);
 
