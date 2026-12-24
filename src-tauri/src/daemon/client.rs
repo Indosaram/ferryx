@@ -5,8 +5,8 @@ use crate::daemon::owner_admission;
 use crate::daemon::protocol::DaemonResponse;
 #[cfg(test)]
 use crate::daemon::protocol::{
-    DaemonRequest, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION,
-    HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
+    DaemonRequest, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1,
+    LIST_SESSION_SUMMARIES_CAPABILITY,
 };
 #[cfg(test)]
 use crate::daemon::protocol::{
