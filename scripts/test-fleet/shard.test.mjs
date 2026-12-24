@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { plan } from "./fleet.mjs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { hostScript, plan } from "./fleet.mjs";
 import { chunk, lastStarted, merge, parseList, parseRun, shardOf } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
@@ -46,4 +49,158 @@ test("the plan hands every shard to exactly one machine", () => {
 test("a process that died is blamed on the test it was running", () => {
   expect(lastStarted("test a::one ... ok\ntest fake::x ... ok\ntest a::two ... half a line", ["a::one", "a::two", "a::three"])).toBe("a::two");
   expect(lastStarted("no output", ["a::one"])).toBeUndefined();
+});
+
+function gitCmd(cwd, args) {
+  const r = Bun.spawnSync(["git", "-C", cwd, ...args], { stdout: "pipe", stderr: "pipe" });
+  if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString()}`);
+  return r.stdout.toString().trim();
+}
+
+function setupLocalMirrorFixture() {
+  const root = mkdtempSync(join(tmpdir(), "fleet-host-test-"));
+  const home = join(root, "home");
+  const bin = join(root, "bin");
+  const wtRoot = join(root, "ferryx-wt");
+  const canonical = join(root, "ferryx");
+  const upstream = join(root, "upstream-ghostty");
+  const calls = join(root, "bun-calls.log");
+  const checkedOut = join(root, "checked-out.txt");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(wtRoot, { recursive: true });
+  mkdirSync(upstream, { recursive: true });
+  mkdirSync(join(canonical, "src-tauri", "resources", "ffmpeg"), { recursive: true });
+  mkdirSync(join(canonical, "scripts"), { recursive: true });
+
+  gitCmd(upstream, ["init", "-q"]);
+  writeFileSync(join(upstream, "build.zig"), "// ghostty\n");
+  gitCmd(upstream, ["add", "-A"]);
+  gitCmd(upstream, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ghostty init"]);
+
+  gitCmd(canonical, ["init", "-q"]);
+  gitCmd(canonical, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", `file://${upstream}`, "src-tauri/vendor/ghostty"]);
+  writeFileSync(join(canonical, "scripts", "fetch-ffmpeg.mjs"), "// stub\n");
+  writeFileSync(join(canonical, "src-tauri", "resources", "ffmpeg", "pin.json"), '{"v":1}\n');
+  gitCmd(canonical, ["add", "-A"]);
+  gitCmd(canonical, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]);
+  const sha = gitCmd(canonical, ["rev-parse", "HEAD"]);
+
+  // Untracked in git, present in canonical clone (copied by hostScript when FFMPEG_DIR is unset).
+  mkdirSync(join(canonical, "src-tauri", "resources", "ffmpeg", "sdk"), { recursive: true });
+  writeFileSync(join(canonical, "src-tauri", "resources", "ffmpeg", "sdk", "marker"), "sdk\n");
+
+  // Point the canonical clone's submodule URL to its own local checkout, matching omarchy.
+  gitCmd(canonical, ["config", "submodule.src-tauri/vendor/ghostty.url", join(canonical, "src-tauri/vendor/ghostty")]);
+
+  writeFileSync(
+    join(bin, "bun"),
+    `#!/usr/bin/env bash
+echo "$*" >>"$BUN_CALLS"
+if [ "$1" = "scripts/test-fleet/shard.mjs" ] && [ "$2" = "build" ]; then
+  [ -f "src-tauri/vendor/ghostty/build.zig" ] && echo "OK_SUBMODULE" >"$CHECKED_OUT"
+  [ -f "src-tauri/resources/ffmpeg/sdk/marker" ] && echo "OK_SDK" >>"$CHECKED_OUT"
+fi
+`,
+  );
+  chmodSync(join(bin, "bun"), 0o755);
+
+  return { root, home, bin, wtRoot, canonical, upstream, sha, calls, checkedOut };
+}
+
+test("hostScript scopes protocol.file.allow to the git command without touching global config", () => {
+  const s = hostScript({ sha: "abc1234", shards: 24, index: [0], slug: "test-slug" });
+  expect(s).toContain("git -c protocol.file.allow=always");
+  expect(s).not.toContain("git config --global");
+});
+
+test("hostScript checks out local-mirror submodules and SDK without changing global git config", () => {
+  const f = setupLocalMirrorFixture();
+  try {
+    const slug = "fleet-test-ok";
+    const s = hostScript({ sha: f.sha, shards: 24, index: [0], slug });
+    const r = Bun.spawnSync(["bash", "-c", s], {
+      env: {
+        ...process.env,
+        HOME: f.home,
+        FERRYX_CANONICAL_ROOT: f.canonical,
+        PATH: `${f.bin}:${process.env.PATH}`,
+        BUN_CALLS: f.calls,
+        CHECKED_OUT: f.checkedOut,
+        FFMPEG_DIR: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(f.checkedOut, "utf8").trim().split("\n")).toEqual(["OK_SUBMODULE", "OK_SDK"]);
+    expect(readFileSync(f.calls, "utf8")).toContain("scripts/test-fleet/shard.mjs run --from fleet-out --shards 24 --index 0");
+    expect(existsSync(join(f.wtRoot, slug))).toBe(false);
+    expect(existsSync(join(f.home, ".gitconfig"))).toBe(false);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("hostScript fails fast with a clear message when a submodule source is missing", () => {
+  const f = setupLocalMirrorFixture();
+  try {
+    const missing = join(f.root, "missing-ghostty");
+    gitCmd(f.canonical, ["config", "submodule.src-tauri/vendor/ghostty.url", missing]);
+    const slug = "fleet-test-missing";
+    const s = hostScript({ sha: f.sha, shards: 24, index: [0], slug });
+    const r = Bun.spawnSync(["bash", "-c", s], {
+      env: {
+        ...process.env,
+        HOME: f.home,
+        FERRYX_CANONICAL_ROOT: f.canonical,
+        PATH: `${f.bin}:${process.env.PATH}`,
+        BUN_CALLS: f.calls,
+        CHECKED_OUT: f.checkedOut,
+        FFMPEG_DIR: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r.exitCode).not.toBe(0);
+    expect(r.stderr.toString()).toContain(`missing submodule source for src-tauri/vendor/ghostty at ${missing}`);
+    expect(existsSync(f.calls)).toBe(false);
+    expect(existsSync(join(f.wtRoot, slug))).toBe(false);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("hostScript falls back to .gitmodules URL when local mirror lacks the pinned commit", () => {
+  const f = setupLocalMirrorFixture();
+  try {
+    writeFileSync(join(f.upstream, "build.zig"), "// ghostty v2\n");
+    gitCmd(f.upstream, ["add", "-A"]);
+    gitCmd(f.upstream, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ghostty v2"]);
+    const v2 = gitCmd(f.upstream, ["rev-parse", "HEAD"]);
+    gitCmd(f.canonical, ["update-index", "--cacheinfo", `160000,${v2},src-tauri/vendor/ghostty`]);
+    gitCmd(f.canonical, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "bump ghostty"]);
+    const sha2 = gitCmd(f.canonical, ["rev-parse", "HEAD"]);
+
+    const slug = "fleet-test-stale-mirror";
+    const s = hostScript({ sha: sha2, shards: 24, index: [0], slug });
+    const r = Bun.spawnSync(["bash", "-c", s], {
+      env: {
+        ...process.env,
+        HOME: f.home,
+        FERRYX_CANONICAL_ROOT: f.canonical,
+        PATH: `${f.bin}:${process.env.PATH}`,
+        BUN_CALLS: f.calls,
+        CHECKED_OUT: f.checkedOut,
+        FFMPEG_DIR: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(f.checkedOut, "utf8")).toContain("OK_SUBMODULE");
+    expect(existsSync(join(f.wtRoot, slug))).toBe(false);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
 });

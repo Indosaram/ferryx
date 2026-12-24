@@ -55,28 +55,96 @@ async function onGha(groups, { sha, os, shards, dir, workflowRef, tag }) {
   return readResults(out);
 }
 
-async function onHost(index, { sha, os, shards, dir, tag }, n) {
-  const slug = `${tag}-h${n}`;
-  const script = `set -e
-for c in "$HOME/code/ferryx" "$HOME/code/project/ferryx" "$HOME/ferryx"; do [ -d "$c/.git" ] && break; done
+export function hostScript({ sha, shards, index, slug }) {
+  return `set -e
+c=""
+for cand in "\${FERRYX_CANONICAL_ROOT:-}" "$HOME/code/ferryx" "$HOME/code/project/ferryx" "$HOME/ferryx"; do
+  [ -n "$cand" ] && [ -d "$cand/.git" ] && { c="$cand"; break; }
+done
+[ -n "$c" ] || { echo "fleet: no canonical ferryx clone found on $(uname -n)" >&2; exit 1; }
 w="$(dirname "$c")/ferryx-wt/${slug}"; export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$PATH"
-git -C "$c" fetch -q origin ${sha}
-trap 'cd "$HOME"; git -C "$c" worktree remove --force "$w"; git -C "$c" worktree prune' EXIT
+git -C "$c" cat-file -e "${sha}^{commit}" 2>/dev/null || git -C "$c" fetch -q origin ${sha}
+trap 'cd "$HOME" || true; git -C "$c" worktree remove --force "$w" >/dev/null 2>&1 || rm -rf -- "$w"; git -C "$c" worktree prune >/dev/null 2>&1 || true' EXIT
 git -C "$c" worktree add -q --detach "$w" ${sha}
-cd "$w"; git submodule update -q --init --recursive --depth 1
+cd "$w"
+if [ -f .gitmodules ]; then
+  submods="$(git config -f .gitmodules --get-regexp '^submodule\\..*\\.path$' 2>/dev/null || true)"
+  while read -r key p; do
+    [ -n "$p" ] || continue
+    key="\${key%.path}"
+    cfg_url="$(git config --get "$key.url" 2>/dev/null || true)"
+    mod_url="$(git config -f .gitmodules --get "$key.url" 2>/dev/null || true)"
+    url="\${cfg_url:-$mod_url}"
+    [ -n "$url" ] || { echo "fleet: missing submodule URL for $p" >&2; exit 1; }
+    case "$url" in
+      /*|./*|../*|file://*)
+        src="\${url#file://}"
+        case "$src" in ./*|../*) src="$w/$src" ;; esac
+        if [ ! -d "$src" ] || { [ ! -e "$src/.git" ] && { [ ! -f "$src/HEAD" ] || [ ! -d "$src/objects" ]; }; }; then
+          echo "fleet: missing submodule source for $p at $url" >&2
+          exit 1
+        fi
+        if ! git -c protocol.file.allow=always submodule update -q --init --recursive "$p"; then
+          if [ -n "$mod_url" ] && [ "$mod_url" != "$url" ]; then
+            gitdir="$(git rev-parse --absolute-git-dir)"
+            rm -rf "$gitdir/modules/$p" "$w/$p" && mkdir -p "$w/$p"
+            git -c protocol.file.allow=always -c "$key.url=$mod_url" \\
+              submodule update -q --init --recursive --depth 1 "$p" || {
+              echo "fleet: failed to check out submodule $p from $url or $mod_url" >&2
+              exit 1
+            }
+          else
+            echo "fleet: failed to check out submodule $p from $url" >&2
+            exit 1
+          fi
+        fi
+        ;;
+      *)
+        ref=""
+        [ ! -e "$c/$p/.git" ] || ref="--reference=$c/$p"
+        git -c protocol.file.allow=always submodule update -q --init --recursive --depth 1 \${ref:+"$ref"} "$p" || {
+          echo "fleet: failed to check out submodule $p from $url" >&2
+          exit 1
+        }
+        ;;
+    esac
+    git -C "$w/$p" rev-parse HEAD >/dev/null 2>&1 || {
+      echo "fleet: submodule $p was not checked out from $url" >&2
+      exit 1
+    }
+  done <<EOF_SUBMOD
+$submods
+EOF_SUBMOD
+fi
 bun install --frozen-lockfile >/dev/null; bun install --cwd ui --frozen-lockfile >/dev/null; bun run --cwd ui build >/dev/null
-[ "$(uname -s)" = Linux ] || bun scripts/fetch-ffmpeg.mjs
-sdk="$w/src-tauri/resources/ffmpeg/sdk"; export PATH="$sdk/bin:$PATH" DYLD_FALLBACK_LIBRARY_PATH="$sdk/lib" CARGO_INCREMENTAL=0
+sdk="$w/src-tauri/resources/ffmpeg/sdk"
+if [ -z "\${FFMPEG_DIR:-}" ] && [ -f "$w/scripts/fetch-ffmpeg.mjs" ]; then
+  if [ -d "$c/src-tauri/resources/ffmpeg/sdk" ] && cmp -s "$c/src-tauri/resources/ffmpeg/pin.json" "$w/src-tauri/resources/ffmpeg/pin.json"; then
+    mkdir -p "$sdk" && cp -R "$c/src-tauri/resources/ffmpeg/sdk/." "$sdk/"
+  fi
+  bun scripts/fetch-ffmpeg.mjs >/dev/null
+fi
+export PATH="\${FFMPEG_DIR:-$sdk}/bin:$PATH" LD_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" DYLD_FALLBACK_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib" CARGO_INCREMENTAL=0
 bun scripts/test-fleet/shard.mjs build --out fleet-out
 rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fleet-out --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
-for f in fleet-results/shard-*.json; do echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
+for f in fleet-results/shard-*.json; do [ -e "$f" ] || continue; echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
 exit $rc`;
+}
+
+export async function onHost(index, { sha, os, shards, dir, tag }, n) {
+  const slug = `${tag}-h${n}`;
+  const script = hostScript({ sha, shards, index, slug });
   // Written as it runs, so a stuck host can be looked at.
+  mkdirSync(dir, { recursive: true });
   const log = join(dir, `host-${slug}.log`);
   const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, "bash", join(import.meta.dir, "../build-remote.sh"), "--os", os, "--no-preflight", slug, "--", "bash", "-c", script], { env: { ...process.env, FERRYX_BUILD_NO_CLOUD: "1" } });
   const code = await p.exited, text = readFileSync(log, "utf8");
   const got = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => JSON.parse(gunzipSync(Buffer.from(m[1], "base64")).toString()));
   console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${index.length} shards, log ${log}`);
+  if (code !== 0 && got.length === 0) {
+    const errLine = text.split(/\r?\n/).findLast(l => /^fleet: |^fatal: /.test(l));
+    if (errLine) console.error(errLine);
+  }
   return got;
 }
 
