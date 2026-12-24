@@ -6,3 +6,4 @@ crates/ferryx-vault/Cargo.toml
 crates/ferryx-agent-control-proto/Cargo.toml
 crates/ferryx-agent-detect/Cargo.toml
 crates/ferryx-terminal-types/Cargo.toml
+crates/ferryx-native-vt/Cargo.toml

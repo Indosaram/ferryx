@@ -52,7 +52,7 @@ use super::sys::types::{
     GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, GHOSTTY_TERMINAL_OPT_TITLE,
 };
 use super::viewport::{query_scrollbar, scroll_viewport, ScrollViewport, ScrollbarState};
-use crate::terminal::TerminalThemeColors;
+use ferryx_terminal_types::preferences::TerminalThemeColors;
 
 /// Shortest spacing between two animation redraws: one frame at 120 Hz, as kitty_graphics.h
 /// ("Animation", step 2) recommends. Playback advances at most one frame per tick anyway.
@@ -158,7 +158,7 @@ pub struct NativeTerminal {
 // All access across threads is serialized by Mutex or ownership transfer. No thread-local C state is used.
 unsafe impl Send for NativeTerminal {}
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Test-only libghostty instance counter: terminals created on this thread.
     static CREATED_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -166,8 +166,8 @@ thread_local! {
 
 /// Test-only: how many libghostty terminals were created on the calling thread so far. A
 /// current-thread test reads it before and after a scenario to count the engines it built.
-#[cfg(test)]
-pub(crate) fn instances_created_on_this_thread() -> usize {
+#[cfg(any(test, feature = "test-support"))]
+pub fn instances_created_on_this_thread() -> usize {
     CREATED_ON_THREAD.with(std::cell::Cell::get)
 }
 
@@ -182,7 +182,7 @@ impl Drop for NativeTerminal {
 }
 
 impl NativeTerminal {
-    pub(crate) fn shared_grid_snapshot(
+    pub fn shared_grid_snapshot(
         &self,
     ) -> Result<super::render_pass::SharedRenderSnapshot, NativeTerminalError> {
         let mut handles = self.render_handles.lock();
@@ -192,7 +192,7 @@ impl NativeTerminal {
     /// Creates a new native virtual terminal with the specified cell dimensions.
     pub fn new(cols: u16, rows: u16) -> Result<Self, NativeTerminalError> {
         let (handle, context) = create_native_terminal(cols, rows)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         CREATED_ON_THREAD.with(|created| created.set(created.get() + 1));
         let gesture = match create_selection_gesture() {
             Ok(g) => g,
@@ -306,7 +306,7 @@ impl NativeTerminal {
     /// writes are suppressed (history replay, Lagged recovery).
     pub fn report_color_scheme_change(
         &self,
-        appearance: crate::terminal::TerminalAppearance,
+        appearance: ferryx_terminal_types::preferences::TerminalAppearance,
     ) -> Result<bool, NativeTerminalError> {
         if !super::queries::query_dec_mode_enabled(
             self.handle,
@@ -318,7 +318,7 @@ impl NativeTerminal {
         Ok(super::bell::queue_pty_write(&self.context, report))
     }
 
-    pub(crate) fn synchronized_output_enabled(&self) -> Result<bool, NativeTerminalError> {
+    pub fn synchronized_output_enabled(&self) -> Result<bool, NativeTerminalError> {
         let mut config = GhosttyTerminalModeConfig {
             mode: GHOSTTY_MODE_SYNCHRONIZED_OUTPUT,
             value: false,
@@ -335,7 +335,7 @@ impl NativeTerminal {
         Ok(config.value)
     }
 
-    pub(crate) fn synchronized_output_deadline(&self) -> Option<tokio::time::Instant> {
+    pub fn synchronized_output_deadline(&self) -> Option<tokio::time::Instant> {
         self.synchronized_output_deadline
     }
 
@@ -375,7 +375,7 @@ impl NativeTerminal {
     /// Ticks Kitty animations for a frame about to be drawn and records when the next frame is
     /// due. Skipped while the image storage holds no image. Returns `true` when this tick armed
     /// a deadline that was not armed before, so a pump that is not waiting on one must re-read.
-    pub(crate) fn advance_animations(&self) -> Result<bool, NativeTerminalError> {
+    pub fn advance_animations(&self) -> Result<bool, NativeTerminalError> {
         let was_armed = self.animation_deadline.get().is_some();
         if !super::images::kitty_storage_in_use(self.handle.as_ptr())? {
             self.animation_deadline.set(None);
@@ -390,13 +390,13 @@ impl NativeTerminal {
     }
 
     /// When the next Kitty animation frame is due, as recorded by the last tick.
-    pub(crate) fn animation_deadline(&self) -> Option<tokio::time::Instant> {
+    pub fn animation_deadline(&self) -> Option<tokio::time::Instant> {
         self.animation_deadline.get()
     }
 
     /// Forgets a deadline that is due at `now`, so a wakeup that cannot redraw (no layout yet)
     /// does not fire again immediately. The next tick arms a fresh one.
-    pub(crate) fn clear_due_animation_deadline(&self, now: tokio::time::Instant) {
+    pub fn clear_due_animation_deadline(&self, now: tokio::time::Instant) {
         if self
             .animation_deadline
             .get()
@@ -408,11 +408,11 @@ impl NativeTerminal {
 
     /// Forgets the animation deadline of a pane that cannot show it (detached or occluded), so
     /// the first tick after it becomes visible again counts as newly armed and wakes the pump.
-    pub(crate) fn forget_animation_deadline(&self) {
+    pub fn forget_animation_deadline(&self) {
         self.animation_deadline.set(None);
     }
 
-    pub(crate) fn expire_synchronized_output(
+    pub fn expire_synchronized_output(
         &mut self,
         now: tokio::time::Instant,
     ) -> Result<bool, NativeTerminalError> {
@@ -426,7 +426,7 @@ impl NativeTerminal {
         Ok(true)
     }
 
-    pub(crate) fn finish_synchronized_output(&mut self) -> Result<(), NativeTerminalError> {
+    pub fn finish_synchronized_output(&mut self) -> Result<(), NativeTerminalError> {
         self.set_synchronized_output(false)?;
         self.synchronized_output_deadline = None;
         Ok(())
@@ -593,8 +593,8 @@ impl NativeTerminal {
         *self.image_cache.get_mut() = Default::default();
     }
 
-    #[cfg(test)]
-    pub(crate) fn holds_render_handles(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn holds_render_handles(&self) -> bool {
         self.render_handles.lock().is_some()
     }
 
@@ -1005,14 +1005,14 @@ impl TerminalEngine for NativeTerminal {
 #[cfg(test)]
 mod tests {
     use super::{clamp_animation_deadline, NativeTerminal};
-    use crate::native_terminal::color::ColorRgb;
-    use crate::native_terminal::compression::CompressionStep;
-    use crate::native_terminal::engine::TerminalEngine;
-    use crate::native_terminal::terminal::full_palette;
-    use crate::native_terminal::{
+    use crate::color::ColorRgb;
+    use crate::compression::CompressionStep;
+    use crate::engine::TerminalEngine;
+    use crate::terminal::full_palette;
+    use crate::{
         MouseAction, MouseButton, MouseEvent, MousePosition, MouseRendererSize,
     };
-    use crate::terminal::TerminalThemeColors;
+    use ferryx_terminal_types::preferences::TerminalThemeColors;
 
     /// A looping two-frame 1x1 Kitty animation (red, then green), 100 ms per frame, image id 7.
     const KITTY_TWO_FRAME_ANIMATION: &[u8] = b"\x1b_Ga=T,f=32,s=1,v=1,i=7,q=2,C=1;/wAA/w==\x1b\\\
@@ -1190,7 +1190,7 @@ mod tests {
         );
 
         terminal
-            .scroll_viewport(crate::native_terminal::ScrollViewport::Top)
+            .scroll_viewport(crate::ScrollViewport::Top)
             .expect("scroll top");
         let snapshot_top = terminal.render_snapshot().expect("snapshot top");
         assert!(
@@ -1777,7 +1777,7 @@ mod tests {
 
         // Scroll to top: line 37 is now below the viewport, so viewport selection range is None
         terminal
-            .scroll_viewport(crate::native_terminal::ScrollViewport::Top)
+            .scroll_viewport(crate::ScrollViewport::Top)
             .unwrap();
         assert_eq!(terminal.selection_range().unwrap(), None);
         // But the active selection text remains retained
@@ -1785,7 +1785,7 @@ mod tests {
 
         // Scroll back to bottom: line 37 is visible at row 10 again
         terminal
-            .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)
+            .scroll_viewport(crate::ScrollViewport::Bottom)
             .unwrap();
         assert_eq!(terminal.selection_range().unwrap(), Some((0, 10, 3, 10)));
     }
@@ -1968,7 +1968,7 @@ mod tests {
         }
 
         terminal
-            .scroll_viewport(crate::native_terminal::ScrollViewport::Top)
+            .scroll_viewport(crate::ScrollViewport::Top)
             .expect("scroll viewport to top");
 
         let row = terminal.line_text_at(0, 0).expect("read top viewport row");
@@ -2232,7 +2232,7 @@ mod tests {
             assert!(
                 matches!(
                     terminal.select_range(start, end, false),
-                    Err(crate::native_terminal::NativeTerminalError::InvalidValue(_))
+                    Err(crate::NativeTerminalError::InvalidValue(_))
                 ),
                 "{start:?}..{end:?} must be a typed error"
             );
@@ -2246,7 +2246,7 @@ mod tests {
         // equal a full capture from a fresh render state.
         fn assert_matches_full_capture(
             terminal: &NativeTerminal,
-            snap: &crate::native_terminal::snapshot::RenderSnapshot,
+            snap: &crate::snapshot::RenderSnapshot,
         ) {
             let full = super::capture_render_snapshot(terminal.handle.as_ptr(), &mut None)
                 .expect("full capture");
@@ -2258,7 +2258,7 @@ mod tests {
         fn cached_row(
             terminal: &NativeTerminal,
             row: usize,
-        ) -> std::sync::Arc<Vec<crate::native_terminal::snapshot::CellSnapshot>> {
+        ) -> std::sync::Arc<Vec<crate::snapshot::CellSnapshot>> {
             let guard = terminal.render_handles.lock();
             std::sync::Arc::clone(&guard.as_ref().expect("cached handles").grid[row])
         }
@@ -2315,13 +2315,13 @@ mod tests {
         }
         assert_matches_full_capture(&terminal, &terminal.render_snapshot().unwrap());
         terminal
-            .scroll_viewport(crate::native_terminal::ScrollViewport::Top)
+            .scroll_viewport(crate::ScrollViewport::Top)
             .unwrap();
         let snap_top = terminal.render_snapshot().unwrap();
         assert_eq!(snap_top.row_text(0).trim_end(), "hello world");
         assert_matches_full_capture(&terminal, &snap_top);
         terminal
-            .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)
+            .scroll_viewport(crate::ScrollViewport::Bottom)
             .unwrap();
         let snap_bottom = terminal.render_snapshot().unwrap();
         assert_eq!(snap_bottom.row_text(5).trim_end(), "scroll 11");

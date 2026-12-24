@@ -23,7 +23,7 @@ use super::sys::types::{
     GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
 };
 
-pub(crate) struct SharedRenderSnapshot {
+pub struct SharedRenderSnapshot {
     pub cols: u16,
     pub rows: u16,
     pub cursor: CursorSnapshot,

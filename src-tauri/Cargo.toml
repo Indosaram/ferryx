@@ -149,6 +149,7 @@ ferryx-hub = { path = "../crates/ferryx-hub" }
 ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
 ferryx-agent-control-proto = { path = "../crates/ferryx-agent-control-proto" }
 ferryx-agent-detect = { path = "../crates/ferryx-agent-detect" }
+ferryx-native-vt = { path = "../crates/ferryx-native-vt" }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types" }
 ferryx-calendar = { path = "../crates/ferryx-calendar" }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
@@ -431,6 +432,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 
 [dev-dependencies]
 # Test-only hooks of the split terminal crates.
+ferryx-native-vt = { path = "../crates/ferryx-native-vt", features = ["test-support"] }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types", features = ["test-support"] }
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
@@ -527,6 +529,9 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-agent-detect]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-native-vt]
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-terminal-types]

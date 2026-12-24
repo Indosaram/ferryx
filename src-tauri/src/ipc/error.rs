@@ -2,28 +2,6 @@ use serde_json::json;
 
 pub use ferryx_foundation::ipc_error::*;
 
-#[cfg(feature = "native-terminal")]
-impl From<crate::native_terminal::NativeTerminalError> for IpcError {
-    fn from(error: crate::native_terminal::NativeTerminalError) -> Self {
-        let message = error.to_string();
-        let code = match error {
-            // A pane whose surface was released races its own in-flight geometry updates during a
-            // tab switch. The frontend recognises this code and drops the update silently.
-            crate::native_terminal::NativeTerminalError::SessionDetached(_) => {
-                IpcErrorCode::SessionNotFound
-            }
-            crate::native_terminal::NativeTerminalError::GpuAdapterUnavailable(_)
-            | crate::native_terminal::NativeTerminalError::GpuDeviceUnavailable(_)
-            | crate::native_terminal::NativeTerminalError::GpuSurfaceUnsupported(_) => {
-                return Self::new(IpcErrorCode::NativeRendererUnavailable, message)
-                    .with_details(json!({ "source": "wgpu", "kind": "renderer_unavailable" }));
-            }
-            _ => IpcErrorCode::InternalError,
-        };
-        Self::new(code, message)
-    }
-}
-
 impl From<crate::browser::BrowserError> for IpcError {
     fn from(error: crate::browser::BrowserError) -> Self {
         let message = error.to_string();

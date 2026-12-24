@@ -376,7 +376,7 @@ fn tile_geometry(
 #[cfg(test)]
 mod tests {
     use super::{decode_cell, DIACRITICS, PLACEHOLDER};
-    use crate::native_terminal::snapshot::{CellSnapshot, CellText};
+    use crate::snapshot::{CellSnapshot, CellText};
 
     fn diacritic_char(index: usize) -> char {
         char::from_u32(DIACRITICS[index]).expect("valid diacritic scalar")

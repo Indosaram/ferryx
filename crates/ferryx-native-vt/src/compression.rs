@@ -204,7 +204,7 @@ impl CompressionScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::NativeTerminal;
+    use crate::NativeTerminal;
 
     #[test]
     fn compression_scheduler_never_wakes_before_any_activity() {
