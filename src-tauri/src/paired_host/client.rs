@@ -2941,9 +2941,22 @@ impl MachineClient {
     ) -> Result<super::secure_http::PairedSocket> {
         let open = || async {
             // Mint a single-use socket ticket if the endpoint supports it (relay requires one).
-            let (ticket, home) = self
+            let minted = self
                 .socket_ticket(host_id, base, lease, ticket_target)
-                .await?;
+                .await;
+            let (ticket, home) = match minted {
+                Ok(minted) => minted,
+                Err(error) => {
+                    // A home is still dialed here only when its own answer was unusable.
+                    let home = is_relay_transport(base)
+                        .then(|| super::home_route::dial_origin(Some(host_id), host_id).home)
+                        .flatten();
+                    return (Err(error), home);
+                }
+            };
+            let attempt = home
+                .clone()
+                .map(|home| super::home_route::HomeAttempt::start(host_id, home, None));
             let socket = self
                 .dial_socket(
                     base,
@@ -2955,12 +2968,18 @@ impl MachineClient {
                     max_frame,
                 )
                 .await;
-            Ok::<_, ClientError>((socket, home))
+            let failed = socket
+                .as_ref()
+                .is_err_and(|error| super::home_route::home_failed(&error.code));
+            if let Some(attempt) = attempt.filter(|_| !failed) {
+                attempt.served();
+            }
+            (socket, home)
         };
-        match Box::pin(open()).await? {
+        match Box::pin(open()).await {
             (Err(error), Some(home)) if super::home_route::home_failed(&error.code) => {
                 super::home_route::pause(host_id, &home);
-                Box::pin(open()).await?.0
+                Box::pin(open()).await.0
             }
             (socket, _) => socket,
         }
@@ -3016,10 +3035,14 @@ impl MachineClient {
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(max_frame))
             .max_frame_size(Some(max_frame));
+        let budget = match home {
+            Some(_) => super::home_route::HOME_DIAL_BUDGET,
+            None => Duration::from_secs(30),
+        };
         let socket = tokio::select! { biased;
             _ = cancelled.changed() => return Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result = tokio::time::timeout(
-                Duration::from_secs(30),
+                budget,
                 super::secure_http::connect_net_websocket(request, config),
             ) => result
                 .map_err(|_| ClientError::local("TIMEOUT"))?
@@ -3057,7 +3080,14 @@ impl MachineClient {
                 super::secure_http::CLIENT_BUILD,
             );
         }
-        let sent = if is_relay {
+        let unavailable = |error: reqwest::Error| {
+            ClientError::local(if error.is_timeout() {
+                "TIMEOUT"
+            } else {
+                "HOST_UNAVAILABLE"
+            })
+        };
+        let (response, home) = if is_relay {
             let request = request
                 .build()
                 .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
@@ -3066,16 +3096,13 @@ impl MachineClient {
                 &self.http, host_id, request, true,
             ))
             .await
+            .map_err(|error| match error {
+                super::home_route::SendError::Http(error) => unavailable(error),
+                super::home_route::SendError::HomeTimeout => ClientError::local("TIMEOUT"),
+            })?
         } else {
-            request.send().await.map(|response| (response, None))
+            (request.send().await.map_err(unavailable)?, None)
         };
-        let (response, home) = sent.map_err(|error| {
-            ClientError::local(if error.is_timeout() {
-                "TIMEOUT"
-            } else {
-                "HOST_UNAVAILABLE"
-            })
-        })?;
         let status = response.status();
         if status.is_success() {
             let mut bytes = Vec::new();
@@ -3345,13 +3372,12 @@ impl MachineClient {
         tokio::select! { biased;
             _=cancellation.changed()=>Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result=tokio::time::timeout(budget,async {
-                let sent=if is_relay {
+                let mut response=if is_relay {
                     let request=request.build().map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                    Box::pin(super::home_route::execute(&self.http, &host.host_id, request, route.idempotent)).await.map(|(response, _)| response)
+                    Box::pin(super::home_route::execute(&self.http, &host.host_id, request, route.idempotent)).await.map_err(ClientError::from)?.0
                 } else {
-                    request.send().await
+                    request.send().await.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?
                 };
-                let mut response=sent.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?;
                 let status=response.status();
                 if status.is_redirection() { return Err(ClientError::local("PAIRED_HOST_REDIRECT_REJECTED")); }
                 let limit=if directory {m::DIRECTORY_JSON_MAX_BYTES} else {route.response_limit};

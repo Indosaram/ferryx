@@ -10,7 +10,7 @@
 use super::{
     attach::RelayAttachedStream,
     client::ClientError,
-    home_route::{self, DialOrigin, DialedVia},
+    home_route::{self, DialOrigin, DialedVia, HomeAttempt},
     inventory::{HostAttach, PublishedOrigin},
     path_select::{AttachPath, CandidatePath},
     relay_mux::{self, MuxKey, OpenChannelOutcome},
@@ -23,7 +23,10 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -788,10 +791,12 @@ fn describe_candidate_failures(sink: &Mutex<Vec<(AttachPath, String)>>) -> Strin
 
 /// Opens the relay leg of an attach at the host's home node, and once more at the canonical relay
 /// when the home did not serve the machine. Neither attempt carries a byte of the request yet, so
-/// the second one repeats nothing. Answers the home the leg ends at.
+/// the second one repeats nothing. `overtaken` is set when another path wins the attach race.
+/// Answers the home the leg ends at.
 async fn over_relay<T, Fut>(
     host_id: Option<&str>,
     relay_origin: &str,
+    overtaken: Option<Arc<AtomicBool>>,
     open: impl Fn(DialOrigin) -> Fut,
 ) -> Result<(T, Option<HomeRelay>), ClientError>
 where
@@ -801,15 +806,21 @@ where
     let (Some(host_id), Some(home)) = (host_id, dial.home.clone()) else {
         return open(dial).await.map(|leg| (leg, None));
     };
+    let attempt = HomeAttempt::start(host_id, home.clone(), overtaken);
     let error = match tokio::time::timeout(home_route::HOME_DIAL_BUDGET, open(dial)).await {
-        Ok(Ok(leg)) => return Ok((leg, Some(home))),
+        Ok(Ok(leg)) => {
+            attempt.served();
+            return Ok((leg, Some(home)));
+        }
         Ok(Err(error)) => error,
         Err(_) => ClientError::local("TIMEOUT"),
     };
     if !home_route::home_failed(&error.code) {
+        attempt.served();
         return Err(error);
     }
-    home_route::pause(host_id, &home);
+    // Dropping an attempt that was not served pauses the home.
+    drop(attempt);
     open(DialOrigin::canonical(relay_origin))
         .await
         .map(|leg| (leg, None))
@@ -871,7 +882,7 @@ async fn establish_stream_with_path(
                 return Err(ClientError::local("HOST_UNAVAILABLE"));
             }
             let dir = &dir;
-            let leg = over_relay(host_id, &relay_origin, |dial| async move {
+            let leg = over_relay(host_id, &relay_origin, None, |dial| async move {
                 let session_id =
                     allocate_e2e_session(http, &dial, host_id, allocation_bearer, machine_id, kind)
                         .await?;
@@ -921,6 +932,7 @@ async fn establish_stream_with_path(
         let relay_origin_arc = Arc::new(relay_origin.clone());
         let host_id_arc = Arc::new(host_id.map(str::to_owned));
         let relay_error_bg = Arc::clone(&relay_error);
+        let direct_attached = Arc::new(AtomicBool::new(false));
 
         let selected = super::path_select::select_and_reuse_channel(
             &candidates,
@@ -935,6 +947,7 @@ async fn establish_stream_with_path(
                 let relay_origin = Arc::clone(&relay_origin_arc);
                 let host_id = Arc::clone(&host_id_arc);
                 let relay_error = Arc::clone(&relay_error_bg);
+                let direct_attached = Arc::clone(&direct_attached);
                 let failures = Arc::clone(&candidate_failures_bg);
                 let path = candidate.path;
                 async move {
@@ -954,7 +967,8 @@ async fn establish_stream_with_path(
                         let (http, bearer, machine_id) = (&http, &bearer, &machine_id);
                         let (identity, pub_key, epoch) = (&identity, &pub_key, &epoch);
                         let failures = failures.as_ref();
-                        let leg = over_relay(host_id, &relay_origin, |dial| async move {
+                        let overtaken = Some(direct_attached);
+                        let leg = over_relay(host_id, &relay_origin, overtaken, |dial| async move {
                             let session_id = allocate_e2e_session(
                                 http, &dial, host_id, bearer, machine_id, kind,
                             )
@@ -1010,6 +1024,7 @@ async fn establish_stream_with_path(
                     )
                     .await
                     .map_err(|cause| record_candidate_failure(failures.as_ref(), path, cause))?;
+                    direct_attached.store(true, Ordering::SeqCst);
                     Ok(((attached, None), start.elapsed()))
                 }
             },
@@ -2661,5 +2676,34 @@ mod tests {
         let mapped = websocket_upgrade_error(tungstenite::Error::Http(Box::new(response)));
         assert_eq!(mapped.code, "CAPACITY_EXCEEDED");
         assert!(mapped.machine_error.is_some());
+    }
+
+    /// A caller that gives up during the home attempt pauses the home, a direct path that wins the
+    /// race does not.
+    #[tokio::test]
+    async fn an_unfinished_home_attempt_pauses_the_home_unless_another_path_won() {
+        let directory = tempfile::tempdir().unwrap();
+        for (machine, won) in [("given-up", false), ("overtaken", true)] {
+            let relay = "https://unfinished-attempt.example";
+            let host_id = format!("{relay}/host/{machine}");
+            let home = HomeRelay {
+                home_origin: "https://node-1.unfinished-attempt.example".into(),
+                route_epoch: 1,
+            };
+            home_route::open(directory.path(), &host_id);
+            home_route::learn(&host_id, Some(home.clone())).await;
+            let overtaken = Arc::new(AtomicBool::new(false));
+            let mut leg = Box::pin(over_relay(
+                Some(&host_id),
+                relay,
+                Some(Arc::clone(&overtaken)),
+                |_| std::future::pending::<Result<(), ClientError>>(),
+            ));
+            assert!(futures_util::poll!(&mut leg).is_pending());
+            overtaken.store(won, Ordering::SeqCst);
+            drop(leg);
+            let dialed = home_route::dial_origin(Some(&host_id), relay).home;
+            assert_eq!(dialed, won.then_some(home), "{machine}");
+        }
     }
 }

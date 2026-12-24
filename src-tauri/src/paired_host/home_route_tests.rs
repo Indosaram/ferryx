@@ -819,3 +819,265 @@ fn only_a_relay_session_ends_with_its_route() {
     assert!(via(AttachPath::SshForward).is_current(host));
     assert!(DialedVia::from(AttachPath::Relay).is_current(host));
 }
+
+/// A home that takes connections in the listener's backlog and answers none.
+async fn silent_node(route_epoch: u64) -> (TcpListener, HomeRelay) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home_origin = format!("http://{}", listener.local_addr().unwrap());
+    let home = HomeRelay {
+        home_origin,
+        route_epoch,
+    };
+    (listener, home)
+}
+
+#[tokio::test]
+async fn a_home_that_does_not_serve_the_machine_is_left_for_the_canonical_relay() {
+    for (status, code) in [
+        (200, "UNUSABLE_ANSWER"),
+        (401, "NODE_UNAUTHORIZED"),
+        (401, "UNAUTHORIZED"),
+        (403, "FORBIDDEN"),
+        (404, "MACHINE_NOT_FOUND"),
+        (429, "RATE_LIMITED"),
+        (500, "INTERNAL_ERROR"),
+        (502, "BAD_GATEWAY"),
+        (503, "ACCOUNT_UNAVAILABLE"),
+        (504, "GATEWAY_TIMEOUT"),
+    ] {
+        let machine = Machine::start().await;
+        let canonical = Relay::start(&machine).await;
+        let home = Relay::start(&machine).await;
+        let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+        desktop.learn(Some(home.home(4))).await;
+        canonical.answer(Answer::Serve(Some(home.home(4))));
+        home.answer(Answer::Refuse(
+            StatusCode::from_u16(status).unwrap(),
+            json!({"code": code, "message": "fixture"}),
+        ));
+        desktop
+            .request("POST")
+            .await
+            .unwrap_or_else(|error| panic!("{status} {code}: {}", error.code));
+        desktop.request("GET").await.unwrap();
+        assert_eq!(home.take_seen(), [ATTACH], "{status} {code}");
+        assert_eq!(canonical.take_seen(), [ATTACH], "{status} {code}");
+        assert_eq!(machine.mutations(), 1, "{status} {code}");
+    }
+}
+
+#[tokio::test]
+async fn a_verdict_about_the_machine_or_its_account_is_final() {
+    for (status, code, expected) in [
+        (402, "REMOTE_SUSPENDED", "REMOTE_SUSPENDED"),
+        (426, "E2E_REQUIRED", "REPAIR_REQUIRED"),
+    ] {
+        let machine = Machine::start().await;
+        let canonical = Relay::start(&machine).await;
+        let home = Relay::start(&machine).await;
+        let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+        desktop.learn(Some(home.home(4))).await;
+        home.answer(Answer::Refuse(
+            StatusCode::from_u16(status).unwrap(),
+            json!({"code": code, "message": "fixture"}),
+        ));
+        let error = desktop.request("GET").await.unwrap_err();
+        assert_eq!(error.code, expected);
+        assert!(canonical.take_seen().is_empty(), "{code}");
+        assert_eq!(dialed_home(&desktop.host.host_id), Some(home.home(4)));
+    }
+}
+
+#[tokio::test]
+async fn a_silent_home_leaves_an_encrypted_request_time_for_the_canonical_relay() {
+    let machine = Machine::start().await;
+    let canonical = Relay::start(&machine).await;
+    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    let (_silent, home) = silent_node(4).await;
+    desktop.learn(Some(home.clone())).await;
+    canonical.answer(Answer::Serve(Some(home)));
+    desktop.request("POST").await.unwrap();
+    assert_eq!(machine.mutations(), 1);
+    assert_eq!(canonical.take_seen(), [ATTACH]);
+    assert_eq!(dialed_home(&desktop.host.host_id), None);
+}
+
+#[tokio::test]
+async fn a_silent_home_delays_only_what_may_be_sent_again() {
+    let machine = Machine::start().await;
+    let canonical = Relay::start(&machine).await;
+    let desktop = Desktop::paired(&canonical, None).await;
+    let host_id = &desktop.host.host_id;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = || {
+        let url = format!("{host_id}/api/v1/mutate");
+        http.post(url).body("{}").build().unwrap()
+    };
+
+    let (_silent, home) = silent_node(4).await;
+    desktop.learn(Some(home)).await;
+    let (response, served_by) = execute(&http, host_id, request(), true).await.unwrap();
+    assert_eq!((response.status(), served_by), (StatusCode::OK, None));
+    assert_eq!(dialed_home(host_id), None);
+    assert_eq!(canonical.take_seen(), ["POST /host/a/api/v1/mutate"]);
+
+    // The clock runs on by itself once the request has arrived and nothing but the limit is left.
+    let (silent, home) = silent_node(5).await;
+    desktop.learn(Some(home)).await;
+    let arrive = async {
+        let (mut stream, _) = silent.accept().await.unwrap();
+        assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+        tokio::time::pause();
+        stream
+    };
+    let (sent, _stream) = tokio::join!(execute(&http, host_id, request(), false), arrive);
+    let error = ClientError::from(sent.unwrap_err());
+    assert_eq!(
+        (error.code.as_str(), error.ambiguous),
+        ("TIMEOUT", true),
+        "the request may have been carried out"
+    );
+    assert!(canonical.take_seen().is_empty());
+    assert_eq!(dialed_home(host_id), None);
+}
+
+#[tokio::test]
+async fn a_caller_that_gives_up_on_a_silent_home_still_pauses_it() {
+    let machine = Machine::start().await;
+    let canonical = Relay::start(&machine).await;
+    let desktop = Desktop::paired(&canonical, None).await;
+    let host_id = &desktop.host.host_id;
+    let (silent, home) = silent_node(4).await;
+    desktop.learn(Some(home)).await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = http.get(host_id).build().unwrap();
+    tokio::select! {
+        _ = execute(&http, host_id, request, true) => panic!("the home answers nothing"),
+        accepted = silent.accept() => drop(accepted.unwrap()),
+    }
+    assert_eq!(dialed_home(host_id), None);
+}
+
+#[tokio::test]
+async fn a_direct_offer_goes_through_the_home_and_is_not_repeated() {
+    use crate::paired_host::direct_connect::{post_offer, DirectAttempt};
+    const OFFER: &str = "POST /host/a/api/v1/direct/offer";
+    let machine = Machine::start().await;
+    let canonical = Relay::start(&machine).await;
+    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let attempt = DirectAttempt {
+        host_id: desktop.host.host_id.clone(),
+        base_url: desktop.host.host_id.clone(),
+        bearer: TOKEN.into(),
+        own_machine_id: "me".into(),
+        host_machine_id: "a".into(),
+        host_key: key.verifying_key(),
+        signing_key: key,
+    };
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let offer = json!({"fixture": true});
+    let send = || post_offer::<_, Value>(&http, &attempt, &offer);
+
+    // The fixture machine does not know the offer route, so only the way it takes is looked at.
+    let home = Relay::start(&machine).await;
+    desktop.learn(Some(home.home(4))).await;
+    assert!(send().await.is_err());
+    assert_eq!(home.take_seen(), [OFFER]);
+    assert!(canonical.take_seen().is_empty());
+
+    home.answer(offline());
+    assert!(send().await.is_err());
+    assert_eq!(home.take_seen(), [OFFER]);
+    assert_eq!(canonical.take_seen(), [OFFER]);
+
+    let (vanishing, gone) = silent_node(5).await;
+    desktop.learn(Some(gone)).await;
+    let vanish = async {
+        let (mut stream, _) = vanishing.accept().await.unwrap();
+        assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
+    };
+    let (sent, ()) = tokio::join!(send(), vanish);
+    assert!(sent.is_err());
+    assert!(canonical.take_seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_node_cannot_pin_a_route() {
+    let machine = Machine::start().await;
+    let canonical = Relay::start(&machine).await;
+    let home = Relay::start(&machine).await;
+    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    desktop.learn(Some(home.home(4))).await;
+    let (_stopped, pinned) = stopped_node((1 << 53) - 1);
+    home.answer(moved(&pinned.home_origin, Some(pinned.route_epoch)));
+    canonical.answer(Answer::Refuse(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"code": "RELAY_BUSY", "message": "busy"}),
+    ));
+    desktop.request("GET").await.unwrap_err();
+    assert_eq!(desktop.saved_route(), Some(pinned));
+
+    // The origin of the route is remembered across a restart.
+    restart(
+        &desktop.directory.path().join("remote"),
+        &desktop.host.host_id,
+    );
+    desktop.learn(Some(home.home(5))).await;
+    assert_eq!(desktop.saved_route(), Some(home.home(5)));
+}
+
+#[tokio::test]
+async fn a_newer_route_of_another_process_is_kept_until_the_canonical_relay_clears_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = "https://route-writers.example/host/a";
+    let other_host = "https://route-writers.example/host/b";
+    let home = |route_epoch| HomeRelay {
+        home_origin: format!("https://node-{route_epoch}.route-writers.example"),
+        route_epoch,
+    };
+    let file = directory.path().join(FILE_NAME);
+    let on_disk = |host: &str| {
+        let mut disk = load(&file).unwrap();
+        disk.routes.remove(host).map(|route| route.home)
+    };
+    for host in [host, other_host] {
+        open(directory.path(), host);
+        learn(host, Some(home(5))).await;
+    }
+    let mut disk = load(&file).unwrap();
+    let newer = Route {
+        home: home(8),
+        from_node: false,
+    };
+    disk.routes.insert(host.to_owned(), newer);
+    std::fs::write(&file, serde_json::to_vec(&disk).unwrap()).unwrap();
+
+    learn(host, Some(home(6))).await;
+    assert_eq!(on_disk(host), Some(home(8)));
+    assert_eq!(dialed_home(host), Some(home(8)));
+    assert_eq!(on_disk(other_host), Some(home(5)));
+
+    learn(host, None).await;
+    assert_eq!(on_disk(host), None);
+    assert_eq!(dialed_home(host), None);
+    assert_eq!(on_disk(other_host), Some(home(5)));
+}
+
+#[tokio::test]
+async fn a_routes_file_that_cannot_be_read_is_not_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = "https://route-unreadable.example/host/a";
+    let file = directory.path().join(FILE_NAME);
+    std::fs::create_dir(&file).unwrap();
+    open(directory.path(), host);
+    let home = HomeRelay {
+        home_origin: "https://node-1.route-unreadable.example".into(),
+        route_epoch: 1,
+    };
+    learn(host, Some(home.clone())).await;
+    assert_eq!(dialed_home(host), Some(home), "it still serves this process");
+    assert!(load(&file).is_err());
+    assert!(save(&file, host).is_err());
+    assert!(file.is_dir());
+}
