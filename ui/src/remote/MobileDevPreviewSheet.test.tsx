@@ -140,7 +140,7 @@ describe("MobileDevPreviewSheet in the native companion", () => {
     fireEvent.click(screen.getByRole("button", { name: "Start preview" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveAttribute("data-code", "MACHINE_KEY_CHANGED");
-    expect(alert).toHaveTextContent("Re-pair it");
+    expect(alert).toHaveTextContent("Add it again");
   });
 
   it("supplies a fresh ticket only for the running site", async () => {
