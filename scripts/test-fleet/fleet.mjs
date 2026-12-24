@@ -1,38 +1,163 @@
 #!/usr/bin/env bun
-// Runs the whole src-tauri library suite on GitHub-hosted runners and our own build hosts at
-// once and gives one verdict. Each environment compiles once (the shared sccache serves the
-// dependencies) and executes only its shards; a shard whose machine was lost is run again.
-//   bun scripts/test-fleet/fleet.mjs [--ref REV] [--os linux|darwin|windows] [--shards 24]
-//       [--gha 6] [--hosts 1] [--host-shards 8] [--workflow-ref main]
-// --gha: hosted runners; --hosts: builds started through build-remote.sh, which picks and claims
-// each host; --host-shards: shards per host. REV has to be pushed. Exit 0 only on a full PASS.
-// A host job compiles ferryx_lib, so it only takes a host with 16 GB of free RAM.
+// Runs the whole merge gate for a pushed revision on GitHub-hosted runners, our own build hosts and
+// disposable sandboxes at once, and gives one verdict.
+//   bun scripts/test-fleet/fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...]
+//       [--gha 4] [--hosts 1] [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0]
+//       [--shards 24] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+//   bun scripts/test-fleet/fleet.mjs verdict RUN_DIR      the verdict of a finished run, again
+// Every job lives in one table (jobs.json in the run directory). A machine claims jobs when it is
+// free: GitHub takes the gate commands and compiles the test bundle once, sandboxes and further
+// runners take its shards as they become ready, and a host runs a few gate commands in one checkout.
+// --gha: shard runners at once, 0 keeps GitHub out altogether; --hosts: builds started through
+// build-remote.sh, which picks and claims each host. A host job can compile ferryx_lib, so it only
+// takes a host with 16 GB of free RAM. --os darwin|windows runs the library suite only; --hosts
+// (maho-win) and --xeno (a Xeno CI Mac through the box CLI) are used there only when asked for.
+// Exit 0 only on a full PASS. Keys for R2 and the sandbox providers come from the environment or
+// ~/.config/sccache/s3.env and ~/.config/compute-secrets.env.
 // FERRYX_BUILD_ONLY_HOST=<roster name> pins the host job to one host, for tests.
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
+import { manifest, NAME_PREFIX, PREFIX, PROVIDERS, r2, runFleet, stage } from "./sandbox.mjs";
 import { merge } from "./shard.mjs";
 
 const REPO = process.env.FERRYX_FARM_REPO ?? "Indosaram/ferryx";
-const RUNNER = { linux: "ubuntu-latest", darwin: "macos-15", windows: "windows-latest" };
+// Sandboxes run the bundle on Ubuntu 24.04, so it is built there and not on the floating label.
+const RUNNER = { linux: "ubuntu-24.04", darwin: "macos-15", windows: "windows-latest" };
 // What the picker must see free on a host before it compiles ferryx_lib there.
 const HOST_RAM_FLOOR_GB = "16";
+// What a runner needs before fixtures commit through git and create repositories outside the checkout.
+const FIXTURES = 'export FERRYX_NO_PREFLIGHT=1 TMPDIR="$RUNNER_TEMP/fleet-tmp" GIT_CEILING_DIRECTORIES="$RUNNER_TEMP/fleet-tmp"; mkdir -p "$TMPDIR"; git config --global user.name ferryx-ci; git config --global user.email ferryx-ci@users.noreply.github.com; git config --global init.defaultBranch main; ';
+
+// The gate, as codemagic.yaml and build-test.yml run it.
+const GATE = {
+  clippy: "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-features",
+  check: "cargo check --locked --manifest-path src-tauri/Cargo.toml --features server",
+  fmt: 'bad=0; for m in src-tauri/Cargo.toml crates/*/Cargo.toml; do cargo fmt --manifest-path "$m" --all -- --check || bad=1; done; [ $bad = 0 ]',
+  ui: "bun run --cwd ui build && bun run --cwd ui typecheck:test && bun run --cwd ui test",
+  policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs",
+};
+// Crates the gate tests besides the ones split out of src-tauri.
+const CRATES = ["crates/ferryx-hub/Cargo.toml", "crates/ferryx-rd/Cargo.toml", "crates/ferryx-core/Cargo.toml"];
+const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "cargo test --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract" };
+
+function crateCommand(manifest) {
+  const lock = manifest.replace(/Cargo\.toml$/, "Cargo.lock");
+  const test = `cargo test $([ -f ${lock} ] && echo --locked) --manifest-path ${manifest} --no-fail-fast -- --test-threads=1`;
+  return CRATE_ALSO[manifest] ? `${test} && ${CRATE_ALSO[manifest]}` : test;
+}
+
+// The lines of crates/split-crates.txt, read as scripts/lib/split-crates.sh reads them.
+export const splitCrates = text => text.split(/\r?\n/).map(l => l.replace(/#.*/, "").trim()).filter(Boolean);
+
+export function jobList({ os, shards, crates, gha }) {
+  const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
+  const linux = os !== "linux" ? [] : [
+    command("clippy", GATE.clippy), command("check", GATE.check),
+    ...[...new Set([...crates, ...CRATES])].map(m => command(m.split("/").at(-2), crateCommand(m), "crates")),
+    command("fmt", GATE.fmt), command("ui", GATE.ui), command("policy", GATE.policy),
+  ];
+  // Only a GitHub build can be run elsewhere: its binaries embed the runner's checkout path.
+  const build = gha ? [{ id: "lib-build", group: "lib", kind: "build" }] : [];
+  const lib = Array.from({ length: shards }, (_, index) => ({ id: `lib-${index}`, group: "lib", kind: "shard", index }));
+  return [...linux, ...build, ...lib].map(j => ({ ...j, state: "pending", attempts: 0, reports: 0 }));
+}
+
+export function select(jobs, only) {
+  if (!only) return jobs;
+  const names = only.split(",");
+  const unknown = names.filter(n => !jobs.some(j => j.id === n || j.group === n));
+  if (unknown.length) throw new Error(`unknown job ${unknown.join(",")}; known: ${[...new Set(jobs.flatMap(j => j.kind === "shard" ? [j.group] : [j.id, j.group]))].join(",")}`);
+  const picked = jobs.filter(j => names.includes(j.id) || names.includes(j.group));
+  // The suite is only a verdict as a whole.
+  const lib = picked.some(j => j.group === "lib");
+  return jobs.filter(j => picked.includes(j) || (lib && j.group === "lib"));
+}
+
+// What a free machine takes. live: every lane that can still run something.
+export function claim(lane, jobs, live, { batch = 2, hostJobs = 3 } = {}) {
+  const pending = kind => jobs.filter(j => j.state === "pending" && j.kind === kind);
+  const build = jobs.find(j => j.kind === "build");
+  const bundle = build?.state === "done" && build.ok;
+  if (lane.cls === "gha") return [...pending("build"), ...pending("cmd")].slice(0, 1);
+  if (lane.cls === "gha-shard" || lane.cls === "sandbox") return bundle ? pending("shard").slice(0, batch) : [];
+  // A machine that was asked for takes its share of the suite at once and compiles it itself.
+  if (lane.share) return lane.claimed ? [] : pending("shard").slice(-lane.share);
+  const commands = pending("cmd").slice(0, hostJobs);
+  if (commands.length) return commands;
+  // Compiling the suite again pays only when no prebuilt route is left. A build that failed means
+  // the revision does not build, which another machine will not change.
+  const coming = build && (build.state === "running" || (build.state === "pending" && live.some(l => l.cls === "gha")));
+  const broken = build?.state === "done" && !build.ok;
+  const prebuilt = bundle && live.some(l => l.cls === "gha-shard" || l.cls === "sandbox");
+  return coming || broken || prebuilt ? [] : pending("shard");
+}
+
+// Runs the table until nothing is running and no free lane can take anything. lane.run(jobs) gives
+// one result per job it finished; a thrown error means the machine class cannot be used, so the
+// lane is dropped and its jobs go to another one. A job without a result was lost and runs once more.
+export async function dispatch(jobs, lanes, { options, record = () => {} } = {}) {
+  const idle = [...lanes], running = new Map(), dropped = [];
+  for (;;) {
+    for (const lane of [...idle]) {
+      const batch = claim(lane, jobs, [...idle, ...running.keys()], options);
+      if (!batch.length) continue;
+      lane.claimed = true;
+      for (const j of batch) Object.assign(j, { state: "running", machine: lane.name });
+      idle.splice(idle.indexOf(lane), 1);
+      running.set(lane, Promise.resolve().then(() => lane.run(batch)).then(results => ({ lane, batch, results }), error => ({ lane, batch, error })));
+    }
+    if (!running.size) return dropped;
+    const { lane, batch, results, error } = await Promise.race(running.values());
+    running.delete(lane);
+    if (error) {
+      dropped.push(`${lane.name}: ${error.message}`);
+      console.log(`fleet: ${lane.name} unavailable, its jobs go elsewhere: ${error.message}`);
+      for (const j of batch) j.state = "pending";
+    } else {
+      idle.push(lane);
+      for (const r of results) {
+        const j = jobs.find(j => j.id === r.id);
+        Object.assign(j, { state: "done", ok: r.ok, machine: r.machine, seconds: r.seconds, reports: j.reports + 1 });
+        console.log(`fleet: job ${j.id} ${r.ok ? "ok" : "FAILED"} on ${r.machine} ${r.seconds}s`);
+      }
+      for (const j of batch.filter(j => j.state === "running")) {
+        j.state = ++j.attempts < 2 ? "pending" : "lost";
+        console.log(`fleet: job ${j.id} was lost on ${lane.name}${j.state === "pending" ? ", running it again" : ""}`);
+      }
+    }
+    record(results ?? []);
+  }
+}
+
+export function verdict(jobs, { sha, shards, results, leftovers = [] }) {
+  const problems = [];
+  let lib;
+  if (jobs.some(j => j.kind === "shard")) {
+    lib = merge(results, shards);
+    problems.push(...lib.problems);
+    for (const r of results) if (r.commit !== sha) problems.push(`shard ${r.index} tested ${r.commit}, not ${sha}`);
+  }
+  // A lost bundle build does not matter once every shard has run some other way.
+  const covered = jobs.every(j => j.kind !== "shard" || results.some(r => r.index === j.index));
+  for (const j of jobs.filter(j => j.kind !== "shard")) {
+    if (j.reports > 1) problems.push(`job ${j.id} was reported twice`);
+    if (j.state !== "done") { if (!(j.kind === "build" && covered)) problems.push(`job ${j.id} did not finish (${j.state})`); }
+    else if (!j.ok) problems.push(`job ${j.id} failed on ${j.machine}`);
+  }
+  if (!jobs.length) problems.push("there was no job to run");
+  return { problems: [...problems, ...leftovers], lib };
+}
 
 export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
 
-// Hosts take the last shards, runners share the rest evenly.
-export function plan({ shards, gha, hosts, hostShards }) {
-  const left = Array.from({ length: shards }, (_, i) => i);
-  const host = [];
-  for (let h = 0; h < hosts; h++) host.push(left.splice(gha ? -hostShards : -Math.ceil(left.length / (hosts - h))));
-  if (!gha && left.length) throw new Error("no machine for the remaining shards");
-  const runners = Array.from({ length: Math.min(gha, left.length) }, (_, r) => left.filter((_, i) => i % gha === r));
-  return { host: host.filter(h => h.length), runners };
-}
+// The environment as the caller gave it: machines and tools we start never get the provider keys.
+let childEnv = process.env;
 
 async function sh(cmd, ok = true) {
-  const p = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
+  const p = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", env: childEnv });
   const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   const code = await p.exited;
   if (ok && code) throw new Error(`${cmd.slice(0, 4).join(" ")} exited ${code}: ${err.trim()}`);
@@ -40,31 +165,85 @@ async function sh(cmd, ok = true) {
 }
 
 function readResults(dir) {
+  if (!existsSync(dir)) return [];
   return readdirSync(dir, { recursive: true }).filter(f => /shard-\d+\.json$/.test(f)).map(f => JSON.parse(readFileSync(join(dir, f), "utf8")));
 }
 
-async function onGha(groups, { sha, os, shards, dir, workflowRef, tag }) {
-  const cmd = "export FERRYX_NO_PREFLIGHT=1; bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz";
-  await sh(["gh", "workflow", "run", "farm-test.yml", "-R", REPO, "--ref", workflowRef, "-f", `ref=${sha}`, "-f", `cmd=${cmd}`, "-f", `runner=${RUNNER[os]}`,
-    "-f", `tag=${tag}`, "-f", "no_preflight=true", "-f", "artifact_name=fleet-bundle", "-f", "artifact_path=fleet.tgz", "-f", `shards=${shards}`, "-f", `shard_groups=${JSON.stringify(groups.map(g => g.join(",")))}`]);
+const shardResult = s => ({ id: `lib-${s.index}`, ok: s.complete && !s.failed.length, machine: s.machine, seconds: s.seconds, shard: s });
+
+async function farmRun(ctx, fields) {
+  const tag = `${ctx.tag}-g${++ctx.seq}`;
+  const inputs = Object.entries({ ...fields, ref: ctx.sha, runner: RUNNER[ctx.os], tag }).flatMap(([k, v]) => ["-f", `${k}=${v}`]);
+  await sh(["gh", "workflow", "run", "farm-test.yml", "-R", REPO, "--ref", ctx.workflowRef, ...inputs]);
   let id = "";
-  for (let i = 0; i < 30 && !id; i++) {
+  for (let i = 0; i < 40 && !id; i++) {
     await Bun.sleep(3000);
-    id = await sh(["gh", "run", "list", "-R", REPO, "-w", "farm-test.yml", "-L", "40", "--json", "databaseId,displayTitle", "-q", `[.[]|select(.displayTitle|contains("${tag}"))][0].databaseId // ""`]);
+    id = await sh(["gh", "run", "list", "-R", REPO, "-w", "farm-test.yml", "-L", "100", "--json", "databaseId,displayTitle", "-q", `[.[]|select(.displayTitle|endswith(" ${tag}"))][0].databaseId // ""`], false);
   }
   if (!id) throw new Error(`GitHub never showed run ${tag}`);
-  console.log(`fleet: gha https://github.com/${REPO}/actions/runs/${id}`);
-  while (await sh(["gh", "run", "view", id, "-R", REPO, "--json", "status", "-q", ".status"], false) !== "completed") await Bun.sleep(60_000);
-  const out = join(dir, `gha-${id}`);
-  mkdirSync(out, { recursive: true });
-  await sh(["gh", "run", "download", id, "-R", REPO, "-p", "fleet-results-*", "-D", out], false);
-  return readResults(out);
+  ctx.runs.add(id);
+  console.log(`fleet: gha ${fields.index ? `shards ${fields.index}` : fields.job} https://github.com/${REPO}/actions/runs/${id}`);
+  while (await sh(["gh", "run", "view", id, "-R", REPO, "--json", "status", "-q", ".status"], false) !== "completed") await Bun.sleep(30_000);
+  ctx.runs.delete(id);
+  return id;
+}
+
+async function onGha([job], ctx) {
+  const cmd = job.kind === "build"
+    ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz && bun scripts/test-fleet/fleet.mjs put ${ctx.bundle} fleet.tgz`
+    : job.cmd;
+  const id = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: job.id });
+  let log = "";
+  for (let i = 0; i < 5 && !log; i++) {
+    if (i) await Bun.sleep(10_000);
+    log = await sh(["gh", "run", "view", id, "-R", REPO, "--log"], false);
+  }
+  writeFileSync(join(ctx.dir, `${job.id}-${id}.log`), log);
+  // The recipe prints this once the command itself ran; without it the runner was lost.
+  const m = log.match(/== farm-test cmd_seconds=(\d+) exit=(\d+)/);
+  if (!m) return [];
+  let ok = m[2] === "0";
+  if (ok && job.kind === "build") {
+    const built = log.match(/fleet: bundle commit=([0-9a-f]{40}) listSha=([0-9a-f]{64})/);
+    if (built) ctx.built = { key: ctx.bundle, commit: built[1], listSha: built[2] };
+    ok = !!built;
+  }
+  return [{ id: job.id, ok, machine: `gha-${RUNNER[ctx.os]}#${id}`, seconds: Number(m[1]) }];
+}
+
+async function onGhaShards(batch, ctx) {
+  const id = await farmRun(ctx, { bundle: ctx.bundle, shards: ctx.shards, index: batch.map(j => j.index).join(",") });
+  const out = join(ctx.dir, `gha-${id}`);
+  await sh(["gh", "run", "download", id, "-R", REPO, "-n", "fleet-results", "-D", out], false);
+  return readResults(out).map(s => shardResult({ ...s, machine: `${s.machine}#${id}` }));
+}
+
+async function onSandbox(provider, batch, ctx) {
+  const id = `${ctx.tag}-s${++ctx.seq}`;
+  const out = join(ctx.dir, "sandbox", id);
+  const run = runFleet({ names: [provider], store: ctx.store, staged: ctx.built, rev: ctx.sha, shards: ctx.shards, index: batch.map(j => j.index).join(","), ttl: ctx.ttl, out, signals: ctx.signals, id });
+  ctx.sandboxRuns.add(run);
+  if (await run.finally(() => ctx.sandboxRuns.delete(run)) === 130) return [];
+  const read = file => JSON.parse(readFileSync(join(out, file), "utf8"));
+  ctx.leftovers.push(...read("leaks.json").map(l => `${provider} left ${l.box ?? l.key ?? l.name} behind: ${l.error}`));
+  const [report] = read("report.json");
+  if (!report.box) throw new Error(report.error);
+  ctx.boxes.set(report.box, provider);
+  return readResults(join(out, provider)).map(shardResult);
 }
 
 // The submodule checkout the batch gate uses too.
 const SUBMODULE_LIB = readFileSync(join(import.meta.dir, "../lib/batch-setup.sh"), "utf8");
 
-export function hostScript({ sha, shards, index, slug }) {
+export function hostScript({ sha, shards, index, slug, jobs }) {
+  const payload = jobs
+    ? [...jobs.map(j => `s=$SECONDS; r=0; (
+${j.cmd}
+) || r=$?; [ $r = 0 ] || rc=1; echo "FLEET_JOB ${j.id} exit=$r seconds=$((SECONDS - s)) machine=$(uname -n)"`), "exit $rc"].join("\n")
+    : `bun scripts/test-fleet/shard.mjs build --out fleet-out
+rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fleet-out --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
+for f in fleet-results/shard-*.json; do [ -e "$f" ] || continue; echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
+exit $rc`;
   return `set -e
 ${SUBMODULE_LIB}
 c=""
@@ -116,62 +295,181 @@ if [ -z "\${FFMPEG_DIR:-}" ] && [ -f "$w/scripts/fetch-ffmpeg.mjs" ]; then
   bun scripts/fetch-ffmpeg.mjs >/dev/null
 fi
 export PATH="\${FFMPEG_DIR:-$sdk}/bin:$PATH" LD_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" DYLD_FALLBACK_LIBRARY_PATH="\${FFMPEG_DIR:-$sdk}/lib" CARGO_INCREMENTAL=0
-bun scripts/test-fleet/shard.mjs build --out fleet-out
-rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fleet-out --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
-for f in fleet-results/shard-*.json; do [ -e "$f" ] || continue; echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
-exit $rc`;
+rc=0
+${payload}`;
 }
 
-export async function onHost(index, { sha, os, shards, dir, tag }, n) {
-  const slug = `${tag}-h${n}`;
-  const script = hostScript({ sha, shards, index, slug });
+
+// A Xeno CI Mac is empty, so it first gets the canonical clone and the toolchain a build host has.
+const xenoSetup = sha => `set -e
+git clone -q https://github.com/${REPO}.git "$HOME/code/ferryx"; cd "$HOME/code/ferryx"; git checkout -q --detach ${sha}
+. scripts/farm-test/lib.sh; ensure_rustup; ensure_bun; ensure_zig 0.17.0
+`;
+
+export async function onHost(batch, ctx, slug, xeno = false) {
+  const work = batch[0].kind === "shard" ? { shards: ctx.shards, index: batch.map(j => j.index) } : { jobs: batch };
+  const script = hostScript({ sha: ctx.sha, slug, ...work });
   // Written as it runs, so a stuck host can be looked at.
-  mkdirSync(dir, { recursive: true });
-  const log = join(dir, `host-${slug}.log`);
-  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, "bash", join(import.meta.dir, "../build-remote.sh"), "--os", os, "--no-preflight", slug, "--", "bash", "-c", script], { env: hostEnv(process.env) });
-  const code = await p.exited, text = readFileSync(log, "utf8");
-  const got = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => JSON.parse(gunzipSync(Buffer.from(m[1], "base64")).toString()));
-  console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${index.length} shards, log ${log}`);
-  if (code !== 0 && got.length === 0) {
-    const errLine = text.split(/\r?\n/).findLast(l => /^fleet: |^fatal: /.test(l));
-    if (errLine) console.error(errLine);
+  mkdirSync(ctx.dir, { recursive: true });
+  const log = join(ctx.dir, `host-${slug}.log`);
+  let argv = ["bash", join(import.meta.dir, "../build-remote.sh"), "--os", ctx.os, "--no-preflight", slug, "--", "bash", "-c", script];
+  if (xeno) {
+    const empty = join(ctx.dir, "xeno");
+    mkdirSync(empty, { recursive: true });
+    argv = ["box", "exec", "--path", empty, "--project", "ferryx-fleet", "--platform", "ios", "--no-secrets", "--no-session", "--no-save", "--timeout", "120", "--", "bash", "-c", shellWord(xenoSetup(ctx.sha) + script)];
   }
+  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv) });
+  ctx.procs?.add(p);
+  const code = await p.exited, text = readFileSync(log, "utf8");
+  ctx.procs?.delete(p);
+  const got = [
+    ...[...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(JSON.parse(gunzipSync(Buffer.from(m[1], "base64")).toString()))),
+    ...[...text.matchAll(/^FLEET_JOB (\S+) exit=(\d+) seconds=(\d+) machine=(\S+)/gm)].map(m => ({ id: m[1], ok: m[2] === "0", machine: m[4], seconds: Number(m[3]) })),
+  ];
+  console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${batch.length} results, log ${log}`);
+  const why = text.split(/\r?\n/).findLast(l => /^(fleet|fatal|build-remote|box|error): /.test(l)) ?? `exit ${code}`;
+  // 3: no idle host, 4: no roster, 5: claim lost; box exits 2 or 3 when it cannot run at all.
+  if (!got.length && (xeno ? code === 2 || code === 3 : code >= 3 && code <= 5)) throw new Error(why);
+  if (!got.length && code) console.log(`fleet: ${why}`);
   return got;
 }
 
+const shellWord = s => `'${s.replaceAll("'", `'\\''`)}'`;
+
+function loadKeys() {
+  childEnv = { ...process.env };
+  for (const file of [".config/sccache/s3.env", ".config/compute-secrets.env"]) {
+    const path = join(homedir(), file);
+    if (!existsSync(path)) continue;
+    for (const m of readFileSync(path, "utf8").matchAll(/^\s*(?:export\s+)?([A-Za-z_]\w*)=(.*)$/gm)) process.env[m[1]] ??= m[2].trim().replace(/^(["'])(.*)\1$/, "$2");
+  }
+}
+
+// Deletes what the run left anywhere and names it: a box still there is a failed run.
+async function cleanup(ctx, providers) {
+  const leftovers = [];
+  for (const provider of providers) {
+    try {
+      const p = PROVIDERS[provider]();
+      const mine = (await p.list()).filter(b => ctx.boxes.get(b.id) === provider || b.name.startsWith(`${NAME_PREFIX}${ctx.tag}-`));
+      for (const b of mine) {
+        leftovers.push(`${provider} left box ${b.id} behind`);
+        await p.destroy(b.id);
+      }
+      console.log(`fleet: ${provider} lists ${mine.length} box(es) of this run`);
+    } catch (e) {
+      // A provider that never gave us a box has nothing of ours to leave behind.
+      if ([...ctx.boxes.values()].includes(provider)) leftovers.push(`cannot list ${provider}: ${e.message}`);
+      else console.log(`fleet: cannot list ${provider}: ${e.message}`);
+    }
+  }
+  if (!ctx.store) return leftovers;
+  try {
+    const keys = async () => ((await ctx.store.list({ prefix: `${PREFIX}/${ctx.tag}` })).contents ?? []).map(o => o.key);
+    for (const key of await keys()) await ctx.store.delete(key);
+    const left = await keys();
+    console.log(`fleet: R2 lists ${left.length} object(s) under ${PREFIX}/${ctx.tag}`);
+    leftovers.push(...left.map(key => `R2 object ${key} was left behind`));
+  } catch (e) {
+    leftovers.push(`cannot clean R2 under ${PREFIX}/${ctx.tag}: ${e.message}`);
+  }
+  return leftovers;
+}
+
+function report(table, dir) {
+  const v = verdict(table.jobs, { ...table, results: readResults(join(dir, "results")) });
+  for (const j of table.jobs) console.log(`fleet: ${j.id.padEnd(20)} ${j.state === "done" ? (j.ok ? "ok" : "FAILED") : j.state} ${j.machine ?? "-"} ${j.seconds ?? "-"}s`);
+  for (const p of v.problems) console.log(`fleet: ${p}`);
+  for (const d of table.dropped ?? []) console.log(`fleet: unavailable ${d}`);
+  if (v.lib) console.log(`fleet: ${v.lib.total} library tests, ${v.lib.passed} passed, ${v.lib.failed.length} failed, ${v.lib.ignored} ignored`);
+  console.log(`fleet: ${table.jobs.length} jobs, wall ${table.wallSeconds}s: ${v.problems.length ? "FAIL" : "PASS"}`);
+  return v.problems.length ? 1 : 0;
+}
+
 async function main() {
-  const o = { ref: "HEAD", os: "linux", shards: 24, gha: 6, hosts: 1, "host-shards": 8, "workflow-ref": "main" };
+  const [mode, ...args] = process.argv.slice(2);
+  if (mode === "verdict" && args.length === 1) process.exit(report(JSON.parse(readFileSync(join(args[0], "jobs.json"), "utf8")), args[0]));
+  // Used by the runners, which hold the R2 keys the shared sccache already uses.
+  if (mode === "put" && args.length === 2) {
+    await stage(r2(), ...args);
+    const { commit, listSha } = await manifest(args[1]);
+    return console.log(`fleet: bundle commit=${commit} listSha=${listSha}`);
+  }
+  if (mode === "get" && args.length === 2) {
+    const res = await fetch(r2().presign(args[0], { method: "GET", expiresIn: 3600 }));
+    if (!res.ok) throw new Error(`R2 get ${args[0]} -> ${res.status}`);
+    return Bun.write(args[1], res);
+  }
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 4, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
     if (!(k in o) || a[i + 1] === undefined) { console.error(`fleet: bad option ${a[i]}`); process.exit(2); }
     o[k] = typeof o[k] === "number" ? Number(a[i + 1]) : a[i + 1];
   }
+  if (o.hosts < 0) o.hosts = o.os === "linux" ? 1 : 0;
+  const providers = o.os !== "linux" || !o.gha || o.sandboxes === "none" ? [] : o.sandboxes.split(",");
+  const unknown = providers.filter(p => !PROVIDERS[p]);
+  if (unknown.length || !RUNNER[o.os]) { console.error(`fleet: unknown ${unknown.join(",") || o.os}`); process.exit(2); }
+  loadKeys();
   const sha = await sh(["git", "rev-parse", "--verify", `${o.ref}^{commit}`]);
   if (!(await sh(["git", "branch", "-r", "--contains", sha]))) throw new Error(`${sha} is not pushed`);
+  const crates = splitCrates(await sh(["git", "show", `${sha}:crates/split-crates.txt`]));
+  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0 }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
-  mkdirSync(dir, { recursive: true });
-  const ctx = { sha, os: o.os, shards: o.shards, dir, workflowRef: o["workflow-ref"], tag };
-  const { host, runners } = plan({ shards: o.shards, gha: o.gha, hosts: o.hosts, hostShards: o["host-shards"] });
-  console.log(`fleet: ${sha.slice(0, 9)} ${o.os}, gha ${JSON.stringify(runners)}, hosts ${JSON.stringify(host)}, results ${dir}`);
-  const lost = e => { console.log(`fleet: ${e.message}`); return []; };
-  const jobs = host.map((h, n) => onHost(h, ctx, n).catch(lost));
-  if (runners.length) jobs.push(onGha(runners, ctx).catch(lost));
-  let results = (await Promise.all(jobs)).flat();
-  const missing = Array.from({ length: o.shards }, (_, i) => i).filter(i => !results.some(r => r.index === i));
-  // Only shards that never reported move; a failed or crashed test is a result, not a lost machine.
-  // No result anywhere means the revision does not build, which another machine will not change.
-  if (missing.length && results.length) {
-    console.log(`fleet: shards ${missing.join(",")} were lost, running them again`);
-    const again = { ...ctx, tag: `${tag}-r` };
-    const n = Math.min(o.gha, missing.length);
-    results = results.concat(await (n ? onGha(Array.from({ length: n }, (_, r) => missing.filter((_, i) => i % n === r)), again) : onHost(missing, again, 0)).catch(lost));
+  mkdirSync(join(dir, "results"), { recursive: true });
+  const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, workflowRef: o["workflow-ref"], bundle: `${PREFIX}/${tag}/fleet.tgz`, seq: 0, runs: new Set(), boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
+  const needsBundle = jobs.some(j => j.kind === "build");
+  let unusable;
+  if (needsBundle && providers.length) {
+    try {
+      ctx.store = r2();
+    } catch (e) {
+      unusable = `sandboxes: ${e.message}`;
+      console.log(`fleet: ${unusable}`);
+    }
   }
-  const v = merge(results, o.shards);
-  for (const r of results.sort((x, z) => x.index - z.index)) console.log(`fleet: shard ${r.index} ${r.machine} ${r.seconds}s`);
-  for (const p of v.problems) console.log(`fleet: ${p}`);
-  console.log(`fleet: ${v.total} tests, ${v.passed} passed, ${v.failed.length} failed, ${v.ignored} ignored: ${v.problems.length ? "FAIL" : "PASS"}`);
-  process.exit(v.problems.length ? 1 : 0);
+
+  // After a signal nothing new starts; the handler ends the process once everything is deleted.
+  const lane = (cls, name, run, extra) => ({ cls, name, run: batch => (ctx.stopping ? new Promise(() => {}) : run(batch)), ...extra });
+  const host = (name, xeno) => {
+    const share = xeno || o.os !== "linux" ? o["host-shards"] : 0;
+    return lane("host", name, batch => onHost(batch, ctx, `${tag}-h${++ctx.seq}`, xeno), { share });
+  };
+  const lanes = [
+    ...Array.from({ length: o.hosts }, (_, n) => host(`host-${n}`, false)),
+    ...Array.from({ length: o.os === "darwin" ? o.xeno : 0 }, (_, n) => host(`xeno-${n}`, true)),
+    ...(ctx.store ? providers.map(p => lane("sandbox", p, batch => onSandbox(p, batch, ctx))) : []),
+    // Gate commands are not limited: there is one of each.
+    ...(o.gha ? jobs.filter(j => j.kind !== "shard").map((_, n) => lane("gha", `gha-job-${n}`, batch => onGha(batch, ctx))) : []),
+    ...Array.from({ length: needsBundle ? o.gha : 0 }, (_, n) => lane("gha-shard", `gha-shards-${n}`, batch => onGhaShards(batch, ctx))),
+  ];
+
+  const started = Date.now();
+  const table = { sha, shards: o.shards, jobs };
+  let files = 0;
+  const record = results => {
+    for (const r of results) if (r.shard) writeFileSync(join(dir, "results", `${files++}-shard-${r.shard.index}.json`), JSON.stringify(r.shard));
+    table.wallSeconds = Math.round((Date.now() - started) / 1000);
+    writeFileSync(join(dir, "jobs.json"), JSON.stringify(table, null, 2));
+  };
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(signal, () => (ctx.stopping ??= (async () => {
+      for (const p of ctx.procs) p.kill("SIGTERM");
+      ctx.signals.emit(signal, signal);
+      await Promise.allSettled(ctx.sandboxRuns);
+      for (const id of ctx.runs) await sh(["gh", "run", "cancel", id, "-R", REPO], false);
+      for (const p of await cleanup(ctx, providers)) console.log(`fleet: ${p}`);
+      process.exit(130);
+    })()));
+  }
+  console.log(`fleet: ${sha.slice(0, 9)} ${o.os}, ${jobs.length} jobs, run directory ${dir}`);
+  record([]);
+  table.dropped = await dispatch(jobs, lanes, { options: { batch: o.batch, hostJobs: o["host-jobs"] }, record });
+  if (unusable) table.dropped.push(unusable);
+  table.leftovers = [...ctx.leftovers, ...(await cleanup(ctx, providers))];
+  record([]);
+  process.exit(report(table, dir));
 }
 
 if (import.meta.main) await main();

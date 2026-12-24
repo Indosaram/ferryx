@@ -15,7 +15,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const PREFIX = "dbf-proof";
-const NAME_PREFIX = "dbf4-";
+export const NAME_PREFIX = "dbf4-";
 const E2B_TEMPLATE = "dbf4-ubuntu2404";
 const BOX_SCRIPT = join(import.meta.dir, "box.sh");
 
@@ -337,7 +337,7 @@ export const PROVIDERS = {
 // What `run` uses unasked: the providers with their own hard TTL, a free quota and room for the bundle.
 const RUN_DEFAULT = "e2b,daytona,daytona-alt,freestyle";
 
-const r2 = () => new Bun.S3Client({
+export const r2 = () => new Bun.S3Client({
   endpoint: env("SCCACHE_ENDPOINT"), bucket: env("SCCACHE_BUCKET"), region: "auto",
   accessKeyId: env("AWS_ACCESS_KEY_ID"), secretAccessKey: env("AWS_SECRET_ACCESS_KEY"),
 });
@@ -345,7 +345,7 @@ const r2 = () => new Bun.S3Client({
 const DAY_MS = 24 * 3600_000;
 export const TIMING = { pollMs: 10_000, probeMs: 45_000, everyMs: 3000, confirmMs: 120_000, lateMs: 60_000, attempts: 3 };
 
-async function stage(store, key, path, signal) {
+export async function stage(store, key, path, signal = new AbortController().signal) {
   const size = Bun.file(path).size;
   if (!size) throw new Error(`${path} is missing or empty`);
   const started = Date.now();
@@ -516,13 +516,14 @@ async function onProvider(provider, run) {
 
 // One run over every named provider. Resolves with the exit status; a signal resolves it with 130
 // once every box, created or still being created, and every object of this run is gone.
-export async function runFleet({ names, providers = PROVIDERS, store, bundle, rev, shards, index, ttl, out, signals = process, timing }) {
-  const built = await manifest(bundle);
+// staged: a bundle the caller already put in R2, {key, commit, listSha}; it stays there for the caller.
+export async function runFleet({ names, providers = PROVIDERS, store, bundle, staged, rev, shards, index, ttl, out, signals = process, timing, id = `${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}` }) {
+  const built = staged ?? (await manifest(bundle));
   if (built.commit !== rev) throw new Error(`${bundle} was built from ${built.commit ?? "an unrecorded revision"}, not ${rev}`);
   if (!built.listSha) throw new Error(`${bundle} records no test list hash`);
   const t = { ...TIMING, ...timing };
-  const id = `${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
-  const bundleKey = `${PREFIX}/${id}/fleet.tgz`;
+  const bundleKey = staged?.key ?? `${PREFIX}/${id}/fleet.tgz`;
+  const dropBundle = () => staged || run.drop(bundleKey);
   const claims = new Set(), leaks = [], abort = new AbortController();
   const run = {
     id, providers, store, bundleKey, ttl, out, t, leaks,
@@ -560,7 +561,7 @@ export async function runFleet({ names, providers = PROVIDERS, store, bundle, re
     abort.abort();
     interrupted = (async () => {
       await Promise.all([...claims].map(run.reap));
-      await Promise.all([bundleKey, ...[...claims].map(c => c.resultKey)].map(run.drop));
+      await Promise.all([dropBundle(), ...[...claims].map(c => run.drop(c.resultKey))]);
       writeFileSync(join(out, "leaks.json"), JSON.stringify(leaks, null, 2));
       return 130;
     })();
@@ -578,7 +579,7 @@ export async function runFleet({ names, providers = PROVIDERS, store, bundle, re
     let reports;
     try {
       run.check();
-      await stage(store, bundleKey, bundle, abort.signal);
+      if (!staged) await stage(store, bundleKey, bundle, abort.signal);
       console.log(`sandbox: run ${id}, shard ${index}/${shards} of ${rev.slice(0, 9)} on ${names.join(",")}, results ${out}`);
       reports = await Promise.all(names.map(async n => {
         const r = await onProvider(n, run);
@@ -586,7 +587,7 @@ export async function runFleet({ names, providers = PROVIDERS, store, bundle, re
         return r;
       }));
     } finally {
-      await run.drop(bundleKey);
+      await dropBundle();
     }
     writeFileSync(join(out, "report.json"), JSON.stringify(reports, null, 2));
     writeFileSync(join(out, "leaks.json"), JSON.stringify(leaks, null, 2));
