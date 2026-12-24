@@ -53,7 +53,7 @@ pub(super) fn is_reconnect_route(path: &str) -> bool {
 /// the live device the cookie names. Only [`token_lifetime_middleware`] creates it, after the
 /// strict loopback, `Origin`, CSRF and signature checks; a client cannot supply it.
 #[derive(Clone)]
-pub(crate) struct CookieAuthenticatedDevice(pub(super) pub(crate) DeviceInfo);
+pub(crate) struct CookieAuthenticatedDevice(pub(crate) DeviceInfo);
 
 tokio::task_local! {
     /// Set only by [`token_lifetime_middleware`] around the handler of a cookie-authenticated
