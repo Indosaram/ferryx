@@ -299,7 +299,7 @@ async fn a11_joint_fixture(inject_failure: bool) {
         // This device's token opens no session to another machine.
         let (status, refused) = device.allocate("foreign").await;
         assert_eq!(status, 409, "{refused}");
-        assert_eq!(refused["error"]["code"], "MACHINE_OFFLINE");
+        assert_eq!(refused["code"], "MACHINE_OFFLINE");
         let ticket = a11_ticket(&client, &base, token, id).await;
         let response = timeout(LIMIT, tokio_tungstenite::connect_async(format!("{wsbase}/api/v1/terminal/foreign?ticket={ticket}&daemonEpoch={epoch}"))).await.unwrap();
         assert!(matches!(response, Err(tokio_tungstenite::tungstenite::Error::Http(ref r)) if r.status() == StatusCode::UNAUTHORIZED));
@@ -439,7 +439,7 @@ async fn machine_routes_reach_relay_admission() {
             .await
             .unwrap();
         let body = a11_body(response, StatusCode::CONFLICT).await;
-        assert_eq!(body["error"]["code"], "MACHINE_OFFLINE");
+        assert_eq!(body["code"], "MACHINE_OFFLINE");
         for route in [
             "capabilities",
             "fs/directories?path=%2Ftmp%2Fa%252Fb&includeHidden=true",
